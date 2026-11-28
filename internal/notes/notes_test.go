@@ -685,15 +685,124 @@ func TestExportMarkdownAndSecretRedactionAndSaveReport(t *testing.T) {
 		t.Fatalf("saved report content mismatch")
 	}
 
-	// Path safety validation rejects traversal & system paths.
+	// Path safety validation rejects traversal, system paths, /private/etc & symlinked parents.
 	if _, err := mgr.SaveReportToFile(c.ID, ExportOptions{}, "../escape.md"); err == nil {
 		t.Fatalf("expected error for path traversal")
 	}
 	if _, err := mgr.SaveReportToFile(c.ID, ExportOptions{}, "/etc/evil-report.md"); err == nil {
 		t.Fatalf("expected error for /etc path")
 	}
+	if _, err := mgr.SaveReportToFile(c.ID, ExportOptions{}, "/private/etc/evil-report.md"); err == nil {
+		t.Fatalf("expected error for /private/etc path")
+	}
 	if _, err := mgr.SaveReportToFile(c.ID, ExportOptions{}, t.TempDir()); err == nil {
 		t.Fatalf("expected error for existing directory path")
+	}
+	symlinkDir := filepath.Join(t.TempDir(), "etc-link")
+	if err := os.Symlink("/etc", symlinkDir); err == nil {
+		if _, err := mgr.SaveReportToFile(c.ID, ExportOptions{}, filepath.Join(symlinkDir, "nested", "evil.md")); err == nil {
+			t.Fatalf("expected error for symlinked /etc parent directory")
+		}
+	}
+}
+
+func TestSecurityRegressionAXMLBombAndJWTDashAndMarkdownEscaping(t *testing.T) {
+	// 1. Crafted AXML string-pool amplification bomb: 50,000 entries all pointing
+	// to a single 4 KiB UTF-16LE string at offset 0. Lazy decoding resolves quickly
+	// without allocating hundreds of megabytes and never panics on malformed inputs.
+	const bombStrings = 50000
+	bigPayload := strings.Repeat("A", 2048)
+	var strData bytes.Buffer
+	u16Big := utf16.Encode([]rune(bigPayload))
+	_ = binary.Write(&strData, binary.LittleEndian, uint16(len(u16Big)))
+	for _, cu := range u16Big {
+		_ = binary.Write(&strData, binary.LittleEndian, cu)
+	}
+	_ = binary.Write(&strData, binary.LittleEndian, uint16(0))
+	for strData.Len()%4 != 0 {
+		strData.WriteByte(0)
+	}
+
+	stringsStart := uint32(28 + 4*bombStrings)
+	spSize := stringsStart + uint32(strData.Len())
+	var bomb bytes.Buffer
+	_ = binary.Write(&bomb, binary.LittleEndian, uint16(axmlResXMLType))
+	_ = binary.Write(&bomb, binary.LittleEndian, uint16(8))
+	_ = binary.Write(&bomb, binary.LittleEndian, uint32(8+spSize))
+	_ = binary.Write(&bomb, binary.LittleEndian, uint16(axmlResStringPoolType))
+	_ = binary.Write(&bomb, binary.LittleEndian, uint16(28))
+	_ = binary.Write(&bomb, binary.LittleEndian, spSize)
+	_ = binary.Write(&bomb, binary.LittleEndian, uint32(bombStrings))
+	_ = binary.Write(&bomb, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&bomb, binary.LittleEndian, uint32(0)) // UTF-16LE
+	_ = binary.Write(&bomb, binary.LittleEndian, stringsStart)
+	_ = binary.Write(&bomb, binary.LittleEndian, uint32(0))
+	for i := 0; i < bombStrings; i++ {
+		_ = binary.Write(&bomb, binary.LittleEndian, uint32(0)) // all point to offset 0!
+	}
+	bomb.Write(strData.Bytes())
+
+	if got := parsePackageFromAXML(bomb.Bytes()); got != "" {
+		t.Fatalf("expected empty package from bomb AXML, got %q", got)
+	}
+
+	// Malformed/overflow chunk sizes must safely return "" without panicking.
+	malformedSamples := [][]byte{
+		{0x03, 0x00, 0x08, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x1c, 0x00, 0xff, 0xff, 0xff, 0xff},
+		{0x03, 0x00, 0x08, 0x00, 0x20, 0x00, 0x00, 0x00, 0x02, 0x01, 0x10, 0x00, 0x18, 0x00, 0x00, 0x00},
+		{0x03, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00, 0x00},
+	}
+	for i, sample := range malformedSamples {
+		if got := parsePackageFromAXML(sample); got != "" {
+			t.Fatalf("malformed sample %d returned %q", i, got)
+		}
+	}
+
+	// 2. Trailing '-' JWT redaction + Markdown cell escaping for '|', '\n', and bare '\r'.
+	dashJWT := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.abc1234567-"
+	c := &Case{
+		ID:        "case-sec-test",
+		Name:      "Sec|Test",
+		Status:    CaseStatusActive,
+		Steps:     DefaultAPKSteps(),
+		CreatedAt: "2026-11-28T00:00:00Z",
+		UpdatedAt: "2026-11-28T00:00:00Z",
+		Artifacts: []Artifact{
+			{
+				ID:     "art-1",
+				Kind:   ArtifactKindAPI,
+				Label:  "Header|Row",
+				Value:  "token=" + dashJWT + " line1\rline2\npipe|end",
+				Module: "flows",
+				Note:   "cell|with\rbreaks\nhere",
+				Pinned: true,
+			},
+		},
+		Notes: []NoteEntry{
+			{
+				ID:       "note-1",
+				Title:    "Dash JWT",
+				Category: NoteCategoryFinding,
+				Content:  `Caught "` + dashJWT + `" in response`,
+			},
+		},
+	}
+
+	md := ExportMarkdown(c, ExportOptions{RedactSecrets: true})
+	if strings.Contains(md, dashJWT) || strings.Contains(md, "abc1234567-") {
+		t.Fatalf("dash-terminated JWT leaked in redacted markdown:\n%s", md)
+	}
+	if !strings.Contains(md, "[REDACTED_JWT]") {
+		t.Fatalf("expected [REDACTED_JWT] placeholder in markdown:\n%s", md)
+	}
+	if !strings.Contains(md, `Header\|Row`) {
+		t.Fatalf("expected escaped pipe in artifact label:\n%s", md)
+	}
+	if !strings.Contains(md, `cell\|with breaks here`) {
+		t.Fatalf("expected escaped pipe and CR/LF replacement in artifact note:\n%s", md)
+	}
+	if strings.Contains(md, "\r") {
+		t.Fatalf("bare CR leaked into markdown output")
 	}
 }
 

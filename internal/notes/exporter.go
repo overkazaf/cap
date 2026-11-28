@@ -9,7 +9,7 @@ import (
 var (
 	pemPrivateKeyRe = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	bearerTokenRe   = regexp.MustCompile(`(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`)
-	jwtTokenRe      = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	jwtTokenRe      = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
 	apiKeyPrefixRe  = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9_]{8,}|gh[ousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{12,})`)
 	unixHomePathRe  = regexp.MustCompile(`/(?:Users|home)/[^/\s"'` + "`" + `)>]+/`)
 	winHomePathRe   = regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\\s"'` + "`" + `)>]+\\`)
@@ -227,6 +227,7 @@ func redactText(s string) string {
 func escapeMarkdownCell(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", " ")
 	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
 	s = strings.ReplaceAll(s, "|", `\|`)
 	return s
 }

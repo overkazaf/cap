@@ -24,6 +24,7 @@ const (
 	maxAPKSizeBytes       = 4 << 30 // 4 GiB sanity bound
 	maxAPKZipEntries      = 250000
 	maxManifestReadBytes  = 4 << 20 // 4 MiB bound for AndroidManifest.xml
+	maxAXMLStringBytes    = 64 << 10
 	aapt2CommandTimeout   = 5 * time.Second
 	axmlResXMLType        = 0x0003
 	axmlResStringPoolType = 0x0001
@@ -255,8 +256,39 @@ func packageNameFromManifestZip(f *zip.File) string {
 	return ""
 }
 
+type axmlStringPool struct {
+	chunk        []byte
+	headerSize   int
+	stringCount  int
+	stringsStart int
+	isUTF8       bool
+}
+
+func (p *axmlStringPool) get(idx int) string {
+	if p == nil || idx < 0 || idx >= p.stringCount {
+		return ""
+	}
+	offPos := p.headerSize + idx*4
+	if offPos < p.headerSize || offPos+4 > len(p.chunk) {
+		return ""
+	}
+	relOff := uint64(binary.LittleEndian.Uint32(p.chunk[offPos : offPos+4]))
+	if relOff > uint64(len(p.chunk)-p.stringsStart) {
+		return ""
+	}
+	pos := p.stringsStart + int(relOff)
+	if pos < p.stringsStart || pos >= len(p.chunk) {
+		return ""
+	}
+	if p.isUTF8 {
+		return readAXMLUTF8String(p.chunk, pos)
+	}
+	return readAXMLUTF16String(p.chunk, pos)
+}
+
 // parsePackageFromAXML parses Android's binary XML (AXML) format to extract the
 // package attribute on the <manifest> element without external dependencies.
+// Strings are decoded lazily on demand to prevent string-pool amplification OOM.
 func parsePackageFromAXML(data []byte) string {
 	if len(data) < 8 {
 		return ""
@@ -267,22 +299,23 @@ func parsePackageFromAXML(data []byte) string {
 		return ""
 	}
 
-	var stringsPool []string
+	var pool *axmlStringPool
 	offset := headerSize
 	for offset+8 <= len(data) {
 		cType := binary.LittleEndian.Uint16(data[offset : offset+2])
 		cHdrSize := int(binary.LittleEndian.Uint16(data[offset+2 : offset+4]))
-		cSize := int(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
-		if cSize < 8 || offset+cSize > len(data) {
+		cSizeU32 := binary.LittleEndian.Uint32(data[offset+4 : offset+8])
+		if cSizeU32 < 8 || uint64(cSizeU32) > uint64(len(data)-offset) {
 			break
 		}
+		cSize := int(cSizeU32)
 
 		chunk := data[offset : offset+cSize]
 		switch cType {
 		case axmlResStringPoolType:
-			stringsPool = parseAXMLStringPool(chunk)
+			pool = parseAXMLStringPool(chunk)
 		case axmlResXMLStartElem:
-			if len(stringsPool) == 0 || cHdrSize < 16 || cHdrSize+20 > len(chunk) {
+			if pool == nil || cHdrSize < 16 || cHdrSize > len(chunk) || len(chunk)-cHdrSize < 20 {
 				break
 			}
 			body := chunk[cHdrSize:]
@@ -291,11 +324,14 @@ func parsePackageFromAXML(data []byte) string {
 			attrSize := int(binary.LittleEndian.Uint16(body[10:12]))
 			attrCount := int(binary.LittleEndian.Uint16(body[12:14]))
 
-			elemName := lookupPoolString(stringsPool, nameIdx)
-			if elemName == "manifest" && attrSize >= 20 {
+			if pool.get(nameIdx) == "manifest" && attrSize >= 20 && attrStart <= len(body) {
+				maxAttrs := (len(body) - attrStart) / attrSize
+				if attrCount > maxAttrs {
+					attrCount = maxAttrs
+				}
 				for i := 0; i < attrCount; i++ {
 					pos := attrStart + i*attrSize
-					if pos < 0 || pos+20 > len(body) {
+					if pos < 0 || len(body)-pos < 20 {
 						break
 					}
 					attr := body[pos : pos+20]
@@ -304,14 +340,14 @@ func parsePackageFromAXML(data []byte) string {
 					dataType := attr[15]
 					dataVal := int(int32(binary.LittleEndian.Uint32(attr[16:20])))
 
-					if lookupPoolString(stringsPool, attrNameIdx) != "package" {
+					if pool.get(attrNameIdx) != "package" {
 						continue
 					}
-					if s := lookupPoolString(stringsPool, rawValIdx); s != "" {
+					if s := pool.get(rawValIdx); s != "" {
 						return s
 					}
 					if dataType == axmlTypeString {
-						if s := lookupPoolString(stringsPool, dataVal); s != "" {
+						if s := pool.get(dataVal); s != "" {
 							return s
 						}
 					}
@@ -323,36 +359,32 @@ func parsePackageFromAXML(data []byte) string {
 	return ""
 }
 
-func parseAXMLStringPool(chunk []byte) []string {
+func parseAXMLStringPool(chunk []byte) *axmlStringPool {
 	if len(chunk) < 28 {
 		return nil
 	}
-	stringCount := int(binary.LittleEndian.Uint32(chunk[8:12]))
+	headerSize := int(binary.LittleEndian.Uint16(chunk[2:4]))
+	stringCountU32 := binary.LittleEndian.Uint32(chunk[8:12])
 	flags := binary.LittleEndian.Uint32(chunk[16:20])
-	stringsStart := int(binary.LittleEndian.Uint32(chunk[20:24]))
-	if stringCount <= 0 || stringCount > 100000 || stringsStart < 28 || stringsStart > len(chunk) {
+	stringsStartU32 := binary.LittleEndian.Uint32(chunk[20:24])
+
+	if headerSize < 28 || headerSize > len(chunk) {
 		return nil
 	}
-	headerSize := int(binary.LittleEndian.Uint16(chunk[2:4]))
-	if headerSize < 28 || headerSize+stringCount*4 > len(chunk) {
+	if stringCountU32 == 0 || uint64(stringsStartU32) < 28 || uint64(stringsStartU32) > uint64(len(chunk)) {
+		return nil
+	}
+	if uint64(headerSize)+uint64(stringCountU32)*4 > uint64(len(chunk)) {
 		return nil
 	}
 
-	isUTF8 := (flags & axmlStringPoolUTF8) != 0
-	out := make([]string, stringCount)
-	for i := 0; i < stringCount; i++ {
-		relOff := int(binary.LittleEndian.Uint32(chunk[headerSize+i*4 : headerSize+(i+1)*4]))
-		pos := stringsStart + relOff
-		if pos < stringsStart || pos >= len(chunk) {
-			continue
-		}
-		if isUTF8 {
-			out[i] = readAXMLUTF8String(chunk, pos)
-		} else {
-			out[i] = readAXMLUTF16String(chunk, pos)
-		}
+	return &axmlStringPool{
+		chunk:        chunk,
+		headerSize:   headerSize,
+		stringCount:  int(stringCountU32),
+		stringsStart: int(stringsStartU32),
+		isUTF8:       (flags & axmlStringPoolUTF8) != 0,
 	}
-	return out
 }
 
 func readAXMLUTF8String(buf []byte, pos int) string {
@@ -367,7 +399,7 @@ func readAXMLUTF8String(buf []byte, pos int) string {
 		return ""
 	}
 	pos += n
-	if byteLen < 0 || pos+byteLen > len(buf) {
+	if byteLen < 0 || byteLen > maxAXMLStringBytes || byteLen > len(buf)-pos {
 		return ""
 	}
 	return string(buf[pos : pos+byteLen])
@@ -388,20 +420,19 @@ func readAXMLLen8(buf []byte, pos int) (int, int) {
 }
 
 func readAXMLUTF16String(buf []byte, pos int) string {
-	if pos+2 > len(buf) {
+	if pos < 0 || len(buf)-pos < 2 {
 		return ""
 	}
 	charLen := int(binary.LittleEndian.Uint16(buf[pos : pos+2]))
 	pos += 2
 	if (charLen & 0x8000) != 0 {
-		if pos+2 > len(buf) {
+		if len(buf)-pos < 2 {
 			return ""
 		}
 		charLen = ((charLen & 0x7fff) << 16) | int(binary.LittleEndian.Uint16(buf[pos:pos+2]))
 		pos += 2
 	}
-	byteLen := charLen * 2
-	if charLen < 0 || pos+byteLen > len(buf) {
+	if charLen < 0 || charLen > maxAXMLStringBytes/2 || charLen > (len(buf)-pos)/2 {
 		return ""
 	}
 	u16 := make([]uint16, charLen)
@@ -409,13 +440,6 @@ func readAXMLUTF16String(buf []byte, pos int) string {
 		u16[i] = binary.LittleEndian.Uint16(buf[pos+i*2 : pos+i*2+2])
 	}
 	return string(utf16.Decode(u16))
-}
-
-func lookupPoolString(pool []string, idx int) string {
-	if idx < 0 || idx >= len(pool) {
-		return ""
-	}
-	return pool[idx]
 }
 
 func packageNameFromFileName(fileName string) string {

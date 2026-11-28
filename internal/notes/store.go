@@ -852,7 +852,14 @@ func (m *Manager) resolveSafeReportPath(c *Case, outPath string) (string, error)
 	if isBlockedSystemPath(absPath) {
 		return "", fmt.Errorf("notes: refusing to write report to system path %q", absPath)
 	}
-	if info, err := os.Stat(absPath); err == nil && info.IsDir() {
+	resolvedPath, err := resolvePathThroughSymlinks(absPath)
+	if err != nil {
+		return "", fmt.Errorf("notes: resolve report path symlinks: %w", err)
+	}
+	if isBlockedSystemPath(resolvedPath) {
+		return "", fmt.Errorf("notes: refusing to write report to system path %q", resolvedPath)
+	}
+	if info, err := os.Stat(resolvedPath); err == nil && info.IsDir() {
 		return "", fmt.Errorf("notes: report path %q is a directory", absPath)
 	}
 	return absPath, nil
@@ -1139,13 +1146,44 @@ func hasDotDotSegment(p string) bool {
 
 func isBlockedSystemPath(absPath string) bool {
 	clean := filepath.Clean(absPath)
-	blocked := []string{"/etc", "/System", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/dev", "/proc", "/sys"}
+	blocked := []string{
+		"/etc", "/private/etc",
+		"/System", "/bin", "/sbin",
+		"/usr/bin", "/usr/sbin",
+		"/dev", "/proc", "/sys",
+		"/var/root", "/private/var/root",
+	}
 	for _, prefix := range blocked {
 		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
 			return true
 		}
 	}
 	return false
+}
+
+// resolvePathThroughSymlinks resolves symlinks on absPath (or its nearest existing
+// ancestor when the target file or leaf subdirectories do not exist yet).
+func resolvePathThroughSymlinks(absPath string) (string, error) {
+	cur := filepath.Clean(absPath)
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(absPath), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 func sanitizeSlug(raw string) string {

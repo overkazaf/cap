@@ -24,6 +24,7 @@ const (
 	EventReconLog            = "recon:log"
 	EventReconStatus         = "recon:status"
 	EventAIHeal              = "ai:heal"
+	EventPipelineProgress    = "pipeline:progress"
 )
 
 type EventBus struct {

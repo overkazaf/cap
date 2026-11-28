@@ -356,6 +356,7 @@ registerMessages('core', {
       publishGatewayBtn: 'Publish to Gateway',
       reconBtn: 'Site Recon',
       pinNoteBtn: 'Pin to Notes',
+      parityBtn: 'Parity Check',
 
       replayDrawerTitle: 'Modify & Replay Request',
       closeEditorTitle: 'Close editor',
@@ -863,6 +864,7 @@ registerMessages('core', {
       publishGatewayBtn: '发布到网关',
       reconBtn: '站点探测',
       pinNoteBtn: '记入笔记',
+      parityBtn: '签名校验',
 
       replayDrawerTitle: '编辑并重放请求',
       closeEditorTitle: '关闭编辑器',

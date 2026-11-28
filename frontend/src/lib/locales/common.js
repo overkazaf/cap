@@ -7,12 +7,56 @@ registerMessages('common', {
     },
     nav: {
       groups: {
+        pipeline: 'Pipeline',
+        stages: 'RE Stages',
         traffic: 'Traffic',
         inspect: 'Reverse Engineering',
         service: 'Services',
         tools: 'System',
       },
+      stages: {
+        stage1Short: 'Intake & Recon',
+        stage2Short: 'Traffic & Protocol',
+        stage3Short: 'Static & Dynamic RE',
+        stage4Short: 'Emulate & Crypto',
+        stage5Short: 'Service Reconstruction',
+        nextToTraffic: '02 · Traffic',
+        nextToReverse: '03 · Static & Dynamic',
+        nextToEmulate: '04 · Emulate & Crypto',
+        nextToGateway: '05 · Service Gateway',
+        backToHub: 'Pipeline Hub',
+      },
       pages: {
+        pipeline: {
+          label: 'Pipeline Hub',
+          title: 'Pipeline Command Center',
+          subtitle: 'Case-driven 5-stage RE & service-reconstruction control center',
+        },
+        'stage-intake': {
+          label: '01 · Intake & Recon',
+          title: 'Stage 01 · Intake & Recon',
+          subtitle: 'MITM Capture Control, Android device setup & Site Reconnaissance',
+        },
+        'stage-traffic': {
+          label: '02 · Traffic & Protocol',
+          title: 'Stage 02 · Traffic & Protocol',
+          subtitle: 'Flows Inspector, Intercept Rules & Scriptable Analyzer Plugins',
+        },
+        'stage-reverse': {
+          label: '03 · Static & Dynamic RE',
+          title: 'Stage 03 · Static & Dynamic RE',
+          subtitle: 'DeepTrace, Static RE (r2/JADX/iOS), Frida Studio & Deobf/TLS',
+        },
+        'stage-emulate': {
+          label: '04 · Emulate & Crypto',
+          title: 'Stage 04 · Emulate & Crypto',
+          subtitle: 'Unidbg/Qiling/angr Emulation, ExecTrace, CryptoLab & White-Box DFA',
+        },
+        'stage-gateway': {
+          label: '05 · Service Reconstruction',
+          title: 'Stage 05 · Service Reconstruction',
+          subtitle: 'Open API HTTP Gateway, Proxy/Device/Account Pools & Managed Signers',
+        },
         capture: {
           label: 'Capture',
           title: 'Capture Control',
@@ -103,6 +147,7 @@ registerMessages('common', {
       reJobBadge: 'RUN',
       reconBadge: 'SCAN',
       gwBadge: 'GW',
+      intakeBadge: 'AUTO',
     },
     topbar: {
       paletteTrigger: 'Quick jump or command…',
@@ -159,6 +204,7 @@ registerMessages('common', {
       categories: {
         actions: 'Actions',
         workspaces: 'Workspaces',
+        subtools: 'Stage Sub-Tools',
         proxy: 'Proxy & Capture',
         interface: 'Interface',
         appearance: 'Appearance',
@@ -256,12 +302,56 @@ registerMessages('common', {
     },
     nav: {
       groups: {
+        pipeline: '流水线总控',
+        stages: '五阶段逆向流水线',
         traffic: '流量抓包',
         inspect: '逆向分析',
         service: '服务集成',
         tools: '系统工具',
       },
+      stages: {
+        stage1Short: '侦察与准备',
+        stage2Short: '流量与协议',
+        stage3Short: '源码与动态',
+        stage4Short: '仿真与算法',
+        stage5Short: '服务还原',
+        nextToTraffic: '02 · 流量与协议',
+        nextToReverse: '03 · 源码与动态',
+        nextToEmulate: '04 · 仿真与算法',
+        nextToGateway: '05 · 服务还原',
+        backToHub: '返回总控台',
+      },
       pages: {
+        pipeline: {
+          label: '流水线总控',
+          title: '流水线总控台',
+          subtitle: '案例驱动的 5 阶段逆向分析与服务还原指挥中心',
+        },
+        'stage-intake': {
+          label: '01 · 侦察与准备',
+          title: '阶段 01 · 侦察与准备',
+          subtitle: 'MITM 抓包控制、Android 设备接入与站点资产测绘',
+        },
+        'stage-traffic': {
+          label: '02 · 流量与协议',
+          title: '阶段 02 · 流量与协议',
+          subtitle: 'HTTP(S) 请求流检查、拦截改写规则与可编程分析插件',
+        },
+        'stage-reverse': {
+          label: '03 · 源码与动态',
+          title: '阶段 03 · 源码与动态',
+          subtitle: 'DeepTrace 调用链、静态分析 (r2/JADX/iOS)、Frida 动态与加固对抗',
+        },
+        'stage-emulate': {
+          label: '04 · 仿真与算法',
+          title: '阶段 04 · 仿真与算法',
+          subtitle: 'Unidbg/Qiling/angr 算法仿真、ExecTrace 污点与算法实验室/白盒 DFA',
+        },
+        'stage-gateway': {
+          label: '05 · 服务还原',
+          title: '阶段 05 · 服务还原',
+          subtitle: 'Open API HTTP 服务化网关、代理/设备/账号池与托管签名器',
+        },
         capture: {
           label: '抓包控制',
           title: '抓包控制中心',
@@ -352,6 +442,7 @@ registerMessages('common', {
       reJobBadge: '运行',
       reconBadge: '探测',
       gwBadge: 'GW',
+      intakeBadge: '初筛',
     },
     topbar: {
       paletteTrigger: '快速跳转或执行命令…',
@@ -408,6 +499,7 @@ registerMessages('common', {
       categories: {
         actions: '操作',
         workspaces: '工作区',
+        subtools: '阶段子工具',
         proxy: '代理与抓包',
         interface: '界面布局',
         appearance: '外观主题',

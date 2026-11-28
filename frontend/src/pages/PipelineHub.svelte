@@ -8,6 +8,7 @@
     pipelineProgressEvents,
     pipelineProgressPercent,
     promotePrefill,
+    parityPrefill,
     pipelineHubTab,
     refreshPipelineSnapshot,
     jumpToPipelineStage,
@@ -146,6 +147,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   let promoting = false
   let promoteResult = null
   let consumedPrefillSeq = 0
+  let consumedParityPrefillSeq = 0
   let showPrefillBanner = false
 
   // New / Import APK modal state
@@ -225,6 +227,17 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     promoteRequireProxy = Boolean(p.require_proxy)
     promoteRequireDevice = Boolean(p.require_device)
     showPrefillBanner = true
+  }
+
+  // Consume parity flow prefill from Flows Inspector 1-click Parity Check
+  $: if ($parityPrefill && $parityPrefill.seq > consumedParityPrefillSeq) {
+    consumedParityPrefillSeq = $parityPrefill.seq
+    const pf = $parityPrefill
+    if (pf.expected_field) parityField = pf.expected_field
+    if (pf.expected_value) parityExpected = pf.expected_value
+    if (pf.flow_id) {
+      loadParityFlowDetail(pf.flow_id)
+    }
   }
 
   // Register Command Palette shortcuts reactively
@@ -650,7 +663,12 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   }
 
   async function handleSelectParityFlow(event) {
-    parityFlowId = event?.currentTarget?.value || ''
+    const selectedId = event?.currentTarget?.value || ''
+    await loadParityFlowDetail(selectedId)
+  }
+
+  async function loadParityFlowDetail(selectedId) {
+    parityFlowId = String(selectedId || '').trim()
     flowQuickFields = []
     if (!parityFlowId) return
     const a = api()
@@ -658,6 +676,18 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     try {
       const detail = await a.GetFlowDetail(parityFlowId)
       if (destroyed || !detail) return
+      if (!recentFlows.some((fl) => fl?.id === parityFlowId)) {
+        recentFlows = [
+          {
+            id: parityFlowId,
+            method: detail.method || 'HTTP',
+            host: detail.host || '',
+            path: detail.path || detail.url || '',
+            status: detail.status || 0,
+          },
+          ...recentFlows,
+        ]
+      }
       const candidates = []
       const reqHeaders = detail.request_headers || detail.req_headers || detail.request?.headers || {}
       if (reqHeaders && typeof reqHeaders === 'object') {

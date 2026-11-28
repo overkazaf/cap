@@ -1,28 +1,29 @@
 import { writable, get } from 'svelte/store'
 import './locales/pipeline.js'
-import { navigate } from './navigation.js'
+import {
+  navigate,
+  DEFAULT_STAGE_SUBTABS,
+  stageSubTabs,
+  pipelineHubTab,
+  setStageSubTab as setStageSubTabInNav,
+} from './navigation.js'
 import { activeRECase } from './notebookState.js'
 import { reLabState, reLabHandoff } from './reLabState.js'
 import { reconState, reconHandoff } from './reconState.js'
 import { fridaState, fridaHandoff } from './fridaState.js'
 
-export const DEFAULT_STAGE_SUBTABS = {
-  'stage-intake': 'capture',
-  'stage-traffic': 'flows',
-  'stage-reverse': 'trace',
-  'stage-emulate': 're-emulate',
-}
+export { DEFAULT_STAGE_SUBTABS, stageSubTabs, pipelineHubTab }
 
 export const pipelineSnapshot = writable(null)
 export const pipelineIntakeRunning = writable(false)
 export const pipelineProgressEvents = writable([])
 export const pipelineProgressPercent = writable(0)
-export const stageSubTabs = writable({ ...DEFAULT_STAGE_SUBTABS })
 export const promotePrefill = writable(null)
-export const pipelineHubTab = writable('overview') // 'overview' | 'notebook' | 'parity'
+export const parityPrefill = writable(null)
 
 let snapshotGen = 0
 let promoteSeq = 0
+let paritySeq = 0
 
 function appApi() {
   return window?.go?.wailsgui?.App
@@ -35,10 +36,7 @@ export function setStageSubTab(stageId, subTab) {
   const cleanStage = normalizeStageRoute(stageId)
   const cleanTab = String(subTab || '').trim()
   if (!cleanStage || !cleanTab) return
-  stageSubTabs.update((prev) => ({
-    ...(prev || DEFAULT_STAGE_SUBTABS),
-    [cleanStage]: cleanTab,
-  }))
+  setStageSubTabInNav(cleanStage, cleanTab)
 }
 
 /**
@@ -140,6 +138,24 @@ export function openPromoteModal(prefill = {}) {
     require_device: Boolean(src.require_device ?? src.requireDevice ?? false),
   })
 
+  pipelineHubTab.set('parity')
+  navigate('pipeline')
+}
+
+/**
+ * Open Pipeline Hub on the Signature Parity tab with a captured flow pre-selected
+ * (e.g., from Flows Traffic Inspector 1-click "Parity Check").
+ */
+export function openParityCheck(flowOrOpts = {}) {
+  const src = flowOrOpts && typeof flowOrOpts === 'object' ? flowOrOpts : {}
+  const flowId = String(src.flow_id || src.flowId || src.id || '').trim()
+  parityPrefill.set({
+    seq: ++paritySeq,
+    ts: Date.now(),
+    flow_id: flowId,
+    expected_field: String(src.expected_field || src.expectedField || '').trim(),
+    expected_value: String(src.expected_value || src.expectedValue || '').trim(),
+  })
   pipelineHubTab.set('parity')
   navigate('pipeline')
 }

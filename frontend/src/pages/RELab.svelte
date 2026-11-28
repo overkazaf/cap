@@ -6,7 +6,8 @@
   import { navigate } from '../lib/navigation.js'
   import { openFridaStudio } from '../lib/fridaState.js'
   import { openAIHealModal, updateAIHealSession } from '../lib/aiState.js'
-  import { openNoteDrawer } from '../lib/notebookState.js'
+  import { openNoteDrawer, activeRECase } from '../lib/notebookState.js'
+  import { openPromoteModal } from '../lib/pipelineState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatDuration } from '../lib/format.js'
   import { hasPrimaryMod, MOD_LABEL } from '../lib/shortcuts.js'
@@ -5147,6 +5148,23 @@
                     </Button>
                     <Button variant="secondary" size="xs" icon="save" loading={savingProject} on:click={saveCurrentProject}>
                       {projBuiltin ? $t('reLab.emulate.forkSaveBtn') : $t('reLab.emulate.saveBtn')}
+                    </Button>
+                    <Button
+                      variant="subtle"
+                      size="xs"
+                      icon="upload"
+                      title={$t('reLab.emulate.promoteTitle')}
+                      on:click={() => {
+                        const engMap = { unidbg: 'unidbg', qiling: 'qiling', angr: 'python', radare2: 'shell' }
+                        openPromoteModal({
+                          engine: engMap[projEngine] || 'python',
+                          script_code: projCode || '',
+                          signer_name: (projName || `${projEngine || 're'}-signer`).trim(),
+                          case_id: $activeRECase?.id || '',
+                        })
+                      }}
+                    >
+                      {$t('reLab.emulate.promoteBtn')}
                     </Button>
                     {#if runningAutoHeal}
                       <Button variant="danger" size="xs" icon="square" on:click={cancelREAutoHeal}>

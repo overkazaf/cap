@@ -9,6 +9,7 @@
   import { openGatewayPublishFlow } from '../lib/gatewayState.js'
   import { openRecon } from '../lib/reconState.js'
   import { openNoteDrawer } from '../lib/notebookState.js'
+  import { openParityCheck } from '../lib/pipelineState.js'
   import { toast } from '../lib/toast.js'
   import { registerCommands } from '../lib/commandPalette.js'
 
@@ -2331,6 +2332,9 @@
                   </Button>
                   <Button variant="subtle" size="xs" icon="key" loading={signLoading} on:click={analyzeSign}>
                     {$t('core.flows.signBtn')}
+                  </Button>
+                  <Button variant="subtle" size="xs" icon="shield-check" on:click={() => openParityCheck(selectedFlow)}>
+                    {$t('core.flows.parityBtn')}
                   </Button>
                   <Button variant="subtle" size="xs" icon="globe" on:click={() => openGatewayPublishFlow(selectedFlow)}>
                     {$t('core.flows.publishGatewayBtn')}

@@ -18,6 +18,7 @@ import (
 	"github.com/overkazaf/cap/internal/frida"
 	"github.com/overkazaf/cap/internal/gateway"
 	"github.com/overkazaf/cap/internal/notes"
+	"github.com/overkazaf/cap/internal/pipeline"
 	"github.com/overkazaf/cap/internal/plugin"
 	"github.com/overkazaf/cap/internal/proxy"
 	"github.com/overkazaf/cap/internal/recon"
@@ -40,6 +41,7 @@ import (
 //   - recon_gui.go: Site Recon, Domain/TLS/Subdomain/Port scanning, history
 //   - ai_gui.go: Multi-model AI provider config, diagnosis, self-healing loop
 //   - notes_gui.go: RE Notebook cases, 6-step APK guide, artifacts, notes & Markdown export
+//   - pipeline_gui.go: 5-Stage RE & Service-Reconstruction Pipeline orchestration, APK auto-intake, parity & promotion
 type App struct {
 	ctx         context.Context
 	store       store.Store
@@ -91,6 +93,7 @@ type App struct {
 	reconMgr     *recon.Manager
 	aiMgr        *ai.Manager
 	notesMgr     *notes.Manager
+	pipelineMgr  *pipeline.Manager
 
 	aiHealOpMu   sync.Mutex
 	aiHealMu     sync.Mutex
@@ -206,8 +209,12 @@ func (a *App) Shutdown(ctx context.Context) {
 	retoolsMgr := a.retoolsMgr
 	gatewayMgr := a.gatewayMgr
 	reconMgr := a.reconMgr
+	pipelineMgr := a.pipelineMgr
 	a.mu.Unlock()
 
+	if pipelineMgr != nil {
+		pipelineMgr.CancelIntake()
+	}
 	if fridaMgr != nil {
 		fridaMgr.Shutdown()
 	}
@@ -598,6 +605,56 @@ func (a *App) GetHostIP() string {
 		return addrs[0]
 	}
 	return "auto"
+}
+
+func (a *App) ensurePipelineManager() (*pipeline.Manager, error) {
+	a.mu.Lock()
+	mgr := a.pipelineMgr
+	capDir := a.certDir
+	st := a.store
+	a.mu.Unlock()
+
+	if mgr != nil {
+		return mgr, nil
+	}
+
+	notesMgr, err := a.ensureNotesManager()
+	if err != nil {
+		return nil, err
+	}
+	gwMgr, _ := a.ensureGatewayManager()
+	rtMgr, _ := a.ensureRetoolsManager()
+
+	baseDir := ""
+	if strings.TrimSpace(capDir) != "" {
+		baseDir = filepath.Join(capDir, "pipeline")
+	}
+
+	var flowLookup func(string) (*types.Flow, error)
+	if st != nil {
+		flowLookup = func(flowID string) (*types.Flow, error) {
+			return st.GetFlow(flowID)
+		}
+	}
+
+	created, err := pipeline.NewManager(pipeline.Options{
+		BaseDir:    baseDir,
+		Notes:      notesMgr,
+		Gateway:    gwMgr,
+		RETools:    rtMgr,
+		FlowLookup: flowLookup,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	a.mu.Lock()
+	if a.pipelineMgr == nil {
+		a.pipelineMgr = created
+	}
+	mgr = a.pipelineMgr
+	a.mu.Unlock()
+	return mgr, nil
 }
 
 func (a *App) GetVersion() string {

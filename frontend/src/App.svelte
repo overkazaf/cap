@@ -1,7 +1,17 @@
 <script>
   import { onMount, onDestroy } from 'svelte'
   import { applyTheme, currentTheme, getThemeMeta } from './lib/theme.js'
-  import { PAGES, PAGE_GROUPS, currentPage, navigate, getPageMeta, isRESection } from './lib/navigation.js'
+  import {
+    PAGES,
+    PAGE_GROUPS,
+    SUB_TOOLS,
+    currentPage,
+    navigate,
+    getPageMeta,
+    stageSubTabs,
+    setStageSubTab,
+  } from './lib/navigation.js'
+  import { pipelineIntakeRunning } from './lib/pipelineState.js'
   import { openPalette, togglePalette } from './lib/commandPalette.js'
   import { hasPrimaryMod, isEditableTarget, MOD_LABEL } from './lib/shortcuts.js'
   import { formatBytes, formatCount, formatRate } from './lib/format.js'
@@ -23,6 +33,7 @@
   import CommandPalette from './components/CommandPalette.svelte'
   import AIHealDrawer from './components/AIHealDrawer.svelte'
   import NoteDrawer from './components/NoteDrawer.svelte'
+  import StageShell from './components/StageShell.svelte'
   import { refreshAIConfig } from './lib/aiState.js'
   import {
     activeRECase,
@@ -33,12 +44,12 @@
     RE_MODULES,
   } from './lib/notebookState.js'
 
+  import PipelineHub from './pages/PipelineHub.svelte'
   import Capture from './pages/Capture.svelte'
   import Flows from './pages/Flows.svelte'
   import Terminal from './pages/Terminal.svelte'
   import Plugins from './pages/Plugins.svelte'
   import Rules from './pages/Rules.svelte'
-  import Notebook from './pages/Notebook.svelte'
   import Recon from './pages/Recon.svelte'
   import DeepTrace from './pages/DeepTrace.svelte'
   import Frida from './pages/Frida.svelte'
@@ -246,7 +257,13 @@
   }
 
   function resolveNoteModule(pageId) {
-    return RE_MODULES.includes(pageId) ? pageId : 'general'
+    let mod = pageId
+    if (pageId === 'stage-intake') mod = $stageSubTabs?.['stage-intake'] || 'capture'
+    else if (pageId === 'stage-traffic') mod = $stageSubTabs?.['stage-traffic'] || 'flows'
+    else if (pageId === 'stage-reverse') mod = $stageSubTabs?.['stage-reverse'] || 'trace'
+    else if (pageId === 'stage-emulate') mod = $stageSubTabs?.['stage-emulate'] || 're-emulate'
+    else if (pageId === 'stage-gateway') mod = 'gateway'
+    return RE_MODULES.includes(mod) ? mod : 'general'
   }
 
   function toggleQuickNoteDrawer() {
@@ -339,6 +356,14 @@
         gatewayAddr = st.listen_addr || ''
       }
     })
+    on('pipeline:progress', (ev) => {
+      if (!ev) return
+      if (ev.status === 'running') {
+        pipelineIntakeRunning.set(true)
+      } else if (ev.step === 'record_case' && (ev.status === 'done' || ev.status === 'error')) {
+        pipelineIntakeRunning.set(false)
+      }
+    })
   }
 
   onMount(async () => {
@@ -389,6 +414,34 @@
   $: alternateLocaleMeta = SUPPORTED_LOCALES.find((l) => l.id !== $locale) || SUPPORTED_LOCALES[0]
   $: activeThemeLabel = $t(`common.themes.${$currentTheme}`)
 
+  $: activeStage1Tab = $stageSubTabs?.['stage-intake'] || 'capture'
+  $: activeStage2Tab = $stageSubTabs?.['stage-traffic'] || 'flows'
+  $: activeStage3Tab = $stageSubTabs?.['stage-reverse'] || 'trace'
+  $: activeStage4Tab = $stageSubTabs?.['stage-emulate'] || 're-emulate'
+
+  $: stage1Tabs = [
+    { id: 'capture', label: $t('common.nav.pages.capture.label'), icon: 'radio', badge: proxyRunning },
+    { id: 'recon', label: $t('common.nav.pages.recon.label'), icon: 'radar', badge: reconRunning },
+  ]
+  $: stage2Tabs = [
+    { id: 'flows', label: $t('common.nav.pages.flows.label'), icon: 'activity', badge: flowCount > 0 ? formatCount(flowCount) : '' },
+    { id: 'rules', label: $t('common.nav.pages.rules.label'), icon: 'sliders', badge: pendingBreakpoints > 0 ? pendingBreakpoints : (activeRuleCount > 0 ? activeRuleCount : '') },
+    { id: 'plugins', label: $t('common.nav.pages.plugins.label'), icon: 'puzzle' },
+  ]
+  $: stage3Tabs = [
+    { id: 'trace', label: $t('common.nav.pages.trace.label'), icon: 'git-branch' },
+    { id: 're-static', label: $t('common.nav.pages.re-static.label'), icon: 'file-code' },
+    { id: 'frida', label: $t('common.nav.pages.frida.label'), icon: 'zap', badge: fridaRunning },
+    { id: 're-defense', label: $t('common.nav.pages.re-defense.label'), icon: 'shield' },
+  ]
+  $: stage4Tabs = [
+    { id: 're-emulate', label: $t('common.nav.pages.re-emulate.label'), icon: 'cpu', badge: reJobRunning },
+    { id: 're-crypto', label: $t('common.nav.pages.re-crypto.label'), icon: 'key' },
+  ]
+  $: stage5Tabs = [
+    { id: 'gateway', label: $t('common.nav.pages.gateway.label'), icon: 'globe', badge: gatewayRunning },
+  ]
+
   $: paletteCommands = [
     ...PAGES.map((p) => {
       const label = $t(p.labelKey)
@@ -401,6 +454,18 @@
         keywords: `${p.id} ${p.label} ${label} ${$t(p.titleKey)} ${$t(p.subtitleKey)}`,
         badge: $currentPage === p.id ? $t('common.palette.badges.active') : '',
         run: () => navigate(p.id),
+      }
+    }),
+    ...SUB_TOOLS.map((tool) => {
+      const label = $t(tool.labelKey)
+      return {
+        id: `tool:${tool.id}`,
+        label: $t('common.palette.commands.goTo', { label }),
+        category: $t('common.palette.categories.subtools'),
+        icon: tool.icon,
+        keywords: `${tool.id} ${tool.stageId} ${label} ${$t(tool.titleKey)} ${$t(tool.subtitleKey)}`,
+        badge: tool.stageNum,
+        run: () => navigate(tool.id),
       }
     }),
     {
@@ -546,22 +611,22 @@
           >
             <span class="nav-icon-wrap">
               <Icon name={page.icon} size={16} strokeWidth={1.8} />
-              {#if page.id === 'capture' && proxyRunning}
-                <span class="nav-dot" class:paused={proxyPaused}></span>
+              {#if page.id === 'pipeline' && $pipelineIntakeRunning}
+                <span class="nav-dot"></span>
               {/if}
-              {#if page.id === 'rules' && pendingBreakpoints > 0 && !sidebarExpanded}
+              {#if page.id === 'stage-intake' && (proxyRunning || reconRunning)}
+                <span class="nav-dot" class:paused={proxyRunning && proxyPaused && !reconRunning}></span>
+              {/if}
+              {#if page.id === 'stage-traffic' && pendingBreakpoints > 0 && !sidebarExpanded}
                 <span class="nav-dot warn"></span>
               {/if}
-              {#if page.id === 'recon' && reconRunning && !sidebarExpanded}
+              {#if page.id === 'stage-reverse' && fridaRunning && !sidebarExpanded}
                 <span class="nav-dot"></span>
               {/if}
-              {#if page.id === 'frida' && fridaRunning && !sidebarExpanded}
+              {#if page.id === 'stage-emulate' && reJobRunning && !sidebarExpanded}
                 <span class="nav-dot"></span>
               {/if}
-              {#if page.id === 're-emulate' && reJobRunning && !sidebarExpanded}
-                <span class="nav-dot"></span>
-              {/if}
-              {#if page.id === 'gateway' && gatewayRunning && !sidebarExpanded}
+              {#if page.id === 'stage-gateway' && gatewayRunning && !sidebarExpanded}
                 <span class="nav-dot"></span>
               {/if}
             </span>
@@ -569,24 +634,24 @@
             {#if sidebarExpanded}
               <span class="nav-label">{$t(page.labelKey)}</span>
               <span class="nav-meta">
-                {#if page.id === 'capture' && proxyRunning}
+                {#if page.id === 'pipeline' && $pipelineIntakeRunning}
+                  <span class="pill-live">{$t('common.sidebar.intakeBadge')}</span>
+                {:else if page.id === 'stage-intake' && proxyRunning}
                   <span class="pill-live" class:paused={proxyPaused}>
                     {proxyPaused ? $t('common.sidebar.pausedBadge') : $t('common.sidebar.liveBadge')}
                   </span>
-                {:else if page.id === 'recon' && reconRunning}
+                {:else if page.id === 'stage-intake' && reconRunning}
                   <span class="pill-live">{$t('common.sidebar.reconBadge')}</span>
-                {:else if page.id === 'frida' && fridaRunning}
-                  <span class="pill-live">{$t('common.sidebar.hookBadge')}</span>
-                {:else if page.id === 're-emulate' && reJobRunning}
-                  <span class="pill-live">{$t('common.sidebar.reJobBadge')}</span>
-                {:else if page.id === 'gateway' && gatewayRunning}
-                  <span class="pill-live">{$t('common.sidebar.gwBadge')}</span>
-                {:else if page.id === 'flows' && flowCount > 0}
-                  <span class="pill-count mono tabular-nums">{formatCount(flowCount)}</span>
-                {:else if page.id === 'rules' && pendingBreakpoints > 0}
+                {:else if page.id === 'stage-traffic' && pendingBreakpoints > 0}
                   <span class="pill-warn mono tabular-nums">{pendingBreakpoints}</span>
-                {:else if page.id === 'rules' && activeRuleCount > 0}
-                  <span class="pill-count mono tabular-nums">{activeRuleCount}</span>
+                {:else if page.id === 'stage-traffic' && flowCount > 0}
+                  <span class="pill-count mono tabular-nums">{formatCount(flowCount)}</span>
+                {:else if page.id === 'stage-reverse' && fridaRunning}
+                  <span class="pill-live">{$t('common.sidebar.hookBadge')}</span>
+                {:else if page.id === 'stage-emulate' && reJobRunning}
+                  <span class="pill-live">{$t('common.sidebar.reJobBadge')}</span>
+                {:else if page.id === 'stage-gateway' && gatewayRunning}
+                  <span class="pill-live">{$t('common.sidebar.gwBadge')}</span>
                 {/if}
               </span>
             {/if}
@@ -741,26 +806,89 @@
 
     <!-- Active Workspace Viewport -->
     <main class="workspace">
-      {#if $currentPage === 'capture'}
-        <Capture />
-      {:else if $currentPage === 'flows'}
-        <Flows />
-      {:else if $currentPage === 'rules'}
-        <Rules />
-      {:else if $currentPage === 'plugins'}
-        <Plugins />
-      {:else if $currentPage === 'notebook'}
-        <Notebook />
-      {:else if $currentPage === 'recon'}
-        <Recon />
-      {:else if $currentPage === 'trace'}
-        <DeepTrace />
-      {:else if $currentPage === 'frida'}
-        <Frida />
-      {:else if isRESection($currentPage)}
-        <RELab section={$currentPage} />
-      {:else if $currentPage === 'gateway'}
-        <Gateway />
+      {#if $currentPage === 'pipeline'}
+        <PipelineHub />
+      {:else if $currentPage === 'stage-intake'}
+        <StageShell
+          stageNumber="01"
+          stageTitle={$t('common.nav.stages.stage1Short')}
+          tabs={stage1Tabs}
+          activeTab={activeStage1Tab}
+          nextStageId="stage-traffic"
+          nextStageLabel={$t('common.nav.stages.nextToTraffic')}
+          onSelectTab={(id) => setStageSubTab('stage-intake', id)}
+        >
+          {#if activeStage1Tab === 'recon'}
+            <Recon />
+          {:else}
+            <Capture />
+          {/if}
+        </StageShell>
+      {:else if $currentPage === 'stage-traffic'}
+        <StageShell
+          stageNumber="02"
+          stageTitle={$t('common.nav.stages.stage2Short')}
+          tabs={stage2Tabs}
+          activeTab={activeStage2Tab}
+          nextStageId="stage-reverse"
+          nextStageLabel={$t('common.nav.stages.nextToReverse')}
+          onSelectTab={(id) => setStageSubTab('stage-traffic', id)}
+        >
+          {#if activeStage2Tab === 'rules'}
+            <Rules />
+          {:else if activeStage2Tab === 'plugins'}
+            <Plugins />
+          {:else}
+            <Flows />
+          {/if}
+        </StageShell>
+      {:else if $currentPage === 'stage-reverse'}
+        <StageShell
+          stageNumber="03"
+          stageTitle={$t('common.nav.stages.stage3Short')}
+          tabs={stage3Tabs}
+          activeTab={activeStage3Tab}
+          nextStageId="stage-emulate"
+          nextStageLabel={$t('common.nav.stages.nextToEmulate')}
+          onSelectTab={(id) => setStageSubTab('stage-reverse', id)}
+        >
+          {#if activeStage3Tab === 're-static'}
+            <RELab section="re-static" />
+          {:else if activeStage3Tab === 'frida'}
+            <Frida />
+          {:else if activeStage3Tab === 're-defense'}
+            <RELab section="re-defense" />
+          {:else}
+            <DeepTrace />
+          {/if}
+        </StageShell>
+      {:else if $currentPage === 'stage-emulate'}
+        <StageShell
+          stageNumber="04"
+          stageTitle={$t('common.nav.stages.stage4Short')}
+          tabs={stage4Tabs}
+          activeTab={activeStage4Tab}
+          nextStageId="stage-gateway"
+          nextStageLabel={$t('common.nav.stages.nextToGateway')}
+          onSelectTab={(id) => setStageSubTab('stage-emulate', id)}
+        >
+          {#if activeStage4Tab === 're-crypto'}
+            <RELab section="re-crypto" />
+          {:else}
+            <RELab section="re-emulate" />
+          {/if}
+        </StageShell>
+      {:else if $currentPage === 'stage-gateway'}
+        <StageShell
+          stageNumber="05"
+          stageTitle={$t('common.nav.stages.stage5Short')}
+          tabs={stage5Tabs}
+          activeTab="gateway"
+          nextStageId="pipeline"
+          nextStageLabel={$t('common.nav.stages.backToHub')}
+        >
+          <Gateway />
+        </StageShell>
       {:else if $currentPage === 'terminal'}
         <Terminal />
       {:else if $currentPage === 'settings'}

@@ -325,6 +325,9 @@ var catalogs = map[Locale]map[string]string{
 		"cli.notes.pin.title":        "Pinned Evidence Artifact",
 		"cli.notes.search.title":     "RE Notebook Search",
 		"cli.notes.export.title":     "RE Case Markdown Report",
+		"cli.pipeline.run.title":     "APK Auto-Intake Pipeline",
+		"cli.pipeline.status.title":  "RE Pipeline Status",
+		"cli.pipeline.parity.title":  "Signature Parity Verification",
 	},
 
 	ZH: {
@@ -651,5 +654,8 @@ var catalogs = map[Locale]map[string]string{
 		"cli.notes.pin.title":        "已钉入关键证据",
 		"cli.notes.search.title":     "逆向笔记本检索",
 		"cli.notes.export.title":     "逆向案例 Markdown 报告",
+		"cli.pipeline.run.title":     "APK 自动初筛流水线",
+		"cli.pipeline.status.title":  "逆向流水线状态",
+		"cli.pipeline.parity.title":  "签名一致性校验",
 	},
 }

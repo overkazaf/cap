@@ -147,6 +147,7 @@
 | 签名算法推理 | ✗ | ✗ | ✗ | **✓ MD5/SHA/HMAC** |
 | 站点探测与 Nmap 端口扫描 | ✗ | ✗ | ✗ | **✓ DNS/WHOIS/TLS/指纹/子域名/Nmap + 原生 TCP** |
 | 逆向笔记本与 APK 六步逆向引导 | ✗ | ✗ | ✗ | **✓ APK 快速体检 / 关键证据板 / `⌘J` 抽屉 / 脱敏 MD 报告** |
+| 六阶段逆向与服务还原流水线 | ✗ | ✗ | ✗ | **✓ 一键 APK 自动初筛 / 5 阶段可视化 DAG / 签名一致性校验 / 仿真一键晋升网关** |
 | 多模型 AI 诊断与自动自愈闭环 | ✗ | ✗ | ✗ | **✓ OpenAI/Claude/Gemini/Ollama + 隐私脱敏 + Diff + ≤5 轮自愈** |
 | 静态分析与 DeepTrace | ✗ | ✗ | ✗ | **✓ 8 阶段实时 jadx / DEX / 调用图** |
 | Frida 工作室与实时 Hook | ✗ | ✗ | ✗ | **✓ 服务端一键部署 / 在线热重载 / 追踪生成 Hook** |
@@ -797,6 +798,20 @@ ANDROID_HOME=~/Library/Android/sdk ./android-companion/build.sh
 | `cap notes pin [label] [value] [--case id] [--kind k] [--module m] [--note txt] [--json]` | 钉入结构化关键证据（`address`/`symbol`/`api`/`key`/`secret`/`hook`/`ioc`） |
 | `cap notes search [query] [--case id] [--category c] [--module m] [--json]` | 在当前或指定案例中检索笔记与关键证据 |
 | `cap notes export [--case id] [--redact] [--out path] [--json]` | 导出案例 Markdown 调查报告（支持敏感凭证与本机路径自动脱敏） |
+| `cap pipeline run <apk> [--case id] [--skip-jadx] [--skip-r2] [--json]` | 一键执行 6 步 APK 自动初筛（Manifest、TLS 证书/Pinning、脱壳/VMP 审计、JADX↔JNI、r2 导出符号并自动沉淀案例证据） |
+| `cap pipeline status [--case id] [--json]` | 查看 5 阶段流水线 DAG 状态、起手模式（`apk-only` / `live-device`）与智能下一步建议 |
+| `cap pipeline parity --expected <sig> --actual <sig> [--case id] [--field name] [--case-insensitive] [--json]` | 对照抓包真值或已注册网关签名器进行逐字节签名一致性校验 |
+
+### 案例驱动的六阶段流水线架构
+
+`cap gui` 将全部 15 个逆向与服务化工具收束为**六阶段侧边栏流水线**（`⌘1–⌘6` 阶段直达，且 `⌘K` 命令面板保留全部 15 个子工具一键跳转）：
+
+1. **流水线总控（`⌘1`）** — 5 阶段可视化 DAG（支持「纯 APK 静态起手」与「真机全链路」双模式切换）、**一键 APK 自动初筛**、双语智能执行建议、内嵌**案例向导与笔记**、**签名一致性校验器**以及 **阶段 04 → 05 一键晋升网关签名器**。
+2. **阶段 01 · 侦察与准备（`⌘2`）** — 抓包控制中心与站点探测。
+3. **阶段 02 · 流量与协议（`⌘3`）** — 请求流检查器（内置一键**签名校验**跳转）、拦截规则与分析插件。
+4. **阶段 03 · 源码与动态（`⌘4`）** — DeepTrace 调用链、静态分析（`r2`/JADX/iOS）、Frida 动态工作室与加固/TLS 对抗。
+5. **阶段 04 · 仿真与算法（`⌘5`）** — Unidbg/Qiling/angr 算法仿真（内置一键**晋升为网关签名器**按钮）、ExecTrace 污点分析与算法实验室/白盒 DFA。
+6. **阶段 05 · 服务还原（`⌘6`）** — Open API 服务化网关、代理/设备/账号池与托管签名器。
 
 **全局参数**：`--lang en|zh`（默认按 `CAP_LANG` > `LC_ALL` > `LC_MESSAGES` > `LANG` 自动识别）。
 
@@ -808,16 +823,16 @@ ANDROID_HOME=~/Library/Android/sdk ./android-companion/build.sh
 android-companion/      纯 Android SDK 守护伴侣 APK 源码与离线构建脚本 build.sh
 cmd/cap/                主入口与内嵌的 frontend/dist 前端构建产物
 frontend/
-├── src/App.svelte      桌面工作台外壳（折叠导航栏、顶栏、底栏、⌘K 命令面板、⌘J 快速笔记抽屉）
-├── src/components/     Icon、Badge、Button、SplitPane、CommandPalette、ToastHost、Kbd、EmptyState、AIHealDrawer、AISettingsPanel、NoteDrawer
-├── src/lib/            tokens.css、theme.js（4 套主题）、i18n.js、{frida,reLab,gateway,recon,ai,notebook}State.js、locales/{common,core,frida,reLab,gateway,recon,ai,notebook,tools}.js
-└── src/pages/          Capture、Flows、Rules、Notebook、Recon、DeepTrace、Frida、RELab、Plugins、Gateway、Terminal、Settings
+├── src/App.svelte      桌面工作台外壳（6 阶段流水线导航栏、顶栏、底栏、⌘K 命令面板、⌘J 快速笔记抽屉）
+├── src/components/     Icon、Badge、Button、SplitPane、StageShell、CommandPalette、ToastHost、Kbd、EmptyState、AIHealDrawer、AISettingsPanel、NoteDrawer
+├── src/lib/            tokens.css、theme.js（4 套主题）、i18n.js、{pipeline,frida,reLab,gateway,recon,ai,notebook}State.js、locales/{common,core,pipeline,frida,reLab,gateway,recon,ai,notebook,tools}.js
+└── src/pages/          PipelineHub、Capture、Flows、Rules、Notebook、Recon、DeepTrace、Frida、RELab、Plugins、Gateway、Terminal、Settings
 internal/
 ├── ai/                 多模型 AI 客户端（OpenAI/Claude/Gemini/Ollama）、0600 密钥存储、隐私脱敏、校验器、LCS Diff 与有界自愈循环
 ├── android/            ADB 工具、三策略证书安装/校验、companion.go、bin/cap-companion.apk
 ├── buildinfo/          版本构建信息注入
 ├── capture/            WebSocket 帧解析、SSE 流解析（实验性）
-├── cli/                Cobra 命令集（start、tui、gui、flows、export、android、frida、unpin、notes、re、repro、crypto、tls、deobf、exectrace、gateway、recon、ai）
+├── cli/                Cobra 命令集（start、tui、gui、flows、export、android、frida、unpin、pipeline、notes、re、repro、crypto、tls、deobf、exectrace、gateway、recon、ai）
 ├── compare/            并排流量对比与结构化 Diff
 ├── config/             共享默认路径配置（~/.cap）
 ├── context/            jadx 扫描器、Retrofit/OkHttp 解析与 URL 源码映射
@@ -831,6 +846,7 @@ internal/
 ├── i18n/               零依赖 TUI / CLI 中英双语本地化词库
 ├── importer/           HAR 与 Charles XML 导入
 ├── notes/              纯 Go 逆向案例与笔记本引擎、二进制 AXML APK 快速体检、原子 JSON 存储与自动脱敏 Markdown 报告导出
+├── pipeline/           案例驱动 5 阶段逆向编排引擎：6 步 APK 自动初筛、签名一致性校验器与网关签名器一键晋升
 ├── plugin/             内置分析器插件引擎（实验性）
 ├── proto/              无 Schema Protobuf 二进制解码器
 ├── proxy/              goproxy MITM 核心、ECDSA CA 生成与流式抓包

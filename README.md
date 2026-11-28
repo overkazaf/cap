@@ -156,6 +156,7 @@ Most HTTP proxies (Burp Suite, mitmproxy, HTTP Toolkit) are designed for web sec
 | Sign algorithm inference | ✗ | ✗ | ✗ | **✓ MD5/SHA/HMAC** |
 | Site Recon & Nmap Port Scanner | ✗ | ✗ | ✗ | **✓ DNS/WHOIS/TLS/Tech/Subdomains/Nmap + Native TCP** |
 | RE Notebook & 6-Step APK Guided Workflow | ✗ | ✗ | ✗ | **✓ APK Quick Scan / Evidence Board / `⌘J` Drawer / Redacted MD Export** |
+| 6-Stage RE & Service-Reconstruction Pipeline | ✗ | ✗ | ✗ | **✓ 1-Click APK Auto-Intake / Visual 5-Stage DAG / Signature Parity / 1-Click Signer Promote** |
 | Multi-Model AI Auto-Heal Loop | ✗ | ✗ | ✗ | **✓ OpenAI/Claude/Gemini/Ollama + Secret Redaction + Diff + ≤5x Loop** |
 | Static analysis & DeepTrace | ✗ | ✗ | ✗ | **✓ 8-stage live jadx / DEX / Call Graph** |
 | Frida Studio & live hooking | ✗ | ✗ | ✗ | **✓ Server deploy / live hot-reload / Trace→Hook** |
@@ -808,6 +809,20 @@ ANDROID_HOME=~/Library/Android/sdk ./android-companion/build.sh
 | `cap notes pin [label] [value] [--case id] [--kind k] [--module m] [--note txt] [--json]` | Pin a structured key evidence artifact (`address`/`symbol`/`api`/`key`/`secret`/`hook`/`ioc`) |
 | `cap notes search [query] [--case id] [--category c] [--module m] [--json]` | Search notes and key artifacts in the active or specified case |
 | `cap notes export [--case id] [--redact] [--out path] [--json]` | Export a case investigation report as Markdown (with optional secret & path redaction) |
+| `cap pipeline run <apk> [--case id] [--skip-jadx] [--skip-r2] [--json]` | Run 1-click 6-step APK auto-intake (manifest, TLS pinning, deobf/VMP, JADX↔JNI, r2 exports & auto-recorded case evidence) |
+| `cap pipeline status [--case id] [--json]` | Show 5-stage visual pipeline DAG progress, entry mode (`apk-only` / `live-device`) & prioritized next-step recommendations |
+| `cap pipeline parity --expected <sig> --actual <sig> [--case id] [--field name] [--case-insensitive] [--json]` | Verify byte-for-byte signature parity against ground-truth traffic or a registered Gateway signer |
+
+### Case-Driven 6-Stage Pipeline Architecture
+
+`cap gui` organizes all 15 reverse-engineering tools into a **6-stage case-driven sidebar** (`⌘1–⌘6`, plus `⌘K` direct 1-keystroke jump to any sub-tool):
+
+1. **Pipeline Hub (`⌘1`)** — Visual 5-stage DAG (`apk-only` static fast-path vs `live-device` full path), **1-Click APK Auto-Intake**, bilingual actionable recommendations, embedded **Case Guide & Notes**, **Signature Parity Verifier**, and **Stage 4 → 5 Promote-to-Gateway-Signer**.
+2. **Stage 01 · Intake & Recon (`⌘2`)** — Capture Control & Site Recon.
+3. **Stage 02 · Traffic & Protocol (`⌘3`)** — Flows Inspector (with 1-click **Parity Check** handoff), Intercept Rules & Analyzer Plugins.
+4. **Stage 03 · Static & Dynamic RE (`⌘4`)** — DeepTrace, Static RE (`r2`/JADX/iOS), Frida Studio & Deobf/TLS.
+5. **Stage 04 · Emulate & Crypto (`⌘5`)** — Unidbg/Qiling/angr Emulation (with 1-click **Promote to Gateway Signer** handoff), ExecTrace & CryptoLab/White-Box DFA.
+6. **Stage 05 · Service Reconstruction (`⌘6`)** — Open API HTTP Gateway, Proxy/Device/Account pools & managed signers.
 
 **Global Flag**: `--lang en|zh` (auto-detected from `CAP_LANG` > `LC_ALL` > `LC_MESSAGES` > `LANG`).
 
@@ -819,16 +834,16 @@ ANDROID_HOME=~/Library/Android/sdk ./android-companion/build.sh
 android-companion/      Pure-SDK Android Companion Guard APK source & offline build.sh
 cmd/cap/                Main entrypoint & embedded frontend/dist assets
 frontend/
-├── src/App.svelte      Workbench shell (collapsible nav rail, topbar, status bar, ⌘K, ⌘J)
-├── src/components/     Icon, Badge, Button, SplitPane, CommandPalette, ToastHost, Kbd, EmptyState, AIHealDrawer, AISettingsPanel, NoteDrawer
-├── src/lib/            tokens.css, theme.js (4 themes), i18n.js, {frida,reLab,gateway,recon,ai,notebook}State.js, locales/{common,core,frida,reLab,gateway,recon,ai,notebook,tools}.js
-└── src/pages/          Capture, Flows, Rules, Notebook, Recon, DeepTrace, Frida, RELab, Plugins, Gateway, Terminal, Settings
+├── src/App.svelte      Workbench shell (6-stage pipeline nav rail, topbar, status bar, ⌘K, ⌘J)
+├── src/components/     Icon, Badge, Button, SplitPane, StageShell, CommandPalette, ToastHost, Kbd, EmptyState, AIHealDrawer, AISettingsPanel, NoteDrawer
+├── src/lib/            tokens.css, theme.js (4 themes), i18n.js, {pipeline,frida,reLab,gateway,recon,ai,notebook}State.js, locales/{common,core,pipeline,frida,reLab,gateway,recon,ai,notebook,tools}.js
+└── src/pages/          PipelineHub, Capture, Flows, Rules, Notebook, Recon, DeepTrace, Frida, RELab, Plugins, Gateway, Terminal, Settings
 internal/
 ├── ai/                 Multi-model AI clients (OpenAI/Claude/Gemini/Ollama), 0600 store, secret redaction, validator, LCS diff & bounded auto-heal loop
 ├── android/            ADB helpers, 3-strategy cert install/verify, companion.go, bin/cap-companion.apk
 ├── buildinfo/          Version injection metadata
 ├── capture/            WebSocket frame parser, SSE stream parser (experimental)
-├── cli/                Cobra commands (start, tui, gui, flows, export, android, frida, unpin, notes, re, repro, crypto, tls, deobf, exectrace, gateway, recon, ai)
+├── cli/                Cobra commands (start, tui, gui, flows, export, android, frida, unpin, pipeline, notes, re, repro, crypto, tls, deobf, exectrace, gateway, recon, ai)
 ├── compare/            Side-by-side flow comparison with structured diff
 ├── config/             Shared path defaults (~/.cap)
 ├── context/            jadx scanner, Retrofit/OkHttp parser, URL-to-source mapper
@@ -842,6 +857,7 @@ internal/
 ├── i18n/               Zero-dependency EN / zh-CN localization catalog for TUI & CLI
 ├── importer/           HAR and Charles proxy XML import
 ├── notes/              Pure-Go RE Case/Notebook engine, binary AXML APK quick inspection, atomic JSON store & redacted Markdown report exporter
+├── pipeline/           Case-driven 5-stage RE orchestration engine: 6-step APK auto-intake, Signature Parity Verifier & Gateway Signer Promoter
 ├── plugin/             Built-in analyzer plugin engine (experimental)
 ├── proto/              Schema-less protobuf wire format decoder
 ├── proxy/              goproxy MITM core, ECDSA CA cert gen, stream capture

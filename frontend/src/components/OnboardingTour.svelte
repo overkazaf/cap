@@ -28,6 +28,7 @@
   let targetRect = null
   let cardEl = null
   let cardStyle = ''
+  let cardPositioned = false
   let centeredFallback = false
 
   let locateGen = 0
@@ -48,6 +49,7 @@
     cleanupTracking()
     targetEl = null
     targetRect = null
+    cardPositioned = false
     centeredFallback = false
   }
 
@@ -118,6 +120,7 @@
       const left = Math.max(VIEWPORT_MARGIN, Math.round((vw - cardW) / 2))
       const top = Math.max(VIEWPORT_MARGIN, Math.round((vh - cardH) / 2))
       cardStyle = `left:${left}px;top:${top}px;width:${cardW}px;`
+      cardPositioned = true
       return
     }
 
@@ -165,6 +168,7 @@
     left = Math.max(VIEWPORT_MARGIN, Math.min(vw - cardW - VIEWPORT_MARGIN, Math.round(left)))
     top = Math.max(VIEWPORT_MARGIN, Math.min(vh - cardH - VIEWPORT_MARGIN, Math.round(top)))
     cardStyle = `left:${left}px;top:${top}px;width:${cardW}px;`
+    cardPositioned = true
   }
 
   function scheduleMeasure() {
@@ -185,7 +189,15 @@
     clearAsyncLocators()
     targetEl = null
     targetRect = null
+    cardPositioned = false
     centeredFallback = false
+
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+    const initW = Math.min(376, vw - VIEWPORT_MARGIN * 2)
+    const initLeft = Math.max(VIEWPORT_MARGIN, Math.round((vw - initW) / 2))
+    const initTop = Math.max(VIEWPORT_MARGIN, Math.round((vh - 310) / 2))
+    cardStyle = `left:${initLeft}px;top:${initTop}px;width:${initW}px;`
 
     navigateForStep(step)
     attachWindowListeners()
@@ -276,6 +288,7 @@
     <section
       bind:this={cardEl}
       class="tour-card"
+      class:measuring={!cardPositioned}
       style={cardStyle}
       role="dialog"
       aria-modal="false"
@@ -429,6 +442,7 @@
 
   .tour-card {
     position: fixed;
+    width: min(376px, calc(100vw - 24px));
     pointer-events: auto;
     background: var(--bg-elevated);
     border: 1px solid var(--accent-border);
@@ -438,6 +452,11 @@
     display: flex;
     flex-direction: column;
     transition: left var(--transition-base), top var(--transition-base);
+  }
+
+  .tour-card.measuring {
+    visibility: hidden;
+    pointer-events: none;
   }
 
   .card-accent-line {

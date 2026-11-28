@@ -263,7 +263,10 @@ const CHECKLIST_CATALOG = {
     targetPage: 'pipeline',
     targetSubTab: '',
     hubTab: 'overview',
-    detect: (ctx) => Boolean(ctx?.snapshot?.last_intake?.success),
+    detect: (ctx) => {
+      const intake = ctx?.snapshot?.last_intake
+      return Boolean(intake && !intake.error && (intake.run_id || intake.completed_at || intake.success))
+    },
   },
   'proxy-running': {
     id: 'proxy-running',
@@ -597,10 +600,10 @@ export async function launchDemoSandbox({ reset = false, startTourNow = true } =
       })
     }
 
-    if (!startTourNow) {
-      pipelineHubTab.set('overview')
-      navigate('pipeline', { hubTab: 'overview' })
-    }
+    // Unconditionally restore Pipeline Hub overview after prefill calls so
+    // the Parity tab never flashes or sticks when launching the demo tour.
+    pipelineHubTab.set('overview')
+    navigate('pipeline', { hubTab: 'overview' })
 
     selectScenario('demo', { startTourNow })
     toast.success(translate('onboarding.toast.demoReady'))

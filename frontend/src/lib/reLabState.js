@@ -243,6 +243,7 @@ export function openRELab({
   cryptoMode = '',
   binaryPath = '',
   apkPath = '',
+  packageName = '',
   engine = '',
   generatedHarness = null,
   scanPath = '',
@@ -276,14 +277,26 @@ export function openRELab({
   if (binaryPath) {
     reLabState.binaryPath = binaryPath
     reLabState.projBinaryPath = binaryPath
-    if (!reLabState.genSoPath) reLabState.genSoPath = binaryPath
-    if (!reLabState.jadxSoPath) reLabState.jadxSoPath = binaryPath
+    reLabState.genSoPath = binaryPath
+    reLabState.jadxSoPath = binaryPath
+    reLabState.stealthOpts = { ...(reLabState.stealthOpts || {}), target_so: binaryPath }
+    reLabState.dfaScriptCfg = { ...(reLabState.dfaScriptCfg || {}), binary_path: binaryPath }
   }
   if (apkPath) {
     reLabState.projAPKPath = apkPath
-    if (!reLabState.genApkPath) reLabState.genApkPath = apkPath
-    if (!reLabState.jadxApkPath) reLabState.jadxApkPath = apkPath
-    if (!reLabState.tlsApkPath) reLabState.tlsApkPath = apkPath
+    reLabState.genApkPath = apkPath
+    reLabState.jadxApkPath = apkPath
+    reLabState.tlsApkPath = apkPath
+    reLabState.dfaScriptCfg = { ...(reLabState.dfaScriptCfg || {}), apk_path: apkPath }
+  }
+  if (packageName) {
+    reLabState.genTargetPkg = packageName
+    reLabState.autoStubPkg = packageName
+    reLabState.stealthOpts = { ...(reLabState.stealthOpts || {}), target_package: packageName }
+    reLabState.tlsFlutterOpts = { ...(reLabState.tlsFlutterOpts || {}), package_name: packageName }
+    reLabState.tlsCronetOpts = { ...(reLabState.tlsCronetOpts || {}), package_name: packageName }
+    reLabState.tlsMtlsObsOpts = { ...(reLabState.tlsMtlsObsOpts || {}), package_name: packageName }
+    reLabState.dfaScriptCfg = { ...(reLabState.dfaScriptCfg || {}), package_name: packageName }
   }
   if (engine) {
     reLabState.projEngine = engine
@@ -328,6 +341,7 @@ export function openRELab({
     cryptoMode: validCryptoModes.includes(cryptoMode) ? cryptoMode : '',
     binaryPath,
     apkPath,
+    packageName,
     engine,
     generatedHarness,
     scanPath,

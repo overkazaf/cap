@@ -4,6 +4,7 @@
   import { t, translate } from '../lib/i18n.js'
   import { reconState as S, reconHandoff } from '../lib/reconState.js'
   import { openAIHealModal } from '../lib/aiState.js'
+  import { openNoteDrawer } from '../lib/notebookState.js'
   import { toast } from '../lib/toast.js'
   import {
     copyToClipboard,
@@ -21,6 +22,54 @@
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
+
+  function pinDomainToNotes() {
+    if (!domainReport) return
+    const ips = [...(domainReport.ipv4 || []), ...(domainReport.ipv6 || [])].slice(0, 6).join(', ')
+    const infra = [...(domainReport.cdn_providers || []), ...(domainReport.waf_hints || [])].join(', ')
+    openNoteDrawer({
+      tab: 'artifact',
+      kind: 'ioc',
+      label: `Domain: ${domainReport.target}`,
+      value: domainReport.target,
+      module: 'recon',
+      note: [ips ? `IPs: ${ips}` : '', infra ? `CDN/WAF: ${infra}` : '', domainReport.root_domain ? `Root: ${domainReport.root_domain}` : ''].filter(Boolean).join(' · '),
+      pinned: true,
+    })
+  }
+
+  function pinSiteToNotes() {
+    if (!siteProfile) return
+    const url = siteProfile.final_url || siteProfile.target_url || ''
+    const techs = (siteProfile.technologies || []).slice(0, 6).map((x) => x.name).filter(Boolean).join(', ')
+    openNoteDrawer({
+      tab: 'artifact',
+      kind: 'api',
+      label: `Site: ${siteProfile.title || url}`.slice(0, 80),
+      value: url,
+      module: 'recon',
+      note: [`HTTP ${siteProfile.status_code || '-'}`, techs ? `Stack: ${techs}` : ''].filter(Boolean).join(' · '),
+      pinned: true,
+    })
+  }
+
+  function pinPortsToNotes() {
+    if (!portScanResult) return
+    const openPorts = (portScanResult.ports || [])
+      .filter((p) => p.state === 'open')
+      .slice(0, 12)
+      .map((p) => `${p.port}/${p.protocol || 'tcp'}${p.service ? `(${p.service})` : ''}`)
+      .join(', ')
+    openNoteDrawer({
+      tab: 'artifact',
+      kind: 'ioc',
+      label: `Open Ports: ${portScanResult.target}`,
+      value: openPorts || `${portScanResult.open_count || 0} open on ${portScanResult.target}`,
+      module: 'recon',
+      note: `Target: ${portScanResult.target} · Scanned: ${portScanResult.total_scanned ?? 0} · Engine: ${portScanResult.engine || 'native'}`,
+      pinned: true,
+    })
+  }
 
   const HTTP_PORTS = new Set([
     80, 81, 443, 591, 3000, 4000, 5000, 5173, 8000, 8008,
@@ -2059,6 +2108,14 @@
                   {$t('recon.common.pivotPorts')}
                 </Button>
                 <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="bookmark"
+                  on:click={pinDomainToNotes}
+                >
+                  {$t('recon.common.pinToNotes')}
+                </Button>
+                <Button
                   variant="ghost"
                   size="xs"
                   icon="copy"
@@ -2570,6 +2627,14 @@
                   on:click={() => pivotToPorts(siteProfile.final_url || siteProfile.target_url, false)}
                 >
                   {$t('recon.common.pivotPorts')}
+                </Button>
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="bookmark"
+                  on:click={pinSiteToNotes}
+                >
+                  {$t('recon.common.pinToNotes')}
                 </Button>
                 <Button
                   variant="ghost"
@@ -3475,6 +3540,14 @@
               </div>
 
               <div class="card-actions">
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="bookmark"
+                  on:click={pinPortsToNotes}
+                >
+                  {$t('recon.common.pinToNotes')}
+                </Button>
                 <Button
                   variant="ghost"
                   size="xs"

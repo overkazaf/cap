@@ -17,6 +17,7 @@ import (
 	"github.com/overkazaf/cap/internal/exectrace"
 	"github.com/overkazaf/cap/internal/frida"
 	"github.com/overkazaf/cap/internal/gateway"
+	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/plugin"
 	"github.com/overkazaf/cap/internal/proxy"
 	"github.com/overkazaf/cap/internal/recon"
@@ -38,6 +39,7 @@ import (
 //   - gateway_gui.go: Open API Gateway, Proxy Pool, Device Pool, Signers
 //   - recon_gui.go: Site Recon, Domain/TLS/Subdomain/Port scanning, history
 //   - ai_gui.go: Multi-model AI provider config, diagnosis, self-healing loop
+//   - notes_gui.go: RE Notebook cases, 6-step APK guide, artifacts, notes & Markdown export
 type App struct {
 	ctx         context.Context
 	store       store.Store
@@ -88,6 +90,7 @@ type App struct {
 	gatewayMgr   *gateway.Manager
 	reconMgr     *recon.Manager
 	aiMgr        *ai.Manager
+	notesMgr     *notes.Manager
 
 	aiHealOpMu   sync.Mutex
 	aiHealMu     sync.Mutex
@@ -107,6 +110,7 @@ func NewApp(st store.Store) *App {
 	gatewayMgr, _ := gateway.NewManager(capDir)
 	reconMgr, _ := recon.NewManager(capDir)
 	aiMgr, _ := ai.NewManager(capDir)
+	notesMgr, _ := notes.NewManager(filepath.Join(capDir, "notes"))
 	settingsFile := filepath.Join(capDir, "settings.json")
 	settings := loadSettings(settingsFile)
 	pCtx, pCancel := context.WithCancel(context.Background())
@@ -176,6 +180,7 @@ func NewApp(st store.Store) *App {
 		gatewayMgr:       gatewayMgr,
 		reconMgr:         reconMgr,
 		aiMgr:            aiMgr,
+		notesMgr:         notesMgr,
 	}
 }
 

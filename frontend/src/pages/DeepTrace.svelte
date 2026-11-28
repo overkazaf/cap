@@ -10,6 +10,7 @@
   import { toast } from '../lib/toast.js'
   import { openFridaStudio } from '../lib/fridaState.js'
   import { openRELab } from '../lib/reLabState.js'
+  import { activeRECase, openNoteDrawer } from '../lib/notebookState.js'
   import { copyToClipboard, formatBytes, formatDuration } from '../lib/format.js'
 
   const api = () => window?.go?.wailsgui?.App
@@ -955,6 +956,41 @@
       (n.strings || []).some((s) => s.toLowerCase().includes(q))
   )
 
+  function applyActiveCaseAPK() {
+    const c = $activeRECase
+    if (!c?.target_apk) return
+    apkPath = c.target_apk
+    showLocalApk = true
+    if (c.package_name && !packageName.trim()) {
+      packageName = c.package_name
+    }
+    toast.info(translate('tools.deepTrace.activeCaseApkApplied', { name: c.name || c.package_name || 'Case' }))
+  }
+
+  function pinTraceResultToNotes() {
+    if (!result) return
+    const pkg = result.package || packageName || 'target'
+    const flowTitle = selectedFlow ? `${selectedFlow.method} ${selectedFlow.host}${selectedFlow.path}` : (result.flow_id || '')
+    const highlights = (report?.highlights || []).slice(0, 6).map((h) => `- ${h}`)
+    const nativeLibs = (result.native_trace || []).slice(0, 6).map((n) => n.so_name || n.library || n.symbol).filter(Boolean)
+    const lines = [
+      flowTitle ? `Flow: \`${flowTitle}\`` : '',
+      `Package: \`${pkg}\` · Confidence: **${report?.confidence || 'low'}** (${confidenceScore}/100)`,
+      report?.executive_summary ? `\n${report.executive_summary}` : '',
+      highlights.length ? `\n### Highlights\n${highlights.join('\n')}` : '',
+      nativeLibs.length ? `\nNative refs: ${nativeLibs.map((x) => `\`${x}\``).join(', ')}` : '',
+    ].filter(Boolean)
+    openNoteDrawer({
+      tab: 'note',
+      category: 'finding',
+      module: 'trace',
+      title: `DeepTrace: ${pkg}${selectedFlow?.path ? ` (${selectedFlow.path})` : ''}`.slice(0, 90),
+      tags: ['deeptrace', ...(nativeLibs.length ? ['jni'] : [])],
+      content: lines.join('\n'),
+      pinned: true,
+    })
+  }
+
   // Inspector upstream/downstream links for selected graph node
   $: graphNodesById = new Map((report?.graph?.nodes || []).map((n) => [n.id, n]))
   $: selectedNodeCallers =
@@ -1205,6 +1241,18 @@
             </button>
           {/if}
         </div>
+      {/if}
+
+      {#if $activeRECase?.target_apk && !tracing}
+        <Button
+          variant="subtle"
+          size="xs"
+          icon="bookmark"
+          title={$t('tools.deepTrace.useActiveCaseApkTitle', { name: $activeRECase.name || $activeRECase.package_name || '' })}
+          on:click={applyActiveCaseAPK}
+        >
+          {$t('tools.deepTrace.useActiveCaseApkBtn')}
+        </Button>
       {/if}
 
       <div class="options-spacer"></div>
@@ -1504,6 +1552,9 @@
                     </Button>
                     <Button variant="secondary" size="xs" icon="shield" on:click={() => scanProtectionInRELab()}>
                       {$t('tools.deepTrace.report.scanProtection')}
+                    </Button>
+                    <Button variant="subtle" size="xs" icon="bookmark" on:click={pinTraceResultToNotes}>
+                      {$t('tools.deepTrace.report.pinToNotes')}
                     </Button>
                     <Button variant="secondary" size="xs" icon="copy" on:click={copyMarkdownReport}>
                       {$t('tools.deepTrace.report.copyMarkdown')}

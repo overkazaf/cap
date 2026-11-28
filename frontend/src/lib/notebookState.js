@@ -217,6 +217,7 @@ export function launchGuideStep(step, caseObj = null, options = {}) {
       deobfView: deobfView || 'audit',
       apkPath,
       binaryPath,
+      packageName,
       scanPath: apkPath || binaryPath,
     })
     return
@@ -233,6 +234,7 @@ export function launchGuideStep(step, caseObj = null, options = {}) {
       subTab: resolvedSubTab,
       apkPath,
       binaryPath,
+      packageName,
     })
     return
   }
@@ -245,6 +247,7 @@ export function launchGuideStep(step, caseObj = null, options = {}) {
       subTab: targetSubTab === 'exectrace' ? 'exectrace' : 'emulate',
       apkPath,
       binaryPath,
+      packageName,
     })
     return
   }
@@ -254,6 +257,7 @@ export function launchGuideStep(step, caseObj = null, options = {}) {
       subTab: 'cryptolab',
       apkPath,
       binaryPath,
+      packageName,
     })
     return
   }

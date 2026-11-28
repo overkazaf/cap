@@ -8,6 +8,7 @@
   import { navigate } from '../lib/navigation.js'
   import { openGatewayPublishFlow } from '../lib/gatewayState.js'
   import { openRecon } from '../lib/reconState.js'
+  import { openNoteDrawer } from '../lib/notebookState.js'
   import { toast } from '../lib/toast.js'
   import { registerCommands } from '../lib/commandPalette.js'
 
@@ -42,6 +43,22 @@
     const host = extractFlowReconHost(flow)
     if (!host) return
     openRecon({ target: host, tab: 'domain', autoRun: true })
+  }
+
+  function pinFlowToNotes(flow) {
+    if (!flow) return
+    const signList = Array.isArray(flow.sign_params) && flow.sign_params.length > 0
+      ? ` · sign: ${flow.sign_params.join(', ')}`
+      : ''
+    openNoteDrawer({
+      tab: 'artifact',
+      kind: 'api',
+      label: `${flow.method || 'HTTP'} ${flow.path || flow.host || 'endpoint'}`.slice(0, 80),
+      value: flow.url || `${flow.host || ''}${flow.path || ''}`,
+      module: 'flows',
+      note: `Flow #${flow.id || ''} · HTTP ${flow.status || '-'}${signList}`,
+      pinned: true,
+    })
   }
 
   // Flow data & filters
@@ -2321,6 +2338,9 @@
                   <Button variant="subtle" size="xs" on:click={() => openFlowInRecon(selectedFlow)}>
                     <Icon name="radar" size={13} />
                     <span>{$t('core.flows.reconBtn')}</span>
+                  </Button>
+                  <Button variant="subtle" size="xs" icon="bookmark" on:click={() => pinFlowToNotes(selectedFlow)}>
+                    {$t('core.flows.pinNoteBtn')}
                   </Button>
                   <Button variant="ghost" size="xs" icon="code" active={activeTab === 'export'} on:click={() => switchTab('export')}>
                     {$t('core.flows.codeBtn')}

@@ -355,6 +355,7 @@ registerMessages('core', {
       codeBtn: 'Code',
       publishGatewayBtn: 'Publish to Gateway',
       reconBtn: 'Site Recon',
+      pinNoteBtn: 'Pin to Notes',
 
       replayDrawerTitle: 'Modify & Replay Request',
       closeEditorTitle: 'Close editor',
@@ -861,6 +862,7 @@ registerMessages('core', {
       codeBtn: '导出代码',
       publishGatewayBtn: '发布到网关',
       reconBtn: '站点探测',
+      pinNoteBtn: '记入笔记',
 
       replayDrawerTitle: '编辑并重放请求',
       closeEditorTitle: '关闭编辑器',

@@ -81,6 +81,7 @@ registerMessages('recon', {
       pivotPorts: 'Scan Ports',
       pivotDomain: 'Domain Intel',
       pivotTls: 'Inspect TLS',
+      pinToNotes: 'Pin to Notes',
     },
     domain: {
       emptyTitle: 'Domain & Infrastructure Intelligence',
@@ -439,6 +440,7 @@ registerMessages('recon', {
       pivotPorts: '端口扫描',
       pivotDomain: '域名分析',
       pivotTls: 'TLS 检测',
+      pinToNotes: '记入笔记',
     },
     domain: {
       emptyTitle: '域名与基础设施情报分析',

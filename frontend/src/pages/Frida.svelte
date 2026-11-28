@@ -4,6 +4,7 @@
   import { t, translate } from '../lib/i18n.js'
   import { fridaState as S, fridaHandoff } from '../lib/fridaState.js'
   import { openAIHealModal } from '../lib/aiState.js'
+  import { openNoteDrawer } from '../lib/notebookState.js'
   import { navigate } from '../lib/navigation.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard } from '../lib/format.js'
@@ -19,6 +20,20 @@
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
+
+  function pinFridaScriptToNotes() {
+    const code = String(scriptCode || '').trim()
+    const title = String(scriptName || '').trim() || 'Frida Hook Script'
+    openNoteDrawer({
+      tab: 'artifact',
+      kind: 'hook',
+      label: title,
+      value: code.length > 600 ? `${code.slice(0, 600)}\n// …` : (code || title),
+      module: 'frida',
+      note: [target ? `Target: ${target}` : '', scriptCategory ? `Category: ${scriptCategory}` : ''].filter(Boolean).join(' · '),
+      pinned: true,
+    })
+  }
 
   // Device & Server state
   let devices = []
@@ -1676,6 +1691,9 @@
                 <Badge variant="warning" size="xs">●</Badge>
               {/if}
               <div class="env-spacer"></div>
+              <Button variant="subtle" size="xs" icon="bookmark" on:click={pinFridaScriptToNotes}>
+                {$t('frida.editor.pinToNotes')}
+              </Button>
               <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(scriptCode, translate('frida.toast.copiedJs'))}>
                 {$t('frida.editor.copyJs')}
               </Button>

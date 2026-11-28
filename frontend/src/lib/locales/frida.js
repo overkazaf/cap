@@ -137,6 +137,7 @@ registerMessages('frida', {
       save: 'Save',
       forkSave: 'Save Copy',
       copyJs: 'Copy JS',
+      pinToNotes: 'Pin to Notes',
       snippetsLabel: 'Insert:',
       snippets: {
         javaPerform: 'Java.perform',
@@ -334,6 +335,7 @@ registerMessages('frida', {
       save: '保存',
       forkSave: '另存为副本',
       copyJs: '复制 JS',
+      pinToNotes: '记入笔记',
       snippetsLabel: '快捷片段：',
       snippets: {
         javaPerform: 'Java.perform',

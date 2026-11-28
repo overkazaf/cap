@@ -22,13 +22,23 @@
   import ToastHost from './components/ToastHost.svelte'
   import CommandPalette from './components/CommandPalette.svelte'
   import AIHealDrawer from './components/AIHealDrawer.svelte'
+  import NoteDrawer from './components/NoteDrawer.svelte'
   import { refreshAIConfig } from './lib/aiState.js'
+  import {
+    activeRECase,
+    refreshRECases,
+    openNoteDrawer,
+    closeNoteDrawer,
+    noteDrawerOpen,
+    RE_MODULES,
+  } from './lib/notebookState.js'
 
   import Capture from './pages/Capture.svelte'
   import Flows from './pages/Flows.svelte'
   import Terminal from './pages/Terminal.svelte'
   import Plugins from './pages/Plugins.svelte'
   import Rules from './pages/Rules.svelte'
+  import Notebook from './pages/Notebook.svelte'
   import Recon from './pages/Recon.svelte'
   import DeepTrace from './pages/DeepTrace.svelte'
   import Frida from './pages/Frida.svelte'
@@ -235,12 +245,29 @@
     }
   }
 
+  function resolveNoteModule(pageId) {
+    return RE_MODULES.includes(pageId) ? pageId : 'general'
+  }
+
+  function toggleQuickNoteDrawer() {
+    if ($noteDrawerOpen) {
+      closeNoteDrawer()
+      return
+    }
+    openNoteDrawer({ module: resolveNoteModule($currentPage) })
+  }
+
   function handleGlobalKeydown(e) {
     if (hasPrimaryMod(e)) {
       const key = e.key.toLowerCase()
       if (key === 'k') {
         e.preventDefault()
         togglePalette()
+        return
+      }
+      if (key === 'j' && !e.shiftKey && !e.altKey) {
+        e.preventDefault()
+        toggleQuickNoteDrawer()
         return
       }
       if (key === 'b') {
@@ -345,6 +372,7 @@
     await syncShellState()
     refreshDeviceCount()
     refreshAIConfig()
+    refreshRECases()
     pollTimer = setInterval(syncShellState, 2500)
   })
 
@@ -375,6 +403,16 @@
         run: () => navigate(p.id),
       }
     }),
+    {
+      id: 'notes:quick-drawer',
+      label: $t('common.palette.commands.openQuickNote'),
+      category: $t('common.palette.categories.actions'),
+      icon: 'bookmark',
+      shortcut: ['Mod', 'J'],
+      keywords: 'note notebook pin evidence case apk 笔记 案例 证据 抽屉',
+      badge: $activeRECase?.name || '',
+      run: toggleQuickNoteDrawer,
+    },
     {
       id: 'proxy:toggle',
       label: proxyRunning
@@ -611,6 +649,23 @@
       </div>
 
       <div class="topbar-right">
+        <!-- Quick Note + Active Case Pill -->
+        <button
+          class="quick-note-pill"
+          class:active={$noteDrawerOpen}
+          class:has-case={Boolean($activeRECase?.name)}
+          title={$activeRECase?.name
+            ? $t('common.topbar.quickNoteCaseTooltip', { name: $activeRECase.name, mod: MOD_LABEL })
+            : $t('common.topbar.quickNoteTooltip', { mod: MOD_LABEL })}
+          on:click={toggleQuickNoteDrawer}
+        >
+          <Icon name="bookmark" size={14} />
+          <span class="quick-note-text truncate">
+            {$activeRECase?.name || $t('common.topbar.quickNoteLabel')}
+          </span>
+          <Kbd keys={['Mod', 'J']} size="xs" />
+        </button>
+
         <!-- Live Proxy Status & Quick Controls -->
         <div
           class="proxy-pill"
@@ -694,6 +749,8 @@
         <Rules />
       {:else if $currentPage === 'plugins'}
         <Plugins />
+      {:else if $currentPage === 'notebook'}
+        <Notebook />
       {:else if $currentPage === 'recon'}
         <Recon />
       {:else if $currentPage === 'trace'}
@@ -856,6 +913,7 @@
 <ToastHost />
 <CommandPalette commands={paletteCommands} />
 <AIHealDrawer />
+<NoteDrawer />
 
 <style>
   .workbench {
@@ -1252,6 +1310,49 @@
     align-items: center;
     gap: 8px;
     flex-shrink: 0;
+  }
+
+  .quick-note-pill {
+    height: 28px;
+    max-width: 210px;
+    padding: 0 7px 0 9px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-full);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .quick-note-pill:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .quick-note-pill.has-case {
+    border-color: var(--accent-border);
+    color: var(--text-primary);
+  }
+
+  .quick-note-pill.has-case :global(.cap-icon) {
+    color: var(--accent);
+  }
+
+  .quick-note-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .quick-note-text {
+    max-width: 118px;
+    min-width: 0;
   }
 
   .proxy-pill {

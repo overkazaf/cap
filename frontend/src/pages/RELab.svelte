@@ -6,6 +6,7 @@
   import { navigate } from '../lib/navigation.js'
   import { openFridaStudio } from '../lib/fridaState.js'
   import { openAIHealModal, updateAIHealSession } from '../lib/aiState.js'
+  import { openNoteDrawer } from '../lib/notebookState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatDuration } from '../lib/format.js'
   import { hasPrimaryMod, MOD_LABEL } from '../lib/shortcuts.js'
@@ -3347,20 +3348,98 @@
     )
   }
 
+  function pinNativeFuncToNotes(fn) {
+    if (!fn) return
+    const fileLabel = binaryAnalysis?.file_name || binaryPath.split(/[\\/]/).pop() || 'native'
+    const isJni = Boolean(fn.is_jni || String(fn.name || '').startsWith('Java_') || String(fn.name || '').includes('JNI_OnLoad'))
+    openNoteDrawer({
+      tab: 'artifact',
+      kind: isJni ? 'symbol' : 'address',
+      label: fn.name || fn.addr || 'Native Function',
+      value: fn.addr ? `${fn.addr} (${fn.name || fileLabel})` : (fn.name || fileLabel),
+      module: 're-static',
+      note: `${fileLabel}${binaryAnalysis?.arch ? ` · ${binaryAnalysis.arch}` : ''}${fn.size ? ` · ${fn.size}B` : ''}`,
+      pinned: true,
+    })
+  }
+
+  function pinBinarySummaryToNotes() {
+    if (!binaryAnalysis) return
+    const jniCount = (binaryAnalysis.exports || []).filter((e) => e.is_jni || String(e.name || '').startsWith('Java_')).length
+    openNoteDrawer({
+      tab: 'artifact',
+      kind: 'symbol',
+      label: binaryAnalysis.file_name || 'Binary Analysis',
+      value: binaryAnalysis.file_path || binaryPath || binaryAnalysis.file_name || '',
+      module: 're-static',
+      note: `${binaryAnalysis.format || ''} ${binaryAnalysis.arch || ''} ${binaryAnalysis.bits || ''}-bit · ${nativeFunctions.length} funcs · ${jniCount} JNI exports · PIE:${binaryAnalysis.mitigations?.pie ? 'ON' : 'OFF'}`,
+      pinned: true,
+    })
+  }
+
+  function pinProtectionReportToNotes() {
+    if (!protectionReport) return
+    const packers = (protectionReport.packers || []).map((p) => p.name || p.label || p.id).filter(Boolean)
+    const obf = (protectionReport.obfuscation || []).map((o) => o.name || o.kind || o.id).filter(Boolean)
+    const vmp = (protectionReport.vmp_indicators || []).map((v) => v.name || v.kind || v.detail).filter(Boolean)
+    const lines = [
+      `Target: \`${protectionReport.target_path || scanPath}\``,
+      `Hardening: **${riskLevel}** (Risk Score: ${riskScore}/100)`,
+      protectionReport.summary ? `\n${protectionReport.summary}` : '',
+      packers.length ? `\n- Packers: ${packers.join(', ')}` : '',
+      obf.length ? `- Obfuscation: ${obf.join(', ')}` : '',
+      vmp.length ? `- VMP Indicators: ${vmp.join(', ')}` : '',
+    ].filter(Boolean)
+    openNoteDrawer({
+      tab: 'note',
+      category: 'finding',
+      module: 're-defense',
+      title: `Protection Audit: ${(protectionReport.target_path || scanPath || 'target').split(/[\\/]/).pop()} (${riskScore}/100)`,
+      tags: ['deobf', riskLevel, ...(packers.length ? ['packer'] : []), ...(vmp.length ? ['vmp'] : [])],
+      content: lines.join('\n'),
+      pinned: true,
+    })
+  }
+
+  function pinDfaKeyToNotes(keyHex, label) {
+    if (!keyHex) return
+    openNoteDrawer({
+      tab: 'artifact',
+      kind: 'key',
+      label: label || 'White-Box AES-128 Key',
+      value: keyHex,
+      module: 're-crypto',
+      note: `White-Box AES-128 Round-9 DFA${dfaResult?.verified_with_plaintext ? ' (plaintext-verified)' : ''} · ${dfaResult?.usable_faults || 0}/${dfaResult?.total_faults_input || 0} faults`,
+      pinned: true,
+    })
+  }
+
   // ==================== Events, Handoff & Lifecycle ====================
   function applyHandoff(h) {
     if (!h) return
     if (h.binaryPath) {
       binaryPath = h.binaryPath
       projBinaryPath = h.binaryPath
-      if (!genSoPath) genSoPath = h.binaryPath
-      if (!jadxSoPath) jadxSoPath = h.binaryPath
+      genSoPath = h.binaryPath
+      jadxSoPath = h.binaryPath
+      stealthOpts = { ...stealthOpts, target_so: h.binaryPath }
+      dfaScriptCfg = { ...dfaScriptCfg, binary_path: h.binaryPath }
     }
     if (h.apkPath) {
       projAPKPath = h.apkPath
-      if (!genApkPath) genApkPath = h.apkPath
-      if (!jadxApkPath) jadxApkPath = h.apkPath
-      if (!tlsApkPath) tlsApkPath = h.apkPath
+      genApkPath = h.apkPath
+      jadxApkPath = h.apkPath
+      tlsApkPath = h.apkPath
+      dfaScriptCfg = { ...dfaScriptCfg, apk_path: h.apkPath }
+    }
+    if (h.packageName) {
+      genTargetPkg = h.packageName
+      autoStubPkg = h.packageName
+      stealthOpts = { ...stealthOpts, target_package: h.packageName }
+      tlsFlutterOpts = { ...tlsFlutterOpts, package_name: h.packageName }
+      tlsCronetOpts = { ...tlsCronetOpts, package_name: h.packageName }
+      tlsMtlsObsOpts = { ...tlsMtlsObsOpts, package_name: h.packageName }
+      dfaScriptCfg = { ...dfaScriptCfg, package_name: h.packageName }
     }
     if (h.engine) projEngine = h.engine
     if (h.scanPath) {
@@ -4331,6 +4410,9 @@
               {#if binaryAnalysis.elapsed_ms > 0}
                 <span class="meta-text mono tabular-nums">{formatDuration(binaryAnalysis.elapsed_ms)}</span>
               {/if}
+              <Button variant="subtle" size="xs" icon="bookmark" on:click={pinBinarySummaryToNotes}>
+                {$t('reLab.native.inspector.pinNote')}
+              </Button>
             </div>
           </section>
         {/if}
@@ -4518,6 +4600,14 @@
                         <Button variant="subtle" size="xs" on:click={() => emulateFunctionIn('unidbg', functionDetail)}>Unidbg</Button>
                         <Button variant="subtle" size="xs" on:click={() => emulateFunctionIn('qiling', functionDetail)}>Qiling</Button>
                         <Button variant="subtle" size="xs" on:click={() => emulateFunctionIn('angr', functionDetail)}>angr</Button>
+                        <Button
+                          variant="subtle"
+                          size="xs"
+                          icon="bookmark"
+                          on:click={() => pinNativeFuncToNotes(functionDetail)}
+                        >
+                          {$t('reLab.native.inspector.pinNote')}
+                        </Button>
                         <Button
                           variant="ghost"
                           size="xs"
@@ -5773,6 +5863,9 @@
                         {$t('reLab.deobf.quickGenerate.vmp')}
                       </Button>
                     {/if}
+                    <Button variant="subtle" size="xs" icon="bookmark" on:click={pinProtectionReportToNotes}>
+                      {$t('reLab.deobf.quickGenerate.pinNote')}
+                    </Button>
                   </div>
                 </div>
               </div>
@@ -8582,6 +8675,11 @@
                       <div class="fi-top">
                         <span class="meta-text">{$t('reLab.cryptolab.dfa.masterKeyLabel')}</span>
                         <div class="strip-spacer"></div>
+                        {#if dfaResult.master_key_hex}
+                          <Button variant="subtle" size="xs" icon="bookmark" on:click={() => pinDfaKeyToNotes(dfaResult.master_key_hex, 'AES-128 Master Key (K0)')}>
+                            {$t('reLab.cryptolab.dfa.pinNote')}
+                          </Button>
+                        {/if}
                         <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(dfaResult.master_key_hex, translate('reLab.toast.copied'))}>
                           {$t('common.actions.copy')}
                         </Button>
@@ -8592,6 +8690,11 @@
                       <div class="fi-top">
                         <span class="meta-text">{$t('reLab.cryptolab.dfa.round10KeyLabel')}</span>
                         <div class="strip-spacer"></div>
+                        {#if dfaResult.round10_key_hex}
+                          <Button variant="subtle" size="xs" icon="bookmark" on:click={() => pinDfaKeyToNotes(dfaResult.round10_key_hex, 'AES-128 Round-10 Key (K10)')}>
+                            {$t('reLab.cryptolab.dfa.pinNote')}
+                          </Button>
+                        {/if}
                         <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(dfaResult.round10_key_hex, translate('reLab.toast.copied'))}>
                           {$t('common.actions.copy')}
                         </Button>

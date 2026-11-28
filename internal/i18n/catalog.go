@@ -319,6 +319,12 @@ var catalogs = map[Locale]map[string]string{
 		"cli.ai.test.title":          "AI Connection Test",
 		"cli.ai.diagnose.title":      "AI Failure Diagnosis",
 		"cli.ai.fix.title":           "AI Code Fix & Patch",
+		"cli.notes.cases.title":      "RE Notebook Cases",
+		"cli.notes.inspect.title":    "APK Quick Inspection",
+		"cli.notes.add.title":        "RE Investigation Note",
+		"cli.notes.pin.title":        "Pinned Evidence Artifact",
+		"cli.notes.search.title":     "RE Notebook Search",
+		"cli.notes.export.title":     "RE Case Markdown Report",
 	},
 
 	ZH: {
@@ -639,5 +645,11 @@ var catalogs = map[Locale]map[string]string{
 		"cli.ai.test.title":          "AI 连接测试",
 		"cli.ai.diagnose.title":      "AI 智能故障诊断",
 		"cli.ai.fix.title":           "AI 代码修复与补丁",
+		"cli.notes.cases.title":      "逆向笔记本案例列表",
+		"cli.notes.inspect.title":    "APK 快速体检",
+		"cli.notes.add.title":        "逆向调查笔记",
+		"cli.notes.pin.title":        "已钉入关键证据",
+		"cli.notes.search.title":     "逆向笔记本检索",
+		"cli.notes.export.title":     "逆向案例 Markdown 报告",
 	},
 }

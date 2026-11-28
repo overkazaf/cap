@@ -33,6 +33,11 @@ registerMessages('common', {
           title: 'Analyzer Plugins',
           subtitle: 'Custom scriptable analyzers & flow hooks',
         },
+        notebook: {
+          label: 'RE Notebook',
+          title: 'RE Notebook',
+          subtitle: 'Guided 6-step APK workflow, key evidence board & investigation notes',
+        },
         recon: {
           label: 'Site Recon',
           title: 'Site Reconnaissance',
@@ -102,6 +107,9 @@ registerMessages('common', {
     topbar: {
       paletteTrigger: 'Quick jump or command…',
       paletteTooltip: 'Open Command Palette ({mod}K)',
+      quickNoteLabel: 'Notes',
+      quickNoteTooltip: 'Quick Note & Evidence Drawer ({mod}J)',
+      quickNoteCaseTooltip: 'Quick Note · Active Case: {name} ({mod}J)',
       proxyOff: 'Proxy Off',
       proxyStart: 'Start',
       proxyStartTooltip: 'Start MITM proxy ({addr})',
@@ -159,6 +167,7 @@ registerMessages('common', {
       },
       commands: {
         goTo: 'Go to {label}',
+        openQuickNote: 'Toggle Quick Note & Evidence Drawer',
         startProxy: 'Start MITM Proxy',
         stopProxy: 'Stop MITM Proxy',
         pauseCapture: 'Pause Traffic Capture',
@@ -273,6 +282,11 @@ registerMessages('common', {
           title: '插件工作室',
           subtitle: '可编程流量分析脚本与自定义 Hook',
         },
+        notebook: {
+          label: '案例与笔记',
+          title: '逆向案例与笔记本',
+          subtitle: 'APK 六步逆向引导、关键证据板与可脱敏调查报告',
+        },
         recon: {
           label: '站点探测',
           title: '站点信息探测',
@@ -342,6 +356,9 @@ registerMessages('common', {
     topbar: {
       paletteTrigger: '快速跳转或执行命令…',
       paletteTooltip: '打开命令面板 ({mod}K)',
+      quickNoteLabel: '记笔记',
+      quickNoteTooltip: '快速逆向笔记与证据抽屉 ({mod}J)',
+      quickNoteCaseTooltip: '快速笔记 · 当前案例：{name} ({mod}J)',
       proxyOff: '代理未启动',
       proxyStart: '启动',
       proxyStartTooltip: '启动 MITM 代理 ({addr})',
@@ -399,6 +416,7 @@ registerMessages('common', {
       },
       commands: {
         goTo: '切换到 {label}',
+        openQuickNote: '打开 / 收起快速逆向笔记抽屉',
         startProxy: '启动 MITM 代理',
         stopProxy: '停止 MITM 代理',
         pauseCapture: '暂停流量捕获',

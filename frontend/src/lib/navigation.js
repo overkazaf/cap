@@ -63,6 +63,17 @@ export const PAGES = [
 
   // Group 2 — Reverse Engineering
   {
+    id: 'notebook',
+    label: 'RE Notebook',
+    title: 'RE Notebook',
+    subtitle: 'Guided 6-step APK workflow, key evidence board & investigation notes',
+    labelKey: 'common.nav.pages.notebook.label',
+    titleKey: 'common.nav.pages.notebook.title',
+    subtitleKey: 'common.nav.pages.notebook.subtitle',
+    icon: 'bookmark',
+    group: 'inspect',
+  },
+  {
     id: 'recon',
     label: 'Site Recon',
     title: 'Site Reconnaissance',

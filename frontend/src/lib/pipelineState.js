@@ -236,7 +236,7 @@ export function jumpToPipelineStage(stageId, subTab = '', caseObj = null) {
       reconState.pendingHandoff = payload
       reconHandoff.set(payload)
     } else {
-      setStageSubTab('stage-intake', rawSub || 'capture')
+      setStageSubTab('stage-intake', 'capture')
     }
     navigate('stage-intake')
     return

@@ -320,19 +320,33 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     let readyCount = 0
     let totalCount = 0
     const list = []
-    if (Array.isArray(tools)) {
+    if (Array.isArray(tools) && tools.length > 0) {
       for (const item of tools) {
         totalCount += 1
         const ok = Boolean(item?.ready || item?.available || item?.ok)
         if (ok) readyCount += 1
         list.push({ name: item?.name || 'tool', ready: ok })
       }
-    } else if (tools && typeof tools === 'object') {
+    } else if (tools && typeof tools === 'object' && Object.keys(tools).length > 0) {
       for (const [k, v] of Object.entries(tools)) {
         totalCount += 1
         const ok = typeof v === 'boolean' ? v : Boolean(v?.ready || v?.available || v?.ok)
         if (ok) readyCount += 1
         list.push({ name: k, ready: ok })
+      }
+    } else {
+      const readinessFields = [
+        ['notes', 'notes_ready'],
+        ['gateway', 'gateway_ready'],
+        ['retools', 'retools_ready'],
+        ['flow_lookup', 'flow_lookup_ready'],
+      ]
+      for (const [label, key] of readinessFields) {
+        if (typeof info[key] === 'boolean') {
+          totalCount += 1
+          if (info[key]) readyCount += 1
+          list.push({ name: label, ready: info[key] })
+        }
       }
     }
     return {
@@ -473,7 +487,8 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
 
   function flowLabel(f) {
     const method = String(f?.method || 'GET').toUpperCase()
-    const status = f?.status_code ? ` [${f.status_code}]` : ''
+    const code = f?.status ?? f?.status_code
+    const status = code ? ` [${code}]` : ''
     let target = String(f?.url || `${f?.host || ''}${f?.path || ''}`)
     if (target.length > 72) target = `${target.slice(0, 71)}…`
     return `${method}${status} ${target}`

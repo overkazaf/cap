@@ -176,3 +176,71 @@ func TestPipelineGUIBindingsLifecycleHermetic(t *testing.T) {
 		t.Fatalf("expected %s to be marked done after signer promotion", notes.StepIDDeliver)
 	}
 }
+
+func TestSeedPipelineDemoCaseHermetic(t *testing.T) {
+	app := newTestPipelineApp(t)
+	defer app.Shutdown(context.Background())
+
+	// 1. Initial create.
+	created, err := app.SeedPipelineDemoCase(pipeline.DemoSeedRequest{})
+	if err != nil {
+		t.Fatalf("SeedPipelineDemoCase create: %v", err)
+	}
+	if !created.Created {
+		t.Fatalf("expected Created=true on initial seed")
+	}
+	if created.Case == nil || created.Case.PackageName != pipeline.DemoPackageName {
+		t.Fatalf("unexpected demo case: %+v", created.Case)
+	}
+	if created.Snapshot == nil || len(created.Snapshot.Stages) != 5 {
+		t.Fatalf("unexpected demo snapshot: %+v", created.Snapshot)
+	}
+	if len(created.SampleExpectedSig) != 64 || created.SampleFieldName == "" || created.SampleSignerCode == "" {
+		t.Fatalf("expected populated sample signer/sig/field, got field=%q sigLen=%d codeLen=%d",
+			created.SampleFieldName, len(created.SampleExpectedSig), len(created.SampleSignerCode))
+	}
+
+	// 2. Idempotent reuse without reset.
+	reused, err := app.SeedPipelineDemoCase(pipeline.DemoSeedRequest{})
+	if err != nil {
+		t.Fatalf("SeedPipelineDemoCase reuse: %v", err)
+	}
+	if reused.Created {
+		t.Fatalf("expected Created=false on idempotent reuse")
+	}
+	if reused.Case == nil || reused.Case.ID != created.Case.ID {
+		t.Fatalf("expected same case ID %q on reuse, got %+v", created.Case.ID, reused.Case)
+	}
+
+	// 3. VerifySignatureParity exact match on SampleExpectedSig.
+	parityRes, err := app.VerifySignatureParity(pipeline.ParityVerifyRequest{
+		CaseID:         created.Case.ID,
+		ExpectedField:  created.SampleFieldName,
+		ExpectedValue:  created.SampleExpectedSig,
+		CandidateValue: created.SampleExpectedSig,
+	})
+	if err != nil {
+		t.Fatalf("VerifySignatureParity on demo case: %v", err)
+	}
+	if !parityRes.Matched || parityRes.MatchMode != pipeline.MatchModeExact {
+		t.Fatalf("expected exact match on demo SampleExpectedSig, got %+v", parityRes)
+	}
+
+	// 4. Reset with explicit live-device entry mode.
+	resetRes, err := app.SeedPipelineDemoCase(pipeline.DemoSeedRequest{
+		Reset:     true,
+		EntryMode: pipeline.EntryModeLiveDevice,
+	})
+	if err != nil {
+		t.Fatalf("SeedPipelineDemoCase reset: %v", err)
+	}
+	if !resetRes.Created {
+		t.Fatalf("expected Created=true on reset")
+	}
+	if resetRes.Case == nil || resetRes.Case.ID == created.Case.ID {
+		t.Fatalf("expected new case ID after reset (old=%q, new=%+v)", created.Case.ID, resetRes.Case)
+	}
+	if resetRes.Snapshot == nil || resetRes.Snapshot.EntryMode != pipeline.EntryModeLiveDevice {
+		t.Fatalf("expected EntryMode=%q after reset, got %+v", pipeline.EntryModeLiveDevice, resetRes.Snapshot)
+	}
+}

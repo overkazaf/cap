@@ -585,6 +585,7 @@ export async function launchDemoSandbox({ reset = false, startTourNow = true } =
       openParityCheck({
         expected_field: res.sample_field_name || 'X-Cap-Demo-Sig',
         expected_value: res.sample_expected_sig || '',
+        candidate_value: res.sample_expected_sig || '',
       })
     }
 

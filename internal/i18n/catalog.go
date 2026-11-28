@@ -328,6 +328,7 @@ var catalogs = map[Locale]map[string]string{
 		"cli.pipeline.run.title":     "APK Auto-Intake Pipeline",
 		"cli.pipeline.status.title":  "RE Pipeline Status",
 		"cli.pipeline.parity.title":  "Signature Parity Verification",
+		"cli.pipeline.demo.title":    "Sandbox Demo Case (SignLab)",
 	},
 
 	ZH: {
@@ -657,5 +658,6 @@ var catalogs = map[Locale]map[string]string{
 		"cli.pipeline.run.title":     "APK 自动初筛流水线",
 		"cli.pipeline.status.title":  "逆向流水线状态",
 		"cli.pipeline.parity.title":  "签名一致性校验",
+		"cli.pipeline.demo.title":    "内置沙盒演练案例 (SignLab)",
 	},
 }

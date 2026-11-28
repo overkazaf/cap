@@ -123,3 +123,13 @@ func (a *App) CheckPipelineHealth() *pipeline.HealthStatus {
 	h := mgr.Health()
 	return &h
 }
+
+// SeedPipelineDemoCase creates (or activates/resets) CAP's built-in 1-click
+// sandbox demo case ("CAP Sandbox Demo — SignLab").
+func (a *App) SeedPipelineDemoCase(req pipeline.DemoSeedRequest) (*pipeline.DemoSeedResult, error) {
+	mgr, err := a.ensurePipelineManager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.SeedDemoCase(req)
+}

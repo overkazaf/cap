@@ -1,9 +1,16 @@
 <script>
   import { createEventDispatcher } from 'svelte'
   import '../lib/locales/pipeline.js'
+  import '../lib/locales/onboarding.js'
   import { t } from '../lib/i18n.js'
   import { navigate } from '../lib/navigation.js'
   import { activeRECase, openNoteDrawer, RE_MODULES } from '../lib/notebookState.js'
+  import {
+    onboardingState,
+    STAGE_GUIDES,
+    toggleStageGuide,
+    startTour,
+  } from '../lib/onboardingState.js'
   import Icon from './Icon.svelte'
 
   export let stageNumber = '01'
@@ -53,10 +60,13 @@
       module: resolveNoteModule(activeTab),
     })
   }
+
+  $: stageGuide = STAGE_GUIDES[stageNumber] || null
+  $: guideOpen = Boolean(stageGuide && $onboardingState?.stageGuideOpen?.[stageNumber])
 </script>
 
 <div class="stage-shell">
-  <header class="stage-bar">
+  <header class="stage-bar" data-tour="stage-bar">
     <div class="stage-bar-left">
       <div class="stage-pill" title={`${$t('pipeline.shell.stagePrefix')} ${stageNumber}${stageTitle ? ` · ${stageTitle}` : ''}`}>
         <span class="stage-num mono tabular-nums">{stageNumber}</span>
@@ -110,6 +120,20 @@
         {/if}
       </button>
 
+      {#if stageGuide}
+        <button
+          type="button"
+          class="action-pill guide-btn"
+          class:active={guideOpen}
+          aria-expanded={guideOpen}
+          title={guideOpen ? $t('onboarding.stageGuides.toggleHide') : $t('onboarding.stageGuides.toggleOpen')}
+          on:click={() => toggleStageGuide(stageNumber)}
+        >
+          <Icon name="info" size={13} />
+          <span>{guideOpen ? $t('onboarding.stageGuides.toggleHide') : $t('onboarding.stageGuides.toggleOpen')}</span>
+        </button>
+      {/if}
+
       <button
         type="button"
         class="action-pill note-btn"
@@ -132,6 +156,72 @@
       {/if}
     </div>
   </header>
+
+  {#if guideOpen && stageGuide}
+    <section class="stage-guide-strip" aria-label={$t('onboarding.stageGuides.toggleOpen')}>
+      <div class="guide-strip-head">
+        <div class="guide-summary">
+          <span class="guide-summary-icon">
+            <Icon name={stageGuide.icon || 'info'} size={13} />
+          </span>
+          <span class="guide-summary-text">{$t(stageGuide.summaryKey)}</span>
+        </div>
+        <div class="guide-strip-actions">
+          <button
+            type="button"
+            class="guide-tour-btn"
+            on:click={() => startTour()}
+          >
+            <Icon name="sparkles" size={12} />
+            <span>{$t('onboarding.stageGuides.launchTourBtn')}</span>
+          </button>
+          <button
+            type="button"
+            class="guide-close-btn"
+            title={$t('onboarding.stageGuides.toggleHide')}
+            aria-label={$t('onboarding.stageGuides.toggleHide')}
+            on:click={() => toggleStageGuide(stageNumber)}
+          >
+            <Icon name="x" size={13} />
+          </button>
+        </div>
+      </div>
+
+      <div class="guide-grid">
+        <div class="guide-cell">
+          <div class="guide-cell-label">
+            <Icon name="download" size={12} />
+            <span>{$t('onboarding.stageGuides.labelInput')}</span>
+          </div>
+          <p class="guide-cell-body">{$t(stageGuide.inputKey)}</p>
+        </div>
+
+        <div class="guide-cell">
+          <div class="guide-cell-label">
+            <Icon name="zap" size={12} />
+            <span>{$t('onboarding.stageGuides.labelActions')}</span>
+          </div>
+          <p class="guide-cell-body">{$t(stageGuide.actionsKey)}</p>
+        </div>
+
+        <div class="guide-cell">
+          <div class="guide-cell-label is-success">
+            <Icon name="check-circle" size={12} />
+            <span>{$t('onboarding.stageGuides.labelOutput')}</span>
+          </div>
+          <p class="guide-cell-body">{$t(stageGuide.outputKey)}</p>
+        </div>
+
+        <div class="guide-cell is-pitfall">
+          <div class="guide-cell-label is-warning">
+            <Icon name="alert-triangle" size={12} />
+            <span>{$t('onboarding.stageGuides.labelPitfall')}</span>
+          </div>
+          <p class="guide-cell-body">{$t(stageGuide.pitfallKey)}</p>
+        </div>
+      </div>
+    </section>
+  {/if}
 
   <div class="stage-body">
     <slot />
@@ -367,6 +457,23 @@
       color var(--transition-fast);
   }
 
+  .guide-btn {
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+  }
+
+  .guide-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .guide-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
   .note-btn {
     background: var(--bg-elevated);
     color: var(--text-primary);
@@ -387,6 +494,153 @@
     background: var(--accent);
     border-color: var(--accent);
     color: var(--text-inverse);
+  }
+
+  /* ==================== Stage Quick-Guide Strip ==================== */
+  .stage-guide-strip {
+    flex-shrink: 0;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-default);
+    padding: 10px 14px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .guide-strip-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .guide-summary {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .guide-summary-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-xs);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .guide-summary-text {
+    font-size: var(--text-xs);
+    font-weight: 500;
+    color: var(--text-primary);
+    line-height: var(--leading-normal);
+  }
+
+  .guide-strip-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .guide-tour-btn {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .guide-tour-btn:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--text-inverse);
+  }
+
+  .guide-close-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .guide-close-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .guide-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .guide-cell {
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .guide-cell.is-pitfall {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+  }
+
+  .guide-cell-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-2xs);
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--accent);
+  }
+
+  .guide-cell-label.is-success {
+    color: var(--status-success);
+  }
+
+  .guide-cell-label.is-warning {
+    color: var(--status-warning);
+  }
+
+  .guide-cell-body {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    line-height: var(--leading-normal);
+  }
+
+  @media (max-width: 980px) {
+    .guide-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
   }
 
   .stage-body {

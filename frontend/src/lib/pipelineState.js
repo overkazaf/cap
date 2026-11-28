@@ -153,8 +153,9 @@ export function openParityCheck(flowOrOpts = {}) {
     seq: ++paritySeq,
     ts: Date.now(),
     flow_id: flowId,
-    expected_field: String(src.expected_field || src.expectedField || '').trim(),
-    expected_value: String(src.expected_value || src.expectedValue || '').trim(),
+    expected_field: String(src.expected_field || src.expectedField || src.field_name || src.fieldName || '').trim(),
+    expected_value: String(src.expected_value || src.expectedValue || src.expected_sig || src.expectedSig || '').trim(),
+    candidate_value: String(src.candidate_value || src.candidateValue || src.candidate_sig || src.candidateSig || '').trim(),
   })
   pipelineHubTab.set('parity')
   navigate('pipeline')

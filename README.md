@@ -812,10 +812,15 @@ ANDROID_HOME=~/Library/Android/sdk ./android-companion/build.sh
 | `cap pipeline run <apk> [--case id] [--skip-jadx] [--skip-r2] [--json]` | Run 1-click 6-step APK auto-intake (manifest, TLS pinning, deobf/VMP, JADX↔JNI, r2 exports & auto-recorded case evidence) |
 | `cap pipeline status [--case id] [--json]` | Show 5-stage visual pipeline DAG progress, entry mode (`apk-only` / `live-device`) & prioritized next-step recommendations |
 | `cap pipeline parity --expected <sig> --actual <sig> [--case id] [--field name] [--case-insensitive] [--json]` | Verify byte-for-byte signature parity against ground-truth traffic or a registered Gateway signer |
+| `cap pipeline demo [--reset] [--mode apk-only\|live-device] [--json]` | Seed or reset the built-in zero-setup **SignLab** sandbox training case with artifacts, notes, and deterministic SHA-256 signer |
 
-### Case-Driven 6-Stage Pipeline Architecture
+### Case-Driven 6-Stage Pipeline & Interactive Onboarding
 
-`cap gui` organizes all 15 reverse-engineering tools into a **6-stage case-driven sidebar** (`⌘1–⌘6`, plus `⌘K` direct 1-keystroke jump to any sub-tool):
+`cap gui` organizes all 15 reverse-engineering tools into a **6-stage case-driven sidebar** (`⌘1–⌘6`, plus `⌘K` direct 1-keystroke jump to any sub-tool), paired with a **3-layer Interactive Onboarding** system (reopen anytime via the topbar **Guide** button or `⌘K`) and a 1-click **SignLab Demo Sandbox** (`cap pipeline demo`):
+
+- **Layer 1 — Scenario Setup Wizard**: Auto-opens once for brand-new users (0 cases) to pick between *APK-Only Static*, *Live Android Device*, or *Built-in Demo Sandbox* (returning users are never interrupted).
+- **Layer 2 — Interactive Spotlight Tour & Stage Quick-Guide Strip**: 6-step spotlight walkthrough across real UI controls plus a collapsible per-stage `?` Quick-Guide strip (Input / Key Actions / Output / Watch Out).
+- **Layer 3 — Floating Progress Checklist**: Live auto-detecting progress card tracking case creation, intake, artifacts, notes, parity match, and signer promotion.
 
 1. **Pipeline Hub (`⌘1`)** — Visual 5-stage DAG (`apk-only` static fast-path vs `live-device` full path), **1-Click APK Auto-Intake**, bilingual actionable recommendations, embedded **Case Guide & Notes**, **Signature Parity Verifier**, and **Stage 4 → 5 Promote-to-Gateway-Signer**.
 2. **Stage 01 · Intake & Recon (`⌘2`)** — Capture Control & Site Recon.

@@ -35,25 +35,28 @@ func openPipelineManager() (*pipeline.Manager, error) {
 func newPipelineCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pipeline",
-		Short: "5-stage RE & service-reconstruction pipeline (APK auto-intake, status, parity)",
+		Short: "5-stage RE & service-reconstruction pipeline (APK auto-intake, status, parity, demo)",
 		Long: `Orchestrate cap's 5-stage Reverse-Engineering & Service-Reconstruction Pipeline:
 
   run     — Run 1-click 6-step APK auto-intake (inspect -> TLS -> deobf -> JADX/JNI -> r2 -> record case)
   status  — Inspect the 5-stage pipeline DAG status and prioritized next-step recommendations
   parity  — Verify byte-for-byte signature parity against ground-truth or a Gateway signer
+  demo    — Seed or reset the built-in zero-setup sandbox training case (SignLab)
 
 Examples:
   cap pipeline run ./target.apk
   cap pipeline run ./target.apk --case case-123 --skip-jadx --json
   cap pipeline status
   cap pipeline status --case case-123 --json
-  cap pipeline parity --expected a1b2c3d4 --actual a1b2c3d4 --field X-Sign`,
+  cap pipeline parity --expected a1b2c3d4 --actual a1b2c3d4 --field X-Sign
+  cap pipeline demo --json`,
 	}
 
 	cmd.AddCommand(
 		newPipelineRunCmd(),
 		newPipelineStatusCmd(),
 		newPipelineParityCmd(),
+		newPipelineDemoCmd(),
 	)
 	return cmd
 }
@@ -302,5 +305,71 @@ func newPipelineParityCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&caseInsensitive, "case-insensitive", false, "compare values case-insensitively")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
 	_ = cmd.MarkFlagRequired("expected")
+	return cmd
+}
+
+func newPipelineDemoCmd() *cobra.Command {
+	var (
+		reset   bool
+		mode    string
+		jsonOut bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "demo",
+		Short: "Seed or reset the built-in SignLab sandbox training case",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			mgr, err := openPipelineManager()
+			if err != nil {
+				return err
+			}
+
+			res, err := mgr.SeedDemoCase(pipeline.DemoSeedRequest{
+				Reset:     reset,
+				EntryMode: strings.TrimSpace(mode),
+			})
+			if err != nil {
+				return err
+			}
+
+			if jsonOut {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(res)
+			}
+
+			styled := isStyledWriter(out)
+			th := cliTheme(styled)
+			if styled {
+				badge := "REUSED"
+				if res.Created {
+					badge = "CREATED"
+				}
+				printSectionHeader(out, th, i18n.T("cli.pipeline.demo.title"), badge)
+			}
+
+			if res.Case != nil {
+				fmt.Fprintf(out, "Case:        %s (%s)\n", res.Case.Name, res.Case.ID)
+				fmt.Fprintf(out, "Package:     %s\n", res.Case.PackageName)
+				fmt.Fprintf(out, "Target SO:   %s\n", res.Case.TargetSO)
+				fmt.Fprintf(out, "Evidence:    %d artifacts, %d notes\n", len(res.Case.Artifacts), len(res.Case.Notes))
+			}
+			if res.Snapshot != nil {
+				fmt.Fprintf(out, "Entry Mode:  %s\n", res.Snapshot.EntryMode)
+			}
+			fmt.Fprintf(out, "Created:     %v\n", res.Created)
+			fmt.Fprintf(out, "Sign Field:  %s\n", res.SampleFieldName)
+			fmt.Fprintf(out, "Expected:    %s\n", res.SampleExpectedSig)
+			fmt.Fprintln(out)
+			fmt.Fprintf(out, "Next:\n  cap pipeline status\n  cap pipeline parity --field %s --expected %s --actual %s\n",
+				res.SampleFieldName, res.SampleExpectedSig, res.SampleExpectedSig)
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&reset, "reset", false, "delete existing sandbox demo case and re-seed from scratch")
+	cmd.Flags().StringVar(&mode, "mode", pipeline.EntryModeAPKOnly, "pipeline entry mode (apk-only|live-device)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
 	return cmd
 }

@@ -6,6 +6,7 @@ import './lib/locales/recon.js'
 import './lib/locales/ai.js'
 import './lib/locales/notebook.js'
 import './lib/locales/pipeline.js'
+import './lib/locales/onboarding.js'
 import { applyTheme } from './lib/theme.js'
 import App from './App.svelte'
 

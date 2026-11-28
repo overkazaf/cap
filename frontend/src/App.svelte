@@ -34,6 +34,17 @@
   import AIHealDrawer from './components/AIHealDrawer.svelte'
   import NoteDrawer from './components/NoteDrawer.svelte'
   import StageShell from './components/StageShell.svelte'
+  import OnboardingWelcomeModal from './components/OnboardingWelcomeModal.svelte'
+  import OnboardingTour from './components/OnboardingTour.svelte'
+  import OnboardingChecklist from './components/OnboardingChecklist.svelte'
+  import './lib/locales/onboarding.js'
+  import {
+    openWelcomeModal,
+    startTour,
+    launchDemoSandbox,
+    resetOnboarding,
+    maybeAutoOpenWelcome,
+  } from './lib/onboardingState.js'
   import { refreshAIConfig } from './lib/aiState.js'
   import {
     activeRECase,
@@ -397,7 +408,10 @@
     await syncShellState()
     refreshDeviceCount()
     refreshAIConfig()
-    refreshRECases()
+    refreshRECases().then(({ cases, activeCase }) => {
+      const hasExistingCases = Boolean(activeCase?.id) || (Array.isArray(cases) && cases.length > 0)
+      maybeAutoOpenWelcome(hasExistingCases)
+    })
     pollTimer = setInterval(syncShellState, 2500)
   })
 
@@ -556,6 +570,38 @@
       }
     }),
     {
+      id: 'onboarding:wizard',
+      label: $t('onboarding.commands.openWizard'),
+      category: $t('onboarding.commands.category'),
+      icon: 'sparkles',
+      keywords: 'onboarding guide wizard welcome scenario start 新手 引导 向导',
+      run: openWelcomeModal,
+    },
+    {
+      id: 'onboarding:tour',
+      label: $t('onboarding.commands.startTour'),
+      category: $t('onboarding.commands.category'),
+      icon: 'target',
+      keywords: 'onboarding tour spotlight walkthrough guide 导览 聚光灯 教程',
+      run: () => startTour(),
+    },
+    {
+      id: 'onboarding:demo',
+      label: $t('onboarding.commands.loadDemo'),
+      category: $t('onboarding.commands.category'),
+      icon: 'play',
+      keywords: 'demo sandbox signlab example tutorial 沙盒 演示 演练',
+      run: () => launchDemoSandbox({ reset: false, startTourNow: true }),
+    },
+    {
+      id: 'onboarding:reset',
+      label: $t('onboarding.commands.resetOnboarding'),
+      category: $t('onboarding.commands.category'),
+      icon: 'refresh',
+      keywords: 'reset onboarding guide checklist clear 重置 引导 清单',
+      run: resetOnboarding,
+    },
+    {
       id: 'link:github',
       label: $t('common.palette.commands.openGithub'),
       category: $t('common.palette.categories.links'),
@@ -704,6 +750,7 @@
       <div class="topbar-center">
         <button
           class="palette-trigger"
+          data-tour="topbar-cmd"
           on:click={openPalette}
           title={$t('common.topbar.paletteTooltip', { mod: MOD_LABEL })}
         >
@@ -717,6 +764,7 @@
         <!-- Quick Note + Active Case Pill -->
         <button
           class="quick-note-pill"
+          data-tour="topbar-note"
           class:active={$noteDrawerOpen}
           class:has-case={Boolean($activeRECase?.name)}
           title={$activeRECase?.name
@@ -734,6 +782,7 @@
         <!-- Live Proxy Status & Quick Controls -->
         <div
           class="proxy-pill"
+          data-tour="topbar-proxy"
           class:running={proxyRunning && !proxyPaused}
           class:paused={proxyRunning && proxyPaused}
         >
@@ -777,6 +826,16 @@
             </button>
           {/if}
         </div>
+
+        <!-- Compact Interactive Onboarding Guide Button -->
+        <button
+          class="guide-pill"
+          title={$t('onboarding.topbar.guideTooltip')}
+          on:click={openWelcomeModal}
+        >
+          <Icon name="info" size={13} />
+          <span>{$t('onboarding.topbar.guideBtn')}</span>
+        </button>
 
         <!-- Compact Language Switcher Pill -->
         <button
@@ -1042,6 +1101,9 @@
 <CommandPalette commands={paletteCommands} />
 <AIHealDrawer />
 <NoteDrawer />
+<OnboardingWelcomeModal />
+<OnboardingTour />
+<OnboardingChecklist {proxyRunning} {flowCount} />
 
 <style>
   .workbench {
@@ -1591,6 +1653,29 @@
   .proxy-mini-btn.danger:hover {
     background: var(--status-danger-bg);
     color: var(--status-danger);
+  }
+
+  .guide-pill {
+    height: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .guide-pill:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
   }
 
   .lang-pill {

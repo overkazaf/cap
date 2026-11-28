@@ -236,6 +236,7 @@ registerMessages('onboarding', {
     stageGuides: {
       toggleOpen: 'Stage Quick-Guide',
       toggleHide: 'Hide Guide',
+      launchTourBtn: 'Spotlight Tour',
       labelInput: 'Input',
       labelActions: 'Key Actions',
       labelOutput: 'Output',
@@ -519,6 +520,7 @@ registerMessages('onboarding', {
     stageGuides: {
       toggleOpen: '阶段速查指引',
       toggleHide: '收起指引',
+      launchTourBtn: '交互式导览',
       labelInput: '输入',
       labelActions: '核心动作',
       labelOutput: '产出',

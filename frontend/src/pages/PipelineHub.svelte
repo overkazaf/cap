@@ -229,12 +229,19 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     showPrefillBanner = true
   }
 
-  // Consume parity flow prefill from Flows Inspector 1-click Parity Check
+  // Consume parity flow prefill from Flows Inspector 1-click Parity Check or Demo Sandbox
   $: if ($parityPrefill && $parityPrefill.seq > consumedParityPrefillSeq) {
     consumedParityPrefillSeq = $parityPrefill.seq
     const pf = $parityPrefill
-    if (pf.expected_field) parityField = pf.expected_field
-    if (pf.expected_value) parityExpected = pf.expected_value
+    const field = pf.expected_field || pf.field_name
+    const expected = pf.expected_value || pf.expected_sig
+    const candidate = pf.candidate_value || pf.candidate_sig
+    if (field) parityField = field
+    if (expected) parityExpected = expected
+    if (candidate) {
+      paritySource = 'direct'
+      parityCandidate = candidate
+    }
     if (pf.flow_id) {
       loadParityFlowDetail(pf.flow_id)
     }
@@ -830,7 +837,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     promoting = true
     try {
       const req = {
-        case_id: $activeRECase?.id || snap?.case_id || '',
+        case_id: $activeRECase?.id || snap?.case_id || $promotePrefill?.case_id || '',
         signer_name: signerName,
         engine: promoteEngine,
         script_code: promoteEngine === 'http' ? '' : promoteCode,
@@ -1060,7 +1067,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         </div>
 
         <!-- Mode Segmented Toggle -->
-        <div class="mode-toggle" role="group" aria-label={$t('pipeline.topbar.modeLabel')}>
+        <div class="mode-toggle" role="group" aria-label={$t('pipeline.topbar.modeLabel')} data-tour="pipeline-mode">
           <button
             type="button"
             class="mode-seg"
@@ -1123,7 +1130,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     </div>
 
     <!-- Top Sub-Tabs -->
-    <div class="hub-tab-row" role="tablist">
+    <div class="hub-tab-row" role="tablist" data-tour="pipeline-tabs">
       <button
         type="button"
         role="tab"
@@ -1175,7 +1182,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   {#if activeTab === 'overview'}
     <div class="hub-scroll">
       <!-- 1. Interactive 5-Stage Horizontal Visual Pipeline DAG -->
-      <section class="panel-section">
+      <section class="panel-section" data-tour="pipeline-dag">
         <div class="section-head">
           <div class="section-head-left">
             <h2 class="section-title">{$t('pipeline.dag.title')}</h2>
@@ -1267,7 +1274,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
       </section>
 
       <!-- 2. One-Click APK Auto-Intake Runner Card -->
-      <section class="cap-card intake-card">
+      <section class="cap-card intake-card" data-tour="pipeline-intake">
         <div class="intake-head">
           <div class="intake-head-left">
             <div class="intake-title-row">
@@ -1606,7 +1613,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     <div class="hub-scroll">
       <div class="parity-grid">
         <!-- Left Card: Signature Parity Verifier -->
-        <section class="cap-card parity-card">
+        <section class="cap-card parity-card" data-tour="pipeline-parity">
           <div class="card-head">
             <div class="card-head-title">
               <Icon name="shield-check" size={15} />
@@ -1818,7 +1825,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         </section>
 
         <!-- Right Card: Promote to Gateway Signer -->
-        <section class="cap-card parity-card">
+        <section class="cap-card parity-card" data-tour="pipeline-promote">
           <div class="card-head">
             <div class="card-head-title">
               <Icon name="globe" size={15} />

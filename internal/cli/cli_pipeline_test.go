@@ -27,7 +27,7 @@ func TestRootHelpIncludesPipeline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cap pipeline --help failed: %v", err)
 	}
-	for _, sub := range []string{"run", "status", "parity"} {
+	for _, sub := range []string{"run", "status", "parity", "demo"} {
 		if !strings.Contains(pipeHelp, sub) {
 			t.Errorf("cap pipeline --help missing subcommand %q:\n%s", sub, pipeHelp)
 		}
@@ -112,5 +112,63 @@ func TestCLIPipelineFullWorkflowHermetic(t *testing.T) {
 	)
 	if err != nil || !strings.Contains(out, "mismatch") {
 		t.Fatalf("cap pipeline parity mismatch text failed: err=%v out=%s", err, out)
+	}
+}
+
+func TestCLIPipelineDemoHermetic(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+
+	// 1. Initial seed via --json
+	out, err := execCLI(t, "", "pipeline", "demo", "--json")
+	if err != nil {
+		t.Fatalf("cap pipeline demo --json: %v\n%s", err, out)
+	}
+	var first pipeline.DemoSeedResult
+	if err := json.Unmarshal([]byte(out), &first); err != nil {
+		t.Fatalf("unmarshal first DemoSeedResult: %v\n%s", err, out)
+	}
+	if !first.Created || first.Case == nil || first.Case.PackageName != pipeline.DemoPackageName {
+		t.Fatalf("unexpected first demo result: %+v", first)
+	}
+	if first.Snapshot == nil || len(first.Snapshot.Stages) != 5 || first.Snapshot.EntryMode != pipeline.EntryModeAPKOnly {
+		t.Fatalf("unexpected demo snapshot: %+v", first.Snapshot)
+	}
+	if len(first.SampleExpectedSig) != 64 || first.SampleFieldName != "X-Cap-Demo-Sig" {
+		t.Fatalf("unexpected sample sig/field: field=%q sig=%q", first.SampleFieldName, first.SampleExpectedSig)
+	}
+
+	// 2. Idempotent reuse
+	out, err = execCLI(t, "", "pipeline", "demo", "--json")
+	if err != nil {
+		t.Fatalf("cap pipeline demo reuse --json: %v\n%s", err, out)
+	}
+	var reused pipeline.DemoSeedResult
+	if err := json.Unmarshal([]byte(out), &reused); err != nil {
+		t.Fatalf("unmarshal reused DemoSeedResult: %v\n%s", err, out)
+	}
+	if reused.Created || reused.Case == nil || reused.Case.ID != first.Case.ID {
+		t.Fatalf("expected idempotent reuse of case %q, got %+v", first.Case.ID, reused)
+	}
+
+	// 3. Reset with --mode live-device
+	out, err = execCLI(t, "", "pipeline", "demo", "--reset", "--mode", "live-device", "--json")
+	if err != nil {
+		t.Fatalf("cap pipeline demo --reset --json: %v\n%s", err, out)
+	}
+	var resetRes pipeline.DemoSeedResult
+	if err := json.Unmarshal([]byte(out), &resetRes); err != nil {
+		t.Fatalf("unmarshal reset DemoSeedResult: %v\n%s", err, out)
+	}
+	if !resetRes.Created || resetRes.Case == nil || resetRes.Case.ID == first.Case.ID {
+		t.Fatalf("expected recreated case after --reset (old=%q, got=%+v)", first.Case.ID, resetRes)
+	}
+	if resetRes.Snapshot == nil || resetRes.Snapshot.EntryMode != pipeline.EntryModeLiveDevice {
+		t.Fatalf("expected entry_mode=live-device after reset, got %+v", resetRes.Snapshot)
+	}
+
+	// 4. Text output check
+	txt, err := execCLI(t, "", "pipeline", "demo")
+	if err != nil || !strings.Contains(txt, pipeline.DemoPackageName) {
+		t.Fatalf("cap pipeline demo text failed: err=%v out=%s", err, txt)
 	}
 }

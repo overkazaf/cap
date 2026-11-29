@@ -29,7 +29,21 @@
 
 > Shown in the built-in **Nordic Aurora (`nord`)** dark theme with live `EN ↔ 简体中文` hot-switching. All targets below use synthetic demo data (`com.novapay.client` / `api.novapay.dev` / `libnovasign.so`).
 
-### Reverse Engineering, Emulation & AI Auto-Heal Workbench (Desktop GUI)
+### Case-Driven 6-Stage Pipeline, Onboarding & Reverse Engineering Workbench (Desktop GUI)
+
+<p align="center">
+  <img src="docs/screenshots/pipeline-hub.png" alt="Pipeline Hub (⌘1) — Case-Driven 5-Stage DAG & 1-Click APK Auto-Intake" width="100%">
+  <br>
+  <strong>Pipeline Hub (<code>⌘1</code>) — Case-Driven 5-Stage DAG &amp; 1-Click APK Auto-Intake</strong><br>
+  <em>Unified command center organizing all 15 RE &amp; service-reconstruction tools into a visual 5-stage DAG (switching seamlessly between <code>apk-only</code> static fast-path and <code>live-device</code> full capture), featuring 1-Click 6-Step APK Auto-Intake, bilingual prioritized next-step actions, embedded RE Case Notebook &amp; Evidence Board, Signature Parity Verifier, and Stage 4 → 5 Promote-to-Gateway-Signer.</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/onboarding-guide.png" alt="3-Layer Interactive Onboarding — Spotlight Tour, Live Checklist & SignLab Sandbox" width="100%">
+  <br>
+  <strong>3-Layer Interactive Onboarding — Spotlight Tour, Live Checklist &amp; SignLab Sandbox</strong><br>
+  <em>Zero-friction ramp-up for both newcomers and senior engineers: Layer 1 Scenario Setup Wizard (auto-shown once at 0 cases), Layer 2 6-step Interactive Spotlight Tour &amp; collapsible per-stage <code>?</code> Quick-Guide Strip, and Layer 3 Live Auto-Detecting Progress Checklist — backed by the built-in zero-setup <strong>SignLab</strong> demo sandbox (<code>cap pipeline demo</code>).</em>
+</p>
 
 <p align="center">
   <img src="docs/screenshots/deeptrace-callgraph.png" alt="DeepTrace Interactive 6-Swimlane Call Graph & Node Evidence Inspector" width="100%">
@@ -106,38 +120,6 @@
   </tr>
 </table>
 
-<details>
-<summary><strong>More Screenshots — Capture Control, Flows + Plugins Debugger, Multi-Tab Terminal &amp; Light Theme</strong></summary>
-<br>
-<p align="center">
-  <img src="docs/screenshots/flows-detail.png" alt="cap Unified Flows + Plugins Single-Page Debugger (Obsidian Dark)" width="100%">
-  <br>
-  <em>Unified Flows + Plugins Single-Page Debugger — inspect live traffic on the left while writing, matching, and running Python 3 / Node / Shell scripts with live parsed <code>query_params</code> variables on the right.</em>
-</p>
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/capture-tab.png" alt="Capture Control Center" width="100%"><br>
-      <strong>Capture Control Center</strong> — Live KPIs, 4-step Android APEX CA &amp; Companion Guard Watchdog
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/flows-tab.png" alt="Flows Traffic Inspector" width="100%"><br>
-      <strong>Flows Traffic Inspector</strong> — Draggable SplitPane, JSON/XML/Protobuf/Hex &amp; Sign Detection
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/terminal-tab.png" alt="Workbench Multi-Tab Terminal" width="100%"><br>
-      <strong>Workbench Multi-Tab Terminal</strong> — Structured diagnostic blocks for ADB, Frida &amp; CLI tools
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/screenshots/light-zh-preview.png" alt="Porcelain Light Theme + Simplified Chinese" width="100%"><br>
-      <strong>Porcelain Light Theme + Native 简体中文</strong> — Live hot-switching across 4 themes &amp; EN / 中文
-    </td>
-  </tr>
-</table>
-</details>
-
 ---
 
 ## Why cap?
@@ -157,6 +139,7 @@ Most HTTP proxies (Burp Suite, mitmproxy, HTTP Toolkit) are designed for web sec
 | Site Recon & Nmap Port Scanner | ✗ | ✗ | ✗ | **✓ DNS/WHOIS/TLS/Tech/Subdomains/Nmap + Native TCP** |
 | RE Notebook & 6-Step APK Guided Workflow | ✗ | ✗ | ✗ | **✓ APK Quick Scan / Evidence Board / `⌘J` Drawer / Redacted MD Export** |
 | 6-Stage RE & Service-Reconstruction Pipeline | ✗ | ✗ | ✗ | **✓ 1-Click APK Auto-Intake / Visual 5-Stage DAG / Signature Parity / 1-Click Signer Promote** |
+| Interactive Onboarding & Sandbox Demo | ✗ | ✗ | ✗ | **✓ 3-Layer Wizard / Spotlight / Live Checklist + SignLab Sandbox** |
 | Multi-Model AI Auto-Heal Loop | ✗ | ✗ | ✗ | **✓ OpenAI/Claude/Gemini/Ollama + Secret Redaction + Diff + ≤5x Loop** |
 | Static analysis & DeepTrace | ✗ | ✗ | ✗ | **✓ 8-stage live jadx / DEX / Call Graph** |
 | Frida Studio & live hooking | ✗ | ✗ | ✗ | **✓ Server deploy / live hot-reload / Trace→Hook** |
@@ -203,6 +186,12 @@ flowchart TB
         TUI["cap TUI<br/>(double-buffered ANSI)"]
         GUI["cap GUI<br/>(Wails v2 + Svelte 4)"]
         TTY["Embedded Terminal<br/>(multi-tab PTY)"]
+    end
+
+    subgraph Pipeline["Pipeline, Case & Onboarding Layer"]
+        PIPE["Pipeline Hub & 5-Stage Orchestrator<br/>(internal/pipeline · Auto-Intake / Parity / Promote)"]
+        NOTES["RE Case Notebook & Redacted Reports<br/>(internal/notes · AXML APK Scan / Evidence Board)"]
+        ONBOARD["3-Layer Onboarding & SignLab Sandbox<br/>(Wizard / Spotlight Tour / Checklist / Demo)"]
     end
 
     subgraph Core["Core Engine"]
@@ -252,10 +241,19 @@ flowchart TB
     end
 
     CLI --> PROXY
+    CLI --> PIPE
     TUI --> PROXY
     TUI --> STORE
     GUI --> PROXY
+    GUI --> PIPE
+    GUI --> ONBOARD
     GUI --> TTY
+    PIPE --> NOTES
+    PIPE --> STORE
+    PIPE --> DEOBF
+    PIPE --> RELAB
+    PIPE --> SIGNERS
+    ONBOARD --> PIPE
     PROXY --> STORE
     PROXY --> WS
     PROXY --> SSE
@@ -291,6 +289,7 @@ flowchart TB
     CODESHARE --> FRIDA
 
     style Client fill:#1e3a5f,color:#fff
+    style Pipeline fill:#0f766e,color:#fff
     style Core fill:#14532d,color:#fff
     style Analysis fill:#7c2d12,color:#fff
     style Service fill:#1e40af,color:#fff
@@ -331,43 +330,53 @@ sequenceDiagram
 
 ## Features
 
-### Refactored Commercial Desktop GUI (`cap gui`)
+### Case-Driven Desktop GUI (`cap gui`) — 6-Stage Pipeline & Interactive Onboarding
 
-Native Wails v2 + Svelte 4 desktop workbench compiled into a single binary (no Electron overhead):
+Native Wails v2 + Svelte 4 desktop workbench compiled into a single binary (no Electron overhead), organizing all 15 reverse-engineering and service-reconstruction tools into a **case-driven 6-stage sidebar** (`⌘1–⌘6`, `⌘0`, `⌘,`) with single-tier `StageShell` workspaces:
 
 - **Workbench Shell & Navigation**:
-  - **4 Built-in Themes**: **Obsidian Dark** (default), **Porcelain Light**, **Mocha** (Catppuccin), and **Nord** with crisp 1px borders, layered elevation tokens, and `tabular-nums` monospace telemetry.
-  - **Command Palette (`⌘K` / `Ctrl+K`) & Quick-Note Drawer (`⌘J` / `Ctrl+J`)**: Instant jump across workspaces, proxy start/stop/pause, theme switching, live `EN ↔ 简体中文` language toggling, and a global slide-over **Quick Note & Evidence Drawer** (`⌘J`) accessible from any workspace.
-  - **Collapsible Left Nav Rail (`⌘B`)** with `⌘1–9` / `⌘0` / `⌘,` workspace shortcuts across 4 clear groups (**Traffic**, **Reverse Engineering**, **Services**, **System**), live proxy, Site Recon scan, Frida hook, emulation job & Service Gateway status badges, topbar **Quick Note + Active Case pill**, compact `EN / 中文` switcher, global **AI Diagnose & Auto-Heal Drawer**, and an IDE-style bottom status bar.
-- **15 Focused Workspaces (Zero Mega-Tabs)**:
-  - **Traffic**:
-    1. **Capture (`⌘1`)**: Live 4-KPI telemetry strip (`req/s` + bandwidth, total flows/bytes, active hosts + avg/P95 latency, error rate + TLS alerts), guided 4-step Android setup (`ADB Device` → `CA Certificate` → `Cap Companion Guard` → `Proxy Route`), domain scope filters, Frida server quick controls (Start/Stop/ABI/version + jump to Frida Studio), and a tabbed Activity Log / Active Hosts / TLS Alerts console.
-    2. **Flows (`⌘2`)**: Multi-facet filter toolbar (`/` focus, host suggestions, method/status/content-type pills, Flat vs API Groups), horizontal/vertical draggable `SplitPane`, keyboard navigation (`↑/↓`/`j/k`, `Esc`), tabbed inspector (`Params`, `Req/Resp Headers`, `Req/Resp Body` with JSON / XML / Protobuf / Hex + inline search, `Raw`, `Timing`, `Export` to cURL/Python/Go/Java/JS/Agent JSONL), Replay & Modify-Replay, Side-by-Side Flow Diff, Sign Analysis, 1-click **Publish to Gateway**, **Site Recon**, & **Pin to Notes** handoffs, HAR/Charles Import, native loopback **MJPEG Device Monitor** (`Fast` / `scrcpy`, live FPS & drag-swipe), and an inline **Plugins** mode (`PluginWorkbench`) for uninterrupted single-page Flow ↔ Plugin debugging.
-    3. **Rules (`⌘3`)**: Split-pane intercept rules engine + live **Held Breakpoints** queue (Forward Edited / Mock / Drop 403), 6 action types, priority ordering, and regex/substring path validation.
-    4. **Plugins (`⌘4`)**: Scriptable analyzer workbench & unified single-page debugger (`~/.cap/plugins/*.json` with disk hot-reload) supporting `python3`, `node`, `sh`, and `builtin` runtimes, live parsed `query_params` & flow variable inspector with click-to-insert snippets, live `stdin JSON` preview, real-time `Matches flow` indicator (supporting query strings & glob `*`), instant unsaved draft execution (`⌘Enter`), 1-click **AI Fix** on draft errors, auto-run hooks on live traffic, and a real-time Execution Log drawer.
-  - **Reverse Engineering**:
-    5. **RE Notebook (Sidebar / `⌘K` · Drawer `⌘J`)**: Investigation case manager & **"Only have an APK?" 6-Step Guided Workflow** backed by pure-Go APK quick inspection (SHA-256, DEX count, ABIs, native `.so` discovery, binary AXML package extraction) — featuring 1-click cross-workspace launches that pre-fill target APK / `.so` / package / domain across Deobf & TLS, Static RE, DeepTrace, Frida, Emulate & Trace, and Gateway, a structured **Evidence Board** (`address` / `symbol` / `api` / `key` / `secret` / `hook` / `ioc`), Markdown **Investigation Notes**, 1-click **Pin to Notes** from Flows / DeepTrace / Static RE / Deobf / DFA / Recon / Frida, and **Redacted Markdown Report Export** (`~/.cap/reports/<case>.md`).
-    6. **Site Recon (Sidebar / `⌘K`)**: Authorized site reconnaissance & asset inventory workbench with 5 focused tabs — **Domain Intel** (pure-Go DNS records, CDN/WAF hints, WHOIS, live TLS certificate chain & SAN audit), **Site Probe** (HTTP redirect chain, 45+ tech/CDN/WAF fingerprints, `0–100` 7-header security audit, `/robots.txt` · `/sitemap.xml` · `/.well-known/*` · favicon SHA-256), **Subdomains** (`subfinder` + passive CT logs + wildcard-filtered DNS), **Ports & Nmap** (allowlisted Nmap XML wrapper + built-in pure-Go concurrent TCP/banner scanner with `/24` CIDR guardrails and live streaming console), and **Scan History** (`~/.cap/recon-history/*.json`), plus Captured Hosts quick-picker, **Pin to Notes**, and **Ask AI** error diagnosis.
-    7. **DeepTrace (`⌘5`)**: Live 8-stage cancellable trace pipeline with real-time progress events, pure-Go DEX bytecode XRefs, 3-perspective interactive SVG Call Graph, 1-click **Use Case APK** fill from the active RE Notebook case, and APK/JADX caching — plus 1-click **Hook in Frida**, **Emulate in RE Lab**, **Scan Protection**, and **Pin to Notes** handoffs from the Executive Report, module cards, and Native `.so` findings.
-    8. **Static RE (`⌘6`)**: Focused static analysis workspace with single-tier tabs for **Native / r2 · iOS** (radare2 + pure-Go ELF fallback, iOS Mach-O/IPA FairPlay `cryptid` & ObjC inspector, Unidbg iOS harness, iOS Stealth, and **IDA Pro / Ghidra / JSON Symbol Bridge**) and **JADX · Java↔JNI** (cached APK/DEX decompiler, full-text search, and static + `RegisterNatives` Java↔JNI cross-linker).
-    9. **Frida (`⌘7`)**: Dedicated **Frida Studio** workbench with full `frida-server` lifecycle (ABI auto-detect, GitHub Release auto-download or local `.xz` push, stealth binary rename, custom port + `adb forward`, host vs device version-match diagnostics), zero-CGO Python Frida Bridge (with automatic `frida-cli` fallback), searchable process/app picker, `Spawn (-f)` / `Attach`, **live script hot-reload (`⌘R`)** without restarting the app, 1-click **AI Fix Script** on runtime errors, structured `send()` JSON event cards & JSONL export, 7 built-in RE templates + `~/.cap/frida-scripts/` disk hot-reload, CodeShare & app fingerprint browser, and **From Trace** auto-hook generator.
-    10. **Emulate & Trace (`⌘8`)**: Dedicated algorithm emulation & dynamic trace workspace combining **Unidbg · Qiling · angr** (with **Unidbg Auto-Stub Assistant**, **Frida Env Snapshot**, **1-Click AI Fix & Bounded ≤3-Round AI Auto-Heal Loop**, live job streaming, `~/.cap/re-projects/*.json` persistence, and JDK-first / Maven-cached / per-engine Python virtualenv auto-discovery) and **ExecTrace · Taint** (multi-format instruction trace parser, forward/backward register + memory taint slicing, crypto constant detection, ASLR-normalized diff, and Tenet export).
-    11. **Deobf & TLS (Sidebar / `⌘K`)**: Single-tier hardening & transport defense workspace directly exposing **Protection Audit** (13 packers, OLLVM, VMP, inline ARM64 `SVC #0`), **Stealth & Unpack Scripts**, **VMP Trace Analyzer**, and **TLS · Certs · Proxy** (APK cert/pin scan, mTLS validator, 6 JA3 profiles, Flutter/Cronet/mTLS compat Frida scripts).
-    12. **Crypto & DFA (Sidebar / `⌘K`)**: Single-tier cryptographic algorithm workspace directly exposing **Codec & Cipher Pipeline** (CyberChef-style composable Base64/SM4/AES/ChaCha20/RC4/XOR + Auto-Identify), **Protobuf Wire** (schema-less AST decode & lossless re-encode), and **White-Box AES-128 DFA** (Round-9 Master Key solver + Unidbg/Qiling fault-injection harness generator).
-  - **Services**:
-    13. **Gateway (`⌘9`)**: Production Open API HTTP Gateway (`:9090`) turning reverse-engineered mobile endpoints into resilient REST APIs — featuring 1-click Flow-to-Service route publishing, live Route Tester, API Key auth, per-route rate limiting, **Per-Route TTL Cache**, **Circuit Breaker**, **6 TLS/HTTP2 Fingerprint Profiles + JA3 + mTLS validation**, OpenAPI 3.0.3 export, **Proxy IP Pool**, **Device Pool** (virtual presets + ADB sync), **Multi-Account / Session Pool** with singleflight 401/403 auto-refresh, **Managed Signer Worker Pools** (`1..8` instances with health probes & auto-restart), **Pluggable Signer Providers** (with 1-click **AI Fix** on signer test errors), **Prometheus `/metrics/prometheus`** telemetry drawer, **Docker / Compose** headless deployment export, and real-time Invocation Logs.
-  - **System**:
-    14. **Terminal (`⌘0`)**: Multi-tab embedded PTY console (`⌘T` / `⌘W` / `Ctrl+Tab` / `Ctrl+L`) with quick diagnostic presets for `adb`, `frida`, and `curl`.
-    15. **Settings (`⌘,`)**: Sectioned preferences for Appearance & Display Language (`English` / `简体中文`), Proxy & Certs, Android / Frida Runtime Paths, RE Toolchain (`r2`, `java`, `mvn`, `unidbg`, `python3`, dedicated `qiling` / `angr` Python virtualenvs, `qiling rootfs`), **Site Recon Toolchain (`nmap`, `subfinder`, `whois`, `dig`)** & Default Gateway Address, **AI Assistant** (multi-provider presets, `0600` local API key store, secret redaction & auto-heal guardrails), Export & Storage, Shortcuts, and About & Diagnostics.
+  - **4 Built-in Themes**: **Obsidian Dark**, **Porcelain Light**, **Mocha** (Catppuccin), and **Nordic Aurora (`nord`)** with crisp 1px borders, layered elevation tokens, and `tabular-nums` monospace telemetry.
+  - **Command Palette (`⌘K` / `Ctrl+K`) & Quick-Note Drawer (`⌘J` / `Ctrl+J`)**: 1-keystroke direct jump to all 15 individual sub-tools (plus proxy start/stop/pause, theme switching, live `EN ↔ 简体中文` hot-toggle, and onboarding guide), alongside a global slide-over **Quick Note & Evidence Drawer** (`⌘J`) accessible from any stage.
+  - **Collapsible Left Nav Rail (`⌘B`)**: 3 crisp navigation groups (**Pipeline**, **RE Stages**, **System**) with live status badges (`LIVE`/`PAUSED`, `AUTO`, `SCAN`, `HOOK`, `RUN`, `GW`), topbar **Active Case & Quick Note pill**, **Guide** button, compact `EN / 中文` switcher, global **AI Diagnose & Auto-Heal Drawer**, and an IDE-style bottom status bar.
+- **3-Layer Interactive Onboarding & SignLab Demo Sandbox** *(reopen anytime via topbar **Guide** or `⌘K`, or CLI `cap pipeline demo`)*:
+  - **Layer 1 — Scenario Setup Wizard**: Auto-opens once for brand-new users (0 cases) to pick between *APK-Only Static*, *Live Android Device*, or *Built-in SignLab Demo Sandbox* (returning users are never interrupted).
+  - **Layer 2 — Interactive Spotlight Tour & Stage Quick-Guide Strip**: 6-step spotlight walkthrough across real UI controls, plus a collapsible per-stage `?` **Quick-Guide Strip** built into `StageShell` (Input / Key Actions / Output / Watch Out).
+  - **Layer 3 — Floating Progress Checklist**: Live auto-detecting progress card tracking case creation, APK intake, pinned artifacts, investigation notes, signature parity match, and Gateway signer promotion.
+- **3 Navigation Groups · 6-Stage Case-Driven Pipeline (All 15 Tools)**:
+  - **Group 1 — Pipeline**:
+    - **`Pipeline Hub (⌘1)`**: Visual 5-stage DAG (switching cleanly between `apk-only` static fast-path and `live-device` full capture), **1-Click 6-Step APK Auto-Intake** (pure-Go AXML manifest, TLS pinning, packer/OLLVM/VMP audit, JADX↔JNI, r2 exports), bilingual prioritized next-step recommendations, **Signature Parity Verifier**, **Stage 4 → 5 Promote-to-Gateway-Signer**, and embedded **RE Notebook** (6-step APK guided workflow, Evidence Board, Markdown Investigation Notes, and Redacted Markdown Report Export to `~/.cap/reports/<case>.md`).
+  - **Group 2 — RE Stages** *(5-Stage Pipeline wrapped in single-tier `StageShell` with collapsible `?` Stage Quick-Guide Strip)*:
+    1. **`01 · Intake & Recon (⌘2)`**:
+       - **Capture**: Live 4-KPI telemetry strip (`req/s`, total flows/bytes, active hosts + avg/P95 latency, error rate + TLS alerts), guided 4-step Android setup (`ADB Device` → `CA Certificate` → `Cap Companion Guard` → `Proxy Route`), domain scope filters, Frida server quick controls, and Activity / Hosts / TLS Alerts console.
+       - **Site Recon**: Authorized Domain Intel (DNS/WHOIS/live TLS 1.3 SAN & chain), Site Probe (45+ tech/CDN/WAF fingerprints, `0–100` 7-header security audit, discovery paths), Subdomains (`subfinder` + CT logs + wildcard filter), Ports & Nmap (allowlisted Nmap XML + pure-Go TCP/banner scanner with `/24` guardrails), and Scan History.
+    2. **`02 · Traffic & Protocol (⌘3)`**:
+       - **Flows**: Multi-facet filter toolbar (`/` focus, Flat vs API Groups), draggable `SplitPane`, JSON / XML / Protobuf / Hex inspector, Replay & Modify-Replay, Side-by-Side Flow Diff, Sign Analysis, native loopback **MJPEG Device Monitor**, HAR/Charles Import, inline `PluginWorkbench`, and 1-click **Parity Check**, **DeepTrace**, **Site Recon**, **Publish to Gateway**, & **Pin to Notes** handoffs.
+       - **Rules**: Split-pane intercept rules engine + live **Held Breakpoints** queue (Forward Edited / Mock / Drop 403), 6 action types, and priority ordering.
+       - **Plugins**: Scriptable analyzer workbench & single-page debugger (`~/.cap/plugins/*.json` hot-reload) for `python3`, `node`, `sh`, and `builtin` runtimes with live `query_params`, `stdin JSON` preview, `⌘Enter` unsaved draft run, and 1-click **AI Fix**.
+    3. **`03 · Static & Dynamic RE (⌘4)`**:
+       - **DeepTrace**: Live 8-stage cancellable trace pipeline with pure-Go DEX bytecode XRefs, 6-swimlane interactive SVG Call Graph, 1-click **Use Case APK** fill, and 1-click handoffs to Frida Studio, Emulate & Trace, Protection Audit, and RE Notes.
+       - **Static RE**: `radare2` + pure-Go ELF/Mach-O disassembly & pseudo-C (`pdg`/`pdc`), cached **JADX↔JNI** cross-linker (static + `RegisterNatives`), **iOS Mach-O/IPA** FairPlay `cryptid` & ObjC audit, and **IDA Pro / Ghidra / JSON Symbol Bridge**.
+       - **Frida Studio**: Full `frida-server` lifecycle (ABI auto-detect, GitHub Release download / local `.xz` push, stealth rename, custom port + `adb forward`), Python Frida Bridge + CLI fallback, `Spawn`/`Attach`, **live script hot-reload (`⌘R`)**, 1-click **AI Fix Script**, 7 built-in templates + `~/.cap/frida-scripts/` hot-reload, CodeShare, and **From Trace** hooks.
+       - **Deobf & TLS**: Protection Audit (13 commercial packers, OLLVM, VMP, ARM64 inline `SVC #0`), composable Stealth / DEX Unpack / VMP Trace scripts, APK cert/pin scan, mTLS validator, 6 JA3 profiles, and Flutter/Cronet/mTLS compat scripts.
+    4. **`04 · Emulate & Crypto (⌘5)`**:
+       - **Emulate & Trace**: Unidbg / Qiling / angr algorithm emulation (JDK-first / Maven-cached / isolated venv discovery, **Unidbg Auto-Stub Assistant**, **Frida Env Snapshot**, **Bounded ≤5-Round AI Auto-Heal Loop**, and **1-Click Promote to Gateway Signer** handoff) paired with **ExecTrace & Taint** (multi-format trace parser, forward/backward register + memory taint slicing, crypto constant detection, ASLR diff, and Tenet export).
+       - **Crypto & DFA**: 34+ CyberChef-style composable codec & cipher ops (custom-alphabet Base64, SM4, AES, ChaCha20, RC4, XOR, Auto-Identify), schema-less **Protobuf Wire** AST decode/re-encode, and sub-millisecond **White-Box AES-128 Round-9 DFA** master-key solver + fault-injection script generators.
+    5. **`05 · Service Reconstruction (⌘6)`**:
+       - **Gateway Pro**: Production Open API HTTP Gateway (`:9090`) with 1-click Flow-to-Route publishing, live Route Tester, API Key auth, per-route rate limit / **LRU TTL Cache** / **Circuit Breaker**, **6 TLS/JA3 profiles + mTLS**, **Proxy IP Pool**, **Device Pool** (virtual + ADB sync), **Multi-Account Pool** (singleflight `401/403` auto-refresh), **Managed Signer Worker Pools** (`1..8` supervised instances), pluggable signers with 1-click **AI Fix**, **Prometheus** metrics, **OpenAPI 3.0.3**, and **Docker / Compose** export.
+  - **Group 3 — System**:
+    - **`Terminal (⌘0)`**: Multi-tab embedded PTY console (`⌘T` / `⌘W` / `Ctrl+Tab` / `Ctrl+L`) with quick diagnostic presets for `adb`, `frida`, and `curl`.
+    - **`Settings (⌘,)`**: Sectioned preferences for Appearance & Language (`English` / `简体中文`), Proxy & Certs, Android / Frida paths, RE & Site Recon toolchains (`r2`, `java`, `mvn`, `unidbg`, `qiling`/`angr` venvs, `nmap`, `subfinder`, `whois`, `dig`), Default Gateway, **AI Assistant** (`0600` local key store, redaction & auto-heal guardrails), Export & Storage, Shortcuts, and Diagnostics.
 
-| Shortcut | Workspace | Group |
-|----------|-----------|-------|
-| `⌘1` / `⌘2` / `⌘3` / `⌘4` | Capture · Flows · Rules · Plugins | Traffic |
-| `⌘5` / `⌘6` / `⌘7` / `⌘8` | DeepTrace · Static RE · Frida · Emulate & Trace | Reverse Engineering |
-| Sidebar / `⌘K` | RE Notebook · Site Recon · Deobf & TLS · Crypto & DFA | Reverse Engineering |
-| `⌘9` | Gateway | Services |
-| `⌘0` / `⌘,` | Terminal · Settings | System |
-| `⌘K` / `⌘J` / `⌘B` | Command Palette · Quick Note Drawer · Toggle Sidebar Rail | Shell |
+| Shortcut | Workspace / Action | Group |
+|----------|--------------------|-------|
+| `⌘1` | **Pipeline Hub** (5-Stage DAG · Auto-Intake · RE Notebook · Parity Verifier) | Pipeline |
+| `⌘2` | **01 · Intake & Recon** (`Capture` · `Site Recon`) | RE Stages |
+| `⌘3` | **02 · Traffic & Protocol** (`Flows` · `Rules` · `Plugins`) | RE Stages |
+| `⌘4` | **03 · Static & Dynamic RE** (`DeepTrace` · `Static RE` · `Frida Studio` · `Deobf & TLS`) | RE Stages |
+| `⌘5` | **04 · Emulate & Crypto** (`Emulate & Trace` · `Crypto & DFA`) | RE Stages |
+| `⌘6` | **05 · Service Reconstruction** (`Gateway Pro`) | RE Stages |
+| `⌘0` / `⌘,` | **Terminal** · **Settings** | System |
+| `⌘K` / `⌘J` / `⌘B` | **Command Palette** (15-tool direct jump + Onboarding) · **Quick Note Drawer** · **Toggle Sidebar** | Shell |
 
 ### Full-Screen Interactive TUI (`cap tui` & `cap start --tui`)
 
@@ -424,7 +433,7 @@ Connecting a phone to a proxy should **never** leave the device stranded without
 - **Token-Authenticated In-App Live Traffic Viewer & Flow Detail Sheet**: Dual-tab mobile workbench (`Guard | Traffic`) authenticated via auto-synced `X-Cap-Token` over the proxy loopback — inspect live `Flows / Req/s / Volume` metrics, Pause/Clear/Configure endpoints, filter by search or `All / GET / POST / 4xx/5xx / HTTPS` chips, and tap any flow to open the 3-pane (`Overview / Request / Response`) detail sheet with pretty-printed JSON, full headers, and 1-tap **Copy URL** / **Copy cURL**.
 - **Desktop Auto-Teardown**: `cap start --auto-disconnect`, `cap tui --live --auto-disconnect`, and Desktop GUI `StopProxy()` / `App.Shutdown()` automatically tear down tracked Android devices before stopping the proxy.
 
-### Frida Dynamic Instrumentation Studio (`cap frida` & GUI `⌘7`)
+### Frida Dynamic Instrumentation Studio (`cap frida` · Stage 03 `⌘4`)
 
 End-to-end Android dynamic instrumentation without CGO bloat or external Frida GUI tools:
 
@@ -442,7 +451,7 @@ cap frida run --pkg com.example.app --spawn \
 - **Built-in Script Library & CodeShare**: Ships 7 curated scripts (14+ Universal SSL Unpin, Anti-Root & Anti-Frida Stealth, OkHttp3/URLConnection Tracer, Crypto/Sign Tracer for MD5/SHA/HMAC/AES, JNI `RegisterNatives` & `dlopen` Tracer, SharedPreferences/SQLite Watcher, Dynamic Class Explorer), persistent custom scripts (`~/.cap/frida-scripts/*.json` with disk hot-reload), and integrated CodeShare search + app fingerprinting.
 - **DeepTrace → Frida Closed Loop**: Generate runnable Java, DEX XRef, and delayed `dlopen` Native `.so` hooks directly from any DeepTrace report, module card, or native export in one click.
 
-### Static RE & Algorithm Emulation (`cap re` & GUI `⌘6` / `⌘8`)
+### Static RE & Algorithm Emulation (`cap re` · Stage 03/04 `⌘4` / `⌘5`)
 
 Full native `.so`/ELF/Mach-O reverse-engineering and algorithm emulation pipeline without leaving `cap`:
 
@@ -460,7 +469,7 @@ cap re gen -e unidbg --apk app.apk --so libsign.so \
 - **Unidbg · Qiling · angr Emulation & Symbolic Execution**: Ships curated starter templates, parameterized harness generators, and `cap re run` CLI/GUI job execution with live cancellable streaming and `~/.cap/re-projects/*.json` persistence.
 - **DeepTrace → RE Lab Closed Loop**: Click **Emulate in RE Lab** from any DeepTrace report or Native `.so` finding to synthesize a tailored Unidbg/Qiling/angr harness pre-filled with APK, `.so`, JNI symbols, and captured request inputs.
 
-### RE Pro Suite — Auto-Stub, JADX↔JNI, Symbol Bridge & iOS (`cap repro` & GUI `⌘6` / `⌘8`)
+### RE Pro Suite — Auto-Stub, JADX↔JNI, Symbol Bridge & iOS (`cap repro` · Stage 03/04 `⌘4` / `⌘5`)
 
 Commercial-grade productivity extensions for Android & iOS native reverse engineering:
 
@@ -479,7 +488,7 @@ cap repro ios-stealth --bundle-id com.acme.ios -o ios_stealth.js
 - **IDA Pro / Ghidra / JSON Symbol Bridge**: Imports/validates `SymbolBundle` JSON annotations (function names, comments, struct tags) and exports deterministic IDAPython or Ghidra Python scripts.
 - **iOS Mach-O / IPA Static Inspector & Harnesses**: Pure-Go parser for thin/universal Mach-O and `.ipa` archives covering `Info.plist`/ATS audit, FairPlay encryption (`cryptid`), PIE/NX/ARC/Canary mitigations, linked dylibs/frameworks, Objective-C classes & selectors, plus Unidbg `DarwinEmulatorBuilder` iOS harness and Frida iOS stealth generators.
 
-### CryptoLab & White-Box AES-128 DFA (`cap crypto` & GUI Crypto & DFA)
+### CryptoLab & White-Box AES-128 DFA (`cap crypto` · Stage 04 `⌘5`)
 
 Built-in CyberChef-style cryptographic workbench, schema-less Protobuf inspector, and White-Box AES-128 Round-9 Differential Fault Analysis (DFA) solver:
 
@@ -496,7 +505,7 @@ cap crypto dfa-script -e unidbg --binary ./libwb.so --hook-addr 0x12a40 -o White
 - **Schema-less Protobuf Wire Inspector**: Decodes raw hex/Base64 Protobuf wire payloads into an editable nested AST without `.proto` definitions and losslessly re-encodes modified fields back to hex/Base64.
 - **White-Box AES-128 Round-9 DFA Solver**: Recovers the Round-10 subkey and inverted AES-128 Master Key directly from Round-9 single-byte faulty ciphertexts (with optional plaintext verification), and generates Unidbg (Java) or Qiling (Python) fault-injection scripts.
 
-### Modern TLS / mTLS & Proxy Compatibility Diagnostics (`cap tls` & GUI Deobf & TLS / `⌘9`)
+### Modern TLS / mTLS & Proxy Compatibility Diagnostics (`cap tls` · Stage 03/05 `⌘4` / `⌘6`)
 
 Pure-Go TLS fingerprint profiling, APK certificate auditing, mTLS validation, and local-proxy compatibility templates:
 
@@ -515,7 +524,7 @@ cap tls curl-impersonate --json                            # Detect host curl-im
 - **APK Certificate / Pin Scanner & mTLS Validator**: Scans APKs (including binary AXML & plain `network_security_config.xml`) for embedded PEM/DER certificates, keystores, and public-key pins, and validates PEM client cert/key pairs (key match, chain length, ClientAuth EKU, expiry).
 - **Local-Proxy Diagnostic Templates**: Generates sanitized Frida scripts for Flutter local-proxy debugging, Cronet QUIC-to-HTTP/2 fallback, and strictly read-only mTLS KeyStore/SSLContext observation.
 
-### Anti-Obfuscation, Anti-Debug & VMP Analysis (`cap deobf` & GUI Deobf & TLS)
+### Anti-Obfuscation, Anti-Debug & VMP Analysis (`cap deobf` · Stage 03 `⌘4`)
 
 Automated mobile hardening audit and composable bypass/deobfuscation script generation:
 
@@ -532,7 +541,7 @@ cap deobf vmp-trace ./vmp.log --base 0x7000000000          # Identify VMP dispat
 - **Composable Stealth & Unpacking Generators**: Auto-tailors Frida Anti-Debug / Anti-Frida stealth scripts (`TracerPid` / `/proc/self/maps`, `ptrace` / signal traps, inline ARM64 `SVC` patching with dry-run mode, timing / `inotify`, Java debug checks), in-memory DEX unpackers, OLLVM CFF de-flattening (`angr`), string decryption (Qiling / Unidbg), and Java deobfuscation scripts — with 1-click handoff to Frida Studio or RE Lab Emulation.
 - **VMP Tracing & Analysis**: Generates Frida Stalker, `RegisterNatives`, and Unidbg VMP collectors, and analyzes captured VMP instruction traces to recover dispatcher PCs, handler tables, hot blocks, and external API calls.
 
-### Execution Trace & Taint Analysis (`cap exectrace` & GUI `⌘8`)
+### Execution Trace & Taint Analysis (`cap exectrace` · Stage 04 `⌘5`)
 
 Multi-engine dynamic instruction trace inspection, taint slicing, and differential analysis:
 
@@ -548,7 +557,7 @@ cap exectrace export <sessionID> -f tenet -o trace.tenet.txt
 - **Forward & Backward Register + Memory Taint**: Tracks register and concrete memory propagation (ARM64 shifted/extended addressing, x86 scaled indexing, constant kills, and per-thread hot loops) to slice from output signatures back to key inputs or vice versa.
 - **Crypto Detection, ASLR Diff & Export**: Automatically detects standard crypto constants (AES S-Box, MD5/SHA/CRC32/ChaCha/SM4/RC4), hot loops, and call trees; computes ASLR-normalized trace diffs across runs; generates ready-to-run Stalker / Java / Unidbg / Qiling collectors; and exports to **Tenet**, **JSONL**, or **Markdown**.
 
-### Service Gateway & Integration Hub (`cap gateway` & GUI `⌘9`)
+### Service Gateway & Integration Hub (`cap gateway` · Stage 05 `⌘6`)
 
 Turn reverse-engineered mobile APIs into production-grade, observable, authenticated HTTP endpoints backed by proxy, device, account, and supervised signer worker pools:
 
@@ -571,7 +580,7 @@ cap gateway openapi -o openapi.json                        # Export OpenAPI 3.0.
 - **Managed Signer Worker Pools (`1..8` Instances)**: Supervises local `unidbg_http`, `qiling_http`, `script_http`, or `custom` signer processes across sequential loopback ports with periodic `/health` probing, round-robin load balancing, stderr tail capture, auto-restart backoff, and clean process-group teardown.
 - **Proxy IP Pool, Device Pool & Pluggable Signers**: Manages `HTTP`/`HTTPS`/`SOCKS5` proxies (bulk import, dynamic provider fetch, health/latency checks, rotation/sticky-device), realistic Android fingerprint presets + ADB sync, and pluggable **Built-in HMAC/Hash**, **Local Script**, **External HTTP**, **Unidbg HTTP / Managed Worker**, and **Frida RPC** signers.
 
-### Site Recon & Nmap Port Scanner (`cap recon` & GUI Site Recon)
+### Site Recon & Nmap Port Scanner (`cap recon` · Stage 01 `⌘2`)
 
 Authorized site reconnaissance, asset discovery, security header auditing, live TLS inspection, subdomain enumeration, and allowlisted Nmap / pure-Go TCP port scanning:
 
@@ -686,6 +695,23 @@ ANDROID_HOME=~/Library/Android/sdk ./android-companion/build.sh
 
 ## Quick Start
 
+### Path A — Zero-Setup Sandbox or APK-Only Fast Start
+
+No physical Android phone required — explore the built-in **SignLab** training case or run 1-click 6-step static auto-intake on any APK right away:
+
+```bash
+# Option 1: Seed the built-in zero-setup SignLab demo sandbox (artifacts, notes & SHA-256 signer)
+./dist/cap pipeline demo
+
+# Option 2: Or run 1-click 6-step APK auto-intake on your own target APK
+./dist/cap pipeline run ./target.apk
+
+# Launch the Desktop GUI workbench (Pipeline Hub ⌘1 + 3-Layer Interactive Onboarding)
+./dist/cap gui
+```
+
+### Path B — Live Android Device Capture
+
 ```bash
 # 1. Start live MITM proxy inside the interactive full-screen TUI
 ./dist/cap start --tui -a 0.0.0.0:8080
@@ -706,9 +732,6 @@ ANDROID_HOME=~/Library/Android/sdk ./android-companion/build.sh
 
 # 6. Disconnect cleanly (or just close cap / unplug USB — Companion Guard auto-restores!)
 ./dist/cap android disconnect
-
-# 7. Or launch the full Desktop GUI workbench
-./dist/cap gui
 ```
 
 ---
@@ -814,21 +837,6 @@ ANDROID_HOME=~/Library/Android/sdk ./android-companion/build.sh
 | `cap pipeline parity --expected <sig> --actual <sig> [--case id] [--field name] [--case-insensitive] [--json]` | Verify byte-for-byte signature parity against ground-truth traffic or a registered Gateway signer |
 | `cap pipeline demo [--reset] [--mode apk-only\|live-device] [--json]` | Seed or reset the built-in zero-setup **SignLab** sandbox training case with artifacts, notes, and deterministic SHA-256 signer |
 
-### Case-Driven 6-Stage Pipeline & Interactive Onboarding
-
-`cap gui` organizes all 15 reverse-engineering tools into a **6-stage case-driven sidebar** (`⌘1–⌘6`, plus `⌘K` direct 1-keystroke jump to any sub-tool), paired with a **3-layer Interactive Onboarding** system (reopen anytime via the topbar **Guide** button or `⌘K`) and a 1-click **SignLab Demo Sandbox** (`cap pipeline demo`):
-
-- **Layer 1 — Scenario Setup Wizard**: Auto-opens once for brand-new users (0 cases) to pick between *APK-Only Static*, *Live Android Device*, or *Built-in Demo Sandbox* (returning users are never interrupted).
-- **Layer 2 — Interactive Spotlight Tour & Stage Quick-Guide Strip**: 6-step spotlight walkthrough across real UI controls plus a collapsible per-stage `?` Quick-Guide strip (Input / Key Actions / Output / Watch Out).
-- **Layer 3 — Floating Progress Checklist**: Live auto-detecting progress card tracking case creation, intake, artifacts, notes, parity match, and signer promotion.
-
-1. **Pipeline Hub (`⌘1`)** — Visual 5-stage DAG (`apk-only` static fast-path vs `live-device` full path), **1-Click APK Auto-Intake**, bilingual actionable recommendations, embedded **Case Guide & Notes**, **Signature Parity Verifier**, and **Stage 4 → 5 Promote-to-Gateway-Signer**.
-2. **Stage 01 · Intake & Recon (`⌘2`)** — Capture Control & Site Recon.
-3. **Stage 02 · Traffic & Protocol (`⌘3`)** — Flows Inspector (with 1-click **Parity Check** handoff), Intercept Rules & Analyzer Plugins.
-4. **Stage 03 · Static & Dynamic RE (`⌘4`)** — DeepTrace, Static RE (`r2`/JADX/iOS), Frida Studio & Deobf/TLS.
-5. **Stage 04 · Emulate & Crypto (`⌘5`)** — Unidbg/Qiling/angr Emulation (with 1-click **Promote to Gateway Signer** handoff), ExecTrace & CryptoLab/White-Box DFA.
-6. **Stage 05 · Service Reconstruction (`⌘6`)** — Open API HTTP Gateway, Proxy/Device/Account pools & managed signers.
-
 **Global Flag**: `--lang en|zh` (auto-detected from `CAP_LANG` > `LC_ALL` > `LC_MESSAGES` > `LANG`).
 
 ---
@@ -840,8 +848,8 @@ android-companion/      Pure-SDK Android Companion Guard APK source & offline bu
 cmd/cap/                Main entrypoint & embedded frontend/dist assets
 frontend/
 ├── src/App.svelte      Workbench shell (6-stage pipeline nav rail, topbar, status bar, ⌘K, ⌘J)
-├── src/components/     Icon, Badge, Button, SplitPane, StageShell, CommandPalette, ToastHost, Kbd, EmptyState, AIHealDrawer, AISettingsPanel, NoteDrawer
-├── src/lib/            tokens.css, theme.js (4 themes), i18n.js, {pipeline,frida,reLab,gateway,recon,ai,notebook}State.js, locales/{common,core,pipeline,frida,reLab,gateway,recon,ai,notebook,tools}.js
+├── src/components/     Icon, Badge, Button, SplitPane, StageShell, CommandPalette, ToastHost, Kbd, EmptyState, AIHealDrawer, AISettingsPanel, NoteDrawer, OnboardingWelcomeModal, OnboardingTour, OnboardingChecklist
+├── src/lib/            tokens.css, theme.js (4 themes), i18n.js, navigation.js, onboardingState.js, {pipeline,frida,reLab,gateway,recon,ai,notebook}State.js, locales/onboarding.js, locales/{common,core,pipeline,frida,reLab,gateway,recon,ai,notebook,tools}.js
 └── src/pages/          PipelineHub, Capture, Flows, Rules, Notebook, Recon, DeepTrace, Frida, RELab, Plugins, Gateway, Terminal, Settings
 internal/
 ├── ai/                 Multi-model AI clients (OpenAI/Claude/Gemini/Ollama), 0600 store, secret redaction, validator, LCS diff & bounded auto-heal loop
@@ -862,7 +870,7 @@ internal/
 ├── i18n/               Zero-dependency EN / zh-CN localization catalog for TUI & CLI
 ├── importer/           HAR and Charles proxy XML import
 ├── notes/              Pure-Go RE Case/Notebook engine, binary AXML APK quick inspection, atomic JSON store & redacted Markdown report exporter
-├── pipeline/           Case-driven 5-stage RE orchestration engine: 6-step APK auto-intake, Signature Parity Verifier & Gateway Signer Promoter
+├── pipeline/           Case-driven 5-stage RE orchestration engine: 6-step APK auto-intake, Signature Parity Verifier, Gateway Signer Promoter & SignLab sandbox (internal/pipeline/demo.go)
 ├── plugin/             Built-in analyzer plugin engine (experimental)
 ├── proto/              Schema-less protobuf wire format decoder
 ├── proxy/              goproxy MITM core, ECDSA CA cert gen, stream capture
@@ -883,7 +891,7 @@ internal/
 ├── types/              Flow, WSFrame, SSEEvent models
 ├── unpin/              SSL unpinning: Frida hooks, APK patch, Magisk, CodeShare
 └── wailsgui/           Wails v2 desktop bindings, live events & graceful device teardown
-docs/                   GitHub Pages site (Obsidian/Porcelain theme + EN/中文 switcher)
+docs/                   GitHub Pages site (Nordic Aurora/Porcelain themes + EN/中文 switcher)
 ```
 
 ---

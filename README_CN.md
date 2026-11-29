@@ -170,151 +170,27 @@
 
 ### 系统总览
 
-```mermaid
-flowchart TB
-    subgraph 客户端["客户端与国际化层 (EN / 简体中文)"]
-        CLI["cap CLI<br/>(cobra + i18n)"]
-        TUI["cap TUI<br/>(双缓冲全屏 ANSI)"]
-        GUI["cap GUI<br/>(Wails v2 + Svelte 4)"]
-        TTY["内嵌终端<br/>(多 Tab PTY)"]
-    end
-
-    subgraph 流水线层["流水线、案例与新手引导层"]
-        PIPE["流水线总控与 5 阶段编排器<br/>(internal/pipeline · 自动初筛 / 签名校验 / 一键晋升)"]
-        NOTES["逆向案例笔记本与脱敏报告<br/>(internal/notes · AXML APK 体检 / 证据板)"]
-        ONBOARD["三层交互式引导与 SignLab 沙盒<br/>(起手向导 / 聚光灯导览 / 实时清单 / 演练案例)"]
-    end
-
-    subgraph 核心引擎["核心引擎"]
-        PROXY["MITM 代理<br/>(goproxy + 规则/断点)"]
-        STORE["Flow 存储<br/>(SQLite WAL)"]
-        REPLAY["请求重放<br/>+ Diff 与序列回放"]
-    end
-
-    subgraph 分析层["分析与逆向层"]
-        RECON["站点探测与端口扫描<br/>(DNS / WHOIS / TLS / 子域名 / Nmap)"]
-        AI["多模型 AI 助手与自动自愈<br/>(OpenAI / Claude / Gemini / Ollama · Diff · 闭环)"]
-        SIGN["签名推理<br/>(MD5/SHA/HMAC)"]
-        TRACE["DeepTrace 与源码映射<br/>(jadx / DEX / 调用图)"]
-        DETECT["参数检测<br/>(sign / ts / nonce)"]
-        RELAB["逆向实验室与 Pro 套件<br/>(r2 / Unidbg / Qiling / angr / JADX↔JNI / iOS)"]
-        CRYPTOLAB["CryptoLab 与 DFA<br/>(编解码 / SM4 / Protobuf / AES-128 DFA)"]
-        TLSKIT["TLS / mTLS 诊断套件<br/>(6 套 JA3 / APK 证书 / Flutter / Cronet)"]
-        DEOBF["反混淆与 VMP 引擎<br/>(加固 / OLLVM / SVC / VMP)"]
-        EXECTRACE["执行追踪与污点<br/>(多格式 / 污点切片 / Diff)"]
-    end
-
-    subgraph 服务层["服务化网关与集成中心"]
-        GW["Open API HTTP 网关<br/>(:9090 / 缓存 / 熔断 / Prom / Docker)"]
-        POOLS["代理 / 设备 / 账号池<br/>(单飞自动续期 / TLS+mTLS)"]
-        SIGNERS["可插拔签名器与托管 Worker 池<br/>(HMAC / 脚本 / HTTP / 1-8 托管实例 / Frida)"]
-    end
-
-    subgraph 导出层["导出层"]
-        CODEGEN["代码生成<br/>(curl/py/go/java/js)"]
-        AGENT["Agent 导出<br/>(精简 JSONL)"]
-    end
-
-    subgraph 抓取层["流式协议层 (实验性)"]
-        WS["WebSocket<br/>帧解析"]
-        SSE["SSE 流<br/>解析"]
-    end
-
-    subgraph 设备层["Android 设备与守护层"]
-        ADB["Android ADB<br/>(代理 + 三策略证书)"]
-        GUARD["Cap 代理守护 APK<br/>(ProxyGuardService 看门狗)"]
-    end
-
-    subgraph 脱钉层["Frida 工作室与 SSL Unpinning"]
-        FRIDA["Frida 工作室与 Bridge<br/>(服务端部署 / 热重载 / 动态 Hook)"]
-        PATCH["APK 补丁<br/>(NSConfig)"]
-        CODESHARE["CodeShare<br/>(指纹 → 脚本)"]
-    end
-
-    CLI --> PROXY
-    CLI --> PIPE
-    TUI --> PROXY
-    TUI --> STORE
-    GUI --> PROXY
-    GUI --> PIPE
-    GUI --> ONBOARD
-    GUI --> TTY
-    PIPE --> NOTES
-    PIPE --> STORE
-    PIPE --> DEOBF
-    PIPE --> RELAB
-    PIPE --> SIGNERS
-    ONBOARD --> PIPE
-    PROXY --> STORE
-    PROXY --> WS
-    PROXY --> SSE
-    WS --> STORE
-    SSE --> STORE
-    STORE --> CODEGEN
-    STORE --> AGENT
-    STORE --> SIGN
-    STORE --> REPLAY
-    STORE --> GW
-    STORE --> RECON
-    AI --> RELAB
-    AI --> FRIDA
-    TRACE --> STORE
-    TRACE --> FRIDA
-    TRACE --> RELAB
-    TRACE --> DEOBF
-    RELAB --> EXECTRACE
-    RELAB --> CRYPTOLAB
-    DEOBF --> FRIDA
-    DEOBF --> TLSKIT
-    GW --> POOLS
-    GW --> SIGNERS
-    GW --> TLSKIT
-    SIGNERS --> RELAB
-    SIGNERS --> FRIDA
-    DETECT --> STORE
-    ADB --> PROXY
-    ADB --> GUARD
-    ADB --> FRIDA
-    ADB --> PATCH
-    ADB --> POOLS
-    CODESHARE --> FRIDA
-
-    style 客户端 fill:#1e3a5f,color:#fff
-    style 流水线层 fill:#0f766e,color:#fff
-    style 核心引擎 fill:#14532d,color:#fff
-    style 分析层 fill:#7c2d12,color:#fff
-    style 服务层 fill:#1e40af,color:#fff
-    style 导出层 fill:#581c87,color:#fff
-    style 抓取层 fill:#7f1d1d,color:#fff
-    style 设备层 fill:#164e63,color:#fff
-    style 脱钉层 fill:#713f12,color:#fff
-```
+<p align="center">
+  <img src="docs/screenshots/architecture-zh.png" alt="cap 系统架构 — 案例驱动 5 阶段移动逆向与服务还原架构" width="100%">
+</p>
 
 ### 数据流
 
 ```mermaid
 sequenceDiagram
-    participant 手机 as Android 设备 + Cap 代理守护 APK
-    participant 代理 as cap MITM 代理
-    participant 存储 as SQLite (WAL)
-    participant 检测 as 参数检测器
-    participant 推理 as 签名推理
-    participant 视图 as GUI / TUI / 导出器
+    participant Target as APK / Android 真机
+    participant Intake as MITM / 自动初筛
+    participant Store as 流水线与案例库
+    participant RE as 逆向仿真 + AI 自愈
+    participant GW as 签名校验与服务网关
 
-    手机->>代理: HTTP/HTTPS 请求（看门狗每 3 秒心跳探测）
-    代理->>代理: 规则/断点拦截与 MITM 解密
-    代理->>存储: 保存 Flow
-    代理->>手机: 转发上游并返回响应
-    代理-->>存储: 更新 Flow（响应体与耗时）
-
-    存储->>检测: 分析参数
-    检测-->>存储: 标记 sign_params
-
-    存储->>推理: 跨请求分析签名值
-    推理-->>存储: 推测算法并暴力校验
-
-    存储->>视图: 实时推送 / cap tui / cap export
-    视图-->>视图: 桌面检查器 / cURL / Python / JSONL
+    Target->>Intake: 原始 APK 或实时 HTTPS 流量（Guard v1.3.2 每 3 秒心跳守护）
+    Intake->>Store: 6 步 APK 自动初筛结论与 SQLite WAL 抓包流量落盘
+    Store->>RE: 案例上下文、DeepTrace 调用图与待解签名请求流
+    RE->>RE: 静态/Frida + Unidbg/Qiling/angr（有界 ≤5 轮 AI 自动自愈）
+    RE->>GW: 仿真候选签名输出 → 与真实抓包执行字节级一致性校验
+    GW-->>Store: 校验通过 → 导出自动脱敏案例报告（.md）
+    GW-->>GW: 一键晋升网关签名器 → 发布 /gw/<slug> Open API（池化 · Worker · Docker）
 ```
 
 ---

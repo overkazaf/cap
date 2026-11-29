@@ -781,6 +781,21 @@ section.band-alt {
 /* ==========================================================================
    Case-Driven 6-Stage Pipeline Architecture & Onboarding Map
    ========================================================================== */
+.arch-frame {
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--accent-border);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+  margin-bottom: 24px;
+}
+.arch-stage-btn {
+  background: #171c25;
+  padding: 12px;
+}
+.arch-stage-btn img {
+  border-radius: 12px;
+}
 .ws-groups {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1647,6 +1662,20 @@ footer {
       <p data-i18n="pipe.sub">Navigate the entire reverse-engineering &amp; service-reconstruction lifecycle with ⌘1–⌘6, ⌘0, ⌘,, the ⌘K 15-tool palette, and the ⌘J Quick Note Drawer — backed by 3-Layer Interactive Onboarding and the built-in SignLab Sandbox.</p>
     </div>
 
+    <div class="arch-frame">
+      <button type="button" class="shot-stage-btn arch-stage-btn" data-lb-id="architecture" aria-label="Zoom System Architecture Diagram">
+        <img id="archDiagramImg" src="screenshots/architecture-en.png" alt="cap System Architecture — Case-Driven 5-Stage Mobile RE &amp; Service-Reconstruction Pipeline" loading="eager">
+        <span class="zoom-pill" data-i18n="gal.zoom">Click to expand</span>
+      </button>
+      <div class="stage-caption">
+        <div>
+          <div class="stage-caption-title" data-i18n="pipe.arch.title">System Architecture — 4-Tier Case-Driven 5-Stage Pipeline &amp; Foundation Engines</div>
+          <div class="stage-caption-desc" data-i18n="pipe.arch.desc">Auto-switches between English and Simplified Chinese architecture diagrams as you toggle EN ↔ 中文. Click to inspect full @2x Retina detail.</div>
+        </div>
+        <button type="button" class="ctrl-btn" data-lb-id="architecture" data-i18n="gal.fullscreen">Fullscreen</button>
+      </div>
+    </div>
+
     <div class="ws-groups">
       <div class="ws-col">
         <!-- Command Center: ⌘1 Pipeline Hub -->
@@ -2216,7 +2245,7 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
         <span id="lightboxDesc"></span>
       </div>
       <div class="lightbox-controls">
-        <span class="lb-counter tabular" id="lightboxCounter">1 / 13</span>
+        <span class="lb-counter tabular" id="lightboxCounter">1 / 14</span>
         <button type="button" class="lb-btn" id="lbPrev" aria-label="Previous">←</button>
         <button type="button" class="lb-btn" id="lbNext" aria-label="Next">→</button>
         <button type="button" class="lb-btn" id="lbClose" data-i18n="gal.close">Close (Esc)</button>
@@ -2345,6 +2374,15 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
       descEn: 'Segmented Overview / Request / Response inspector with full headers, syntax-formatted pretty JSON bodies, binary/truncation badges, and 1-tap Copy URL & Copy cURL.',
       titleZh: 'Cap 代理守护 APK v1.3.2 — 三栏结构化请求详情弹窗',
       descZh: '内置概览 / 请求 / 响应三段式检查器，支持完整请求与响应头查看、Pretty JSON 高亮排版、二进制与截断标识及一键复制 URL / 复制 cURL。'
+    },
+    {
+      id: 'architecture',
+      src: 'screenshots/architecture-en.png',
+      srcZh: 'screenshots/architecture-zh.png',
+      titleEn: 'cap System Architecture — Case-Driven 5-Stage Mobile RE & Service-Reconstruction Pipeline',
+      descEn: '4-tier Nordic Aurora architectural blueprint: Client Surfaces & 3-Layer Onboarding, Featured 5-Stage Orchestration Spine (Pipeline Hub + RE Notebook + Closed-Loop Signature Parity & Promote), and Cross-Cutting MITM, Multi-Model AI Auto-Heal & Android APEX CA/Unpinning Engines.',
+      titleZh: 'cap 系统架构 — 案例驱动 5 阶段移动逆向与服务还原架构',
+      descZh: '北欧极光四层系统架构蓝图：第一层客户端交互面与三层新手引导、第二层 5 阶段核心编排主干（流水线总控 + 逆向案例笔记本 + 签名一致性闭环与一键晋升）及第三层 MITM、多模型 AI 自愈与 Android APEX CA/脱钉横切基础引擎。'
     }
   ];
 
@@ -2463,6 +2501,8 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
       'pipe.kicker': 'CASE-DRIVEN 6-STAGE PIPELINE ARCHITECTURE',
       'pipe.title': 'From raw APK or live phone to production API in 6 guided stages',
       'pipe.sub': 'Navigate the entire reverse-engineering & service-reconstruction lifecycle with ⌘1–⌘6, ⌘0, ⌘,, the ⌘K 15-tool palette, and the ⌘J Quick Note Drawer — backed by 3-Layer Interactive Onboarding and the built-in SignLab Sandbox.',
+      'pipe.arch.title': 'System Architecture — 4-Tier Case-Driven 5-Stage Pipeline & Foundation Engines',
+      'pipe.arch.desc': 'Auto-switches between English and Simplified Chinese architecture diagrams as you toggle EN ↔ 中文. Click to inspect full @2x Retina detail.',
       'pipe.hub.head': 'Command Center · Pipeline Hub',
       'pipe.hub.t1': '5-Stage Visual DAG & Dual Modes',
       'pipe.hub.d1': 'Case-driven progress graph with apk-only and live-device workflows, prioritized next-step actions, and built-in SignLab sandbox launch.',
@@ -2695,6 +2735,8 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
       'pipe.kicker': '案件驱动的 6 阶段流水线架构',
       'pipe.title': '从原始 APK 或真机抓包到生产级 API，6 大引导阶段一气呵成',
       'pipe.sub': '通过 ⌘1–⌘6、⌘0、⌘,、⌘K 15 工具命令面板与 ⌘J 快捷笔记抽屉掌控移动逆向与服务化全流程，内置 3 层交互式引导与 SignLab 沙箱。',
+      'pipe.arch.title': '系统架构蓝图 — 四层案例驱动 5 阶段流水线与横切基础引擎',
+      'pipe.arch.desc': '随右上角 EN ↔ 中文 切换自动热切换中英文高清架构图，点击可进入全屏灯箱查看 @2x Retina 细节。',
       'pipe.hub.head': '指挥中心 · Pipeline Hub 流水线中枢',
       'pipe.hub.t1': '5 阶段可视化 DAG 与双模式切换',
       'pipe.hub.d1': '案件驱动的进度有向图，支持 apk-only 纯静态与 live-device 真机双模式、智能下一步推荐及一键启动 SignLab 演练沙箱。',
@@ -2893,11 +2935,12 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
     var shot = SHOTS[state.lbIdx] || SHOTS[0];
     var title = state.lang === 'zh' ? shot.titleZh : shot.titleEn;
     var desc = state.lang === 'zh' ? shot.descZh : shot.descEn;
+    var src = (state.lang === 'zh' && shot.srcZh) ? shot.srcZh : shot.src;
     var img = document.getElementById('lightboxImg');
     var tEl = document.getElementById('lightboxTitle');
     var dEl = document.getElementById('lightboxDesc');
     var cEl = document.getElementById('lightboxCounter');
-    if (img) { img.src = shot.src; img.alt = title; }
+    if (img) { img.src = src; img.alt = title; }
     if (tEl) tEl.textContent = title;
     if (dEl) dEl.textContent = desc;
     if (cEl) cEl.textContent = (state.lbIdx + 1) + ' / ' + SHOTS.length;
@@ -2934,6 +2977,13 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
     document.getElementById('langLabel').textContent = state.lang === 'zh' ? 'EN' : '中文';
     var echo = document.getElementById('tuiLangEcho');
     if (echo) echo.textContent = state.lang === 'zh' ? '简体中文' : 'EN';
+    var archImg = document.getElementById('archDiagramImg');
+    if (archImg) {
+      archImg.src = state.lang === 'zh' ? 'screenshots/architecture-zh.png' : 'screenshots/architecture-en.png';
+      archImg.alt = state.lang === 'zh'
+        ? 'cap 系统架构 — 案例驱动 5 阶段移动逆向与服务还原架构'
+        : 'cap System Architecture — Case-Driven 5-Stage Mobile RE & Service-Reconstruction Pipeline';
+    }
     try { localStorage.setItem('cap.docs.lang', state.lang); } catch (_) {}
     updateHeroChrome();
     renderLightbox();

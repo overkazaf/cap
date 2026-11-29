@@ -179,151 +179,27 @@ The comparison table uses `⧗ experimental` where `cap`'s support exists but is
 
 ### System Overview
 
-```mermaid
-flowchart TB
-    subgraph Client["Client & Localization Layer (EN / 简体中文)"]
-        CLI["cap CLI<br/>(cobra + i18n)"]
-        TUI["cap TUI<br/>(double-buffered ANSI)"]
-        GUI["cap GUI<br/>(Wails v2 + Svelte 4)"]
-        TTY["Embedded Terminal<br/>(multi-tab PTY)"]
-    end
-
-    subgraph Pipeline["Pipeline, Case & Onboarding Layer"]
-        PIPE["Pipeline Hub & 5-Stage Orchestrator<br/>(internal/pipeline · Auto-Intake / Parity / Promote)"]
-        NOTES["RE Case Notebook & Redacted Reports<br/>(internal/notes · AXML APK Scan / Evidence Board)"]
-        ONBOARD["3-Layer Onboarding & SignLab Sandbox<br/>(Wizard / Spotlight Tour / Checklist / Demo)"]
-    end
-
-    subgraph Core["Core Engine"]
-        PROXY["MITM Proxy<br/>(goproxy + rules/breakpoints)"]
-        STORE["Flow Store<br/>(SQLite WAL)"]
-        REPLAY["Request Replay<br/>+ Diff & Sequence Engine"]
-    end
-
-    subgraph Analysis["Analysis & Reverse Engineering"]
-        RECON["Site Recon & Scanner<br/>(DNS / WHOIS / TLS / Subdomains / Nmap)"]
-        AI["AI Assistant & Auto-Heal<br/>(OpenAI / Claude / Gemini / Ollama · Diff · Loop)"]
-        SIGN["Sign Inference<br/>(MD5/SHA/HMAC)"]
-        TRACE["DeepTrace & Source Mapper<br/>(jadx / DEX / Call Graph)"]
-        DETECT["Param Detector<br/>(sign / ts / nonce)"]
-        RELAB["RE Lab & Pro Suite<br/>(r2 / Unidbg / Qiling / angr / JADX↔JNI / iOS)"]
-        CRYPTOLAB["CryptoLab & DFA<br/>(Codecs / SM4 / Protobuf / AES-128 DFA)"]
-        TLSKIT["TLS / mTLS Kit<br/>(6 JA3 Profiles / APK Certs / Flutter / Cronet)"]
-        DEOBF["Deobf & VMP Engine<br/>(Packer / OLLVM / SVC / VMP)"]
-        EXECTRACE["ExecTrace & Taint<br/>(Multi-format / Taint / Diff)"]
-    end
-
-    subgraph Service["Service Gateway & Integration Hub"]
-        GW["Open API HTTP Gateway<br/>(:9090 / Cache / Circuit / Prom / Docker)"]
-        POOLS["Proxy, Device & Account Pools<br/>(Singleflight 401/403 Refresh / TLS+mTLS)"]
-        SIGNERS["Pluggable Signers & Managed Workers<br/>(HMAC / Script / HTTP / 1-8 Worker Pool / Frida)"]
-    end
-
-    subgraph Export["Export Layer"]
-        CODEGEN["Code Generator<br/>(curl/py/go/java/js)"]
-        AGENT["Agent Exporter<br/>(compact JSONL)"]
-    end
-
-    subgraph Capture["Stream Layer (Experimental)"]
-        WS["WebSocket<br/>Frame Parser"]
-        SSE["SSE Stream<br/>Parser"]
-    end
-
-    subgraph Device["Android Device & Guard Layer"]
-        ADB["Android ADB<br/>(proxy + 3-strategy cert)"]
-        GUARD["Cap Companion Guard APK<br/>(ProxyGuardService Watchdog)"]
-    end
-
-    subgraph Unpin["Frida Studio & SSL Unpinning Layer"]
-        FRIDA["Frida Studio & Bridge<br/>(server deploy / hot-reload / hooks)"]
-        PATCH["APK Patcher<br/>(NSConfig)"]
-        CODESHARE["CodeShare<br/>(fingerprint → script)"]
-    end
-
-    CLI --> PROXY
-    CLI --> PIPE
-    TUI --> PROXY
-    TUI --> STORE
-    GUI --> PROXY
-    GUI --> PIPE
-    GUI --> ONBOARD
-    GUI --> TTY
-    PIPE --> NOTES
-    PIPE --> STORE
-    PIPE --> DEOBF
-    PIPE --> RELAB
-    PIPE --> SIGNERS
-    ONBOARD --> PIPE
-    PROXY --> STORE
-    PROXY --> WS
-    PROXY --> SSE
-    WS --> STORE
-    SSE --> STORE
-    STORE --> CODEGEN
-    STORE --> AGENT
-    STORE --> SIGN
-    STORE --> REPLAY
-    STORE --> GW
-    STORE --> RECON
-    AI --> RELAB
-    AI --> FRIDA
-    TRACE --> STORE
-    TRACE --> FRIDA
-    TRACE --> RELAB
-    TRACE --> DEOBF
-    RELAB --> EXECTRACE
-    RELAB --> CRYPTOLAB
-    DEOBF --> FRIDA
-    DEOBF --> TLSKIT
-    GW --> POOLS
-    GW --> SIGNERS
-    GW --> TLSKIT
-    SIGNERS --> RELAB
-    SIGNERS --> FRIDA
-    DETECT --> STORE
-    ADB --> PROXY
-    ADB --> GUARD
-    ADB --> FRIDA
-    ADB --> PATCH
-    ADB --> POOLS
-    CODESHARE --> FRIDA
-
-    style Client fill:#1e3a5f,color:#fff
-    style Pipeline fill:#0f766e,color:#fff
-    style Core fill:#14532d,color:#fff
-    style Analysis fill:#7c2d12,color:#fff
-    style Service fill:#1e40af,color:#fff
-    style Export fill:#581c87,color:#fff
-    style Capture fill:#7f1d1d,color:#fff
-    style Device fill:#164e63,color:#fff
-    style Unpin fill:#713f12,color:#fff
-```
+<p align="center">
+  <img src="docs/screenshots/architecture-en.png" alt="cap System Architecture — Case-Driven 5-Stage Mobile RE & Service-Reconstruction Pipeline" width="100%">
+</p>
 
 ### Data Flow
 
 ```mermaid
 sequenceDiagram
-    participant Phone as Android Device + Cap Guard APK
-    participant Proxy as cap MITM Proxy
-    participant Store as SQLite (WAL)
-    participant Detect as Param Detector
-    participant Sign as Sign Inference
-    participant Export as GUI / TUI / Exporter
+    participant Target as APK / Android Device
+    participant Intake as MITM / Auto-Intake
+    participant Store as Pipeline & Case Store
+    participant RE as RE / Emulate + AI Auto-Heal
+    participant GW as Parity & Service Gateway
 
-    Phone->>Proxy: HTTP/HTTPS request (Watchdog probes every 3s)
-    Proxy->>Proxy: Rules / Breakpoints & MITM intercept
-    Proxy->>Store: Save Flow
-    Proxy->>Phone: Forward to upstream & return response
-    Proxy-->>Store: Update Flow (response & timing)
-
-    Store->>Detect: Analyze params
-    Detect-->>Store: Tag sign_params
-
-    Store->>Sign: Analyze sign values across requests
-    Sign-->>Store: Algorithm guess & brute-force check
-
-    Store->>Export: Live stream / cap tui / cap export
-    Export-->>Export: GUI Inspector / cURL / Python / JSONL
+    Target->>Intake: APK binary or live HTTPS traffic (Guard v1.3.2 3s heartbeat)
+    Intake->>Store: 6-step Auto-Intake findings & SQLite WAL captured flows
+    Store->>RE: Case context, DeepTrace graph & sign candidate flows
+    RE->>RE: Static/Frida + Unidbg/Qiling/angr (bounded ≤5-round AI Auto-Heal)
+    RE->>GW: Candidate signer output → byte-diff Signature Parity check
+    GW-->>Store: Verified match → Redacted Case Report (.md)
+    GW-->>GW: 1-Click Promote → /gw/<slug> Open API (Pools · Workers · Docker)
 ```
 
 ---

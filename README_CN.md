@@ -1,18 +1,37 @@
 # cap
 
 <p align="center">
-  <strong>商业级 HTTP(S) MITM 抓包与移动逆向工程工作台</strong><br>
+  <strong>Capture（捕获）· Analyze（剖析）· Publish（发布）—— 递归式 HTTP(S) MITM 抓包与移动逆向工作台</strong><br>
   原生桌面 GUI · 全屏交互式 TUI · Android 守护伴侣 APK · 中英双语 · LLM 友好输出
 </p>
 
 <p align="center">
   <a href="README.md">English</a> ·
   <a href="https://overkazaf.github.io/cap/">文档与预览站</a> ·
+  <a href="#设计理念">设计理念</a> ·
   <a href="#产品界面预览">界面预览</a> ·
   <a href="#安装与构建">安装与构建</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#命令参考">CLI / TUI 命令参考</a>
 </p>
+
+---
+
+<a id="设计理念"></a>
+## 设计理念：Capture · Analyze · Publish（递归闭环）
+
+> **`cap` = `C`apture（捕获）→ `A`nalyze（剖析）→ `P`ublish（发布）→ 持续迭代。**
+> 移动逆向的终点不该是一次性易碎脚本，而是一条**可递归的工程闭环**——每一次发布出去的产物，都会为下一轮观测、差分与修复提供精确输入。
+
+| 阶段 | 对应流水线 | 闭环职责 |
+| :--- | :--- | :--- |
+| **C · Capture（捕获）** | `阶段 01–02` | 采集一手现场事实——实时 HTTPS 流量（`MITM 代理` + `Android 守护 APK`）、静态二进制与安装包（`一键 APK 自动入案`）以及目标资产画像（`Site Recon`）。 |
+| **A · Analyze（剖析）** | `阶段 03–04` | 把黑盒样本还原为可验证的白盒逻辑——`DeepTrace` 调用图谱、`r2` / `JADX↔JNI` 静态联动、`Frida` 动态注入、`Unidbg / Qiling / angr` 仿真、`CryptoLab / DFA` 密码分析，以及逐字节对齐的 `签名一致性校验`。 |
+| **P · Publish（发布）** | `阶段 05 + 案例` | 交付长期可维护的工程产物——将验通的算法直接晋升为生产级 `/gw/<slug>` Open API 服务（`服务网关 Pro` 内置代理/设备/账号/Worker 池、OpenAPI 与 Docker 导出），并生成自动脱敏的 Markdown 调查报告（`逆向案例笔记本`）。 |
+
+**为什么是递归闭环？**
+- **宏观递归（`P ↺ C` 跨版本演进闭环）**：线上协议会持续迭代——当目标 App 轮换盐值、升级 Native 签名库或返回 `401/403` 风控挑战时，**已发布**网关的异常观测与新抓流量会直接回流到 **Capture**，触发差分 **Analyze**（`签名一致性比对`、`ExecTrace 轨迹 Diff`、`AI 自动自愈`），并在不中断下游调用方的前提下热替换 **Publish** 侧签名器。
+- **微观递归（阶段内分形闭环）**：同样的 `C → A → P` 节奏也嵌套在每一步逆向工作里——`抓包捕获流量 → 分析调用链路 → 注入/发布 Frida Hook → 捕获更深层运行时状态`，以及 `运行仿真脚本 → 捕获报错现场 → AI 诊断剖析 → 打补丁发布 → 自动重跑`（有界 `≤5` 轮 `AI 自动自愈`）。
 
 ---
 

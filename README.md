@@ -10,18 +10,37 @@
 # cap
 
 <p align="center">
-  <strong>Commercial-grade HTTP(S) MITM proxy &amp; reverse-engineering workbench</strong><br>
+  <strong>Capture · Analyze · Publish — a recursive HTTP(S) MITM proxy &amp; mobile reverse-engineering workbench</strong><br>
   Native Desktop GUI · Full-Screen Interactive TUI · Android Companion Guard · EN / 简体中文 · LLM-Ready Output
 </p>
 
 <p align="center">
   <a href="README_CN.md">中文文档</a> ·
   <a href="https://overkazaf.github.io/cap/">Documentation &amp; Preview</a> ·
+  <a href="#philosophy">Philosophy</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#install--build">Install &amp; Build</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#command-reference">CLI &amp; TUI Reference</a>
 </p>
+
+---
+
+<a id="philosophy"></a>
+## Philosophy: Capture · Analyze · Publish (The Recursive Loop)
+
+> **`cap` = `C`apture → `A`nalyze → `P`ublish (→ repeat).**
+> Mobile reverse engineering shouldn't end as a brittle one-off script — it is a **recursive engineering loop** where every published output feeds the next cycle of observation and refinement.
+
+| Phase | Pipeline Scope | Role in the Loop |
+| :--- | :--- | :--- |
+| **C · Capture** | `Stages 01–02` | Collect raw ground truth — live HTTPS flows (`MITM Proxy` + `Android Guard APK`), static binaries/APKs (`1-Click APK Auto-Intake`), and target assets (`Site Recon`). |
+| **A · Analyze** | `Stages 03–04` | Turn black-box captures into verified white-box logic — `DeepTrace` call graphs, `r2` / `JADX↔JNI`, `Frida` hooks, `Unidbg / Qiling / angr` emulation, `CryptoLab / DFA`, and byte-for-byte `Signature Parity` verification. |
+| **P · Publish** | `Stage 05 + Case` | Deliver durable artifacts — promote verified algorithms into production `/gw/<slug>` Open API services (`Service Gateway Pro` with Proxy/Device/Account/Worker pools, OpenAPI & Docker) and export redacted Markdown investigation reports (`Case Notebook`). |
+
+**Why Recursive?**
+- **Macro-recursion (`P ↺ C` across target versions)**: Protocols evolve — when an upstream app rotates salts, bumps a native signer, or triggers `401/403` challenges, the **Published** Gateway's failure telemetry and fresh captures loop directly back into **Capture**, drive differential **Analysis** (`Signature Parity`, `ExecTrace Diff`, `AI Auto-Heal`), and hot-swap the **Published** signer without breaking downstream callers.
+- **Micro-recursion (fractal loops inside stages)**: The same `C → A → P` pattern recurses inside every investigation — `Capture flow → Analyze trace → Publish Frida hook → Capture deeper runtime state`, and `Run harness → Capture failure → AI Analyze → Patch/Publish → Re-Run` (bounded `≤5`-round `AI Auto-Heal`).
 
 ---
 

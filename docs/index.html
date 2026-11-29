@@ -1235,7 +1235,7 @@ footer {
       <span data-i18n="hero.eyebrow">6-Stage RE Pipeline · 3-Layer Interactive Onboarding · SignLab Sandbox · AI Auto-Heal · Service Gateway Pro · Android Guard v1.3.2</span>
     </div>
     <h1 data-i18n-html="hero.title">Case-Driven <span class="accent">6-Stage RE</span> &amp; Service-Reconstruction Workbench</h1>
-    <p class="hero-sub" data-i18n="hero.sub">From 1-Click APK Auto-Intake, 3-Layer Interactive Onboarding + built-in SignLab sandbox, and RE Notebook to 6-swimlane DeepTrace Call Graphs, Unidbg/Qiling/angr + AI Auto-Heal, Signature Parity Verifier, Promote-to-Gateway-Signer, and Android Companion Guard APK (v1.3.2) — shipped in one Go single binary.</p>
+    <p class="hero-sub" data-i18n="hero.sub">Built around the recursive Capture → Analyze → Publish loop: go from 1-Click APK Auto-Intake, live MITM + Android Guard APK (v1.3.2), and RE Notebook to DeepTrace Call Graphs, Unidbg/Qiling/angr + AI Auto-Heal, Signature Parity Verifier, and Promote-to-Gateway-Signer — shipped in one Go single binary.</p>
     <div class="hero-cta">
       <a href="#install" class="btn btn-primary">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
@@ -1250,7 +1250,8 @@ footer {
       </a>
     </div>
     <div class="hero-pills">
-      <span class="pill pill-accent">Nordic Aurora UI</span>
+      <span class="pill pill-accent" data-i18n="hero.pillCap">Capture · Analyze · Publish ↺</span>
+      <span class="pill">Nordic Aurora UI</span>
       <span class="pill">6-Stage RE Pipeline</span>
       <span class="pill">3-Layer Onboarding + SignLab</span>
       <span class="pill">RE Notebook (⌘J)</span>
@@ -1659,7 +1660,7 @@ footer {
     <div class="section-head">
       <div class="section-kicker" data-i18n="pipe.kicker">CASE-DRIVEN 6-STAGE PIPELINE ARCHITECTURE</div>
       <h2 data-i18n="pipe.title">From raw APK or live phone to production API in 6 guided stages</h2>
-      <p data-i18n="pipe.sub">Navigate the entire reverse-engineering &amp; service-reconstruction lifecycle with ⌘1–⌘6, ⌘0, ⌘,, the ⌘K 15-tool palette, and the ⌘J Quick Note Drawer — backed by 3-Layer Interactive Onboarding and the built-in SignLab Sandbox.</p>
+      <p data-i18n="pipe.sub">Run the Capture (Stages 01–02) → Analyze (Stages 03–04) → Publish (Stage 05 + Case) recursive loop via ⌘1–⌘6, ⌘K (15 tools), and ⌘J (Quick Note Drawer) — backed by 3-Layer Interactive Onboarding and the built-in SignLab Sandbox.</p>
     </div>
 
     <div class="arch-frame">
@@ -2429,7 +2430,8 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
       'nav.install': 'CLI & Install',
       'hero.eyebrow': '6-Stage RE Pipeline · 3-Layer Interactive Onboarding · SignLab Sandbox · AI Auto-Heal · Service Gateway Pro · Android Guard v1.3.2',
       'hero.title': 'Case-Driven <span class="accent">6-Stage RE</span> &amp; Service-Reconstruction Workbench',
-      'hero.sub': 'From 1-Click APK Auto-Intake, 3-Layer Interactive Onboarding + built-in SignLab sandbox, and RE Notebook to 6-swimlane DeepTrace Call Graphs, Unidbg/Qiling/angr + AI Auto-Heal, Signature Parity Verifier, Promote-to-Gateway-Signer, and Android Companion Guard APK (v1.3.2) — shipped in one Go single binary.',
+      'hero.sub': 'Built around the recursive Capture → Analyze → Publish loop: go from 1-Click APK Auto-Intake, live MITM + Android Guard APK (v1.3.2), and RE Notebook to DeepTrace Call Graphs, Unidbg/Qiling/angr + AI Auto-Heal, Signature Parity Verifier, and Promote-to-Gateway-Signer — shipped in one Go single binary.',
+      'hero.pillCap': 'Capture · Analyze · Publish ↺',
       'hero.ctaInstall': 'Install & Build',
       'hero.ctaGallery': 'Explore 13 Retina Captures',
       'hero.ctaGithub': 'View on GitHub',
@@ -2500,7 +2502,7 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
       'g4.desc': '3 missed probes, USB unplug, reboot (BootReceiver), notification action, or desktop StopProxy/Shutdown cleanly clears http_proxy and Root VPN/iptables rules.',
       'pipe.kicker': 'CASE-DRIVEN 6-STAGE PIPELINE ARCHITECTURE',
       'pipe.title': 'From raw APK or live phone to production API in 6 guided stages',
-      'pipe.sub': 'Navigate the entire reverse-engineering & service-reconstruction lifecycle with ⌘1–⌘6, ⌘0, ⌘,, the ⌘K 15-tool palette, and the ⌘J Quick Note Drawer — backed by 3-Layer Interactive Onboarding and the built-in SignLab Sandbox.',
+      'pipe.sub': 'Run the Capture (Stages 01–02) → Analyze (Stages 03–04) → Publish (Stage 05 + Case) recursive loop via ⌘1–⌘6, ⌘K (15 tools), and ⌘J (Quick Note Drawer) — backed by 3-Layer Interactive Onboarding and the built-in SignLab Sandbox.',
       'pipe.arch.title': 'System Architecture — 4-Tier Case-Driven 5-Stage Pipeline & Foundation Engines',
       'pipe.arch.desc': 'Auto-switches between English and Simplified Chinese architecture diagrams as you toggle EN ↔ 中文. Click to inspect full @2x Retina detail.',
       'pipe.hub.head': 'Command Center · Pipeline Hub',
@@ -2663,7 +2665,8 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
       'nav.install': '命令与构建',
       'hero.eyebrow': '6 阶段逆向流水线 · 3 层交互式引导 · SignLab 沙箱 · AI 自动自愈 · 生产级服务网关 · Android 守护 v1.3.2',
       'hero.title': '案件驱动的 <span class="accent">6 阶段移动逆向</span> 与服务化重构工作台',
-      'hero.sub': '从一键 APK 自动入案、3 层交互式引导与内置 SignLab 沙箱、逆向笔记本，到 DeepTrace 6 泳道调用图、Unidbg/Qiling/angr + 多模型 AI 自愈、签名一致性校验、一键晋升网关签名器与内嵌 Android 代理守护 APK（v1.3.2）—— 全部打包进单一 Go 二进制。',
+      'hero.sub': '围绕 Capture（捕获）→ Analyze（剖析）→ Publish（发布）递归闭环构建：从一键 APK 自动入案、实时 MITM + Android 守护 APK（v1.3.2）与逆向笔记本，到 DeepTrace 调用图、Unidbg/Qiling/angr + 多模型 AI 自愈、签名一致性校验与一键晋升网关签名器 —— 全部打包进单一 Go 二进制。',
+      'hero.pillCap': '捕获 · 剖析 · 发布 ↺',
       'hero.ctaInstall': '安装与构建',
       'hero.ctaGallery': '浏览 13 张 Retina 实拍',
       'hero.ctaGithub': '访问 GitHub',
@@ -2734,7 +2737,7 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
       'g4.desc': '连续 3 次失联、拔掉 USB、设备重启（BootReceiver）、通知栏快捷按钮或桌面端退出代理，均自动清除 http_proxy 与 VPN iptables 规则。',
       'pipe.kicker': '案件驱动的 6 阶段流水线架构',
       'pipe.title': '从原始 APK 或真机抓包到生产级 API，6 大引导阶段一气呵成',
-      'pipe.sub': '通过 ⌘1–⌘6、⌘0、⌘,、⌘K 15 工具命令面板与 ⌘J 快捷笔记抽屉掌控移动逆向与服务化全流程，内置 3 层交互式引导与 SignLab 沙箱。',
+      'pipe.sub': '围绕捕获（阶段 01–02）→ 剖析（阶段 03–04）→ 发布（阶段 05 + 案例）递归闭环，通过 ⌘1–⌘6、⌘K（15 项工具）与 ⌘J（快捷笔记抽屉）串联移动逆向与服务化全流程，并内置 3 层交互式引导与 SignLab 沙箱。',
       'pipe.arch.title': '系统架构蓝图 — 四层案例驱动 5 阶段流水线与横切基础引擎',
       'pipe.arch.desc': '随右上角 EN ↔ 中文 切换自动热切换中英文高清架构图，点击可进入全屏灯箱查看 @2x Retina 细节。',
       'pipe.hub.head': '指挥中心 · Pipeline Hub 流水线中枢',

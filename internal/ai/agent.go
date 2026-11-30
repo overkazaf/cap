@@ -36,9 +36,13 @@ const (
 	AgentEventPaused           = "paused"
 	AgentEventError            = "error"
 
+	// AgentMaxStepsUnlimited runs the agent loop without a finite step cap until
+	// the model finishes, asks the user, hits an approval gate, or is cancelled.
+	AgentMaxStepsUnlimited = -1
+
 	defaultAgentMaxSteps    = 8
 	minAgentMaxSteps        = 1
-	maxAgentMaxSteps        = 50
+	maxAgentMaxSteps        = 200
 	maxAgentStepOutputBytes = 32 * 1024
 	maxAgentPromptStepBytes = 4096
 )
@@ -504,7 +508,7 @@ func (r *AgentRunner) RunAgent(
 		} else {
 			session.Mode = normalizeAgentMode(session.Mode)
 		}
-		if req.MaxSteps > 0 {
+		if req.MaxSteps != 0 {
 			session.MaxSteps = normalizeAgentMaxSteps(req.MaxSteps)
 		} else {
 			session.MaxSteps = normalizeAgentMaxSteps(session.MaxSteps)
@@ -558,16 +562,35 @@ func (r *AgentRunner) RunAgent(
 		session.Steps = []AgentStep{}
 	}
 
-	if err := r.persistSession(run, path, session); err != nil {
-		return nil, err
+	var stepBudget int
+	if session.MaxSteps == AgentMaxStepsUnlimited {
+		stepBudget = AgentMaxStepsUnlimited
+	} else if req.Resume && followUp == "" && existing != nil {
+		if rem := session.MaxSteps - len(session.Steps); rem > 0 {
+			stepBudget = rem
+		} else {
+			batch := session.MaxSteps
+			if req.MaxSteps > 0 {
+				batch = normalizeAgentMaxSteps(req.MaxSteps)
+			}
+			if batch < minAgentMaxSteps {
+				batch = defaultAgentMaxSteps
+			}
+			stepBudget = batch
+			if expanded := len(session.Steps) + stepBudget; expanded > session.MaxSteps {
+				if expanded > maxAgentMaxSteps {
+					session.MaxSteps = maxAgentMaxSteps
+				} else {
+					session.MaxSteps = expanded
+				}
+			}
+		}
+	} else {
+		stepBudget = session.MaxSteps
 	}
 
-	stepBudget := session.MaxSteps
-	if req.Resume && followUp == "" && existing != nil {
-		rem := session.MaxSteps - len(session.Steps)
-		if rem > 0 {
-			stepBudget = rem
-		}
+	if err := r.persistSession(run, path, session); err != nil {
+		return nil, err
 	}
 
 	locale := NormalizeLocale(req.Locale)
@@ -719,12 +742,18 @@ func (r *AgentRunner) ApproveAgentStep(
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	})
 
-	remaining := session.MaxSteps - len(session.Steps)
-	if remaining < 1 {
-		remaining = 1
+	var stepBudget int
+	if session.MaxSteps == AgentMaxStepsUnlimited {
+		stepBudget = AgentMaxStepsUnlimited
+	} else {
+		remaining := session.MaxSteps - len(session.Steps)
+		if remaining < 1 {
+			remaining = 1
+		}
+		stepBudget = remaining
 	}
 	locale := NormalizeLocale(savedLocale)
-	return r.executeLoop(runCtx, run, path, session, profile, locale, "", remaining, tools, execTool, emit)
+	return r.executeLoop(runCtx, run, path, session, profile, locale, "", stepBudget, tools, execTool, emit)
 }
 
 func (r *AgentRunner) executeLoop(
@@ -753,7 +782,7 @@ func (r *AgentRunner) executeLoop(
 	systemPrompt := buildAgentSystemPrompt(tools, locale)
 	followUpStartIdx := len(session.Steps)
 
-	for iter := 0; iter < stepBudget; iter++ {
+	for iter := 0; stepBudget < 0 || iter < stepBudget; iter++ {
 		if ctx.Err() != nil {
 			session.Status = AgentStatusPaused
 			_ = r.persistSession(run, path, session)
@@ -1062,8 +1091,9 @@ func (r *AgentRunner) executeLoop(
 		}
 	}
 
-	// Reached step budget without explicit finish.
+	// Reached finite step budget without explicit finish.
 	session.Status = AgentStatusPaused
+	session.PendingApproval = nil
 	if err := r.persistSession(run, path, session); err != nil {
 		return nil, err
 	}
@@ -1071,7 +1101,7 @@ func (r *AgentRunner) executeLoop(
 		CaseID:    session.CaseID,
 		Phase:     AgentEventPaused,
 		StepIndex: len(session.Steps),
-		Message:   fmt.Sprintf("Reached max step budget (%d); resume or send follow-up to continue.", stepBudget),
+		Message:   fmt.Sprintf("Reached step limit (%d steps). Click Continue or switch to Unlimited to keep going.", len(session.Steps)),
 		Session:   session.Clone(),
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	})
@@ -1240,7 +1270,11 @@ func buildAgentUserPrompt(
 	if session.DeviceSerial != "" {
 		fmt.Fprintf(&b, "Device Serial: %s\n", clean(session.DeviceSerial))
 	}
-	fmt.Fprintf(&b, "Step Budget: %d of %d in current run\n", currentIter, stepBudget)
+	if stepBudget < 0 || session.MaxSteps < 0 {
+		fmt.Fprintf(&b, "Step Budget: %d of unlimited in current run\n", currentIter)
+	} else {
+		fmt.Fprintf(&b, "Step Budget: %d of %d in current run\n", currentIter, stepBudget)
+	}
 
 	if len(session.Steps) > 0 {
 		b.WriteString("\nPrevious Steps:\n")
@@ -1473,11 +1507,11 @@ func normalizeAgentMode(mode string) string {
 }
 
 func normalizeAgentMaxSteps(n int) int {
-	if n <= 0 {
-		return defaultAgentMaxSteps
+	if n < 0 {
+		return AgentMaxStepsUnlimited
 	}
-	if n < minAgentMaxSteps {
-		return minAgentMaxSteps
+	if n == 0 {
+		return defaultAgentMaxSteps
 	}
 	if n > maxAgentMaxSteps {
 		return maxAgentMaxSteps

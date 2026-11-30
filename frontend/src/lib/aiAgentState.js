@@ -19,12 +19,16 @@ export const aiAgentAutoPromptedCases = new Set()
 
 export const AGENT_MIN_STEPS = 1
 export const AGENT_DEFAULT_MAX_STEPS = 8
-export const AGENT_MAX_STEPS_LIMIT = 50
-export const AGENT_MAX_STEPS_OPTIONS = [8, 12, 20, 35, 50]
+export const AGENT_MAX_STEPS_LIMIT = 200
+export const AGENT_MAX_STEPS_UNLIMITED = -1
+export const AGENT_MAX_STEPS_OPTIONS = [12, 30, 60, 100, 200]
 
 export function clampAgentMaxSteps(value, fallback = AGENT_DEFAULT_MAX_STEPS) {
+  if (value === null || value === undefined || value === '') return fallback
   const num = Number(value)
-  if (!Number.isFinite(num) || num <= 0) return fallback
+  if (!Number.isFinite(num)) return fallback
+  if (num < 0) return AGENT_MAX_STEPS_UNLIMITED
+  if (num < AGENT_MIN_STEPS) return fallback
   return Math.min(AGENT_MAX_STEPS_LIMIT, Math.max(AGENT_MIN_STEPS, Math.round(num)))
 }
 
@@ -139,7 +143,7 @@ function syncStatusFromSession(sess) {
   const running = st === 'running'
   aiAgentRunning.set(running)
   aiAgentPhase.set(st === 'idle' ? '' : st)
-  if (!running) {
+  if (!running && st !== 'paused') {
     aiAgentLiveMessage.set('')
   }
 }
@@ -171,6 +175,7 @@ export async function loadAIAgentSession(caseId = '') {
     }
     const normalized = normalizeAgentSession(raw)
     aiAgentSession.set(normalized)
+    aiAgentLiveMessage.set('')
     syncStatusFromSession(normalized)
     return normalized
   } catch (err) {
@@ -321,7 +326,9 @@ export function applyAgentEvent(ev) {
 
   if (terminalPhases.has(phase) || (sessStatus && sessStatus !== 'running')) {
     aiAgentRunning.set(false)
-    if (phase === 'completed' || phase === 'paused' || phase === 'awaiting_approval') {
+    if (phase === 'completed' || phase === 'awaiting_approval') {
+      aiAgentLiveMessage.set('')
+    } else if (phase === 'paused' && !ev.message) {
       aiAgentLiveMessage.set('')
     }
   } else if (activePhases.has(phase) || sessStatus === 'running') {

@@ -11,7 +11,9 @@
   import {
     AGENT_GOAL_PRESETS,
     AGENT_MIN_STEPS,
+    AGENT_DEFAULT_MAX_STEPS,
     AGENT_MAX_STEPS_LIMIT,
+    AGENT_MAX_STEPS_UNLIMITED,
     AGENT_MAX_STEPS_OPTIONS,
     clampAgentMaxSteps,
     aiAgentDrawerOpen,
@@ -42,12 +44,15 @@
 
   // Local form & UI state
   let mode = 'auto' // 'auto' | 'step'
-  let maxSteps = 8
+  let maxSteps = AGENT_DEFAULT_MAX_STEPS
+  let lastFiniteMaxSteps = AGENT_DEFAULT_MAX_STEPS
+  let goalConfigCollapsed = false
   let goalInput = ''
   let selectedPresetId = ''
   let followUpInput = ''
 
   let starting = false
+  let startingKind = '' // 'start' | 'continue' | 'followup'
   let approving = false
   let skipping = false
   let stopping = false
@@ -106,6 +111,26 @@
     ? ($aiAgentPhase || 'running')
     : (session?.status || '')
 
+  $: isUnlimitedSteps = maxSteps === AGENT_MAX_STEPS_UNLIMITED
+  $: sessionMaxSteps = session ? clampAgentMaxSteps(session.max_steps, maxSteps) : maxSteps
+  $: isSessionUnlimited = sessionMaxSteps === AGENT_MAX_STEPS_UNLIMITED
+  $: isPausedWithoutApproval = Boolean(
+    !$aiAgentRunning &&
+    !hasPendingApproval &&
+    session?.status === 'paused'
+  )
+  $: pausedBannerText = String($aiAgentLiveMessage || '').trim() || $t('aiAgent.live.pausedDefaultMsg')
+  $: stepProgressLabel = isSessionUnlimited
+    ? $t('aiAgent.timeline.stepProgressUnlimited', { done: steps.length })
+    : $t('aiAgent.timeline.stepProgress', { done: steps.length, max: sessionMaxSteps })
+  $: stepBudgetShortLabel = isSessionUnlimited
+    ? $t('aiAgent.goal.stepBudgetUnlimited', { done: steps.length })
+    : $t('aiAgent.goal.stepBudgetShort', { done: steps.length, max: sessionMaxSteps })
+
+  $: if (!hasCachedSession) {
+    goalConfigCollapsed = false
+  }
+
   $: liveBannerText = buildLiveBannerText($aiAgentPhase, $aiAgentLiveMessage, steps, $t)
 
   $: apkBasename = baseName(currentCase?.target_apk || session?.target_apk || '')
@@ -155,12 +180,15 @@
         mode = session.mode
       }
       const sessMaxSteps = Number(session.max_steps)
-      if (
+      if (sessMaxSteps === AGENT_MAX_STEPS_UNLIMITED) {
+        maxSteps = AGENT_MAX_STEPS_UNLIMITED
+      } else if (
         Number.isInteger(sessMaxSteps) &&
         sessMaxSteps >= AGENT_MIN_STEPS &&
         sessMaxSteps <= AGENT_MAX_STEPS_LIMIT
       ) {
         maxSteps = sessMaxSteps
+        lastFiniteMaxSteps = sessMaxSteps
       }
     } else if (!sig) {
       lastAppliedSessionSig = ''
@@ -183,6 +211,7 @@
 
   function resetTransientUI(clearDraft = false) {
     confirmingClear = false
+    goalConfigCollapsed = false
     noteSaved = false
     lastSummarySaved = ''
     thinkingOverrides = {}
@@ -323,6 +352,27 @@
     outputOverrides = { ...outputOverrides, [key]: next }
   }
 
+  function selectFiniteMaxSteps(val) {
+    const clamped = Math.min(AGENT_MAX_STEPS_LIMIT, Math.max(AGENT_MIN_STEPS, Math.round(Number(val))))
+    maxSteps = clamped
+    lastFiniteMaxSteps = clamped
+  }
+
+  function toggleUnlimitedSteps() {
+    if ($aiAgentRunning) return
+    if (maxSteps === AGENT_MAX_STEPS_UNLIMITED) {
+      const next = Number.isFinite(Number(lastFiniteMaxSteps)) && Number(lastFiniteMaxSteps) >= AGENT_MIN_STEPS
+        ? Math.min(AGENT_MAX_STEPS_LIMIT, Math.round(Number(lastFiniteMaxSteps)))
+        : AGENT_DEFAULT_MAX_STEPS
+      maxSteps = next
+    } else {
+      if (Number.isFinite(Number(maxSteps)) && Number(maxSteps) >= AGENT_MIN_STEPS) {
+        lastFiniteMaxSteps = Math.min(AGENT_MAX_STEPS_LIMIT, Math.round(Number(maxSteps)))
+      }
+      maxSteps = AGENT_MAX_STEPS_UNLIMITED
+    }
+  }
+
   function handleSelectPreset(preset) {
     selectedPresetId = preset.id
     goalInput = translate(preset.goalKey)
@@ -330,7 +380,7 @@
       mode = preset.defaultMode
     }
     if (Number.isFinite(Number(preset.maxSteps)) && Number(preset.maxSteps) > 0) {
-      maxSteps = clampAgentMaxSteps(preset.maxSteps)
+      selectFiniteMaxSteps(preset.maxSteps)
     }
     focusGoalTextarea()
   }
@@ -342,14 +392,26 @@
     if (!Number.isFinite(parsed)) return
     const clamped = Math.min(AGENT_MAX_STEPS_LIMIT, Math.max(AGENT_MIN_STEPS, Math.trunc(parsed)))
     maxSteps = clamped
+    lastFiniteMaxSteps = clamped
     if (clamped !== parsed || raw !== String(clamped)) {
       ev.currentTarget.value = String(clamped)
     }
   }
 
   function handleMaxStepsBlur(ev) {
-    const clamped = clampAgentMaxSteps(ev.currentTarget.value, maxSteps)
+    const raw = String(ev.currentTarget.value ?? '').trim()
+    if (raw === '') {
+      ev.currentTarget.value = maxSteps === AGENT_MAX_STEPS_UNLIMITED ? '' : String(maxSteps)
+      return
+    }
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed)) {
+      ev.currentTarget.value = maxSteps === AGENT_MAX_STEPS_UNLIMITED ? '' : String(maxSteps)
+      return
+    }
+    const clamped = Math.min(AGENT_MAX_STEPS_LIMIT, Math.max(AGENT_MIN_STEPS, Math.round(parsed)))
     maxSteps = clamped
+    lastFiniteMaxSteps = clamped
     ev.currentTarget.value = String(clamped)
   }
 
@@ -429,6 +491,7 @@
   async function handleStartOrResume(resume = false) {
     if (!$isAIConfigured || $aiAgentRunning || starting) return
     const cleanGoal = String(goalInput || session?.goal || '').trim()
+    const typedFollowUp = resume ? String(followUpInput || '').trim() : ''
     if (!resume && !cleanGoal) {
       toast.warning(translate('aiAgent.toast.goalRequired'))
       focusGoalTextarea()
@@ -436,15 +499,19 @@
     }
 
     starting = true
+    startingKind = resume ? 'continue' : 'start'
     confirmingClear = false
     aiAgentImportedCaseHint.set(null)
+    if (typedFollowUp) {
+      followUpInput = ''
+    }
     try {
       maxSteps = clampAgentMaxSteps(maxSteps)
       const result = await runAIAgent({
         case_id: currentCaseId,
         case_name: currentCaseName,
-        goal: cleanGoal,
-        follow_up: '',
+        goal: cleanGoal || typedFollowUp,
+        follow_up: typedFollowUp,
         mode,
         profile_id: $activeAIProfile?.id || '',
         locale: $locale || 'en',
@@ -464,10 +531,16 @@
       }
     } catch (err) {
       if (!destroyed) {
+        if (typedFollowUp && !followUpInput) {
+          followUpInput = typedFollowUp
+        }
         toast.error(translate('aiAgent.toast.startFailed', { error: err?.message || err }))
       }
     } finally {
-      if (!destroyed) starting = false
+      if (!destroyed) {
+        starting = false
+        startingKind = ''
+      }
     }
   }
 
@@ -480,6 +553,7 @@
     }
 
     starting = true
+    startingKind = 'followup'
     confirmingClear = false
     const submitted = text
     followUpInput = ''
@@ -509,7 +583,10 @@
         toast.error(translate('aiAgent.toast.startFailed', { error: err?.message || err }))
       }
     } finally {
-      if (!destroyed) starting = false
+      if (!destroyed) {
+        starting = false
+        startingKind = ''
+      }
     }
   }
 
@@ -774,168 +851,251 @@
         {/if}
 
         <!-- Goal & Execution Mode Control Deck -->
-        <section class="cap-card goal-deck">
-          <!-- Mode Segmented Toggle -->
-          <div class="mode-row">
-            <div class="mode-label-col">
-              <span class="micro-label">{$t('aiAgent.mode.label')}</span>
-              <span class="mode-desc">
-                {mode === 'auto' ? $t('aiAgent.mode.autoDesc') : $t('aiAgent.mode.stepDesc')}
-              </span>
-            </div>
-            <div class="mode-toggle" role="group" aria-label={$t('aiAgent.mode.label')}>
+        <section class="cap-card goal-deck" class:goal-deck-collapsed={goalConfigCollapsed && hasCachedSession}>
+          {#if goalConfigCollapsed && hasCachedSession}
+            <div class="goal-collapsed-bar">
               <button
                 type="button"
-                class="mode-btn"
-                class:active={mode === 'auto'}
-                disabled={$aiAgentRunning}
-                on:click={() => (mode = 'auto')}
+                class="goal-collapse-btn"
+                aria-expanded="false"
+                on:click={() => (goalConfigCollapsed = false)}
               >
-                {$t('aiAgent.mode.auto')}
+                <Icon name="chevron-right" size={13} />
+                <span class="goal-collapsed-text truncate">
+                  {goalInput.trim() || session?.goal || $t('aiAgent.goal.expandConfig')}
+                </span>
               </button>
-              <button
-                type="button"
-                class="mode-btn"
-                class:active={mode === 'step'}
-                disabled={$aiAgentRunning}
-                on:click={() => (mode = 'step')}
-              >
-                {$t('aiAgent.mode.step')}
-              </button>
-            </div>
-          </div>
 
-          <!-- Context Chips (APK / Pkg / SO) -->
-          {#if apkBasename || pkgName || soBasename}
-            <div class="context-strip mono">
-              {#if apkBasename}
-                <span class="ctx-tag" title={currentCase?.target_apk || session?.target_apk}>
-                  <span class="ctx-k">{$t('aiAgent.goal.contextApk')}</span>
-                  <span class="ctx-v truncate">{apkBasename}</span>
+              <div class="goal-collapsed-controls">
+                <span class="step-budget-chip mono tabular-nums" title={$t('aiAgent.goal.maxStepsLabel')}>
+                  {stepBudgetShortLabel}
                 </span>
-              {/if}
-              {#if pkgName}
-                <span class="ctx-tag" title={pkgName}>
-                  <span class="ctx-k">{$t('aiAgent.goal.contextPkg')}</span>
-                  <span class="ctx-v truncate">{pkgName}</span>
-                </span>
-              {/if}
-              {#if soBasename}
-                <span class="ctx-tag" title={currentCase?.target_so || session?.target_so}>
-                  <span class="ctx-k">{$t('aiAgent.goal.contextSo')}</span>
-                  <span class="ctx-v truncate">{soBasename}</span>
-                </span>
-              {/if}
-            </div>
-          {/if}
-
-          <!-- Goal Prompt + Curated Presets -->
-          <div class="goal-field-group">
-            <label class="goal-prompt-label" for="ai-agent-goal-input">
-              <Icon name="sparkles" size={13} />
-              <span>{$t('aiAgent.goal.prompt')}</span>
-            </label>
-
-            <div class="preset-grid" aria-label={$t('aiAgent.goal.presetsLabel')}>
-              {#each AGENT_GOAL_PRESETS as preset (preset.id)}
                 <button
                   type="button"
-                  class="preset-chip"
-                  class:selected={selectedPresetId === preset.id}
+                  class="step-opt-btn unlimited-pill compact"
+                  class:active={isUnlimitedSteps}
                   disabled={$aiAgentRunning}
-                  title={$t(preset.descKey)}
-                  on:click={() => handleSelectPreset(preset)}
+                  title={$t('aiAgent.goal.unlimitedTooltip')}
+                  aria-pressed={isUnlimitedSteps}
+                  on:click={toggleUnlimitedSteps}
                 >
-                  <span class="preset-head">
-                    <Icon name={preset.icon} size={13} />
-                    <span class="preset-name truncate">{$t(preset.labelKey)}</span>
-                  </span>
-                  <span class="preset-desc">{$t(preset.descKey)}</span>
+                  {$t('aiAgent.goal.unlimitedOption')}
                 </button>
-              {/each}
-            </div>
-
-            <textarea
-              id="ai-agent-goal-input"
-              class="goal-textarea"
-              rows="3"
-              bind:this={goalTextareaEl}
-              bind:value={goalInput}
-              disabled={$aiAgentRunning}
-              placeholder={$t('aiAgent.goal.placeholder')}
-              on:keydown={handleGoalKeydown}
-            ></textarea>
-          </div>
-
-          <!-- Controls Row: Max Steps + Start / Resume -->
-          <div class="goal-controls-row">
-            <div class="max-steps-wrap">
-              <span class="micro-label">{$t('aiAgent.goal.maxStepsLabel')}</span>
-              <div class="steps-pills">
-                {#each AGENT_MAX_STEPS_OPTIONS as opt (opt)}
-                  <button
-                    type="button"
-                    class="step-opt-btn tabular-nums"
-                    class:active={maxSteps === opt}
-                    disabled={$aiAgentRunning}
-                    on:click={() => (maxSteps = opt)}
-                  >
-                    {$t('aiAgent.goal.maxStepsOption', { n: opt })}
-                  </button>
-                {/each}
                 <input
                   type="number"
-                  class="step-custom-input mono tabular-nums"
-                  class:active={!AGENT_MAX_STEPS_OPTIONS.includes(maxSteps)}
+                  class="step-custom-input compact mono tabular-nums"
+                  class:active={!isUnlimitedSteps && !AGENT_MAX_STEPS_OPTIONS.includes(maxSteps)}
                   min={AGENT_MIN_STEPS}
                   max={AGENT_MAX_STEPS_LIMIT}
                   step="1"
                   inputmode="numeric"
-                  value={maxSteps}
+                  placeholder={$t('aiAgent.goal.customStepsPlaceholder')}
+                  value={isUnlimitedSteps ? '' : maxSteps}
                   disabled={$aiAgentRunning}
                   aria-label={$t('aiAgent.goal.maxStepsLabel')}
-                  title={`${AGENT_MIN_STEPS}–${AGENT_MAX_STEPS_LIMIT}`}
+                  title={$t('aiAgent.goal.customStepsTooltip')}
                   on:input={handleMaxStepsInput}
                   on:blur={handleMaxStepsBlur}
                 />
+                <button
+                  type="button"
+                  class="goal-expand-pill"
+                  on:click={() => (goalConfigCollapsed = false)}
+                >
+                  <Icon name="sliders" size={11} />
+                  <span>{$t('aiAgent.goal.expandConfig')}</span>
+                </button>
+              </div>
+            </div>
+          {:else}
+            <!-- Mode Segmented Toggle -->
+            <div class="mode-row">
+              <div class="mode-label-col">
+                <span class="micro-label">{$t('aiAgent.mode.label')}</span>
+                <span class="mode-desc">
+                  {mode === 'auto' ? $t('aiAgent.mode.autoDesc') : $t('aiAgent.mode.stepDesc')}
+                </span>
+              </div>
+              <div class="mode-right-controls">
+                <div class="mode-toggle" role="group" aria-label={$t('aiAgent.mode.label')}>
+                  <button
+                    type="button"
+                    class="mode-btn"
+                    class:active={mode === 'auto'}
+                    disabled={$aiAgentRunning}
+                    on:click={() => (mode = 'auto')}
+                  >
+                    {$t('aiAgent.mode.auto')}
+                  </button>
+                  <button
+                    type="button"
+                    class="mode-btn"
+                    class:active={mode === 'step'}
+                    disabled={$aiAgentRunning}
+                    on:click={() => (mode = 'step')}
+                  >
+                    {$t('aiAgent.mode.step')}
+                  </button>
+                </div>
+                {#if hasCachedSession}
+                  <button
+                    type="button"
+                    class="goal-expand-pill"
+                    aria-expanded="true"
+                    title={$t('aiAgent.goal.collapseConfig')}
+                    on:click={() => (goalConfigCollapsed = true)}
+                  >
+                    <Icon name="chevron-up" size={12} />
+                    <span>{$t('aiAgent.goal.collapseConfig')}</span>
+                  </button>
+                {/if}
               </div>
             </div>
 
-            <div class="launch-actions">
-              {#if hasCachedSession && !$aiAgentRunning && !hasPendingApproval}
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon="play"
-                  disabled={!$isAIConfigured || starting || !goalInput.trim()}
-                  on:click={() => handleStartOrResume(false)}
-                >
-                  {$t('aiAgent.goal.restartBtn')}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon="repeat"
-                  loading={starting}
-                  disabled={!$isAIConfigured}
-                  on:click={() => handleStartOrResume(true)}
-                >
-                  {starting ? $t('aiAgent.goal.startingBtn') : $t('aiAgent.goal.resumeBtn')}
-                </Button>
-              {:else}
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon="play"
-                  loading={starting}
-                  disabled={!$isAIConfigured || $aiAgentRunning || hasPendingApproval || !goalInput.trim()}
-                  on:click={() => handleStartOrResume(false)}
-                >
-                  {starting ? $t('aiAgent.goal.startingBtn') : $t('aiAgent.goal.startBtn')}
-                </Button>
-              {/if}
+            <!-- Context Chips (APK / Pkg / SO) -->
+            {#if apkBasename || pkgName || soBasename}
+              <div class="context-strip mono">
+                {#if apkBasename}
+                  <span class="ctx-tag" title={currentCase?.target_apk || session?.target_apk}>
+                    <span class="ctx-k">{$t('aiAgent.goal.contextApk')}</span>
+                    <span class="ctx-v truncate">{apkBasename}</span>
+                  </span>
+                {/if}
+                {#if pkgName}
+                  <span class="ctx-tag" title={pkgName}>
+                    <span class="ctx-k">{$t('aiAgent.goal.contextPkg')}</span>
+                    <span class="ctx-v truncate">{pkgName}</span>
+                  </span>
+                {/if}
+                {#if soBasename}
+                  <span class="ctx-tag" title={currentCase?.target_so || session?.target_so}>
+                    <span class="ctx-k">{$t('aiAgent.goal.contextSo')}</span>
+                    <span class="ctx-v truncate">{soBasename}</span>
+                  </span>
+                {/if}
+              </div>
+            {/if}
+
+            <!-- Goal Prompt + Curated Presets -->
+            <div class="goal-field-group">
+              <label class="goal-prompt-label" for="ai-agent-goal-input">
+                <Icon name="sparkles" size={13} />
+                <span>{$t('aiAgent.goal.prompt')}</span>
+              </label>
+
+              <div class="preset-grid" aria-label={$t('aiAgent.goal.presetsLabel')}>
+                {#each AGENT_GOAL_PRESETS as preset (preset.id)}
+                  <button
+                    type="button"
+                    class="preset-chip"
+                    class:selected={selectedPresetId === preset.id}
+                    disabled={$aiAgentRunning}
+                    title={$t(preset.descKey)}
+                    on:click={() => handleSelectPreset(preset)}
+                  >
+                    <span class="preset-head">
+                      <Icon name={preset.icon} size={13} />
+                      <span class="preset-name truncate">{$t(preset.labelKey)}</span>
+                    </span>
+                    <span class="preset-desc">{$t(preset.descKey)}</span>
+                  </button>
+                {/each}
+              </div>
+
+              <textarea
+                id="ai-agent-goal-input"
+                class="goal-textarea"
+                rows="3"
+                bind:this={goalTextareaEl}
+                bind:value={goalInput}
+                disabled={$aiAgentRunning}
+                placeholder={$t('aiAgent.goal.placeholder')}
+                on:keydown={handleGoalKeydown}
+              ></textarea>
             </div>
-          </div>
+
+            <!-- Controls Row: Max Steps + Start / Resume -->
+            <div class="goal-controls-row">
+              <div class="max-steps-wrap">
+                <span class="micro-label">{$t('aiAgent.goal.maxStepsLabel')}</span>
+                <div class="steps-pills">
+                  {#each AGENT_MAX_STEPS_OPTIONS as opt (opt)}
+                    <button
+                      type="button"
+                      class="step-opt-btn tabular-nums"
+                      class:active={!isUnlimitedSteps && maxSteps === opt}
+                      disabled={$aiAgentRunning}
+                      on:click={() => selectFiniteMaxSteps(opt)}
+                    >
+                      {$t('aiAgent.goal.maxStepsOption', { n: opt })}
+                    </button>
+                  {/each}
+                  <button
+                    type="button"
+                    class="step-opt-btn unlimited-pill"
+                    class:active={isUnlimitedSteps}
+                    disabled={$aiAgentRunning}
+                    title={$t('aiAgent.goal.unlimitedTooltip')}
+                    aria-pressed={isUnlimitedSteps}
+                    on:click={toggleUnlimitedSteps}
+                  >
+                    {$t('aiAgent.goal.unlimitedOption')}
+                  </button>
+                  <input
+                    type="number"
+                    class="step-custom-input mono tabular-nums"
+                    class:active={!isUnlimitedSteps && !AGENT_MAX_STEPS_OPTIONS.includes(maxSteps)}
+                    min={AGENT_MIN_STEPS}
+                    max={AGENT_MAX_STEPS_LIMIT}
+                    step="1"
+                    inputmode="numeric"
+                    placeholder={$t('aiAgent.goal.customStepsPlaceholder')}
+                    value={isUnlimitedSteps ? '' : maxSteps}
+                    disabled={$aiAgentRunning}
+                    aria-label={$t('aiAgent.goal.maxStepsLabel')}
+                    title={$t('aiAgent.goal.customStepsTooltip')}
+                    on:input={handleMaxStepsInput}
+                    on:blur={handleMaxStepsBlur}
+                  />
+                </div>
+              </div>
+
+              <div class="launch-actions">
+                {#if hasCachedSession && !$aiAgentRunning && !hasPendingApproval}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon="play"
+                    disabled={!$isAIConfigured || starting || !goalInput.trim()}
+                    on:click={() => handleStartOrResume(false)}
+                  >
+                    {$t('aiAgent.goal.restartBtn')}
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon="repeat"
+                    loading={starting && startingKind === 'continue'}
+                    disabled={!$isAIConfigured || starting}
+                    on:click={() => handleStartOrResume(true)}
+                  >
+                    {starting && startingKind === 'continue' ? $t('aiAgent.followup.continuingBtn') : $t('aiAgent.goal.resumeBtn')}
+                  </Button>
+                {:else}
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon="play"
+                    loading={starting && startingKind === 'start'}
+                    disabled={!$isAIConfigured || $aiAgentRunning || hasPendingApproval || starting || !goalInput.trim()}
+                    on:click={() => handleStartOrResume(false)}
+                  >
+                    {starting && startingKind === 'start' ? $t('aiAgent.goal.startingBtn') : $t('aiAgent.goal.startBtn')}
+                  </Button>
+                {/if}
+              </div>
+            </div>
+          {/if}
 
           <!-- Resumable Session Cache & Live Token Telemetry Strip -->
           {#if showTelemetryStrip}
@@ -1069,6 +1229,41 @@
           </div>
         {/if}
 
+        <!-- Paused Status Callout -->
+        {#if isPausedWithoutApproval}
+          <div class="paused-status-banner" role="status" aria-live="polite">
+            <div class="paused-left">
+              <Icon name="pause" size={14} />
+              <div class="live-text-col">
+                <span class="paused-phase-tag">{$t('aiAgent.live.pausedHeading')}</span>
+                <span class="live-message">{pausedBannerText}</span>
+              </div>
+            </div>
+            <div class="paused-actions">
+              {#if !isUnlimitedSteps}
+                <button
+                  type="button"
+                  class="step-opt-btn unlimited-pill"
+                  title={$t('aiAgent.goal.unlimitedTooltip')}
+                  on:click={toggleUnlimitedSteps}
+                >
+                  {$t('aiAgent.goal.unlimitedOption')}
+                </button>
+              {/if}
+              <Button
+                variant="primary"
+                size="xs"
+                icon="play"
+                loading={starting && startingKind === 'continue'}
+                disabled={!$isAIConfigured || starting}
+                on:click={() => handleStartOrResume(true)}
+              >
+                {starting && startingKind === 'continue' ? $t('aiAgent.followup.continuingBtn') : $t('aiAgent.followup.continueBtn')}
+              </Button>
+            </div>
+          </div>
+        {/if}
+
         <!-- Standalone Approval Card (when pending_approval exists without an awaiting step row) -->
         {#if showStandaloneApprovalCard}
           <section class="approval-card" role="alert">
@@ -1122,7 +1317,7 @@
             </div>
             {#if steps.length > 0}
               <Badge variant="neutral" size="xs" mono>
-                {$t('aiAgent.timeline.stepCount', { count: steps.length })}
+                {stepProgressLabel}
               </Badge>
             {/if}
           </div>
@@ -1389,9 +1584,51 @@
         {/if}
       </div>
 
-      <!-- Sticky Footer: Continue with Follow-up + Stop -->
+      <!-- Sticky Footer: Step Budget Controls + 1-Click Continue + Follow-up / Stop -->
       {#if hasCachedSession || $aiAgentRunning}
         <footer class="drawer-footer">
+          <div class="footer-budget-bar">
+            <div class="footer-budget-left">
+              <span class="step-budget-chip mono tabular-nums" title={$t('aiAgent.goal.maxStepsLabel')}>
+                {stepBudgetShortLabel}
+              </span>
+              <span class="footer-mode-tag">
+                {mode === 'auto' ? $t('aiAgent.mode.auto') : $t('aiAgent.mode.step')}
+              </span>
+            </div>
+
+            <div class="footer-budget-right">
+              <span class="micro-label">{$t('aiAgent.followup.stepLimitLabel')}</span>
+              <button
+                type="button"
+                class="step-opt-btn unlimited-pill compact"
+                class:active={isUnlimitedSteps}
+                disabled={$aiAgentRunning}
+                title={$t('aiAgent.goal.unlimitedTooltip')}
+                aria-pressed={isUnlimitedSteps}
+                on:click={toggleUnlimitedSteps}
+              >
+                {$t('aiAgent.goal.unlimitedOption')}
+              </button>
+              <input
+                type="number"
+                class="step-custom-input compact mono tabular-nums"
+                class:active={!isUnlimitedSteps && !AGENT_MAX_STEPS_OPTIONS.includes(maxSteps)}
+                min={AGENT_MIN_STEPS}
+                max={AGENT_MAX_STEPS_LIMIT}
+                step="1"
+                inputmode="numeric"
+                placeholder={$t('aiAgent.goal.customStepsPlaceholder')}
+                value={isUnlimitedSteps ? '' : maxSteps}
+                disabled={$aiAgentRunning}
+                aria-label={$t('aiAgent.goal.maxStepsLabel')}
+                title={$t('aiAgent.goal.customStepsTooltip')}
+                on:input={handleMaxStepsInput}
+                on:blur={handleMaxStepsBlur}
+              />
+            </div>
+          </div>
+
           <div class="followup-row">
             <label class="sr-only" for="ai-agent-followup-input">
               {$t('aiAgent.followup.label')}
@@ -1418,14 +1655,29 @@
               </Button>
             {:else}
               <Button
-                variant="primary"
+                variant={followUpInput.trim() ? 'secondary' : 'primary'}
+                size="sm"
+                icon="play"
+                loading={starting && startingKind === 'continue'}
+                disabled={!$isAIConfigured || hasPendingApproval || starting}
+                title={$t('aiAgent.followup.continueTooltip')}
+                on:click={() => handleStartOrResume(true)}
+              >
+                {starting && startingKind === 'continue'
+                  ? $t('aiAgent.followup.continuingBtn')
+                  : $t('aiAgent.followup.continueBtn')}
+              </Button>
+              <Button
+                variant={followUpInput.trim() ? 'primary' : 'secondary'}
                 size="sm"
                 icon="send"
-                loading={starting}
-                disabled={!$isAIConfigured || hasPendingApproval || !followUpInput.trim()}
+                loading={starting && startingKind === 'followup'}
+                disabled={!$isAIConfigured || hasPendingApproval || starting || !followUpInput.trim()}
                 on:click={handleSendFollowUp}
               >
-                {starting ? $t('aiAgent.followup.sendingBtn') : $t('aiAgent.followup.sendBtn')}
+                {starting && startingKind === 'followup'
+                  ? $t('aiAgent.followup.sendingBtn')
+                  : $t('aiAgent.followup.sendOnlyBtn')}
               </Button>
             {/if}
           </div>
@@ -1647,12 +1899,90 @@
     gap: 12px;
   }
 
+  .goal-deck-collapsed {
+    padding: 10px 14px;
+    gap: 8px;
+  }
+
+  .goal-collapsed-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .goal-collapse-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    border: none;
+    background: transparent;
+    padding: 2px 0;
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .goal-collapse-btn:hover {
+    color: var(--accent);
+  }
+
+  .goal-collapsed-text {
+    min-width: 0;
+  }
+
+  .goal-collapsed-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .goal-expand-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .goal-expand-pill:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
   .mode-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
+  }
+
+  .mode-right-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   .mode-label-col {
@@ -1915,8 +2245,33 @@
     cursor: not-allowed;
   }
 
+  .step-opt-btn.unlimited-pill {
+    border-color: var(--status-purple-border);
+    color: var(--status-purple);
+    background: color-mix(in srgb, var(--status-purple) 6%, var(--bg-elevated));
+    font-weight: 500;
+  }
+
+  .step-opt-btn.unlimited-pill:hover:not(:disabled):not(.active) {
+    background: var(--status-purple-bg);
+    color: var(--status-purple);
+  }
+
+  .step-opt-btn.unlimited-pill.active {
+    background: var(--status-purple-bg);
+    border-color: var(--status-purple);
+    color: var(--status-purple);
+    font-weight: 600;
+  }
+
+  .step-opt-btn.compact {
+    padding: 2px 7px;
+    font-size: var(--text-2xs);
+    line-height: 1.4;
+  }
+
   .step-custom-input {
-    width: 52px;
+    width: 56px;
     height: 24px;
     padding: 0 6px;
     border-radius: var(--radius-sm);
@@ -1931,6 +2286,25 @@
       border-color var(--transition-fast),
       color var(--transition-fast),
       box-shadow var(--transition-fast);
+  }
+
+  .step-custom-input.compact {
+    width: 52px;
+    height: 22px;
+    font-size: var(--text-2xs);
+  }
+
+  .step-budget-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    white-space: nowrap;
   }
 
   .step-custom-input:hover:not(:disabled) {
@@ -2086,6 +2460,44 @@
     color: var(--text-primary);
     font-weight: 500;
     word-break: break-word;
+  }
+
+  /* Paused Status Banner */
+  .paused-status-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-radius: var(--radius-lg);
+    background: color-mix(in srgb, var(--status-warning) 8%, var(--bg-surface));
+    border: 1px solid var(--status-warning-border);
+  }
+
+  .paused-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    flex: 1;
+    color: var(--status-warning);
+  }
+
+  .paused-phase-tag {
+    font-size: var(--text-2xs);
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--status-warning);
+  }
+
+  .paused-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
   }
 
   /* Approval Card */
@@ -2499,10 +2911,41 @@
 
   /* Sticky Footer */
   .drawer-footer {
-    padding: 12px 18px;
+    padding: 10px 18px 12px;
     background: var(--bg-header);
     border-top: 1px solid var(--border-default);
     flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .footer-budget-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .footer-budget-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .footer-mode-tag {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .footer-budget-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
   .followup-row {

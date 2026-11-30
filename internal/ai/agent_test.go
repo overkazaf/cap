@@ -918,16 +918,449 @@ func TestNormalizeAgentMaxSteps(t *testing.T) {
 		in   int
 		want int
 	}{
-		{in: -5, want: 8},
-		{in: 0, want: 8},
+		{in: -5, want: AgentMaxStepsUnlimited},
+		{in: -1, want: AgentMaxStepsUnlimited},
+		{in: 0, want: defaultAgentMaxSteps},
 		{in: 1, want: 1},
 		{in: 25, want: 25},
-		{in: 50, want: 50},
-		{in: 80, want: 50},
+		{in: 120, want: 120},
+		{in: 200, want: 200},
+		{in: 999, want: 200},
 	}
 	for _, tc := range tests {
 		if got := normalizeAgentMaxSteps(tc.in); got != tc.want {
 			t.Errorf("normalizeAgentMaxSteps(%d) = %d, want %d", tc.in, got, tc.want)
 		}
 	}
+}
+
+func TestAgentUnlimitedMode(t *testing.T) {
+	t.Run("runs_until_finish_and_renders_unlimited_in_prompt", func(t *testing.T) {
+		var callNum atomic.Int32
+		var promptsMu sync.Mutex
+		var prompts []string
+
+		baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.Messages) >= 2 {
+				promptsMu.Lock()
+				prompts = append(prompts, body.Messages[1].Content)
+				promptsMu.Unlock()
+			}
+
+			n := callNum.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			var content string
+			if n <= 3 {
+				content = mustJSON(t, map[string]any{
+					"thought": "Continue multi-step investigation.",
+					"plan":    "Run probe step",
+					"action":  "tool",
+					"tool":    "probe",
+					"args":    map[string]any{"step": n},
+				})
+			} else {
+				content = mustJSON(t, map[string]any{
+					"thought": "All probes done.",
+					"plan":    "Finish unlimited run",
+					"action":  "finish",
+					"summary": "Unlimited run completed cleanly after 3 probe steps.",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"role": "assistant", "content": content}},
+				},
+				"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 8},
+			})
+		}))
+
+		mgr, err := NewManager(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		attach(mgr.client)
+		if _, err := mgr.UpsertProfile(ProviderConfig{
+			ID:       "unlimited-prof",
+			Name:     "Unlimited Test",
+			Provider: ProviderOpenAICompat,
+			BaseURL:  baseURL + "/v1",
+			APIKey:   "sk-unlimited-test-1234567890",
+			Model:    "gpt-4.1",
+			Enabled:  true,
+		}); err != nil {
+			t.Fatalf("UpsertProfile: %v", err)
+		}
+
+		tools := []AgentToolSpec{{Name: "probe", Description: "Run probe"}}
+		execTool := func(ctx context.Context, call AgentToolCall) (string, error) {
+			return "probe-ok", nil
+		}
+
+		sess, err := mgr.RunAgent(context.Background(), AgentRunRequest{
+			CaseID:   "case-unlimited-finish",
+			Goal:     "Investigate until done",
+			Mode:     AgentModeAuto,
+			MaxSteps: AgentMaxStepsUnlimited,
+		}, tools, execTool, nil)
+		if err != nil {
+			t.Fatalf("RunAgent(unlimited): %v", err)
+		}
+		if sess.Status != AgentStatusCompleted {
+			t.Fatalf("Status = %q, want %q", sess.Status, AgentStatusCompleted)
+		}
+		if sess.MaxSteps != AgentMaxStepsUnlimited {
+			t.Fatalf("MaxSteps = %d, want %d", sess.MaxSteps, AgentMaxStepsUnlimited)
+		}
+		if len(sess.Steps) != 4 {
+			t.Fatalf("len(Steps) = %d, want 4", len(sess.Steps))
+		}
+		if !strings.Contains(sess.FinalSummary, "Unlimited run completed") {
+			t.Fatalf("unexpected FinalSummary: %q", sess.FinalSummary)
+		}
+
+		promptsMu.Lock()
+		if len(prompts) != 4 {
+			promptsMu.Unlock()
+			t.Fatalf("captured %d prompts, want 4", len(prompts))
+		}
+		for i, p := range prompts {
+			if !strings.Contains(p, "unlimited") {
+				t.Errorf("prompt[%d] missing 'unlimited': %q", i, p)
+			}
+			if strings.Contains(p, "of -1") {
+				t.Errorf("prompt[%d] leaked '-1' budget: %q", i, p)
+			}
+		}
+		promptsMu.Unlock()
+
+		// Reload from disk must preserve AgentMaxStepsUnlimited (-1).
+		reloaded, err := mgr.GetAgentSession("case-unlimited-finish")
+		if err != nil {
+			t.Fatalf("GetAgentSession: %v", err)
+		}
+		if reloaded.MaxSteps != AgentMaxStepsUnlimited {
+			t.Fatalf("reloaded MaxSteps = %d, want %d", reloaded.MaxSteps, AgentMaxStepsUnlimited)
+		}
+	})
+
+	t.Run("cancel_stops_unlimited_loop_cleanly", func(t *testing.T) {
+		startedTool := make(chan struct{})
+		baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			content := mustJSON(t, map[string]any{
+				"thought": "Run blocking tool in unlimited mode.",
+				"plan":    "Invoke block_tool",
+				"action":  "tool",
+				"tool":    "block_tool",
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"role": "assistant", "content": content}},
+				},
+			})
+		}))
+
+		mgr, err := NewManager(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		attach(mgr.client)
+		if _, err := mgr.UpsertProfile(ProviderConfig{
+			ID:       "unlimited-cancel-prof",
+			Name:     "Unlimited Cancel",
+			Provider: ProviderOpenAICompat,
+			BaseURL:  baseURL + "/v1",
+			APIKey:   "sk-unlimited-cancel-1234567890",
+			Model:    "gpt-4.1",
+			Enabled:  true,
+		}); err != nil {
+			t.Fatalf("UpsertProfile: %v", err)
+		}
+
+		tools := []AgentToolSpec{{Name: "block_tool", Description: "Blocks until cancelled"}}
+		execTool := func(ctx context.Context, call AgentToolCall) (string, error) {
+			select {
+			case <-startedTool:
+			default:
+				close(startedTool)
+			}
+			<-ctx.Done()
+			return "", ctx.Err()
+		}
+
+		var gotSess *AgentSession
+		var gotErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			gotSess, gotErr = mgr.RunAgent(context.Background(), AgentRunRequest{
+				CaseID:   "case-unlimited-cancel",
+				Goal:     "Keep running until cancelled",
+				Mode:     AgentModeAuto,
+				MaxSteps: AgentMaxStepsUnlimited,
+			}, tools, execTool, nil)
+		}()
+
+		select {
+		case <-startedTool:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for blocking tool to start")
+		}
+
+		if !mgr.CancelAgent("case-unlimited-cancel") {
+			t.Fatal("expected CancelAgent to return true")
+		}
+
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for cancelled unlimited agent to exit")
+		}
+
+		if gotErr != nil {
+			t.Fatalf("cancelled RunAgent returned error: %v", gotErr)
+		}
+		if gotSess == nil || gotSess.Status != AgentStatusPaused {
+			t.Fatalf("cancelled unlimited session = %+v, want status=paused", gotSess)
+		}
+		if gotSess.MaxSteps != AgentMaxStepsUnlimited {
+			t.Fatalf("cancelled unlimited MaxSteps = %d, want %d", gotSess.MaxSteps, AgentMaxStepsUnlimited)
+		}
+	})
+
+	t.Run("step_mode_approval_preserves_unlimited", func(t *testing.T) {
+		var callNum atomic.Int32
+		baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := callNum.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			var content string
+			if n == 1 {
+				content = mustJSON(t, map[string]any{
+					"thought": "Propose tool in step mode.",
+					"plan":    "Run probe",
+					"action":  "tool",
+					"tool":    "probe",
+				})
+			} else {
+				content = mustJSON(t, map[string]any{
+					"thought": "Done after approved tool.",
+					"plan":    "Finish",
+					"action":  "finish",
+					"summary": "Approved unlimited step completed.",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"role": "assistant", "content": content}},
+				},
+			})
+		}))
+
+		mgr, err := NewManager(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		attach(mgr.client)
+		if _, err := mgr.UpsertProfile(ProviderConfig{
+			ID:       "unlimited-step-prof",
+			Name:     "Unlimited Step",
+			Provider: ProviderOpenAICompat,
+			BaseURL:  baseURL + "/v1",
+			APIKey:   "sk-unlimited-step-1234567890",
+			Model:    "gpt-4.1",
+			Enabled:  true,
+		}); err != nil {
+			t.Fatalf("UpsertProfile: %v", err)
+		}
+
+		tools := []AgentToolSpec{{Name: "probe", Description: "Probe"}}
+		execTool := func(ctx context.Context, call AgentToolCall) (string, error) {
+			return "ok", nil
+		}
+
+		paused, err := mgr.RunAgent(context.Background(), AgentRunRequest{
+			CaseID:   "case-unlimited-step",
+			Goal:     "Approve in unlimited mode",
+			Mode:     AgentModeStep,
+			MaxSteps: AgentMaxStepsUnlimited,
+		}, tools, execTool, nil)
+		if err != nil {
+			t.Fatalf("RunAgent: %v", err)
+		}
+		if paused.Status != AgentStatusAwaitingApproval || paused.MaxSteps != AgentMaxStepsUnlimited {
+			t.Fatalf("unexpected awaiting_approval session: %+v", paused)
+		}
+
+		finished, err := mgr.ApproveAgentStep(context.Background(), "case-unlimited-step", true, tools, execTool, nil)
+		if err != nil {
+			t.Fatalf("ApproveAgentStep: %v", err)
+		}
+		if finished.Status != AgentStatusCompleted || finished.MaxSteps != AgentMaxStepsUnlimited || len(finished.Steps) != 2 {
+			t.Fatalf("unexpected finished session after approval: %+v", finished)
+		}
+	})
+}
+
+func TestAgentResumeAfterHittingMaxSteps(t *testing.T) {
+	runScenario := func(t *testing.T, resumeMaxSteps int, wantFinalMaxSteps int) {
+		t.Helper()
+
+		var callNum atomic.Int32
+		var promptsMu sync.Mutex
+		var prompts []string
+
+		baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Messages []struct {
+					Role    string `json:"role"`
+					Content string `json:"content"`
+				} `json:"messages"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if len(body.Messages) >= 2 {
+				promptsMu.Lock()
+				prompts = append(prompts, body.Messages[1].Content)
+				promptsMu.Unlock()
+			}
+
+			n := callNum.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			var content string
+			switch n {
+			case 1, 2, 3:
+				content = mustJSON(t, map[string]any{
+					"thought": "Gather evidence batch",
+					"plan":    "Run inspect step",
+					"action":  "tool",
+					"tool":    "inspect",
+					"args":    map[string]any{"n": n},
+				})
+			default:
+				content = mustJSON(t, map[string]any{
+					"thought": "All 3 tool steps done, ready to finish.",
+					"plan":    "Produce final summary",
+					"action":  "finish",
+					"summary": "Resumed cleanly from step 3 and completed on step 4.",
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]any{"role": "assistant", "content": content}},
+				},
+				"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 10},
+			})
+		}))
+
+		mgr, err := NewManager(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewManager: %v", err)
+		}
+		attach(mgr.client)
+		if _, err := mgr.UpsertProfile(ProviderConfig{
+			ID:       "resume-prof",
+			Name:     "Resume Test",
+			Provider: ProviderOpenAICompat,
+			BaseURL:  baseURL + "/v1",
+			APIKey:   "sk-resume-test-1234567890",
+			Model:    "gpt-4.1",
+			Enabled:  true,
+		}); err != nil {
+			t.Fatalf("UpsertProfile: %v", err)
+		}
+
+		tools := []AgentToolSpec{{Name: "inspect", Description: "Inspect artifact"}}
+		var toolCount atomic.Int32
+		execTool := func(ctx context.Context, call AgentToolCall) (string, error) {
+			k := toolCount.Add(1)
+			return "inspect-output-" + string(rune('0'+k)), nil
+		}
+
+		var eventsMu sync.Mutex
+		var pausedMessages []string
+		emit := func(ev AgentEvent) {
+			if ev.Phase == AgentEventPaused {
+				eventsMu.Lock()
+				pausedMessages = append(pausedMessages, ev.Message)
+				eventsMu.Unlock()
+			}
+		}
+
+		// Phase 1: Run with MaxSteps: 2 -> must pause after step 2.
+		first, err := mgr.RunAgent(context.Background(), AgentRunRequest{
+			CaseID:   "case-resume-limit",
+			Goal:     "Complete 3 tool steps and summarize",
+			Mode:     AgentModeAuto,
+			MaxSteps: 2,
+		}, tools, execTool, emit)
+		if err != nil {
+			t.Fatalf("first RunAgent: %v", err)
+		}
+		if first.Status != AgentStatusPaused {
+			t.Fatalf("first Status = %q, want %q", first.Status, AgentStatusPaused)
+		}
+		if len(first.Steps) != 2 {
+			t.Fatalf("first len(Steps) = %d, want 2", len(first.Steps))
+		}
+		if first.PendingApproval != nil {
+			t.Fatalf("expected nil PendingApproval on step-limit pause, got %+v", first.PendingApproval)
+		}
+		eventsMu.Lock()
+		if len(pausedMessages) == 0 || !strings.Contains(pausedMessages[0], "Continue") || !strings.Contains(pausedMessages[0], "Unlimited") {
+			t.Fatalf("expected helpful step-limit paused message, got %+v", pausedMessages)
+		}
+		eventsMu.Unlock()
+
+		// Phase 2: Resume with empty FollowUp -> must grant new step budget and finish at step 4.
+		resumed, err := mgr.RunAgent(context.Background(), AgentRunRequest{
+			CaseID:   "case-resume-limit",
+			Resume:   true,
+			MaxSteps: resumeMaxSteps,
+		}, tools, execTool, emit)
+		if err != nil {
+			t.Fatalf("resumed RunAgent: %v", err)
+		}
+		if resumed.Status != AgentStatusCompleted {
+			t.Fatalf("resumed Status = %q, want %q", resumed.Status, AgentStatusCompleted)
+		}
+		if len(resumed.Steps) != 4 {
+			t.Fatalf("resumed len(Steps) = %d, want 4", len(resumed.Steps))
+		}
+		if resumed.MaxSteps != wantFinalMaxSteps {
+			t.Fatalf("resumed MaxSteps = %d, want %d", resumed.MaxSteps, wantFinalMaxSteps)
+		}
+		if resumed.Steps[0].Index != 1 || !resumed.Steps[0].Cached ||
+			resumed.Steps[1].Index != 2 || !resumed.Steps[1].Cached ||
+			resumed.Steps[2].Index != 3 || resumed.Steps[2].Cached ||
+			resumed.Steps[3].Index != 4 || resumed.Steps[3].Cached {
+			t.Fatalf("unexpected resumed steps metadata: %+v", resumed.Steps)
+		}
+		if !strings.Contains(resumed.FinalSummary, "Resumed cleanly from step 3") {
+			t.Fatalf("unexpected resumed FinalSummary: %q", resumed.FinalSummary)
+		}
+		if toolCount.Load() != 3 {
+			t.Fatalf("toolCount = %d, want 3", toolCount.Load())
+		}
+
+		if resumeMaxSteps == AgentMaxStepsUnlimited {
+			promptsMu.Lock()
+			if len(prompts) < 4 || !strings.Contains(prompts[2], "unlimited") || !strings.Contains(prompts[3], "unlimited") {
+				t.Fatalf("expected resumed unlimited prompts to render 'unlimited', got %+v", prompts)
+			}
+			promptsMu.Unlock()
+		}
+	}
+
+	t.Run("resume_with_finite_batch", func(t *testing.T) {
+		runScenario(t, 2, 4)
+	})
+	t.Run("resume_switching_to_unlimited", func(t *testing.T) {
+		runScenario(t, AgentMaxStepsUnlimited, AgentMaxStepsUnlimited)
+	})
 }

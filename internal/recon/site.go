@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -28,12 +29,20 @@ const (
 )
 
 var (
-	htmlTitleRe     = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	metaTagRe       = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
-	metaAttrNameRe  = regexp.MustCompile(`(?i)\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	metaAttrContRe  = regexp.MustCompile(`(?i)\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
-	hstsMaxAgeRe    = regexp.MustCompile(`(?i)max-age\s*=\s*(\d+)`)
-	headerVersionRe = regexp.MustCompile(`(?i)([a-z0-9._-]+)/(\d+(?:\.\d+)*)`)
+	htmlTitleRe       = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	metaTagRe         = regexp.MustCompile(`(?is)<meta\b[^>]*>`)
+	metaAttrNameRe    = regexp.MustCompile(`(?i)\bname\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	metaAttrContRe    = regexp.MustCompile(`(?i)\bcontent\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`)
+	hstsMaxAgeRe      = regexp.MustCompile(`(?i)max-age\s*=\s*(\d+)`)
+	headerVersionRe   = regexp.MustCompile(`(?i)([a-z0-9._-]+)/(\d+(?:\.\d+)*)`)
+	htmlLinkAttrRe    = regexp.MustCompile(`(?i)\b(?:href|src|data-src|data-url|data-href|data-download)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
+	scriptBlockRe     = regexp.MustCompile(`(?is)<script\b[^>]*>(.*?)</script>`)
+	inlineHTTPURLRe   = regexp.MustCompile(`(?i)https?://[^\s"'<>` + "`" + `\\]+`)
+	quotedAssetPathRe = regexp.MustCompile(`(?i)["'` + "`" + `]((?:/|\.\.?/)[^"'` + "`" + `<>\\\s\r\n]*?\.(?:apk|ipa|aab|xapk|dmg|exe|pkg)(?:\?[^"'` + "`" + `<>\\\s\r\n]*)?)["'` + "`" + `]`)
+	jsFetchRe         = regexp.MustCompile(`(?i)\bfetch\s*\(\s*(?:"([^"\\\r\n]+)"|'([^'\\\r\n]+)'|` + "`([^`" + `\\\r\n]+)` + "`" + `)`)
+	jsAxiosRe         = regexp.MustCompile(`(?i)\baxios\s*\.\s*(?:get|post|put|delete|patch|head|options|request)\s*\(\s*(?:"([^"\\\r\n]+)"|'([^'\\\r\n]+)'|` + "`([^`" + `\\\r\n]+)` + "`" + `)`)
+	quotedAPIPathRe   = regexp.MustCompile(`(?i)["'` + "`" + `](/(?:api|v[1-9]|rest|gw|mtop)/[^"'` + "`" + `<>\\\s\r\n]*|/graphql(?:/[^"'` + "`" + `<>\\\s\r\n]*|\?[^"'` + "`" + `<>\\\s\r\n]*)?)["'` + "`" + `]`)
+	jsTemplateExprRe  = regexp.MustCompile(`\$\{[^}]*\}`)
 )
 
 // NormalizeSiteURL validates and normalizes an HTTP/HTTPS site URL.
@@ -221,6 +230,17 @@ func ProbeSite(ctx context.Context, rawURL string, opts SiteProbeOptions) (*Site
 	bodyText := string(bodyBytes)
 	title := extractHTMLTitle(bodyText)
 	metaGen := extractMetaGenerator(bodyText)
+	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
+
+	var (
+		downloadLinks  []DiscoveredAsset
+		discoveredAPIs []string
+	)
+	if !isBinaryContentType(contentType) {
+		baseU, _ := url.Parse(finalURL)
+		downloadLinks = extractDownloadLinks(bodyText, baseU)
+		discoveredAPIs = extractDiscoveredAPIs(bodyText, baseU)
+	}
 
 	contentLen := resp.ContentLength
 	if contentLen < 0 {
@@ -243,7 +263,7 @@ func ProbeSite(ctx context.Context, rawURL string, opts SiteProbeOptions) (*Site
 		Title:           title,
 		MetaGenerator:   metaGen,
 		Server:          strings.TrimSpace(resp.Header.Get("Server")),
-		ContentType:     strings.TrimSpace(resp.Header.Get("Content-Type")),
+		ContentType:     contentType,
 		ContentLength:   contentLen,
 		RedirectChain:   chainCopy,
 		Headers:         flatHeaders,
@@ -254,6 +274,8 @@ func ProbeSite(ctx context.Context, rawURL string, opts SiteProbeOptions) (*Site
 		SecurityScore:   secScore,
 		SitemapURLs:     []string{},
 		WellKnownPaths:  []WellKnownHit{},
+		DownloadLinks:   downloadLinks,
+		DiscoveredAPIs:  discoveredAPIs,
 		CheckedAt:       nowRFC3339(),
 	}
 
@@ -1120,4 +1142,504 @@ func minDuration(a, b time.Duration) time.Duration {
 		return a
 	}
 	return b
+}
+
+func isBinaryContentType(ct string) bool {
+	low := strings.ToLower(strings.TrimSpace(ct))
+	if low == "" {
+		return false
+	}
+	if semi := strings.IndexByte(low, ';'); semi >= 0 {
+		low = strings.TrimSpace(low[:semi])
+	}
+	for _, prefix := range []string{"image/", "video/", "audio/", "font/"} {
+		if strings.HasPrefix(low, prefix) {
+			return true
+		}
+	}
+	switch low {
+	case "application/octet-stream",
+		"application/pdf",
+		"application/zip",
+		"application/gzip",
+		"application/x-gzip",
+		"application/vnd.android.package-archive":
+		return true
+	}
+	return false
+}
+
+func downloadSourcePriority(src string) int {
+	switch src {
+	case "href":
+		return 4
+	case "inline":
+		return 3
+	case "script":
+		return 2
+	case "qr_param":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func cleanExtractedURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	for len(s) > 0 {
+		last := s[len(s)-1]
+		switch last {
+		case ',', ';', '.', '\'', '"', '\\', '>':
+			s = s[:len(s)-1]
+		case ')':
+			if strings.Count(s, "(") < strings.Count(s, ")") {
+				s = s[:len(s)-1]
+			} else {
+				return s
+			}
+		case ']':
+			if strings.Count(s, "[") < strings.Count(s, "]") {
+				s = s[:len(s)-1]
+			} else {
+				return s
+			}
+		case '}':
+			if strings.Count(s, "{") < strings.Count(s, "}") {
+				s = s[:len(s)-1]
+			} else {
+				return s
+			}
+		default:
+			return s
+		}
+	}
+	return s
+}
+
+func normalizeURLObject(u *url.URL) {
+	u.Scheme = strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (u.Scheme == "http" && port == "80") || (u.Scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port != "" {
+		if strings.Contains(host, ":") {
+			u.Host = "[" + host + "]:" + port
+		} else {
+			u.Host = host + ":" + port
+		}
+	} else {
+		if strings.Contains(host, ":") {
+			u.Host = "[" + host + "]"
+		} else {
+			u.Host = host
+		}
+	}
+	u.Fragment = ""
+	u.RawFragment = ""
+}
+
+func hasControlOrWhitespace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveHTTPURL(raw string, baseURL *url.URL) (*url.URL, string, bool) {
+	s := strings.TrimSpace(html.UnescapeString(raw))
+	if s == "" || strings.HasPrefix(s, "#") || hasControlOrWhitespace(s) {
+		return nil, "", false
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return nil, "", false
+	}
+	if u.Scheme != "" {
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return nil, "", false
+		}
+	} else {
+		if baseURL == nil {
+			return nil, "", false
+		}
+		u = baseURL.ResolveReference(u)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil, "", false
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return nil, "", false
+	}
+	normalizeURLObject(u)
+	return u, u.String(), true
+}
+
+func downloadAssetInfo(u *url.URL) (kind, filename string, ok bool) {
+	if u == nil || u.Path == "" {
+		return "", "", false
+	}
+	base := path.Base(u.Path)
+	if base == "" || base == "." || base == "/" {
+		return "", "", false
+	}
+	if dec, err := url.PathUnescape(base); err == nil && strings.TrimSpace(dec) != "" {
+		base = dec
+	}
+	ext := strings.ToLower(path.Ext(base))
+	if len(base) <= len(ext) {
+		return "", "", false
+	}
+	switch ext {
+	case ".apk", ".ipa", ".aab", ".xapk", ".dmg", ".exe", ".pkg":
+		return strings.TrimPrefix(ext, "."), base, true
+	default:
+		return "", "", false
+	}
+}
+
+// extractDownloadLinks extracts downloadable binary/package URLs (APK, IPA, AAB,
+// XAPK, DMG, EXE, PKG) from HTML attributes, QR-code/redirect query parameters,
+// plain inline text, and inline <script> blocks.
+func extractDownloadLinks(rawHTML string, baseURL *url.URL) []DiscoveredAsset {
+	if strings.TrimSpace(rawHTML) == "" {
+		return nil
+	}
+
+	type trackedAsset struct {
+		asset DiscoveredAsset
+		order int
+	}
+
+	const maxTracked = 512
+	byURL := make(map[string]int)
+	var tracked []trackedAsset
+
+	addCandidate := func(raw, source string) {
+		u, normalized, ok := resolveHTTPURL(raw, baseURL)
+		if !ok {
+			return
+		}
+		kind, filename, isAsset := downloadAssetInfo(u)
+		if !isAsset {
+			return
+		}
+		if idx, exists := byURL[normalized]; exists {
+			if downloadSourcePriority(source) > downloadSourcePriority(tracked[idx].asset.Source) {
+				tracked[idx].asset.Source = source
+			}
+			return
+		}
+		if len(tracked) >= maxTracked {
+			return
+		}
+		byURL[normalized] = len(tracked)
+		tracked = append(tracked, trackedAsset{
+			asset: DiscoveredAsset{
+				URL:      normalized,
+				Kind:     kind,
+				Filename: filename,
+				Source:   source,
+			},
+			order: len(tracked),
+		})
+	}
+
+	inspectQueryParams := func(raw string) {
+		unescapedHTML := strings.TrimSpace(html.UnescapeString(raw))
+		if !strings.Contains(unescapedHTML, "?") {
+			return
+		}
+		u, err := url.Parse(unescapedHTML)
+		if err != nil || u.RawQuery == "" {
+			return
+		}
+		for _, part := range strings.Split(u.RawQuery, "&") {
+			_, rawVal, hasEq := strings.Cut(part, "=")
+			if !hasEq || rawVal == "" {
+				continue
+			}
+			val, err := url.QueryUnescape(rawVal)
+			if err != nil {
+				if pVal, pErr := url.PathUnescape(rawVal); pErr == nil {
+					val = pVal
+				} else {
+					val = rawVal
+				}
+			}
+			val = strings.TrimSpace(html.UnescapeString(val))
+			if val == "" {
+				continue
+			}
+			// Handle double-percent-encoded URLs (e.g. https%253A%252F%252F...apk).
+			low := strings.ToLower(val)
+			if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") && strings.Contains(val, "%") {
+				if twice, err2 := url.QueryUnescape(val); err2 == nil {
+					val = strings.TrimSpace(twice)
+				}
+			}
+			val = cleanExtractedURL(val)
+			addCandidate(val, "qr_param")
+		}
+	}
+
+	// Pass 1: HTML attributes (href, src, data-src, data-url, data-href, data-download).
+	for _, m := range htmlLinkAttrRe.FindAllStringSubmatch(rawHTML, -1) {
+		if len(m) < 4 {
+			continue
+		}
+		rawVal := strings.TrimSpace(html.UnescapeString(firstNonEmpty(m[1], m[2], m[3])))
+		if rawVal == "" {
+			continue
+		}
+		addCandidate(rawVal, "href")
+		inspectQueryParams(rawVal)
+	}
+
+	// Pass 2: Direct http(s) URLs in non-script HTML body.
+	nonScriptHTML := scriptBlockRe.ReplaceAllString(rawHTML, " ")
+	for _, idx := range inlineHTTPURLRe.FindAllStringIndex(nonScriptHTML, -1) {
+		rawURL := cleanExtractedURL(nonScriptHTML[idx[0]:idx[1]])
+		if rawURL == "" {
+			continue
+		}
+		src := "inline"
+		if idx[0] > 0 && nonScriptHTML[idx[0]-1] == '=' {
+			src = "qr_param"
+		}
+		addCandidate(rawURL, src)
+		inspectQueryParams(rawURL)
+	}
+
+	// Pass 3: Inline <script> blocks (including JSON-escaped \/ slashes and quoted relative paths).
+	for _, sm := range scriptBlockRe.FindAllStringSubmatch(rawHTML, -1) {
+		if len(sm) < 2 || strings.TrimSpace(sm[1]) == "" {
+			continue
+		}
+		scriptBody := strings.ReplaceAll(sm[1], `\/`, `/`)
+		for _, idx := range inlineHTTPURLRe.FindAllStringIndex(scriptBody, -1) {
+			rawURL := cleanExtractedURL(scriptBody[idx[0]:idx[1]])
+			if rawURL == "" {
+				continue
+			}
+			src := "script"
+			if idx[0] > 0 && scriptBody[idx[0]-1] == '=' {
+				src = "qr_param"
+			}
+			addCandidate(rawURL, src)
+			inspectQueryParams(rawURL)
+		}
+		for _, qm := range quotedAssetPathRe.FindAllStringSubmatch(scriptBody, -1) {
+			if len(qm) < 2 {
+				continue
+			}
+			addCandidate(qm[1], "script")
+		}
+	}
+
+	if len(tracked) == 0 {
+		return nil
+	}
+
+	sort.Slice(tracked, func(i, j int) bool {
+		pi := downloadSourcePriority(tracked[i].asset.Source)
+		pj := downloadSourcePriority(tracked[j].asset.Source)
+		if pi != pj {
+			return pi > pj
+		}
+		return tracked[i].order < tracked[j].order
+	})
+
+	limit := len(tracked)
+	if limit > MaxDownloadLinks {
+		limit = MaxDownloadLinks
+	}
+	out := make([]DiscoveredAsset, 0, limit)
+	for i := 0; i < limit; i++ {
+		out = append(out, tracked[i].asset)
+	}
+	return out
+}
+
+func isStaticOrBinaryAssetPath(urlPath string) bool {
+	ext := strings.ToLower(path.Ext(urlPath))
+	switch ext {
+	case ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
+		".css", ".woff", ".woff2", ".ttf", ".eot", ".otf", ".map",
+		".avif", ".bmp", ".mp4", ".webm", ".mp3",
+		".js", ".mjs", ".cjs",
+		".apk", ".ipa", ".aab", ".xapk", ".dmg", ".exe", ".pkg":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasAPIPathSegment(urlPath string) bool {
+	low := strings.ToLower(strings.TrimSpace(urlPath))
+	if low == "" || low == "/" {
+		return false
+	}
+	segs := strings.Split(low, "/")
+	for i, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		if seg == "graphql" {
+			return true
+		}
+		// Require a slash after api/v1..v9/mtop/rest/gw (i.e. not the final non-empty token without trailing slash).
+		if i < len(segs)-1 {
+			switch seg {
+			case "api", "mtop", "rest", "gw":
+				return true
+			}
+			if len(seg) == 2 && seg[0] == 'v' && seg[1] >= '1' && seg[1] <= '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// extractDiscoveredAPIs extracts candidate API endpoints from inline <script>
+// blocks and HTML attributes, filters out static/binary assets, deduplicates,
+// sorts deterministically, and caps results at MaxDiscoveredAPIs.
+func extractDiscoveredAPIs(rawHTML string, baseURL *url.URL) []string {
+	if strings.TrimSpace(rawHTML) == "" {
+		return nil
+	}
+
+	// Unescape JSON/JS escaped slashes (\/) inside <script> blocks only.
+	scanText := scriptBlockRe.ReplaceAllStringFunc(rawHTML, func(block string) string {
+		return strings.ReplaceAll(block, `\/`, `/`)
+	})
+
+	const maxTracked = 512
+	seen := make(map[string]struct{})
+
+	addAPI := func(raw string) {
+		if len(seen) >= maxTracked {
+			return
+		}
+		s := strings.TrimSpace(html.UnescapeString(raw))
+		if s == "" || strings.HasPrefix(s, "#") {
+			return
+		}
+		// Normalize JS template literals like `${API_BASE}/api/v1/orders` or `/api/v1/orders/${id}`.
+		if strings.Contains(s, "${") {
+			if strings.HasPrefix(s, "${") {
+				if end := strings.IndexByte(s, '}'); end >= 0 {
+					s = strings.TrimSpace(s[end+1:])
+				}
+			}
+			if idx := strings.Index(s, "${"); idx >= 0 {
+				s = strings.TrimSpace(s[:idx])
+			}
+			s = jsTemplateExprRe.ReplaceAllString(s, "")
+		}
+		s = cleanExtractedURL(s)
+		if s == "" || s == "/" || hasControlOrWhitespace(s) {
+			return
+		}
+		if strings.ContainsAny(s, "<>{}") {
+			return
+		}
+
+		u, err := url.Parse(s)
+		if err != nil {
+			return
+		}
+		if u.Scheme != "" {
+			scheme := strings.ToLower(u.Scheme)
+			if scheme != "http" && scheme != "https" {
+				return
+			}
+			if strings.TrimSpace(u.Hostname()) == "" {
+				return
+			}
+			normalizeURLObject(u)
+		} else if baseURL != nil {
+			u = baseURL.ResolveReference(u)
+			scheme := strings.ToLower(u.Scheme)
+			if scheme != "http" && scheme != "https" || strings.TrimSpace(u.Hostname()) == "" {
+				return
+			}
+			normalizeURLObject(u)
+		} else {
+			if !strings.HasPrefix(u.Path, "/") || u.Path == "/" {
+				return
+			}
+			u.Fragment = ""
+			u.RawFragment = ""
+		}
+
+		if isStaticOrBinaryAssetPath(u.Path) {
+			return
+		}
+		if u.Path == "" || u.Path == "/" {
+			// Skip bare root URLs without query/path unless explicit host-only API is unneeded.
+			if u.RawQuery == "" {
+				return
+			}
+		}
+
+		seen[u.String()] = struct{}{}
+	}
+
+	// 1. fetch("...") / fetch('...') / fetch(`...`)
+	for _, m := range jsFetchRe.FindAllStringSubmatch(scanText, -1) {
+		if len(m) >= 4 {
+			addAPI(firstNonEmpty(m[1], m[2], m[3]))
+		}
+	}
+
+	// 2. axios.(get|post|put|delete|patch|head|options|request)("...")
+	for _, m := range jsAxiosRe.FindAllStringSubmatch(scanText, -1) {
+		if len(m) >= 4 {
+			addAPI(firstNonEmpty(m[1], m[2], m[3]))
+		}
+	}
+
+	// 3. Quoted relative API paths (/api/, /v1/, /v2/, /v3/, /graphql, /rest/, /gw/, /mtop/)
+	for _, m := range quotedAPIPathRe.FindAllStringSubmatch(scanText, -1) {
+		if len(m) >= 2 {
+			addAPI(m[1])
+		}
+	}
+
+	// 4. Full http(s)://.../(api|v[1-9]|graphql|mtop|rest|gw)/...
+	for _, rawMatch := range inlineHTTPURLRe.FindAllString(scanText, -1) {
+		cleaned := cleanExtractedURL(strings.TrimSpace(html.UnescapeString(rawMatch)))
+		if cleaned == "" {
+			continue
+		}
+		u, err := url.Parse(cleaned)
+		if err != nil {
+			continue
+		}
+		if hasAPIPathSegment(u.Path) {
+			addAPI(cleaned)
+		}
+	}
+
+	if len(seen) == 0 {
+		return nil
+	}
+
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	if len(out) > MaxDiscoveredAPIs {
+		out = out[:MaxDiscoveredAPIs]
+	}
+	return out
 }

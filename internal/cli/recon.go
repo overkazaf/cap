@@ -251,6 +251,7 @@ func newReconSiteCmd() *cobra.Command {
 	var (
 		noDiscovery bool
 		insecure    bool
+		userAgent   string
 		jsonOut     bool
 	)
 
@@ -270,6 +271,7 @@ func newReconSiteCmd() *cobra.Command {
 			opts := recon.SiteProbeOptions{
 				SkipDiscovery:      noDiscovery,
 				InsecureSkipVerify: insecure,
+				UserAgent:          strings.TrimSpace(userAgent),
 			}
 			profile, err := mgr.ProbeSite(ctx, args[0], opts)
 			if err != nil {
@@ -330,12 +332,48 @@ func newReconSiteCmd() *cobra.Command {
 					fmt.Fprintf(out, "well-known:     %s (%d %s)\n", wk.Path, wk.StatusCode, wk.ContentType)
 				}
 			}
+			if len(profile.DownloadLinks) > 0 {
+				fmt.Fprintf(out, "\nDownload Links (%d):\n", len(profile.DownloadLinks))
+				hasAPK := false
+				for _, dl := range profile.DownloadLinks {
+					kindTag := strings.ToUpper(dl.Kind)
+					if kindTag == "" {
+						kindTag = "FILE"
+					}
+					switch strings.ToLower(dl.Kind) {
+					case "apk", "aab", "xapk":
+						hasAPK = true
+					}
+					if dl.Source != "" {
+						fmt.Fprintf(out, "  [%s] %s (%s)\n", kindTag, dl.URL, dl.Source)
+					} else {
+						fmt.Fprintf(out, "  [%s] %s\n", kindTag, dl.URL)
+					}
+				}
+				if hasAPK {
+					fmt.Fprintln(out, "  Tip: run 'cap pipeline run <downloaded.apk>' to analyze discovered APKs")
+				}
+			}
+			if len(profile.DiscoveredAPIs) > 0 {
+				fmt.Fprintf(out, "\nDiscovered APIs (%d):\n", len(profile.DiscoveredAPIs))
+				limit := len(profile.DiscoveredAPIs)
+				if limit > 10 {
+					limit = 10
+				}
+				for _, apiURL := range profile.DiscoveredAPIs[:limit] {
+					fmt.Fprintf(out, "  %s\n", apiURL)
+				}
+				if len(profile.DiscoveredAPIs) > limit {
+					fmt.Fprintf(out, "  ... and %d more (use --json to view all)\n", len(profile.DiscoveredAPIs)-limit)
+				}
+			}
 			return nil
 		},
 	}
 
 	cmd.Flags().BoolVar(&noDiscovery, "no-discovery", false, "skip robots.txt, sitemap, favicon, and .well-known probes")
 	cmd.Flags().BoolVar(&insecure, "insecure", false, "skip TLS certificate verification during HTTP probe")
+	cmd.Flags().StringVar(&userAgent, "ua", "", "custom User-Agent header for HTTP probes")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
 	return cmd
 }

@@ -69,7 +69,14 @@ type soKeywordRule struct {
 // High-value RE/security/signing/transport keyword rules evaluated against the
 // normalized lowercase library stem (highest matching tier wins).
 var highValueSOKeywordRules = []soKeywordRule{
-	// Tier 1a: Commercial security / signing / hardening SDKs (+100 to +92).
+	// Tier 1a: Commercial security / signing / hardening SDKs (+105 to +92).
+	// Alibaba SecurityGuard ships real native ELFs as libsg*so-<ver>.so alongside
+	// ZIP-disguised plugin containers (libsgmain.so, libsgavmp.so, etc.), so the
+	// explicit "*so" binary stems outrank the container stems even on name-only ranking.
+	{keyword: "sgmainso", score: 105, tier: "security-sdk"},
+	{keyword: "sgavmpso", score: 98, tier: "security-sdk"},
+	{keyword: "sgsecuritybodyso", score: 98, tier: "security-sdk"},
+	{keyword: "sgmiddletierso", score: 98, tier: "security-sdk"},
 	// Primary entry modules (e.g. sgmain, metasec, packers) rank first on equal ABI.
 	{keyword: "sgmain", score: 100, tier: "security-sdk"},
 	{keyword: "metasec", score: 100, tier: "security-sdk"},
@@ -217,6 +224,8 @@ func InspectAPKQuick(apkPath string) (*APKQuickInfo, error) {
 
 	abiSet := make(map[string]struct{})
 	libSet := make(map[string]struct{})
+	elfSet := make(map[string]struct{})
+	nonZipSet := make(map[string]struct{})
 	dexCount := 0
 	hasManifest := false
 	var manifestFile *zip.File
@@ -237,6 +246,13 @@ func InspectAPKQuick(apkPath string) (*APKQuickInfo, error) {
 			if len(parts) == 3 && parts[1] != "" && parts[2] != "" {
 				abiSet[parts[1]] = struct{}{}
 				libSet[name] = struct{}{}
+				magic := peekZipEntryMagic4(f)
+				if isELFMagic(magic) {
+					elfSet[name] = struct{}{}
+				}
+				if !isZIPMagic(magic) {
+					nonZipSet[name] = struct{}{}
+				}
 			}
 		}
 	}
@@ -253,6 +269,8 @@ func InspectAPKQuick(apkPath string) (*APKQuickInfo, error) {
 	}
 	sort.Strings(nativeLibs)
 
+	elfCandidates := selectELFLibCandidates(nativeLibs, elfSet, nonZipSet)
+
 	pkgName := detectAPKPackageName(resolved, manifestFile)
 
 	return &APKQuickInfo{
@@ -266,8 +284,94 @@ func InspectAPKQuick(apkPath string) (*APKQuickInfo, error) {
 		DEXCount:    dexCount,
 		EntryCount:  len(zr.File),
 		HasManifest: hasManifest,
-		SuggestedSO: pickSuggestedSO(nativeLibs),
+		SuggestedSO: pickSuggestedSO(elfCandidates),
 	}, nil
+}
+
+func peekZipEntryMagic4(f *zip.File) [4]byte {
+	var magic [4]byte
+	if f == nil {
+		return magic
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return magic
+	}
+	defer rc.Close()
+	_, _ = io.ReadFull(rc, magic[:])
+	return magic
+}
+
+func isELFMagic(magic [4]byte) bool {
+	return magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' && magic[3] == 'F'
+}
+
+func isZIPMagic(magic [4]byte) bool {
+	return magic[0] == 'P' && magic[1] == 'K' &&
+		((magic[2] == 0x03 && magic[3] == 0x04) || (magic[2] == 0x05 && magic[3] == 0x06))
+}
+
+func selectELFLibCandidates(nativeLibs []string, elfSet, nonZipSet map[string]struct{}) []string {
+	if len(elfSet) > 0 {
+		out := make([]string, 0, len(elfSet))
+		for _, lib := range nativeLibs {
+			if _, ok := elfSet[lib]; ok {
+				out = append(out, lib)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if len(nonZipSet) > 0 && len(nonZipSet) < len(nativeLibs) {
+		out := make([]string, 0, len(nonZipSet))
+		for _, lib := range nativeLibs {
+			if _, ok := nonZipSet[lib]; ok {
+				out = append(out, lib)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nativeLibs
+}
+
+// FilterAPKELFLibs inspects the 4-byte magic of lib/*/*.so entries inside apkPath
+// and returns only real ELF binaries when present (or non-ZIP entries otherwise),
+// filtering out ZIP-disguised plugin containers such as Alibaba SecurityGuard's
+// libsgmain.so / libsgavmp.so wrappers. If apkPath cannot be read, nativeLibs is
+// returned unchanged.
+func FilterAPKELFLibs(apkPath string, nativeLibs []string) []string {
+	if strings.TrimSpace(apkPath) == "" || len(nativeLibs) == 0 {
+		return nativeLibs
+	}
+	zr, err := zip.OpenReader(apkPath)
+	if err != nil {
+		return nativeLibs
+	}
+	defer zr.Close()
+
+	want := make(map[string]struct{}, len(nativeLibs))
+	for _, lib := range nativeLibs {
+		want[strings.TrimPrefix(filepath.ToSlash(lib), "./")] = struct{}{}
+	}
+	elfSet := make(map[string]struct{})
+	nonZipSet := make(map[string]struct{})
+	for _, f := range zr.File {
+		name := strings.TrimPrefix(filepath.ToSlash(f.Name), "./")
+		if _, ok := want[name]; !ok {
+			continue
+		}
+		magic := peekZipEntryMagic4(f)
+		if isELFMagic(magic) {
+			elfSet[name] = struct{}{}
+		}
+		if !isZIPMagic(magic) {
+			nonZipSet[name] = struct{}{}
+		}
+	}
+	return selectELFLibCandidates(nativeLibs, elfSet, nonZipSet)
 }
 
 func hashFileSHA256(path string, maxBytes int64) (string, error) {

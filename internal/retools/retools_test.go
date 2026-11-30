@@ -2554,3 +2554,62 @@ func TestAnalyzeBinaryPureGoELF_MalformedTruncatedPTDynamicNoPanic(t *testing.T)
 		})
 	}
 }
+
+func TestSupplementR2WithPureGoELF_SectionStrippedARM32(t *testing.T) {
+	dir := t.TempDir()
+	raw := buildSectionStrippedELF(t, true, false, []strippedELFSymSpec{
+		{name: "JNI_OnLoad", addr: 0x1200, size: 64, bind: elf.STB_GLOBAL, typ: elf.STT_FUNC},
+		{name: "CreateLitevm", addr: 0x1300, size: 128, bind: elf.STB_GLOBAL, typ: elf.STT_FUNC},
+		{name: "dlopen", bind: elf.STB_GLOBAL, typ: elf.STT_FUNC, imported: true},
+	}, []string{"libc.so"}, []string{"https://example.com/sign"})
+
+	soPath := filepath.Join(dir, "libsgmainso-6.4.193.so")
+	if err := os.WriteFile(soPath, raw, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	res := &BinaryAnalysis{
+		FilePath:  soPath,
+		FileName:  filepath.Base(soPath),
+		FileSize:  int64(len(raw)),
+		Format:    "elf32",
+		Arch:      "arm",
+		Bits:      16, // radare2 Thumb quirk on stripped ARM32 ELF
+		Engine:    EngineRadare2,
+		Functions: []BinaryFunction{{Name: "fcn.00001200", Addr: "0x1200"}},
+		Exports:   []BinarySymbol{},
+		Imports:   []BinarySymbol{},
+		Strings:   []BinaryString{{Value: "r2-string", Addr: "0x100"}},
+	}
+
+	supplementR2WithPureGoELF(soPath, int64(len(raw)), res)
+
+	if res.Engine != EngineRadare2 {
+		t.Fatalf("Engine = %q, want %q", res.Engine, EngineRadare2)
+	}
+	if res.Bits != 32 {
+		t.Fatalf("Bits = %d, want 32", res.Bits)
+	}
+	if len(res.Functions) != 1 || res.Functions[0].Name != "fcn.00001200" {
+		t.Fatalf("expected r2 functions to be preserved, got %+v", res.Functions)
+	}
+	if len(res.Strings) != 1 || res.Strings[0].Value != "r2-string" {
+		t.Fatalf("expected r2 strings to be preserved, got %+v", res.Strings)
+	}
+	if len(res.Exports) < 2 {
+		t.Fatalf("expected >= 2 supplemented exports, got %+v", res.Exports)
+	}
+	if len(res.Imports) < 2 {
+		t.Fatalf("expected >= 2 supplemented imports, got %+v", res.Imports)
+	}
+	foundWarn := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "PT_DYNAMIC") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected PT_DYNAMIC supplement warning, got %v", res.Warnings)
+	}
+}

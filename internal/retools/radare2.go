@@ -76,6 +76,7 @@ func AnalyzeBinary(ctx context.Context, binaryPath, r2Path string) (*BinaryAnaly
 	if resolvedR2 != "" {
 		res, r2Err := analyzeBinaryWithR2(ctx, binaryPath, fi.Size(), resolvedR2)
 		if r2Err == nil {
+			supplementR2WithPureGoELF(binaryPath, fi.Size(), res)
 			res.ElapsedMs = time.Since(started).Milliseconds()
 			return res, nil
 		}
@@ -420,6 +421,47 @@ func analyzeBinaryWithR2(ctx context.Context, binaryPath string, fileSize int64,
 		return nil, fmt.Errorf("run r2: %w", err)
 	}
 	return parseR2AnalyzeOutput(binaryPath, fileSize, out)
+}
+
+// supplementR2WithPureGoELF enriches a radare2 analysis result with dynamic
+// exports and imports recovered by our pure-Go PT_DYNAMIC ELF parser when r2
+// returns empty symbol tables on section-header-stripped/tampered ELFs (such
+// as Alibaba SecurityGuard libsgmainso).
+func supplementR2WithPureGoELF(binaryPath string, fileSize int64, res *BinaryAnalysis) {
+	if res == nil || (len(res.Exports) > 0 || len(res.Imports) > 0) {
+		return
+	}
+	f, err := os.Open(binaryPath)
+	if err != nil {
+		return
+	}
+	var magic [4]byte
+	_, readErr := io.ReadFull(f, magic[:])
+	_ = f.Close()
+	if readErr != nil || magic[0] != 0x7f || magic[1] != 'E' || magic[2] != 'L' || magic[3] != 'F' {
+		return
+	}
+
+	fb, fbErr := analyzeBinaryPureGo(binaryPath, fileSize)
+	if fbErr != nil || fb == nil {
+		return
+	}
+	if len(fb.Exports) == 0 && len(fb.Imports) == 0 {
+		return
+	}
+
+	res.Exports = fb.Exports
+	res.Imports = fb.Imports
+	if len(res.Functions) == 0 && len(fb.Functions) > 0 {
+		res.Functions = fb.Functions
+	}
+	if len(res.Strings) == 0 && len(fb.Strings) > 0 {
+		res.Strings = fb.Strings
+	}
+	if res.Bits == 16 && fb.Bits == 32 && res.Arch == "arm" {
+		res.Bits = 32
+	}
+	res.Warnings = append(res.Warnings, "radare2 returned no exports/imports (section headers missing/tampered); supplemented dynamic symbols via pure-Go PT_DYNAMIC recovery")
 }
 
 // parseR2AnalyzeOutput parses the marked sections (or legacy sequential JSON

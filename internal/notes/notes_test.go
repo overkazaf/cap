@@ -1096,3 +1096,42 @@ func buildSyntheticAXML(pkg string, useUTF8 bool) []byte {
 	doc.Write(elem.Bytes())
 	return doc.Bytes()
 }
+
+func TestInspectAPKQuick_SkipsZIPDisguisedSOContainers(t *testing.T) {
+	dir := t.TempDir()
+	apkPath := filepath.Join(dir, "securityguard.apk")
+
+	zipMagic := []byte{'P', 'K', 0x03, 0x04, 0x14, 0x00, 0x00, 0x00}
+	elfMagic := []byte{0x7f, 'E', 'L', 'F', 0x01, 0x01, 0x01, 0x00}
+
+	writeSyntheticAPK(t, apkPath, map[string][]byte{
+		"AndroidManifest.xml":                      buildSyntheticAXML("com.youku.bluray.tv", true),
+		"classes.dex":                              []byte("dex\n035\x00"),
+		"lib/armeabi/libEffectsCore.so":            elfMagic,
+		"lib/armeabi/libsgmain.so":                 zipMagic,
+		"lib/armeabi/libsgmainso-6.4.193.so":       elfMagic,
+		"lib/armeabi/libsgavmp.so":                 zipMagic,
+		"lib/armeabi/libsgavmpso-6.4.39.so":        elfMagic,
+		"lib/armeabi/libsgsecuritybody.so":         zipMagic,
+		"lib/armeabi/libsgsecuritybodyso-6.4.112.so": elfMagic,
+	})
+
+	info, err := InspectAPKQuick(apkPath)
+	if err != nil {
+		t.Fatalf("InspectAPKQuick: %v", err)
+	}
+	if info.SuggestedSO != "lib/armeabi/libsgmainso-6.4.193.so" {
+		t.Fatalf("SuggestedSO = %q, want %q", info.SuggestedSO, "lib/armeabi/libsgmainso-6.4.193.so")
+	}
+
+	filtered := FilterAPKELFLibs(apkPath, info.NativeLibs)
+	for _, lib := range filtered {
+		if strings.HasSuffix(lib, "/libsgmain.so") || strings.HasSuffix(lib, "/libsgavmp.so") || strings.HasSuffix(lib, "/libsgsecuritybody.so") {
+			t.Fatalf("FilterAPKELFLibs failed to exclude ZIP-disguised container %q: %v", lib, filtered)
+		}
+	}
+	ranked := RankNativeLibs(filtered)
+	if len(ranked) < 3 || ranked[0] != "lib/armeabi/libsgmainso-6.4.193.so" {
+		t.Fatalf("unexpected ranked ELF candidates: %v", ranked)
+	}
+}

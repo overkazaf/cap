@@ -983,7 +983,7 @@ func (m *Manager) recordIntakeFindings(
 
 	// 1b. Top ranked high-value candidate native .so libraries (up to 3)
 	if res.APKInfo != nil && len(res.APKInfo.NativeLibs) > 0 {
-		for idx, cand := range topHighValueNativeSOs(res.APKInfo.NativeLibs, 3) {
+		for idx, cand := range topHighValueNativeSOs(res.APKInfo.APKPath, res.APKInfo.NativeLibs, 3) {
 			score, tier := notes.ScoreNativeLib(cand)
 			baseName := filepath.Base(filepath.ToSlash(cand))
 			noteText := fmt.Sprintf("tier=%s score=%d", tier, score)
@@ -1144,11 +1144,12 @@ func (m *Manager) recordIntakeFindings(
 	return addedArts, addedNotes, nil
 }
 
-func topHighValueNativeSOs(nativeLibs []string, limit int) []string {
+func topHighValueNativeSOs(apkPath string, nativeLibs []string, limit int) []string {
 	if len(nativeLibs) == 0 || limit <= 0 {
 		return nil
 	}
-	ranked := notes.RankNativeLibs(nativeLibs)
+	candidates := notes.FilterAPKELFLibs(apkPath, nativeLibs)
+	ranked := notes.RankNativeLibs(candidates)
 	seenBases := make(map[string]struct{}, limit)
 	out := make([]string, 0, limit)
 	for _, libPath := range ranked {
@@ -1180,7 +1181,7 @@ func renderIntakeSummaryMarkdown(entryMode string, res *IntakeRunResult) string 
 		fmt.Fprintf(&sb, "- **SHA-256**: `%s`\n", res.APKInfo.SHA256)
 		fmt.Fprintf(&sb, "- **Entry Mode**: `%s` · **DEX**: %d · **Native Libs**: %d\n",
 			entryMode, res.APKInfo.DEXCount, len(res.APKInfo.NativeLibs))
-		if topSOs := topHighValueNativeSOs(res.APKInfo.NativeLibs, 3); len(topSOs) > 0 {
+		if topSOs := topHighValueNativeSOs(res.APKInfo.APKPath, res.APKInfo.NativeLibs, 3); len(topSOs) > 0 {
 			fmt.Fprintf(&sb, "- **Priority Native Candidates**: `%s`\n", strings.Join(topSOs, "`, `"))
 		}
 	}

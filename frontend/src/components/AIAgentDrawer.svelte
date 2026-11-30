@@ -526,7 +526,8 @@
         ? `${translate('aiAgent.summary.noteTitlePrefix')} — ${titleSuffix}`
         : translate('aiAgent.summary.noteTitlePrefix')
 
-      await a.UpsertRENote(currentCaseId, {
+      const targetNoteCaseId = currentCaseId === 'scratchpad' ? '' : currentCaseId
+      await a.UpsertRENote(targetNoteCaseId, {
         id: '',
         title: noteTitle,
         category: 'finding',

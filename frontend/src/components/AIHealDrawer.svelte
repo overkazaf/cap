@@ -507,10 +507,11 @@
     }
     if (sections.length === 0) return
     const appendix = `--- Executed Diagnostic Commands Output ---\n${sections.join('\n\n')}`
+    const baseErr = $aiHealSession?.errorText || ''
     updateAIHealSession({
-      errorText: session?.errorText ? `${session.errorText}\n\n${appendix}` : appendix,
+      errorText: baseErr ? `${baseErr}\n\n${appendix}` : appendix,
     })
-    runDiagnose(appendix)
+    runDiagnose()
   }
 
   function handleHandOffToAgent() {

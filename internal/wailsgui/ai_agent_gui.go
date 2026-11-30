@@ -1163,18 +1163,22 @@ func runADBDirect(ctx context.Context, serial string, timeout time.Duration, adb
 
 	cmd := exec.CommandContext(runCtx, "adb", fullArgs...)
 	var outBuf bytes.Buffer
-	cmd.Stdout = &cappedWriter{buf: &outBuf, max: maxAgentADBOutBytes}
-	cmd.Stderr = &cappedWriter{buf: &outBuf, max: maxAgentADBOutBytes}
+	w := &cappedWriter{buf: &outBuf, max: maxAgentADBOutBytes}
+	cmd.Stdout = w
+	cmd.Stderr = w
 	err := cmd.Run()
-	return outBuf.String(), err
+	return w.String(), err
 }
 
 type cappedWriter struct {
+	mu  sync.Mutex
 	buf *bytes.Buffer
 	max int
 }
 
 func (w *cappedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	remain := w.max - w.buf.Len()
 	if remain > 0 {
 		if len(p) > remain {
@@ -1184,6 +1188,12 @@ func (w *cappedWriter) Write(p []byte) (int, error) {
 		}
 	}
 	return len(p), nil
+}
+
+func (w *cappedWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
 }
 
 func (a *App) extractSOFromAPKForAgent(apkPath, caseID, desiredSO string) (string, error) {

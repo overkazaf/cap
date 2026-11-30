@@ -734,3 +734,177 @@ func TestConcurrentSnapshotModeAndCancelRaceSafety(t *testing.T) {
 		t.Fatalf("expected healthy idle manager after concurrent operations, got %+v", h)
 	}
 }
+
+func TestTargetSOMatchingAndPrioritySOPinning(t *testing.T) {
+	dir := t.TempDir()
+	apkPath := filepath.Join(dir, "commercial-multi-so.apk")
+
+	manifest := []byte(`<?xml version="1.0" encoding="utf-8"?><manifest package="com.youku.bluray.tv"></manifest>`)
+	dexBytes := buildSyntheticDEX("Lcom/youku/bluray/tv/GuardBridge;", "signRequest")
+
+	elfCustomArm64 := buildTestELF64SO(t, []synthSym{{name: "Java_custom_arm64_marker", addr: 0x1000, size: 0x20}}, []byte("MARKER_CUSTOM_ARM64\x00"))
+	elfCustomArmv7 := buildTestELF64SO(t, []synthSym{{name: "Java_custom_armv7_marker", addr: 0x1000, size: 0x20}}, []byte("MARKER_CUSTOM_ARMV7\x00"))
+	elfCustomArmeabi := buildTestELF64SO(t, []synthSym{{name: "Java_custom_armeabi_marker", addr: 0x1000, size: 0x20}}, []byte("MARKER_CUSTOM_ARMEABI\x00"))
+	elfOnlyV7 := buildTestELF64SO(t, []synthSym{{name: "Java_v7only_marker", addr: 0x1000, size: 0x20}}, []byte("MARKER_V7ONLY_ARMV7\x00"))
+	elfOnlyArmeabi := buildTestELF64SO(t, []synthSym{{name: "Java_v7only_armeabi", addr: 0x1000, size: 0x20}}, []byte("MARKER_V7ONLY_ARMEABI\x00"))
+	elfSGMain := buildTestELF64SO(t, []synthSym{{name: "JNI_OnLoad", addr: 0x1000, size: 0x40}}, []byte("MARKER_SGMAIN\x00"))
+	elfSGAVMP := buildTestELF64SO(t, []synthSym{{name: "JNI_OnLoad", addr: 0x1000, size: 0x40}}, []byte("MARKER_SGAVMP\x00"))
+	elfTnet := buildTestELF64SO(t, []synthSym{{name: "JNI_OnLoad", addr: 0x1000, size: 0x40}}, []byte("MARKER_TNET\x00"))
+	elfNoise := buildTestELF64SO(t, []synthSym{{name: "dummy", addr: 0x1000, size: 0x20}}, []byte("MARKER_NOISE\x00"))
+
+	// Write entries in a deliberate order where armeabi appears before arm64-v8a
+	// to prove ABI ranking (arm64-v8a > armeabi-v7a > armeabi) does not depend on zip order.
+	orderedEntries := []struct {
+		name string
+		data []byte
+	}{
+		{"AndroidManifest.xml", manifest},
+		{"classes.dex", dexBytes},
+		{"lib/armeabi/libEffectsCore.so", elfNoise},
+		{"lib/armeabi/libMNN.so", elfNoise},
+		{"lib/armeabi/libffmpeg.so", elfNoise},
+		{"lib/armeabi/libc++_shared.so", elfNoise},
+		{"lib/armeabi/libcustom.so", elfCustomArmeabi},
+		{"lib/armeabi-v7a/libcustom.so", elfCustomArmv7},
+		{"lib/arm64-v8a/libcustom.so", elfCustomArm64},
+		{"lib/armeabi/liblegacy.so", elfOnlyArmeabi},
+		{"lib/armeabi-v7a/liblegacy.so", elfOnlyV7},
+		{"lib/armeabi/libsgavmpso-6.4.39.so", elfSGAVMP},
+		{"lib/armeabi/libsgmainso-6.4.193.so", elfSGMain},
+		{"lib/armeabi/libtnet-4.0.0.so", elfTnet},
+	}
+
+	f, err := os.Create(apkPath)
+	if err != nil {
+		t.Fatalf("create apk: %v", err)
+	}
+	zw := zip.NewWriter(f)
+	for _, entry := range orderedEntries {
+		w, err := zw.Create(entry.name)
+		if err != nil {
+			t.Fatalf("zip create %s: %v", entry.name, err)
+		}
+		if _, err := w.Write(entry.data); err != nil {
+			t.Fatalf("zip write %s: %v", entry.name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("zip close: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("file close: %v", err)
+	}
+
+	mgr, notesMgr, _ := newTestPipelineManager(t, nil)
+
+	t.Run("bare basename extracts preferred arm64-v8a variant", func(t *testing.T) {
+		res, err := mgr.RunAPKIntake(context.Background(), PipelineRunRequest{
+			CaseName: "Bare Basename Match",
+			APKPath:  apkPath,
+			TargetSO: "libcustom.so",
+			SkipJADX: true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("RunAPKIntake bare basename: %v", err)
+		}
+		if res.ExtractedSOPath == "" || filepath.Base(res.ExtractedSOPath) != "libcustom.so" {
+			t.Fatalf("ExtractedSOPath = %q, want .../libcustom.so", res.ExtractedSOPath)
+		}
+		gotBytes, err := os.ReadFile(res.ExtractedSOPath)
+		if err != nil {
+			t.Fatalf("read extracted .so: %v", err)
+		}
+		if !bytes.Contains(gotBytes, []byte("MARKER_CUSTOM_ARM64")) {
+			t.Fatalf("expected arm64-v8a variant of libcustom.so to be extracted")
+		}
+	})
+
+	t.Run("bare basename prefers armeabi-v7a over armeabi when arm64 absent", func(t *testing.T) {
+		extracted, err := mgr.resolveOrExtractTargetSO(apkPath, "case-v7-pref", "liblegacy.so", nil)
+		if err != nil {
+			t.Fatalf("resolveOrExtractTargetSO: %v", err)
+		}
+		gotBytes, err := os.ReadFile(extracted)
+		if err != nil {
+			t.Fatalf("read extracted .so: %v", err)
+		}
+		if !bytes.Contains(gotBytes, []byte("MARKER_V7ONLY_ARMV7")) {
+			t.Fatalf("expected armeabi-v7a variant of liblegacy.so to beat armeabi")
+		}
+	})
+
+	t.Run("exact archive path honors explicit ABI without arm64 hijack", func(t *testing.T) {
+		extracted, err := mgr.resolveOrExtractTargetSO(apkPath, "case-exact-abi", "lib/armeabi/libcustom.so", nil)
+		if err != nil {
+			t.Fatalf("resolveOrExtractTargetSO exact path: %v", err)
+		}
+		gotBytes, err := os.ReadFile(extracted)
+		if err != nil {
+			t.Fatalf("read extracted .so: %v", err)
+		}
+		if !bytes.Contains(gotBytes, []byte("MARKER_CUSTOM_ARMEABI")) {
+			t.Fatalf("expected exact lib/armeabi/libcustom.so to be extracted, not arm64")
+		}
+	})
+
+	t.Run("unique case-insensitive prefix and substring match cleanly while ambiguous fails", func(t *testing.T) {
+		p1, err := mgr.resolveOrExtractTargetSO(apkPath, "case-prefix", "SGMAIN", nil)
+		if err != nil || filepath.Base(p1) != "libsgmainso-6.4.193.so" {
+			t.Fatalf("prefix match SGMAIN: path=%q err=%v", p1, err)
+		}
+		p2, err := mgr.resolveOrExtractTargetSO(apkPath, "case-substr", "AVMP", nil)
+		if err != nil || filepath.Base(p2) != "libsgavmpso-6.4.39.so" {
+			t.Fatalf("substring match AVMP: path=%q err=%v", p2, err)
+		}
+		if p3, err := mgr.resolveOrExtractTargetSO(apkPath, "case-ambig", "sg", nil); err == nil || p3 != "" {
+			t.Fatalf("expected error for ambiguous prefix 'sg', got path=%q err=%v", p3, err)
+		}
+	})
+
+	t.Run("auto intake selects libsgmainso and pins top 3 high-value candidate SOs", func(t *testing.T) {
+		res, err := mgr.RunAPKIntake(context.Background(), PipelineRunRequest{
+			CaseName: "Commercial Priority Pinning",
+			APKPath:  apkPath,
+			SkipJADX: true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("RunAPKIntake auto: %v", err)
+		}
+		if res.APKInfo == nil || res.APKInfo.SuggestedSO != "lib/armeabi/libsgmainso-6.4.193.so" {
+			t.Fatalf("SuggestedSO = %+v, want lib/armeabi/libsgmainso-6.4.193.so", res.APKInfo)
+		}
+		if filepath.Base(res.ExtractedSOPath) != "libsgmainso-6.4.193.so" {
+			t.Fatalf("ExtractedSOPath = %q, want libsgmainso-6.4.193.so", res.ExtractedSOPath)
+		}
+
+		c, err := notesMgr.GetCase(res.CaseID)
+		if err != nil {
+			t.Fatalf("GetCase: %v", err)
+		}
+		pinnedValues := make(map[string]bool)
+		for _, a := range c.Artifacts {
+			if a.Kind == notes.ArtifactKindSymbol && a.Module == "pipeline" {
+				pinnedValues[a.Value] = true
+			}
+		}
+		for _, want := range []string{
+			"lib/armeabi/libsgmainso-6.4.193.so",
+			"lib/armeabi/libsgavmpso-6.4.39.so",
+			"lib/armeabi/libtnet-4.0.0.so",
+		} {
+			if !pinnedValues[want] {
+				t.Errorf("expected high-value candidate %q pinned in case artifacts, got %+v", want, pinnedValues)
+			}
+		}
+		for _, noise := range []string{
+			"lib/armeabi/libEffectsCore.so",
+			"lib/armeabi/libMNN.so",
+			"lib/armeabi/libffmpeg.so",
+			"lib/armeabi/libc++_shared.so",
+		} {
+			if pinnedValues[noise] {
+				t.Errorf("noise library %q should NOT be pinned as high-value candidate", noise)
+			}
+		}
+	})
+}

@@ -543,6 +543,124 @@ func TestInspectAPKQuickSyntheticAXMLAndFallbacks(t *testing.T) {
 	})
 }
 
+func TestRankNativeLibsAndSuggestedSOCommercialAPK(t *testing.T) {
+	t.Run("commercial APK picks libsgmainso over libEffectsCore and ranks tiers accurately", func(t *testing.T) {
+		apkPath := filepath.Join(t.TempDir(), "com.youku.bluray.tv.apk")
+		axml := buildSyntheticAXML("com.youku.bluray.tv", true)
+		entries := map[string][]byte{
+			"AndroidManifest.xml":                axml,
+			"classes.dex":                        []byte("dex\n035\x00"),
+			"lib/armeabi/libEffectsCore.so":      []byte("\x7fELF"),
+			"lib/armeabi/libMNN.so":              []byte("\x7fELF"),
+			"lib/armeabi/libffmpeg.so":           []byte("\x7fELF"),
+			"lib/armeabi/libc++_shared.so":       []byte("\x7fELF"),
+			"lib/armeabi/libcrashsdk.so":         []byte("\x7fELF"),
+			"lib/armeabi/libmmkv.so":             []byte("\x7fELF"),
+			"lib/armeabi/libquickjs.so":          []byte("\x7fELF"),
+			"lib/armeabi/libtbmarsxlog.so":       []byte("\x7fELF"),
+			"lib/armeabi/libykplayerserver.so":   []byte("\x7fELF"),
+			"lib/armeabi/libcustombiz.so":        []byte("\x7fELF"),
+			"lib/armeabi/libtnet-4.0.0.so":       []byte("\x7fELF"),
+			"lib/armeabi/libsgavmpso-6.4.39.so":  []byte("\x7fELF"),
+			"lib/armeabi/libsgmainso-6.4.193.so": []byte("\x7fELF"),
+			"lib/armeabi/libsign_helper.so":      []byte("\x7fELF"),
+		}
+		writeSyntheticAPK(t, apkPath, entries)
+
+		info, err := InspectAPKQuick(apkPath)
+		if err != nil {
+			t.Fatalf("InspectAPKQuick: %v", err)
+		}
+		if info.SuggestedSO != "lib/armeabi/libsgmainso-6.4.193.so" {
+			t.Fatalf("SuggestedSO = %q, want lib/armeabi/libsgmainso-6.4.193.so", info.SuggestedSO)
+		}
+
+		orig := append([]string(nil), info.NativeLibs...)
+		ranked := RankNativeLibs(info.NativeLibs)
+		// Verify input slice was not mutated.
+		for i := range orig {
+			if info.NativeLibs[i] != orig[i] {
+				t.Fatalf("RankNativeLibs mutated input slice at %d: %q != %q", i, info.NativeLibs[i], orig[i])
+			}
+		}
+
+		indexOf := func(target string) int {
+			for i, s := range ranked {
+				if s == target {
+					return i
+				}
+			}
+			return -1
+		}
+
+		idxSGMain := indexOf("lib/armeabi/libsgmainso-6.4.193.so")
+		idxSGAVMP := indexOf("lib/armeabi/libsgavmpso-6.4.39.so")
+		idxSign := indexOf("lib/armeabi/libsign_helper.so")
+		idxTnet := indexOf("lib/armeabi/libtnet-4.0.0.so")
+		idxCustom := indexOf("lib/armeabi/libcustombiz.so")
+		idxEffects := indexOf("lib/armeabi/libEffectsCore.so")
+		idxMNN := indexOf("lib/armeabi/libMNN.so")
+		idxFFmpeg := indexOf("lib/armeabi/libffmpeg.so")
+		idxCpp := indexOf("lib/armeabi/libc++_shared.so")
+
+		if idxSGMain != 0 {
+			t.Fatalf("expected libsgmainso ranked #0, got #%d (%v)", idxSGMain, ranked)
+		}
+		if !(idxSGMain < idxSGAVMP && idxSGAVMP < idxSign && idxSign < idxTnet && idxTnet < idxCustom) {
+			t.Fatalf("unexpected high-value tier order: sgmain=%d sgavmp=%d sign=%d tnet=%d custom=%d\nranked=%v",
+				idxSGMain, idxSGAVMP, idxSign, idxTnet, idxCustom, ranked)
+		}
+		for name, idx := range map[string]int{
+			"libEffectsCore.so": idxEffects,
+			"libMNN.so":         idxMNN,
+			"libffmpeg.so":      idxFFmpeg,
+			"libc++_shared.so":  idxCpp,
+		} {
+			if idx <= idxCustom {
+				t.Fatalf("expected deprioritized %s (idx=%d) ranked below neutral custom lib (idx=%d)\nranked=%v",
+					name, idx, idxCustom, ranked)
+			}
+		}
+	})
+
+	t.Run("ABI tie-break priority and deterministic alphabetical ordering", func(t *testing.T) {
+		libs := []string{
+			"lib/x86/libsigncore.so",
+			"lib/armeabi/libsigncore.so",
+			"lib/x86_64/libsigncore.so",
+			"lib/armeabi-v7a/libsigncore.so",
+			"lib/arm64-v8a/libsigncore.so",
+		}
+		ranked := RankNativeLibs(libs)
+		want := []string{
+			"lib/arm64-v8a/libsigncore.so",
+			"lib/armeabi-v7a/libsigncore.so",
+			"lib/armeabi/libsigncore.so",
+			"lib/x86_64/libsigncore.so",
+			"lib/x86/libsigncore.so",
+		}
+		for i := range want {
+			if ranked[i] != want[i] {
+				t.Fatalf("ABI rank[%d] = %q, want %q (all=%v)", i, ranked[i], want[i], ranked)
+			}
+		}
+		if got := pickSuggestedSO(libs); got != want[0] {
+			t.Fatalf("pickSuggestedSO = %q, want %q", got, want[0])
+		}
+
+		// Equal-score alphabetical tie-break.
+		tied := []string{
+			"lib/arm64-v8a/libzeta.so",
+			"lib/arm64-v8a/libalpha.so",
+			"lib/arm64-v8a/libbeta.so",
+		}
+		rankedTied := RankNativeLibs(tied)
+		if rankedTied[0] != "lib/arm64-v8a/libalpha.so" || rankedTied[1] != "lib/arm64-v8a/libbeta.so" || rankedTied[2] != "lib/arm64-v8a/libzeta.so" {
+			t.Fatalf("expected deterministic alphabetical tie-break, got %v", rankedTied)
+		}
+	})
+}
+
 func TestExportMarkdownAndSecretRedactionAndSaveReport(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "notes")
 	mgr, err := NewManager(dir)

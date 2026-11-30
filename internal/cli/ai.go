@@ -207,7 +207,7 @@ func newAIProfilesCmd() *cobra.Command {
 				effBaseURL := strings.TrimSpace(baseURL)
 				effModel := strings.TrimSpace(model)
 
-				// Support passing a preset ID (e.g. "openai", "deepseek", "qwen", "anthropic", "gemini", "ollama")
+				// Support passing a preset ID (e.g. "openai", "deepseek", "qwen", "glm", "anthropic", "gemini", "ollama")
 				// to --provider while honoring explicit --base-url / --model overrides.
 				if pr, ok := findAIPresetByID(effProvider); ok {
 					effProvider = pr.Provider
@@ -310,7 +310,7 @@ func newAIProfilesCmd() *cobra.Command {
 	cmd.Flags().Lookup("add").NoOptDefVal = "__auto__"
 	cmd.Flags().StringVar(&nameFlag, "name", "", "display name for --add")
 	cmd.Flags().StringVar(&idFlag, "id", "", "optional explicit profile ID for --add")
-	cmd.Flags().StringVar(&provider, "provider", "", "provider protocol or preset ID (openai_compat, anthropic, gemini, ollama, openai, deepseek, qwen)")
+	cmd.Flags().StringVar(&provider, "provider", "", "provider protocol or preset ID (openai_compat, anthropic, gemini, ollama, openai, deepseek, qwen, glm)")
 	cmd.Flags().StringVar(&baseURL, "base-url", "", "provider API base URL")
 	cmd.Flags().StringVar(&model, "model", "", "model identifier")
 	cmd.Flags().StringVar(&apiKey, "api-key", "", "raw API key (stored locally with 0600 permissions)")

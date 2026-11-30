@@ -119,8 +119,8 @@ func startLocalHTTPTestServer(t *testing.T, handler http.Handler) (string, func(
 
 func TestListProviderPresets(t *testing.T) {
 	presets := ListProviderPresets()
-	if len(presets) < 6 {
-		t.Fatalf("expected at least 6 presets, got %d", len(presets))
+	if len(presets) < 7 {
+		t.Fatalf("expected at least 7 presets, got %d", len(presets))
 	}
 	wantIDs := map[string]bool{
 		"openai":    false,
@@ -128,11 +128,22 @@ func TestListProviderPresets(t *testing.T) {
 		"anthropic": false,
 		"gemini":    false,
 		"qwen":      false,
+		"glm":       false,
 		"ollama":    false,
 	}
-	for _, p := range presets {
+	var deepseekPreset, glmPreset *ProviderPreset
+	for i := range presets {
+		p := presets[i]
 		if _, ok := wantIDs[p.ID]; ok {
 			wantIDs[p.ID] = true
+		}
+		if p.ID == "deepseek" {
+			cp := p
+			deepseekPreset = &cp
+		}
+		if p.ID == "glm" {
+			cp := p
+			glmPreset = &cp
 		}
 		if !IsValidProvider(p.Provider) {
 			t.Errorf("preset %q has invalid provider %q", p.ID, p.Provider)
@@ -147,6 +158,35 @@ func TestListProviderPresets(t *testing.T) {
 	for id, found := range wantIDs {
 		if !found {
 			t.Errorf("missing expected provider preset %q", id)
+		}
+	}
+	if deepseekPreset != nil {
+		hasV4Flash := false
+		for _, m := range deepseekPreset.SuggestedModels {
+			if m == "deepseek-v4-flash" {
+				hasV4Flash = true
+				break
+			}
+		}
+		if !hasV4Flash {
+			t.Errorf("deepseek preset missing deepseek-v4-flash in SuggestedModels: %v", deepseekPreset.SuggestedModels)
+		}
+	}
+	if glmPreset != nil {
+		if glmPreset.Name != "Zhipu GLM" || glmPreset.Provider != ProviderOpenAICompat ||
+			glmPreset.BaseURL != "https://open.bigmodel.cn/api/paas/v4" ||
+			glmPreset.DefaultModel != "glm-5.3-flash" {
+			t.Errorf("unexpected glm preset config: %+v", glmPreset)
+		}
+		wantModels := []string{"glm-5.3-flash", "glm-4-flash", "glm-4-plus"}
+		if len(glmPreset.SuggestedModels) != len(wantModels) {
+			t.Errorf("glm SuggestedModels = %v, want %v", glmPreset.SuggestedModels, wantModels)
+		} else {
+			for i, m := range wantModels {
+				if glmPreset.SuggestedModels[i] != m {
+					t.Errorf("glm SuggestedModels[%d] = %q, want %q", i, glmPreset.SuggestedModels[i], m)
+				}
+			}
 		}
 	}
 }
@@ -557,6 +597,156 @@ func TestAllFourProviderProtocolsAndTestConnection(t *testing.T) {
 		tc := client.TestConnection(context.Background(), prof)
 		if !tc.OK {
 			t.Fatalf("TestConnection failed: %+v", tc)
+		}
+	})
+}
+
+func TestOpenAICompatReasoningContentAndTestConnectionMaxTokens(t *testing.T) {
+	t.Run("prefers_content_over_reasoning_content", func(t *testing.T) {
+		baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"role":              "assistant",
+							"content":           "OK",
+							"reasoning_content": "Internal chain of thought that should be ignored.",
+						},
+					},
+				},
+				"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 25},
+			})
+		}))
+
+		client := NewClient()
+		attach(client)
+		resp, err := client.Complete(context.Background(), ProviderConfig{
+			Provider: ProviderOpenAICompat,
+			BaseURL:  baseURL + "/v4",
+			APIKey:   "sk-glm-test-key",
+			Model:    "glm-5.3-flash",
+		}, "sys", "usr")
+		if err != nil {
+			t.Fatalf("Complete failed: %v", err)
+		}
+		if resp.Content != "OK" {
+			t.Fatalf("Content = %q, want %q", resp.Content, "OK")
+		}
+		if resp.PromptTokens != 12 || resp.CompletionTokens != 25 {
+			t.Fatalf("unexpected usage: %+v", resp)
+		}
+	})
+
+	t.Run("falls_back_to_reasoning_content_when_content_empty", func(t *testing.T) {
+		for _, emptyContent := range []string{"", "   \n\t "} {
+			baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"choices": []map[string]any{
+						{
+							"message": map[string]any{
+								"role":              "assistant",
+								"content":           emptyContent,
+								"reasoning_content": "Thinking step concluding OK",
+							},
+						},
+					},
+					"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 18},
+				})
+			}))
+
+			client := NewClient()
+			attach(client)
+			resp, err := client.Complete(context.Background(), ProviderConfig{
+				Provider: ProviderOpenAICompat,
+				BaseURL:  baseURL + "/v4",
+				APIKey:   "sk-glm-test-key",
+				Model:    "glm-5.3-flash",
+			}, "sys", "usr")
+			if err != nil {
+				t.Fatalf("Complete failed for emptyContent=%q: %v", emptyContent, err)
+			}
+			if resp.Content != "Thinking step concluding OK" {
+				t.Fatalf("Content = %q, want fallback reasoning_content", resp.Content)
+			}
+		}
+	})
+
+	t.Run("errors_when_both_content_and_reasoning_content_empty", func(t *testing.T) {
+		baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"role":              "assistant",
+							"content":           "",
+							"reasoning_content": "   ",
+						},
+					},
+				},
+			})
+		}))
+
+		client := NewClient()
+		attach(client)
+		_, err := client.Complete(context.Background(), ProviderConfig{
+			Provider: ProviderOpenAICompat,
+			BaseURL:  baseURL + "/v4",
+			APIKey:   "sk-glm-test-key",
+			Model:    "glm-5.3-flash",
+		}, "sys", "usr")
+		if err == nil {
+			t.Fatalf("expected error when both content and reasoning_content are empty")
+		}
+		if !strings.Contains(err.Error(), "empty message content") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("test_connection_sends_max_tokens_at_least_256", func(t *testing.T) {
+		var mu sync.Mutex
+		var gotMaxTokens float64
+		baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			gotMaxTokens, _ = req["max_tokens"].(float64)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{
+					{
+						"message": map[string]any{
+							"role":              "assistant",
+							"content":           "OK",
+							"reasoning_content": "User asked for OK.",
+						},
+					},
+				},
+			})
+		}))
+
+		client := NewClient()
+		attach(client)
+		res := client.TestConnection(context.Background(), ProviderConfig{
+			Provider: ProviderOpenAICompat,
+			BaseURL:  baseURL + "/v4",
+			APIKey:   "sk-glm-test-key",
+			Model:    "glm-5.3-flash",
+		})
+		if !res.OK {
+			t.Fatalf("TestConnection failed: %+v", res)
+		}
+		if res.Reply != "OK" {
+			t.Fatalf("Reply = %q, want OK", res.Reply)
+		}
+		mu.Lock()
+		mt := int(gotMaxTokens)
+		mu.Unlock()
+		if mt < 256 {
+			t.Fatalf("TestConnection sent max_tokens=%d, want >= 256", mt)
 		}
 	})
 }

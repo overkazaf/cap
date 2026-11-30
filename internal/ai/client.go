@@ -262,7 +262,7 @@ func (c *Client) TestConnection(ctx context.Context, profile ProviderConfig) Tes
 	if p.TimeoutSec > 30 {
 		p.TimeoutSec = 30
 	}
-	p.MaxTokens = 32
+	p.MaxTokens = 256
 	p.Temperature = 0
 
 	res := TestConnectionResult{
@@ -379,7 +379,8 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 		var resp struct {
 			Choices []struct {
 				Message struct {
-					Content string `json:"content"`
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
 				} `json:"message"`
 			} `json:"choices"`
 			Usage struct {
@@ -393,11 +394,15 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 		if len(resp.Choices) == 0 {
 			return nil, errors.New("openai_compat response contained no choices")
 		}
-		if strings.TrimSpace(resp.Choices[0].Message.Content) == "" {
+		content := resp.Choices[0].Message.Content
+		if strings.TrimSpace(content) == "" {
+			content = resp.Choices[0].Message.ReasoningContent
+		}
+		if strings.TrimSpace(content) == "" {
 			return nil, errors.New("openai_compat response contained empty message content")
 		}
 		return &CompletionResponse{
-			Content:          resp.Choices[0].Message.Content,
+			Content:          content,
 			PromptTokens:     resp.Usage.PromptTokens,
 			CompletionTokens: resp.Usage.CompletionTokens,
 		}, nil

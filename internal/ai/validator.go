@@ -52,6 +52,7 @@ var allowedConfigKeys = map[string]struct{}{
 	"frida_python_path":     {},
 	"frida_cli_path":        {},
 	"frida_default_port":    {},
+	"frida_mode":            {},
 	"gateway_addr":          {},
 	"proxy_addr":            {},
 }
@@ -571,6 +572,12 @@ func SanitizeConfigChanges(changes map[string]string) map[string]string {
 			if err != nil || port < 1 || port > 65535 {
 				continue
 			}
+		case "frida_mode":
+			low := strings.ToLower(val)
+			if low != "spawn" && low != "attach" {
+				continue
+			}
+			val = low
 		case "gateway_addr", "proxy_addr":
 			if strings.ContainsAny(val, " \t") {
 				continue

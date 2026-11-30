@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -23,10 +24,11 @@ var (
 )
 
 // Manager coordinates AI profile storage, provider calls, single-shot diagnosis,
-// and the bounded self-healing auto-fix loop.
+// the bounded self-healing auto-fix loop, and the persistent ReAct agent runner.
 type Manager struct {
 	store  *ConfigStore
 	client *Client
+	agent  *AgentRunner
 }
 
 // NewManager initializes a Manager backed by <capDir>/ai.json and a pure-Go HTTP client.
@@ -35,9 +37,12 @@ func NewManager(capDir string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	client := NewClient()
+	agentDir := filepath.Join(filepath.Dir(store.Path()), "ai-agent")
 	return &Manager{
 		store:  store,
-		client: NewClient(),
+		client: client,
+		agent:  NewAgentRunner(store, client, agentDir),
 	}, nil
 }
 
@@ -212,6 +217,9 @@ func (m *Manager) DiagnoseAndFix(ctx context.Context, req DiagnoseRequest) (*Dia
 
 	res.PreDiagnosis = preDiag
 	res.RedactedCount = redactedCount
+	if thinking := strings.TrimSpace(comp.Thinking); thinking != "" {
+		res.Thinking = RedactLiteralSecrets(thinking, collectProfileSecrets(profile)...)
+	}
 	res.ProviderUsed = profile.Provider
 	res.ModelUsed = profile.Model
 	res.ElapsedMs = time.Since(start).Milliseconds()

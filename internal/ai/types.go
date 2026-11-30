@@ -271,6 +271,7 @@ type DiagnoseResult struct {
 	Confidence       float64           `json:"confidence"`
 	FixKind          string            `json:"fix_kind"`
 	Explanation      string            `json:"explanation"`
+	Thinking         string            `json:"thinking,omitempty"`
 	PatchedCode      string            `json:"patched_code,omitempty"`
 	UnifiedDiff      string            `json:"unified_diff,omitempty"`
 	ConfigChanges    map[string]string `json:"config_changes,omitempty"`

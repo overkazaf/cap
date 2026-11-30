@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -19,9 +20,12 @@ const (
 	anthropicAPIVersion  = "2023-06-01"
 )
 
+var thinkTagBlockRe = regexp.MustCompile(`(?is)<think\b[^>]*>(.*?)</think>`)
+
 // CompletionResponse is the normalized output from any supported AI provider.
 type CompletionResponse struct {
 	Content          string
+	Thinking         string
 	PromptTokens     int
 	CompletionTokens int
 }
@@ -373,6 +377,48 @@ func extractAPIErrorMessage(body []byte) string {
 	return ""
 }
 
+// extractThinkTags extracts any <think>...</think> reasoning blocks from raw
+// and returns the cleaned content (with think blocks stripped) alongside the
+// extracted reasoning text.
+func extractThinkTags(raw string) (content string, thinking string) {
+	if raw == "" || !strings.Contains(strings.ToLower(raw), "<think") {
+		return raw, ""
+	}
+	matches := thinkTagBlockRe.FindAllStringSubmatch(raw, -1)
+	if len(matches) == 0 {
+		return raw, ""
+	}
+	parts := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if len(m) >= 2 {
+			if t := strings.TrimSpace(m[1]); t != "" {
+				parts = append(parts, t)
+			}
+		}
+	}
+	stripped := strings.TrimSpace(thinkTagBlockRe.ReplaceAllString(raw, ""))
+	return stripped, combineThinking(parts...)
+}
+
+// combineThinking merges multiple reasoning fragments, skipping empty or
+// duplicate entries and joining them with blank lines.
+func combineThinking(parts ...string) string {
+	seen := make(map[string]struct{}, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
+		if t == "" {
+			continue
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return strings.Join(out, "\n\n")
+}
+
 func parseProviderResponse(provider string, body []byte) (*CompletionResponse, error) {
 	switch provider {
 	case ProviderOpenAICompat:
@@ -394,15 +440,23 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 		if len(resp.Choices) == 0 {
 			return nil, errors.New("openai_compat response contained no choices")
 		}
-		content := resp.Choices[0].Message.Content
+		rawContent := resp.Choices[0].Message.Content
+		reasoning := strings.TrimSpace(resp.Choices[0].Message.ReasoningContent)
+		content, inlineThinking := extractThinkTags(rawContent)
+		thinking := combineThinking(reasoning, inlineThinking)
 		if strings.TrimSpace(content) == "" {
-			content = resp.Choices[0].Message.ReasoningContent
+			if reasoning != "" {
+				content = resp.Choices[0].Message.ReasoningContent
+			} else if inlineThinking != "" {
+				content = inlineThinking
+			}
 		}
 		if strings.TrimSpace(content) == "" {
 			return nil, errors.New("openai_compat response contained empty message content")
 		}
 		return &CompletionResponse{
 			Content:          content,
+			Thinking:         thinking,
 			PromptTokens:     resp.Usage.PromptTokens,
 			CompletionTokens: resp.Usage.CompletionTokens,
 		}, nil
@@ -410,8 +464,9 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 	case ProviderAnthropic:
 		var resp struct {
 			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
 			} `json:"content"`
 			Usage struct {
 				InputTokens  int `json:"input_tokens"`
@@ -422,16 +477,29 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 			return nil, fmt.Errorf("decode anthropic response: %w", err)
 		}
 		var b strings.Builder
+		var thinkParts []string
 		for _, blk := range resp.Content {
-			if blk.Type == "text" || blk.Type == "" {
+			switch blk.Type {
+			case "thinking":
+				if t := strings.TrimSpace(blk.Thinking); t != "" {
+					thinkParts = append(thinkParts, t)
+				} else if t := strings.TrimSpace(blk.Text); t != "" {
+					thinkParts = append(thinkParts, t)
+				}
+			case "text", "":
 				b.WriteString(blk.Text)
 			}
 		}
-		if strings.TrimSpace(b.String()) == "" {
+		content, inlineThinking := extractThinkTags(b.String())
+		if inlineThinking != "" {
+			thinkParts = append(thinkParts, inlineThinking)
+		}
+		if strings.TrimSpace(content) == "" {
 			return nil, errors.New("anthropic response contained no text content")
 		}
 		return &CompletionResponse{
-			Content:          b.String(),
+			Content:          content,
+			Thinking:         combineThinking(thinkParts...),
 			PromptTokens:     resp.Usage.InputTokens,
 			CompletionTokens: resp.Usage.OutputTokens,
 		}, nil
@@ -441,7 +509,8 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 			Candidates []struct {
 				Content struct {
 					Parts []struct {
-						Text string `json:"text"`
+						Text    string `json:"text"`
+						Thought bool   `json:"thought"`
 					} `json:"parts"`
 				} `json:"content"`
 			} `json:"candidates"`
@@ -457,14 +526,26 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 			return nil, errors.New("gemini response contained no candidates")
 		}
 		var b strings.Builder
+		var thinkParts []string
 		for _, part := range resp.Candidates[0].Content.Parts {
+			if part.Thought {
+				if t := strings.TrimSpace(part.Text); t != "" {
+					thinkParts = append(thinkParts, t)
+				}
+				continue
+			}
 			b.WriteString(part.Text)
 		}
-		if strings.TrimSpace(b.String()) == "" {
+		content, inlineThinking := extractThinkTags(b.String())
+		if inlineThinking != "" {
+			thinkParts = append(thinkParts, inlineThinking)
+		}
+		if strings.TrimSpace(content) == "" {
 			return nil, errors.New("gemini response contained empty candidate text")
 		}
 		return &CompletionResponse{
-			Content:          b.String(),
+			Content:          content,
+			Thinking:         combineThinking(thinkParts...),
 			PromptTokens:     resp.UsageMetadata.PromptTokenCount,
 			CompletionTokens: resp.UsageMetadata.CandidatesTokenCount,
 		}, nil
@@ -472,7 +553,8 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 	case ProviderOllama:
 		var resp struct {
 			Message struct {
-				Content string `json:"content"`
+				Content  string `json:"content"`
+				Thinking string `json:"thinking"`
 			} `json:"message"`
 			PromptEvalCount int `json:"prompt_eval_count"`
 			EvalCount       int `json:"eval_count"`
@@ -480,11 +562,23 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 		if err := json.Unmarshal(body, &resp); err != nil {
 			return nil, fmt.Errorf("decode ollama response: %w", err)
 		}
-		if strings.TrimSpace(resp.Message.Content) == "" {
+		rawContent := resp.Message.Content
+		modelThinking := strings.TrimSpace(resp.Message.Thinking)
+		content, inlineThinking := extractThinkTags(rawContent)
+		thinking := combineThinking(modelThinking, inlineThinking)
+		if strings.TrimSpace(content) == "" {
+			if modelThinking != "" {
+				content = resp.Message.Thinking
+			} else if inlineThinking != "" {
+				content = inlineThinking
+			}
+		}
+		if strings.TrimSpace(content) == "" {
 			return nil, errors.New("ollama response contained empty message content")
 		}
 		return &CompletionResponse{
-			Content:          resp.Message.Content,
+			Content:          content,
+			Thinking:         thinking,
 			PromptTokens:     resp.PromptEvalCount,
 			CompletionTokens: resp.EvalCount,
 		}, nil

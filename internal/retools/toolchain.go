@@ -44,9 +44,15 @@ var (
 		"/usr/local/bin",
 		"/usr/bin",
 	}
-	// javaSearchGlobs and javaExtraDirs are overridable in unit tests for hermetic JDK discovery checks.
+	defaultR2FallbackDirs = []string{
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		"/usr/bin",
+	}
+	// javaSearchGlobs, javaExtraDirs, and r2FallbackDirs are overridable in unit tests for hermetic discovery checks.
 	javaSearchGlobs = defaultJavaGlobs
 	javaExtraDirs   = defaultJavaExtraDirs
+	r2FallbackDirs  = defaultR2FallbackDirs
 	// m2RepoOverride is overridable in unit tests for hermetic ~/.m2 fallback checks.
 	m2RepoOverride = ""
 )
@@ -185,7 +191,7 @@ func DetectToolchain(cfg ToolchainConfig) ToolchainInfo {
 
 func probeR2Toolchain(preferred string, info *ToolchainInfo) {
 	preferred = strings.TrimSpace(preferred)
-	cands := buildBinaryCandidates(preferred, "r2", "radare2")
+	cands := buildR2Candidates(preferred)
 	for _, bin := range cands {
 		if info.R2.Path == "" {
 			info.R2.Path = bin
@@ -1167,6 +1173,63 @@ func detectUnidbgPom(dir string) (version string, found bool) {
 	return "", false
 }
 
+// buildR2Candidates resolves candidate radare2 binaries in strict priority order:
+// explicit config -> exec.LookPath("r2"/"radare2") -> standard macOS/Linux fallback
+// directories (/opt/homebrew/bin, /usr/local/bin, /usr/bin) -> user local bin dirs.
+func buildR2Candidates(preferred string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if !strings.ContainsAny(p, `/\`) {
+			resolved, err := exec.LookPath(p)
+			if err != nil {
+				return
+			}
+			p = resolved
+		} else if !isExecutableFile(p) {
+			return
+		}
+		if abs, err := filepath.Abs(p); err == nil {
+			p = abs
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+
+	if strings.TrimSpace(preferred) != "" {
+		add(preferred)
+		return out
+	}
+
+	// 1. PATH lookup first.
+	add("r2")
+	add("radare2")
+
+	// 2. Standard macOS/Linux fallback paths (/opt/homebrew/bin, /usr/local/bin, /usr/bin).
+	for _, dir := range r2FallbackDirs {
+		add(filepath.Join(dir, executableName("r2")))
+		add(filepath.Join(dir, executableName("radare2")))
+	}
+
+	// 3. User-local bin directories.
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, dir := range []string{
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, "bin"),
+		} {
+			add(filepath.Join(dir, executableName("r2")))
+			add(filepath.Join(dir, executableName("radare2")))
+		}
+	}
+	return out
+}
+
 func buildBinaryCandidates(preferred string, names ...string) []string {
 	return buildBinaryCandidatesWithDirs(preferred, nil, names...)
 }
@@ -1179,13 +1242,14 @@ func buildBinaryCandidatesWithDirs(preferred string, extraDirs []string, names .
 		if p == "" {
 			return
 		}
-		if resolved, err := exec.LookPath(p); err == nil {
-			p = resolved
-		} else {
-			fi, err := os.Stat(p)
-			if err != nil || fi.IsDir() {
+		if !strings.ContainsAny(p, `/\`) {
+			resolved, err := exec.LookPath(p)
+			if err != nil {
 				return
 			}
+			p = resolved
+		} else if !isExecutableFile(p) {
+			return
 		}
 		if abs, err := filepath.Abs(p); err == nil {
 			p = abs
@@ -1208,7 +1272,7 @@ func buildBinaryCandidatesWithDirs(preferred string, extraDirs []string, names .
 
 	dirs := make([]string, 0, len(extraDirs)+8)
 	dirs = append(dirs, extraDirs...)
-	dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
+	dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin")
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		dirs = append(dirs,
 			filepath.Join(home, ".local", "bin"),

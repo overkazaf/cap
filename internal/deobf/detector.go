@@ -94,7 +94,16 @@ func ScanELFBytes(name string, data []byte) (*ProtectionReport, error) {
 	report.AntiDebugFindings = append(report.AntiDebugFindings, antiDebugs...)
 
 	// Check filename-based packer hints even when scanning a single .so directly.
-	if packers := matchPackersFromEntries([]string{"lib/arm64-v8a/" + baseName}, nil); len(packers) > 0 {
+	abiDir := "arm64-v8a"
+	switch ef.Machine {
+	case elf.EM_ARM:
+		abiDir = "armeabi-v7a"
+	case elf.EM_X86_64:
+		abiDir = "x86_64"
+	case elf.EM_386:
+		abiDir = "x86"
+	}
+	if packers := matchPackersFromEntries([]string{"lib/" + abiDir + "/" + baseName}, nil); len(packers) > 0 {
 		report.Packers = append(report.Packers, packers...)
 	}
 
@@ -534,11 +543,14 @@ func inspectELF(name string, raw []byte, ef *elf.File) (SOBinaryAudit, []Obfusca
 		for i := 0; i < limit; i++ {
 			off := stats.svcOffsets[i]
 			pattern := "SVC #0 (0xD4000001)"
+			countermeasure := "Enable PatchInlineSVC in cap Stealth script (or use Frida Stalker / Unidbg offline emulation)"
 			if ef.Machine == elf.EM_ARM {
-				pattern = "SVC #0 (ARM)"
-			}
-			if nr, ok := stats.svcSyscalls[off]; ok {
-				pattern = fmt.Sprintf("SVC #0 [%s / __NR_%d]", arm64SyscallName(nr), nr)
+				pattern = "SVC #0 (ARM32)"
+				countermeasure = "Trace with Frida Stalker or bypass ARM32 inline SVC #0 via Unidbg offline emulation"
+			} else if ef.Machine == elf.EM_AARCH64 {
+				if nr, ok := stats.svcSyscalls[off]; ok {
+					pattern = fmt.Sprintf("SVC #0 [%s / __NR_%d]", arm64SyscallName(nr), nr)
+				}
 			}
 			addAntiDebug(AntiDebugFinding{
 				Kind:            AntiDebugInlineSVC,
@@ -546,13 +558,13 @@ func inspectELF(name string, raw []byte, ef *elf.File) (SOBinaryAudit, []Obfusca
 				SymbolOrPattern: pattern,
 				OffsetHex:       fmt.Sprintf("0x%x", off),
 				Severity:        SeverityCritical,
-				Countermeasure:  "Enable PatchInlineSVC in cap Stealth script (or use Frida Stalker / Unidbg offline emulation)",
+				Countermeasure:  countermeasure,
 			})
 		}
 	}
 
-	// 3. Report hardware CNTVCT_EL0 timing counter reads.
-	if len(stats.cntvctOffsets) > 0 {
+	// 3. Report hardware CNTVCT_EL0 timing counter reads (ARM64 only).
+	if ef.Machine == elf.EM_AARCH64 && len(stats.cntvctOffsets) > 0 {
 		addAntiDebug(AntiDebugFinding{
 			Kind:            AntiDebugTimingCheck,
 			Module:          name,
@@ -616,20 +628,22 @@ func inspectELF(name string, raw []byte, ef *elf.File) (SOBinaryAudit, []Obfusca
 		if stats.brCount >= 12 || audit.IndirectBranchCount >= 60 {
 			conf = 0.94
 		}
+		indEv := fmt.Sprintf("Detected %d BR Xn and %d BLR Xn indirect register branch instructions", stats.brCount, stats.blrCount)
+		if ef.Machine == elf.EM_ARM {
+			indEv = fmt.Sprintf("Detected %d ARM BX/BLX Rn indirect register branch instructions (%d BX Rn, %d BLX Rn)", stats.brCount+stats.blrCount, stats.brCount, stats.blrCount)
+		}
 		obfs = append(obfs, ObfuscationFinding{
-			Kind:       ObfIndirectBranch,
-			Module:     name,
-			Confidence: conf,
-			Entropy:    audit.TextEntropy,
-			Evidence: []string{
-				fmt.Sprintf("Detected %d BR Xn and %d BLR Xn indirect register branch instructions", stats.brCount, stats.blrCount),
-			},
+			Kind:        ObfIndirectBranch,
+			Module:      name,
+			Confidence:  conf,
+			Entropy:     audit.TextEntropy,
+			Evidence:    []string{indEv},
 			Remediation: "Trace concrete branch targets with Frida Stalker or resolve target table statically via angr/IDAPython",
 		})
 	}
 
-	// OLLVM Control Flow Flattening (CFF) heuristic.
-	if stats.totalInsns >= 16 {
+	// OLLVM Control Flow Flattening (CFF) heuristic (ARM64 instruction patterns).
+	if ef.Machine == elf.EM_AARCH64 && stats.totalInsns >= 16 {
 		cffSignals := 0
 		var cffEv []string
 		if stats.movzMovk32Count >= 3 && stats.bcondCount >= 3 {
@@ -741,7 +755,11 @@ func inspectELF(name string, raw []byte, ef *elf.File) (SOBinaryAudit, []Obfusca
 				fmt.Sprintf("Suspicious section %s (%d bytes, entropy %.2f)", cs.name, cs.size, cs.entropy),
 			}
 			if stats.brCount > 0 {
-				ev = append(ev, fmt.Sprintf("%d indirect BR Xn dispatchers present in executable code", stats.brCount))
+				if ef.Machine == elf.EM_ARM {
+					ev = append(ev, fmt.Sprintf("%d indirect ARM BX/BLX Rn dispatchers present in executable code", stats.brCount))
+				} else {
+					ev = append(ev, fmt.Sprintf("%d indirect BR Xn dispatchers present in executable code", stats.brCount))
+				}
 			}
 			if cs.rwx {
 				ev = append(ev, "Section is marked RWX (writable + executable)")
@@ -759,8 +777,12 @@ func inspectELF(name string, raw []byte, ef *elf.File) (SOBinaryAudit, []Obfusca
 		}
 	}
 
-	// Fallback Native VMP indicator if no custom section but very high BR Xn fan-out + high entropy.
+	// Fallback Native VMP indicator if no custom section but very high indirect-branch fan-out + high entropy.
 	if len(vmps) == 0 && stats.brCount >= 16 && audit.Entropy >= 6.8 {
+		vmpEv := fmt.Sprintf("High indirect BR Xn count (%d) combined with elevated binary entropy (%.2f)", stats.brCount, audit.Entropy)
+		if ef.Machine == elf.EM_ARM {
+			vmpEv = fmt.Sprintf("High indirect ARM BX/BLX Rn count (%d) combined with elevated binary entropy (%.2f)", stats.brCount, audit.Entropy)
+		}
 		vmps = append(vmps, VMPFinding{
 			Kind:                 VMPNative,
 			Module:               name,
@@ -768,10 +790,8 @@ func inspectELF(name string, raw []byte, ef *elf.File) (SOBinaryAudit, []Obfusca
 			Confidence:           0.74,
 			HandlerTableEstimate: stats.brCount,
 			Entropy:              audit.Entropy,
-			Evidence: []string{
-				fmt.Sprintf("High indirect BR Xn count (%d) combined with elevated binary entropy (%.2f)", stats.brCount, audit.Entropy),
-			},
-			Strategy: "Trace runtime execution with Frida Stalker or Unidbg traceCode and feed trace into AnalyzeVMPTrace to isolate dispatcher loop",
+			Evidence:             []string{vmpEv},
+			Strategy:             "Trace runtime execution with Frida Stalker or Unidbg traceCode and feed trace into AnalyzeVMPTrace to isolate dispatcher loop",
 		})
 	}
 
@@ -1684,7 +1704,38 @@ func finalizeReport(r *ProtectionReport) {
 		addRec(fmt.Sprintf("[%s] %s", p.Name, p.UnpackStrategy))
 	}
 	if seenADKind[AntiDebugInlineSVC] {
-		addRec("Inline ARM64 SVC #0 syscalls detected — enable PatchInlineSVC in GenerateStealthScript or bypass anti-debug entirely with Unidbg offline emulation")
+		hasARM64SVC := false
+		hasARM32SVC := false
+		archByMod := make(map[string]string, len(r.SOAudits))
+		for _, so := range r.SOAudits {
+			archByMod[so.Name] = so.Arch
+			if so.InlineSVCCount > 0 {
+				switch so.Arch {
+				case "arm64":
+					hasARM64SVC = true
+				case "arm":
+					hasARM32SVC = true
+				}
+			}
+		}
+		for _, ad := range r.AntiDebugFindings {
+			if ad.Kind != AntiDebugInlineSVC {
+				continue
+			}
+			if strings.Contains(ad.SymbolOrPattern, "ARM32") || archByMod[ad.Module] == "arm" {
+				hasARM32SVC = true
+			} else if strings.Contains(ad.SymbolOrPattern, "0xD4000001") || archByMod[ad.Module] == "arm64" {
+				hasARM64SVC = true
+			}
+		}
+		switch {
+		case hasARM64SVC && hasARM32SVC:
+			addRec("Inline ARM/ARM64 SVC #0 syscalls detected — enable PatchInlineSVC (ARM64) in GenerateStealthScript or bypass anti-debug entirely with Unidbg offline emulation")
+		case hasARM32SVC:
+			addRec("Inline ARM32 SVC #0 syscalls detected — trace with Frida Stalker or bypass anti-debug entirely with Unidbg ARM32 offline emulation")
+		default:
+			addRec("Inline ARM64 SVC #0 syscalls detected — enable PatchInlineSVC in GenerateStealthScript or bypass anti-debug entirely with Unidbg offline emulation")
+		}
 	}
 	if seenADKind[AntiDebugTracerPid] || seenADKind[AntiDebugProcMaps] || seenADKind[AntiDebugFridaDetect] || seenADKind[AntiDebugPtrace] {
 		addRec("Deploy cap Anti-Debug/Anti-Frida Stealth script (BypassTracerPidAndProcFS + BypassPtraceAndSignals) and use a stealth-renamed frida-server on a custom port")

@@ -47,6 +47,8 @@ const (
 	MaxWhoisRawBytes   = 32 << 10  // 32 KiB
 	MaxNmapXMLBytes    = 16 << 20  // 16 MiB
 	MaxSitemapSamples  = 30
+	MaxDownloadLinks   = 30
+	MaxDiscoveredAPIs  = 50
 	MaxRedirects       = 10
 	MaxNativeWorkers   = 64
 	MaxSubdomainWorker = 16
@@ -222,6 +224,15 @@ type WellKnownHit struct {
 	Snippet     string `json:"snippet,omitempty"`
 }
 
+// DiscoveredAsset represents a downloadable binary/package asset discovered in
+// a site's HTML markup, query parameters (such as QR-code URLs), or inline scripts.
+type DiscoveredAsset struct {
+	URL      string `json:"url"`
+	Kind     string `json:"kind"`               // "apk" | "ipa" | "aab" | "xapk" | "dmg" | "exe" | "pkg"
+	Filename string `json:"filename,omitempty"` // basename e.g. zreal_public_latest.apk
+	Source   string `json:"source,omitempty"`   // "href" | "qr_param" | "inline" | "script"
+}
+
 // SiteProfile holds HTTP response metadata, technology fingerprints, security header audit,
 // and standard site discovery artifacts.
 type SiteProfile struct {
@@ -246,6 +257,8 @@ type SiteProfile struct {
 	RobotsRules     *RobotsSummary    `json:"robots_rules,omitempty"`
 	SitemapURLs     []string          `json:"sitemap_urls"`
 	WellKnownPaths  []WellKnownHit    `json:"well_known_paths"`
+	DownloadLinks   []DiscoveredAsset `json:"download_links,omitempty"`
+	DiscoveredAPIs  []string          `json:"discovered_apis,omitempty"`
 	Warnings        []string          `json:"warnings,omitempty"`
 	CheckedAt       string            `json:"checked_at"`
 }

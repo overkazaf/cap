@@ -422,37 +422,19 @@ func (m *Manager) resolveOrExtractTargetSO(apkPath, caseID, requestedSO string, 
 	}
 	defer zr.Close()
 
-	var targetFile *zip.File
 	desired := reqSO
 	if desired == "" && info != nil {
 		desired = info.SuggestedSO
 	}
 
-	if desired != "" {
-		desiredSlash := strings.TrimPrefix(filepath.ToSlash(desired), "./")
-		desiredBase := filepath.Base(desiredSlash)
-		var fallbackMatch *zip.File
-		for _, f := range zr.File {
-			name := strings.TrimPrefix(filepath.ToSlash(f.Name), "./")
-			if name == desiredSlash {
-				targetFile = f
-				break
-			}
-			if strings.HasPrefix(name, "lib/") && strings.HasSuffix(name, ".so") && filepath.Base(name) == desiredBase {
-				if strings.HasPrefix(name, "lib/arm64-v8a/") {
-					targetFile = f
-					break
-				}
-				if fallbackMatch == nil {
-					fallbackMatch = f
-				}
-			}
-		}
-		if targetFile == nil {
-			targetFile = fallbackMatch
-		}
+	targetFile, matchErr := matchAPKTargetSO(zr.File, desired)
+	if matchErr != nil {
+		return "", matchErr
 	}
 	if targetFile == nil {
+		if reqSO != "" {
+			return "", fmt.Errorf("target .so %q not found in APK", reqSO)
+		}
 		return "", nil
 	}
 
@@ -496,6 +478,149 @@ func (m *Manager) resolveOrExtractTargetSO(apkPath, caseID, requestedSO string, 
 		return "", fmt.Errorf("write extracted .so: %w", err)
 	}
 	return dstPath, nil
+}
+
+// matchAPKTargetSO resolves a requested target .so against APK zip entries.
+// Matching precedence:
+//  1. Exact archive path (case-sensitive, then case-insensitive)
+//  2. Exact basename (case-insensitive) or exact stem (when bare name given),
+//     preferring arm64-v8a > armeabi-v7a > armeabi > x86_64 > x86 across ABIs
+//  3. Unique case-insensitive prefix match on basename or lib-stripped stem
+//  4. Unique case-insensitive substring match on basename
+func matchAPKTargetSO(files []*zip.File, desired string) (*zip.File, error) {
+	desired = strings.TrimSpace(desired)
+	if desired == "" {
+		return nil, nil
+	}
+
+	desiredSlash := strings.TrimPrefix(filepath.ToSlash(desired), "./")
+	desiredLower := strings.ToLower(desiredSlash)
+	hasSlash := strings.Contains(desiredSlash, "/")
+	desiredBaseLower := strings.ToLower(filepath.Base(desiredSlash))
+
+	type soEntry struct {
+		file      *zip.File
+		norm      string
+		baseLower string
+		stemLower string
+	}
+
+	var exactCaseInsensitive *zip.File
+	soEntries := make([]soEntry, 0, 32)
+	for _, f := range files {
+		norm := strings.TrimPrefix(filepath.ToSlash(f.Name), "./")
+		if norm == desiredSlash {
+			return f, nil
+		}
+		if exactCaseInsensitive == nil && strings.EqualFold(norm, desiredSlash) {
+			exactCaseInsensitive = f
+		}
+		normLower := strings.ToLower(norm)
+		if strings.HasPrefix(normLower, "lib/") && strings.HasSuffix(normLower, ".so") {
+			baseLower := strings.ToLower(filepath.Base(norm))
+			stemLower := strings.TrimSuffix(strings.TrimPrefix(baseLower, "lib"), ".so")
+			soEntries = append(soEntries, soEntry{
+				file:      f,
+				norm:      norm,
+				baseLower: baseLower,
+				stemLower: stemLower,
+			})
+		}
+	}
+	if exactCaseInsensitive != nil {
+		return exactCaseInsensitive, nil
+	}
+	if len(soEntries) == 0 {
+		return nil, nil
+	}
+
+	pickBest := func(matches []soEntry) *zip.File {
+		best := matches[0]
+		bestABI := notes.ABIPriority(best.norm)
+		for _, cand := range matches[1:] {
+			candABI := notes.ABIPriority(cand.norm)
+			if candABI > bestABI || (candABI == bestABI && cand.norm < best.norm) {
+				best = cand
+				bestABI = candABI
+			}
+		}
+		return best.file
+	}
+
+	distinctBases := func(matches []soEntry) []string {
+		seen := make(map[string]struct{}, len(matches))
+		bases := make([]string, 0, len(matches))
+		for _, m := range matches {
+			if _, ok := seen[m.baseLower]; !ok {
+				seen[m.baseLower] = struct{}{}
+				bases = append(bases, filepath.Base(m.norm))
+			}
+		}
+		sort.Strings(bases)
+		return bases
+	}
+
+	// Pass 2a: Exact basename match (case-insensitive), preferring highest ABI.
+	var baseMatches []soEntry
+	for _, e := range soEntries {
+		if e.baseLower == desiredBaseLower {
+			baseMatches = append(baseMatches, e)
+		}
+	}
+	if len(baseMatches) > 0 {
+		return pickBest(baseMatches), nil
+	}
+
+	// Only apply bare-name stem/prefix/substring matching when desired is not a path.
+	if hasSlash {
+		return nil, nil
+	}
+
+	// Pass 2b: Exact stem match without .so suffix (e.g. "libcustom" or "custom").
+	if !strings.HasSuffix(desiredLower, ".so") {
+		var stemMatches []soEntry
+		for _, e := range soEntries {
+			noExt := strings.TrimSuffix(e.baseLower, ".so")
+			if noExt == desiredLower || e.stemLower == desiredLower {
+				stemMatches = append(stemMatches, e)
+			}
+		}
+		if len(stemMatches) > 0 {
+			return pickBest(stemMatches), nil
+		}
+	}
+
+	// Pass 3: Unique case-insensitive prefix match on basename or lib-stripped stem.
+	var prefixMatches []soEntry
+	for _, e := range soEntries {
+		if strings.HasPrefix(e.baseLower, desiredLower) || strings.HasPrefix(e.stemLower, desiredLower) {
+			prefixMatches = append(prefixMatches, e)
+		}
+	}
+	if len(prefixMatches) > 0 {
+		bases := distinctBases(prefixMatches)
+		if len(bases) == 1 {
+			return pickBest(prefixMatches), nil
+		}
+		return nil, fmt.Errorf("ambiguous target .so %q matches multiple libraries: %s", desired, strings.Join(bases, ", "))
+	}
+
+	// Pass 4: Unique case-insensitive substring match on basename.
+	var subMatches []soEntry
+	for _, e := range soEntries {
+		if strings.Contains(e.baseLower, desiredLower) {
+			subMatches = append(subMatches, e)
+		}
+	}
+	if len(subMatches) > 0 {
+		bases := distinctBases(subMatches)
+		if len(bases) == 1 {
+			return pickBest(subMatches), nil
+		}
+		return nil, fmt.Errorf("ambiguous target .so %q matches multiple libraries: %s", desired, strings.Join(bases, ", "))
+	}
+
+	return nil, nil
 }
 
 func summarizeTLSScan(rep *tlskit.APKCertScanReport) *TLSScanSummary {
@@ -856,6 +981,25 @@ func (m *Manager) recordIntakeFindings(
 		)
 	}
 
+	// 1b. Top ranked high-value candidate native .so libraries (up to 3)
+	if res.APKInfo != nil && len(res.APKInfo.NativeLibs) > 0 {
+		for idx, cand := range topHighValueNativeSOs(res.APKInfo.NativeLibs, 3) {
+			score, tier := notes.ScoreNativeLib(cand)
+			baseName := filepath.Base(filepath.ToSlash(cand))
+			noteText := fmt.Sprintf("tier=%s score=%d", tier, score)
+			if cand == res.APKInfo.SuggestedSO {
+				noteText += " (suggested primary target)"
+			}
+			pinArtifact(
+				notes.ArtifactKindSymbol,
+				fmt.Sprintf("Priority Native SO #%d: %s", idx+1, baseName),
+				cand,
+				"pipeline",
+				noteText,
+			)
+		}
+	}
+
 	// 2. TLS Pins & Embedded Certificates
 	if tlsRep != nil {
 		for i, pin := range tlsRep.Pins {
@@ -1000,6 +1144,31 @@ func (m *Manager) recordIntakeFindings(
 	return addedArts, addedNotes, nil
 }
 
+func topHighValueNativeSOs(nativeLibs []string, limit int) []string {
+	if len(nativeLibs) == 0 || limit <= 0 {
+		return nil
+	}
+	ranked := notes.RankNativeLibs(nativeLibs)
+	seenBases := make(map[string]struct{}, limit)
+	out := make([]string, 0, limit)
+	for _, libPath := range ranked {
+		score, tier := notes.ScoreNativeLib(libPath)
+		if tier == "" || score <= 0 {
+			continue
+		}
+		baseKey := strings.ToLower(filepath.Base(filepath.ToSlash(libPath)))
+		if _, dup := seenBases[baseKey]; dup {
+			continue
+		}
+		seenBases[baseKey] = struct{}{}
+		out = append(out, libPath)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
 func renderIntakeSummaryMarkdown(entryMode string, res *IntakeRunResult) string {
 	var sb strings.Builder
 	sb.WriteString("## Automated APK Intake Summary\n\n")
@@ -1011,6 +1180,9 @@ func renderIntakeSummaryMarkdown(entryMode string, res *IntakeRunResult) string 
 		fmt.Fprintf(&sb, "- **SHA-256**: `%s`\n", res.APKInfo.SHA256)
 		fmt.Fprintf(&sb, "- **Entry Mode**: `%s` · **DEX**: %d · **Native Libs**: %d\n",
 			entryMode, res.APKInfo.DEXCount, len(res.APKInfo.NativeLibs))
+		if topSOs := topHighValueNativeSOs(res.APKInfo.NativeLibs, 3); len(topSOs) > 0 {
+			fmt.Fprintf(&sb, "- **Priority Native Candidates**: `%s`\n", strings.Join(topSOs, "`, `"))
+		}
 	}
 	if res.ExtractedSOPath != "" {
 		fmt.Fprintf(&sb, "- **Extracted Target .so**: `%s`\n", res.ExtractedSOPath)

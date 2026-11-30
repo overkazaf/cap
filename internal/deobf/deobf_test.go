@@ -1192,3 +1192,283 @@ func TestAnalyzeVMPTrace_TenetUnidbgReadAtAndRetExclusion(t *testing.T) {
 		}
 	}
 }
+
+// ─── Regression Tests: ARM32 Heuristic Accuracy (Issue #3) ───────────────────
+
+func buildSyntheticARM32ELF(sections []synthSection) []byte {
+	const (
+		ehdrSize = 52
+		phdrSize = 32
+		shdrSize = 40
+		numPhdrs = 3
+	)
+
+	var shstr bytes.Buffer
+	shstr.WriteByte(0)
+	nameOffsets := make([]uint32, len(sections)+1)
+	for i, s := range sections {
+		nameOffsets[i] = uint32(shstr.Len())
+		shstr.WriteString(s.name)
+		shstr.WriteByte(0)
+	}
+	shstrNameOff := uint32(shstr.Len())
+	shstr.WriteString(".shstrtab")
+	shstr.WriteByte(0)
+
+	allSecs := append([]synthSection{}, sections...)
+	allSecs = append(allSecs, synthSection{
+		name:    ".shstrtab",
+		secType: elf.SHT_STRTAB,
+		align:   1,
+		data:    shstr.Bytes(),
+	})
+	nameOffsets[len(sections)] = shstrNameOff
+
+	var buf bytes.Buffer
+	buf.Write(make([]byte, ehdrSize+numPhdrs*phdrSize))
+
+	secOffsets := make([]uint32, len(allSecs))
+	for i, s := range allSecs {
+		for buf.Len()%16 != 0 {
+			buf.WriteByte(0)
+		}
+		secOffsets[i] = uint32(buf.Len())
+		buf.Write(s.data)
+	}
+
+	for buf.Len()%4 != 0 {
+		buf.WriteByte(0)
+	}
+	shoff := uint32(buf.Len())
+
+	// Index 0: SHT_NULL
+	buf.Write(make([]byte, shdrSize))
+	for i, s := range allSecs {
+		var sh [shdrSize]byte
+		binary.LittleEndian.PutUint32(sh[0:4], nameOffsets[i])
+		binary.LittleEndian.PutUint32(sh[4:8], uint32(s.secType))
+		binary.LittleEndian.PutUint32(sh[8:12], uint32(s.flags))
+		binary.LittleEndian.PutUint32(sh[12:16], uint32(s.addr))
+		binary.LittleEndian.PutUint32(sh[16:20], secOffsets[i])
+		binary.LittleEndian.PutUint32(sh[20:24], uint32(len(s.data)))
+		align := uint32(s.align)
+		if align == 0 {
+			align = 4
+		}
+		binary.LittleEndian.PutUint32(sh[32:36], align)
+		binary.LittleEndian.PutUint32(sh[36:40], uint32(s.entsize))
+		buf.Write(sh[:])
+	}
+
+	raw := buf.Bytes()
+
+	// ELF32 Header (52 bytes)
+	copy(raw[0:4], []byte{0x7f, 'E', 'L', 'F'})
+	raw[4] = byte(elf.ELFCLASS32)
+	raw[5] = byte(elf.ELFDATA2LSB)
+	raw[6] = byte(elf.EV_CURRENT)
+	binary.LittleEndian.PutUint16(raw[16:18], uint16(elf.ET_DYN))
+	binary.LittleEndian.PutUint16(raw[18:20], uint16(elf.EM_ARM))
+	binary.LittleEndian.PutUint32(raw[20:24], uint32(elf.EV_CURRENT))
+	binary.LittleEndian.PutUint32(raw[28:32], ehdrSize)               // e_phoff
+	binary.LittleEndian.PutUint32(raw[32:36], shoff)                  // e_shoff
+	binary.LittleEndian.PutUint16(raw[40:42], ehdrSize)               // e_ehsize
+	binary.LittleEndian.PutUint16(raw[42:44], phdrSize)               // e_phentsize
+	binary.LittleEndian.PutUint16(raw[44:46], numPhdrs)               // e_phnum
+	binary.LittleEndian.PutUint16(raw[46:48], shdrSize)               // e_shentsize
+	binary.LittleEndian.PutUint16(raw[48:50], uint16(len(allSecs)+1)) // e_shnum
+	binary.LittleEndian.PutUint16(raw[50:52], uint16(len(allSecs)))   // e_shstrndx
+
+	// ELF32 Program Headers (32 bytes each)
+	writePhdr32 := func(idx int, pType elf.ProgType, pFlags elf.ProgFlag, off, vaddr, filesz, memsz, align uint32) {
+		p := raw[ehdrSize+idx*phdrSize : ehdrSize+(idx+1)*phdrSize]
+		binary.LittleEndian.PutUint32(p[0:4], uint32(pType))
+		binary.LittleEndian.PutUint32(p[4:8], off)
+		binary.LittleEndian.PutUint32(p[8:12], vaddr)
+		binary.LittleEndian.PutUint32(p[12:16], vaddr)
+		binary.LittleEndian.PutUint32(p[16:20], filesz)
+		binary.LittleEndian.PutUint32(p[20:24], memsz)
+		binary.LittleEndian.PutUint32(p[24:28], uint32(pFlags))
+		binary.LittleEndian.PutUint32(p[28:32], align)
+	}
+	writePhdr32(0, elf.PT_LOAD, elf.PF_R|elf.PF_X, 0, 0, uint32(len(raw)), uint32(len(raw)), 0x1000)
+	writePhdr32(1, elf.PT_GNU_STACK, elf.PF_R|elf.PF_W, 0, 0, 0, 0, 8)
+	writePhdr32(2, elf.PT_GNU_RELRO, elf.PF_R, 0, 0x4000, 0x100, 0x100, 1)
+
+	return raw
+}
+
+func TestScanELFBytes_ARM32AccuracyNoARM64FalsePositives(t *testing.T) {
+	t.Run("ARM32_IgnoresARM64OpcodesAndBXLR", func(t *testing.T) {
+		// Embed ARM64 BR X8 / BLR X9 / SVC #0 / CNTVCT_EL0 + ARM32 BX LR + cond=0xF words
+		// inside an EM_ARM 32-bit binary: NONE should fire ARM64 or ARM32 false positives.
+		var text []byte
+		text = appendU32(text,
+			0xD61F0100, // ARM64 BR X8
+			0xD61F0100, // ARM64 BR X8
+			0xD63F0120, // ARM64 BLR X9
+			0xD4000001, // ARM64 SVC #0
+			0xD53BE040, // ARM64 MRS X0, CNTVCT_EL0
+			0xE12FFF1E, // ARM32 BX LR (standard function return, must be excluded)
+			0xE12FFF1E, // ARM32 BX LR
+			0xFF000000, // cond=0xF space (must reject)
+			0xF12FFF13, // cond=0xF BX space (must reject)
+			0xF12FFF34, // cond=0xF BLX space (must reject)
+		)
+
+		elfBytes := buildSyntheticARM32ELF([]synthSection{
+			{name: ".text", secType: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, addr: 0x1000, data: text},
+			{name: ".rodata", secType: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC, addr: 0x2000, data: []byte("benign arm32 library\x00")},
+		})
+
+		rep, err := ScanELFBytes("libarm32_clean.so", elfBytes)
+		if err != nil {
+			t.Fatalf("ScanELFBytes failed: %v", err)
+		}
+		if len(rep.SOAudits) != 1 || rep.SOAudits[0].Arch != "arm" {
+			t.Fatalf("expected arch=arm, got %+v", rep.SOAudits)
+		}
+		if rep.SOAudits[0].InlineSVCCount != 0 {
+			t.Errorf("expected InlineSVCCount=0 on ARM32 with ARM64 SVC opcode, got %d", rep.SOAudits[0].InlineSVCCount)
+		}
+		if rep.SOAudits[0].IndirectBranchCount != 0 {
+			t.Errorf("expected IndirectBranchCount=0 on ARM32 with ARM64 BR/BLR and BX LR, got %d", rep.SOAudits[0].IndirectBranchCount)
+		}
+
+		rawJSON, err := json.Marshal(rep)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		payload := string(rawJSON)
+		for _, forbidden := range []string{"BR Xn", "BLR Xn", "Inline ARM64 SVC #0", "0xD4000001", "CNTVCT_EL0"} {
+			if strings.Contains(payload, forbidden) {
+				t.Errorf("ARM32 report must never contain %q; payload=%s", forbidden, payload)
+			}
+		}
+	})
+
+	t.Run("ARM32_DetectsARM32SVCAndBXBLXAccurately", func(t *testing.T) {
+		var text []byte
+		// 2x ARM32 SVC #0 (0xEF000000)
+		text = appendU32(text, 0xEF000000, 0xEF000000)
+		// 4x ARM32 BX R3 (0xE12FFF13) + 2x ARM32 BLX R4 (0xE12FFF34)
+		text = appendU32(text, 0xE12FFF13, 0xE12FFF13, 0xE12FFF13, 0xE12FFF13)
+		text = appendU32(text, 0xE12FFF34, 0xE12FFF34)
+		// 3x BX LR (must NOT be counted)
+		text = appendU32(text, 0xE12FFF1E, 0xE12FFF1E, 0xE12FFF1E)
+
+		vmpData := deterministicHighEntropyBytes(1024)
+		elfBytes := buildSyntheticARM32ELF([]synthSection{
+			{name: ".text", secType: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, addr: 0x1000, data: text},
+			{name: ".rodata", secType: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC, addr: 0x2000, data: []byte("arm32 hardened module\x00")},
+			{name: ".vmp", secType: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR | elf.SHF_WRITE, addr: 0x3000, data: vmpData},
+		})
+
+		rep, err := ScanELFBytes("libarm32_hardened.so", elfBytes)
+		if err != nil {
+			t.Fatalf("ScanELFBytes failed: %v", err)
+		}
+		if len(rep.SOAudits) != 1 || rep.SOAudits[0].Arch != "arm" {
+			t.Fatalf("expected arch=arm, got %+v", rep.SOAudits)
+		}
+		so := rep.SOAudits[0]
+		if so.InlineSVCCount != 2 {
+			t.Errorf("expected InlineSVCCount=2, got %d", so.InlineSVCCount)
+		}
+		if so.IndirectBranchCount != 6 {
+			t.Errorf("expected IndirectBranchCount=6 (4 BX + 2 BLX, excluding BX LR), got %d", so.IndirectBranchCount)
+		}
+
+		// Verify ARM32 SVC pattern labeling
+		svcCount := 0
+		for _, ad := range rep.AntiDebugFindings {
+			if ad.Kind == AntiDebugInlineSVC {
+				svcCount++
+				if ad.SymbolOrPattern != "SVC #0 (ARM32)" {
+					t.Errorf("expected SymbolOrPattern=%q, got %q", "SVC #0 (ARM32)", ad.SymbolOrPattern)
+				}
+			}
+		}
+		if svcCount != 2 {
+			t.Errorf("expected 2 AntiDebugInlineSVC findings, got %d", svcCount)
+		}
+
+		// Verify ObfIndirectBranch evidence mentions ARM BX/BLX Rn
+		foundInd := false
+		for _, o := range rep.Obfuscation {
+			if o.Kind == ObfIndirectBranch {
+				foundInd = true
+				joined := strings.Join(o.Evidence, " ")
+				if !strings.Contains(joined, "ARM BX/BLX Rn") {
+					t.Errorf("expected ARM BX/BLX Rn evidence in ObfIndirectBranch, got %v", o.Evidence)
+				}
+			}
+		}
+		if !foundInd {
+			t.Errorf("expected ObfIndirectBranch finding for ARM32 BX/BLX")
+		}
+
+		// Verify VMP evidence mentions ARM BX/BLX Rn
+		foundVMP := false
+		for _, v := range rep.VMPIndicators {
+			if v.Kind == VMPNative {
+				foundVMP = true
+				joined := strings.Join(v.Evidence, " ")
+				if !strings.Contains(joined, "ARM BX/BLX Rn") {
+					t.Errorf("expected ARM BX/BLX Rn evidence in VMPNative, got %v", v.Evidence)
+				}
+			}
+		}
+		if !foundVMP {
+			t.Errorf("expected VMPNative finding on .vmp section")
+		}
+
+		// Verify Recommendations say Inline ARM32 SVC #0 (never Inline ARM64 SVC #0)
+		hasARM32Rec := false
+		for _, rec := range rep.Recommendations {
+			if strings.Contains(rec, "Inline ARM32 SVC #0") {
+				hasARM32Rec = true
+			}
+		}
+		if !hasARM32Rec {
+			t.Errorf("expected Inline ARM32 SVC #0 recommendation, got %v", rep.Recommendations)
+		}
+
+		rawJSON, err := json.Marshal(rep)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		payload := string(rawJSON)
+		for _, forbidden := range []string{"BR Xn", "BLR Xn", "Inline ARM64 SVC #0", "0xD4000001"} {
+			if strings.Contains(payload, forbidden) {
+				t.Errorf("ARM32 report must never contain %q; payload=%s", forbidden, payload)
+			}
+		}
+	})
+
+	t.Run("MixedARM32AndARM64APK_Recommendation", func(t *testing.T) {
+		arm32ELF := buildSyntheticARM32ELF([]synthSection{
+			{name: ".text", secType: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, addr: 0x1000, data: appendU32(nil, 0xEF000000)},
+		})
+		arm64ELF := buildSyntheticARM64ELF([]synthSection{
+			{name: ".text", secType: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, addr: 0x1000, data: appendU32(nil, 0xD2800008|(117<<5), 0xD4000001)},
+		})
+		apkPath := writeTestAPK(t, map[string][]byte{
+			"lib/armeabi-v7a/liblegacy32.so": arm32ELF,
+			"lib/arm64-v8a/libmodern64.so":   arm64ELF,
+		})
+		rep, err := ScanAPK(apkPath)
+		if err != nil {
+			t.Fatalf("ScanAPK mixed arch failed: %v", err)
+		}
+		hasMixedRec := false
+		for _, rec := range rep.Recommendations {
+			if strings.Contains(rec, "Inline ARM/ARM64 SVC #0") {
+				hasMixedRec = true
+			}
+		}
+		if !hasMixedRec {
+			t.Errorf("expected Inline ARM/ARM64 SVC #0 recommendation for mixed APK, got %v", rep.Recommendations)
+		}
+	})
+}

@@ -39,7 +39,8 @@ var (
 	pkgNameRe      = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$`)
 )
 
-// commonThirdPartySOs lists framework/runtime libraries deprioritized when picking SuggestedSO.
+// commonThirdPartySOs lists exact framework/runtime library basenames
+// deprioritized when ranking native libraries for SuggestedSO.
 var commonThirdPartySOs = map[string]struct{}{
 	"libc++_shared.so":     {},
 	"libflutter.so":        {},
@@ -57,6 +58,122 @@ var commonThirdPartySOs = map[string]struct{}{
 	"libijkplayer.so":      {},
 	"libijksdl.so":         {},
 	"libconscrypt_jni.so":  {},
+}
+
+type soKeywordRule struct {
+	keyword string
+	score   int
+	tier    string
+}
+
+// High-value RE/security/signing/transport keyword rules evaluated against the
+// normalized lowercase library stem (highest matching tier wins).
+var highValueSOKeywordRules = []soKeywordRule{
+	// Tier 1a: Commercial security / signing / hardening SDKs (+100 to +92).
+	// Primary entry modules (e.g. sgmain, metasec, packers) rank first on equal ABI.
+	{keyword: "sgmain", score: 100, tier: "security-sdk"},
+	{keyword: "metasec", score: 100, tier: "security-sdk"},
+	{keyword: "jiagu", score: 100, tier: "security-sdk"},
+	{keyword: "bangcle", score: 100, tier: "security-sdk"},
+	{keyword: "ijiami", score: 100, tier: "security-sdk"},
+	{keyword: "virbox", score: 100, tier: "security-sdk"},
+	{keyword: "sgavmp", score: 95, tier: "security-sdk"},
+	{keyword: "sgsecuritybody", score: 95, tier: "security-sdk"},
+	{keyword: "sgmiddletier", score: 95, tier: "security-sdk"},
+	{keyword: "msaoaid", score: 95, tier: "security-sdk"},
+	{keyword: "byted", score: 95, tier: "security-sdk"},
+	{keyword: "sec", score: 92, tier: "security-sdk"},
+	{keyword: "shield", score: 92, tier: "security-sdk"},
+	{keyword: "guard", score: 92, tier: "security-sdk"},
+	{keyword: "vmp", score: 92, tier: "security-sdk"},
+
+	// Tier 1b: Signing / crypto / auth / anti-bot (+85).
+	{keyword: "core_sign", score: 85, tier: "signing-crypto"},
+	{keyword: "native-lib", score: 85, tier: "signing-crypto"},
+	{keyword: "xsign", score: 85, tier: "signing-crypto"},
+	{keyword: "sign", score: 85, tier: "signing-crypto"},
+	{keyword: "encrypt", score: 85, tier: "signing-crypto"},
+	{keyword: "crypto", score: 85, tier: "signing-crypto"},
+	{keyword: "cipher", score: 85, tier: "signing-crypto"},
+	{keyword: "aes", score: 85, tier: "signing-crypto"},
+	{keyword: "rsa", score: 85, tier: "signing-crypto"},
+	{keyword: "hmac", score: 85, tier: "signing-crypto"},
+	{keyword: "sm4", score: 85, tier: "signing-crypto"},
+	{keyword: "auth", score: 85, tier: "signing-crypto"},
+	{keyword: "token", score: 85, tier: "signing-crypto"},
+	{keyword: "risk", score: 85, tier: "signing-crypto"},
+	{keyword: "anti", score: 85, tier: "signing-crypto"},
+	{keyword: "wua", score: 85, tier: "signing-crypto"},
+	{keyword: "cms", score: 85, tier: "signing-crypto"},
+
+	// Tier 1c: Custom transport / DRM (+60).
+	{keyword: "alidrm", score: 60, tier: "transport-drm"},
+	{keyword: "tnet", score: 60, tier: "transport-drm"},
+	{keyword: "ntk", score: 60, tier: "transport-drm"},
+	{keyword: "mtop", score: 60, tier: "transport-drm"},
+	{keyword: "drm", score: 60, tier: "transport-drm"},
+	{keyword: "cronet", score: 60, tier: "transport-drm"},
+	{keyword: "ssl", score: 60, tier: "transport-drm"},
+	{keyword: "tls", score: 60, tier: "transport-drm"},
+}
+
+// Generic media, UI, codec, ML, logging, runtime, and crash libraries
+// deprioritized by -50 when ranking native libraries.
+var deprioritizedSOKeywords = []string{
+	"effectscore",
+	"mnn",
+	"ffmpeg",
+	"avcodec",
+	"avformat",
+	"avutil",
+	"swscale",
+	"swresample",
+	"pcdn",
+	"xcdn",
+	"crashsdk",
+	"mmkv",
+	"mimalloc",
+	"c++_shared",
+	"pex",
+	"pwebp",
+	"quickjs",
+	"gaiax",
+	"v8bridge",
+	"jingle_peerconnection",
+	"logging",
+	"xlog",
+	"tbmarsxlog",
+	"uxmonitor",
+	"perf",
+	"daemon_",
+	"downloader",
+	"subtitle",
+	"codec",
+	"ykplayerserver",
+	"youkuabr",
+	"aliplayer",
+	"alixplayer",
+	"flutter",
+	"reactnative",
+	"hermes",
+	"fbjni",
+	"folly",
+	"glog",
+	"yoga",
+	"fresco",
+	"glide",
+	"skia",
+	"opencv",
+	"tensorflow",
+	"ncnn",
+	"ijk",
+	"bugly",
+	"umeng",
+	"mars",
+	"yuv",
+	"opus",
+	"vorbis",
+	"webp",
 }
 
 // InspectAPKQuick performs a fast, pure-Go inspection of an APK archive to
@@ -167,38 +284,100 @@ func hashFileSHA256(path string, maxBytes int64) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func pickSuggestedSO(nativeLibs []string) string {
-	if len(nativeLibs) == 0 {
-		return ""
-	}
-	arm64Custom := ""
-	arm64Any := ""
-	otherCustom := ""
-	for _, lib := range nativeLibs {
-		base := strings.ToLower(filepath.Base(lib))
-		_, isThirdParty := commonThirdPartySOs[base]
-		isArm64 := strings.HasPrefix(lib, "lib/arm64-v8a/")
-		if isArm64 {
-			if arm64Any == "" {
-				arm64Any = lib
-			}
-			if !isThirdParty && arm64Custom == "" {
-				arm64Custom = lib
-			}
-		} else if !isThirdParty && otherCustom == "" {
-			otherCustom = lib
+// ABIPriority returns the ABI tie-break bonus for a native library path:
+// arm64-v8a (+15) > armeabi-v7a (+10) > armeabi (+5) > x86_64 (+3) > x86 (+1).
+func ABIPriority(libPath string) int {
+	norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(libPath)), "./")
+	parts := strings.Split(norm, "/")
+	for i := len(parts) - 2; i >= 0; i-- {
+		switch strings.ToLower(parts[i]) {
+		case "arm64-v8a":
+			return 15
+		case "armeabi-v7a":
+			return 10
+		case "armeabi":
+			return 5
+		case "x86_64":
+			return 3
+		case "x86":
+			return 1
 		}
 	}
-	switch {
-	case arm64Custom != "":
-		return arm64Custom
-	case arm64Any != "":
-		return arm64Any
-	case otherCustom != "":
-		return otherCustom
-	default:
-		return nativeLibs[0]
+	return 0
+}
+
+// ScoreNativeLib computes a deterministic security/RE priority score for a
+// native library path (e.g. "lib/arm64-v8a/libsgmainso-6.4.193.so" or
+// "libsgmainso-6.4.193.so") and returns the matched high-value tier
+// ("security-sdk", "signing-crypto", "transport-drm", or "" if none matched).
+func ScoreNativeLib(libPath string) (int, string) {
+	norm := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(libPath)), "./")
+	base := strings.ToLower(filepath.Base(norm))
+	stem := strings.TrimSuffix(strings.TrimPrefix(base, "lib"), ".so")
+
+	score := ABIPriority(norm)
+
+	bestBonus := 0
+	matchedTier := ""
+	for _, rule := range highValueSOKeywordRules {
+		if strings.Contains(stem, rule.keyword) && rule.score > bestBonus {
+			bestBonus = rule.score
+			matchedTier = rule.tier
+		}
 	}
+	score += bestBonus
+
+	_, deprioritized := commonThirdPartySOs[base]
+	if !deprioritized {
+		for _, kw := range deprioritizedSOKeywords {
+			if strings.Contains(stem, kw) {
+				deprioritized = true
+				break
+			}
+		}
+	}
+	if deprioritized {
+		score -= 50
+	}
+
+	return score, matchedTier
+}
+
+// RankNativeLibs returns a new slice containing nativeLibs ordered by
+// descending security/RE priority score with a deterministic alphabetical
+// tie-break on equal scores.
+func RankNativeLibs(nativeLibs []string) []string {
+	if len(nativeLibs) == 0 {
+		return []string{}
+	}
+	type scoredLib struct {
+		path  string
+		score int
+	}
+	scored := make([]scoredLib, len(nativeLibs))
+	for i, lib := range nativeLibs {
+		s, _ := ScoreNativeLib(lib)
+		scored[i] = scoredLib{path: lib, score: s}
+	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		return scored[i].path < scored[j].path
+	})
+	ranked := make([]string, len(scored))
+	for i, item := range scored {
+		ranked[i] = item.path
+	}
+	return ranked
+}
+
+func pickSuggestedSO(nativeLibs []string) string {
+	ranked := RankNativeLibs(nativeLibs)
+	if len(ranked) == 0 {
+		return ""
+	}
+	return ranked[0]
 }
 
 func detectAPKPackageName(apkPath string, manifestFile *zip.File) string {

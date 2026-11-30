@@ -1958,3 +1958,599 @@ func TestGeneratedPythonScriptsValidSyntax(t *testing.T) {
 		}
 	}
 }
+
+// --- Regression Tests: r2 Path Fallback & Section-Stripped ELF PT_DYNAMIC ---
+
+func TestResolveR2PathFallbackMinimalPATH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub scripts require POSIX")
+	}
+
+	// Verify standard macOS/Linux fallback directories are wired into defaults.
+	wantDefaults := map[string]bool{
+		"/opt/homebrew/bin": false,
+		"/usr/local/bin":    false,
+		"/usr/bin":          false,
+	}
+	for _, d := range defaultR2FallbackDirs {
+		if _, ok := wantDefaults[d]; ok {
+			wantDefaults[d] = true
+		}
+	}
+	for d, seen := range wantDefaults {
+		if !seen {
+			t.Errorf("defaultR2FallbackDirs missing required standard dir %q: %v", d, defaultR2FallbackDirs)
+		}
+	}
+
+	// Hermetic minimal-PATH discovery via r2FallbackDirs.
+	dir := t.TempDir()
+	emptyPathDir := filepath.Join(dir, "empty-path")
+	fallbackDir := filepath.Join(dir, "homebrew-bin")
+	if err := os.MkdirAll(emptyPathDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(fallbackDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	fakeR2 := writeFakeExec(t, fallbackDir, "r2", `echo "radare2 5.9.8 0 @ darwin-arm64"`)
+
+	origFallback := r2FallbackDirs
+	r2FallbackDirs = []string{fallbackDir}
+	defer func() { r2FallbackDirs = origFallback }()
+
+	t.Setenv("PATH", emptyPathDir)
+
+	resolved := resolveR2Path("")
+	if resolved != fakeR2 {
+		t.Fatalf("resolveR2Path(\"\") = %q, want %q", resolved, fakeR2)
+	}
+
+	// Explicit config override must strictly honor the configured path without falling back.
+	if got := resolveR2Path(filepath.Join(dir, "does-not-exist-r2")); got != "" {
+		t.Errorf("expected empty string for nonexistent explicit r2 path, got %q", got)
+	}
+
+	info := DetectToolchain(ToolchainConfig{
+		JavaPath:   filepath.Join(dir, "no-java"),
+		MvnPath:    filepath.Join(dir, "no-mvn"),
+		UnidbgDir:  filepath.Join(dir, "no-unidbg"),
+		PythonPath: filepath.Join(dir, "no-py"),
+	})
+	if !info.R2Ready || info.R2.Path != fakeR2 || info.R2.Version != "5.9.8" {
+		t.Errorf("DetectToolchain failed to find r2 via fallback dirs: %+v", info.R2)
+	}
+}
+
+type strippedELFSymSpec struct {
+	name     string
+	addr     uint64
+	size     uint64
+	bind     elf.SymBind
+	typ      elf.SymType
+	imported bool
+}
+
+// buildSectionStrippedELF constructs a valid section-header-stripped (e_shnum=0,
+// e_shoff=0) ELF32 (EM_ARM) or ELF64 (EM_AARCH64) shared library with PT_LOAD
+// (non-zero vaddr base), PT_DYNAMIC (DT_STRTAB, DT_STRSZ, DT_SYMTAB, DT_SYMENT,
+// DT_HASH or DT_GNU_HASH, DT_NEEDED, DT_INIT_ARRAY, DT_BIND_NOW, DT_FLAGS_1),
+// PT_GNU_STACK (NX), and PT_GNU_RELRO.
+func buildSectionStrippedELF(t *testing.T, is32 bool, useGnuHash bool, syms []strippedELFSymSpec, needed []string, extraStrings []string) []byte {
+	t.Helper()
+
+	const baseVaddr = uint64(0x1000)
+
+	// 1. Build DT_STRTAB
+	dynstr := []byte{0}
+	addStr := func(s string) uint32 {
+		off := uint32(len(dynstr))
+		dynstr = append(dynstr, s...)
+		dynstr = append(dynstr, 0)
+		return off
+	}
+	neededOffs := make([]uint32, len(needed))
+	for i, lib := range needed {
+		neededOffs[i] = addStr(lib)
+	}
+	symNameOffs := make([]uint32, len(syms))
+	for i, sym := range syms {
+		symNameOffs[i] = addStr(sym.name)
+	}
+
+	// 2. Build DT_SYMTAB (index 0 = STN_UNDEF, followed by syms)
+	// For DT_GNU_HASH tests, place undefined/unhashed symbols before defined ones.
+	var symtab bytes.Buffer
+	if is32 {
+		_ = binary.Write(&symtab, binary.LittleEndian, elf.Sym32{})
+		for i, sym := range syms {
+			shndx := uint16(1)
+			val := uint32(sym.addr)
+			sz := uint32(sym.size)
+			if sym.imported {
+				shndx = uint16(elf.SHN_UNDEF)
+				val = 0
+				sz = 0
+			}
+			_ = binary.Write(&symtab, binary.LittleEndian, elf.Sym32{
+				Name:  symNameOffs[i],
+				Value: val,
+				Size:  sz,
+				Info:  elf.ST_INFO(sym.bind, sym.typ),
+				Shndx: shndx,
+			})
+		}
+	} else {
+		_ = binary.Write(&symtab, binary.LittleEndian, elf.Sym64{})
+		for i, sym := range syms {
+			shndx := uint16(1)
+			val := sym.addr
+			sz := sym.size
+			if sym.imported {
+				shndx = uint16(elf.SHN_UNDEF)
+				val = 0
+				sz = 0
+			}
+			_ = binary.Write(&symtab, binary.LittleEndian, elf.Sym64{
+				Name:  symNameOffs[i],
+				Info:  elf.ST_INFO(sym.bind, sym.typ),
+				Shndx: shndx,
+				Value: val,
+				Size:  sz,
+			})
+		}
+	}
+	totalSyms := uint32(len(syms) + 1)
+
+	// 3. Build DT_HASH or DT_GNU_HASH
+	var hashBuf bytes.Buffer
+	if !useGnuHash {
+		// SysV hash: nbucket=1, nchain=totalSyms, bucket[0]=1, chain[0..nchain-1]=0
+		_ = binary.Write(&hashBuf, binary.LittleEndian, uint32(1))
+		_ = binary.Write(&hashBuf, binary.LittleEndian, totalSyms)
+		_ = binary.Write(&hashBuf, binary.LittleEndian, uint32(1))
+		for i := uint32(0); i < totalSyms; i++ {
+			_ = binary.Write(&hashBuf, binary.LittleEndian, uint32(0))
+		}
+	} else {
+		// GNU hash: nbuckets=1, symoffset=1, bloom_size=1, bloom_shift=1
+		// bucket[0] = 1, chains for sym 1..totalSyms-1 where last entry has LSB=1.
+		_ = binary.Write(&hashBuf, binary.LittleEndian, uint32(1))
+		_ = binary.Write(&hashBuf, binary.LittleEndian, uint32(1))
+		_ = binary.Write(&hashBuf, binary.LittleEndian, uint32(1))
+		_ = binary.Write(&hashBuf, binary.LittleEndian, uint32(1))
+		if is32 {
+			_ = binary.Write(&hashBuf, binary.LittleEndian, uint32(0))
+		} else {
+			_ = binary.Write(&hashBuf, binary.LittleEndian, uint64(0))
+		}
+		_ = binary.Write(&hashBuf, binary.LittleEndian, uint32(1)) // bucket[0] = 1
+		for idx := uint32(1); idx < totalSyms; idx++ {
+			h := uint32(0x12345670)
+			if idx == totalSyms-1 {
+				h |= 1 // end of chain
+			}
+			_ = binary.Write(&hashBuf, binary.LittleEndian, h)
+		}
+	}
+
+	// 4. Build payload data (code bytes + embedded strings)
+	var payload bytes.Buffer
+	// Dummy code bytes so InspectFunction can hex-dump symbol bytes via PT_LOAD
+	for i := 0; i < 64; i++ {
+		_ = binary.Write(&payload, binary.LittleEndian, uint32(0xE12FFF1E))
+	}
+	for _, s := range extraStrings {
+		payload.WriteString(s)
+		payload.WriteByte(0)
+	}
+
+	ehdrSize := 64
+	phdrSize := 56
+	dynEntSize := 16
+	symEntSize := 24
+	if is32 {
+		ehdrSize = 52
+		phdrSize = 32
+		dynEntSize = 8
+		symEntSize = 16
+	}
+	const numPhdrs = 4 // PT_LOAD, PT_DYNAMIC, PT_GNU_STACK, PT_GNU_RELRO
+
+	// Reserve header + program headers
+	var out bytes.Buffer
+	out.Write(make([]byte, ehdrSize+numPhdrs*phdrSize))
+
+	appendAligned := func(data []byte) uint64 {
+		for out.Len()%16 != 0 {
+			out.WriteByte(0)
+		}
+		off := uint64(out.Len())
+		out.Write(data)
+		return off
+	}
+
+	strtabOff := appendAligned(dynstr)
+	symtabOff := appendAligned(symtab.Bytes())
+	hashOff := appendAligned(hashBuf.Bytes())
+	initArrayOff := appendAligned(make([]byte, 16))
+	payloadOff := appendAligned(payload.Bytes())
+
+	// Update symbol addresses to point inside payloadOff (so InspectFunction can read raw bytes!)
+	// Note: sym.addr passed by caller should already be >= baseVaddr; ensure file is large enough.
+	_ = payloadOff
+
+	// Build PT_DYNAMIC entries pointing to baseVaddr + fileOff
+	type dynKV struct {
+		tag elf.DynTag
+		val uint64
+	}
+	var dynEntries []dynKV
+	for _, off := range neededOffs {
+		dynEntries = append(dynEntries, dynKV{elf.DT_NEEDED, uint64(off)})
+	}
+	dynEntries = append(dynEntries,
+		dynKV{elf.DT_STRTAB, baseVaddr + strtabOff},
+		dynKV{elf.DT_STRSZ, uint64(len(dynstr))},
+		dynKV{elf.DT_SYMTAB, baseVaddr + symtabOff},
+		dynKV{elf.DT_SYMENT, uint64(symEntSize)},
+		dynKV{elf.DT_INIT_ARRAY, baseVaddr + initArrayOff},
+		dynKV{elf.DT_INIT_ARRAYSZ, 16},
+		dynKV{elf.DT_BIND_NOW, 0},
+		dynKV{elf.DT_FLAGS_1, elfDF1Now | elfDF1Pie},
+	)
+	if !useGnuHash {
+		dynEntries = append(dynEntries, dynKV{elf.DT_HASH, baseVaddr + hashOff})
+	} else {
+		dynEntries = append(dynEntries, dynKV{elf.DT_GNU_HASH, baseVaddr + hashOff})
+	}
+	dynEntries = append(dynEntries, dynKV{elf.DT_NULL, 0})
+
+	var dynBytes bytes.Buffer
+	for _, kv := range dynEntries {
+		if is32 {
+			_ = binary.Write(&dynBytes, binary.LittleEndian, elf.Dyn32{Tag: int32(kv.tag), Val: uint32(kv.val)})
+		} else {
+			_ = binary.Write(&dynBytes, binary.LittleEndian, elf.Dyn64{Tag: int64(kv.tag), Val: kv.val})
+		}
+	}
+	_ = dynEntSize
+	dynOff := appendAligned(dynBytes.Bytes())
+	dynSize := uint64(dynBytes.Len())
+
+	raw := out.Bytes()
+	totalSize := uint64(len(raw))
+
+	// Write ELF Header with e_shoff=0, e_shnum=0, e_shstrndx=0 (stripped section headers!)
+	if is32 {
+		var eh elf.Header32
+		copy(eh.Ident[:4], []byte{0x7f, 'E', 'L', 'F'})
+		eh.Ident[elf.EI_CLASS] = byte(elf.ELFCLASS32)
+		eh.Ident[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+		eh.Ident[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+		eh.Ident[elf.EI_OSABI] = byte(elf.ELFOSABI_LINUX)
+		eh.Type = uint16(elf.ET_DYN)
+		eh.Machine = uint16(elf.EM_ARM)
+		eh.Version = uint32(elf.EV_CURRENT)
+		eh.Entry = uint32(baseVaddr + payloadOff)
+		eh.Phoff = uint32(ehdrSize)
+		eh.Shoff = 0
+		eh.Ehsize = uint16(ehdrSize)
+		eh.Phentsize = uint16(phdrSize)
+		eh.Phnum = numPhdrs
+		eh.Shentsize = 40
+		eh.Shnum = 0
+		eh.Shstrndx = 0
+
+		var hb bytes.Buffer
+		_ = binary.Write(&hb, binary.LittleEndian, eh)
+		copy(raw[:ehdrSize], hb.Bytes())
+
+		progs := []elf.Prog32{
+			{Type: uint32(elf.PT_LOAD), Off: 0, Vaddr: uint32(baseVaddr), Paddr: uint32(baseVaddr), Filesz: uint32(totalSize), Memsz: uint32(totalSize), Flags: uint32(elf.PF_R | elf.PF_X), Align: 0x1000},
+			{Type: uint32(elf.PT_DYNAMIC), Off: uint32(dynOff), Vaddr: uint32(baseVaddr + dynOff), Paddr: uint32(baseVaddr + dynOff), Filesz: uint32(dynSize), Memsz: uint32(dynSize), Flags: uint32(elf.PF_R | elf.PF_W), Align: 4},
+			{Type: uint32(elf.PT_GNU_STACK), Flags: uint32(elf.PF_R | elf.PF_W), Align: 8},
+			{Type: uint32(elf.PT_GNU_RELRO), Off: uint32(dynOff), Vaddr: uint32(baseVaddr + dynOff), Paddr: uint32(baseVaddr + dynOff), Filesz: uint32(dynSize), Memsz: uint32(dynSize), Flags: uint32(elf.PF_R), Align: 4},
+		}
+		var pb bytes.Buffer
+		for _, p := range progs {
+			_ = binary.Write(&pb, binary.LittleEndian, p)
+		}
+		copy(raw[ehdrSize:ehdrSize+pb.Len()], pb.Bytes())
+	} else {
+		var eh elf.Header64
+		copy(eh.Ident[:4], []byte{0x7f, 'E', 'L', 'F'})
+		eh.Ident[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+		eh.Ident[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+		eh.Ident[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+		eh.Ident[elf.EI_OSABI] = byte(elf.ELFOSABI_LINUX)
+		eh.Type = uint16(elf.ET_DYN)
+		eh.Machine = uint16(elf.EM_AARCH64)
+		eh.Version = uint32(elf.EV_CURRENT)
+		eh.Entry = baseVaddr + payloadOff
+		eh.Phoff = uint64(ehdrSize)
+		eh.Shoff = 0
+		eh.Ehsize = uint16(ehdrSize)
+		eh.Phentsize = uint16(phdrSize)
+		eh.Phnum = numPhdrs
+		eh.Shentsize = 64
+		eh.Shnum = 0
+		eh.Shstrndx = 0
+
+		var hb bytes.Buffer
+		_ = binary.Write(&hb, binary.LittleEndian, eh)
+		copy(raw[:ehdrSize], hb.Bytes())
+
+		progs := []elf.Prog64{
+			{Type: uint32(elf.PT_LOAD), Flags: uint32(elf.PF_R | elf.PF_X), Off: 0, Vaddr: baseVaddr, Paddr: baseVaddr, Filesz: totalSize, Memsz: totalSize, Align: 0x1000},
+			{Type: uint32(elf.PT_DYNAMIC), Flags: uint32(elf.PF_R | elf.PF_W), Off: dynOff, Vaddr: baseVaddr + dynOff, Paddr: baseVaddr + dynOff, Filesz: dynSize, Memsz: dynSize, Align: 8},
+			{Type: uint32(elf.PT_GNU_STACK), Flags: uint32(elf.PF_R | elf.PF_W), Align: 16},
+			{Type: uint32(elf.PT_GNU_RELRO), Flags: uint32(elf.PF_R), Off: dynOff, Vaddr: baseVaddr + dynOff, Paddr: baseVaddr + dynOff, Filesz: dynSize, Memsz: dynSize, Align: 8},
+		}
+		var pb bytes.Buffer
+		for _, p := range progs {
+			_ = binary.Write(&pb, binary.LittleEndian, p)
+		}
+		copy(raw[ehdrSize:ehdrSize+pb.Len()], pb.Bytes())
+	}
+
+	return raw
+}
+
+func TestAnalyzeBinaryPureGoELF_SectionStrippedPTDynamicELF32AndELF64(t *testing.T) {
+	dir := t.TempDir()
+	missingR2 := filepath.Join(dir, "missing-r2")
+
+	syms := []strippedELFSymSpec{
+		{name: "dlopen", bind: elf.STB_GLOBAL, typ: elf.STT_FUNC, imported: true},
+		{name: "__stack_chk_fail", bind: elf.STB_GLOBAL, typ: elf.STT_FUNC, imported: true},
+		{name: "JNI_OnLoad", addr: 0x1200, size: 64, bind: elf.STB_GLOBAL, typ: elf.STT_FUNC},
+		{name: "Java_com_test_Sign_run", addr: 0x1240, size: 96, bind: elf.STB_GLOBAL, typ: elf.STT_FUNC},
+		{name: "sg_weak_entry", addr: 0x12a0, size: 32, bind: elf.STB_WEAK, typ: elf.STT_FUNC},
+	}
+	needed := []string{"libc.so", "liblog.so"}
+	var extraStrings []string
+	// Add >140 filler strings first to verify both the 120-string cap and priority ordering.
+	for i := 0; i < 145; i++ {
+		extraStrings = append(extraStrings, fmt.Sprintf("filler_noise_entry_%03d", i))
+	}
+	extraStrings = append(extraStrings,
+		"https://mtop.example.com/gw/sign",
+		"hmac_aes_rsa_key_v1",
+		"libsgmainso-6.4.193.so",
+	)
+
+	cases := []struct {
+		name       string
+		is32       bool
+		useGnuHash bool
+		wantArch   string
+		wantBits   int
+		wantFormat string
+	}{
+		{name: "ELF32_ARM_DT_HASH", is32: true, useGnuHash: false, wantArch: "arm", wantBits: 32, wantFormat: "elf32"},
+		{name: "ELF64_AARCH64_DT_HASH", is32: false, useGnuHash: false, wantArch: "aarch64", wantBits: 64, wantFormat: "elf64"},
+		{name: "ELF64_AARCH64_DT_GNU_HASH", is32: false, useGnuHash: true, wantArch: "aarch64", wantBits: 64, wantFormat: "elf64"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := buildSectionStrippedELF(t, tc.is32, tc.useGnuHash, syms, needed, extraStrings)
+			soPath := filepath.Join(dir, tc.name+".so")
+			if err := os.WriteFile(soPath, raw, 0644); err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := AnalyzeBinary(context.Background(), soPath, missingR2)
+			if err != nil {
+				t.Fatalf("AnalyzeBinary failed: %v", err)
+			}
+			if res.Engine != EnginePureGoELF {
+				t.Fatalf("Engine = %q, want %q", res.Engine, EnginePureGoELF)
+			}
+			if res.Arch != tc.wantArch || res.Bits != tc.wantBits || res.Format != tc.wantFormat {
+				t.Errorf("got arch=%q bits=%d format=%q; want %q/%d/%q", res.Arch, res.Bits, res.Format, tc.wantArch, tc.wantBits, tc.wantFormat)
+			}
+			if !res.Mitigations.PIE || !res.Mitigations.NX || !res.Mitigations.Canary || res.Mitigations.RELRO != RELROFull {
+				t.Errorf("expected PIE/NX/Canary/Full RELRO via PT_DYNAMIC, got %+v", res.Mitigations)
+			}
+
+			// Verify warning
+			hasWarn := false
+			for _, w := range res.Warnings {
+				if strings.Contains(w, "ELF section headers missing/tampered; recovered dynamic symbols via PT_DYNAMIC") {
+					hasWarn = true
+				}
+			}
+			if !hasWarn {
+				t.Errorf("expected PT_DYNAMIC recovery warning, got %v", res.Warnings)
+			}
+
+			// Verify recovered Exports
+			expMap := make(map[string]BinarySymbol)
+			for _, e := range res.Exports {
+				expMap[e.Name] = e
+			}
+			for _, wantExp := range []string{"JNI_OnLoad", "Java_com_test_Sign_run", "sg_weak_entry"} {
+				sym, ok := expMap[wantExp]
+				if !ok {
+					t.Errorf("missing recovered export %q in %+v", wantExp, res.Exports)
+					continue
+				}
+				if (wantExp == "JNI_OnLoad" || wantExp == "Java_com_test_Sign_run") && !sym.IsJNI {
+					t.Errorf("expected IsJNI=true for %q", wantExp)
+				}
+			}
+
+			// Verify recovered Imports (undefined symbols + DT_NEEDED libraries)
+			impMap := make(map[string]BinarySymbol)
+			for _, imp := range res.Imports {
+				impMap[imp.Name] = imp
+			}
+			for _, wantImp := range []string{"dlopen", "__stack_chk_fail", "libc.so", "liblog.so"} {
+				if _, ok := impMap[wantImp]; !ok {
+					t.Errorf("missing recovered import/DT_NEEDED %q in %+v", wantImp, res.Imports)
+				}
+			}
+
+			// Verify bounded prioritized PT_LOAD strings (<= 120, >= 6 chars, priority keywords preserved)
+			if len(res.Strings) == 0 || len(res.Strings) > maxPTLoadRecoveredStrings {
+				t.Errorf("expected 1..%d recovered PT_LOAD strings, got %d", maxPTLoadRecoveredStrings, len(res.Strings))
+			}
+			strSet := make(map[string]bool, len(res.Strings))
+			for _, s := range res.Strings {
+				strSet[s.Value] = true
+				if len(s.Value) < minPTLoadStringLen {
+					t.Errorf("recovered PT_LOAD string %q shorter than %d chars", s.Value, minPTLoadStringLen)
+				}
+			}
+			for _, wantStr := range []string{
+				"https://mtop.example.com/gw/sign",
+				"hmac_aes_rsa_key_v1",
+				"libsgmainso-6.4.193.so",
+				"Java_com_test_Sign_run",
+				"JNI_OnLoad",
+			} {
+				if !strSet[wantStr] {
+					t.Errorf("expected prioritized PT_LOAD string %q to be recovered (got %d strings)", wantStr, len(res.Strings))
+				}
+			}
+
+			// Verify InspectFunction also resolves stripped symbols via PT_DYNAMIC + PT_LOAD
+			detail, err := InspectFunction(context.Background(), soPath, "Java_com_test_Sign_run", missingR2)
+			if err != nil {
+				t.Fatalf("InspectFunction on stripped ELF failed: %v", err)
+			}
+			if detail.Addr != "0x1240" || !strings.Contains(detail.Disasm, "raw bytes") {
+				t.Errorf("unexpected InspectFunction detail on stripped ELF: %+v", detail)
+			}
+		})
+	}
+}
+
+func TestAnalyzeBinaryPureGoELF_MalformedTruncatedPTDynamicNoPanic(t *testing.T) {
+	dir := t.TempDir()
+	missingR2 := filepath.Join(dir, "missing-r2")
+
+	base32 := buildSectionStrippedELF(t, true, false, []strippedELFSymSpec{
+		{name: "JNI_OnLoad", addr: 0x1200, size: 32, bind: elf.STB_GLOBAL, typ: elf.STT_FUNC},
+	}, []string{"libc.so"}, []string{"https://example.com/sign"})
+	base64 := buildSectionStrippedELF(t, false, false, []strippedELFSymSpec{
+		{name: "JNI_OnLoad", addr: 0x1200, size: 32, bind: elf.STB_GLOBAL, typ: elf.STT_FUNC},
+	}, []string{"libc.so"}, []string{"https://example.com/sign"})
+
+	// Build hostile PT_DYNAMIC ELF64 with absurd DT_HASH nchain, bad DT_GNU_HASH,
+	// unmapped DT_STRTAB/DT_SYMTAB, huge PT_DYNAMIC.Filesz, and DT_SYMENT=0.
+	buildHostileDyn := func(entries []elf.Dyn64, dynFilesz uint64, extraTail []byte) []byte {
+		var dyn bytes.Buffer
+		for _, e := range entries {
+			_ = binary.Write(&dyn, binary.LittleEndian, e)
+		}
+		var out bytes.Buffer
+		const ehdrSize = 64
+		const phdrSize = 56
+		out.Write(make([]byte, ehdrSize+2*phdrSize))
+		dynOff := uint64(out.Len())
+		out.Write(dyn.Bytes())
+		out.Write(extraTail)
+		raw := out.Bytes()
+
+		var eh elf.Header64
+		copy(eh.Ident[:4], []byte{0x7f, 'E', 'L', 'F'})
+		eh.Ident[elf.EI_CLASS] = byte(elf.ELFCLASS64)
+		eh.Ident[elf.EI_DATA] = byte(elf.ELFDATA2LSB)
+		eh.Ident[elf.EI_VERSION] = byte(elf.EV_CURRENT)
+		eh.Type = uint16(elf.ET_DYN)
+		eh.Machine = uint16(elf.EM_AARCH64)
+		eh.Version = uint32(elf.EV_CURRENT)
+		eh.Phoff = ehdrSize
+		eh.Ehsize = ehdrSize
+		eh.Phentsize = phdrSize
+		eh.Phnum = 2
+		eh.Shentsize = 64
+		var hb bytes.Buffer
+		_ = binary.Write(&hb, binary.LittleEndian, eh)
+		copy(raw[:ehdrSize], hb.Bytes())
+
+		progs := []elf.Prog64{
+			{Type: uint32(elf.PT_LOAD), Flags: uint32(elf.PF_R | elf.PF_X), Off: 0, Vaddr: 0x1000, Paddr: 0x1000, Filesz: uint64(len(raw)), Memsz: uint64(len(raw)), Align: 0x1000},
+			{Type: uint32(elf.PT_DYNAMIC), Flags: uint32(elf.PF_R), Off: dynOff, Vaddr: 0x1000 + dynOff, Paddr: 0x1000 + dynOff, Filesz: dynFilesz, Memsz: dynFilesz, Align: 8},
+		}
+		var pb bytes.Buffer
+		for _, p := range progs {
+			_ = binary.Write(&pb, binary.LittleEndian, p)
+		}
+		copy(raw[ehdrSize:ehdrSize+pb.Len()], pb.Bytes())
+		return raw
+	}
+
+	// Hostile DT_HASH tail with nchain=0xFFFFFFFF and hostile DT_GNU_HASH with huge buckets/non-terminating chain
+	hostileHash := make([]byte, 32)
+	binary.LittleEndian.PutUint32(hostileHash[0:4], 1)
+	binary.LittleEndian.PutUint32(hostileHash[4:8], 0xFFFFFFFF) // nchain overflow
+	binary.LittleEndian.PutUint32(hostileHash[8:12], 0xFFFFFFFF)
+	binary.LittleEndian.PutUint32(hostileHash[12:16], 0xFFFFFFFF)
+
+	corruptGnuHash := make([]byte, 64)
+	binary.LittleEndian.PutUint32(corruptGnuHash[0:4], 1)     // nbuckets
+	binary.LittleEndian.PutUint32(corruptGnuHash[4:8], 1)     // symoffset
+	binary.LittleEndian.PutUint32(corruptGnuHash[8:12], 1)    // bloom_size
+	binary.LittleEndian.PutUint32(corruptGnuHash[12:16], 1)   // bloom_shift
+	binary.LittleEndian.PutUint32(corruptGnuHash[24:28], 1)   // bucket[0]=1
+	// chains all have LSB=0 (non-terminating!)
+
+	samples := map[string][]byte{
+		"truncated_elf32_head": base32[:len(base32)/2],
+		"truncated_elf32_dyn":  base32[:len(base32)-12],
+		"truncated_elf64_head": base64[:len(base64)/2],
+		"truncated_elf64_dyn":  base64[:len(base64)-16],
+		"huge_filesz_unmapped": buildHostileDyn([]elf.Dyn64{
+			{Tag: int64(elf.DT_STRTAB), Val: 0xDEADBEEF},
+			{Tag: int64(elf.DT_STRSZ), Val: 0xFFFFFFFF},
+			{Tag: int64(elf.DT_SYMTAB), Val: 0xCAFEBABE},
+			{Tag: int64(elf.DT_SYMENT), Val: 0},
+			{Tag: int64(elf.DT_HASH), Val: 0x1000 + 64 + 2*56 + 6*16},
+			{Tag: int64(elf.DT_NEEDED), Val: 0xFFFFFFFF},
+			{Tag: int64(elf.DT_NULL), Val: 0},
+		}, 0xFFFFFFFF, hostileHash),
+		"inflated_nchain_and_syment": buildHostileDyn([]elf.Dyn64{
+			{Tag: int64(elf.DT_STRTAB), Val: 0x1000},
+			{Tag: int64(elf.DT_STRSZ), Val: 0xFFFFFFFF},
+			{Tag: int64(elf.DT_SYMTAB), Val: 0x1000},
+			{Tag: int64(elf.DT_SYMENT), Val: 0xFFFF},
+			{Tag: int64(elf.DT_HASH), Val: 0x1000 + 64 + 2*56 + 6*16},
+			{Tag: int64(elf.DT_NULL), Val: 0},
+		}, 6*16, hostileHash),
+		"non_terminating_gnu_hash": buildHostileDyn([]elf.Dyn64{
+			{Tag: int64(elf.DT_STRTAB), Val: 0x1000},
+			{Tag: int64(elf.DT_SYMTAB), Val: 0x1000},
+			{Tag: int64(elf.DT_GNU_HASH), Val: 0x1000 + 64 + 2*56 + 4*16},
+			{Tag: int64(elf.DT_NULL), Val: 0},
+		}, 4*16, corruptGnuHash),
+		"overflow_gnu_hash_hdr": buildHostileDyn([]elf.Dyn64{
+			{Tag: int64(elf.DT_STRTAB), Val: 0x1000},
+			{Tag: int64(elf.DT_SYMTAB), Val: 0x1000},
+			{Tag: int64(elf.DT_GNU_HASH), Val: 0x1000 + 64 + 2*56 + 4*16},
+			{Tag: int64(elf.DT_NULL), Val: 0},
+		}, 4*16, hostileHash),
+	}
+
+	for name, blob := range samples {
+		t.Run(name, func(t *testing.T) {
+			p := filepath.Join(dir, name+".so")
+			if err := os.WriteFile(p, blob, 0644); err != nil {
+				t.Fatal(err)
+			}
+			// Must never panic on any malformed/truncated PT_DYNAMIC binary.
+			res, err := AnalyzeBinary(context.Background(), p, missingR2)
+			if err == nil && res != nil {
+				if len(res.Exports) > maxPTDynamicSymbols || len(res.Imports) > maxPTDynamicSymbols+maxPTDynamicNeededEntries {
+					t.Errorf("unbounded symbol recovery on malformed ELF %s: exp=%d imp=%d", name, len(res.Exports), len(res.Imports))
+				}
+				if len(res.Strings) > maxExtractedStrings {
+					t.Errorf("unbounded string recovery on malformed ELF %s: %d", name, len(res.Strings))
+				}
+			}
+		})
+	}
+}

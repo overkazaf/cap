@@ -5,6 +5,7 @@ import (
 	"context"
 	"debug/elf"
 	"debug/macho"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,12 +22,20 @@ import (
 )
 
 const (
-	defaultR2AnalyzeTimeout = 45 * time.Second
-	defaultR2CmdTimeout     = 20 * time.Second
-	maxPureGoSectionBytes   = 4 * 1024 * 1024 // 4 MiB per section
-	maxExtractedStrings     = 1500
-	maxExtractedFunctions   = 5000
-	minPrintableStringLen   = 4
+	defaultR2AnalyzeTimeout   = 45 * time.Second
+	defaultR2CmdTimeout       = 20 * time.Second
+	maxPureGoSectionBytes     = 4 * 1024 * 1024 // 4 MiB per section
+	maxExtractedStrings       = 1500
+	maxExtractedFunctions     = 5000
+	minPrintableStringLen     = 4
+	maxPTDynamicEntries       = 4096
+	maxPTDynamicSymbols       = 4096
+	maxPTDynamicStrtabBytes   = 2 * 1024 * 1024 // 2 MiB cap for DT_STRTAB
+	maxPTDynamicNeededEntries = 256
+	maxPTDynamicGnuBuckets    = 65536
+	maxPTLoadRecoveredStrings = 120
+	minPTLoadStringLen        = 6
+	maxPTLoadTotalScanBytes   = 8 * 1024 * 1024 // 8 MiB cap across PT_LOAD segments
 )
 
 var (
@@ -348,8 +357,12 @@ func RunR2Command(ctx context.Context, binaryPath, r2Cmd, r2Path string) (*R2Com
 }
 
 func resolveR2Binary(preferred string) string {
+	return resolveR2Path(preferred)
+}
+
+func resolveR2Path(preferred string) string {
 	preferred = strings.TrimSpace(preferred)
-	cands := buildBinaryCandidates(preferred, "r2", "radare2")
+	cands := buildR2Candidates(preferred)
 	for _, c := range cands {
 		if isExecutableFile(c) {
 			return c
@@ -1104,7 +1117,18 @@ func analyzeBinaryPureGoELF(binaryPath string, fileSize int64) (*BinaryAnalysis,
 		}
 	}
 
-	if dynSyms, err := ef.DynamicSymbols(); err == nil {
+	rawFile, openErr := os.Open(binaryPath)
+	if openErr == nil {
+		defer rawFile.Close()
+		if fileSize <= 0 {
+			if fi, statErr := rawFile.Stat(); statErr == nil {
+				fileSize = fi.Size()
+			}
+		}
+	}
+
+	dynSyms, dynErr := ef.DynamicSymbols()
+	if dynErr == nil {
 		processSymList(dynSyms, true)
 	}
 	if allSyms, err := ef.Symbols(); err == nil {
@@ -1138,6 +1162,49 @@ func analyzeBinaryPureGoELF(binaryPath string, fileSize int64) (*BinaryAnalysis,
 		}
 	}
 
+	// Section-tampered / stripped-shdr ELF fallback: recover dynamic symbols,
+	// DT_NEEDED libraries, and RELRO/PIE flags directly via PT_DYNAMIC + PT_LOAD.
+	needPTDynamic := dynErr != nil || len(dynSyms) == 0 || len(ef.Sections) == 0
+	if needPTDynamic && rawFile != nil && fileSize > 0 {
+		ptRec := parsePTDynamicRecovery(ef, rawFile, fileSize)
+		if ptRec.parsed {
+			if ptRec.isPie {
+				mit.PIE = true
+			}
+			if hasRELRO && ptRec.bindNow {
+				mit.RELRO = RELROFull
+			}
+		}
+		if len(ptRec.symbols) > 0 {
+			processSymList(ptRec.symbols, true)
+		}
+		existingLibs := make(map[string]bool)
+		for _, imp := range res.Imports {
+			if imp.Library != "" {
+				existingLibs[imp.Library] = true
+			}
+		}
+		addedNeeded := 0
+		for _, lib := range ptRec.neededLibs {
+			if lib == "" || impSeen[lib] || existingLibs[lib] {
+				continue
+			}
+			impSeen[lib] = true
+			existingLibs[lib] = true
+			res.Imports = append(res.Imports, BinarySymbol{
+				Name:    lib,
+				Type:    "NEEDED",
+				Library: lib,
+			})
+			addedNeeded++
+		}
+		if len(ptRec.symbols) > 0 || addedNeeded > 0 {
+			res.Warnings = append(res.Warnings, "ELF section headers missing/tampered; recovered dynamic symbols via PT_DYNAMIC")
+		} else if len(ef.Sections) == 0 && ptRec.parsed {
+			res.Warnings = append(res.Warnings, "ELF section headers missing/tampered; PT_DYNAMIC yielded no recoverable symbols")
+		}
+	}
+
 	res.Mitigations = mit
 
 	// Sort symbols stably for deterministic output
@@ -1152,9 +1219,13 @@ func analyzeBinaryPureGoELF(binaryPath string, fileSize int64) (*BinaryAnalysis,
 
 	// Strings from .rodata / .data / .rodata.str*
 	strSeen := make(map[string]bool)
+	hasRodataOrDynstr := false
 	for _, sec := range ef.Sections {
 		if sec == nil || sec.Size == 0 || sec.Type == elf.SHT_NOBITS {
 			continue
+		}
+		if sec.Name == ".rodata" || strings.HasPrefix(sec.Name, ".rodata.") || sec.Name == ".dynstr" {
+			hasRodataOrDynstr = true
 		}
 		if sec.Name != ".rodata" && sec.Name != ".data" && !strings.HasPrefix(sec.Name, ".rodata.") {
 			continue
@@ -1190,7 +1261,614 @@ func analyzeBinaryPureGoELF(binaryPath string, fileSize int64) (*BinaryAnalysis,
 		}
 	}
 
+	// When .rodata/.dynstr sections are absent (e.g. stripped/tampered shdr),
+	// recover bounded, prioritized printable strings directly from PT_LOAD segments.
+	if (!hasRodataOrDynstr || len(ef.Sections) == 0) && rawFile != nil && fileSize > 0 {
+		ptStrings := extractPTLoadPrioritizedStrings(ef.Progs, rawFile, fileSize, strSeen)
+		for _, s := range ptStrings {
+			if len(res.Strings) >= maxExtractedStrings {
+				break
+			}
+			res.Strings = append(res.Strings, s)
+		}
+	}
+
 	return res, nil
+}
+
+// --- Pure-Go PT_DYNAMIC + PT_LOAD Fallback (Section-Tampered ELF Recovery) --
+
+type elfLoadSeg struct {
+	vaddr  uint64
+	off    uint64
+	filesz uint64
+}
+
+type elfLoadMapper struct {
+	segs     []elfLoadSeg
+	fileSize uint64
+}
+
+func newELFLoadMapper(progs []*elf.Prog, fileSize uint64) elfLoadMapper {
+	segs := make([]elfLoadSeg, 0, len(progs))
+	for _, p := range progs {
+		if p == nil || p.Type != elf.PT_LOAD || p.Filesz == 0 {
+			continue
+		}
+		segs = append(segs, elfLoadSeg{
+			vaddr:  p.Vaddr,
+			off:    p.Off,
+			filesz: p.Filesz,
+		})
+	}
+	return elfLoadMapper{segs: segs, fileSize: fileSize}
+}
+
+func (m elfLoadMapper) vaddrToFileOffset(vaddr uint64) (uint64, bool) {
+	off, _, ok := m.vaddrSpanToFileOffset(vaddr)
+	return off, ok
+}
+
+func (m elfLoadMapper) vaddrSpanToFileOffset(vaddr uint64) (uint64, uint64, bool) {
+	for _, seg := range m.segs {
+		if seg.filesz == 0 || seg.off >= m.fileSize {
+			continue
+		}
+		maxFile := seg.filesz
+		if rem := m.fileSize - seg.off; maxFile > rem {
+			maxFile = rem
+		}
+		if vaddr >= seg.vaddr {
+			delta := vaddr - seg.vaddr
+			if delta < maxFile {
+				return seg.off + delta, maxFile - delta, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func readExactAt(r io.ReaderAt, fileSize, off, n uint64) ([]byte, bool) {
+	if r == nil || n == 0 || off >= fileSize || n > fileSize-off {
+		return nil, false
+	}
+	buf := make([]byte, n)
+	got, err := r.ReadAt(buf, int64(off))
+	if got < int(n) || (err != nil && !errors.Is(err, io.EOF)) {
+		return nil, false
+	}
+	return buf, true
+}
+
+func readUpToAt(r io.ReaderAt, fileSize, off, maxN uint64) []byte {
+	if r == nil || maxN == 0 || off >= fileSize {
+		return nil
+	}
+	n := maxN
+	if rem := fileSize - off; n > rem {
+		n = rem
+	}
+	if n == 0 {
+		return nil
+	}
+	buf := make([]byte, n)
+	got, err := r.ReadAt(buf, int64(off))
+	if got <= 0 || (err != nil && !errors.Is(err, io.EOF)) {
+		return nil
+	}
+	return buf[:got]
+}
+
+func readCStringASCII(strtab []byte, off uint64) string {
+	const maxSymNameLen = 512
+	if off >= uint64(len(strtab)) {
+		return ""
+	}
+	start := int(off)
+	limit := start + maxSymNameLen
+	if limit > len(strtab) {
+		limit = len(strtab)
+	}
+	end := start
+	for end < limit {
+		b := strtab[end]
+		if b == 0 {
+			break
+		}
+		if b < 0x20 || b > 0x7e {
+			return ""
+		}
+		end++
+	}
+	if end == start {
+		return ""
+	}
+	return string(strtab[start:end])
+}
+
+type ptDynamicRecovery struct {
+	parsed        bool
+	symbols       []elf.Symbol
+	neededLibs    []string
+	initArrayAddr uint64
+	initArraySz   uint64
+	bindNow       bool
+	isPie         bool
+}
+
+func parsePTDynamicRecovery(ef *elf.File, r io.ReaderAt, fileSize int64) ptDynamicRecovery {
+	var out ptDynamicRecovery
+	if ef == nil || r == nil || fileSize <= 0 {
+		return out
+	}
+	fSize := uint64(fileSize)
+	mapper := newELFLoadMapper(ef.Progs, fSize)
+
+	var dynProg *elf.Prog
+	for _, p := range ef.Progs {
+		if p != nil && p.Type == elf.PT_DYNAMIC && p.Filesz > 0 {
+			dynProg = p
+			break
+		}
+	}
+	if dynProg == nil || dynProg.Off >= fSize {
+		return out
+	}
+
+	is32 := ef.Class == elf.ELFCLASS32
+	bo := ef.ByteOrder
+	if bo == nil {
+		bo = binary.LittleEndian
+	}
+	dynEntSize := uint64(16)
+	if is32 {
+		dynEntSize = 8
+	}
+
+	dynMaxBytes := dynProg.Filesz
+	if rem := fSize - dynProg.Off; dynMaxBytes > rem {
+		dynMaxBytes = rem
+	}
+	if capBytes := uint64(maxPTDynamicEntries) * dynEntSize; dynMaxBytes > capBytes {
+		dynMaxBytes = capBytes
+	}
+	dynBuf := readUpToAt(r, fSize, dynProg.Off, dynMaxBytes)
+	if uint64(len(dynBuf)) < dynEntSize {
+		return out
+	}
+	out.parsed = true
+
+	var (
+		hasStrtab     bool
+		strtabAddr    uint64
+		strsz         uint64
+		hasSymtab     bool
+		symtabAddr    uint64
+		dtSyment      uint64
+		hasHash       bool
+		hashAddr      uint64
+		hasGnuHash    bool
+		gnuHashAddr   uint64
+		neededOffsets []uint64
+	)
+
+	for i := uint64(0); i+dynEntSize <= uint64(len(dynBuf)); i += dynEntSize {
+		var tag elf.DynTag
+		var val uint64
+		if is32 {
+			tag = elf.DynTag(int32(bo.Uint32(dynBuf[i : i+4])))
+			val = uint64(bo.Uint32(dynBuf[i+4 : i+8]))
+		} else {
+			tag = elf.DynTag(int64(bo.Uint64(dynBuf[i : i+8])))
+			val = bo.Uint64(dynBuf[i+8 : i+16])
+		}
+		if tag == elf.DT_NULL {
+			break
+		}
+		switch tag {
+		case elf.DT_STRTAB:
+			hasStrtab = true
+			strtabAddr = val
+		case elf.DT_STRSZ:
+			strsz = val
+		case elf.DT_SYMTAB:
+			hasSymtab = true
+			symtabAddr = val
+		case elf.DT_SYMENT:
+			dtSyment = val
+		case elf.DT_HASH:
+			hasHash = true
+			hashAddr = val
+		case elf.DT_GNU_HASH:
+			hasGnuHash = true
+			gnuHashAddr = val
+		case elf.DT_NEEDED:
+			if len(neededOffsets) < maxPTDynamicNeededEntries {
+				neededOffsets = append(neededOffsets, val)
+			}
+		case elf.DT_INIT_ARRAY:
+			out.initArrayAddr = val
+		case elf.DT_INIT_ARRAYSZ:
+			out.initArraySz = val
+		case elf.DT_BIND_NOW:
+			out.bindNow = true
+		case elf.DT_FLAGS:
+			if elf.DynFlag(val)&elf.DF_BIND_NOW != 0 {
+				out.bindNow = true
+			}
+		case elf.DT_FLAGS_1:
+			if val&elfDF1Now != 0 {
+				out.bindNow = true
+			}
+			if val&elfDF1Pie != 0 {
+				out.isPie = true
+			}
+		}
+	}
+
+	if !hasStrtab {
+		return out
+	}
+	strOff, strAvail, ok := mapper.vaddrSpanToFileOffset(strtabAddr)
+	if !ok || strAvail == 0 {
+		return out
+	}
+	strReadLen := strAvail
+	if strsz > 0 && strsz < strReadLen {
+		strReadLen = strsz
+	}
+	if strReadLen > maxPTDynamicStrtabBytes {
+		strReadLen = maxPTDynamicStrtabBytes
+	}
+	strtab := readUpToAt(r, fSize, strOff, strReadLen)
+	if len(strtab) == 0 {
+		return out
+	}
+
+	// Resolve DT_NEEDED shared library names.
+	neededSeen := make(map[string]bool, len(neededOffsets))
+	for _, off := range neededOffsets {
+		lib := readCStringASCII(strtab, off)
+		if lib != "" && !neededSeen[lib] {
+			neededSeen[lib] = true
+			out.neededLibs = append(out.neededLibs, lib)
+		}
+	}
+
+	if !hasSymtab {
+		return out
+	}
+	symOff, symAvail, ok := mapper.vaddrSpanToFileOffset(symtabAddr)
+	if !ok {
+		return out
+	}
+	minEnt := uint64(24)
+	if is32 {
+		minEnt = 16
+	}
+	entSize := minEnt
+	if dtSyment >= minEnt && dtSyment <= 64 {
+		entSize = dtSyment
+	}
+	maxPossible := symAvail / entSize
+	if maxPossible == 0 {
+		return out
+	}
+
+	// Determine symbol table length safely: DT_HASH -> DT_GNU_HASH -> bounded fallback.
+	var symCount uint64
+	if hasHash {
+		if hOff, hAvail, hOK := mapper.vaddrSpanToFileOffset(hashAddr); hOK && hAvail >= 8 {
+			if hdr, rdOK := readExactAt(r, fSize, hOff, 8); rdOK {
+				nchain := uint64(bo.Uint32(hdr[4:8]))
+				if nchain > 0 {
+					symCount = nchain
+					if symCount > maxPTDynamicSymbols {
+						symCount = maxPTDynamicSymbols
+					}
+				}
+			}
+		}
+	}
+	if symCount == 0 && hasGnuHash {
+		symCount = parseGnuHashSymCount(r, fSize, mapper, gnuHashAddr, is32, bo)
+	}
+	if symCount == 0 {
+		maxBytes := symAvail
+		if strOff > symOff && strOff-symOff < maxBytes {
+			maxBytes = strOff - symOff
+		}
+		symCount = maxBytes / entSize
+	}
+	if symCount > maxPossible {
+		symCount = maxPossible
+	}
+	if symCount > maxPTDynamicSymbols {
+		symCount = maxPTDynamicSymbols
+	}
+	if symCount <= 1 {
+		return out
+	}
+
+	symBuf := readUpToAt(r, fSize, symOff, symCount*entSize)
+	actualCount := uint64(len(symBuf)) / entSize
+	if actualCount <= 1 {
+		return out
+	}
+
+	out.symbols = make([]elf.Symbol, 0, actualCount-1)
+	for i := uint64(1); i < actualCount; i++ {
+		base := i * entSize
+		var (
+			stName  uint32
+			stVal   uint64
+			stSize  uint64
+			stInfo  byte
+			stOther byte
+			stShndx elf.SectionIndex
+		)
+		if is32 {
+			stName = bo.Uint32(symBuf[base : base+4])
+			stVal = uint64(bo.Uint32(symBuf[base+4 : base+8]))
+			stSize = uint64(bo.Uint32(symBuf[base+8 : base+12]))
+			stInfo = symBuf[base+12]
+			stOther = symBuf[base+13]
+			stShndx = elf.SectionIndex(bo.Uint16(symBuf[base+14 : base+16]))
+		} else {
+			stName = bo.Uint32(symBuf[base : base+4])
+			stInfo = symBuf[base+4]
+			stOther = symBuf[base+5]
+			stShndx = elf.SectionIndex(bo.Uint16(symBuf[base+6 : base+8]))
+			stVal = bo.Uint64(symBuf[base+8 : base+16])
+			stSize = bo.Uint64(symBuf[base+16 : base+24])
+		}
+		name := readCStringASCII(strtab, uint64(stName))
+		if name == "" {
+			continue
+		}
+		sBind := elf.ST_BIND(stInfo)
+		sType := elf.ST_TYPE(stInfo)
+		if stShndx != elf.SHN_UNDEF {
+			if sBind != elf.STB_GLOBAL && sBind != elf.STB_WEAK {
+				continue
+			}
+			if sType == elf.STT_SECTION || sType == elf.STT_FILE {
+				continue
+			}
+		}
+		out.symbols = append(out.symbols, elf.Symbol{
+			Name:    name,
+			Info:    stInfo,
+			Other:   stOther,
+			Section: stShndx,
+			Value:   stVal,
+			Size:    stSize,
+		})
+	}
+
+	return out
+}
+
+func parseGnuHashSymCount(r io.ReaderAt, fileSize uint64, mapper elfLoadMapper, gnuHashAddr uint64, is32 bool, bo binary.ByteOrder) uint64 {
+	ghOff, ghAvail, ok := mapper.vaddrSpanToFileOffset(gnuHashAddr)
+	if !ok || ghAvail < 16 {
+		return 0
+	}
+	hdr, ok := readExactAt(r, fileSize, ghOff, 16)
+	if !ok {
+		return 0
+	}
+	nbuckets := uint64(bo.Uint32(hdr[0:4]))
+	symoffset := uint64(bo.Uint32(hdr[4:8]))
+	bloomSize := uint64(bo.Uint32(hdr[8:12]))
+	if nbuckets == 0 || nbuckets > maxPTDynamicGnuBuckets || bloomSize > maxPTDynamicGnuBuckets {
+		return 0
+	}
+	wordSize := uint64(8)
+	if is32 {
+		wordSize = 4
+	}
+	bloomBytes := bloomSize * wordSize
+	bucketsRel := uint64(16) + bloomBytes
+	bucketsBytes := nbuckets * 4
+	if bucketsRel > ghAvail || bucketsBytes > ghAvail-bucketsRel {
+		return 0
+	}
+	bucketsBuf, ok := readExactAt(r, fileSize, ghOff+bucketsRel, bucketsBytes)
+	if !ok {
+		return 0
+	}
+	var maxSym uint64
+	for i := uint64(0); i < nbuckets; i++ {
+		v := uint64(bo.Uint32(bucketsBuf[i*4 : i*4+4]))
+		if v > maxSym {
+			maxSym = v
+		}
+	}
+	if maxSym == 0 {
+		if symoffset > maxPTDynamicSymbols {
+			return maxPTDynamicSymbols
+		}
+		return symoffset
+	}
+	if maxSym < symoffset {
+		return 0
+	}
+	if maxSym >= maxPTDynamicSymbols {
+		return maxPTDynamicSymbols
+	}
+
+	chainsRel := bucketsRel + bucketsBytes
+	chainIdx := maxSym - symoffset
+	startChainRel := chainIdx * 4
+	if chainsRel > ghAvail || startChainRel >= ghAvail-chainsRel {
+		return 0
+	}
+	maxChainWords := maxPTDynamicSymbols - maxSym
+	availChainBytes := ghAvail - chainsRel - startChainRel
+	readBytes := maxChainWords * 4
+	if readBytes > availChainBytes {
+		readBytes = availChainBytes
+	}
+	chainBuf := readUpToAt(r, fileSize, ghOff+chainsRel+startChainRel, readBytes)
+	idx := maxSym
+	for pos := uint64(0); pos+4 <= uint64(len(chainBuf)) && idx < maxPTDynamicSymbols; pos += 4 {
+		w := bo.Uint32(chainBuf[pos : pos+4])
+		if (w & 1) != 0 {
+			if idx+1 > maxPTDynamicSymbols {
+				return maxPTDynamicSymbols
+			}
+			return idx + 1
+		}
+		idx++
+	}
+	if idx > maxPTDynamicSymbols {
+		return maxPTDynamicSymbols
+	}
+	return idx
+}
+
+type scoredPTString struct {
+	value string
+	vaddr uint64
+	score int
+}
+
+func scorePTLoadString(s string) int {
+	low := strings.ToLower(s)
+	score := 0
+	if strings.Contains(s, "Java_") || strings.Contains(s, "JNI_OnLoad") {
+		score += 100
+	}
+	if strings.Contains(low, "https://") || strings.Contains(low, "http://") {
+		score += 80
+	}
+	for _, kw := range []string{"sign", "aes", "rsa", "hmac", "mtop", ".so"} {
+		if strings.Contains(low, kw) {
+			score += 40
+		}
+	}
+	if strings.Contains(low, "sg") {
+		score += 20
+	}
+	return score
+}
+
+func hasEnoughAlnum(s string, minAlnum int) bool {
+	cnt := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			cnt++
+			if cnt >= minAlnum {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func extractPTLoadPrioritizedStrings(progs []*elf.Prog, r io.ReaderAt, fileSize int64, alreadySeen map[string]bool) []BinaryString {
+	if r == nil || fileSize <= 0 {
+		return nil
+	}
+	fSize := uint64(fileSize)
+	seen := make(map[string]bool, len(alreadySeen))
+	for k := range alreadySeen {
+		seen[k] = true
+	}
+
+	var priorityCands []scoredPTString
+	var plainCands []scoredPTString
+	var totalScanned uint64
+
+	for _, p := range progs {
+		if p == nil || p.Type != elf.PT_LOAD || p.Filesz == 0 || p.Off >= fSize {
+			continue
+		}
+		if totalScanned >= maxPTLoadTotalScanBytes {
+			break
+		}
+		segBytes := p.Filesz
+		if rem := fSize - p.Off; segBytes > rem {
+			segBytes = rem
+		}
+		if segBytes > maxPureGoSectionBytes {
+			segBytes = maxPureGoSectionBytes
+		}
+		if budget := maxPTLoadTotalScanBytes - totalScanned; segBytes > budget {
+			segBytes = budget
+		}
+		data := readUpToAt(r, fSize, p.Off, segBytes)
+		if len(data) == 0 {
+			continue
+		}
+		totalScanned += uint64(len(data))
+
+		for _, run := range extractASCIIPrintable(data, minPTLoadStringLen) {
+			val := run.value
+			if len(val) > 256 {
+				val = val[:256]
+			}
+			if seen[val] {
+				continue
+			}
+			sc := scorePTLoadString(val)
+			if sc == 0 && !hasEnoughAlnum(val, 3) {
+				continue
+			}
+			seen[val] = true
+			cand := scoredPTString{
+				value: val,
+				vaddr: p.Vaddr + uint64(run.offset),
+				score: sc,
+			}
+			if sc > 0 {
+				if len(priorityCands) < 1024 {
+					priorityCands = append(priorityCands, cand)
+				}
+			} else if len(plainCands) < maxPTLoadRecoveredStrings {
+				plainCands = append(plainCands, cand)
+			}
+		}
+	}
+
+	sort.SliceStable(priorityCands, func(i, j int) bool {
+		if priorityCands[i].score != priorityCands[j].score {
+			return priorityCands[i].score > priorityCands[j].score
+		}
+		return priorityCands[i].vaddr < priorityCands[j].vaddr
+	})
+
+	combined := make([]scoredPTString, 0, maxPTLoadRecoveredStrings)
+	for _, c := range priorityCands {
+		if len(combined) >= maxPTLoadRecoveredStrings {
+			break
+		}
+		combined = append(combined, c)
+	}
+	for _, c := range plainCands {
+		if len(combined) >= maxPTLoadRecoveredStrings {
+			break
+		}
+		combined = append(combined, c)
+	}
+
+	out := make([]BinaryString, 0, len(combined))
+	for _, c := range combined {
+		if alreadySeen != nil {
+			alreadySeen[c.value] = true
+		}
+		out = append(out, BinaryString{
+			Value:   c.value,
+			Addr:    fmt.Sprintf("0x%x", c.vaddr),
+			Offset:  c.vaddr,
+			Section: "PT_LOAD",
+			Length:  len(c.value),
+			Type:    "ascii",
+		})
+	}
+	return out
 }
 
 func analyzeBinaryPureGoMachO(binaryPath string, fileSize int64) (*BinaryAnalysis, error) {
@@ -1327,12 +2005,35 @@ func inspectFunctionPureGoELF(binaryPath, target string) (*FunctionDetail, error
 		}
 	}
 
+	var rawFile *os.File
+	var rawSize int64
+	if f, openErr := os.Open(binaryPath); openErr == nil {
+		defer f.Close()
+		rawFile = f
+		if fi, statErr := f.Stat(); statErr == nil {
+			rawSize = fi.Size()
+		}
+	}
+	recoveredViaPTDyn := false
+	if matched == nil && rawFile != nil && rawSize > 0 {
+		ptRec := parsePTDynamicRecovery(ef, rawFile, rawSize)
+		if len(ptRec.symbols) > 0 {
+			search(ptRec.symbols)
+			if matched != nil {
+				recoveredViaPTDyn = true
+			}
+		}
+	}
+
 	detail := &FunctionDetail{
 		Name:      target,
 		Engine:    EnginePureGoELF,
 		XRefsTo:   []BinaryXRef{},
 		XRefsFrom: []BinaryXRef{},
 		Warnings:  []string{"radare2 (r2) not found; install radare2 for full disassembly, pseudo-C (pdg/pdc), and xrefs"},
+	}
+	if recoveredViaPTDyn {
+		detail.Warnings = append(detail.Warnings, "ELF section headers missing/tampered; recovered dynamic symbols via PT_DYNAMIC")
 	}
 
 	if matched != nil {
@@ -1358,6 +2059,21 @@ func inspectFunctionPureGoELF(binaryPath, target string) (*FunctionDetail, error
 						detail.Disasm = fmt.Sprintf("; raw bytes @ 0x%x (%d bytes, install r2 to disassemble)\n%s",
 							matched.Value, len(rawBytes), hex.Dump(rawBytes))
 					}
+				}
+			}
+		} else if rawFile != nil && rawSize > 0 && matched.Value > 0 {
+			mapper := newELFLoadMapper(ef.Progs, uint64(rawSize))
+			if fileOff, avail, ok := mapper.vaddrSpanToFileOffset(matched.Value); ok && avail > 0 {
+				readLen := matched.Size
+				if readLen == 0 || readLen > 128 {
+					readLen = 64
+				}
+				if readLen > avail {
+					readLen = avail
+				}
+				if rawBytes := readUpToAt(rawFile, uint64(rawSize), fileOff, readLen); len(rawBytes) > 0 {
+					detail.Disasm = fmt.Sprintf("; raw bytes @ 0x%x (%d bytes, install r2 to disassemble)\n%s",
+						matched.Value, len(rawBytes), hex.Dump(rawBytes))
 				}
 			}
 		}

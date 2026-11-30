@@ -302,9 +302,13 @@ export function applyAgentEvent(ev) {
         } else {
           nextSteps.push(normStep)
         }
+        const sumPrompt = nextSteps.reduce((acc, s) => acc + (Number(s?.prompt_tokens) || 0), 0)
+        const sumCompletion = nextSteps.reduce((acc, s) => acc + (Number(s?.completion_tokens) || 0), 0)
         return {
           ...base,
           steps: nextSteps,
+          total_prompt_tokens: Math.max(Number(base.total_prompt_tokens) || 0, sumPrompt),
+          total_completion_tokens: Math.max(Number(base.total_completion_tokens) || 0, sumCompletion),
           updated_at: ev.timestamp || base.updated_at,
         }
       })

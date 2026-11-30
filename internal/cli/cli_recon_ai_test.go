@@ -439,3 +439,113 @@ func TestCLIAISubcommands(t *testing.T) {
 		t.Fatalf("cap ai profiles --delete failed: err=%v out=%s", err, out)
 	}
 }
+
+func TestCLIAIUsageSubcommand(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+
+	// 1. Empty state JSON & text.
+	out, err := execCLI(t, "", "ai", "usage", "--json")
+	if err != nil {
+		t.Fatalf("cap ai usage --json (empty): %v\n%s", err, out)
+	}
+	var emptySum ai.UsageSummary
+	if err := json.Unmarshal([]byte(out), &emptySum); err != nil || emptySum.TotalCalls != 0 || emptySum.TotalTokens != 0 {
+		t.Fatalf("unexpected empty usage summary: err=%v sum=%+v", err, emptySum)
+	}
+	if textOut, err := execCLI(t, "", "ai", "usage"); err != nil || !strings.Contains(textOut, "No AI token usage recorded yet") {
+		t.Fatalf("cap ai usage empty text failed: err=%v out=%s", err, textOut)
+	}
+
+	// 2. Seed records across models & cases via Manager in the isolated HOME.
+	mgr, err := ai.NewManager(filepath.Join(homeDir, ".cap"))
+	if err != nil {
+		t.Fatalf("ai.NewManager: %v", err)
+	}
+	if err := mgr.Usage().Record(ai.UsageRecord{
+		Kind:             ai.UsageKindAgent,
+		Model:            "deepseek-reasoner",
+		CaseID:           "case-cli-1",
+		Scope:            "agent",
+		Label:            "step #1 · apk_inspect",
+		PromptTokens:     400,
+		CompletionTokens: 120,
+		LatencyMs:        850,
+		Success:          true,
+	}); err != nil {
+		t.Fatalf("Record 1: %v", err)
+	}
+	if err := mgr.Usage().Record(ai.UsageRecord{
+		Kind:             ai.UsageKindDiagnose,
+		Model:            "gpt-4.1",
+		CaseID:           "case-cli-2",
+		Scope:            ai.ScopeQiling,
+		Label:            "emulate.py",
+		PromptTokens:     150,
+		CompletionTokens: 50,
+		LatencyMs:        310,
+		Success:          true,
+	}); err != nil {
+		t.Fatalf("Record 2: %v", err)
+	}
+
+	// 3. Global JSON + human-readable table + --limit.
+	out, err = execCLI(t, "", "ai", "usage", "--limit", "1", "--json")
+	if err != nil {
+		t.Fatalf("cap ai usage --limit 1 --json: %v\n%s", err, out)
+	}
+	var sum ai.UsageSummary
+	if err := json.Unmarshal([]byte(out), &sum); err != nil {
+		t.Fatalf("unmarshal usage summary: %v\n%s", err, out)
+	}
+	if sum.TotalCalls != 2 || sum.TotalTokens != 720 || len(sum.ByModel) != 2 || len(sum.Recent) != 1 {
+		t.Fatalf("unexpected usage summary: %+v", sum)
+	}
+
+	textOut, err := execCLI(t, "", "ai", "usage", "--limit", "10")
+	if err != nil {
+		t.Fatalf("cap ai usage text: %v\n%s", err, textOut)
+	}
+	for _, want := range []string{"Total Tokens:", "Today:", "Input / Output:", "By Model:", "deepseek-reasoner", "gpt-4.1", "Recent Calls"} {
+		if !strings.Contains(textOut, want) {
+			t.Errorf("cap ai usage text missing %q:\n%s", want, textOut)
+		}
+	}
+
+	// 4. Case filtering (--case) and case-scoped --clear.
+	out, err = execCLI(t, "", "ai", "usage", "--case", "case-cli-1", "--json")
+	if err != nil {
+		t.Fatalf("cap ai usage --case --json: %v\n%s", err, out)
+	}
+	var caseSum ai.UsageSummary
+	if err := json.Unmarshal([]byte(out), &caseSum); err != nil || caseSum.TotalCalls != 1 || caseSum.TotalTokens != 520 {
+		t.Fatalf("unexpected case usage summary: err=%v sum=%+v", err, caseSum)
+	}
+
+	if out, err = execCLI(t, "", "ai", "usage", "--case", "case-cli-1", "--clear", "--json"); err != nil || !strings.Contains(out, `"cleared": true`) {
+		t.Fatalf("cap ai usage --case --clear --json failed: err=%v out=%s", err, out)
+	}
+
+	// Only case-cli-2 should remain.
+	out, err = execCLI(t, "", "ai", "usage", "--json")
+	if err != nil {
+		t.Fatalf("cap ai usage after case clear: %v\n%s", err, out)
+	}
+	var remSum ai.UsageSummary
+	if err := json.Unmarshal([]byte(out), &remSum); err != nil || remSum.TotalCalls != 1 || remSum.TotalTokens != 200 {
+		t.Fatalf("unexpected remaining usage after case clear: err=%v sum=%+v", err, remSum)
+	}
+
+	// 5. Global --clear removes all remaining records.
+	if out, err = execCLI(t, "", "ai", "usage", "--clear"); err != nil || !strings.Contains(out, "Cleared all AI usage history") {
+		t.Fatalf("cap ai usage --clear failed: err=%v out=%s", err, out)
+	}
+	out, err = execCLI(t, "", "ai", "usage", "--json")
+	if err != nil {
+		t.Fatalf("cap ai usage after global clear: %v\n%s", err, out)
+	}
+	var finalSum ai.UsageSummary
+	if err := json.Unmarshal([]byte(out), &finalSum); err != nil || finalSum.TotalCalls != 0 || finalSum.TotalTokens != 0 {
+		t.Fatalf("expected 0 usage after global clear: err=%v sum=%+v", err, finalSum)
+	}
+}

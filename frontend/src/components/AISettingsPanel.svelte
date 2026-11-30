@@ -3,6 +3,7 @@
   import '../lib/locales/ai.js'
   import { t, translate } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
+  import { formatCount, formatDuration, formatTime } from '../lib/format.js'
   import {
     aiConfig,
     activeAIProfile,
@@ -33,6 +34,12 @@
   let deletingId = ''
   let activatingId = ''
   let updatingGuardrails = false
+
+  // Persistent Token Usage & History state
+  let usageSummary = null
+  let loadingUsage = false
+  let clearingUsage = false
+  let confirmClearUsage = false
 
   let headerSeq = 0
   let headerRows = []
@@ -92,6 +99,9 @@
   $: activePreset = findPresetForForm(form.provider, form.base_url, selectedPresetId)
   $: suggestedModels = Array.isArray(activePreset?.suggested_models) ? activePreset.suggested_models : []
   $: hasRedactedHeader = headerRows.some((r) => String(r.value || '').includes('[REDACTED]'))
+  $: usageByModel = Array.isArray(usageSummary?.by_model) ? usageSummary.by_model : []
+  $: usageRecent = Array.isArray(usageSummary?.recent) ? usageSummary.recent : []
+  $: maxModelTokens = usageByModel.reduce((m, item) => Math.max(m, Number(item?.total_tokens) || 0), 0)
 
   function loadProfileIntoEditor(profile) {
     if (!profile) return
@@ -260,6 +270,7 @@
       } else {
         toast.error(translate('ai.settings.toast.testFailed', { error: testResult.error || 'Unknown error' }))
       }
+      refreshUsageSummary()
     } catch (e) {
       if (!destroyed) {
         const errMsg = e?.message || String(e)
@@ -346,16 +357,95 @@
     }
   }
 
+  async function refreshUsageSummary() {
+    const app = api()
+    if (!app?.GetAIUsageSummary) return
+    loadingUsage = true
+    try {
+      const res = await app.GetAIUsageSummary('', 50)
+      if (!destroyed && res && typeof res === 'object') {
+        usageSummary = res
+      }
+    } catch (_) {
+      // Keep previous snapshot on transient RPC errors
+    } finally {
+      if (!destroyed) loadingUsage = false
+    }
+  }
+
+  async function clearUsageHistory() {
+    const app = api()
+    if (!app?.ClearAIUsageHistory) {
+      toast.error(translate('ai.settings.toast.backendUnavailable'))
+      return
+    }
+    clearingUsage = true
+    try {
+      await app.ClearAIUsageHistory('')
+      if (destroyed) return
+      confirmClearUsage = false
+      await refreshUsageSummary()
+      if (!destroyed) {
+        toast.success(translate('ai.settings.toast.usageCleared'))
+      }
+    } catch (e) {
+      if (!destroyed) {
+        toast.error(translate('ai.settings.toast.usageClearFailed', { error: e?.message || e }))
+      }
+    } finally {
+      if (!destroyed) clearingUsage = false
+    }
+  }
+
+  function usageKindLabel(kind, tr = translate) {
+    const norm = String(kind || '').toLowerCase()
+    const key = `ai.settings.usage.kinds.${norm}`
+    const val = tr(key)
+    return val === key ? (norm || '—') : val
+  }
+
+  function usageKindVariant(kind, success = true) {
+    if (!success) return 'danger'
+    switch (String(kind || '').toLowerCase()) {
+      case 'agent':
+        return 'accent'
+      case 'diagnose':
+        return 'purple'
+      case 'auto_heal':
+        return 'warning'
+      case 'test':
+      default:
+        return 'neutral'
+    }
+  }
+
+  function formatExactNumber(n) {
+    const num = Number(n) || 0
+    return num.toLocaleString()
+  }
+
+  function usageBarPercent(tokens, maxTokens) {
+    const val = Number(tokens) || 0
+    const max = Number(maxTokens) || 0
+    if (val <= 0 || max <= 0) return 0
+    return Math.max(4, Math.min(100, Math.round((val / max) * 100)))
+  }
+
   async function loadInitialData() {
     const app = api()
     loadingPresets = true
+    loadingUsage = true
     try {
-      const [cfg, presetList] = await Promise.all([
+      const [cfg, presetList, usageRes] = await Promise.all([
         refreshAIConfig(),
         app?.ListAIProviderPresets?.().catch(() => []) ?? [],
+        app?.GetAIUsageSummary?.('', 50).catch(() => null) ?? null,
       ])
       if (destroyed) return
       presets = Array.isArray(presetList) ? presetList : []
+      if (usageRes && typeof usageRes === 'object') {
+        usageSummary = usageRes
+      }
       // If user has an active profile and editor isn't open yet, keep list clean;
       // if no profiles exist yet, leave quick presets front-and-center.
       if (cfg && cfg.profiles.length > 0 && editorOpen && form.id) {
@@ -363,7 +453,10 @@
         if (latest) loadProfileIntoEditor(latest)
       }
     } finally {
-      if (!destroyed) loadingPresets = false
+      if (!destroyed) {
+        loadingPresets = false
+        loadingUsage = false
+      }
     }
   }
 
@@ -933,6 +1026,211 @@
         <Icon name="alert-triangle" size={13} />
         <span>{$t('ai.settings.guardrails.redactWarning')}</span>
       </div>
+    {/if}
+  </div>
+
+  <!-- Token Usage & History Card -->
+  <div class="pref-card cap-card usage-card">
+    <div class="pref-card-head">
+      <div>
+        <div class="pref-title">
+          <Icon name="activity" size={14} />
+          <span>{$t('ai.settings.usage.title')}</span>
+        </div>
+        <div class="pref-desc">{$t('ai.settings.usage.desc')}</div>
+      </div>
+      <div class="head-actions">
+        <Button
+          variant="secondary"
+          size="xs"
+          icon="refresh"
+          loading={loadingUsage}
+          on:click={refreshUsageSummary}
+        >
+          {$t('ai.settings.usage.refreshBtn')}
+        </Button>
+        {#if (usageSummary?.total_calls || 0) > 0}
+          {#if confirmClearUsage}
+            <Button
+              variant="danger"
+              size="xs"
+              icon="trash"
+              loading={clearingUsage}
+              on:click={clearUsageHistory}
+            >
+              {$t('ai.settings.usage.confirmClear')}
+            </Button>
+            <Button
+              variant="ghost"
+              size="xs"
+              disabled={clearingUsage}
+              on:click={() => (confirmClearUsage = false)}
+            >
+              {$t('ai.settings.usage.cancelClear')}
+            </Button>
+          {:else}
+            <Button
+              variant="ghost"
+              size="xs"
+              icon="trash"
+              on:click={() => (confirmClearUsage = true)}
+            >
+              {$t('ai.settings.usage.clearBtn')}
+            </Button>
+          {/if}
+        {/if}
+      </div>
+    </div>
+
+    <!-- 4 Compact KPI Cards -->
+    <div class="usage-kpi-grid">
+      <div class="usage-kpi-card accent" title={formatExactNumber(usageSummary?.total_tokens)}>
+        <span class="usage-kpi-label">{$t('ai.settings.usage.kpiTotalTokens')}</span>
+        <span class="usage-kpi-value mono tabular-nums">{formatCount(usageSummary?.total_tokens || 0)}</span>
+        <span class="usage-kpi-sub mono tabular-nums">{formatExactNumber(usageSummary?.total_tokens || 0)} tok</span>
+      </div>
+
+      <div class="usage-kpi-card" title={formatExactNumber(usageSummary?.today_tokens)}>
+        <span class="usage-kpi-label">{$t('ai.settings.usage.kpiToday')}</span>
+        <span class="usage-kpi-value mono tabular-nums">{formatCount(usageSummary?.today_tokens || 0)}</span>
+        <span class="usage-kpi-sub tabular-nums">
+          {$t('ai.settings.usage.callsCount', { count: usageSummary?.today_calls || 0 })}
+        </span>
+      </div>
+
+      <div
+        class="usage-kpi-card"
+        title={`${formatExactNumber(usageSummary?.total_prompt_tokens)} / ${formatExactNumber(usageSummary?.total_completion_tokens)}`}
+      >
+        <span class="usage-kpi-label">{$t('ai.settings.usage.kpiInputOutput')}</span>
+        <span class="usage-kpi-value mono tabular-nums">
+          {formatCount(usageSummary?.total_prompt_tokens || 0)}
+          <span class="kpi-slash">/</span>
+          {formatCount(usageSummary?.total_completion_tokens || 0)}
+        </span>
+        <span class="usage-kpi-sub">
+          {$t('ai.settings.usage.inputLabel')} / {$t('ai.settings.usage.outputLabel')}
+        </span>
+      </div>
+
+      <div class="usage-kpi-card">
+        <span class="usage-kpi-label">{$t('ai.settings.usage.kpiTotalCalls')}</span>
+        <span class="usage-kpi-value mono tabular-nums">{formatCount(usageSummary?.total_calls || 0)}</span>
+        <span class="usage-kpi-sub tabular-nums">
+          {$t('ai.settings.usage.modelsCount', { count: usageByModel.length })}
+        </span>
+      </div>
+    </div>
+
+    {#if (usageSummary?.total_calls || 0) === 0}
+      <div class="empty-profiles">
+        <div class="empty-icon">
+          <Icon name="activity" size={18} />
+        </div>
+        <div class="empty-copy">
+          <div class="empty-title">{$t('ai.settings.usage.emptyTitle')}</div>
+          <div class="empty-desc">{$t('ai.settings.usage.emptyDesc')}</div>
+        </div>
+      </div>
+    {:else}
+      <!-- Compact By Model Breakdown -->
+      {#if usageByModel.length > 0}
+        <div class="usage-sub-section">
+          <div class="usage-sub-head">
+            <span class="pref-title-sm">
+              <Icon name="cpu" size={12} />
+              <span>{$t('ai.settings.usage.byModelTitle')}</span>
+            </span>
+          </div>
+          <div class="model-usage-list">
+            {#each usageByModel as item (item.key)}
+              <div class="model-usage-row">
+                <div class="model-usage-top">
+                  <div class="model-usage-left">
+                    <span class="model-usage-name mono truncate" title={item.key}>{item.key}</span>
+                    <Badge variant="neutral" size="xs" mono>
+                      {$t('ai.settings.usage.callsCount', { count: item.calls })}
+                    </Badge>
+                  </div>
+                  <div class="model-usage-stats mono tabular-nums">
+                    <span class="muted-stat">
+                      {formatCount(item.prompt_tokens)} / {formatCount(item.completion_tokens)}
+                    </span>
+                    <span class="total-stat" title={formatExactNumber(item.total_tokens)}>
+                      {formatCount(item.total_tokens)}
+                    </span>
+                  </div>
+                </div>
+                <div class="model-bar-track">
+                  <div
+                    class="model-bar-fill"
+                    style="width: {usageBarPercent(item.total_tokens, maxModelTokens)}%"
+                  ></div>
+                </div>
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
+      <!-- Scrollable Recent Calls Table -->
+      {#if usageRecent.length > 0}
+        <div class="usage-sub-section">
+          <div class="usage-sub-head">
+            <span class="pref-title-sm">
+              <Icon name="clock" size={12} />
+              <span>{$t('ai.settings.usage.recentTitle')}</span>
+            </span>
+            <Badge variant="neutral" size="xs" mono>
+              {$t('ai.settings.usage.recentCount', { count: usageRecent.length })}
+            </Badge>
+          </div>
+          <div class="usage-table-wrap">
+            <table class="usage-table">
+              <thead>
+                <tr>
+                  <th>{$t('ai.settings.usage.colTime')}</th>
+                  <th>{$t('ai.settings.usage.colType')}</th>
+                  <th>{$t('ai.settings.usage.colModel')}</th>
+                  <th>{$t('ai.settings.usage.colScope')}</th>
+                  <th class="num">{$t('ai.settings.usage.colInOut')}</th>
+                  <th class="num">{$t('ai.settings.usage.colTotal')}</th>
+                  <th class="num">{$t('ai.settings.usage.colLatency')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each usageRecent as rec (rec.id)}
+                  {@const scopeText = rec.case_id || rec.scope || rec.label || '—'}
+                  <tr>
+                    <td class="mono tabular-nums cell-time" title={rec.timestamp}>{formatTime(rec.timestamp)}</td>
+                    <td>
+                      <Badge variant={usageKindVariant(rec.kind, rec.success)} size="xs">
+                        {usageKindLabel(rec.kind, $t)}
+                      </Badge>
+                    </td>
+                    <td class="mono cell-model truncate" title={rec.model || '—'}>{rec.model || '—'}</td>
+                    <td
+                      class="mono cell-scope truncate"
+                      title={rec.label && rec.label !== scopeText ? `${scopeText} · ${rec.label}` : scopeText}
+                    >
+                      {scopeText}
+                    </td>
+                    <td class="mono tabular-nums num cell-inout">
+                      {formatCount(rec.prompt_tokens)} / {formatCount(rec.completion_tokens)}
+                    </td>
+                    <td class="mono tabular-nums num cell-total" title={formatExactNumber(rec.total_tokens)}>
+                      {formatCount(rec.total_tokens)}
+                    </td>
+                    <td class="mono tabular-nums num cell-latency">
+                      {formatDuration(rec.latency_ms)}
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      {/if}
     {/if}
   </div>
 </div>
@@ -1533,10 +1831,223 @@
     cursor: not-allowed;
   }
 
+  /* Token Usage & History Dashboard */
+  .usage-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .usage-kpi-card {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    min-width: 0;
+  }
+
+  .usage-kpi-card.accent {
+    border-color: var(--accent-border);
+    background: color-mix(in srgb, var(--accent) 7%, var(--bg-input));
+  }
+
+  .usage-kpi-label {
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .usage-kpi-value {
+    font-size: var(--text-md);
+    font-weight: 700;
+    color: var(--text-primary);
+    line-height: 1.25;
+  }
+
+  .usage-kpi-card.accent .usage-kpi-value {
+    color: var(--accent);
+  }
+
+  .kpi-slash {
+    color: var(--text-faint);
+    font-weight: 400;
+    margin: 0 2px;
+  }
+
+  .usage-kpi-sub {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .usage-sub-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .usage-sub-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .model-usage-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .model-usage-row {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .model-usage-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .model-usage-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .model-usage-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+    min-width: 0;
+  }
+
+  .model-usage-stats {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .muted-stat {
+    color: var(--text-muted);
+  }
+
+  .total-stat {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .model-bar-track {
+    height: 4px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    overflow: hidden;
+  }
+
+  .model-bar-fill {
+    height: 100%;
+    border-radius: var(--radius-full);
+    background: linear-gradient(90deg, var(--accent), var(--status-info));
+    transition: width var(--transition-base);
+  }
+
+  .usage-table-wrap {
+    max-height: 280px;
+    overflow: auto;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+  }
+
+  .usage-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 11px;
+  }
+
+  .usage-table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    text-align: left;
+    padding: 7px 9px;
+    border-bottom: 1px solid var(--border-default);
+    white-space: nowrap;
+  }
+
+  .usage-table thead th.num,
+  .usage-table tbody td.num {
+    text-align: right;
+  }
+
+  .usage-table tbody td {
+    padding: 6px 9px;
+    border-bottom: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .usage-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+
+  .usage-table tbody tr:hover td {
+    background: var(--bg-hover);
+  }
+
+  .cell-time {
+    color: var(--text-muted);
+  }
+
+  .cell-model {
+    max-width: 150px;
+    color: var(--text-primary);
+  }
+
+  .cell-scope {
+    max-width: 140px;
+    color: var(--text-muted);
+  }
+
+  .cell-inout {
+    color: var(--text-muted);
+  }
+
+  .cell-total {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .cell-latency {
+    color: var(--text-muted);
+  }
+
   @media (max-width: 640px) {
     .preset-grid,
     .form-grid-2,
-    .form-grid-3 {
+    .form-grid-3,
+    .usage-kpi-grid {
       grid-template-columns: 1fr;
     }
   }

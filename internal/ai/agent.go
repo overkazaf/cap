@@ -164,6 +164,7 @@ type activeAgentRun struct {
 // in <capDir>/ai-agent/<safeCaseID>.json with atomic 0600 file writes.
 type AgentRunner struct {
 	store    *ConfigStore
+	usage    *UsageStore
 	client   *Client
 	agentDir string
 
@@ -181,6 +182,28 @@ func NewAgentRunner(store *ConfigStore, client *Client, agentDir string) *AgentR
 		agentDir: strings.TrimSpace(agentDir),
 		active:   make(map[string]*activeAgentRun),
 		locales:  make(map[string]string),
+	}
+}
+
+// SetUsageStore attaches a persistent UsageStore so every agent LLM turn is recorded.
+func (r *AgentRunner) SetUsageStore(u *UsageStore) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.usage = u
+	r.mu.Unlock()
+}
+
+func (r *AgentRunner) recordUsage(rec UsageRecord) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	u := r.usage
+	r.mu.Unlock()
+	if u != nil {
+		_ = u.Record(rec)
 	}
 }
 
@@ -749,7 +772,9 @@ func (r *AgentRunner) executeLoop(
 		stepStart := time.Now()
 		userPrompt := buildAgentUserPrompt(session, followUp, followUpStartIdx, iter+1, stepBudget, cfg.RedactSecrets)
 
+		llmStart := time.Now()
 		comp, err := r.client.Complete(ctx, profile, systemPrompt, userPrompt)
+		llmLatencyMs := time.Since(llmStart).Milliseconds()
 		if ctx.Err() != nil {
 			session.Status = AgentStatusPaused
 			_ = r.persistSession(run, path, session)
@@ -764,6 +789,17 @@ func (r *AgentRunner) executeLoop(
 			return session.Clone(), nil
 		}
 		if err != nil {
+			r.recordUsage(UsageRecord{
+				Kind:      UsageKindAgent,
+				ProfileID: profile.ID,
+				Provider:  profile.Provider,
+				Model:     profile.Model,
+				CaseID:    session.CaseID,
+				Scope:     UsageKindAgent,
+				Label:     fmt.Sprintf("step #%d", stepIdx),
+				LatencyMs: llmLatencyMs,
+				Success:   false,
+			})
 			errMsg := RedactLiteralSecrets(err.Error(), profileSecrets...)
 			session.Status = AgentStatusError
 			session.LastError = errMsg
@@ -780,6 +816,28 @@ func (r *AgentRunner) executeLoop(
 		}
 
 		decision := parseAgentDecision(comp.Content)
+		usageLabel := fmt.Sprintf("step #%d", stepIdx)
+		switch decision.Action {
+		case "tool":
+			if toolName := strings.TrimSpace(decision.Tool); toolName != "" {
+				usageLabel = fmt.Sprintf("step #%d · %s", stepIdx, toolName)
+			}
+		case "finish", "ask_user":
+			usageLabel = fmt.Sprintf("step #%d · %s", stepIdx, decision.Action)
+		}
+		r.recordUsage(UsageRecord{
+			Kind:             UsageKindAgent,
+			ProfileID:        profile.ID,
+			Provider:         profile.Provider,
+			Model:            profile.Model,
+			CaseID:           session.CaseID,
+			Scope:            UsageKindAgent,
+			Label:            usageLabel,
+			PromptTokens:     comp.PromptTokens,
+			CompletionTokens: comp.CompletionTokens,
+			LatencyMs:        llmLatencyMs,
+			Success:          true,
+		})
 		combinedThinking := combineThinking(comp.Thinking, decision.Thought)
 		if combinedThinking != "" {
 			combinedThinking = RedactLiteralSecrets(combinedThinking, profileSecrets...)

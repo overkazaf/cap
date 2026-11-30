@@ -67,6 +67,8 @@
   let lastFocusReq = 0
   let lastAppliedSessionSig = ''
   let lastStepCount = 0
+  let caseUsageSummary = null
+  let usageReqSeq = 0
 
   $: currentCase = $activeRECase || null
   $: currentCaseId = String(currentCase?.id || $aiAgentSession?.case_id || '').trim()
@@ -75,9 +77,15 @@
   $: steps = Array.isArray(session?.steps) ? session.steps : []
   $: hasCachedSession = Boolean(session && (steps.length > 0 || session.final_summary || session.goal))
   $: cachedStepCount = steps.length
-  $: totalPromptTokens = Number(session?.total_prompt_tokens) || 0
-  $: totalCompletionTokens = Number(session?.total_completion_tokens) || 0
-  $: hasTokens = totalPromptTokens > 0 || totalCompletionTokens > 0
+  $: stepPromptSum = steps.reduce((acc, s) => acc + (Number(s?.prompt_tokens) || 0), 0)
+  $: stepCompletionSum = steps.reduce((acc, s) => acc + (Number(s?.completion_tokens) || 0), 0)
+  $: totalPromptTokens = Math.max(Number(session?.total_prompt_tokens) || 0, stepPromptSum)
+  $: totalCompletionTokens = Math.max(Number(session?.total_completion_tokens) || 0, stepCompletionSum)
+  $: totalSessionTokens = totalPromptTokens + totalCompletionTokens
+  $: hasTokens = totalSessionTokens > 0
+  $: caseUsageTokens = Math.max(Number(caseUsageSummary?.total_tokens) || 0, totalSessionTokens)
+  $: showCaseTotalBadge = Boolean(currentCaseId && Number(caseUsageSummary?.total_tokens) > totalSessionTokens)
+  $: showTelemetryStrip = Boolean(hasCachedSession || $aiAgentRunning || hasTokens || (currentCaseId && Number(caseUsageSummary?.total_tokens) > 0))
 
   $: awaitingStepIdx = steps.findIndex((s) => s && s.status === 'awaiting_approval')
   $: hasPendingApproval = Boolean(
@@ -115,6 +123,7 @@
       resetTransientUI(caseChanged)
       refreshAIConfig()
       loadAIAgentSession(activeId)
+      refreshCaseUsage(activeId)
     } else if (!open && wasOpen) {
       wasOpen = false
       confirmingClear = false
@@ -376,14 +385,45 @@
     }
   }
 
+  async function refreshCaseUsage(caseId = currentCaseId) {
+    const a = api()
+    const targetId = String(caseId || '').trim()
+    if (!targetId || !a?.GetAIUsageSummary) {
+      caseUsageSummary = null
+      return
+    }
+    const seq = ++usageReqSeq
+    try {
+      const res = await a.GetAIUsageSummary(targetId, 1)
+      if (!destroyed && seq === usageReqSeq) {
+        caseUsageSummary = res && typeof res === 'object' ? res : null
+      }
+    } catch (_) {
+      if (!destroyed && seq === usageReqSeq) {
+        caseUsageSummary = null
+      }
+    }
+  }
+
   function handleAgentEvent(ev) {
     if (destroyed) return
     applyAgentEvent(ev)
+    const phase = String(ev?.phase || '')
+    if (
+      phase === 'thinking' ||
+      phase === 'step_saved' ||
+      phase === 'awaiting_approval' ||
+      phase === 'completed' ||
+      phase === 'paused' ||
+      phase === 'error'
+    ) {
+      refreshCaseUsage(ev?.case_id || currentCaseId)
+    }
   }
 
   async function handleReloadSession() {
     if ($aiAgentRunning) return
-    await loadAIAgentSession(currentCaseId)
+    await Promise.all([loadAIAgentSession(currentCaseId), refreshCaseUsage(currentCaseId)])
   }
 
   async function handleStartOrResume(resume = false) {
@@ -589,6 +629,7 @@
       wasOpen = true
       lastLoadedCaseId = String($activeRECase?.id || '').trim()
       loadAIAgentSession(lastLoadedCaseId)
+      refreshCaseUsage(lastLoadedCaseId)
     }
   })
 
@@ -896,20 +937,47 @@
             </div>
           </div>
 
-          <!-- Resumable Session Cache Bar -->
-          {#if hasCachedSession}
+          <!-- Resumable Session Cache & Live Token Telemetry Strip -->
+          {#if showTelemetryStrip}
             <div class="cache-bar">
               <div class="cache-meta">
                 <Icon name="database" size={12} />
-                <span class="cache-label">
-                  {$t('aiAgent.cache.resumable', { count: cachedStepCount })}
-                </span>
+                {#if hasCachedSession}
+                  <span class="cache-label">
+                    {$t('aiAgent.cache.resumable', { count: cachedStepCount })}
+                  </span>
+                {:else}
+                  <span class="cache-label">{$t('aiAgent.cache.telemetryLabel')}</span>
+                {/if}
                 {#if hasTokens}
                   <span class="cache-sep">·</span>
-                  <span class="cache-stat mono tabular-nums">
-                    {$t('aiAgent.cache.tokensTotal', {
-                      prompt: formatCount(totalPromptTokens),
-                      completion: formatCount(totalCompletionTokens),
+                  <span
+                    class="token-telemetry-pill mono tabular-nums"
+                    title={$t('aiAgent.cache.tokensBurn', {
+                      prompt: totalPromptTokens.toLocaleString(),
+                      completion: totalCompletionTokens.toLocaleString(),
+                      total: totalSessionTokens.toLocaleString(),
+                    })}
+                  >
+                    <Icon name="zap" size={11} />
+                    <span>
+                      {$t('aiAgent.cache.tokensBurn', {
+                        prompt: formatCount(totalPromptTokens),
+                        completion: formatCount(totalCompletionTokens),
+                        total: formatCount(totalSessionTokens),
+                      })}
+                    </span>
+                  </span>
+                {/if}
+                {#if showCaseTotalBadge}
+                  <span
+                    class="case-token-pill mono tabular-nums"
+                    title={$t('aiAgent.cache.caseTokensTotal', {
+                      total: caseUsageTokens.toLocaleString(),
+                    })}
+                  >
+                    {$t('aiAgent.cache.caseTokensTotal', {
+                      total: formatCount(caseUsageTokens),
                     })}
                   </span>
                 {/if}
@@ -921,37 +989,39 @@
                 {/if}
               </div>
 
-              <div class="cache-actions">
-                {#if confirmingClear}
-                  <Button
-                    variant="danger"
-                    size="xs"
-                    icon="trash"
-                    loading={clearing}
-                    on:click={handleConfirmClearCache}
-                  >
-                    {$t('aiAgent.cache.clearConfirm')}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    disabled={clearing}
-                    on:click={() => (confirmingClear = false)}
-                  >
-                    {$t('aiAgent.cache.clearCancel')}
-                  </Button>
-                {:else}
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    icon="trash"
-                    disabled={$aiAgentRunning}
-                    on:click={() => (confirmingClear = true)}
-                  >
-                    {$t('aiAgent.cache.clearBtn')}
-                  </Button>
-                {/if}
-              </div>
+              {#if hasCachedSession}
+                <div class="cache-actions">
+                  {#if confirmingClear}
+                    <Button
+                      variant="danger"
+                      size="xs"
+                      icon="trash"
+                      loading={clearing}
+                      on:click={handleConfirmClearCache}
+                    >
+                      {$t('aiAgent.cache.clearConfirm')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={clearing}
+                      on:click={() => (confirmingClear = false)}
+                    >
+                      {$t('aiAgent.cache.clearCancel')}
+                    </Button>
+                  {:else}
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="trash"
+                      disabled={$aiAgentRunning}
+                      on:click={() => (confirmingClear = true)}
+                    >
+                      {$t('aiAgent.cache.clearBtn')}
+                    </Button>
+                  {/if}
+                </div>
+              {/if}
             </div>
           {/if}
         </section>
@@ -966,15 +1036,36 @@
                 <span class="live-message">{liveBannerText}</span>
               </div>
             </div>
-            <Button
-              variant="danger"
-              size="xs"
-              icon="square"
-              loading={stopping}
-              on:click={handleStop}
-            >
-              {stopping ? $t('aiAgent.live.stoppingBtn') : $t('aiAgent.live.stopBtn')}
-            </Button>
+            <div class="live-right">
+              {#if hasTokens}
+                <span
+                  class="token-telemetry-pill mono tabular-nums"
+                  title={$t('aiAgent.cache.tokensBurn', {
+                    prompt: totalPromptTokens.toLocaleString(),
+                    completion: totalCompletionTokens.toLocaleString(),
+                    total: totalSessionTokens.toLocaleString(),
+                  })}
+                >
+                  <Icon name="zap" size={11} />
+                  <span>
+                    {$t('aiAgent.cache.tokensBurn', {
+                      prompt: formatCount(totalPromptTokens),
+                      completion: formatCount(totalCompletionTokens),
+                      total: formatCount(totalSessionTokens),
+                    })}
+                  </span>
+                </span>
+              {/if}
+              <Button
+                variant="danger"
+                size="xs"
+                icon="square"
+                loading={stopping}
+                on:click={handleStop}
+              >
+                {stopping ? $t('aiAgent.live.stoppingBtn') : $t('aiAgent.live.stopBtn')}
+              </Button>
+            </div>
           </div>
         {/if}
 
@@ -1096,7 +1187,14 @@
                         </span>
                       {/if}
                       {#if stepTokens > 0}
-                        <span class="telemetry-item">
+                        <span
+                          class="telemetry-item"
+                          title={$t('aiAgent.timeline.tokensBreakdown', {
+                            prompt: (step.prompt_tokens || 0).toLocaleString(),
+                            completion: (step.completion_tokens || 0).toLocaleString(),
+                            total: stepTokens.toLocaleString(),
+                          })}
+                        >
                           {$t('aiAgent.timeline.tokensShort', { total: formatCount(stepTokens) })}
                         </span>
                       {/if}
@@ -1895,6 +1993,35 @@
     color: var(--text-muted);
   }
 
+  .token-telemetry-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+
+  .case-token-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+
   .cache-actions {
     display: inline-flex;
     align-items: center;
@@ -1907,11 +2034,19 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    flex-wrap: wrap;
     padding: 10px 14px;
     border-radius: var(--radius-lg);
     background: color-mix(in srgb, var(--accent) 9%, var(--bg-surface));
     border: 1px solid var(--accent-border);
     box-shadow: var(--shadow-sm);
+  }
+
+  .live-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
   }
 
   .live-left {

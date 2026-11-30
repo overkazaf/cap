@@ -37,6 +37,7 @@ failure diagnosis and validated code patching:
   test      — Probe connectivity to the active or specified AI profile
   diagnose  — Diagnose a failure from code, error message, and/or log file
   fix       — Diagnose and print unified diff (or apply validated patch with --apply)
+  usage     — Inspect or clear persistent AI token consumption & call history
 
 Examples:
   cap ai status
@@ -46,7 +47,8 @@ Examples:
   cap ai profiles --activate <profile-id>
   cap ai test
   cap ai diagnose --scope qiling --file ./emulate.py --log-file ./run.log
-  cap ai fix --scope frida --file ./hook.js --error "has more than one overload" --apply`,
+  cap ai fix --scope frida --file ./hook.js --error "has more than one overload" --apply
+  cap ai usage --limit 20`,
 	}
 
 	cmd.AddCommand(
@@ -56,6 +58,7 @@ Examples:
 		newAITestCmd(),
 		newAIDiagnoseCmd(),
 		newAIFixCmd(),
+		newAIUsageCmd(),
 	)
 	return cmd
 }
@@ -733,5 +736,172 @@ func newAIFixCmd() *cobra.Command {
 
 	bindDiagFlags(cmd, &opts)
 	cmd.Flags().BoolVar(&apply, "apply", false, "write validated patched_code back to --file (creates <file>.bak backup)")
+	return cmd
+}
+
+func formatTokenCountCLI(n int) string {
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
+}
+
+func formatUsageTimeCLI(ts string) string {
+	if t, err := time.Parse(time.RFC3339Nano, ts); err == nil {
+		return t.Local().Format("01-02 15:04:05")
+	}
+	if t, err := time.Parse(time.RFC3339, ts); err == nil {
+		return t.Local().Format("01-02 15:04:05")
+	}
+	return tui.Truncate(ts, 14)
+}
+
+func newAIUsageCmd() *cobra.Command {
+	var (
+		caseID  string
+		limit   int
+		clear   bool
+		jsonOut bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "usage",
+		Short: "Inspect or clear persistent AI token usage statistics and call history",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			mgr, err := openAIManager()
+			if err != nil {
+				return err
+			}
+
+			cleanCase := strings.TrimSpace(caseID)
+			if clear {
+				if err := mgr.ClearUsageHistory(cleanCase); err != nil {
+					return err
+				}
+				if jsonOut {
+					enc := json.NewEncoder(out)
+					enc.SetIndent("", "  ")
+					return enc.Encode(map[string]any{
+						"cleared": true,
+						"case_id": cleanCase,
+					})
+				}
+				if cleanCase != "" {
+					fmt.Fprintf(out, "Cleared AI usage history for case %s.\n", cleanCase)
+				} else {
+					fmt.Fprintln(out, "Cleared all AI usage history.")
+				}
+				return nil
+			}
+
+			summary := mgr.GetUsageSummary(cleanCase, limit)
+			if jsonOut {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(summary)
+			}
+
+			styled := isStyledWriter(out)
+			th := cliTheme(styled)
+			if styled {
+				sub := fmt.Sprintf("%d call(s)", summary.TotalCalls)
+				if cleanCase != "" {
+					sub = fmt.Sprintf("case=%s · %d call(s)", cleanCase, summary.TotalCalls)
+				}
+				printSectionHeader(out, th, i18n.T("cli.ai.usage.title"), sub)
+			}
+
+			if cleanCase != "" {
+				fmt.Fprintf(out, "Case Filter:      %s\n", cleanCase)
+			}
+			fmt.Fprintf(out, "Total Tokens:     %s (%d calls)\n", formatTokenCountCLI(summary.TotalTokens), summary.TotalCalls)
+			fmt.Fprintf(out, "Today:            %s (%d calls)\n", formatTokenCountCLI(summary.TodayTokens), summary.TodayCalls)
+			fmt.Fprintf(out, "Input / Output:   %s in · %s out\n",
+				formatTokenCountCLI(summary.TotalPromptTokens),
+				formatTokenCountCLI(summary.TotalCompletionTokens))
+			if mgr.Usage() != nil {
+				fmt.Fprintf(out, "Usage Ledger:     %s\n", mgr.Usage().Path())
+			}
+
+			if summary.TotalCalls == 0 {
+				fmt.Fprintln(out, "\nNo AI token usage recorded yet. Run 'cap ai test', 'cap ai diagnose', or the Desktop AI Agent.")
+				return nil
+			}
+
+			if len(summary.ByModel) > 0 {
+				fmt.Fprintln(out, "\nBy Model:")
+				fmt.Fprintf(out, "%-26s %7s %12s %12s %12s\n", "MODEL", "CALLS", "INPUT", "OUTPUT", "TOTAL")
+				for _, b := range summary.ByModel {
+					fmt.Fprintf(out, "%-26s %7d %12s %12s %12s\n",
+						tui.Truncate(b.Key, 26),
+						b.Calls,
+						formatTokenCountCLI(b.PromptTokens),
+						formatTokenCountCLI(b.CompletionTokens),
+						formatTokenCountCLI(b.TotalTokens))
+				}
+			}
+
+			if len(summary.Recent) > 0 {
+				fmt.Fprintf(out, "\nRecent Calls (%d):\n", len(summary.Recent))
+				fmt.Fprintf(out, "%-14s %-9s %-20s %-18s %15s %9s %8s\n",
+					"TIME", "TYPE", "MODEL", "CASE / SCOPE", "IN / OUT", "TOTAL", "LATENCY")
+				for _, rec := range summary.Recent {
+					target := rec.CaseID
+					if target == "" {
+						target = rec.Scope
+					}
+					if target == "" {
+						target = rec.Label
+					}
+					if target == "" {
+						target = "-"
+					}
+					inOut := fmt.Sprintf("%s/%s", formatTokenCountCLI(rec.PromptTokens), formatTokenCountCLI(rec.CompletionTokens))
+					kindCell := rec.Kind
+					if !rec.Success {
+						kindCell += "!"
+					}
+					fmt.Fprintf(out, "%-14s %-9s %-20s %-18s %15s %9s %7dms\n",
+						formatUsageTimeCLI(rec.Timestamp),
+						tui.Truncate(kindCell, 9),
+						tui.Truncate(rec.Model, 20),
+						tui.Truncate(target, 18),
+						tui.Truncate(inOut, 15),
+						formatTokenCountCLI(rec.TotalTokens),
+						rec.LatencyMs)
+				}
+			}
+
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&caseID, "case", "", "filter usage statistics (or --clear) to a specific RE Case ID")
+	cmd.Flags().IntVar(&limit, "limit", 20, "maximum number of recent calls to display (1-200)")
+	cmd.Flags().BoolVar(&clear, "clear", false, "clear persisted AI usage history (globally, or for --case)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
 	return cmd
 }

@@ -24,31 +24,71 @@ var (
 )
 
 // Manager coordinates AI profile storage, provider calls, single-shot diagnosis,
-// the bounded self-healing auto-fix loop, and the persistent ReAct agent runner.
+// the bounded self-healing auto-fix loop, persistent usage tracking, and the
+// persistent ReAct agent runner.
 type Manager struct {
 	store  *ConfigStore
+	usage  *UsageStore
 	client *Client
 	agent  *AgentRunner
 }
 
-// NewManager initializes a Manager backed by <capDir>/ai.json and a pure-Go HTTP client.
+// NewManager initializes a Manager backed by <capDir>/ai.json, <capDir>/ai-usage.json,
+// and a pure-Go HTTP client.
 func NewManager(capDir string) (*Manager, error) {
 	store, err := NewConfigStore(capDir)
 	if err != nil {
 		return nil, err
 	}
+	baseDir := filepath.Dir(store.Path())
+	usage, err := NewUsageStore(baseDir)
+	if err != nil {
+		return nil, err
+	}
 	client := NewClient()
-	agentDir := filepath.Join(filepath.Dir(store.Path()), "ai-agent")
+	agentDir := filepath.Join(baseDir, "ai-agent")
+	agent := NewAgentRunner(store, client, agentDir)
+	agent.SetUsageStore(usage)
 	return &Manager{
 		store:  store,
+		usage:  usage,
 		client: client,
-		agent:  NewAgentRunner(store, client, agentDir),
+		agent:  agent,
 	}, nil
 }
 
 // Store returns the underlying thread-safe ConfigStore.
 func (m *Manager) Store() *ConfigStore {
 	return m.store
+}
+
+// Usage returns the underlying persistent UsageStore.
+func (m *Manager) Usage() *UsageStore {
+	return m.usage
+}
+
+// GetUsageSummary returns aggregated AI token usage statistics and recent calls.
+func (m *Manager) GetUsageSummary(caseID string, limit int) *UsageSummary {
+	if m == nil || m.usage == nil {
+		return EmptyUsageSummary()
+	}
+	return m.usage.Summary(caseID, limit)
+}
+
+// ClearUsageHistory removes persisted AI usage records globally (when caseID is empty)
+// or for a single case.
+func (m *Manager) ClearUsageHistory(caseID string) error {
+	if m == nil || m.usage == nil {
+		return nil
+	}
+	return m.usage.Clear(caseID)
+}
+
+func (m *Manager) recordUsage(rec UsageRecord) {
+	if m == nil || m.usage == nil {
+		return
+	}
+	_ = m.usage.Record(rec)
 }
 
 // GetPublicConfig returns the masked public AI configuration snapshot.
@@ -101,7 +141,19 @@ func (m *Manager) TestConnection(ctx context.Context, profile ProviderConfig) Te
 			resolved.ExtraHeaders = restoreRedactedExtraHeaders(resolved.ExtraHeaders, existing.ExtraHeaders)
 		}
 	}
-	return m.client.TestConnection(ctx, resolved)
+	res := m.client.TestConnection(ctx, resolved)
+	m.recordUsage(UsageRecord{
+		Kind:             UsageKindTest,
+		ProfileID:        resolved.ID,
+		Provider:         res.Provider,
+		Model:            res.Model,
+		Label:            strings.TrimSpace(resolved.Name),
+		PromptTokens:     res.PromptTokens,
+		CompletionTokens: res.CompletionTokens,
+		LatencyMs:        res.LatencyMs,
+		Success:          res.OK,
+	})
+	return res
 }
 
 // TestProfileByID tests a saved provider profile by ID.
@@ -116,7 +168,19 @@ func (m *Manager) TestProfileByID(ctx context.Context, profileID string) TestCon
 			Error: fmt.Sprintf("AI profile %q not found", profileID),
 		}
 	}
-	return m.client.TestConnection(ctx, profile)
+	res := m.client.TestConnection(ctx, profile)
+	m.recordUsage(UsageRecord{
+		Kind:             UsageKindTest,
+		ProfileID:        profile.ID,
+		Provider:         res.Provider,
+		Model:            res.Model,
+		Label:            strings.TrimSpace(profile.Name),
+		PromptTokens:     res.PromptTokens,
+		CompletionTokens: res.CompletionTokens,
+		LatencyMs:        res.LatencyMs,
+		Success:          res.OK,
+	})
+	return res
 }
 
 func inferLanguageFromScope(scope, explicitLang string) string {
@@ -138,6 +202,26 @@ func inferLanguageFromScope(scope, explicitLang string) string {
 // DiagnoseAndFix runs local deterministic pre-diagnosis, optional secret
 // redaction, LLM completion, JSON extraction, unified diffing, and patch validation.
 func (m *Manager) DiagnoseAndFix(ctx context.Context, req DiagnoseRequest) (*DiagnoseResult, error) {
+	return m.diagnoseAndFixWithKind(ctx, req, UsageKindDiagnose)
+}
+
+func diagnoseUsageMetadata(req DiagnoseRequest, scope string) (caseID, label string) {
+	if len(req.Metadata) > 0 {
+		caseID = strings.TrimSpace(req.Metadata["case_id"])
+		for _, k := range []string{"project_name", "file", "target_symbol", "engine"} {
+			if v := strings.TrimSpace(req.Metadata[k]); v != "" {
+				label = v
+				break
+			}
+		}
+	}
+	if label == "" {
+		label = scope
+	}
+	return caseID, label
+}
+
+func (m *Manager) diagnoseAndFixWithKind(ctx context.Context, req DiagnoseRequest, usageKind string) (*DiagnoseResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -151,6 +235,7 @@ func (m *Manager) DiagnoseAndFix(ctx context.Context, req DiagnoseRequest) (*Dia
 	scope := NormalizeScope(req.Scope)
 	locale := NormalizeLocale(req.Locale)
 	effectiveLang := inferLanguageFromScope(scope, req.Language)
+	caseID, usageLabel := diagnoseUsageMetadata(req, scope)
 
 	// Run deterministic local pre-diagnosis on original logs before redacting
 	// so parsers see exact JNI signatures / paths / Unicorn addresses, then
@@ -200,11 +285,35 @@ func (m *Manager) DiagnoseAndFix(ctx context.Context, req DiagnoseRequest) (*Dia
 
 	comp, err := m.client.Complete(ctx, profile, systemPrompt, userPrompt)
 	if err != nil {
+		m.recordUsage(UsageRecord{
+			Kind:      usageKind,
+			ProfileID: profile.ID,
+			Provider:  profile.Provider,
+			Model:     profile.Model,
+			CaseID:    caseID,
+			Scope:     scope,
+			Label:     usageLabel,
+			LatencyMs: time.Since(start).Milliseconds(),
+			Success:   false,
+		})
 		return nil, err
 	}
 
 	res, err := ParseDiagnoseJSON(comp.Content)
 	if err != nil {
+		m.recordUsage(UsageRecord{
+			Kind:             usageKind,
+			ProfileID:        profile.ID,
+			Provider:         profile.Provider,
+			Model:            profile.Model,
+			CaseID:           caseID,
+			Scope:            scope,
+			Label:            usageLabel,
+			PromptTokens:     comp.PromptTokens,
+			CompletionTokens: comp.CompletionTokens,
+			LatencyMs:        time.Since(start).Milliseconds(),
+			Success:          false,
+		})
 		return nil, err
 	}
 
@@ -225,6 +334,19 @@ func (m *Manager) DiagnoseAndFix(ctx context.Context, req DiagnoseRequest) (*Dia
 	res.ElapsedMs = time.Since(start).Milliseconds()
 	res.PromptTokens = comp.PromptTokens
 	res.CompletionTokens = comp.CompletionTokens
+	m.recordUsage(UsageRecord{
+		Kind:             usageKind,
+		ProfileID:        profile.ID,
+		Provider:         profile.Provider,
+		Model:            profile.Model,
+		CaseID:           caseID,
+		Scope:            scope,
+		Label:            usageLabel,
+		PromptTokens:     comp.PromptTokens,
+		CompletionTokens: comp.CompletionTokens,
+		LatencyMs:        res.ElapsedMs,
+		Success:          true,
+	})
 	return res, nil
 }
 
@@ -372,7 +494,7 @@ func (m *Manager) RunAutoHealLoop(
 		diagReq.Logs = logs
 		diagReq.PreviousAttempts = previousAttempts
 
-		diag, diagErr := m.DiagnoseAndFix(ctx, diagReq)
+		diag, diagErr := m.diagnoseAndFixWithKind(ctx, diagReq, UsageKindAutoHeal)
 		if ctx.Err() != nil {
 			res.Attempts = append(res.Attempts, AutoHealAttempt{
 				Attempt:          retry,

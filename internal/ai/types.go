@@ -323,12 +323,14 @@ type AutoHealRunResult struct {
 
 // TestConnectionResult reports the outcome of probing an AI provider profile.
 type TestConnectionResult struct {
-	OK        bool   `json:"ok"`
-	Provider  string `json:"provider"`
-	Model     string `json:"model"`
-	Reply     string `json:"reply,omitempty"`
-	Error     string `json:"error,omitempty"`
-	LatencyMs int64  `json:"latency_ms"`
+	OK               bool   `json:"ok"`
+	Provider         string `json:"provider"`
+	Model            string `json:"model"`
+	Reply            string `json:"reply,omitempty"`
+	Error            string `json:"error,omitempty"`
+	LatencyMs        int64  `json:"latency_ms"`
+	PromptTokens     int    `json:"prompt_tokens,omitempty"`
+	CompletionTokens int    `json:"completion_tokens,omitempty"`
 }
 
 // IsValidProvider reports whether p is one of the 4 supported provider identifiers.

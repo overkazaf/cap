@@ -434,3 +434,23 @@ func (a *App) CancelAIAutoHeal() error {
 func (a *App) ComputeTextUnifiedDiff(oldText, newText string) string {
 	return ai.ComputeUnifiedDiff(oldText, newText)
 }
+
+// GetAIUsageSummary returns persistent AI token consumption totals, breakdowns,
+// and recent call history (optionally filtered to caseID).
+func (a *App) GetAIUsageSummary(caseID string, limit int) *ai.UsageSummary {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return ai.EmptyUsageSummary()
+	}
+	return mgr.GetUsageSummary(caseID, limit)
+}
+
+// ClearAIUsageHistory clears persisted AI token usage history globally (when caseID
+// is empty) or for a single case.
+func (a *App) ClearAIUsageHistory(caseID string) error {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return err
+	}
+	return mgr.ClearUsageHistory(caseID)
+}

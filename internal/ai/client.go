@@ -281,6 +281,8 @@ func (c *Client) TestConnection(ctx context.Context, profile ProviderConfig) Tes
 		return res
 	}
 	res.OK = true
+	res.PromptTokens = out.PromptTokens
+	res.CompletionTokens = out.CompletionTokens
 	reply := strings.TrimSpace(out.Content)
 	if len(reply) > 120 {
 		reply = truncatePrefixUTF8(reply, 120) + "..."

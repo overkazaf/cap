@@ -304,7 +304,52 @@ func TestAIAgentFullLifecycleCacheAndStepApproval(t *testing.T) {
 		t.Fatalf("expected approved tool step output to contain cap v0.2.0-test, got %+v", approvedSess.Steps)
 	}
 
-	// 4. ClearAIAgentSession deletes the cached session file cleanly.
+	// 4. Verify persistent AI token usage ledger via GetAIUsageSummary & ClearAIUsageHistory.
+	globalUsage := app.GetAIUsageSummary("", 50)
+	if globalUsage == nil {
+		t.Fatalf("GetAIUsageSummary returned nil")
+	}
+	// Auto-run made 3 calls (120+45=165 each) and step-mode made 2 calls (165 each) = 5 calls, 825 tokens.
+	if globalUsage.TotalCalls != 5 || globalUsage.TotalPromptTokens != 600 || globalUsage.TotalCompletionTokens != 225 || globalUsage.TotalTokens != 825 {
+		t.Fatalf("unexpected global usage summary: %+v", globalUsage)
+	}
+	if globalUsage.TodayCalls != 5 || globalUsage.TodayTokens != 825 {
+		t.Fatalf("unexpected today usage: calls=%d tokens=%d", globalUsage.TodayCalls, globalUsage.TodayTokens)
+	}
+	if len(globalUsage.ByModel) != 1 || globalUsage.ByModel[0].Key != "mock-reasoner" {
+		t.Fatalf("unexpected ByModel: %+v", globalUsage.ByModel)
+	}
+	if len(globalUsage.ByKind) != 1 || globalUsage.ByKind[0].Key != ai.UsageKindAgent {
+		t.Fatalf("unexpected ByKind: %+v", globalUsage.ByKind)
+	}
+	if len(globalUsage.Recent) != 5 {
+		t.Fatalf("expected 5 recent usage records, got %d", len(globalUsage.Recent))
+	}
+
+	caseUsage := app.GetAIUsageSummary(createdCase.ID, 20)
+	if caseUsage.TotalCalls != 3 || caseUsage.TotalTokens != 495 {
+		t.Fatalf("unexpected case usage for %s: %+v", createdCase.ID, caseUsage)
+	}
+
+	// Clear only createdCase usage; stepCaseID records must remain intact.
+	if err := app.ClearAIUsageHistory(createdCase.ID); err != nil {
+		t.Fatalf("ClearAIUsageHistory(createdCase): %v", err)
+	}
+	afterCaseClear := app.GetAIUsageSummary("", 50)
+	if afterCaseClear.TotalCalls != 2 || afterCaseClear.TotalTokens != 330 {
+		t.Fatalf("expected 2 remaining calls after clearing %s, got %+v", createdCase.ID, afterCaseClear)
+	}
+
+	// Clear all remaining usage.
+	if err := app.ClearAIUsageHistory(""); err != nil {
+		t.Fatalf("ClearAIUsageHistory(all): %v", err)
+	}
+	afterAllClear := app.GetAIUsageSummary("", 50)
+	if afterAllClear.TotalCalls != 0 || afterAllClear.TotalTokens != 0 || len(afterAllClear.Recent) != 0 {
+		t.Fatalf("expected empty usage after global clear, got %+v", afterAllClear)
+	}
+
+	// 5. ClearAIAgentSession deletes the cached session file cleanly.
 	if err := app.ClearAIAgentSession(createdCase.ID); err != nil {
 		t.Fatalf("ClearAIAgentSession: %v", err)
 	}

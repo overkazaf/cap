@@ -17,7 +17,16 @@ export const aiAgentActiveCaseId = writable('')
 // In-memory Set of case IDs already auto-prompted in this launch so we don't nag repeatedly.
 export const aiAgentAutoPromptedCases = new Set()
 
-export const AGENT_MAX_STEPS_OPTIONS = [6, 8, 12]
+export const AGENT_MIN_STEPS = 1
+export const AGENT_DEFAULT_MAX_STEPS = 8
+export const AGENT_MAX_STEPS_LIMIT = 50
+export const AGENT_MAX_STEPS_OPTIONS = [8, 12, 20, 35, 50]
+
+export function clampAgentMaxSteps(value, fallback = AGENT_DEFAULT_MAX_STEPS) {
+  const num = Number(value)
+  if (!Number.isFinite(num) || num <= 0) return fallback
+  return Math.min(AGENT_MAX_STEPS_LIMIT, Math.max(AGENT_MIN_STEPS, Math.round(num)))
+}
 
 export const AGENT_GOAL_PRESETS = [
   {
@@ -107,7 +116,7 @@ export function normalizeAgentSession(raw) {
     package_name: typeof raw.package_name === 'string' ? raw.package_name : '',
     target_so: typeof raw.target_so === 'string' ? raw.target_so : '',
     device_serial: typeof raw.device_serial === 'string' ? raw.device_serial : '',
-    max_steps: Number.isFinite(Number(raw.max_steps)) && Number(raw.max_steps) > 0 ? Number(raw.max_steps) : 8,
+    max_steps: clampAgentMaxSteps(raw.max_steps),
     steps,
     final_summary: typeof raw.final_summary === 'string' ? raw.final_summary : '',
     pending_approval: raw.pending_approval && typeof raw.pending_approval === 'object' ? raw.pending_approval : null,
@@ -338,7 +347,7 @@ export async function runAIAgent(req = {}) {
     mode: req.mode === 'step' ? 'step' : 'auto',
     profile_id: String(req.profile_id ?? activeProf.id ?? '').trim(),
     locale: String(req.locale ?? get(locale) ?? 'en').trim(),
-    max_steps: Number.isFinite(Number(req.max_steps)) && Number(req.max_steps) > 0 ? Math.round(Number(req.max_steps)) : 8,
+    max_steps: clampAgentMaxSteps(req.max_steps),
     target_apk: String(req.target_apk ?? activeCase.target_apk ?? '').trim(),
     package_name: String(req.package_name ?? activeCase.package_name ?? '').trim(),
     target_so: String(req.target_so ?? activeCase.target_so ?? '').trim(),

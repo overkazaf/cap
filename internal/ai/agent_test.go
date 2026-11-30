@@ -912,3 +912,22 @@ func TestAgentPlainTextFallbackConcurrencyCancelAndPathTraversal(t *testing.T) {
 		t.Fatalf("cancelled RunAgent status = %+v, want paused", firstSess)
 	}
 }
+
+func TestNormalizeAgentMaxSteps(t *testing.T) {
+	tests := []struct {
+		in   int
+		want int
+	}{
+		{in: -5, want: 8},
+		{in: 0, want: 8},
+		{in: 1, want: 1},
+		{in: 25, want: 25},
+		{in: 50, want: 50},
+		{in: 80, want: 50},
+	}
+	for _, tc := range tests {
+		if got := normalizeAgentMaxSteps(tc.in); got != tc.want {
+			t.Errorf("normalizeAgentMaxSteps(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}

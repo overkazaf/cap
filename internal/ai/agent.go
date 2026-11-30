@@ -38,7 +38,7 @@ const (
 
 	defaultAgentMaxSteps    = 8
 	minAgentMaxSteps        = 1
-	maxAgentMaxSteps        = 15
+	maxAgentMaxSteps        = 50
 	maxAgentStepOutputBytes = 32 * 1024
 	maxAgentPromptStepBytes = 4096
 )

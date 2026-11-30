@@ -10,7 +10,10 @@
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
   import {
     AGENT_GOAL_PRESETS,
+    AGENT_MIN_STEPS,
+    AGENT_MAX_STEPS_LIMIT,
     AGENT_MAX_STEPS_OPTIONS,
+    clampAgentMaxSteps,
     aiAgentDrawerOpen,
     aiAgentSession,
     aiAgentRunning,
@@ -142,8 +145,13 @@
       if (session.mode === 'step' || session.mode === 'auto') {
         mode = session.mode
       }
-      if (AGENT_MAX_STEPS_OPTIONS.includes(Number(session.max_steps))) {
-        maxSteps = Number(session.max_steps)
+      const sessMaxSteps = Number(session.max_steps)
+      if (
+        Number.isInteger(sessMaxSteps) &&
+        sessMaxSteps >= AGENT_MIN_STEPS &&
+        sessMaxSteps <= AGENT_MAX_STEPS_LIMIT
+      ) {
+        maxSteps = sessMaxSteps
       }
     } else if (!sig) {
       lastAppliedSessionSig = ''
@@ -312,10 +320,28 @@
     if (preset.defaultMode === 'step' || preset.defaultMode === 'auto') {
       mode = preset.defaultMode
     }
-    if (AGENT_MAX_STEPS_OPTIONS.includes(preset.maxSteps)) {
-      maxSteps = preset.maxSteps
+    if (Number.isFinite(Number(preset.maxSteps)) && Number(preset.maxSteps) > 0) {
+      maxSteps = clampAgentMaxSteps(preset.maxSteps)
     }
     focusGoalTextarea()
+  }
+
+  function handleMaxStepsInput(ev) {
+    const raw = String(ev.currentTarget.value ?? '').trim()
+    if (raw === '') return
+    const parsed = Number(raw)
+    if (!Number.isFinite(parsed)) return
+    const clamped = Math.min(AGENT_MAX_STEPS_LIMIT, Math.max(AGENT_MIN_STEPS, Math.trunc(parsed)))
+    maxSteps = clamped
+    if (clamped !== parsed || raw !== String(clamped)) {
+      ev.currentTarget.value = String(clamped)
+    }
+  }
+
+  function handleMaxStepsBlur(ev) {
+    const clamped = clampAgentMaxSteps(ev.currentTarget.value, maxSteps)
+    maxSteps = clamped
+    ev.currentTarget.value = String(clamped)
   }
 
   function handleGoToAISettings() {
@@ -373,6 +399,7 @@
     confirmingClear = false
     aiAgentImportedCaseHint.set(null)
     try {
+      maxSteps = clampAgentMaxSteps(maxSteps)
       const result = await runAIAgent({
         case_id: currentCaseId,
         case_name: currentCaseName,
@@ -417,6 +444,7 @@
     const submitted = text
     followUpInput = ''
     try {
+      maxSteps = clampAgentMaxSteps(maxSteps)
       const result = await runAIAgent({
         case_id: currentCaseId,
         case_name: currentCaseName,
@@ -814,6 +842,21 @@
                     {$t('aiAgent.goal.maxStepsOption', { n: opt })}
                   </button>
                 {/each}
+                <input
+                  type="number"
+                  class="step-custom-input mono tabular-nums"
+                  class:active={!AGENT_MAX_STEPS_OPTIONS.includes(maxSteps)}
+                  min={AGENT_MIN_STEPS}
+                  max={AGENT_MAX_STEPS_LIMIT}
+                  step="1"
+                  inputmode="numeric"
+                  value={maxSteps}
+                  disabled={$aiAgentRunning}
+                  aria-label={$t('aiAgent.goal.maxStepsLabel')}
+                  title={`${AGENT_MIN_STEPS}–${AGENT_MAX_STEPS_LIMIT}`}
+                  on:input={handleMaxStepsInput}
+                  on:blur={handleMaxStepsBlur}
+                />
               </div>
             </div>
 
@@ -1733,12 +1776,14 @@
     display: inline-flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
   }
 
   .steps-pills {
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    flex-wrap: wrap;
   }
 
   .step-opt-btn {
@@ -1768,6 +1813,45 @@
   }
 
   .step-opt-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .step-custom-input {
+    width: 52px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    text-align: center;
+    outline: none;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast),
+      box-shadow var(--transition-fast);
+  }
+
+  .step-custom-input:hover:not(:disabled) {
+    border-color: var(--border-strong);
+  }
+
+  .step-custom-input:focus {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .step-custom-input.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .step-custom-input:disabled {
     opacity: 0.55;
     cursor: not-allowed;
   }

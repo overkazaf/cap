@@ -3,11 +3,17 @@
   import { fade, fly } from 'svelte/transition'
   import '../lib/locales/aiAgent.js'
   import { t, translate, locale } from '../lib/i18n.js'
-  import { navigate } from '../lib/navigation.js'
+  import { navigate, pipelineHubTab } from '../lib/navigation.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
   import { activeAIProfile, isAIConfigured, refreshAIConfig, requestOpenAISettings } from '../lib/aiState.js'
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
+  import {
+    agentSkills,
+    selectedAgentSkillIds,
+    refreshRESkills,
+    toggleSelectedAgentSkill,
+  } from '../lib/reHarnessState.js'
   import {
     AGENT_GOAL_PRESETS,
     AGENT_MIN_STEPS,
@@ -239,6 +245,7 @@
       lastLoadedCaseId = activeId
       resetTransientUI(caseChanged)
       refreshAIConfig()
+      refreshRESkills()
       loadAIAgentSession(activeId)
       refreshCaseUsage(activeId)
     } else if (!open && wasOpen) {
@@ -712,6 +719,7 @@
         package_name: currentCase?.package_name || session?.package_name || '',
         target_so: currentCase?.target_so || session?.target_so || '',
         device_serial: session?.device_serial || '',
+        skill_ids: $selectedAgentSkillIds,
         resume,
       })
       if (!destroyed && result) {
@@ -769,6 +777,7 @@
         package_name: currentCase?.package_name || session?.package_name || '',
         target_so: currentCase?.target_so || session?.target_so || '',
         device_serial: session?.device_serial || '',
+        skill_ids: $selectedAgentSkillIds,
         resume: true,
       })
       if (!destroyed && result?.status === 'completed') {
@@ -863,6 +872,12 @@
     } finally {
       if (!destroyed) clearing = false
     }
+  }
+
+  function handleOpenWriteupStudio() {
+    closeAIAgentDrawer()
+    pipelineHubTab.set('harness')
+    navigate('pipeline')
   }
 
   async function handleSaveSummaryToNote() {
@@ -1210,6 +1225,36 @@
                 on:keydown={handleGoalKeydown}
               ></textarea>
             </div>
+
+            {#if $agentSkills.length > 0}
+              <div class="agent-skills-bar">
+                <div class="agent-skills-head">
+                  <span class="micro-label">{$t('aiAgent.goal.skillsLabel')}</span>
+                  {#if $selectedAgentSkillIds.length > 0}
+                    <span class="skills-count-pill mono tabular-nums">
+                      {$t('aiAgent.goal.skillsCount', { count: $selectedAgentSkillIds.length })}
+                    </span>
+                  {/if}
+                </div>
+                <div class="agent-skills-chips">
+                  {#each $agentSkills as sk (sk.id)}
+                    {@const isActiveSkill = $selectedAgentSkillIds.includes(sk.id)}
+                    <button
+                      type="button"
+                      class="agent-skill-chip"
+                      class:active={isActiveSkill}
+                      disabled={$aiAgentRunning}
+                      title={sk.description || sk.name}
+                      aria-pressed={isActiveSkill}
+                      on:click={() => toggleSelectedAgentSkill(sk.id)}
+                    >
+                      <Icon name={isActiveSkill ? 'check' : 'sliders'} size={11} />
+                      <span class="truncate">{sk.name}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
 
             <!-- Controls Row: Max Steps + Start / Resume -->
             <div class="goal-controls-row">
@@ -1767,6 +1812,14 @@
                   on:click={() => copyToClipboard(session.final_summary, translate('aiAgent.toast.summaryCopied'))}
                 >
                   {$t('aiAgent.summary.copyBtn')}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  icon="file-text"
+                  on:click={handleOpenWriteupStudio}
+                >
+                  {$t('aiAgent.summary.writeupBtn')}
                 </Button>
                 <Button
                   variant={noteSaved ? 'success' : 'primary'}
@@ -3551,6 +3604,67 @@
   .followup-input {
     flex: 1;
     height: 32px;
+  }
+
+  .agent-skills-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .agent-skills-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .skills-count-pill {
+    font-size: var(--text-2xs);
+    color: var(--accent);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    border-radius: var(--radius-full);
+    padding: 1px 7px;
+  }
+
+  .agent-skills-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .agent-skill-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 220px;
+    padding: 3px 9px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+
+  .agent-skill-chip:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+
+  .agent-skill-chip.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .agent-skill-chip:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .sr-only {

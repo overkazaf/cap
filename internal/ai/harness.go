@@ -52,10 +52,6 @@ const (
 	HarnessVerdictConditional = "conditional"
 	HarnessVerdictUnproven    = "unproven"
 
-	// Supported writeup output formats.
-	WriteupFormatMarkdown  = "markdown"
-	WriteupFormatHTMLArxiv = "html_arxiv"
-
 	// Usage ledger kinds emitted by the harness and writeup engine.
 	UsageKindHarness = "harness"
 	UsageKindWriteup = "writeup"
@@ -1614,7 +1610,7 @@ func (r *HarnessRunner) generateWriteupForActive(
 		return nil, err
 	}
 
-	format := normalizeWriteupFormat(skill)
+	format := normalizeHarnessWriteupFormat(skill)
 	locale := NormalizeLocale(req.Locale)
 	profileSecrets := collectProfileSecrets(profile)
 
@@ -2789,7 +2785,7 @@ func normalizeHarnessMaxSteps(n int) int {
 	return n
 }
 
-func normalizeWriteupFormat(skill HarnessSkillContext) string {
+func normalizeHarnessWriteupFormat(skill HarnessSkillContext) string {
 	switch strings.ToLower(strings.TrimSpace(skill.OutputFormat)) {
 	case WriteupFormatHTMLArxiv, "html", "arxiv", "arxiv_html":
 		return WriteupFormatHTMLArxiv

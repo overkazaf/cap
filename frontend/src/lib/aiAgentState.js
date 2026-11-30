@@ -121,6 +121,9 @@ export function normalizeAgentSession(raw) {
     package_name: typeof raw.package_name === 'string' ? raw.package_name : '',
     target_so: typeof raw.target_so === 'string' ? raw.target_so : '',
     device_serial: typeof raw.device_serial === 'string' ? raw.device_serial : '',
+    skill_ids: Array.isArray(raw.skill_ids)
+      ? raw.skill_ids.map((id) => String(id || '').trim()).filter(Boolean)
+      : [],
     max_steps: clampAgentMaxSteps(raw.max_steps),
     steps,
     final_summary: typeof raw.final_summary === 'string' ? raw.final_summary : '',
@@ -370,6 +373,9 @@ export async function runAIAgent(req = {}) {
     package_name: String(req.package_name ?? activeCase.package_name ?? '').trim(),
     target_so: String(req.target_so ?? activeCase.target_so ?? '').trim(),
     device_serial: String(req.device_serial ?? '').trim(),
+    skill_ids: Array.isArray(req.skill_ids)
+      ? [...new Set(req.skill_ids.map((id) => String(id || '').trim()).filter(Boolean))]
+      : [],
     resume: Boolean(req.resume),
   }
 

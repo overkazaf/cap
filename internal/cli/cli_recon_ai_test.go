@@ -549,3 +549,149 @@ func TestCLIAIUsageSubcommand(t *testing.T) {
 		t.Fatalf("expected 0 usage after global clear: err=%v sum=%+v", err, finalSum)
 	}
 }
+
+
+func TestCLIAISkillsHarnessAndWriteup(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+
+	// 1. List 9 built-in RE skills & inspect one via --show.
+	out, err := execCLI(t, "", "ai", "skills", "--json")
+	if err != nil {
+		t.Fatalf("cap ai skills --json: %v\n%s", err, out)
+	}
+	var builtins []ai.RESkill
+	if err := json.Unmarshal([]byte(out), &builtins); err != nil {
+		t.Fatalf("unmarshal skills: %v\n%s", err, out)
+	}
+	if len(builtins) != 9 {
+		t.Fatalf("expected 9 built-in skills, got %d", len(builtins))
+	}
+
+	showOut, err := execCLI(t, "", "ai", "skills", "--show", "reverse-writeup")
+	if err != nil || !strings.Contains(showOut, "reverse-writeup") || !strings.Contains(showOut, "Prompt Body") {
+		t.Fatalf("cap ai skills --show failed: err=%v out=%s", err, showOut)
+	}
+
+	// 2. Discover & import a local SKILL.md inside isolated HOME.
+	localSkillDir := filepath.Join(homeDir, ".claude", "skills", "cli-test-re")
+	if err := os.MkdirAll(localSkillDir, 0o755); err != nil {
+		t.Fatalf("mkdir local skill: %v", err)
+	}
+	localSkillPath := filepath.Join(localSkillDir, "SKILL.md")
+	if err := os.WriteFile(localSkillPath, []byte("---\nname: CLI Test RE\ndescription: Custom CLI RE skill\n---\n\nAlways verify ELF symbols before hooking.\n"), 0o644); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	discOut, err := execCLI(t, "", "ai", "skills", "--discover", "--json")
+	if err != nil {
+		t.Fatalf("cap ai skills --discover --json: %v\n%s", err, discOut)
+	}
+	var candidates []ai.LocalSkillCandidate
+	if err := json.Unmarshal([]byte(discOut), &candidates); err != nil || len(candidates) != 1 {
+		t.Fatalf("expected 1 discovered candidate, got err=%v len=%d out=%s", err, len(candidates), discOut)
+	}
+
+	impOut, err := execCLI(t, "", "ai", "skills", "--import", localSkillPath, "--category", "static", "--role", "agent", "--json")
+	if err != nil {
+		t.Fatalf("cap ai skills --import: %v\n%s", err, impOut)
+	}
+	var imported ai.RESkill
+	if err := json.Unmarshal([]byte(impOut), &imported); err != nil || imported.Category != ai.SkillCategoryStatic {
+		t.Fatalf("unexpected imported skill: err=%v sk=%+v", err, imported)
+	}
+
+	// 3. Configure 2 mock AI profiles against a local httptest server.
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		var joined strings.Builder
+		for _, m := range body.Messages {
+			joined.WriteString(m.Content)
+			joined.WriteByte('\n')
+		}
+		txt := joined.String()
+
+		var content string
+		switch {
+		case strings.Contains(txt, "executive_summary") || strings.Contains(txt, "agreed_findings"):
+			content = `{"executive_summary":"Consensus reached on CLI harness test.","agreed_findings":["Target ELF analyzed"],"divergences":[],"recommended_next":["Verify in Frida"],"model_comparison":{"cli-m1":"Fast","cli-m2":"Thorough"},"overall_verdict":"confirmed"}`
+		case strings.Contains(txt, "html_arxiv") || strings.Contains(txt, "arXiv") || strings.Contains(txt, "arxiv-writeup"):
+			content = `<!DOCTYPE html><html><head><title>CLI arXiv Paper</title></head><body><h1>CLI arXiv Paper</h1><p>Author: 0xAF</p></body></html>`
+		case strings.Contains(txt, "Reverse Engineering Technical Writeup") || strings.Contains(txt, "reverse-writeup"):
+			content = "# CLI Reverse Writeup\n\nConfirmed findings from multi-model CLI harness.\n"
+		default:
+			content = `{"thought":"Analyze target","plan":"Complete CLI trial","action":"finish","summary":"Confirmed signing logic in libcli.so.","key_findings":["libcli.so export verified"],"verdict":"confirmed","confidence":0.9}`
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-cli-harness",
+			"model": body.Model,
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": content}},
+			},
+			"usage": map[string]any{"prompt_tokens": 90, "completion_tokens": 45, "total_tokens": 135},
+		})
+	}))
+	defer mockSrv.Close()
+
+	if _, err := execCLI(t, "", "ai", "profiles", "--add", "CLI M1", "--id", "cli-m1", "--provider", "openai_compat", "--base-url", mockSrv.URL, "--model", "cli-m1", "--api-key", "sk-cli-m1"); err != nil {
+		t.Fatalf("add profile cli-m1: %v", err)
+	}
+	if _, err := execCLI(t, "", "ai", "profiles", "--add", "CLI M2", "--id", "cli-m2", "--provider", "openai_compat", "--base-url", mockSrv.URL, "--model", "cli-m2", "--api-key", "sk-cli-m2"); err != nil {
+		t.Fatalf("add profile cli-m2: %v", err)
+	}
+
+	// 4. Run `cap ai harness` with 2 models + skill + auto-writeup.
+	hOut, err := execCLI(t, "", "ai", "harness",
+		"--goal", "Audit libcli.so signing pipeline",
+		"--models", "cli-m1,cli-m2",
+		"--skills", "android-re-methodology",
+		"--writeup", "reverse-writeup",
+		"--case", "case-cli-harness",
+		"--steps", "2",
+		"--json")
+	if err != nil {
+		t.Fatalf("cap ai harness --json: %v\n%s", err, hOut)
+	}
+	var run ai.HarnessRun
+	if err := json.Unmarshal([]byte(hOut), &run); err != nil {
+		t.Fatalf("unmarshal harness run: %v\n%s", err, hOut)
+	}
+	if run.Status != ai.HarnessStatusCompleted || len(run.Trials) != 2 || run.Consensus == nil || len(run.Writeups) == 0 {
+		t.Fatalf("unexpected CLI harness run result: status=%s trials=%d consensus=%v writeups=%d",
+			run.Status, len(run.Trials), run.Consensus != nil, len(run.Writeups))
+	}
+
+	// 5. Run `cap ai writeup` targeting arxiv-writeup and writing to --out file.
+	outFile := filepath.Join(t.TempDir(), "paper.html")
+	wOut, err := execCLI(t, "", "ai", "writeup",
+		"--skill", "arxiv-writeup",
+		"--case", "case-cli-harness",
+		"--profile", "cli-m1",
+		"--author", "0xAF",
+		"--out", outFile,
+		"--json")
+	if err != nil {
+		t.Fatalf("cap ai writeup --json: %v\n%s", err, wOut)
+	}
+	var wup ai.GeneratedWriteup
+	if err := json.Unmarshal([]byte(wOut), &wup); err != nil {
+		t.Fatalf("unmarshal writeup: %v\n%s", err, wOut)
+	}
+	if wup.Format != ai.WriteupFormatHTMLArxiv || wup.SavedPath != outFile {
+		t.Fatalf("unexpected writeup result: %+v", wup)
+	}
+	rawFile, err := os.ReadFile(outFile)
+	if err != nil || !strings.Contains(string(rawFile), "CLI arXiv Paper") {
+		t.Fatalf("expected written arXiv HTML file at %s, err=%v content=%q", outFile, err, string(rawFile))
+	}
+}

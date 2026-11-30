@@ -24,17 +24,19 @@ var (
 )
 
 // Manager coordinates AI profile storage, provider calls, single-shot diagnosis,
-// the bounded self-healing auto-fix loop, persistent usage tracking, and the
-// persistent ReAct agent runner.
+// the bounded self-healing auto-fix loop, persistent usage tracking, configurable
+// RE skills, the persistent ReAct agent runner, and the multi-model RE harness.
 type Manager struct {
-	store  *ConfigStore
-	usage  *UsageStore
-	client *Client
-	agent  *AgentRunner
+	store   *ConfigStore
+	usage   *UsageStore
+	client  *Client
+	skills  *SkillStore
+	agent   *AgentRunner
+	harness *HarnessRunner
 }
 
 // NewManager initializes a Manager backed by <capDir>/ai.json, <capDir>/ai-usage.json,
-// and a pure-Go HTTP client.
+// <capDir>/ai-skills/, <capDir>/ai-agent/, <capDir>/ai-harness/, and a pure-Go HTTP client.
 func NewManager(capDir string) (*Manager, error) {
 	store, err := NewConfigStore(capDir)
 	if err != nil {
@@ -45,15 +47,24 @@ func NewManager(capDir string) (*Manager, error) {
 	if err != nil {
 		return nil, err
 	}
+	skills, err := NewSkillStore(baseDir)
+	if err != nil {
+		return nil, err
+	}
 	client := NewClient()
 	agentDir := filepath.Join(baseDir, "ai-agent")
 	agent := NewAgentRunner(store, client, agentDir)
 	agent.SetUsageStore(usage)
+	agent.SetSkillStore(skills)
+	harness := NewHarnessRunner(store, client, baseDir)
+	harness.SetUsageStore(usage)
 	return &Manager{
-		store:  store,
-		usage:  usage,
-		client: client,
-		agent:  agent,
+		store:   store,
+		usage:   usage,
+		client:  client,
+		skills:  skills,
+		agent:   agent,
+		harness: harness,
 	}, nil
 }
 
@@ -65,6 +76,176 @@ func (m *Manager) Store() *ConfigStore {
 // Usage returns the underlying persistent UsageStore.
 func (m *Manager) Usage() *UsageStore {
 	return m.usage
+}
+
+// Skills returns the underlying configurable RE SkillStore.
+func (m *Manager) Skills() *SkillStore {
+	return m.skills
+}
+
+// Harness returns the underlying multi-model RE HarnessRunner.
+func (m *Manager) Harness() *HarnessRunner {
+	return m.harness
+}
+
+// ListSkills returns all built-in (with overrides) and custom RE skills.
+func (m *Manager) ListSkills() []RESkill {
+	if m == nil || m.skills == nil {
+		return []RESkill{}
+	}
+	return m.skills.List()
+}
+
+// UpsertSkill validates and persists a custom skill or built-in skill customization.
+func (m *Manager) UpsertSkill(s RESkill) (RESkill, error) {
+	if m == nil || m.skills == nil {
+		return RESkill{}, errors.New("skill store is not initialized")
+	}
+	return m.skills.Upsert(s)
+}
+
+// DeleteSkill deletes a custom skill or resets a customized built-in skill to defaults.
+func (m *Manager) DeleteSkill(id string) error {
+	if m == nil || m.skills == nil {
+		return errors.New("skill store is not initialized")
+	}
+	return m.skills.Delete(id)
+}
+
+// DiscoverLocalSkills scans standard local agent skill directories (e.g. ~/.claude/skills).
+func (m *Manager) DiscoverLocalSkills() []LocalSkillCandidate {
+	if m == nil || m.skills == nil {
+		return []LocalSkillCandidate{}
+	}
+	return m.skills.DiscoverLocalSkills("")
+}
+
+// ImportLocalSkill imports a local SKILL.md file into the persistent skill registry.
+func (m *Manager) ImportLocalSkill(path, category, role string) (RESkill, error) {
+	if m == nil || m.skills == nil {
+		return RESkill{}, errors.New("skill store is not initialized")
+	}
+	return m.skills.ImportFromMarkdownFile(path, category, role)
+}
+
+// GetHarnessRun loads the persisted or active multi-model harness run for caseID.
+func (m *Manager) GetHarnessRun(caseID string) (*HarnessRun, error) {
+	if m == nil || m.harness == nil {
+		return nil, errors.New("harness runner is not initialized")
+	}
+	return m.harness.GetRun(caseID)
+}
+
+// ListHarnessRuns lists all persisted and active harness runs sorted by UpdatedAt desc.
+func (m *Manager) ListHarnessRuns() ([]*HarnessRun, error) {
+	if m == nil || m.harness == nil {
+		return nil, errors.New("harness runner is not initialized")
+	}
+	return m.harness.ListRuns()
+}
+
+// ClearHarnessRun cancels any active harness run for caseID and removes its cache file.
+func (m *Manager) ClearHarnessRun(caseID string) error {
+	if m == nil || m.harness == nil {
+		return errors.New("harness runner is not initialized")
+	}
+	return m.harness.ClearRun(caseID)
+}
+
+// CancelHarness cancels an active harness run for caseID, reporting whether one was running.
+func (m *Manager) CancelHarness(caseID string) bool {
+	if m == nil || m.harness == nil {
+		return false
+	}
+	return m.harness.CancelRun(caseID)
+}
+
+// CancelAllHarnesses cancels all active multi-model harness runs.
+func (m *Manager) CancelAllHarnesses() {
+	if m == nil || m.harness == nil {
+		return
+	}
+	m.harness.CancelAll()
+}
+
+func skillToHarnessContext(sk RESkill) HarnessSkillContext {
+	return HarnessSkillContext{
+		ID:           sk.ID,
+		Name:         sk.Name,
+		Category:     sk.Category,
+		Role:         sk.Role,
+		OutputFormat: sk.OutputFormat,
+		PromptBody:   sk.PromptBody,
+	}
+}
+
+// RunHarness resolves requested agent/writeup skills from SkillStore and executes
+// the multi-model RE harness campaign.
+func (m *Manager) RunHarness(
+	ctx context.Context,
+	req HarnessRunRequest,
+	tools []AgentToolSpec,
+	execTool AgentToolHandler,
+	emit func(HarnessEvent),
+) (*HarnessRun, error) {
+	if m == nil || m.harness == nil {
+		return nil, errors.New("harness runner is not initialized")
+	}
+	var agentSkills []HarnessSkillContext
+	if m.skills != nil && len(req.SkillIDs) > 0 {
+		resolved := m.skills.ResolveEnabled(req.SkillIDs, SkillRoleAgent)
+		agentSkills = make([]HarnessSkillContext, 0, len(resolved))
+		for _, sk := range resolved {
+			agentSkills = append(agentSkills, skillToHarnessContext(sk))
+		}
+	}
+
+	var writeupSkill *HarnessSkillContext
+	wsID := strings.TrimSpace(req.WriteupSkillID)
+	if wsID == "" && req.AutoWriteup {
+		wsID = "reverse-writeup"
+		req.WriteupSkillID = wsID
+	}
+	if wsID != "" && m.skills != nil {
+		if sk, ok := m.skills.Get(wsID); ok {
+			hc := skillToHarnessContext(sk)
+			writeupSkill = &hc
+		} else if req.AutoWriteup {
+			return nil, fmt.Errorf("writeup skill %q not found", wsID)
+		}
+	}
+
+	return m.harness.RunHarness(ctx, req, agentSkills, writeupSkill, tools, execTool, emit)
+}
+
+// GenerateWriteup resolves req.SkillID from SkillStore and generates a Markdown or
+// arXiv HTML writeup for the target case.
+func (m *Manager) GenerateWriteup(ctx context.Context, req WriteupGenerateRequest) (*GeneratedWriteup, error) {
+	return m.GenerateWriteupStream(ctx, req, nil)
+}
+
+// GenerateWriteupStream is like GenerateWriteup and forwards live HarnessEvent updates to emit.
+func (m *Manager) GenerateWriteupStream(
+	ctx context.Context,
+	req WriteupGenerateRequest,
+	emit func(HarnessEvent),
+) (*GeneratedWriteup, error) {
+	if m == nil || m.harness == nil {
+		return nil, errors.New("harness runner is not initialized")
+	}
+	if m.skills == nil {
+		return nil, errors.New("skill store is not initialized")
+	}
+	skillID := strings.TrimSpace(req.SkillID)
+	if skillID == "" {
+		skillID = "reverse-writeup"
+		req.SkillID = skillID
+	}
+	sk, ok := m.skills.Get(skillID)
+	if !ok {
+		return nil, fmt.Errorf("writeup skill %q not found", skillID)
+	}
+	return m.harness.GenerateWriteup(ctx, req, skillToHarnessContext(sk), emit)
 }
 
 // GetUsageSummary returns aggregated AI token usage statistics and recent calls.

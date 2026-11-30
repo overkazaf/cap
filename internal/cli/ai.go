@@ -16,6 +16,7 @@ import (
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/config"
 	"github.com/overkazaf/cap/internal/i18n"
+	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/tui"
 )
 
@@ -38,6 +39,9 @@ failure diagnosis and validated code patching:
   diagnose  — Diagnose a failure from code, error message, and/or log file
   fix       — Diagnose and print unified diff (or apply validated patch with --apply)
   usage     — Inspect or clear persistent AI token consumption & call history
+  skills    — List, inspect, discover, and import configurable RE skills (SKILL.md)
+  harness   — Run a multi-model RE harness campaign with cross-model consensus
+  writeup   — Generate a Markdown technical writeup or academic arXiv HTML report
 
 Examples:
   cap ai status
@@ -48,7 +52,10 @@ Examples:
   cap ai test
   cap ai diagnose --scope qiling --file ./emulate.py --log-file ./run.log
   cap ai fix --scope frida --file ./hook.js --error "has more than one overload" --apply
-  cap ai usage --limit 20`,
+  cap ai usage --limit 20
+  cap ai skills --discover
+  cap ai harness --goal "Audit APK hardening and locate JNI signing entrypoints" --models prof1,prof2 --skills android-re-methodology
+  cap ai writeup --skill arxiv-writeup --case <case-id> --author 0xAF --out ./report.html`,
 	}
 
 	cmd.AddCommand(
@@ -59,6 +66,9 @@ Examples:
 		newAIDiagnoseCmd(),
 		newAIFixCmd(),
 		newAIUsageCmd(),
+		newAISkillsCmd(),
+		newAIHarnessCmd(),
+		newAIWriteupCmd(),
 	)
 	return cmd
 }
@@ -902,6 +912,522 @@ func newAIUsageCmd() *cobra.Command {
 	cmd.Flags().StringVar(&caseID, "case", "", "filter usage statistics (or --clear) to a specific RE Case ID")
 	cmd.Flags().IntVar(&limit, "limit", 20, "maximum number of recent calls to display (1-200)")
 	cmd.Flags().BoolVar(&clear, "clear", false, "clear persisted AI usage history (globally, or for --case)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
+	return cmd
+}
+
+func splitCommaListCLI(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, p := range parts {
+		clean := strings.TrimSpace(p)
+		if clean == "" {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
+}
+
+func resolveCLICaseContext(caseID string, mgr *ai.Manager, includeAgent bool) (resolvedID, caseName, targetAPK, packageName, targetSO, summary string) {
+	resolvedID = strings.TrimSpace(caseID)
+	notesMgr, err := notes.NewManager(filepath.Join(config.DefaultDir(), "notes"))
+	var c *notes.Case
+	if err == nil && notesMgr != nil {
+		if resolvedID != "" {
+			if loaded, getErr := notesMgr.GetCase(resolvedID); getErr == nil {
+				c = loaded
+			}
+		} else if active := notesMgr.GetActiveCase(); active != nil {
+			c = active
+			resolvedID = strings.TrimSpace(active.ID)
+		}
+	}
+	if resolvedID == "" {
+		resolvedID = "scratchpad"
+	}
+
+	var b strings.Builder
+	if c != nil {
+		caseName = c.Name
+		targetAPK = c.TargetAPK
+		packageName = c.PackageName
+		targetSO = c.TargetSO
+
+		b.WriteString("## Active RE Case Metadata\n")
+		if c.Name != "" {
+			fmt.Fprintf(&b, "- Case Name: %s\n", c.Name)
+		}
+		if c.PackageName != "" {
+			fmt.Fprintf(&b, "- Package Name: %s\n", c.PackageName)
+		}
+		if c.TargetAPK != "" {
+			fmt.Fprintf(&b, "- Target APK: %s\n", c.TargetAPK)
+		}
+		if c.TargetSO != "" {
+			fmt.Fprintf(&b, "- Target SO: %s\n", c.TargetSO)
+		}
+		if c.APKSHA256 != "" {
+			fmt.Fprintf(&b, "- APK SHA-256: %s\n", c.APKSHA256)
+		}
+		if len(c.Artifacts) > 0 {
+			b.WriteString("\n### Case Key Artifacts\n")
+			limit := len(c.Artifacts)
+			if limit > 30 {
+				limit = 30
+			}
+			for _, art := range c.Artifacts[:limit] {
+				fmt.Fprintf(&b, "- [%s] %s: `%s`\n", art.Kind, art.Label, art.Value)
+			}
+		}
+		if len(c.Notes) > 0 {
+			b.WriteString("\n### Recent Investigation Notes\n")
+			limit := len(c.Notes)
+			if limit > 10 {
+				limit = 10
+			}
+			for _, n := range c.Notes[:limit] {
+				content := strings.TrimSpace(n.Content)
+				if len(content) > 600 {
+					content = content[:600] + "…"
+				}
+				fmt.Fprintf(&b, "- **%s** [%s]: %s\n", n.Title, n.Category, content)
+			}
+		}
+	}
+
+	if includeAgent && mgr != nil {
+		if sess, getErr := mgr.GetAgentSession(resolvedID); getErr == nil && sess != nil {
+			if len(sess.Steps) > 0 || strings.TrimSpace(sess.FinalSummary) != "" || strings.TrimSpace(sess.Goal) != "" {
+				if caseName == "" && strings.TrimSpace(sess.CaseName) != "" {
+					caseName = strings.TrimSpace(sess.CaseName)
+				}
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString("## Single-Model AI Agent Session Evidence\n")
+				if sess.Model != "" {
+					fmt.Fprintf(&b, "- Agent Model: %s\n", sess.Model)
+				}
+				if sess.Goal != "" {
+					fmt.Fprintf(&b, "- Agent Goal: %s\n", sess.Goal)
+				}
+				if sess.FinalSummary != "" {
+					fmt.Fprintf(&b, "\n### Agent Final Summary\n%s\n", sess.FinalSummary)
+				}
+			}
+		}
+	}
+
+	return resolvedID, caseName, targetAPK, packageName, targetSO, strings.TrimSpace(b.String())
+}
+
+func newAISkillsCmd() *cobra.Command {
+	var (
+		discover   bool
+		importPath string
+		category   string
+		role       string
+		showID     string
+		jsonOut    bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "skills",
+		Short: "List, inspect, discover, and import configurable RE skills (SKILL.md)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			mgr, err := openAIManager()
+			if err != nil {
+				return err
+			}
+
+			if strings.TrimSpace(importPath) != "" {
+				imported, err := mgr.ImportLocalSkill(importPath, category, role)
+				if err != nil {
+					return err
+				}
+				if jsonOut {
+					enc := json.NewEncoder(out)
+					enc.SetIndent("", "  ")
+					return enc.Encode(imported)
+				}
+				fmt.Fprintf(out, "Imported RE skill %s (%s · category=%s · role=%s)\n",
+					imported.ID, imported.Name, imported.Category, imported.Role)
+				return nil
+			}
+
+			if discover {
+				candidates := mgr.DiscoverLocalSkills()
+				if jsonOut {
+					enc := json.NewEncoder(out)
+					enc.SetIndent("", "  ")
+					return enc.Encode(candidates)
+				}
+				styled := isStyledWriter(out)
+				th := cliTheme(styled)
+				if styled {
+					printSectionHeader(out, th, i18n.T("cli.ai.skills.title"), fmt.Sprintf("discover · %d", len(candidates)))
+				}
+				if len(candidates) == 0 {
+					fmt.Fprintln(out, "No local SKILL.md files found in ~/.claude/skills, ~/.gemini/skills, ~/.codex/skills, or ~/.agents/skills.")
+					return nil
+				}
+				fmt.Fprintf(out, "%-24s %-22s %-18s %-10s %s\n", "ID", "NAME", "SOURCE", "IMPORTED", "PATH")
+				for _, c := range candidates {
+					imp := "no"
+					if c.AlreadyImported {
+						imp = "yes"
+					}
+					fmt.Fprintf(out, "%-24s %-22s %-18s %-10s %s\n",
+						tui.Truncate(c.ID, 24),
+						tui.Truncate(c.Name, 22),
+						tui.Truncate(c.SourceDir, 18),
+						imp,
+						c.Path)
+				}
+				return nil
+			}
+
+			if strings.TrimSpace(showID) != "" {
+				sk, ok := mgr.Skills().Get(showID)
+				if !ok {
+					return fmt.Errorf("RE skill %q not found", showID)
+				}
+				if jsonOut {
+					enc := json.NewEncoder(out)
+					enc.SetIndent("", "  ")
+					return enc.Encode(sk)
+				}
+				fmt.Fprintf(out, "ID:           %s\n", sk.ID)
+				fmt.Fprintf(out, "Name:         %s\n", sk.Name)
+				fmt.Fprintf(out, "Category:     %s\n", sk.Category)
+				fmt.Fprintf(out, "Role:         %s\n", sk.Role)
+				if sk.OutputFormat != "" {
+					fmt.Fprintf(out, "Format:       %s\n", sk.OutputFormat)
+				}
+				fmt.Fprintf(out, "Enabled:      %v (builtin=%v, customized=%v)\n", sk.Enabled, sk.Builtin, sk.Customized)
+				if len(sk.Tags) > 0 {
+					fmt.Fprintf(out, "Tags:         %s\n", strings.Join(sk.Tags, ", "))
+				}
+				if sk.Description != "" {
+					fmt.Fprintf(out, "Description:  %s\n", sk.Description)
+				}
+				fmt.Fprintf(out, "\n--- Prompt Body ---\n%s\n", sk.PromptBody)
+				return nil
+			}
+
+			skills := mgr.ListSkills()
+			if jsonOut {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(skills)
+			}
+
+			styled := isStyledWriter(out)
+			th := cliTheme(styled)
+			if styled {
+				printSectionHeader(out, th, i18n.T("cli.ai.skills.title"), fmt.Sprintf("%d", len(skills)))
+			}
+			fmt.Fprintf(out, "%-28s %-11s %-9s %-10s %-8s %s\n", "ID", "CATEGORY", "ROLE", "FORMAT", "ORIGIN", "NAME")
+			for _, sk := range skills {
+				origin := "custom"
+				if sk.Builtin && sk.Customized {
+					origin = "override"
+				} else if sk.Builtin {
+					origin = "builtin"
+				}
+				fmtStr := sk.OutputFormat
+				if fmtStr == "" {
+					fmtStr = "-"
+				}
+				fmt.Fprintf(out, "%-28s %-11s %-9s %-10s %-8s %s\n",
+					tui.Truncate(sk.ID, 28),
+					sk.Category,
+					sk.Role,
+					fmtStr,
+					origin,
+					tui.Truncate(sk.Name, 40))
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().BoolVar(&discover, "discover", false, "scan local agent skill directories (~/.claude/skills, ~/.gemini/skills, etc.)")
+	cmd.Flags().StringVar(&importPath, "import", "", "import a local SKILL.md file into CAP's skill registry")
+	cmd.Flags().StringVar(&category, "category", "", "optional category override for --import (strategy, static, dynamic, emulation, protocol, writeup)")
+	cmd.Flags().StringVar(&role, "role", "", "optional role override for --import (agent, writeup, both)")
+	cmd.Flags().StringVar(&showID, "show", "", "show full metadata and prompt body for a skill ID")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
+	return cmd
+}
+
+func newAIHarnessCmd() *cobra.Command {
+	var (
+		goal         string
+		modelsCSV    string
+		skillsCSV    string
+		writeupSkill string
+		apkPath      string
+		caseID       string
+		maxSteps     int
+		parallel     bool
+		locale       string
+		jsonOut      bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "harness",
+		Short: "Run a multi-model RE harness campaign with cross-model consensus",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			errOut := cmd.ErrOrStderr()
+			cleanGoal := strings.TrimSpace(goal)
+			if cleanGoal == "" {
+				return fmt.Errorf("--goal is required")
+			}
+
+			mgr, err := openAIManager()
+			if err != nil {
+				return err
+			}
+
+			resolvedCaseID, caseName, caseAPK, casePkg, caseSO, ctxSummary := resolveCLICaseContext(caseID, mgr, false)
+			effAPK := strings.TrimSpace(apkPath)
+			if effAPK == "" {
+				effAPK = caseAPK
+			}
+			effLocale := strings.TrimSpace(locale)
+			if effLocale == "" {
+				effLocale = string(i18n.Lang())
+			}
+
+			tools := []ai.AgentToolSpec{
+				{
+					Name:        "shell_probe",
+					Description: "Execute a strictly allowlisted read-only diagnostic command (adb devices -l, frida-ps -U, cap ai status, etc.).",
+					ArgsHint:    `{"command": "cap ai status"}`,
+				},
+			}
+			execTool := func(ctx context.Context, call ai.AgentToolCall) (string, error) {
+				if strings.TrimSpace(call.Tool) != "shell_probe" {
+					return "", fmt.Errorf("tool %q is not available in CLI harness mode", call.Tool)
+				}
+				cmdStr, _ := call.Args["command"].(string)
+				res := ai.RunDiagnosticCommand(ctx, cmdStr, 25*time.Second, nil)
+				raw, _ := json.Marshal(res)
+				if !res.Allowed {
+					return string(raw), fmt.Errorf("command blocked: %s", res.BlockedReason)
+				}
+				return string(raw), nil
+			}
+
+			var emit func(ai.HarnessEvent)
+			if !jsonOut {
+				emit = func(ev ai.HarnessEvent) {
+					if ev.Message != "" {
+						fmt.Fprintf(errOut, "[harness:%s] %s\n", ev.Phase, ev.Message)
+					}
+				}
+			}
+
+			cleanWriteup := strings.TrimSpace(writeupSkill)
+			req := ai.HarnessRunRequest{
+				CaseID:             resolvedCaseID,
+				CaseName:           caseName,
+				Goal:               cleanGoal,
+				TargetAPK:          effAPK,
+				PackageName:        casePkg,
+				TargetSO:           caseSO,
+				ProfileIDs:         splitCommaListCLI(modelsCSV),
+				SkillIDs:           splitCommaListCLI(skillsCSV),
+				WriteupSkillID:     cleanWriteup,
+				AutoWriteup:        cleanWriteup != "",
+				MaxStepsPerModel:   maxSteps,
+				Parallel:           parallel,
+				Locale:             effLocale,
+				CaseContextSummary: ctxSummary,
+			}
+
+			run, err := mgr.RunHarness(cmdBaseContext(cmd), req, tools, execTool, emit)
+			if err != nil {
+				return err
+			}
+
+			if jsonOut {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(run)
+			}
+
+			styled := isStyledWriter(out)
+			th := cliTheme(styled)
+			if styled {
+				printSectionHeader(out, th, i18n.T("cli.ai.harness.title"), fmt.Sprintf("%s · %d trials", run.Status, len(run.Trials)))
+			}
+			fmt.Fprintf(out, "Run ID:       %s (case=%s · status=%s · tokens=%s · %dms)\n",
+				run.ID, run.CaseID, run.Status, formatTokenCountCLI(run.TotalTokens), run.ElapsedMs)
+			fmt.Fprintf(out, "Goal:         %s\n\n", run.Goal)
+
+			fmt.Fprintf(out, "%-22s %-11s %-12s %-6s %10s %8s\n", "MODEL", "STATUS", "VERDICT", "STEPS", "TOKENS", "ELAPSED")
+			for _, tr := range run.Trials {
+				verdict := tr.Verdict
+				if verdict == "" {
+					verdict = "-"
+				}
+				fmt.Fprintf(out, "%-22s %-11s %-12s %-6d %10s %7dms\n",
+					tui.Truncate(tr.Model, 22),
+					tr.Status,
+					verdict,
+					len(tr.Steps),
+					formatTokenCountCLI(tr.TotalTokens),
+					tr.ElapsedMs)
+			}
+
+			if run.Consensus != nil {
+				fmt.Fprintf(out, "\nConsensus (%s · verdict=%s):\n%s\n",
+					run.Consensus.SynthesisModel, run.Consensus.OverallVerdict, strings.TrimSpace(run.Consensus.ExecutiveSummary))
+				if len(run.Consensus.AgreedFindings) > 0 {
+					fmt.Fprintln(out, "\nAgreed Findings:")
+					for _, f := range run.Consensus.AgreedFindings {
+						fmt.Fprintf(out, "  - %s\n", f)
+					}
+				}
+				if len(run.Consensus.Divergences) > 0 {
+					fmt.Fprintln(out, "\nDivergences:")
+					for _, d := range run.Consensus.Divergences {
+						fmt.Fprintf(out, "  - %s\n", d)
+					}
+				}
+			}
+
+			if len(run.Writeups) > 0 {
+				latest := run.Writeups[len(run.Writeups)-1]
+				fmt.Fprintf(out, "\nGenerated Writeup: %s (%s)\n", latest.Title, latest.Format)
+				if latest.SavedPath != "" {
+					fmt.Fprintf(out, "Saved Path:        %s\n", latest.SavedPath)
+				}
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&goal, "goal", "", "reverse-engineering investigation goal (required)")
+	cmd.Flags().StringVar(&modelsCSV, "models", "", "comma-separated AI profile IDs to compare (defaults to active profile)")
+	cmd.Flags().StringVar(&skillsCSV, "skills", "", "comma-separated RE skill IDs to inject")
+	cmd.Flags().StringVar(&writeupSkill, "writeup", "", "optional writeup skill ID to auto-generate after consensus (reverse-writeup | arxiv-writeup)")
+	cmd.Flags().StringVar(&apkPath, "apk", "", "optional target APK file path")
+	cmd.Flags().StringVar(&caseID, "case", "", "optional RE Case ID (defaults to active case or scratchpad)")
+	cmd.Flags().IntVar(&maxSteps, "steps", 8, "maximum steps per model trial (-1 for unlimited)")
+	cmd.Flags().BoolVar(&parallel, "parallel", false, "run model trials concurrently")
+	cmd.Flags().StringVar(&locale, "locale", "", "response language (en, zh-CN)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
+	return cmd
+}
+
+func newAIWriteupCmd() *cobra.Command {
+	var (
+		skillID   string
+		caseID    string
+		profileID string
+		author    string
+		outPath   string
+		locale    string
+		notesText string
+		jsonOut   bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "writeup",
+		Short: "Generate a Markdown reverse writeup or academic arXiv HTML paper",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			mgr, err := openAIManager()
+			if err != nil {
+				return err
+			}
+
+			resolvedCaseID, caseName, _, _, _, ctxSummary := resolveCLICaseContext(caseID, mgr, true)
+			effLocale := strings.TrimSpace(locale)
+			if effLocale == "" {
+				effLocale = string(i18n.Lang())
+			}
+			effSkill := strings.TrimSpace(skillID)
+			if effSkill == "" {
+				effSkill = "reverse-writeup"
+			}
+			effAuthor := strings.TrimSpace(author)
+			if effAuthor == "" {
+				effAuthor = "0xAF"
+			}
+
+			wup, err := mgr.GenerateWriteup(cmdBaseContext(cmd), ai.WriteupGenerateRequest{
+				CaseID:             resolvedCaseID,
+				CaseName:           caseName,
+				SkillID:            effSkill,
+				ProfileID:          strings.TrimSpace(profileID),
+				Author:             effAuthor,
+				Locale:             effLocale,
+				AdditionalNotes:    strings.TrimSpace(notesText),
+				CaseContextSummary: ctxSummary,
+				SaveToDisk:         strings.TrimSpace(outPath) == "",
+				RedactSecrets:      true,
+			})
+			if err != nil {
+				return err
+			}
+
+			if cleanOut := strings.TrimSpace(outPath); cleanOut != "" {
+				if dir := filepath.Dir(cleanOut); dir != "" && dir != "." {
+					if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+						return fmt.Errorf("create output directory: %w", mkErr)
+					}
+				}
+				if wrErr := os.WriteFile(cleanOut, []byte(wup.Content), 0o644); wrErr != nil {
+					return fmt.Errorf("write output file %s: %w", cleanOut, wrErr)
+				}
+				wup.SavedPath = cleanOut
+			}
+
+			if jsonOut {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(wup)
+			}
+
+			styled := isStyledWriter(out)
+			th := cliTheme(styled)
+			if styled {
+				printSectionHeader(out, th, i18n.T("cli.ai.writeup.title"), fmt.Sprintf("%s · %s", wup.SkillID, wup.Format))
+			}
+			if strings.TrimSpace(outPath) != "" {
+				fmt.Fprintf(out, "Generated %s writeup %q (%s · %d bytes)\nSaved to: %s\n",
+					wup.Format, wup.Title, wup.Model, len(wup.Content), wup.SavedPath)
+				return nil
+			}
+			fmt.Fprintln(out, wup.Content)
+			if wup.SavedPath != "" {
+				fmt.Fprintf(cmd.ErrOrStderr(), "Saved report to: %s\n", wup.SavedPath)
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&skillID, "skill", "reverse-writeup", "writeup skill ID (reverse-writeup | arxiv-writeup | custom)")
+	cmd.Flags().StringVar(&caseID, "case", "", "RE Case ID (defaults to active case or scratchpad)")
+	cmd.Flags().StringVar(&profileID, "profile", "", "AI profile ID used to author the writeup")
+	cmd.Flags().StringVar(&author, "author", "0xAF", "byline author name (used in arXiv/technical reports)")
+	cmd.Flags().StringVar(&outPath, "out", "", "optional output file path to write the generated report")
+	cmd.Flags().StringVar(&locale, "locale", "", "response language (en, zh-CN)")
+	cmd.Flags().StringVar(&notesText, "notes", "", "optional extra caveats or guidance for the writeup")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
 	return cmd
 }

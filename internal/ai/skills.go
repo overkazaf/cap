@@ -36,7 +36,7 @@ const (
 	maxSkillIDLength         = 80
 	maxSkillPromptBytes      = 256 * 1024
 	maxSkillImportFileBytes  = 512 * 1024
-	maxDiscoverLocalSkills   = 200
+	maxDiscoverLocalSkills   = 500
 	maxAgentPromptTotalRunes = 20000
 	maxAgentPromptPerSkill   = 4500
 )
@@ -850,7 +850,7 @@ func (s *SkillStore) ImportFromMarkdownFile(path, category, role string) (RESkil
 
 // DiscoverLocalSkills scans standard local agent skill directories under
 // homeDir (~/.claude/skills, ~/.gemini/skills, ~/.codex/skills,
-// ~/.agents/skills) in read-only mode (bounded to 200 candidates) and flags
+// ~/.agents/skills) in read-only mode (bounded to 500 candidates) and flags
 // skills already imported into the store.
 func (s *SkillStore) DiscoverLocalSkills(homeDir string) []LocalSkillCandidate {
 	home := strings.TrimSpace(homeDir)

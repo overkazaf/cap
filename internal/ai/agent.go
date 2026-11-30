@@ -98,6 +98,7 @@ type AgentSession struct {
 	PackageName           string      `json:"package_name,omitempty"`
 	TargetSO              string      `json:"target_so,omitempty"`
 	DeviceSerial          string      `json:"device_serial,omitempty"`
+	SkillIDs              []string    `json:"skill_ids,omitempty"`
 	MaxSteps              int         `json:"max_steps"`
 	Steps                 []AgentStep `json:"steps"`
 	FinalSummary          string      `json:"final_summary,omitempty"`
@@ -115,6 +116,9 @@ func (s *AgentSession) Clone() *AgentSession {
 		return nil
 	}
 	cp := *s
+	if s.SkillIDs != nil {
+		cp.SkillIDs = append([]string(nil), s.SkillIDs...)
+	}
 	cp.Steps = make([]AgentStep, len(s.Steps))
 	for i, step := range s.Steps {
 		cp.Steps[i] = step.Clone()
@@ -139,9 +143,10 @@ type AgentRunRequest struct {
 	MaxSteps     int    `json:"max_steps,omitempty"`
 	TargetAPK    string `json:"target_apk,omitempty"`
 	PackageName  string `json:"package_name,omitempty"`
-	TargetSO     string `json:"target_so,omitempty"`
-	DeviceSerial string `json:"device_serial,omitempty"`
-	Resume       bool   `json:"resume,omitempty"`
+	TargetSO     string   `json:"target_so,omitempty"`
+	DeviceSerial string   `json:"device_serial,omitempty"`
+	SkillIDs     []string `json:"skill_ids,omitempty"`
+	Resume       bool     `json:"resume,omitempty"`
 }
 
 // AgentEvent reports live progress transitions during RunAgent and ApproveAgentStep.
@@ -167,10 +172,11 @@ type activeAgentRun struct {
 // AgentRunner executes and persists case-scoped goal-driven ReAct agent sessions
 // in <capDir>/ai-agent/<safeCaseID>.json with atomic 0600 file writes.
 type AgentRunner struct {
-	store    *ConfigStore
-	usage    *UsageStore
-	client   *Client
-	agentDir string
+	store      *ConfigStore
+	usage      *UsageStore
+	skillStore *SkillStore
+	client     *Client
+	agentDir   string
 
 	fileMu  sync.Mutex // lock order: always acquire fileMu before mu
 	mu      sync.Mutex
@@ -197,6 +203,30 @@ func (r *AgentRunner) SetUsageStore(u *UsageStore) {
 	r.mu.Lock()
 	r.usage = u
 	r.mu.Unlock()
+}
+
+// SetSkillStore attaches an optional SkillStore so requested RE skills can be
+// injected into the ReAct agent system prompt.
+func (r *AgentRunner) SetSkillStore(s *SkillStore) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.skillStore = s
+	r.mu.Unlock()
+}
+
+func (r *AgentRunner) resolveAgentSkills(ids []string) []RESkill {
+	if r == nil || len(ids) == 0 {
+		return nil
+	}
+	r.mu.Lock()
+	ss := r.skillStore
+	r.mu.Unlock()
+	if ss == nil {
+		return nil
+	}
+	return ss.ResolveEnabled(ids, SkillRoleAgent)
 }
 
 func (r *AgentRunner) recordUsage(rec UsageRecord) {
@@ -582,6 +612,9 @@ func (r *AgentRunner) RunAgent(
 		if strings.TrimSpace(req.DeviceSerial) != "" {
 			session.DeviceSerial = strings.TrimSpace(req.DeviceSerial)
 		}
+		if len(req.SkillIDs) > 0 {
+			session.SkillIDs = dedupeStrings(req.SkillIDs)
+		}
 		if session.CreatedAt == "" {
 			session.CreatedAt = now
 		}
@@ -603,6 +636,7 @@ func (r *AgentRunner) RunAgent(
 			PackageName:  strings.TrimSpace(req.PackageName),
 			TargetSO:     strings.TrimSpace(req.TargetSO),
 			DeviceSerial: strings.TrimSpace(req.DeviceSerial),
+			SkillIDs:     dedupeStrings(req.SkillIDs),
 			MaxSteps:     normalizeAgentMaxSteps(req.MaxSteps),
 			Steps:        []AgentStep{},
 			CreatedAt:    now,
@@ -836,7 +870,8 @@ func (r *AgentRunner) executeLoop(
 		}
 	}
 
-	systemPrompt := buildAgentSystemPrompt(tools, locale)
+	activeSkills := r.resolveAgentSkills(session.SkillIDs)
+	systemPrompt := buildAgentSystemPrompt(tools, locale, activeSkills...)
 	followUpStartIdx := len(session.Steps)
 
 	for iter := 0; stepBudget < 0 || iter < stepBudget; iter++ {
@@ -1254,7 +1289,7 @@ func parseAgentDecision(raw string) agentDecision {
 	}
 }
 
-func buildAgentSystemPrompt(tools []AgentToolSpec, locale string) string {
+func buildAgentSystemPrompt(tools []AgentToolSpec, locale string, skills ...RESkill) string {
 	var b strings.Builder
 	b.WriteString("You are CAP's Case-Scoped Autonomous Reverse Engineering & Security Analysis ReAct Agent.\n")
 	if NormalizeLocale(locale) == "zh-CN" {
@@ -1296,6 +1331,11 @@ Rules:
 - Never repeat an identical failing tool call with the same arguments.
 - Once you have enough evidence to satisfy the goal (or follow-up), set action to "finish" and provide a clear summary.
 - If blocked on user decision or missing input, set action to "ask_user".`)
+
+	if skillSection := strings.TrimSpace(FormatSkillsForAgentPrompt(skills)); skillSection != "" {
+		b.WriteString("\n\n")
+		b.WriteString(skillSection)
+	}
 
 	return b.String()
 }

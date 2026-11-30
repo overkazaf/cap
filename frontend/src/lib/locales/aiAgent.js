@@ -71,6 +71,8 @@ registerMessages('aiAgent', {
       contextApk: 'APK',
       contextPkg: 'Pkg',
       contextSo: 'SO',
+      skillsLabel: 'Active RE Skills',
+      skillsCount: '{count} active',
       startBtn: 'Start Agent',
       startingBtn: 'Starting…',
       resumeBtn: 'Resume Cached Session',
@@ -155,6 +157,7 @@ registerMessages('aiAgent', {
     summary: {
       title: 'Final Summary',
       copyBtn: 'Copy Summary',
+      writeupBtn: 'Writeup / arXiv',
       saveNoteBtn: 'Save Summary to Case Note',
       savingNoteBtn: 'Saving…',
       savedNoteBtn: 'Saved to Case Note',
@@ -264,6 +267,8 @@ registerMessages('aiAgent', {
       contextApk: 'APK',
       contextPkg: '包名',
       contextSo: 'SO',
+      skillsLabel: '激活逆向技能',
+      skillsCount: '已选 {count} 项',
       startBtn: '启动 Agent',
       startingBtn: '正在启动…',
       resumeBtn: '恢复缓存会话',
@@ -348,6 +353,7 @@ registerMessages('aiAgent', {
     summary: {
       title: '最终总结',
       copyBtn: '复制总结',
+      writeupBtn: '生成 Writeup / arXiv',
       saveNoteBtn: '保存总结到案例笔记',
       savingNoteBtn: '保存中…',
       savedNoteBtn: '已保存至案例笔记',

@@ -10,6 +10,7 @@
     getPageMeta,
     stageSubTabs,
     setStageSubTab,
+    pipelineHubTab,
   } from './lib/navigation.js'
   import { pipelineIntakeRunning } from './lib/pipelineState.js'
   import { openPalette, togglePalette } from './lib/commandPalette.js'
@@ -46,7 +47,8 @@
     resetOnboarding,
     maybeAutoOpenWelcome,
   } from './lib/onboardingState.js'
-  import { refreshAIConfig } from './lib/aiState.js'
+  import { refreshAIConfig, requestOpenAISettings } from './lib/aiState.js'
+  import { reHarnessRunning } from './lib/reHarnessState.js'
   import {
     openAIAgentDrawer,
     closeAIAgentDrawer,
@@ -511,6 +513,29 @@
       keywords: 'ai agent autonomous goal react thinking apk 自主 智能体 目标 思考',
       badge: $aiAgentRunning ? $t('aiAgent.topbar.runningBadge') : ($activeRECase?.name || ''),
       run: toggleAIAgentDrawer,
+    },
+    {
+      id: 're-harness:open',
+      label: $t('reHarness.palette.openHarness'),
+      category: $t('common.palette.categories.actions'),
+      icon: 'columns',
+      keywords: 'harness multi model compare consensus writeup arxiv paper 多模型 对比 共识 报告 论文',
+      badge: $reHarnessRunning ? $t('reHarness.status.running') : '',
+      run: () => {
+        pipelineHubTab.set('harness')
+        navigate('pipeline')
+      },
+    },
+    {
+      id: 're-skills:manage',
+      label: $t('reHarness.palette.manageSkills'),
+      category: $t('common.palette.categories.actions'),
+      icon: 'sliders',
+      keywords: 'skills skill.md playbook prompt import claude reverse 逆向 技能 剧本 导入',
+      run: () => {
+        requestOpenAISettings()
+        navigate('settings')
+      },
     },
     {
       id: 'notes:quick-drawer',

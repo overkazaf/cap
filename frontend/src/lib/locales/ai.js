@@ -155,6 +155,8 @@ registerMessages('ai', {
         colLatency: 'Latency',
         kinds: {
           agent: 'Agent',
+          harness: 'Harness',
+          writeup: 'Writeup',
           diagnose: 'Diagnose',
           auto_heal: 'Auto-Heal',
           test: 'Test',
@@ -476,6 +478,8 @@ registerMessages('ai', {
         colLatency: '耗时',
         kinds: {
           agent: 'Agent',
+          harness: '多模型 Harness',
+          writeup: '报告生成',
           diagnose: '诊断',
           auto_heal: '自愈',
           test: '测试',

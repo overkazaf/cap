@@ -24,6 +24,7 @@
     openAIAgentDrawer,
     promptGoalAfterAPKImport,
   } from '../lib/aiAgentState.js'
+  import { reHarnessRunning } from '../lib/reHarnessState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatDuration, formatTime } from '../lib/format.js'
   import { registerCommands } from '../lib/commandPalette.js'
@@ -31,6 +32,7 @@
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
   import Button from '../components/Button.svelte'
+  import REHarnessPanel from '../components/REHarnessPanel.svelte'
   import Notebook from './Notebook.svelte'
 
   const api = () => window?.go?.wailsgui?.App
@@ -284,6 +286,14 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           icon: 'bookmark',
           keywords: 'notebook cases artifacts notes',
           run: () => pipelineHubTab.set('notebook'),
+        },
+        {
+          id: 'pipeline.tab-harness',
+          label: _t('pipeline.commands.tabHarness'),
+          category: _t('pipeline.commands.category'),
+          icon: 'columns',
+          keywords: 'harness multi model compare writeup arxiv consensus',
+          run: () => pipelineHubTab.set('harness'),
         },
         {
           id: 'pipeline.run-intake',
@@ -1126,6 +1136,15 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         </Button>
 
         <Button
+          variant={activeTab === 'harness' ? 'primary' : 'secondary'}
+          size="sm"
+          icon="columns"
+          on:click={() => pipelineHubTab.set('harness')}
+        >
+          {$t('pipeline.topbar.harnessStudio')}
+        </Button>
+
+        <Button
           variant="primary"
           size="sm"
           icon="plus"
@@ -1190,6 +1209,21 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         <span>{$t('pipeline.tabs.notebook')}</span>
         {#if $reCases?.length > 0}
           <span class="tab-badge mono tabular-nums">{$reCases.length}</span>
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'harness'}
+        class="hub-tab"
+        class:active={activeTab === 'harness'}
+        on:click={() => pipelineHubTab.set('harness')}
+      >
+        <Icon name="columns" size={13} />
+        <span>{$t('pipeline.tabs.harness')}</span>
+        {#if $reHarnessRunning}
+          <span class="tab-pulse" aria-hidden="true"></span>
         {/if}
       </button>
     </div>
@@ -2094,6 +2128,12 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   {:else if activeTab === 'notebook'}
     <div class="notebook-embed">
       <Notebook />
+    </div>
+
+  <!-- ==================== Tab 4: Multi-Model RE Harness & Writeup Studio ==================== -->
+  {:else if activeTab === 'harness'}
+    <div class="hub-scroll">
+      <REHarnessPanel />
     </div>
   {/if}
 </div>

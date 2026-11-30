@@ -15,6 +15,7 @@
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
   import Button from './Button.svelte'
+  import RESkillsPanel from './RESkillsPanel.svelte'
 
   const api = () => window?.go?.wailsgui?.App
 
@@ -409,6 +410,10 @@
     switch (String(kind || '').toLowerCase()) {
       case 'agent':
         return 'accent'
+      case 'harness':
+        return 'info'
+      case 'writeup':
+        return 'success'
       case 'diagnose':
         return 'purple'
       case 'auto_heal':
@@ -1233,6 +1238,9 @@
       {/if}
     {/if}
   </div>
+
+  <!-- Configurable RE Skills & Local SKILL.md Importer -->
+  <RESkillsPanel />
 </div>
 
 <style>

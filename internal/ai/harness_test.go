@@ -760,14 +760,19 @@ func TestHarnessAutoWriteupEndToEnd(t *testing.T) {
 
 func TestHarnessCancelMidRun(t *testing.T) {
 	reqStarted := make(chan struct{})
+	release := make(chan struct{})
 	var once sync.Once
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		once.Do(func() { close(reqStarted) })
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
 	})
 
 	runner, store, _, baseURL := setupHarnessTestEnv(t, handler)
+	defer close(release)
 	_, _ = store.UpsertProfile(ProviderConfig{ID: "p1", Name: "M1", Provider: ProviderOpenAICompat, BaseURL: baseURL + "/v1", Model: "m1", Enabled: true})
 	_, _ = store.UpsertProfile(ProviderConfig{ID: "p2", Name: "M2", Provider: ProviderOpenAICompat, BaseURL: baseURL + "/v1", Model: "m2", Enabled: true})
 

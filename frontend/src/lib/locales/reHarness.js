@@ -2,6 +2,10 @@ import { registerMessages } from '../i18n.js'
 
 registerMessages('reHarness', {
   en: {
+    palette: {
+      openHarness: 'Multi-Model RE Harness & Writeup Studio',
+      manageSkills: 'Manage RE Skills & Local SKILL.md Imports',
+    },
     categories: {
       all: 'All',
       strategy: 'Strategy',
@@ -273,6 +277,10 @@ registerMessages('reHarness', {
     },
   },
   'zh-CN': {
+    palette: {
+      openHarness: '多模型逆向 Harness 与报告工作室',
+      manageSkills: '管理逆向技能与本地 SKILL.md 导入',
+    },
     categories: {
       all: '全部',
       strategy: '策略规划',

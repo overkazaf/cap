@@ -19,6 +19,11 @@
     refreshRECases,
     selectRECase,
   } from '../lib/notebookState.js'
+  import { isAIConfigured } from '../lib/aiState.js'
+  import {
+    openAIAgentDrawer,
+    promptGoalAfterAPKImport,
+  } from '../lib/aiAgentState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatDuration, formatTime } from '../lib/format.js'
   import { registerCommands } from '../lib/commandPalette.js'
@@ -967,6 +972,9 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         intakeTargetSo = saved?.target_so || newCaseForm.target_so || ''
         showNewCaseModal = false
         toast.success(translate('pipeline.toast.caseCreated', { name: saved?.name || name }))
+        if ($isAIConfigured && saved?.target_apk) {
+          promptGoalAfterAPKImport(saved)
+        }
       }
     } catch (e) {
       if (!destroyed) {
@@ -1107,6 +1115,15 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                 })}
           </Badge>
         {/if}
+
+        <Button
+          variant="secondary"
+          size="sm"
+          icon="sparkles"
+          on:click={() => openAIAgentDrawer({ caseId: $activeRECase?.id || '' })}
+        >
+          {$t('aiAgent.topbar.label')}
+        </Button>
 
         <Button
           variant="primary"

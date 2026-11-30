@@ -18,6 +18,8 @@
     normalizeUndoKey,
     requestOpenAISettings,
   } from '../lib/aiState.js'
+  import { openAIAgentDrawer } from '../lib/aiAgentState.js'
+  import { activeRECase } from '../lib/notebookState.js'
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
   import Button from './Button.svelte'
@@ -38,9 +40,14 @@
   let currentCode = ''
   let diffViewMode = 'diff' // 'diff' | 'full'
   let preDiagOpen = false
+  let thinkingOpen = true
   let applyingPatch = false
   let applyingConfig = false
   let appliedConfigCount = 0
+
+  // Diagnostic command execution state (keyed by command index)
+  let cmdExecResults = {}
+  let runningAllCmds = false
 
   // Multi-round Auto-Heal timeline state
   let loopRunning = false
@@ -100,6 +107,8 @@
     ? Object.entries(result.config_changes)
     : []
   $: commandHints = Array.isArray(result?.command_hints) ? result.command_hints.filter(Boolean) : []
+  $: executedCmdCount = Object.values(cmdExecResults).filter((entry) => entry && !entry.running && entry.result).length
+  $: anyCmdRunning = runningAllCmds || Object.values(cmdExecResults).some((entry) => Boolean(entry?.running))
   $: showTimelineSection = Boolean(
     session?.canAutoLoop ||
     loopRunning ||
@@ -330,9 +339,12 @@
     currentCode = typeof sess.code === 'string' ? sess.code : ''
     diffViewMode = 'diff'
     preDiagOpen = false
+    thinkingOpen = true
     applyingPatch = false
     applyingConfig = false
     appliedConfigCount = 0
+    cmdExecResults = {}
+    runningAllCmds = false
     lastSessionAutoLoopRunning = Boolean(sess.autoLoopRunning)
     loopRunning = Boolean(sess.autoLoopRunning)
     cancellingLoop = false
@@ -355,7 +367,7 @@
     }
   }
 
-  async function runDiagnose() {
+  async function runDiagnose(extraErrorContext = '') {
     const sess = $aiHealSession
     if (!sess) return
     const app = api()
@@ -368,12 +380,21 @@
     diagnosing = true
     diagnoseError = ''
     appliedConfigCount = 0
+    cmdExecResults = {}
+    runningAllCmds = false
+    thinkingOpen = true
+
+    const baseErr = sess.errorText || ''
+    const extraCtx = typeof extraErrorContext === 'string' ? extraErrorContext.trim() : ''
+    const mergedErr = extraCtx
+      ? (baseErr ? `${baseErr}\n\n${extraCtx}` : extraCtx)
+      : baseErr
 
     const req = {
       scope: sess.scope || 'general',
       code: currentCode,
       language: sess.language || '',
-      error_text: sess.errorText || '',
+      error_text: mergedErr,
       logs: sess.logs || '',
       metadata: sess.metadata || {},
       locale: $locale || 'en',
@@ -401,6 +422,121 @@
         diagnosing = false
       }
     }
+  }
+
+  async function runSingleCommandHint(idx, cmd) {
+    const app = api()
+    if (!app?.RunAIDiagnosticCommand) {
+      toast.error(translate('ai.settings.toast.backendUnavailable'))
+      return null
+    }
+    const activeSid = lastSessionId
+    cmdExecResults = {
+      ...cmdExecResults,
+      [idx]: { running: true, result: cmdExecResults[idx]?.result || null },
+    }
+    try {
+      const res = await app.RunAIDiagnosticCommand(cmd)
+      if (destroyed || lastSessionId !== activeSid) return null
+      cmdExecResults = {
+        ...cmdExecResults,
+        [idx]: { running: false, result: res },
+      }
+      if (res && res.allowed === false) {
+        toast.warning(translate('ai.drawer.toast.cmdRunBlocked', { reason: res.blocked_reason || '' }))
+      }
+      return res
+    } catch (e) {
+      if (destroyed || lastSessionId !== activeSid) return null
+      const errMsg = e?.message || String(e)
+      cmdExecResults = {
+        ...cmdExecResults,
+        [idx]: {
+          running: false,
+          result: {
+            command: cmd,
+            allowed: true,
+            exit_code: -1,
+            stdout: '',
+            stderr: errMsg,
+            elapsed_ms: 0,
+          },
+        },
+      }
+      toast.error(translate('ai.drawer.toast.cmdRunFailed', { error: errMsg }))
+      return null
+    }
+  }
+
+  async function runAllCommandHints() {
+    if (runningAllCmds || commandHints.length === 0) return
+    const activeSid = lastSessionId
+    runningAllCmds = true
+    try {
+      for (let i = 0; i < commandHints.length; i++) {
+        if (destroyed || lastSessionId !== activeSid) break
+        await runSingleCommandHint(i, commandHints[i])
+      }
+    } finally {
+      if (!destroyed) runningAllCmds = false
+    }
+  }
+
+  function formatCommandOutputText(res) {
+    if (!res) return ''
+    const parts = []
+    if (res.stdout) parts.push(res.stdout)
+    if (res.stderr) parts.push(res.stderr)
+    return parts.join('\n').trim()
+  }
+
+  function handleRediagnoseWithCommandOutput() {
+    const sections = []
+    for (let i = 0; i < commandHints.length; i++) {
+      const entry = cmdExecResults[i]
+      if (!entry || entry.running || !entry.result) continue
+      const r = entry.result
+      if (r.allowed === false) {
+        sections.push(`$ ${r.command}\n[blocked: ${r.blocked_reason || 'not allowlisted'}]`)
+      } else {
+        const lines = [`$ ${r.command} (exit=${r.exit_code}, ${r.elapsed_ms || 0}ms)`]
+        if (r.stdout) lines.push(`stdout:\n${r.stdout}`)
+        if (r.stderr) lines.push(`stderr:\n${r.stderr}`)
+        sections.push(lines.join('\n'))
+      }
+    }
+    if (sections.length === 0) return
+    const appendix = `--- Executed Diagnostic Commands Output ---\n${sections.join('\n\n')}`
+    updateAIHealSession({
+      errorText: session?.errorText ? `${session.errorText}\n\n${appendix}` : appendix,
+    })
+    runDiagnose(appendix)
+  }
+
+  function handleHandOffToAgent() {
+    const sess = $aiHealSession
+    const parts = []
+    if (sess?.scope) {
+      parts.push(`[${String(sess.scope).toUpperCase()}]`)
+    }
+    if (result?.root_cause) {
+      parts.push(`Diagnose and resolve: ${result.root_cause}`)
+    } else if (sess?.errorText) {
+      parts.push(`Diagnose and resolve error: ${String(sess.errorText).slice(0, 260)}`)
+    } else if (sess?.title) {
+      parts.push(`Investigate and resolve: ${sess.title}`)
+    }
+    if (result?.verify_hint) {
+      parts.push(`Verification goal: ${result.verify_hint}`)
+    }
+    const goal = parts.join(' — ').trim()
+    closeAIHealModal()
+    openAIAgentDrawer({
+      caseId: $activeRECase?.id || '',
+      goal,
+      focusGoalInput: !goal,
+    })
+    toast.info(translate('ai.drawer.toast.handedOffToAgent'))
   }
 
   async function handleApplyPatch(andRerun = false) {
@@ -953,6 +1089,37 @@
             </Button>
           </section>
         {:else}
+          <!-- Collapsible AI Thinking Panel -->
+          {#if result.thinking && String(result.thinking).trim()}
+            <section class="section-card cap-card thinking-card">
+              <div class="thinking-head">
+                <button
+                  type="button"
+                  class="thinking-toggle"
+                  on:click={() => (thinkingOpen = !thinkingOpen)}
+                >
+                  <Icon name={thinkingOpen ? 'chevron-down' : 'chevron-right'} size={13} />
+                  <Icon name="sparkles" size={13} />
+                  <span>{$t('ai.drawer.thinking.title')}</span>
+                  <Badge variant="purple" size="xs" mono>
+                    {$t('ai.drawer.thinking.charsBadge', { count: String(result.thinking).trim().length })}
+                  </Badge>
+                </button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  icon="copy"
+                  on:click={() => copyToClipboard(result.thinking, translate('ai.drawer.toast.thinkingCopied'))}
+                >
+                  {$t('ai.drawer.thinking.copyBtn')}
+                </Button>
+              </div>
+              {#if thinkingOpen}
+                <pre class="thinking-body mono">{result.thinking}</pre>
+              {/if}
+            </section>
+          {/if}
+
           <!-- Diagnosis Summary Card -->
           <section class="section-card cap-card">
             <div class="section-head">
@@ -1240,7 +1407,7 @@
             </section>
           {/if}
 
-          <!-- Advisory Command Hints (NEVER auto-executes) -->
+          <!-- Diagnostic Command Hints (1-Click Allowlisted Execution) -->
           {#if commandHints.length > 0}
             <section class="section-card cap-card">
               <div class="section-head">
@@ -1248,24 +1415,112 @@
                   <Icon name="terminal" size={14} />
                   <span>{$t('ai.drawer.commandHints.title')}</span>
                 </div>
-                <Badge variant="warning" size="xs">
-                  <Icon name="alert-triangle" size={11} />
-                  <span>{$t('ai.drawer.commandHints.manualBadge')}</span>
-                </Badge>
+                <div class="cmd-head-actions">
+                  {#if executedCmdCount > 0}
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon="refresh"
+                      disabled={diagnosing || anyCmdRunning || !$isAIConfigured}
+                      on:click={handleRediagnoseWithCommandOutput}
+                    >
+                      {$t('ai.drawer.commandHints.rediagnoseWithOutput')}
+                    </Button>
+                  {/if}
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    icon="zap"
+                    loading={runningAllCmds}
+                    disabled={anyCmdRunning}
+                    on:click={runAllCommandHints}
+                  >
+                    {runningAllCmds
+                      ? $t('ai.drawer.commandHints.runningAllBtn')
+                      : $t('ai.drawer.commandHints.runAllBtn')}
+                  </Button>
+                </div>
               </div>
 
               <div class="cmd-list">
                 {#each commandHints as cmd, i (i)}
+                  {@const execState = cmdExecResults[i]}
+                  {@const execRes = execState?.result || null}
+                  {@const isRunning = Boolean(execState?.running)}
                   <div class="cmd-card">
-                    <code class="cmd-code mono">{cmd}</code>
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      icon="copy"
-                      on:click={() => copyToClipboard(cmd, translate('ai.drawer.toast.commandCopied'))}
-                    >
-                      {$t('ai.drawer.commandHints.copyCmd')}
-                    </Button>
+                    <div class="cmd-row">
+                      <code class="cmd-code mono">{cmd}</code>
+                      <div class="cmd-row-actions">
+                        <Button
+                          variant="primary"
+                          size="xs"
+                          icon="play"
+                          loading={isRunning}
+                          disabled={anyCmdRunning}
+                          on:click={() => runSingleCommandHint(i, cmd)}
+                        >
+                          {isRunning
+                            ? $t('ai.drawer.commandHints.runningBtn')
+                            : $t('ai.drawer.commandHints.runBtn')}
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          icon="copy"
+                          on:click={() => copyToClipboard(cmd, translate('ai.drawer.toast.commandCopied'))}
+                        >
+                          {$t('ai.drawer.commandHints.copyCmd')}
+                        </Button>
+                      </div>
+                    </div>
+
+                    {#if execRes}
+                      <div class="cmd-result" class:blocked={execRes.allowed === false}>
+                        <div class="cmd-result-head">
+                          <div class="cmd-result-badges">
+                            {#if execRes.allowed === false}
+                              <Badge variant="warning" size="xs">
+                                <Icon name="shield" size={10} />
+                                <span>{$t('ai.drawer.commandHints.blockedBadge')}</span>
+                              </Badge>
+                              {#if execRes.blocked_reason}
+                                <span class="cmd-blocked-reason">{execRes.blocked_reason}</span>
+                              {/if}
+                            {:else}
+                              <Badge variant={execRes.exit_code === 0 ? 'success' : 'danger'} size="xs" mono>
+                                {$t('ai.drawer.commandHints.exitCode', { code: execRes.exit_code })}
+                              </Badge>
+                              <span class="cmd-elapsed mono tabular-nums">{formatDuration(execRes.elapsed_ms || 0)}</span>
+                            {/if}
+                          </div>
+
+                          {#if formatCommandOutputText(execRes)}
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon="copy"
+                              on:click={() => copyToClipboard(formatCommandOutputText(execRes), translate('ai.drawer.toast.cmdOutputCopied'))}
+                            >
+                              {$t('ai.drawer.commandHints.copyOutput')}
+                            </Button>
+                          {/if}
+                        </div>
+
+                        {#if execRes.allowed !== false}
+                          {#if execRes.stdout}
+                            <div class="cmd-stream-label mono">{$t('ai.drawer.commandHints.stdoutLabel')}</div>
+                            <pre class="cmd-output-pre mono">{execRes.stdout}</pre>
+                          {/if}
+                          {#if execRes.stderr}
+                            <div class="cmd-stream-label stderr mono">{$t('ai.drawer.commandHints.stderrLabel')}</div>
+                            <pre class="cmd-output-pre stderr mono">{execRes.stderr}</pre>
+                          {/if}
+                          {#if !execRes.stdout && !execRes.stderr}
+                            <div class="cmd-no-output mono">{$t('ai.drawer.commandHints.noOutput')}</div>
+                          {/if}
+                        {/if}
+                      </div>
+                    {/if}
                   </div>
                 {/each}
               </div>
@@ -1288,6 +1543,16 @@
               {undoEntries.length > 1
                 ? $t('ai.drawer.footer.undoCount', { count: undoEntries.length })
                 : $t('ai.drawer.footer.undoBtn')}
+            </Button>
+          {/if}
+          {#if $isAIConfigured}
+            <Button
+              variant="secondary"
+              size="sm"
+              icon="sparkles"
+              on:click={handleHandOffToAgent}
+            >
+              {$t('ai.drawer.footer.handOffAgentBtn')}
             </Button>
           {/if}
         </div>
@@ -2098,21 +2363,89 @@
   }
 
   /* Command Hints */
+  /* AI Thinking Collapsible Card */
+  .thinking-card {
+    border-color: var(--status-purple-border);
+    background: var(--bg-elevated);
+  }
+
+  .thinking-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .thinking-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 4px;
+    border: none;
+    background: transparent;
+    color: var(--status-purple);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    border-radius: var(--radius-xs);
+    transition: background var(--transition-fast);
+  }
+
+  .thinking-toggle:hover {
+    background: var(--status-purple-bg);
+  }
+
+  .thinking-body {
+    margin: 0;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 1.5;
+    max-height: 220px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* Command Hints with Live Execution */
+  .cmd-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
   .cmd-list {
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 8px;
   }
 
   .cmd-card {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 8px 10px;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px 10px;
     border-radius: var(--radius-md);
     background: var(--bg-input);
     border: 1px solid var(--border-default);
+  }
+
+  .cmd-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .cmd-row-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .cmd-code {
@@ -2121,6 +2454,83 @@
     word-break: break-all;
     white-space: pre-wrap;
     flex: 1;
+  }
+
+  .cmd-result {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .cmd-result.blocked {
+    border-top-color: var(--status-warning-border);
+  }
+
+  .cmd-result-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .cmd-result-badges {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .cmd-elapsed {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .cmd-blocked-reason {
+    font-size: 11px;
+    color: var(--status-warning);
+    word-break: break-word;
+  }
+
+  .cmd-stream-label {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+  }
+
+  .cmd-stream-label.stderr {
+    color: var(--status-danger);
+  }
+
+  .cmd-output-pre {
+    margin: 0;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--terminal-bg);
+    border: 1px solid var(--border-subtle);
+    color: var(--terminal-fg);
+    font-size: 11px;
+    line-height: 1.45;
+    max-height: 160px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .cmd-output-pre.stderr {
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+  }
+
+  .cmd-no-output {
+    font-size: 11px;
+    color: var(--text-faint);
+    font-style: italic;
   }
 
   /* Auto-Heal Timeline */

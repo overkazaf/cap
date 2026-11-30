@@ -32,6 +32,7 @@
   import ToastHost from './components/ToastHost.svelte'
   import CommandPalette from './components/CommandPalette.svelte'
   import AIHealDrawer from './components/AIHealDrawer.svelte'
+  import AIAgentDrawer from './components/AIAgentDrawer.svelte'
   import NoteDrawer from './components/NoteDrawer.svelte'
   import StageShell from './components/StageShell.svelte'
   import OnboardingWelcomeModal from './components/OnboardingWelcomeModal.svelte'
@@ -46,6 +47,12 @@
     maybeAutoOpenWelcome,
   } from './lib/onboardingState.js'
   import { refreshAIConfig } from './lib/aiState.js'
+  import {
+    openAIAgentDrawer,
+    closeAIAgentDrawer,
+    aiAgentDrawerOpen,
+    aiAgentRunning,
+  } from './lib/aiAgentState.js'
   import {
     activeRECase,
     refreshRECases,
@@ -285,12 +292,25 @@
     openNoteDrawer({ module: resolveNoteModule($currentPage) })
   }
 
+  function toggleAIAgentDrawer() {
+    if ($aiAgentDrawerOpen) {
+      closeAIAgentDrawer()
+      return
+    }
+    openAIAgentDrawer({ caseId: $activeRECase?.id || '' })
+  }
+
   function handleGlobalKeydown(e) {
     if (hasPrimaryMod(e)) {
       const key = e.key.toLowerCase()
       if (key === 'k') {
         e.preventDefault()
         togglePalette()
+        return
+      }
+      if (key === 'i' && !e.shiftKey && !e.altKey) {
+        e.preventDefault()
+        toggleAIAgentDrawer()
         return
       }
       if (key === 'j' && !e.shiftKey && !e.altKey) {
@@ -482,6 +502,16 @@
         run: () => navigate(tool.id),
       }
     }),
+    {
+      id: 'ai-agent:open',
+      label: $t('aiAgent.palette.subtitle'),
+      category: $t('common.palette.categories.actions'),
+      icon: 'sparkles',
+      shortcut: ['Mod', 'I'],
+      keywords: 'ai agent autonomous goal react thinking apk 自主 智能体 目标 思考',
+      badge: $aiAgentRunning ? $t('aiAgent.topbar.runningBadge') : ($activeRECase?.name || ''),
+      run: toggleAIAgentDrawer,
+    },
     {
       id: 'notes:quick-drawer',
       label: $t('common.palette.commands.openQuickNote'),
@@ -761,6 +791,22 @@
       </div>
 
       <div class="topbar-right">
+        <!-- Autonomous AI Agent Trigger Pill -->
+        <button
+          class="ai-agent-pill"
+          class:active={$aiAgentDrawerOpen}
+          class:running={$aiAgentRunning}
+          title={$t('aiAgent.topbar.tooltip')}
+          on:click={toggleAIAgentDrawer}
+        >
+          <Icon name="sparkles" size={14} />
+          <span class="ai-agent-label">{$t('aiAgent.topbar.label')}</span>
+          {#if $aiAgentRunning}
+            <span class="agent-live-dot" aria-hidden="true"></span>
+          {/if}
+          <Kbd keys={['Mod', 'I']} size="xs" />
+        </button>
+
         <!-- Quick Note + Active Case Pill -->
         <button
           class="quick-note-pill"
@@ -1100,6 +1146,7 @@
 <ToastHost />
 <CommandPalette commands={paletteCommands} />
 <AIHealDrawer />
+<AIAgentDrawer />
 <NoteDrawer />
 <OnboardingWelcomeModal />
 <OnboardingTour />
@@ -1500,6 +1547,51 @@
     align-items: center;
     gap: 8px;
     flex-shrink: 0;
+  }
+
+  .ai-agent-pill {
+    height: 28px;
+    padding: 0 7px 0 9px;
+    border: 1px solid var(--accent-border);
+    border-radius: var(--radius-full);
+    background: var(--accent-soft);
+    color: var(--text-primary);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .ai-agent-pill :global(.cap-icon) {
+    color: var(--accent);
+  }
+
+  .ai-agent-pill:hover {
+    background: var(--bg-hover);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .ai-agent-pill.active,
+  .ai-agent-pill.running {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .ai-agent-label {
+    white-space: nowrap;
+  }
+
+  .agent-live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+    animation: cap-pulse 1.5s ease-in-out infinite;
   }
 
   .quick-note-pill {

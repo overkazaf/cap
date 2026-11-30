@@ -205,6 +205,7 @@ func (a *App) Shutdown(ctx context.Context) {
 	_ = a.CancelAIAutoHeal()
 
 	a.mu.Lock()
+	aiMgr := a.aiMgr
 	fridaMgr := a.fridaMgr
 	retoolsMgr := a.retoolsMgr
 	gatewayMgr := a.gatewayMgr
@@ -212,6 +213,9 @@ func (a *App) Shutdown(ctx context.Context) {
 	pipelineMgr := a.pipelineMgr
 	a.mu.Unlock()
 
+	if aiMgr != nil {
+		aiMgr.CancelAllAgents()
+	}
 	if pipelineMgr != nil {
 		pipelineMgr.CancelIntake()
 	}

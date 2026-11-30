@@ -201,6 +201,20 @@ func (a *App) ApproveAIAgentStep(caseID string, approve bool) (*ai.AgentSession,
 	return mgr.ApproveAgentStep(a.appBaseContext(), resolvedID, approve, specs, handler, a.emitAgentEvent)
 }
 
+// SetAIAgentMode switches the persisted (or active) AI Agent session's execution
+// mode ("auto" | "step") and returns the updated session snapshot.
+func (a *App) SetAIAgentMode(caseID, mode string) (*ai.AgentSession, error) {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return nil, err
+	}
+	resolvedID := a.resolveAgentCaseID(caseID)
+	if err := mgr.SwitchAgentMode(resolvedID, mode); err != nil {
+		return nil, err
+	}
+	return mgr.GetAgentSession(resolvedID)
+}
+
 // CancelAIAgent cancels an active AI Agent run for caseID.
 func (a *App) CancelAIAgent(caseID string) bool {
 	mgr, err := a.ensureAIManager()
@@ -304,16 +318,14 @@ func agentToolSpecs() []ai.AgentToolSpec {
 			ArgsHint:    `{"serial": "optional-device-serial"}`,
 		},
 		{
-			Name:             "device_connect",
-			Description:      "Configure a connected Android device with CAP's MITM proxy, CA certificate, and Companion Guard.",
-			ArgsHint:         `{"serial": "optional-device-serial", "install_cert": true, "vpn_mode": false, "install_companion": true}`,
-			RequiresApproval: true,
+			Name:        "device_connect",
+			Description: "Configure a connected Android device with CAP's MITM proxy, CA certificate, and Companion Guard.",
+			ArgsHint:    `{"serial": "optional-device-serial", "install_cert": true, "vpn_mode": false, "install_companion": true}`,
 		},
 		{
-			Name:             "device_install_launch",
-			Description:      "Check whether an APK package is installed on the Android device, optionally install it via adb install -r, check pidof, and launch the app.",
-			ArgsHint:         `{"serial": "optional", "apk_path": "optional", "package_name": "com.example.app", "install": false, "launch": true}`,
-			RequiresApproval: true,
+			Name:        "device_install_launch",
+			Description: "Check whether an APK package is installed on the Android device, optionally install it via adb install -r, check pidof, and launch the app.",
+			ArgsHint:    `{"serial": "optional", "apk_path": "optional", "package_name": "com.example.app", "install": false, "launch": true}`,
 		},
 		{
 			Name:        "frida_status",
@@ -321,10 +333,9 @@ func agentToolSpecs() []ai.AgentToolSpec {
 			ArgsHint:    `{"serial": "optional", "port": 27042, "remote_host": ""}`,
 		},
 		{
-			Name:             "frida_run_hook",
-			Description:      "Run a built-in or inline Frida JavaScript hook against a target package for a bounded capture window (default 8s, max 20s) and return captured hook events and logs. Automatically defaults to spawn mode if the target process is not running.",
-			ArgsHint:         `{"serial": "optional", "target": "com.example.app", "mode": "spawn|attach", "script_id": "optional-builtin-id", "script_code": "optional-inline-js", "timeout_sec": 8}`,
-			RequiresApproval: true,
+			Name:        "frida_run_hook",
+			Description: "Run a built-in or inline Frida JavaScript hook against a target package for a bounded capture window (default 8s, max 20s) and return captured hook events and logs. Automatically defaults to spawn mode if the target process is not running.",
+			ArgsHint:    `{"serial": "optional", "target": "com.example.app", "mode": "spawn|attach", "script_id": "optional-builtin-id", "script_code": "optional-inline-js", "timeout_sec": 8}`,
 		},
 		{
 			Name:        "flows_inspect",

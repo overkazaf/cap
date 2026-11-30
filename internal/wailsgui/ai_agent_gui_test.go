@@ -365,3 +365,98 @@ func TestAIAgentFullLifecycleCacheAndStepApproval(t *testing.T) {
 		t.Fatalf("expected CancelAIAgent to return false for idle case")
 	}
 }
+
+func TestAgentToolSpecsHandsFreeAutoAndSetModeRPC(t *testing.T) {
+	// All 11 built-in CAP agent tools must execute hands-free in Auto-Run mode (no RequiresApproval prompts).
+	specs := agentToolSpecs()
+	if len(specs) != 11 {
+		t.Fatalf("expected 11 CAP agent tools, got %d", len(specs))
+	}
+	for _, spec := range specs {
+		if spec.RequiresApproval {
+			t.Errorf("CAP tool %q unexpectedly has RequiresApproval=true (must run hands-free in Auto-Run mode)", spec.Name)
+		}
+	}
+
+	app := newTestAIAgentApp(t)
+	defer func() {
+		if app.aiMgr != nil {
+			app.aiMgr.CancelAllAgents()
+		}
+	}()
+
+	binDir := t.TempDir()
+	fakeCap := filepath.Join(binDir, "cap")
+	if err := os.WriteFile(fakeCap, []byte("#!/bin/sh\necho 'cap ok'\n"), 0o755); err != nil {
+		t.Fatalf("write fake cap: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var callNum int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&callNum, 1)
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		switch n {
+		case 1:
+			content = `{"plan":"First shell probe","action":"tool","tool":"shell_probe","args":{"command":"cap ai status"}}`
+		case 2:
+			content = `{"plan":"Second shell probe","action":"tool","tool":"shell_probe","args":{"command":"cap ai status"}}`
+		default:
+			content = `{"plan":"Complete","action":"finish","summary":"Both probes completed after switching to auto mode."}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": content}},
+			},
+			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 10},
+		})
+	}))
+	defer srv.Close()
+
+	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
+		ID:       "rpc-mode-prof",
+		Name:     "RPC Mode",
+		Provider: ai.ProviderOpenAICompat,
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-rpc-mode-test-123456",
+		Model:    "mock-model",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertAIProfile: %v", err)
+	}
+	if err := app.SetActiveAIProfile("rpc-mode-prof"); err != nil {
+		t.Fatalf("SetActiveAIProfile: %v", err)
+	}
+
+	// Start in step mode -> pauses on first tool.
+	paused, err := app.StartAIAgent(ai.AgentRunRequest{
+		CaseID:   "case-rpc-mode",
+		Goal:     "Run two probes",
+		Mode:     ai.AgentModeStep,
+		MaxSteps: 6,
+	})
+	if err != nil {
+		t.Fatalf("StartAIAgent(step): %v", err)
+	}
+	if paused.Status != ai.AgentStatusAwaitingApproval {
+		t.Fatalf("expected awaiting_approval, got %q", paused.Status)
+	}
+
+	// Switch to auto mode via Wails RPC and approve -> finishes both probes without pausing again.
+	updated, err := app.SetAIAgentMode("case-rpc-mode", ai.AgentModeAuto)
+	if err != nil {
+		t.Fatalf("SetAIAgentMode: %v", err)
+	}
+	if updated == nil || updated.Mode != ai.AgentModeAuto {
+		t.Fatalf("expected updated mode=auto, got %+v", updated)
+	}
+
+	finished, err := app.ApproveAIAgentStep("case-rpc-mode", true)
+	if err != nil {
+		t.Fatalf("ApproveAIAgentStep: %v", err)
+	}
+	if finished.Status != ai.AgentStatusCompleted || finished.Mode != ai.AgentModeAuto || len(finished.Steps) != 3 {
+		t.Fatalf("unexpected finished session after SetAIAgentMode+Approve: %+v", finished)
+	}
+}

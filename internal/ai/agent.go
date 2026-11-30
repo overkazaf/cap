@@ -279,6 +279,11 @@ func (m *Manager) ApproveAgentStep(
 	return m.agent.ApproveAgentStep(ctx, caseID, approve, tools, execTool, emit)
 }
 
+// SwitchAgentMode updates the execution mode ("auto" | "step") for caseID.
+func (m *Manager) SwitchAgentMode(caseID, mode string) error {
+	return m.agent.SwitchAgentMode(caseID, mode)
+}
+
 // --- AgentRunner session management ---
 
 // GetAgentSession loads the agent session for caseID from memory (if active) or
@@ -437,6 +442,58 @@ func (r *AgentRunner) CancelAllAgents() {
 	for _, cancel := range cancels {
 		cancel()
 	}
+}
+
+// SwitchAgentMode updates the execution mode ("auto" | "step") on the persisted
+// (and any active in-memory) session for caseID.
+func (r *AgentRunner) SwitchAgentMode(caseID, mode string) error {
+	cleanID := strings.TrimSpace(caseID)
+	path, err := r.sessionFilePath(cleanID)
+	if err != nil {
+		return err
+	}
+	normalized := normalizeAgentMode(mode)
+
+	r.fileMu.Lock()
+	defer r.fileMu.Unlock()
+
+	var target *AgentSession
+	r.mu.Lock()
+	if run, ok := r.active[cleanID]; ok && run != nil && !run.discard && run.session != nil {
+		snap := run.session.Clone()
+		snap.Mode = normalized
+		run.session = snap
+		target = snap.Clone()
+	}
+	r.mu.Unlock()
+
+	if target == nil {
+		sess, exists, loadErr := readAgentSessionFile(path)
+		if loadErr != nil {
+			return loadErr
+		}
+		if !exists || sess == nil {
+			return nil
+		}
+		sess.Mode = normalized
+		target = sess
+	}
+
+	target.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	if target.CreatedAt == "" {
+		target.CreatedAt = target.UpdatedAt
+	}
+	if err := os.MkdirAll(r.agentDir, 0o700); err != nil {
+		return fmt.Errorf("create agent directory: %w", err)
+	}
+	_ = os.Chmod(r.agentDir, 0o700)
+
+	data, err := json.MarshalIndent(target, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal agent session: %w", err)
+	}
+	data = append(data, '\n')
+	return writeFileAtomicPrivate(path, data)
 }
 
 // --- Core ReAct Loop ---
@@ -800,6 +857,13 @@ func (r *AgentRunner) executeLoop(
 		stepIdx := len(session.Steps) + 1
 		stepStart := time.Now()
 		userPrompt := buildAgentUserPrompt(session, followUp, followUpStartIdx, iter+1, stepBudget, cfg.RedactSecrets)
+
+		emitAgentEvent(emit, AgentEvent{
+			CaseID:    session.CaseID,
+			Phase:     AgentEventThinking,
+			StepIndex: stepIdx,
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+		})
 
 		llmStart := time.Now()
 		comp, err := r.client.Complete(ctx, profile, systemPrompt, userPrompt)

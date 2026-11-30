@@ -8,6 +8,7 @@ export const aiAgentDrawerOpen = writable(false)
 export const aiAgentSession = writable(null)
 export const aiAgentRunning = writable(false)
 export const aiAgentPhase = writable('')
+export const aiAgentStepIndex = writable(0)
 export const aiAgentLiveMessage = writable('')
 export const aiAgentPrefillGoal = writable('')
 export const aiAgentFocusRequest = writable(0)
@@ -136,6 +137,7 @@ function syncStatusFromSession(sess) {
   if (!sess) {
     aiAgentRunning.set(false)
     aiAgentPhase.set('')
+    aiAgentStepIndex.set(0)
     aiAgentLiveMessage.set('')
     return
   }
@@ -143,6 +145,7 @@ function syncStatusFromSession(sess) {
   const running = st === 'running'
   aiAgentRunning.set(running)
   aiAgentPhase.set(st === 'idle' ? '' : st)
+  aiAgentStepIndex.set(Array.isArray(sess.steps) ? sess.steps.length : 0)
   if (!running && st !== 'paused') {
     aiAgentLiveMessage.set('')
   }
@@ -265,6 +268,10 @@ export function applyAgentEvent(ev) {
   if (phase) {
     aiAgentPhase.set(phase)
   }
+  const evStepIdx = Number(ev.step_index)
+  if (Number.isFinite(evStepIdx) && evStepIdx > 0) {
+    aiAgentStepIndex.set(evStepIdx)
+  }
   if (typeof ev.message === 'string') {
     aiAgentLiveMessage.set(ev.message)
   }
@@ -366,8 +373,10 @@ export async function runAIAgent(req = {}) {
     resume: Boolean(req.resume),
   }
 
+  const existingSteps = req.resume ? (get(aiAgentSession)?.steps?.length || 0) : 0
   aiAgentRunning.set(true)
-  aiAgentPhase.set('started')
+  aiAgentPhase.set('thinking')
+  aiAgentStepIndex.set(existingSteps + 1)
   aiAgentLiveMessage.set('')
 
   try {
@@ -390,20 +399,45 @@ export async function runAIAgent(req = {}) {
 }
 
 /**
- * Approve or skip the pending tool step in Step-by-Step mode.
+ * Switch the execution mode ("auto" | "step") for a case's AI Agent session.
  */
-export async function approveAgentStep(caseId = '', approve = true) {
+export async function setAIAgentMode(caseId = '', mode = 'auto') {
+  const api = appApi()
+  if (!api?.SetAIAgentMode) {
+    throw new Error(translate('aiAgent.toast.backendUnavailable'))
+  }
+  const targetCaseId = resolveCaseId(caseId || get(aiAgentSession)?.case_id)
+  const normalizedMode = mode === 'step' ? 'step' : 'auto'
+  const raw = await api.SetAIAgentMode(targetCaseId, normalizedMode)
+  const normalized = normalizeAgentSession(raw)
+  if (normalized) {
+    aiAgentSession.set(normalized)
+  }
+  return normalized
+}
+
+/**
+ * Approve or skip the pending tool step in Step-by-Step mode.
+ * When `opts.switchToAuto` is true (with `approve === true`), switches the session
+ * to Auto-Run before approving so remaining steps execute hands-free.
+ */
+export async function approveAgentStep(caseId = '', approve = true, opts = {}) {
   const api = appApi()
   if (!api?.ApproveAIAgentStep) {
     throw new Error(translate('aiAgent.toast.backendUnavailable'))
   }
 
   const targetCaseId = resolveCaseId(caseId || get(aiAgentSession)?.case_id)
+  const currentSteps = get(aiAgentSession)?.steps?.length || 0
   aiAgentRunning.set(true)
   aiAgentPhase.set(approve ? 'tool_start' : 'thinking')
+  aiAgentStepIndex.set(currentSteps + 1)
   aiAgentLiveMessage.set('')
 
   try {
+    if (approve && opts?.switchToAuto && api?.SetAIAgentMode) {
+      await api.SetAIAgentMode(targetCaseId, 'auto')
+    }
     const raw = await api.ApproveAIAgentStep(targetCaseId, Boolean(approve))
     const normalized = normalizeAgentSession(raw)
     if (normalized) {
@@ -458,5 +492,6 @@ export async function clearAIAgentCache(caseId = '') {
   aiAgentSession.set(null)
   aiAgentRunning.set(false)
   aiAgentPhase.set('')
+  aiAgentStepIndex.set(0)
   aiAgentLiveMessage.set('')
 }

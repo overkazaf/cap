@@ -20,6 +20,7 @@
     aiAgentSession,
     aiAgentRunning,
     aiAgentPhase,
+    aiAgentStepIndex,
     aiAgentLiveMessage,
     aiAgentPrefillGoal,
     aiAgentFocusRequest,
@@ -46,7 +47,7 @@
   let mode = 'auto' // 'auto' | 'step'
   let maxSteps = AGENT_DEFAULT_MAX_STEPS
   let lastFiniteMaxSteps = AGENT_DEFAULT_MAX_STEPS
-  let goalConfigCollapsed = false
+  let goalEditorExpanded = true
   let goalInput = ''
   let selectedPresetId = ''
   let followUpInput = ''
@@ -54,6 +55,7 @@
   let starting = false
   let startingKind = '' // 'start' | 'continue' | 'followup'
   let approving = false
+  let approvingAuto = false
   let skipping = false
   let stopping = false
   let clearing = false
@@ -65,7 +67,23 @@
   let thinkingOverrides = {}
   let outputOverrides = {}
   let goalTextareaEl = null
-  let bodyScrollEl = null
+  let scrollBodyEl = null
+
+  // Smart sticky-bottom auto-scroll state
+  let isNearBottom = true
+  let autoFollow = true
+  let hasUnreadUpdates = false
+  let unreadStepDelta = 0
+  let programmaticScroll = false
+  let scrollGuardRaf = 0
+  let lastAutoScrollSig = ''
+
+  // Live ticking elapsed timer state (200ms interval, cleaned up in onDestroy)
+  let phaseStartedAt = 0
+  let elapsedMs = 0
+  let elapsedTimer = null
+  let lastTimerKey = ''
+  let wasRunning = false
 
   let wasOpen = false
   let lastLoadedCaseId = '__init__'
@@ -99,8 +117,10 @@
     (session.status === 'awaiting_approval' || Boolean(session.pending_approval) || awaitingStepIdx >= 0)
   )
   $: showStandaloneApprovalCard = Boolean(hasPendingApproval && awaitingStepIdx < 0)
-  $: pendingToolName = String(session?.pending_approval?.tool || '').trim()
-  $: pendingToolArgs = session?.pending_approval?.args || session?.pending_approval?.tool_args || null
+  $: pendingStepObj = session?.pending_approval || (awaitingStepIdx >= 0 ? steps[awaitingStepIdx] : null)
+  $: pendingToolName = String(pendingStepObj?.tool || '').trim()
+  $: pendingToolArgs = pendingStepObj?.args || pendingStepObj?.tool_args || null
+  $: pendingArgsSummary = formatArgsOneLine(pendingToolArgs)
 
   $: showImportBanner = Boolean(
     $aiAgentImportedCaseHint &&
@@ -127,11 +147,83 @@
     ? $t('aiAgent.goal.stepBudgetUnlimited', { done: steps.length })
     : $t('aiAgent.goal.stepBudgetShort', { done: steps.length, max: sessionMaxSteps })
 
-  $: if (!hasCachedSession) {
-    goalConfigCollapsed = false
+  $: lastStep = steps.length > 0 ? steps[steps.length - 1] : null
+  $: hasActiveStepInList = Boolean(
+    lastStep && (lastStep.status === 'thinking' || lastStep.status === 'running')
+  )
+  $: activeStepNumber = hasActiveStepInList
+    ? (lastStep.index || steps.length)
+    : Math.max(steps.length + 1, Number($aiAgentStepIndex) || 0)
+  $: activeToolName = String(
+    (lastStep && (lastStep.status === 'running' || $aiAgentPhase === 'tool_start') ? lastStep.tool : '') ||
+    session?.pending_approval?.tool ||
+    ''
+  ).trim()
+  $: isToolPhase = Boolean(
+    $aiAgentRunning &&
+    ($aiAgentPhase === 'tool_start' || lastStep?.status === 'running') &&
+    activeToolName
+  )
+  $: liveStepCounterLabel = isSessionUnlimited
+    ? $t('aiAgent.live.stepCounterUnlimited', { step: activeStepNumber })
+    : $t('aiAgent.live.stepCounter', { step: activeStepNumber, max: sessionMaxSteps })
+  $: livePhaseBadgeText = isToolPhase
+    ? $t('aiAgent.live.phaseToolBadge', { tool: activeToolName })
+    : $t('aiAgent.live.phaseThinkingBadge')
+  $: showLiveThinkingCard = Boolean(
+    $aiAgentRunning &&
+    !hasActiveStepInList &&
+    ($aiAgentPhase === 'thinking' || $aiAgentPhase === 'started' || $aiAgentPhase === 'step_saved' || $aiAgentPhase === 'tool_done')
+  )
+
+  $: if (!hasCachedSession && !$aiAgentRunning) {
+    goalEditorExpanded = true
   }
 
-  $: liveBannerText = buildLiveBannerText($aiAgentPhase, $aiAgentLiveMessage, steps, $t)
+  // Auto-collapse goal card and re-enable auto-follow whenever a run starts
+  $: {
+    const runningNow = Boolean($aiAgentRunning)
+    if (runningNow && !wasRunning) {
+      goalEditorExpanded = false
+      autoFollow = true
+      hasUnreadUpdates = false
+      unreadStepDelta = 0
+    }
+    wasRunning = runningNow
+  }
+
+  // Manage live ticking elapsed timer (200ms) during active execution
+  $: {
+    if ($aiAgentRunning) {
+      const nextTimerKey = `${isToolPhase ? 'tool' : 'thinking'}:${activeStepNumber}:${isToolPhase ? activeToolName : ''}`
+      if (nextTimerKey !== lastTimerKey) {
+        lastTimerKey = nextTimerKey
+        phaseStartedAt = Date.now()
+        elapsedMs = 0
+      }
+      startElapsedTimer()
+    } else {
+      stopElapsedTimer()
+    }
+  }
+
+  $: liveElapsedText = formatLiveSeconds(elapsedMs)
+  $: showJumpToLatest = Boolean(!autoFollow && ($aiAgentRunning || hasPendingApproval || hasUnreadUpdates))
+
+  $: autoScrollSig = [
+    steps.length,
+    lastStep?.index ?? 0,
+    lastStep?.status ?? '',
+    lastStep?.thinking?.length ?? 0,
+    lastStep?.output?.length ?? 0,
+    lastStep?.error?.length ?? 0,
+    $aiAgentRunning ? 1 : 0,
+    $aiAgentPhase || '',
+    showLiveThinkingCard ? 1 : 0,
+    hasPendingApproval ? 1 : 0,
+    session?.final_summary?.length ?? 0,
+    session?.last_error?.length ?? 0,
+  ].join('|')
 
   $: apkBasename = baseName(currentCase?.target_apk || session?.target_apk || '')
   $: soBasename = baseName(currentCase?.target_so || session?.target_so || '')
@@ -159,12 +251,14 @@
   $: if ($aiAgentDrawerOpen && $aiAgentPrefillGoal) {
     goalInput = $aiAgentPrefillGoal
     selectedPresetId = ''
+    goalEditorExpanded = true
     aiAgentPrefillGoal.set('')
   }
 
   // Auto-focus goal textarea when requested (e.g., right after APK import)
   $: if ($aiAgentDrawerOpen && $aiAgentFocusRequest && $aiAgentFocusRequest !== lastFocusReq) {
     lastFocusReq = $aiAgentFocusRequest
+    goalEditorExpanded = true
     focusGoalTextarea()
   }
 
@@ -190,6 +284,9 @@
         maxSteps = sessMaxSteps
         lastFiniteMaxSteps = sessMaxSteps
       }
+      if ((steps.length > 0 || $aiAgentRunning) && !$aiAgentPrefillGoal) {
+        goalEditorExpanded = false
+      }
     } else if (!sig) {
       lastAppliedSessionSig = ''
     }
@@ -200,28 +297,78 @@
     noteSaved = false
   }
 
-  // Auto-scroll gently to bottom as new steps stream in during active execution
-  $: if ($aiAgentDrawerOpen && steps.length !== lastStepCount) {
+  // Smart sticky-bottom auto-scroll when live activity, steps, approval, or summary updates
+  $: if ($aiAgentDrawerOpen && autoScrollSig !== lastAutoScrollSig) {
+    const hadPrevious = lastAutoScrollSig !== ''
     const grew = steps.length > lastStepCount
+    const delta = grew ? steps.length - lastStepCount : 0
     lastStepCount = steps.length
-    if (grew && $aiAgentRunning) {
-      scrollTimelineToBottom()
+    lastAutoScrollSig = autoScrollSig
+    if (autoFollow) {
+      scrollToBottom()
+    } else if (hadPrevious) {
+      hasUnreadUpdates = true
+      if (delta > 0) {
+        unreadStepDelta += delta
+      }
     }
   }
 
   function resetTransientUI(clearDraft = false) {
     confirmingClear = false
-    goalConfigCollapsed = false
+    goalEditorExpanded = true
     noteSaved = false
     lastSummarySaved = ''
     thinkingOverrides = {}
     outputOverrides = {}
     lastAppliedSessionSig = ''
+    lastAutoScrollSig = ''
+    lastStepCount = 0
+    isNearBottom = true
+    autoFollow = true
+    hasUnreadUpdates = false
+    unreadStepDelta = 0
     if (clearDraft) {
       goalInput = ''
       selectedPresetId = ''
       followUpInput = ''
     }
+  }
+
+  function startElapsedTimer() {
+    if (elapsedTimer || destroyed) return
+    if (phaseStartedAt <= 0) {
+      phaseStartedAt = Date.now()
+    }
+    elapsedTimer = setInterval(() => {
+      if (destroyed) {
+        stopElapsedTimer()
+        return
+      }
+      if (phaseStartedAt > 0) {
+        elapsedMs = Math.max(0, Date.now() - phaseStartedAt)
+      }
+    }, 200)
+  }
+
+  function stopElapsedTimer() {
+    if (elapsedTimer) {
+      clearInterval(elapsedTimer)
+      elapsedTimer = null
+    }
+    lastTimerKey = ''
+    phaseStartedAt = 0
+    elapsedMs = 0
+  }
+
+  function formatLiveSeconds(ms) {
+    const secs = Math.max(0, Number(ms) || 0) / 1000
+    if (secs < 60) {
+      return `${secs < 10 ? '0' : ''}${secs.toFixed(1)}s`
+    }
+    const mins = Math.floor(secs / 60)
+    const rem = (secs % 60).toFixed(1).padStart(4, '0')
+    return `${mins}m ${rem}s`
   }
 
   async function focusGoalTextarea() {
@@ -231,11 +378,46 @@
     }
   }
 
-  async function scrollTimelineToBottom() {
-    await tick()
-    if (!destroyed && bodyScrollEl) {
-      bodyScrollEl.scrollTo({ top: bodyScrollEl.scrollHeight, behavior: 'smooth' })
+  function handleBodyScroll() {
+    if (!scrollBodyEl || programmaticScroll) return
+    const distanceFromBottom =
+      scrollBodyEl.scrollHeight - scrollBodyEl.scrollTop - scrollBodyEl.clientHeight
+    const near = distanceFromBottom <= 90
+    isNearBottom = near
+    if (near) {
+      if (!autoFollow) {
+        autoFollow = true
+      }
+      hasUnreadUpdates = false
+      unreadStepDelta = 0
+    } else if (autoFollow) {
+      autoFollow = false
     }
+  }
+
+  async function scrollToBottom() {
+    await tick()
+    if (destroyed || !scrollBodyEl) return
+    programmaticScroll = true
+    scrollBodyEl.scrollTop = scrollBodyEl.scrollHeight
+    isNearBottom = true
+    hasUnreadUpdates = false
+    unreadStepDelta = 0
+    if (scrollGuardRaf) {
+      cancelAnimationFrame(scrollGuardRaf)
+      scrollGuardRaf = 0
+    }
+    scrollGuardRaf = requestAnimationFrame(() => {
+      scrollGuardRaf = 0
+      programmaticScroll = false
+    })
+  }
+
+  function handleJumpToLatest() {
+    autoFollow = true
+    hasUnreadUpdates = false
+    unreadStepDelta = 0
+    scrollToBottom()
   }
 
   function baseName(p) {
@@ -245,20 +427,25 @@
     return parts[parts.length - 1] || clean
   }
 
-  function buildLiveBannerText(phase, msg, stepList, tr) {
-    if (msg && msg.trim()) return msg.trim()
-    const currentIdx = stepList.length > 0 ? stepList[stepList.length - 1].index : 1
-    const lastTool = stepList.length > 0 ? stepList[stepList.length - 1].tool : ''
-    if (phase === 'thinking') {
-      return tr('aiAgent.live.thinkingStep', { step: currentIdx })
-    }
-    if (phase === 'tool_start' && lastTool) {
-      return tr('aiAgent.live.runningTool', { tool: lastTool })
-    }
-    if (phase === 'awaiting_approval') {
-      return tr('aiAgent.live.awaitingApproval', { step: currentIdx })
-    }
-    return tr('aiAgent.live.working')
+  function formatArgsOneLine(args) {
+    if (!args || typeof args !== 'object') return ''
+    const entries = Object.entries(args)
+    if (entries.length === 0) return ''
+    const parts = entries.map(([k, v]) => {
+      let rendered = ''
+      if (typeof v === 'string') {
+        rendered = v.length > 48 ? `"${v.slice(0, 45)}…"` : `"${v}"`
+      } else {
+        try {
+          rendered = JSON.stringify(v)
+        } catch (_) {
+          rendered = String(v)
+        }
+      }
+      return `${k}=${rendered}`
+    })
+    const joined = parts.join(', ')
+    return joined.length > 130 ? `${joined.slice(0, 127)}…` : joined
   }
 
   function statusVariant(st) {
@@ -501,10 +688,15 @@
     starting = true
     startingKind = resume ? 'continue' : 'start'
     confirmingClear = false
+    goalEditorExpanded = false
+    autoFollow = true
+    hasUnreadUpdates = false
+    unreadStepDelta = 0
     aiAgentImportedCaseHint.set(null)
     if (typedFollowUp) {
       followUpInput = ''
     }
+    scrollToBottom()
     try {
       maxSteps = clampAgentMaxSteps(maxSteps)
       const result = await runAIAgent({
@@ -555,8 +747,13 @@
     starting = true
     startingKind = 'followup'
     confirmingClear = false
+    goalEditorExpanded = false
+    autoFollow = true
+    hasUnreadUpdates = false
+    unreadStepDelta = 0
     const submitted = text
     followUpInput = ''
+    scrollToBottom()
     try {
       maxSteps = clampAgentMaxSteps(maxSteps)
       const result = await runAIAgent({
@@ -590,18 +787,32 @@
     }
   }
 
-  async function handleApprove(approve) {
+  async function handleApprove(approve, switchToAuto = false) {
     if ($aiAgentRunning || approving || skipping) return
     if (approve) {
       approving = true
+      approvingAuto = Boolean(switchToAuto)
+      if (switchToAuto) {
+        mode = 'auto'
+      }
     } else {
       skipping = true
     }
+    goalEditorExpanded = false
+    autoFollow = true
+    hasUnreadUpdates = false
+    unreadStepDelta = 0
+    scrollToBottom()
     try {
-      const result = await approveAgentStep(currentCaseId, approve)
+      const result = await approveAgentStep(currentCaseId, approve, { switchToAuto })
       if (!destroyed) {
+        if (result?.mode === 'auto' || result?.mode === 'step') {
+          mode = result.mode
+        }
         if (result?.status === 'completed') {
           toast.success(translate('aiAgent.toast.completed'))
+        } else if (approve && switchToAuto) {
+          toast.info(translate('aiAgent.toast.approvedAuto'))
         } else {
           toast.info(translate(approve ? 'aiAgent.toast.approved' : 'aiAgent.toast.skipped'))
         }
@@ -613,6 +824,7 @@
     } finally {
       if (!destroyed) {
         approving = false
+        approvingAuto = false
         skipping = false
       }
     }
@@ -712,6 +924,11 @@
 
   onDestroy(() => {
     destroyed = true
+    stopElapsedTimer()
+    if (scrollGuardRaf) {
+      cancelAnimationFrame(scrollGuardRaf)
+      scrollGuardRaf = 0
+    }
     if (typeof unsubAgentEvent === 'function') {
       try {
         unsubAgentEvent()
@@ -808,8 +1025,13 @@
         </div>
       </header>
 
-      <!-- Scrollable Body -->
-      <div class="drawer-body" bind:this={bodyScrollEl}>
+      <!-- Scrollable Body + Floating Jump-to-Latest Pill -->
+      <div class="drawer-body-wrap">
+        <div
+          class="drawer-body"
+          bind:this={scrollBodyEl}
+          on:scroll={handleBodyScroll}
+        >
         <!-- Unconfigured AI Banner -->
         {#if !$isAIConfigured}
           <section class="cap-card unconfigured-card">
@@ -851,17 +1073,19 @@
         {/if}
 
         <!-- Goal & Execution Mode Control Deck -->
-        <section class="cap-card goal-deck" class:goal-deck-collapsed={goalConfigCollapsed && hasCachedSession}>
-          {#if goalConfigCollapsed && hasCachedSession}
+        <section class="cap-card goal-deck" class:goal-deck-collapsed={!goalEditorExpanded && (hasCachedSession || $aiAgentRunning)}>
+          {#if !goalEditorExpanded && (hasCachedSession || $aiAgentRunning)}
             <div class="goal-collapsed-bar">
               <button
                 type="button"
                 class="goal-collapse-btn"
                 aria-expanded="false"
-                on:click={() => (goalConfigCollapsed = false)}
+                on:click={() => (goalEditorExpanded = true)}
               >
-                <Icon name="chevron-right" size={13} />
-                <span class="goal-collapsed-text truncate">
+                <span class="goal-target-icon" aria-hidden="true">
+                  <Icon name="target" size={13} />
+                </span>
+                <span class="goal-collapsed-text truncate" title={goalInput.trim() || session?.goal || ''}>
                   {goalInput.trim() || session?.goal || $t('aiAgent.goal.expandConfig')}
                 </span>
               </button>
@@ -872,38 +1096,11 @@
                 </span>
                 <button
                   type="button"
-                  class="step-opt-btn unlimited-pill compact"
-                  class:active={isUnlimitedSteps}
-                  disabled={$aiAgentRunning}
-                  title={$t('aiAgent.goal.unlimitedTooltip')}
-                  aria-pressed={isUnlimitedSteps}
-                  on:click={toggleUnlimitedSteps}
-                >
-                  {$t('aiAgent.goal.unlimitedOption')}
-                </button>
-                <input
-                  type="number"
-                  class="step-custom-input compact mono tabular-nums"
-                  class:active={!isUnlimitedSteps && !AGENT_MAX_STEPS_OPTIONS.includes(maxSteps)}
-                  min={AGENT_MIN_STEPS}
-                  max={AGENT_MAX_STEPS_LIMIT}
-                  step="1"
-                  inputmode="numeric"
-                  placeholder={$t('aiAgent.goal.customStepsPlaceholder')}
-                  value={isUnlimitedSteps ? '' : maxSteps}
-                  disabled={$aiAgentRunning}
-                  aria-label={$t('aiAgent.goal.maxStepsLabel')}
-                  title={$t('aiAgent.goal.customStepsTooltip')}
-                  on:input={handleMaxStepsInput}
-                  on:blur={handleMaxStepsBlur}
-                />
-                <button
-                  type="button"
                   class="goal-expand-pill"
-                  on:click={() => (goalConfigCollapsed = false)}
+                  on:click={() => (goalEditorExpanded = true)}
                 >
-                  <Icon name="sliders" size={11} />
-                  <span>{$t('aiAgent.goal.expandConfig')}</span>
+                  <Icon name="edit" size={11} />
+                  <span>{$t('aiAgent.goal.editGoalBtn')}</span>
                 </button>
               </div>
             </div>
@@ -937,13 +1134,13 @@
                     {$t('aiAgent.mode.step')}
                   </button>
                 </div>
-                {#if hasCachedSession}
+                {#if hasCachedSession || $aiAgentRunning}
                   <button
                     type="button"
                     class="goal-expand-pill"
                     aria-expanded="true"
                     title={$t('aiAgent.goal.collapseConfig')}
-                    on:click={() => (goalConfigCollapsed = true)}
+                    on:click={() => (goalEditorExpanded = false)}
                   >
                     <Icon name="chevron-up" size={12} />
                     <span>{$t('aiAgent.goal.collapseConfig')}</span>
@@ -1186,49 +1383,6 @@
           {/if}
         </section>
 
-        <!-- Animated Live Running Status Banner -->
-        {#if $aiAgentRunning}
-          <div class="live-status-banner" role="status" aria-live="polite">
-            <div class="live-left">
-              <span class="live-pulse-dot" aria-hidden="true"></span>
-              <div class="live-text-col">
-                <span class="live-phase-tag">{statusLabel($aiAgentPhase || 'running', $t)}</span>
-                <span class="live-message">{liveBannerText}</span>
-              </div>
-            </div>
-            <div class="live-right">
-              {#if hasTokens}
-                <span
-                  class="token-telemetry-pill mono tabular-nums"
-                  title={$t('aiAgent.cache.tokensBurn', {
-                    prompt: totalPromptTokens.toLocaleString(),
-                    completion: totalCompletionTokens.toLocaleString(),
-                    total: totalSessionTokens.toLocaleString(),
-                  })}
-                >
-                  <Icon name="zap" size={11} />
-                  <span>
-                    {$t('aiAgent.cache.tokensBurn', {
-                      prompt: formatCount(totalPromptTokens),
-                      completion: formatCount(totalCompletionTokens),
-                      total: formatCount(totalSessionTokens),
-                    })}
-                  </span>
-                </span>
-              {/if}
-              <Button
-                variant="danger"
-                size="xs"
-                icon="square"
-                loading={stopping}
-                on:click={handleStop}
-              >
-                {stopping ? $t('aiAgent.live.stoppingBtn') : $t('aiAgent.live.stopBtn')}
-              </Button>
-            </div>
-          </div>
-        {/if}
-
         <!-- Paused Status Callout -->
         {#if isPausedWithoutApproval}
           <div class="paused-status-banner" role="status" aria-live="polite">
@@ -1288,11 +1442,22 @@
                 variant="success"
                 size="sm"
                 icon="check"
-                loading={approving}
-                disabled={skipping}
-                on:click={() => handleApprove(true)}
+                loading={approving && !approvingAuto}
+                disabled={skipping || approving}
+                on:click={() => handleApprove(true, false)}
               >
-                {approving ? $t('aiAgent.approval.approvingBtn') : $t('aiAgent.approval.approveBtn')}
+                {approving && !approvingAuto ? $t('aiAgent.approval.approvingBtn') : $t('aiAgent.approval.approveBtn')}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                icon="zap"
+                loading={approving && approvingAuto}
+                disabled={skipping || approving}
+                title={$t('aiAgent.approval.approveAutoTooltip')}
+                on:click={() => handleApprove(true, true)}
+              >
+                {approving && approvingAuto ? $t('aiAgent.approval.approvingBtn') : $t('aiAgent.approval.approveAutoBtn')}
               </Button>
               <Button
                 variant="secondary"
@@ -1300,7 +1465,7 @@
                 icon="x"
                 loading={skipping}
                 disabled={approving}
-                on:click={() => handleApprove(false)}
+                on:click={() => handleApprove(false, false)}
               >
                 {skipping ? $t('aiAgent.approval.skippingBtn') : $t('aiAgent.approval.skipBtn')}
               </Button>
@@ -1508,11 +1673,22 @@
                           variant="success"
                           size="xs"
                           icon="check"
-                          loading={approving}
-                          disabled={skipping}
-                          on:click={() => handleApprove(true)}
+                          loading={approving && !approvingAuto}
+                          disabled={skipping || approving}
+                          on:click={() => handleApprove(true, false)}
                         >
-                          {approving ? $t('aiAgent.approval.approvingBtn') : $t('aiAgent.approval.approveBtn')}
+                          {approving && !approvingAuto ? $t('aiAgent.approval.approvingBtn') : $t('aiAgent.approval.approveBtn')}
+                        </Button>
+                        <Button
+                          variant="primary"
+                          size="xs"
+                          icon="zap"
+                          loading={approving && approvingAuto}
+                          disabled={skipping || approving}
+                          title={$t('aiAgent.approval.approveAutoTooltip')}
+                          on:click={() => handleApprove(true, true)}
+                        >
+                          {approving && approvingAuto ? $t('aiAgent.approval.approvingBtn') : $t('aiAgent.approval.approveAutoBtn')}
                         </Button>
                         <Button
                           variant="secondary"
@@ -1520,7 +1696,7 @@
                           icon="x"
                           loading={skipping}
                           disabled={approving}
-                          on:click={() => handleApprove(false)}
+                          on:click={() => handleApprove(false, false)}
                         >
                           {skipping ? $t('aiAgent.approval.skippingBtn') : $t('aiAgent.approval.skipBtn')}
                         </Button>
@@ -1529,6 +1705,37 @@
                   {/if}
                 </article>
               {/each}
+
+              <!-- Live In-Progress Thinking Step Card (when next step hasn't landed yet) -->
+              {#if showLiveThinkingCard}
+                <article class="cap-card step-card step-thinking-live" aria-live="polite">
+                  <div class="step-head">
+                    <div class="step-head-left">
+                      <span class="step-num mono tabular-nums">
+                        {$t('aiAgent.timeline.stepIndex', { index: activeStepNumber })}
+                      </span>
+                      <Badge variant="purple" size="xs" dot pulse>
+                        {$t('aiAgent.live.phaseThinkingBadge')}
+                      </Badge>
+                    </div>
+                    <div class="step-head-right mono tabular-nums">
+                      <span class="telemetry-item live-timer-chip">
+                        <Icon name="clock" size={11} />
+                        <span>{liveElapsedText}</span>
+                      </span>
+                    </div>
+                  </div>
+                  <div class="thinking-live-skeleton">
+                    <div class="thinking-live-caption">
+                      <Icon name="sparkles" size={12} />
+                      <span>{$t('aiAgent.live.thinkingCardHint')}</span>
+                    </div>
+                    <div class="shimmer-line w-92" aria-hidden="true"></div>
+                    <div class="shimmer-line w-74" aria-hidden="true"></div>
+                    <div class="shimmer-line w-56" aria-hidden="true"></div>
+                  </div>
+                </article>
+              {/if}
             </div>
           {/if}
         </section>
@@ -1582,7 +1789,139 @@
             <div class="summary-body">{session.final_summary}</div>
           </section>
         {/if}
+        </div>
+
+        <!-- Floating Jump-to-Latest Pill (shown when user scrolled up to read history) -->
+        {#if showJumpToLatest}
+          <div class="jump-latest-wrap" transition:fade={{ duration: 130 }}>
+            <button
+              type="button"
+              class="jump-latest-pill"
+              on:click={handleJumpToLatest}
+            >
+              <Icon name="arrow-down" size={12} />
+              <span>{$t('aiAgent.live.jumpToLatest')}</span>
+              {#if unreadStepDelta > 0}
+                <span class="jump-unread-badge mono tabular-nums">+{unreadStepDelta}</span>
+              {/if}
+            </button>
+          </div>
+        {/if}
       </div>
+
+      <!-- Pinned Live Thinking & Execution Dock (always visible above footer while running) -->
+      {#if $aiAgentRunning}
+        <div class="live-activity-dock" role="status" aria-live="polite">
+          <div class="live-dock-aurora-bar" aria-hidden="true"></div>
+          <div class="live-dock-row">
+            <div class="live-dock-left">
+              <span class="live-aurora-dot" aria-hidden="true"></span>
+              <span class="live-step-badge mono tabular-nums">{liveStepCounterLabel}</span>
+              <span class="live-phase-pill" class:is-tool={isToolPhase}>
+                {livePhaseBadgeText}
+              </span>
+              <span class="live-elapsed-pill mono tabular-nums">
+                <Icon name="clock" size={11} />
+                <span>{liveElapsedText}</span>
+              </span>
+            </div>
+            <div class="live-dock-right">
+              {#if hasTokens}
+                <span
+                  class="token-telemetry-pill mono tabular-nums"
+                  title={$t('aiAgent.cache.tokensBurn', {
+                    prompt: totalPromptTokens.toLocaleString(),
+                    completion: totalCompletionTokens.toLocaleString(),
+                    total: totalSessionTokens.toLocaleString(),
+                  })}
+                >
+                  <Icon name="zap" size={11} />
+                  <span>
+                    {$t('aiAgent.cache.tokensBurn', {
+                      prompt: formatCount(totalPromptTokens),
+                      completion: formatCount(totalCompletionTokens),
+                      total: formatCount(totalSessionTokens),
+                    })}
+                  </span>
+                </span>
+              {/if}
+              <Button
+                variant="danger"
+                size="xs"
+                icon="square"
+                loading={stopping}
+                on:click={handleStop}
+              >
+                {stopping ? $t('aiAgent.live.stoppingBtn') : $t('aiAgent.live.stopBtn')}
+              </Button>
+            </div>
+          </div>
+          {#if $aiAgentLiveMessage && $aiAgentLiveMessage.trim()}
+            <div class="live-dock-sub truncate" title={$aiAgentLiveMessage}>
+              {$aiAgentLiveMessage}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      <!-- Pinned Sticky Pending Approval Dock (Step-by-Step mode — zero scrolling to approve) -->
+      {#if hasPendingApproval && !$aiAgentRunning}
+        <div class="sticky-approval-dock" role="alert">
+          <div class="sticky-approval-info">
+            <span class="sticky-approval-label">
+              <Icon name="shield" size={13} />
+              <span>{$t('aiAgent.approval.stickyLabel')}</span>
+            </span>
+            {#if pendingToolName}
+              <span class="tool-pill mono">
+                <Icon name={toolIcon(pendingToolName)} size={11} />
+                <span>{pendingToolName}</span>
+              </span>
+            {/if}
+            {#if pendingArgsSummary}
+              <span
+                class="sticky-approval-args mono truncate"
+                title={formatArgs(pendingToolArgs)}
+              >
+                {pendingArgsSummary}
+              </span>
+            {/if}
+          </div>
+          <div class="sticky-approval-actions">
+            <Button
+              variant="success"
+              size="xs"
+              icon="check"
+              loading={approving && !approvingAuto}
+              disabled={skipping || approving}
+              on:click={() => handleApprove(true, false)}
+            >
+              {approving && !approvingAuto ? $t('aiAgent.approval.approvingBtn') : $t('aiAgent.approval.approveBtn')}
+            </Button>
+            <Button
+              variant="primary"
+              size="xs"
+              icon="zap"
+              loading={approving && approvingAuto}
+              disabled={skipping || approving}
+              title={$t('aiAgent.approval.approveAutoTooltip')}
+              on:click={() => handleApprove(true, true)}
+            >
+              {approving && approvingAuto ? $t('aiAgent.approval.approvingBtn') : $t('aiAgent.approval.approveAutoBtn')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="xs"
+              icon="x"
+              loading={skipping}
+              disabled={approving}
+              on:click={() => handleApprove(false, false)}
+            >
+              {skipping ? $t('aiAgent.approval.skippingBtn') : $t('aiAgent.approval.skipBtn')}
+            </Button>
+          </div>
+        </div>
+      {/if}
 
       <!-- Sticky Footer: Step Budget Controls + 1-Click Continue + Follow-up / Stop -->
       {#if hasCachedSession || $aiAgentRunning}
@@ -1816,15 +2155,79 @@
     flex-shrink: 0;
   }
 
-  /* Scrollable Body */
+  /* Scrollable Body & Floating Jump Pill */
+  .drawer-body-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
   .drawer-body {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 16px 18px 20px;
+    padding: 16px 18px 24px;
     display: flex;
     flex-direction: column;
     gap: 14px;
+  }
+
+  .jump-latest-wrap {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 12px;
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+    z-index: var(--z-sticky);
+  }
+
+  .jump-latest-pill {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 13px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--accent-border);
+    background: color-mix(in srgb, var(--bg-elevated) 92%, var(--accent));
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    box-shadow: var(--shadow-md);
+    backdrop-filter: blur(8px);
+    cursor: pointer;
+    transition:
+      transform var(--transition-fast),
+      background var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .jump-latest-pill:hover {
+    transform: translateY(-1px);
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--bg-elevated) 82%, var(--accent));
+  }
+
+  .jump-unread-badge {
+    padding: 1px 6px;
+    border-radius: var(--radius-full);
+    background: var(--accent);
+    color: var(--text-inverse);
+    font-size: var(--text-2xs);
+    font-weight: 700;
+    line-height: 1.3;
+  }
+
+  .goal-target-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent);
+    flex-shrink: 0;
   }
 
   /* Unconfigured State */
@@ -2402,44 +2805,7 @@
     gap: 6px;
   }
 
-  /* Live Status Banner */
-  .live-status-banner {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding: 10px 14px;
-    border-radius: var(--radius-lg);
-    background: color-mix(in srgb, var(--accent) 9%, var(--bg-surface));
-    border: 1px solid var(--accent-border);
-    box-shadow: var(--shadow-sm);
-  }
-
-  .live-right {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-
-  .live-left {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-
-  .live-pulse-dot {
-    width: 9px;
-    height: 9px;
-    border-radius: var(--radius-full);
-    background: var(--accent);
-    box-shadow: 0 0 0 3px var(--accent-soft);
-    animation: cap-pulse 1.5s ease-in-out infinite;
-    flex-shrink: 0;
-  }
-
+  /* Shared Status Text Helpers */
   .live-text-col {
     display: flex;
     flex-direction: column;
@@ -2447,19 +2813,247 @@
     min-width: 0;
   }
 
-  .live-phase-tag {
-    font-size: var(--text-2xs);
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--accent);
-  }
-
   .live-message {
     font-size: var(--text-sm);
     color: var(--text-primary);
     font-weight: 500;
     word-break: break-word;
+  }
+
+  /* Pinned Live Thinking & Execution Dock (Nordic Aurora) */
+  .live-activity-dock {
+    position: relative;
+    flex-shrink: 0;
+    padding: 9px 18px 10px;
+    background: color-mix(in srgb, var(--accent) 7%, var(--bg-header));
+    border-top: 1px solid var(--accent-border);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    overflow: hidden;
+  }
+
+  .live-dock-aurora-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: linear-gradient(
+      90deg,
+      var(--accent),
+      var(--status-purple),
+      var(--status-success),
+      var(--accent)
+    );
+    background-size: 240% 100%;
+    animation: cap-aurora-flow 3.2s linear infinite;
+  }
+
+  .live-dock-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .live-dock-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .live-dock-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .live-aurora-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: var(--radius-full);
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+    animation: cap-pulse 1.4s ease-in-out infinite;
+    flex-shrink: 0;
+  }
+
+  .live-step-badge {
+    padding: 2px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-primary);
+    font-size: var(--text-2xs);
+    font-weight: 700;
+    white-space: nowrap;
+  }
+
+  .live-phase-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: var(--radius-full);
+    background: var(--status-purple-bg);
+    border: 1px solid var(--status-purple-border);
+    color: var(--status-purple);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .live-phase-pill.is-tool {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .live-elapsed-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .live-dock-sub {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    padding-left: 17px;
+  }
+
+  /* Pinned Sticky Pending Approval Dock */
+  .sticky-approval-dock {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 9px 18px;
+    background: color-mix(in srgb, var(--status-warning) 10%, var(--bg-header));
+    border-top: 1px solid var(--status-warning-border);
+  }
+
+  .sticky-approval-info {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+    flex-wrap: wrap;
+  }
+
+  .sticky-approval-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-xs);
+    font-weight: 700;
+    color: var(--status-warning);
+    white-space: nowrap;
+  }
+
+  .sticky-approval-args {
+    font-size: var(--text-2xs);
+    color: var(--text-secondary);
+    max-width: 280px;
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .sticky-approval-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  /* In-Progress Live Thinking Step Card */
+  .step-card.step-thinking-live {
+    border-color: var(--status-purple-border);
+    background: color-mix(in srgb, var(--status-purple) 6%, var(--bg-surface));
+  }
+
+  .live-timer-chip {
+    color: var(--status-purple);
+    font-weight: 600;
+  }
+
+  .thinking-live-skeleton {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--status-purple) 5%, var(--bg-elevated));
+    border: 1px solid color-mix(in srgb, var(--status-purple) 20%, var(--border-subtle));
+  }
+
+  .thinking-live-caption {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+  }
+
+  .shimmer-line {
+    height: 8px;
+    border-radius: var(--radius-full);
+    background: linear-gradient(
+      90deg,
+      var(--bg-subtle) 0%,
+      color-mix(in srgb, var(--status-purple) 22%, var(--bg-hover)) 50%,
+      var(--bg-subtle) 100%
+    );
+    background-size: 220% 100%;
+    animation: cap-shimmer 1.6s ease-in-out infinite;
+  }
+
+  .shimmer-line.w-92 {
+    width: 92%;
+  }
+
+  .shimmer-line.w-74 {
+    width: 74%;
+  }
+
+  .shimmer-line.w-56 {
+    width: 56%;
+  }
+
+  @keyframes cap-aurora-flow {
+    0% {
+      background-position: 0% 50%;
+    }
+    100% {
+      background-position: 240% 50%;
+    }
+  }
+
+  @keyframes cap-shimmer {
+    0% {
+      background-position: 100% 0;
+    }
+    100% {
+      background-position: -100% 0;
+    }
   }
 
   /* Paused Status Banner */

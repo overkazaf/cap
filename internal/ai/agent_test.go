@@ -1364,3 +1364,107 @@ func TestAgentResumeAfterHittingMaxSteps(t *testing.T) {
 		runScenario(t, AgentMaxStepsUnlimited, AgentMaxStepsUnlimited)
 	})
 }
+
+func TestAgentSwitchModeApproveHandsFree(t *testing.T) {
+	var callNum atomic.Int32
+	baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := callNum.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		switch n {
+		case 1:
+			content = mustJSON(t, map[string]any{
+				"thought": "Step 1: check device.",
+				"plan":    "Run step_one",
+				"action":  "tool",
+				"tool":    "step_one",
+			})
+		case 2:
+			content = mustJSON(t, map[string]any{
+				"thought": "Step 2: run hook without pausing in auto mode.",
+				"plan":    "Run step_two",
+				"action":  "tool",
+				"tool":    "step_two",
+			})
+		default:
+			content = mustJSON(t, map[string]any{
+				"thought": "Both tools ran cleanly.",
+				"plan":    "Finish",
+				"action":  "finish",
+				"summary": "Switched to auto mode and completed both tools hands-free.",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": content}},
+			},
+			"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 10},
+		})
+	}))
+
+	mgr, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	attach(mgr.client)
+	if _, err := mgr.UpsertProfile(ProviderConfig{
+		ID:       "switch-prof",
+		Name:     "Switch Test",
+		Provider: ProviderOpenAICompat,
+		BaseURL:  baseURL + "/v1",
+		APIKey:   "sk-switch-test-1234567890",
+		Model:    "gpt-4.1",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+
+	if err := mgr.SwitchAgentMode("../escape", AgentModeAuto); err == nil {
+		t.Fatalf("expected error on path traversal in SwitchAgentMode")
+	}
+
+	tools := []AgentToolSpec{
+		{Name: "step_one", Description: "First tool"},
+		{Name: "step_two", Description: "Second tool"},
+	}
+	var toolCalls atomic.Int32
+	execTool := func(ctx context.Context, call AgentToolCall) (string, error) {
+		toolCalls.Add(1)
+		return call.Tool + "-ok", nil
+	}
+
+	// Start in step mode -> pauses before step_one.
+	paused, err := mgr.RunAgent(context.Background(), AgentRunRequest{
+		CaseID:   "case-switch-auto",
+		Goal:     "Run two tools",
+		Mode:     AgentModeStep,
+		MaxSteps: 6,
+	}, tools, execTool, nil)
+	if err != nil {
+		t.Fatalf("RunAgent(step): %v", err)
+	}
+	if paused.Status != AgentStatusAwaitingApproval || paused.PendingApproval == nil || paused.PendingApproval.Tool != "step_one" {
+		t.Fatalf("expected awaiting_approval for step_one, got %+v", paused)
+	}
+
+	// Switch session to auto mode while paused, then approve step_one -> step_two must run without pausing!
+	if err := mgr.SwitchAgentMode("case-switch-auto", AgentModeAuto); err != nil {
+		t.Fatalf("SwitchAgentMode: %v", err)
+	}
+	finished, err := mgr.ApproveAgentStep(context.Background(), "case-switch-auto", true, tools, execTool, nil)
+	if err != nil {
+		t.Fatalf("ApproveAgentStep: %v", err)
+	}
+	if finished.Status != AgentStatusCompleted {
+		t.Fatalf("Status = %q, want %q", finished.Status, AgentStatusCompleted)
+	}
+	if finished.Mode != AgentModeAuto {
+		t.Fatalf("Mode = %q, want %q", finished.Mode, AgentModeAuto)
+	}
+	if toolCalls.Load() != 2 {
+		t.Fatalf("expected both tools to execute hands-free, got %d calls", toolCalls.Load())
+	}
+	if len(finished.Steps) != 3 {
+		t.Fatalf("len(Steps) = %d, want 3", len(finished.Steps))
+	}
+}

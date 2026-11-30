@@ -1,0 +1,2316 @@
+<script>
+  import { onMount, onDestroy, tick } from 'svelte'
+  import { fade, fly } from 'svelte/transition'
+  import '../lib/locales/aiAgent.js'
+  import { t, translate, locale } from '../lib/i18n.js'
+  import { navigate } from '../lib/navigation.js'
+  import { toast } from '../lib/toast.js'
+  import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
+  import { activeAIProfile, isAIConfigured, refreshAIConfig, requestOpenAISettings } from '../lib/aiState.js'
+  import { activeRECase, refreshRECases } from '../lib/notebookState.js'
+  import {
+    AGENT_GOAL_PRESETS,
+    AGENT_MAX_STEPS_OPTIONS,
+    aiAgentDrawerOpen,
+    aiAgentSession,
+    aiAgentRunning,
+    aiAgentPhase,
+    aiAgentLiveMessage,
+    aiAgentPrefillGoal,
+    aiAgentFocusRequest,
+    aiAgentImportedCaseHint,
+    closeAIAgentDrawer,
+    loadAIAgentSession,
+    runAIAgent,
+    approveAgentStep,
+    cancelAIAgent,
+    clearAIAgentCache,
+    applyAgentEvent,
+  } from '../lib/aiAgentState.js'
+  import Icon from './Icon.svelte'
+  import Badge from './Badge.svelte'
+  import Button from './Button.svelte'
+
+  const api = () => window?.go?.wailsgui?.App
+  const runtimeApi = () => window?.runtime
+
+  let destroyed = false
+  let unsubAgentEvent = null
+
+  // Local form & UI state
+  let mode = 'auto' // 'auto' | 'step'
+  let maxSteps = 8
+  let goalInput = ''
+  let selectedPresetId = ''
+  let followUpInput = ''
+
+  let starting = false
+  let approving = false
+  let skipping = false
+  let stopping = false
+  let clearing = false
+  let confirmingClear = false
+  let savingNote = false
+  let noteSaved = false
+  let lastSummarySaved = ''
+
+  let thinkingOverrides = {}
+  let outputOverrides = {}
+  let goalTextareaEl = null
+  let bodyScrollEl = null
+
+  let wasOpen = false
+  let lastLoadedCaseId = '__init__'
+  let lastFocusReq = 0
+  let lastAppliedSessionSig = ''
+  let lastStepCount = 0
+
+  $: currentCase = $activeRECase || null
+  $: currentCaseId = String(currentCase?.id || $aiAgentSession?.case_id || '').trim()
+  $: currentCaseName = String(currentCase?.name || $aiAgentSession?.case_name || '').trim()
+  $: session = $aiAgentSession
+  $: steps = Array.isArray(session?.steps) ? session.steps : []
+  $: hasCachedSession = Boolean(session && (steps.length > 0 || session.final_summary || session.goal))
+  $: cachedStepCount = steps.length
+  $: totalPromptTokens = Number(session?.total_prompt_tokens) || 0
+  $: totalCompletionTokens = Number(session?.total_completion_tokens) || 0
+  $: hasTokens = totalPromptTokens > 0 || totalCompletionTokens > 0
+
+  $: awaitingStepIdx = steps.findIndex((s) => s && s.status === 'awaiting_approval')
+  $: hasPendingApproval = Boolean(
+    !($aiAgentRunning) &&
+    session &&
+    (session.status === 'awaiting_approval' || Boolean(session.pending_approval) || awaitingStepIdx >= 0)
+  )
+  $: showStandaloneApprovalCard = Boolean(hasPendingApproval && awaitingStepIdx < 0)
+  $: pendingToolName = String(session?.pending_approval?.tool || '').trim()
+  $: pendingToolArgs = session?.pending_approval?.args || session?.pending_approval?.tool_args || null
+
+  $: showImportBanner = Boolean(
+    $aiAgentImportedCaseHint &&
+    (!currentCaseId || $aiAgentImportedCaseHint.id === currentCaseId)
+  )
+
+  $: sessionStatus = $aiAgentRunning
+    ? ($aiAgentPhase || 'running')
+    : (session?.status || '')
+
+  $: liveBannerText = buildLiveBannerText($aiAgentPhase, $aiAgentLiveMessage, steps, $t)
+
+  $: apkBasename = baseName(currentCase?.target_apk || session?.target_apk || '')
+  $: soBasename = baseName(currentCase?.target_so || session?.target_so || '')
+  $: pkgName = String(currentCase?.package_name || session?.package_name || '').trim()
+
+  // React to drawer opening and active case switching while open
+  $: {
+    const open = Boolean($aiAgentDrawerOpen)
+    const activeId = String($activeRECase?.id || '').trim()
+    if (open && (!wasOpen || activeId !== lastLoadedCaseId)) {
+      const caseChanged = lastLoadedCaseId !== '__init__' && activeId !== lastLoadedCaseId
+      wasOpen = true
+      lastLoadedCaseId = activeId
+      resetTransientUI(caseChanged)
+      refreshAIConfig()
+      loadAIAgentSession(activeId)
+    } else if (!open && wasOpen) {
+      wasOpen = false
+      confirmingClear = false
+    }
+  }
+
+  // Apply external prefill goal if provided
+  $: if ($aiAgentDrawerOpen && $aiAgentPrefillGoal) {
+    goalInput = $aiAgentPrefillGoal
+    selectedPresetId = ''
+    aiAgentPrefillGoal.set('')
+  }
+
+  // Auto-focus goal textarea when requested (e.g., right after APK import)
+  $: if ($aiAgentDrawerOpen && $aiAgentFocusRequest && $aiAgentFocusRequest !== lastFocusReq) {
+    lastFocusReq = $aiAgentFocusRequest
+    focusGoalTextarea()
+  }
+
+  // Hydrate form defaults from loaded cached session (once per distinct session load)
+  $: {
+    const sig = session ? `${session.case_id}:${session.created_at}:${session.goal}` : ''
+    if (sig && sig !== lastAppliedSessionSig) {
+      lastAppliedSessionSig = sig
+      if (!goalInput.trim() && session.goal) {
+        goalInput = session.goal
+      }
+      if (session.mode === 'step' || session.mode === 'auto') {
+        mode = session.mode
+      }
+      if (AGENT_MAX_STEPS_OPTIONS.includes(Number(session.max_steps))) {
+        maxSteps = Number(session.max_steps)
+      }
+    } else if (!sig) {
+      lastAppliedSessionSig = ''
+    }
+  }
+
+  // Reset saved-note indicator when a new summary arrives
+  $: if (session?.final_summary && session.final_summary !== lastSummarySaved) {
+    noteSaved = false
+  }
+
+  // Auto-scroll gently to bottom as new steps stream in during active execution
+  $: if ($aiAgentDrawerOpen && steps.length !== lastStepCount) {
+    const grew = steps.length > lastStepCount
+    lastStepCount = steps.length
+    if (grew && $aiAgentRunning) {
+      scrollTimelineToBottom()
+    }
+  }
+
+  function resetTransientUI(clearDraft = false) {
+    confirmingClear = false
+    noteSaved = false
+    lastSummarySaved = ''
+    thinkingOverrides = {}
+    outputOverrides = {}
+    lastAppliedSessionSig = ''
+    if (clearDraft) {
+      goalInput = ''
+      selectedPresetId = ''
+      followUpInput = ''
+    }
+  }
+
+  async function focusGoalTextarea() {
+    await tick()
+    if (!destroyed && goalTextareaEl) {
+      goalTextareaEl.focus()
+    }
+  }
+
+  async function scrollTimelineToBottom() {
+    await tick()
+    if (!destroyed && bodyScrollEl) {
+      bodyScrollEl.scrollTo({ top: bodyScrollEl.scrollHeight, behavior: 'smooth' })
+    }
+  }
+
+  function baseName(p) {
+    const clean = String(p || '').trim()
+    if (!clean) return ''
+    const parts = clean.split(/[\\/]/)
+    return parts[parts.length - 1] || clean
+  }
+
+  function buildLiveBannerText(phase, msg, stepList, tr) {
+    if (msg && msg.trim()) return msg.trim()
+    const currentIdx = stepList.length > 0 ? stepList[stepList.length - 1].index : 1
+    const lastTool = stepList.length > 0 ? stepList[stepList.length - 1].tool : ''
+    if (phase === 'thinking') {
+      return tr('aiAgent.live.thinkingStep', { step: currentIdx })
+    }
+    if (phase === 'tool_start' && lastTool) {
+      return tr('aiAgent.live.runningTool', { tool: lastTool })
+    }
+    if (phase === 'awaiting_approval') {
+      return tr('aiAgent.live.awaitingApproval', { step: currentIdx })
+    }
+    return tr('aiAgent.live.working')
+  }
+
+  function statusVariant(st) {
+    switch (String(st || '').toLowerCase()) {
+      case 'completed':
+      case 'done':
+      case 'tool_done':
+        return 'success'
+      case 'running':
+      case 'started':
+      case 'tool_start':
+      case 'step_saved':
+        return 'accent'
+      case 'thinking':
+        return 'purple'
+      case 'awaiting_approval':
+      case 'paused':
+        return 'warning'
+      case 'error':
+        return 'danger'
+      case 'skipped':
+      default:
+        return 'neutral'
+    }
+  }
+
+  function statusLabel(st, tr = translate) {
+    const norm = String(st || '').toLowerCase()
+    if (!norm) return ''
+    const key = `aiAgent.status.${norm}`
+    const val = tr(key)
+    return val === key ? norm : val
+  }
+
+  function toolIcon(toolName) {
+    const name = String(toolName || '').toLowerCase()
+    if (name.includes('apk') || name.includes('tls') || name.includes('deobf')) return 'shield-check'
+    if (name.includes('device') || name.includes('android') || name.includes('adb')) return 'smartphone'
+    if (name.includes('frida') || name.includes('hook')) return 'zap'
+    if (name.includes('static') || name.includes('so') || name.includes('emul') || name.includes('sign')) return 'cpu'
+    if (name.includes('shell') || name.includes('cmd') || name.includes('exec')) return 'terminal'
+    if (name.includes('note') || name.includes('case') || name.includes('artifact')) return 'bookmark'
+    if (name.includes('recon') || name.includes('domain') || name.includes('site')) return 'radar'
+    if (name.includes('flow') || name.includes('traffic') || name.includes('capture')) return 'activity'
+    return 'sliders'
+  }
+
+  function formatArgs(args) {
+    if (!args || typeof args !== 'object') return ''
+    const keys = Object.keys(args)
+    if (keys.length === 0) return ''
+    try {
+      return JSON.stringify(args, null, 2)
+    } catch (_) {
+      return String(args)
+    }
+  }
+
+  function isThinkingExpanded(step, idx, total) {
+    const key = `${step.index}:${idx}`
+    if (key in thinkingOverrides) {
+      return Boolean(thinkingOverrides[key])
+    }
+    return (
+      idx === total - 1 ||
+      step.status === 'thinking' ||
+      step.status === 'running' ||
+      step.status === 'awaiting_approval'
+    )
+  }
+
+  function toggleThinking(step, idx, total) {
+    const key = `${step.index}:${idx}`
+    const next = !isThinkingExpanded(step, idx, total)
+    thinkingOverrides = { ...thinkingOverrides, [key]: next }
+  }
+
+  function isOutputExpanded(step, idx, total) {
+    const key = `${step.index}:${idx}`
+    if (key in outputOverrides) {
+      return Boolean(outputOverrides[key])
+    }
+    if (step.error) return true
+    if (idx === total - 1 && step.output) return true
+    return Boolean(step.output && step.output.length <= 320)
+  }
+
+  function toggleOutput(step, idx, total) {
+    const key = `${step.index}:${idx}`
+    const next = !isOutputExpanded(step, idx, total)
+    outputOverrides = { ...outputOverrides, [key]: next }
+  }
+
+  function handleSelectPreset(preset) {
+    selectedPresetId = preset.id
+    goalInput = translate(preset.goalKey)
+    if (preset.defaultMode === 'step' || preset.defaultMode === 'auto') {
+      mode = preset.defaultMode
+    }
+    if (AGENT_MAX_STEPS_OPTIONS.includes(preset.maxSteps)) {
+      maxSteps = preset.maxSteps
+    }
+    focusGoalTextarea()
+  }
+
+  function handleGoToAISettings() {
+    closeAIAgentDrawer()
+    requestOpenAISettings()
+    navigate('settings')
+  }
+
+  function handleDismissImportBanner() {
+    aiAgentImportedCaseHint.set(null)
+  }
+
+  function handleKeydown(ev) {
+    if (!$aiAgentDrawerOpen) return
+    if (ev.key === 'Escape') {
+      ev.preventDefault()
+      closeAIAgentDrawer()
+    }
+  }
+
+  function handleGoalKeydown(ev) {
+    if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+      ev.preventDefault()
+      handleStartOrResume(false)
+    }
+  }
+
+  function handleFollowUpKeydown(ev) {
+    if (ev.key === 'Enter' && !ev.shiftKey) {
+      ev.preventDefault()
+      handleSendFollowUp()
+    }
+  }
+
+  function handleAgentEvent(ev) {
+    if (destroyed) return
+    applyAgentEvent(ev)
+  }
+
+  async function handleReloadSession() {
+    if ($aiAgentRunning) return
+    await loadAIAgentSession(currentCaseId)
+  }
+
+  async function handleStartOrResume(resume = false) {
+    if (!$isAIConfigured || $aiAgentRunning || starting) return
+    const cleanGoal = String(goalInput || session?.goal || '').trim()
+    if (!resume && !cleanGoal) {
+      toast.warning(translate('aiAgent.toast.goalRequired'))
+      focusGoalTextarea()
+      return
+    }
+
+    starting = true
+    confirmingClear = false
+    aiAgentImportedCaseHint.set(null)
+    try {
+      const result = await runAIAgent({
+        case_id: currentCaseId,
+        case_name: currentCaseName,
+        goal: cleanGoal,
+        follow_up: '',
+        mode,
+        profile_id: $activeAIProfile?.id || '',
+        locale: $locale || 'en',
+        max_steps: maxSteps,
+        target_apk: currentCase?.target_apk || session?.target_apk || '',
+        package_name: currentCase?.package_name || session?.package_name || '',
+        target_so: currentCase?.target_so || session?.target_so || '',
+        device_serial: session?.device_serial || '',
+        resume,
+      })
+      if (!destroyed && result) {
+        if (result.status === 'completed') {
+          toast.success(translate('aiAgent.toast.completed'))
+        } else if (result.status === 'paused') {
+          toast.info(translate('aiAgent.toast.paused'))
+        }
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiAgent.toast.startFailed', { error: err?.message || err }))
+      }
+    } finally {
+      if (!destroyed) starting = false
+    }
+  }
+
+  async function handleSendFollowUp() {
+    if (!$isAIConfigured || $aiAgentRunning || starting) return
+    const text = String(followUpInput || '').trim()
+    if (!text) {
+      toast.warning(translate('aiAgent.toast.followUpRequired'))
+      return
+    }
+
+    starting = true
+    confirmingClear = false
+    const submitted = text
+    followUpInput = ''
+    try {
+      const result = await runAIAgent({
+        case_id: currentCaseId,
+        case_name: currentCaseName,
+        goal: String(session?.goal || goalInput || submitted).trim(),
+        follow_up: submitted,
+        mode,
+        profile_id: $activeAIProfile?.id || '',
+        locale: $locale || 'en',
+        max_steps: maxSteps,
+        target_apk: currentCase?.target_apk || session?.target_apk || '',
+        package_name: currentCase?.package_name || session?.package_name || '',
+        target_so: currentCase?.target_so || session?.target_so || '',
+        device_serial: session?.device_serial || '',
+        resume: true,
+      })
+      if (!destroyed && result?.status === 'completed') {
+        toast.success(translate('aiAgent.toast.completed'))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        followUpInput = submitted
+        toast.error(translate('aiAgent.toast.startFailed', { error: err?.message || err }))
+      }
+    } finally {
+      if (!destroyed) starting = false
+    }
+  }
+
+  async function handleApprove(approve) {
+    if ($aiAgentRunning || approving || skipping) return
+    if (approve) {
+      approving = true
+    } else {
+      skipping = true
+    }
+    try {
+      const result = await approveAgentStep(currentCaseId, approve)
+      if (!destroyed) {
+        if (result?.status === 'completed') {
+          toast.success(translate('aiAgent.toast.completed'))
+        } else {
+          toast.info(translate(approve ? 'aiAgent.toast.approved' : 'aiAgent.toast.skipped'))
+        }
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiAgent.toast.approveFailed', { error: err?.message || err }))
+      }
+    } finally {
+      if (!destroyed) {
+        approving = false
+        skipping = false
+      }
+    }
+  }
+
+  async function handleStop() {
+    if (stopping) return
+    stopping = true
+    try {
+      const ok = await cancelAIAgent(currentCaseId)
+      if (!destroyed && ok) {
+        toast.info(translate('aiAgent.toast.stopped'))
+      }
+    } finally {
+      if (!destroyed) stopping = false
+    }
+  }
+
+  async function handleConfirmClearCache() {
+    if (clearing || $aiAgentRunning) return
+    clearing = true
+    try {
+      await clearAIAgentCache(currentCaseId)
+      if (!destroyed) {
+        confirmingClear = false
+        thinkingOverrides = {}
+        outputOverrides = {}
+        noteSaved = false
+        lastSummarySaved = ''
+        toast.success(translate('aiAgent.toast.cacheCleared'))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiAgent.toast.clearFailed', { error: err?.message || err }))
+      }
+    } finally {
+      if (!destroyed) clearing = false
+    }
+  }
+
+  async function handleSaveSummaryToNote() {
+    if (!session?.final_summary || savingNote) return
+    const a = api()
+    if (!a?.UpsertRENote) {
+      toast.error(translate('aiAgent.toast.backendUnavailable'))
+      return
+    }
+
+    savingNote = true
+    try {
+      const goalLine = session.goal ? `Goal: ${session.goal}\n` : ''
+      const modelLine = session.model ? `Model: ${session.model} · Steps: ${steps.length}\n` : ''
+      const headerBlock = goalLine || modelLine ? `${goalLine}${modelLine}\n` : ''
+      const titleSuffix = (session.goal || currentCaseName || '').slice(0, 48).trim()
+      const noteTitle = titleSuffix
+        ? `${translate('aiAgent.summary.noteTitlePrefix')} — ${titleSuffix}`
+        : translate('aiAgent.summary.noteTitlePrefix')
+
+      await a.UpsertRENote(currentCaseId, {
+        id: '',
+        title: noteTitle,
+        category: 'finding',
+        module: 'general',
+        tags: ['ai-agent', 'summary'],
+        content: `${headerBlock}${session.final_summary}`,
+        pinned: true,
+      })
+      await refreshRECases()
+      if (!destroyed) {
+        noteSaved = true
+        lastSummarySaved = session.final_summary
+        toast.success(translate('aiAgent.toast.noteSaved'))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiAgent.toast.saveNoteFailed', { error: err?.message || err }))
+      }
+    } finally {
+      if (!destroyed) savingNote = false
+    }
+  }
+
+  onMount(() => {
+    refreshAIConfig()
+    const rt = runtimeApi()
+    if (rt?.EventsOn) {
+      unsubAgentEvent = rt.EventsOn('ai:agent', handleAgentEvent)
+    }
+    if ($aiAgentDrawerOpen) {
+      wasOpen = true
+      lastLoadedCaseId = String($activeRECase?.id || '').trim()
+      loadAIAgentSession(lastLoadedCaseId)
+    }
+  })
+
+  onDestroy(() => {
+    destroyed = true
+    if (typeof unsubAgentEvent === 'function') {
+      try {
+        unsubAgentEvent()
+      } catch (_) {}
+      unsubAgentEvent = null
+    }
+  })
+</script>
+
+<svelte:window on:keydown={handleKeydown} />
+
+{#if $aiAgentDrawerOpen}
+  <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
+  <div
+    class="agent-backdrop"
+    transition:fade={{ duration: 130 }}
+    on:click|self={closeAIAgentDrawer}
+  >
+    <div
+      class="agent-drawer"
+      role="dialog"
+      aria-modal="true"
+      aria-label={$t('aiAgent.header.title')}
+      transition:fly={{ x: 44, duration: 170 }}
+    >
+      <!-- Header -->
+      <header class="drawer-header">
+        <div class="header-left">
+          <div class="header-title-row">
+            <span class="agent-emblem" aria-hidden="true">
+              <Icon name="sparkles" size={14} />
+            </span>
+            <h2 class="drawer-title truncate">{$t('aiAgent.header.title')}</h2>
+            {#if sessionStatus}
+              <Badge
+                variant={statusVariant(sessionStatus)}
+                size="xs"
+                dot
+                pulse={$aiAgentRunning}
+              >
+                {statusLabel(sessionStatus, $t)}
+              </Badge>
+            {/if}
+          </div>
+
+          <div class="header-meta-row">
+            <span class="case-chip truncate" title={currentCaseName || $t('aiAgent.header.noCase')}>
+              <Icon name="folder" size={11} />
+              <span class="chip-k">{$t('aiAgent.header.activeCase')}:</span>
+              <span class="chip-v truncate">{currentCaseName || $t('aiAgent.header.noCase')}</span>
+            </span>
+
+            {#if $isAIConfigured && $activeAIProfile}
+              <span class="model-pill mono">
+                <Icon name="cpu" size={11} />
+                <span>{$activeAIProfile.name || $activeAIProfile.provider}</span>
+                <span class="pill-sep">·</span>
+                <span class="pill-model">{$activeAIProfile.model}</span>
+              </span>
+            {:else}
+              <Button
+                variant="primary"
+                size="xs"
+                icon="settings"
+                iconRight="arrow-right"
+                on:click={handleGoToAISettings}
+              >
+                {$t('aiAgent.header.configureCta')}
+              </Button>
+            {/if}
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <Button
+            variant="ghost"
+            size="xs"
+            iconOnly
+            icon="refresh"
+            disabled={$aiAgentRunning}
+            title={$t('aiAgent.header.refreshAria')}
+            aria-label={$t('aiAgent.header.refreshAria')}
+            on:click={handleReloadSession}
+          />
+          <Button
+            variant="ghost"
+            size="xs"
+            iconOnly
+            icon="x"
+            title={$t('aiAgent.header.closeAria')}
+            aria-label={$t('aiAgent.header.closeAria')}
+            on:click={closeAIAgentDrawer}
+          />
+        </div>
+      </header>
+
+      <!-- Scrollable Body -->
+      <div class="drawer-body" bind:this={bodyScrollEl}>
+        <!-- Unconfigured AI Banner -->
+        {#if !$isAIConfigured}
+          <section class="cap-card unconfigured-card">
+            <div class="unconfigured-icon">
+              <Icon name="sparkles" size={20} />
+            </div>
+            <div class="unconfigured-title">{$t('aiAgent.unconfigured.title')}</div>
+            <p class="unconfigured-desc">{$t('aiAgent.unconfigured.desc')}</p>
+            <Button
+              variant="primary"
+              size="sm"
+              icon="settings"
+              iconRight="arrow-right"
+              on:click={handleGoToAISettings}
+            >
+              {$t('aiAgent.unconfigured.cta')}
+            </Button>
+          </section>
+        {/if}
+
+        <!-- Post-APK Import Prompt Banner -->
+        {#if showImportBanner}
+          <div class="import-banner">
+            <div class="import-banner-left">
+              <Icon name="info" size={14} />
+              <span>
+                {$t('aiAgent.goal.apkImportedBanner', { name: $aiAgentImportedCaseHint.name })}
+              </span>
+            </div>
+            <Button
+              variant="ghost"
+              size="xs"
+              iconOnly
+              icon="x"
+              aria-label={$t('aiAgent.goal.dismissBannerAria')}
+              on:click={handleDismissImportBanner}
+            />
+          </div>
+        {/if}
+
+        <!-- Goal & Execution Mode Control Deck -->
+        <section class="cap-card goal-deck">
+          <!-- Mode Segmented Toggle -->
+          <div class="mode-row">
+            <div class="mode-label-col">
+              <span class="micro-label">{$t('aiAgent.mode.label')}</span>
+              <span class="mode-desc">
+                {mode === 'auto' ? $t('aiAgent.mode.autoDesc') : $t('aiAgent.mode.stepDesc')}
+              </span>
+            </div>
+            <div class="mode-toggle" role="group" aria-label={$t('aiAgent.mode.label')}>
+              <button
+                type="button"
+                class="mode-btn"
+                class:active={mode === 'auto'}
+                disabled={$aiAgentRunning}
+                on:click={() => (mode = 'auto')}
+              >
+                {$t('aiAgent.mode.auto')}
+              </button>
+              <button
+                type="button"
+                class="mode-btn"
+                class:active={mode === 'step'}
+                disabled={$aiAgentRunning}
+                on:click={() => (mode = 'step')}
+              >
+                {$t('aiAgent.mode.step')}
+              </button>
+            </div>
+          </div>
+
+          <!-- Context Chips (APK / Pkg / SO) -->
+          {#if apkBasename || pkgName || soBasename}
+            <div class="context-strip mono">
+              {#if apkBasename}
+                <span class="ctx-tag" title={currentCase?.target_apk || session?.target_apk}>
+                  <span class="ctx-k">{$t('aiAgent.goal.contextApk')}</span>
+                  <span class="ctx-v truncate">{apkBasename}</span>
+                </span>
+              {/if}
+              {#if pkgName}
+                <span class="ctx-tag" title={pkgName}>
+                  <span class="ctx-k">{$t('aiAgent.goal.contextPkg')}</span>
+                  <span class="ctx-v truncate">{pkgName}</span>
+                </span>
+              {/if}
+              {#if soBasename}
+                <span class="ctx-tag" title={currentCase?.target_so || session?.target_so}>
+                  <span class="ctx-k">{$t('aiAgent.goal.contextSo')}</span>
+                  <span class="ctx-v truncate">{soBasename}</span>
+                </span>
+              {/if}
+            </div>
+          {/if}
+
+          <!-- Goal Prompt + Curated Presets -->
+          <div class="goal-field-group">
+            <label class="goal-prompt-label" for="ai-agent-goal-input">
+              <Icon name="sparkles" size={13} />
+              <span>{$t('aiAgent.goal.prompt')}</span>
+            </label>
+
+            <div class="preset-grid" aria-label={$t('aiAgent.goal.presetsLabel')}>
+              {#each AGENT_GOAL_PRESETS as preset (preset.id)}
+                <button
+                  type="button"
+                  class="preset-chip"
+                  class:selected={selectedPresetId === preset.id}
+                  disabled={$aiAgentRunning}
+                  title={$t(preset.descKey)}
+                  on:click={() => handleSelectPreset(preset)}
+                >
+                  <span class="preset-head">
+                    <Icon name={preset.icon} size={13} />
+                    <span class="preset-name truncate">{$t(preset.labelKey)}</span>
+                  </span>
+                  <span class="preset-desc">{$t(preset.descKey)}</span>
+                </button>
+              {/each}
+            </div>
+
+            <textarea
+              id="ai-agent-goal-input"
+              class="goal-textarea"
+              rows="3"
+              bind:this={goalTextareaEl}
+              bind:value={goalInput}
+              disabled={$aiAgentRunning}
+              placeholder={$t('aiAgent.goal.placeholder')}
+              on:keydown={handleGoalKeydown}
+            ></textarea>
+          </div>
+
+          <!-- Controls Row: Max Steps + Start / Resume -->
+          <div class="goal-controls-row">
+            <div class="max-steps-wrap">
+              <span class="micro-label">{$t('aiAgent.goal.maxStepsLabel')}</span>
+              <div class="steps-pills">
+                {#each AGENT_MAX_STEPS_OPTIONS as opt (opt)}
+                  <button
+                    type="button"
+                    class="step-opt-btn tabular-nums"
+                    class:active={maxSteps === opt}
+                    disabled={$aiAgentRunning}
+                    on:click={() => (maxSteps = opt)}
+                  >
+                    {$t('aiAgent.goal.maxStepsOption', { n: opt })}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            <div class="launch-actions">
+              {#if hasCachedSession && !$aiAgentRunning && !hasPendingApproval}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="play"
+                  disabled={!$isAIConfigured || starting || !goalInput.trim()}
+                  on:click={() => handleStartOrResume(false)}
+                >
+                  {$t('aiAgent.goal.restartBtn')}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="repeat"
+                  loading={starting}
+                  disabled={!$isAIConfigured}
+                  on:click={() => handleStartOrResume(true)}
+                >
+                  {starting ? $t('aiAgent.goal.startingBtn') : $t('aiAgent.goal.resumeBtn')}
+                </Button>
+              {:else}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="play"
+                  loading={starting}
+                  disabled={!$isAIConfigured || $aiAgentRunning || hasPendingApproval || !goalInput.trim()}
+                  on:click={() => handleStartOrResume(false)}
+                >
+                  {starting ? $t('aiAgent.goal.startingBtn') : $t('aiAgent.goal.startBtn')}
+                </Button>
+              {/if}
+            </div>
+          </div>
+
+          <!-- Resumable Session Cache Bar -->
+          {#if hasCachedSession}
+            <div class="cache-bar">
+              <div class="cache-meta">
+                <Icon name="database" size={12} />
+                <span class="cache-label">
+                  {$t('aiAgent.cache.resumable', { count: cachedStepCount })}
+                </span>
+                {#if hasTokens}
+                  <span class="cache-sep">·</span>
+                  <span class="cache-stat mono tabular-nums">
+                    {$t('aiAgent.cache.tokensTotal', {
+                      prompt: formatCount(totalPromptTokens),
+                      completion: formatCount(totalCompletionTokens),
+                    })}
+                  </span>
+                {/if}
+                {#if session?.updated_at}
+                  <span class="cache-sep">·</span>
+                  <span class="cache-stat mono tabular-nums">
+                    {$t('aiAgent.cache.updatedAt', { time: formatTime(session.updated_at) })}
+                  </span>
+                {/if}
+              </div>
+
+              <div class="cache-actions">
+                {#if confirmingClear}
+                  <Button
+                    variant="danger"
+                    size="xs"
+                    icon="trash"
+                    loading={clearing}
+                    on:click={handleConfirmClearCache}
+                  >
+                    {$t('aiAgent.cache.clearConfirm')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    disabled={clearing}
+                    on:click={() => (confirmingClear = false)}
+                  >
+                    {$t('aiAgent.cache.clearCancel')}
+                  </Button>
+                {:else}
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon="trash"
+                    disabled={$aiAgentRunning}
+                    on:click={() => (confirmingClear = true)}
+                  >
+                    {$t('aiAgent.cache.clearBtn')}
+                  </Button>
+                {/if}
+              </div>
+            </div>
+          {/if}
+        </section>
+
+        <!-- Animated Live Running Status Banner -->
+        {#if $aiAgentRunning}
+          <div class="live-status-banner" role="status" aria-live="polite">
+            <div class="live-left">
+              <span class="live-pulse-dot" aria-hidden="true"></span>
+              <div class="live-text-col">
+                <span class="live-phase-tag">{statusLabel($aiAgentPhase || 'running', $t)}</span>
+                <span class="live-message">{liveBannerText}</span>
+              </div>
+            </div>
+            <Button
+              variant="danger"
+              size="xs"
+              icon="square"
+              loading={stopping}
+              on:click={handleStop}
+            >
+              {stopping ? $t('aiAgent.live.stoppingBtn') : $t('aiAgent.live.stopBtn')}
+            </Button>
+          </div>
+        {/if}
+
+        <!-- Standalone Approval Card (when pending_approval exists without an awaiting step row) -->
+        {#if showStandaloneApprovalCard}
+          <section class="approval-card" role="alert">
+            <div class="approval-head">
+              <div class="approval-title-row">
+                <Icon name="shield" size={15} />
+                <span>{$t('aiAgent.approval.title')}</span>
+              </div>
+              {#if pendingToolName}
+                <span class="tool-pill mono">
+                  <Icon name={toolIcon(pendingToolName)} size={11} />
+                  <span>{pendingToolName}</span>
+                </span>
+              {/if}
+            </div>
+            <p class="approval-desc">{$t('aiAgent.approval.desc')}</p>
+            {#if formatArgs(pendingToolArgs)}
+              <pre class="code-pre compact mono">{formatArgs(pendingToolArgs)}</pre>
+            {/if}
+            <div class="approval-actions">
+              <Button
+                variant="success"
+                size="sm"
+                icon="check"
+                loading={approving}
+                disabled={skipping}
+                on:click={() => handleApprove(true)}
+              >
+                {approving ? $t('aiAgent.approval.approvingBtn') : $t('aiAgent.approval.approveBtn')}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="x"
+                loading={skipping}
+                disabled={approving}
+                on:click={() => handleApprove(false)}
+              >
+                {skipping ? $t('aiAgent.approval.skippingBtn') : $t('aiAgent.approval.skipBtn')}
+              </Button>
+            </div>
+          </section>
+        {/if}
+
+        <!-- Live Execution Timeline -->
+        <section class="timeline-section">
+          <div class="timeline-header">
+            <div class="timeline-title">
+              <Icon name="layers" size={14} />
+              <span>{$t('aiAgent.timeline.heading')}</span>
+            </div>
+            {#if steps.length > 0}
+              <Badge variant="neutral" size="xs" mono>
+                {$t('aiAgent.timeline.stepCount', { count: steps.length })}
+              </Badge>
+            {/if}
+          </div>
+
+          {#if steps.length === 0 && !$aiAgentRunning}
+            <div class="cap-card empty-timeline">
+              <div class="empty-icon">
+                <Icon name="sparkles" size={18} />
+              </div>
+              <div class="empty-title">{$t('aiAgent.timeline.emptyTitle')}</div>
+              <p class="empty-desc">{$t('aiAgent.timeline.emptyDesc')}</p>
+            </div>
+          {:else}
+            <div class="step-list">
+              {#each steps as step, idx (`${step.index}-${idx}`)}
+                {@const thinkingOpen = isThinkingExpanded(step, idx, steps.length)}
+                {@const outputOpen = isOutputExpanded(step, idx, steps.length)}
+                {@const argsJson = formatArgs(step.tool_args)}
+                {@const stepTokens = (step.prompt_tokens || 0) + (step.completion_tokens || 0)}
+                {@const isAwaiting = step.status === 'awaiting_approval'}
+                <article
+                  class="cap-card step-card"
+                  class:step-awaiting={isAwaiting}
+                  class:step-error={step.status === 'error' || Boolean(step.error)}
+                  class:step-active={step.status === 'thinking' || step.status === 'running'}
+                >
+                  <!-- Step Header -->
+                  <div class="step-head">
+                    <div class="step-head-left">
+                      <span class="step-num mono tabular-nums">
+                        {$t('aiAgent.timeline.stepIndex', { index: step.index || idx + 1 })}
+                      </span>
+
+                      <Badge
+                        variant={statusVariant(step.status)}
+                        size="xs"
+                        dot
+                        pulse={step.status === 'thinking' || step.status === 'running'}
+                      >
+                        {statusLabel(step.status, $t)}
+                      </Badge>
+
+                      {#if step.tool}
+                        <span class="tool-pill mono" title={$t('aiAgent.timeline.toolCallLabel')}>
+                          <Icon name={toolIcon(step.tool)} size={11} />
+                          <span>{step.tool}</span>
+                        </span>
+                      {/if}
+
+                      {#if step.cached}
+                        <Badge variant="neutral" size="xs">
+                          {$t('aiAgent.timeline.cachedBadge')}
+                        </Badge>
+                      {/if}
+                    </div>
+
+                    <div class="step-head-right mono tabular-nums">
+                      {#if step.duration_ms > 0}
+                        <span class="telemetry-item">
+                          <Icon name="clock" size={11} />
+                          <span>{formatDuration(step.duration_ms)}</span>
+                        </span>
+                      {/if}
+                      {#if stepTokens > 0}
+                        <span class="telemetry-item">
+                          {$t('aiAgent.timeline.tokensShort', { total: formatCount(stepTokens) })}
+                        </span>
+                      {/if}
+                    </div>
+                  </div>
+
+                  <!-- Collapsible AI Thinking & Plan -->
+                  {#if step.thinking || step.plan}
+                    <div class="thinking-box">
+                      <button
+                        type="button"
+                        class="thinking-toggle"
+                        aria-expanded={thinkingOpen}
+                        on:click={() => toggleThinking(step, idx, steps.length)}
+                      >
+                        <span class="thinking-toggle-left">
+                          <Icon name={thinkingOpen ? 'chevron-down' : 'chevron-right'} size={13} />
+                          <Icon name="sparkles" size={12} />
+                          <span>{$t('aiAgent.timeline.thinkingHeader')}</span>
+                        </span>
+                        {#if !thinkingOpen && step.plan}
+                          <span class="thinking-preview truncate">{step.plan}</span>
+                        {/if}
+                      </button>
+
+                      {#if thinkingOpen}
+                        <div class="thinking-body">
+                          {#if step.thinking}
+                            <div class="thinking-text">{step.thinking}</div>
+                          {/if}
+                          {#if step.plan}
+                            <div class="plan-callout">
+                              <span class="plan-tag">{$t('aiAgent.timeline.planLabel')}</span>
+                              <span class="plan-text">{step.plan}</span>
+                            </div>
+                          {/if}
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+
+                  <!-- Tool Arguments Preview -->
+                  {#if argsJson}
+                    <div class="sub-block">
+                      <div class="sub-block-head">
+                        <span class="micro-label">{$t('aiAgent.timeline.argsLabel')}</span>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon="copy"
+                          on:click={() => copyToClipboard(argsJson, translate('aiAgent.toast.argsCopied'))}
+                        >
+                          {$t('aiAgent.timeline.copyArgs')}
+                        </Button>
+                      </div>
+                      <pre class="code-pre compact mono">{argsJson}</pre>
+                    </div>
+                  {/if}
+
+                  <!-- Tool Output / Error Block -->
+                  {#if step.output || step.error}
+                    <div class="sub-block">
+                      <div class="sub-block-head">
+                        <button
+                          type="button"
+                          class="output-toggle-btn"
+                          aria-expanded={outputOpen}
+                          on:click={() => toggleOutput(step, idx, steps.length)}
+                        >
+                          <Icon name={outputOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+                          <span class="micro-label" class:err-label={Boolean(step.error && !step.output)}>
+                            {step.error && !step.output
+                              ? $t('aiAgent.timeline.errorLabel')
+                              : $t('aiAgent.timeline.outputLabel')}
+                          </span>
+                          <span class="toggle-hint">
+                            {outputOpen ? $t('aiAgent.timeline.hideOutput') : $t('aiAgent.timeline.showOutput')}
+                          </span>
+                        </button>
+
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon="copy"
+                          on:click={() =>
+                            copyToClipboard(
+                              step.error ? `${step.error}${step.output ? `\n\n${step.output}` : ''}` : step.output,
+                              translate('aiAgent.toast.outputCopied')
+                            )
+                          }
+                        >
+                          {$t('aiAgent.timeline.copyOutput')}
+                        </Button>
+                      </div>
+
+                      {#if outputOpen}
+                        {#if step.error}
+                          <pre class="code-pre error-pre mono">{step.error}</pre>
+                        {/if}
+                        {#if step.output}
+                          <pre class="code-pre mono">{step.output}</pre>
+                        {/if}
+                      {/if}
+                    </div>
+                  {/if}
+
+                  <!-- Inline Highlighted Amber Approval Bar -->
+                  {#if isAwaiting && !$aiAgentRunning}
+                    <div class="inline-approval-bar" role="alert">
+                      <div class="approval-info">
+                        <Icon name="shield" size={14} />
+                        <span>{$t('aiAgent.approval.desc')}</span>
+                      </div>
+                      <div class="approval-actions">
+                        <Button
+                          variant="success"
+                          size="xs"
+                          icon="check"
+                          loading={approving}
+                          disabled={skipping}
+                          on:click={() => handleApprove(true)}
+                        >
+                          {approving ? $t('aiAgent.approval.approvingBtn') : $t('aiAgent.approval.approveBtn')}
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          icon="x"
+                          loading={skipping}
+                          disabled={approving}
+                          on:click={() => handleApprove(false)}
+                        >
+                          {skipping ? $t('aiAgent.approval.skippingBtn') : $t('aiAgent.approval.skipBtn')}
+                        </Button>
+                      </div>
+                    </div>
+                  {/if}
+                </article>
+              {/each}
+            </div>
+          {/if}
+        </section>
+
+        <!-- Session Error Banner -->
+        {#if session?.last_error && !$aiAgentRunning}
+          <section class="cap-card session-error-card" role="alert">
+            <div class="session-error-head">
+              <Icon name="alert-circle" size={14} />
+              <span>{$t('aiAgent.summary.errorHeading')}</span>
+            </div>
+            <pre class="code-pre error-pre mono">{session.last_error}</pre>
+          </section>
+        {/if}
+
+        <!-- Final Summary Card -->
+        {#if session?.final_summary}
+          <section class="cap-card summary-card">
+            <div class="summary-head">
+              <div class="summary-title-row">
+                <Icon name="check-circle" size={15} />
+                <span>{$t('aiAgent.summary.title')}</span>
+              </div>
+              <div class="summary-actions">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  icon="copy"
+                  on:click={() => copyToClipboard(session.final_summary, translate('aiAgent.toast.summaryCopied'))}
+                >
+                  {$t('aiAgent.summary.copyBtn')}
+                </Button>
+                <Button
+                  variant={noteSaved ? 'success' : 'primary'}
+                  size="xs"
+                  icon={noteSaved ? 'check' : 'pin'}
+                  loading={savingNote}
+                  on:click={handleSaveSummaryToNote}
+                >
+                  {#if savingNote}
+                    {$t('aiAgent.summary.savingNoteBtn')}
+                  {:else if noteSaved}
+                    {$t('aiAgent.summary.savedNoteBtn')}
+                  {:else}
+                    {$t('aiAgent.summary.saveNoteBtn')}
+                  {/if}
+                </Button>
+              </div>
+            </div>
+
+            <div class="summary-body">{session.final_summary}</div>
+          </section>
+        {/if}
+      </div>
+
+      <!-- Sticky Footer: Continue with Follow-up + Stop -->
+      {#if hasCachedSession || $aiAgentRunning}
+        <footer class="drawer-footer">
+          <div class="followup-row">
+            <label class="sr-only" for="ai-agent-followup-input">
+              {$t('aiAgent.followup.label')}
+            </label>
+            <input
+              id="ai-agent-followup-input"
+              type="text"
+              class="cap-input followup-input"
+              bind:value={followUpInput}
+              disabled={!$isAIConfigured || $aiAgentRunning || hasPendingApproval}
+              placeholder={$t('aiAgent.followup.placeholder')}
+              on:keydown={handleFollowUpKeydown}
+            />
+
+            {#if $aiAgentRunning}
+              <Button
+                variant="danger"
+                size="sm"
+                icon="square"
+                loading={stopping}
+                on:click={handleStop}
+              >
+                {stopping ? $t('aiAgent.live.stoppingBtn') : $t('aiAgent.live.stopBtn')}
+              </Button>
+            {:else}
+              <Button
+                variant="primary"
+                size="sm"
+                icon="send"
+                loading={starting}
+                disabled={!$isAIConfigured || hasPendingApproval || !followUpInput.trim()}
+                on:click={handleSendFollowUp}
+              >
+                {starting ? $t('aiAgent.followup.sendingBtn') : $t('aiAgent.followup.sendBtn')}
+              </Button>
+            {/if}
+          </div>
+        </footer>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<style>
+  .agent-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    background: rgba(8, 10, 16, 0.56);
+    backdrop-filter: blur(5px);
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .agent-drawer {
+    width: min(760px, calc(100vw - 24px));
+    height: 100%;
+    background: var(--bg-app);
+    border-left: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  /* Header */
+  .drawer-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 18px;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--border-default);
+    flex-shrink: 0;
+  }
+
+  .header-left {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .header-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .agent-emblem {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .drawer-title {
+    font-size: var(--text-md);
+    font-weight: 600;
+    color: var(--text-primary);
+    min-width: 0;
+  }
+
+  .header-meta-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .case-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 260px;
+    padding: 3px 8px;
+    border-radius: var(--radius-full);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+  }
+
+  .chip-k {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .chip-v {
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+
+  .model-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: var(--radius-full);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 500;
+  }
+
+  .pill-sep {
+    opacity: 0.55;
+  }
+
+  .pill-model {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .header-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  /* Scrollable Body */
+  .drawer-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 16px 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  /* Unconfigured State */
+  .unconfigured-card {
+    padding: 20px 18px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 8px;
+    border-color: var(--accent-border);
+    background: color-mix(in srgb, var(--accent) 5%, var(--bg-surface));
+  }
+
+  .unconfigured-icon {
+    width: 38px;
+    height: 38px;
+    border-radius: var(--radius-lg);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .unconfigured-title {
+    font-size: var(--text-base);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .unconfigured-desc {
+    max-width: 460px;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    line-height: var(--leading-relaxed);
+  }
+
+  /* Post-APK Import Banner */
+  .import-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: var(--radius-md);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+  }
+
+  .import-banner-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--accent);
+    min-width: 0;
+  }
+
+  .import-banner-left span {
+    color: var(--text-primary);
+    line-height: var(--leading-normal);
+  }
+
+  /* Goal & Control Deck */
+  .goal-deck {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .mode-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .mode-label-col {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .micro-label {
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+  }
+
+  .mode-desc {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+  }
+
+  .mode-toggle {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .mode-btn {
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    padding: 5px 10px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .mode-btn:hover:not(:disabled):not(.active) {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+
+  .mode-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .mode-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  /* Active Case Context Strip */
+  .context-strip {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .ctx-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 220px;
+    padding: 2px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    font-size: var(--text-xs);
+  }
+
+  .ctx-k {
+    color: var(--text-muted);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .ctx-v {
+    color: var(--text-secondary);
+  }
+
+  /* Goal Prompt & Presets */
+  .goal-field-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .goal-prompt-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .preset-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .preset-chip {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .preset-chip:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+
+  .preset-chip.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .preset-chip:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .preset-head {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .preset-name {
+    color: var(--text-primary);
+  }
+
+  .preset-desc {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    line-height: 1.35;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .goal-textarea {
+    width: 100%;
+    min-height: 70px;
+    max-height: 180px;
+    resize: vertical;
+    padding: 9px 11px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    color: var(--text-primary);
+    font-size: var(--text-sm);
+    line-height: var(--leading-normal);
+    outline: none;
+    transition:
+      border-color var(--transition-fast),
+      box-shadow var(--transition-fast);
+  }
+
+  .goal-textarea::placeholder {
+    color: var(--text-faint);
+  }
+
+  .goal-textarea:hover:not(:disabled) {
+    border-color: var(--border-strong);
+  }
+
+  .goal-textarea:focus {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .goal-textarea:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .goal-controls-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .max-steps-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .steps-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .step-opt-btn {
+    padding: 3px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .step-opt-btn:hover:not(:disabled):not(.active) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .step-opt-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .step-opt-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .launch-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Cache Indicator Bar */
+  .cache-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .cache-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .cache-label {
+    color: var(--text-secondary);
+    font-weight: 500;
+  }
+
+  .cache-sep {
+    opacity: 0.45;
+  }
+
+  .cache-stat {
+    color: var(--text-muted);
+  }
+
+  .cache-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* Live Status Banner */
+  .live-status-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    border-radius: var(--radius-lg);
+    background: color-mix(in srgb, var(--accent) 9%, var(--bg-surface));
+    border: 1px solid var(--accent-border);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .live-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .live-pulse-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: var(--radius-full);
+    background: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+    animation: cap-pulse 1.5s ease-in-out infinite;
+    flex-shrink: 0;
+  }
+
+  .live-text-col {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+
+  .live-phase-tag {
+    font-size: var(--text-2xs);
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--accent);
+  }
+
+  .live-message {
+    font-size: var(--text-sm);
+    color: var(--text-primary);
+    font-weight: 500;
+    word-break: break-word;
+  }
+
+  /* Approval Card */
+  .approval-card {
+    padding: 13px 15px;
+    border-radius: var(--radius-lg);
+    background: color-mix(in srgb, var(--status-warning) 8%, var(--bg-surface));
+    border: 1px solid var(--status-warning-border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .approval-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .approval-title-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--status-warning);
+  }
+
+  .approval-desc {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    line-height: var(--leading-normal);
+  }
+
+  .approval-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* Timeline Section */
+  .timeline-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .timeline-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .timeline-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .empty-timeline {
+    padding: 24px 18px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 7px;
+  }
+
+  .empty-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius-md);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-default);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .empty-title {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .empty-desc {
+    max-width: 420px;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    line-height: var(--leading-relaxed);
+  }
+
+  .step-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .step-card {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    transition: border-color var(--transition-fast);
+  }
+
+  .step-card.step-active {
+    border-color: var(--accent-border);
+  }
+
+  .step-card.step-awaiting {
+    border-color: var(--status-warning-border);
+    background: color-mix(in srgb, var(--status-warning) 5%, var(--bg-surface));
+  }
+
+  .step-card.step-error {
+    border-color: var(--status-danger-border);
+  }
+
+  .step-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .step-head-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .step-num {
+    font-size: var(--text-xs);
+    font-weight: 700;
+    color: var(--text-primary);
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+  }
+
+  .tool-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--status-info-bg);
+    border: 1px solid var(--status-info-border);
+    color: var(--status-info);
+    font-size: var(--text-xs);
+    font-weight: 600;
+  }
+
+  .step-head-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .telemetry-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  /* Collapsible Thinking Panel */
+  .thinking-box {
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--status-purple) 6%, var(--bg-elevated));
+    border: 1px solid color-mix(in srgb, var(--status-purple) 24%, var(--border-subtle));
+    overflow: hidden;
+  }
+
+  .thinking-toggle {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px;
+    background: transparent;
+    border: none;
+    color: var(--status-purple);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .thinking-toggle:hover {
+    background: var(--bg-subtle);
+  }
+
+  .thinking-toggle-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .thinking-preview {
+    color: var(--text-muted);
+    font-weight: 400;
+    font-size: var(--text-xs);
+    min-width: 0;
+  }
+
+  .thinking-body {
+    padding: 0 10px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .thinking-text {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    line-height: var(--leading-relaxed);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .plan-callout {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    font-size: var(--text-xs);
+  }
+
+  .plan-tag {
+    color: var(--accent);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .plan-text {
+    color: var(--text-primary);
+    line-height: var(--leading-normal);
+    word-break: break-word;
+  }
+
+  /* Sub-blocks (Args / Output / Error) */
+  .sub-block {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .sub-block-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .output-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: transparent;
+    border: none;
+    padding: 2px 0;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .output-toggle-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .err-label {
+    color: var(--status-danger);
+  }
+
+  .toggle-hint {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+  }
+
+  .code-pre {
+    margin: 0;
+    padding: 9px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+    max-height: 240px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .code-pre.compact {
+    max-height: 130px;
+    color: var(--text-secondary);
+  }
+
+  .code-pre.error-pre {
+    background: color-mix(in srgb, var(--status-danger) 8%, var(--bg-input));
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+  }
+
+  /* Inline Approval Bar inside awaiting step */
+  .inline-approval-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 9px 11px;
+    border-radius: var(--radius-md);
+    background: var(--status-warning-bg);
+    border: 1px solid var(--status-warning-border);
+  }
+
+  .approval-info {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--status-warning);
+    font-size: var(--text-xs);
+    font-weight: 500;
+  }
+
+  /* Session Error Card */
+  .session-error-card {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    border-color: var(--status-danger-border);
+    background: color-mix(in srgb, var(--status-danger) 6%, var(--bg-surface));
+  }
+
+  .session-error-head {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--status-danger);
+  }
+
+  /* Final Summary Card */
+  .summary-card {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    border-color: var(--status-success-border);
+    background: color-mix(in srgb, var(--status-success) 5%, var(--bg-surface));
+  }
+
+  .summary-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .summary-title-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--status-success);
+  }
+
+  .summary-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .summary-body {
+    font-size: var(--text-sm);
+    color: var(--text-primary);
+    line-height: var(--leading-relaxed);
+    white-space: pre-wrap;
+    word-break: break-word;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  /* Sticky Footer */
+  .drawer-footer {
+    padding: 12px 18px;
+    background: var(--bg-header);
+    border-top: 1px solid var(--border-default);
+    flex-shrink: 0;
+  }
+
+  .followup-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .followup-input {
+    flex: 1;
+    height: 32px;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  @media (max-width: 640px) {
+    .preset-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

@@ -1,0 +1,442 @@
+import { writable, get } from 'svelte/store'
+import './locales/aiAgent.js'
+import { isAIConfigured, activeAIProfile } from './aiState.js'
+import { activeRECase } from './notebookState.js'
+import { locale, translate } from './i18n.js'
+
+export const aiAgentDrawerOpen = writable(false)
+export const aiAgentSession = writable(null)
+export const aiAgentRunning = writable(false)
+export const aiAgentPhase = writable('')
+export const aiAgentLiveMessage = writable('')
+export const aiAgentPrefillGoal = writable('')
+export const aiAgentFocusRequest = writable(0)
+export const aiAgentImportedCaseHint = writable(null)
+export const aiAgentActiveCaseId = writable('')
+
+// In-memory Set of case IDs already auto-prompted in this launch so we don't nag repeatedly.
+export const aiAgentAutoPromptedCases = new Set()
+
+export const AGENT_MAX_STEPS_OPTIONS = [6, 8, 12]
+
+export const AGENT_GOAL_PRESETS = [
+  {
+    id: 'apk_full_triage',
+    icon: 'shield-check',
+    labelKey: 'aiAgent.presets.apk_full_triage.label',
+    descKey: 'aiAgent.presets.apk_full_triage.desc',
+    goalKey: 'aiAgent.presets.apk_full_triage.goal',
+    defaultMode: 'auto',
+    maxSteps: 8,
+  },
+  {
+    id: 'device_connect_capture',
+    icon: 'smartphone',
+    labelKey: 'aiAgent.presets.device_connect_capture.label',
+    descKey: 'aiAgent.presets.device_connect_capture.desc',
+    goalKey: 'aiAgent.presets.device_connect_capture.goal',
+    defaultMode: 'step',
+    maxSteps: 8,
+  },
+  {
+    id: 'reverse_sign_pipeline',
+    icon: 'cpu',
+    labelKey: 'aiAgent.presets.reverse_sign_pipeline.label',
+    descKey: 'aiAgent.presets.reverse_sign_pipeline.desc',
+    goalKey: 'aiAgent.presets.reverse_sign_pipeline.goal',
+    defaultMode: 'auto',
+    maxSteps: 12,
+  },
+]
+
+let loadSessionGen = 0
+
+function appApi() {
+  return window?.go?.wailsgui?.App
+}
+
+function resolveCaseId(explicitCaseId = '') {
+  const clean = String(explicitCaseId || '').trim()
+  if (clean) return clean
+  return String(get(activeRECase)?.id || '').trim()
+}
+
+export function normalizeAgentStep(raw, fallbackIndex = 0) {
+  if (!raw || typeof raw !== 'object') return null
+  return {
+    index: Number.isFinite(Number(raw.index)) ? Number(raw.index) : fallbackIndex,
+    timestamp: typeof raw.timestamp === 'string' ? raw.timestamp : '',
+    status: typeof raw.status === 'string' ? raw.status : 'completed',
+    thinking: typeof raw.thinking === 'string' ? raw.thinking : '',
+    plan: typeof raw.plan === 'string' ? raw.plan : '',
+    tool: typeof raw.tool === 'string' ? raw.tool : '',
+    tool_args: raw.tool_args && typeof raw.tool_args === 'object' ? raw.tool_args : null,
+    output: typeof raw.output === 'string' ? raw.output : '',
+    error: typeof raw.error === 'string' ? raw.error : '',
+    duration_ms: Number.isFinite(Number(raw.duration_ms)) ? Number(raw.duration_ms) : 0,
+    prompt_tokens: Number.isFinite(Number(raw.prompt_tokens)) ? Number(raw.prompt_tokens) : 0,
+    completion_tokens: Number.isFinite(Number(raw.completion_tokens)) ? Number(raw.completion_tokens) : 0,
+    cached: Boolean(raw.cached),
+  }
+}
+
+export function normalizeAgentSession(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const steps = Array.isArray(raw.steps)
+    ? raw.steps.map((s, i) => normalizeAgentStep(s, i + 1)).filter(Boolean)
+    : []
+  const hasMeaningfulData = Boolean(
+    raw.goal ||
+    steps.length > 0 ||
+    raw.final_summary ||
+    raw.pending_approval ||
+    raw.last_error ||
+    (raw.status && raw.status !== 'idle')
+  )
+  if (!hasMeaningfulData) return null
+
+  return {
+    case_id: typeof raw.case_id === 'string' ? raw.case_id : '',
+    case_name: typeof raw.case_name === 'string' ? raw.case_name : '',
+    goal: typeof raw.goal === 'string' ? raw.goal : '',
+    mode: raw.mode === 'step' ? 'step' : 'auto',
+    status: typeof raw.status === 'string' && raw.status ? raw.status : 'idle',
+    profile_id: typeof raw.profile_id === 'string' ? raw.profile_id : '',
+    model: typeof raw.model === 'string' ? raw.model : '',
+    target_apk: typeof raw.target_apk === 'string' ? raw.target_apk : '',
+    package_name: typeof raw.package_name === 'string' ? raw.package_name : '',
+    target_so: typeof raw.target_so === 'string' ? raw.target_so : '',
+    device_serial: typeof raw.device_serial === 'string' ? raw.device_serial : '',
+    max_steps: Number.isFinite(Number(raw.max_steps)) && Number(raw.max_steps) > 0 ? Number(raw.max_steps) : 8,
+    steps,
+    final_summary: typeof raw.final_summary === 'string' ? raw.final_summary : '',
+    pending_approval: raw.pending_approval && typeof raw.pending_approval === 'object' ? raw.pending_approval : null,
+    total_prompt_tokens: Number.isFinite(Number(raw.total_prompt_tokens)) ? Number(raw.total_prompt_tokens) : 0,
+    total_completion_tokens: Number.isFinite(Number(raw.total_completion_tokens)) ? Number(raw.total_completion_tokens) : 0,
+    last_error: typeof raw.last_error === 'string' ? raw.last_error : '',
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
+  }
+}
+
+function syncStatusFromSession(sess) {
+  if (!sess) {
+    aiAgentRunning.set(false)
+    aiAgentPhase.set('')
+    aiAgentLiveMessage.set('')
+    return
+  }
+  const st = sess.status || 'idle'
+  const running = st === 'running'
+  aiAgentRunning.set(running)
+  aiAgentPhase.set(st === 'idle' ? '' : st)
+  if (!running) {
+    aiAgentLiveMessage.set('')
+  }
+}
+
+/**
+ * Load the cached AI Agent session for a case.
+ * Uses a generation counter so out-of-order async responses never overwrite newer case selections.
+ */
+export async function loadAIAgentSession(caseId = '') {
+  const gen = ++loadSessionGen
+  const targetId = resolveCaseId(caseId)
+  const prevId = get(aiAgentActiveCaseId)
+  aiAgentActiveCaseId.set(targetId)
+
+  if (prevId !== targetId) {
+    aiAgentSession.set(null)
+    syncStatusFromSession(null)
+  }
+
+  const api = appApi()
+  if (!api?.GetAIAgentSession) {
+    return get(aiAgentSession)
+  }
+
+  try {
+    const raw = await api.GetAIAgentSession(targetId)
+    if (gen !== loadSessionGen) {
+      return get(aiAgentSession)
+    }
+    const normalized = normalizeAgentSession(raw)
+    aiAgentSession.set(normalized)
+    syncStatusFromSession(normalized)
+    return normalized
+  } catch (err) {
+    if (gen === loadSessionGen) {
+      console.error('[aiAgentState] loadAIAgentSession failed:', err)
+    }
+    return get(aiAgentSession)
+  }
+}
+
+/**
+ * List all cached AI Agent sessions across cases.
+ */
+export async function listAIAgentSessions() {
+  const api = appApi()
+  if (!api?.ListAIAgentSessions) return []
+  try {
+    const list = await api.ListAIAgentSessions()
+    if (!Array.isArray(list)) return []
+    return list.map(normalizeAgentSession).filter(Boolean)
+  } catch (err) {
+    console.error('[aiAgentState] listAIAgentSessions failed:', err)
+    return []
+  }
+}
+
+/**
+ * Open the Autonomous AI Agent slide-over drawer.
+ *
+ * @param {object} [opts]
+ * @param {string} [opts.caseId]
+ * @param {string} [opts.goal]
+ * @param {boolean} [opts.focusGoalInput]
+ */
+export function openAIAgentDrawer({ caseId = '', goal = '', focusGoalInput = false } = {}) {
+  const cleanGoal = typeof goal === 'string' ? goal.trim() : ''
+  if (cleanGoal) {
+    aiAgentPrefillGoal.set(cleanGoal)
+  }
+  if (focusGoalInput) {
+    aiAgentFocusRequest.set(Date.now())
+  }
+  aiAgentDrawerOpen.set(true)
+  loadAIAgentSession(caseId)
+}
+
+/**
+ * Prompt the user for their goal right after importing an APK into a case,
+ * at most once per case ID during this application launch and only when AI is configured.
+ */
+export function promptGoalAfterAPKImport(caseObj) {
+  if (!get(isAIConfigured)) return false
+  const id = String(caseObj?.id || '').trim()
+  if (!id || aiAgentAutoPromptedCases.has(id)) return false
+
+  aiAgentAutoPromptedCases.add(id)
+  aiAgentImportedCaseHint.set({
+    id,
+    name: String(caseObj?.name || caseObj?.package_name || id).trim(),
+    ts: Date.now(),
+  })
+  openAIAgentDrawer({ caseId: id, focusGoalInput: true })
+  return true
+}
+
+export function closeAIAgentDrawer() {
+  aiAgentDrawerOpen.set(false)
+}
+
+/**
+ * Apply a live `ai:agent` Wails event into reactive stores.
+ */
+export function applyAgentEvent(ev) {
+  if (!ev || typeof ev !== 'object') return
+
+  const evCaseId = String(ev.case_id || '').trim()
+  const activeId = String(get(aiAgentActiveCaseId) || get(activeRECase)?.id || '').trim()
+  const currentSess = get(aiAgentSession)
+  const sessCaseId = String(currentSess?.case_id || '').trim()
+
+  // Ignore events belonging to another case when we are viewing a specific case.
+  if (evCaseId && activeId && evCaseId !== activeId && sessCaseId && sessCaseId !== evCaseId) {
+    return
+  }
+
+  const phase = typeof ev.phase === 'string' ? ev.phase : ''
+  if (phase) {
+    aiAgentPhase.set(phase)
+  }
+  if (typeof ev.message === 'string') {
+    aiAgentLiveMessage.set(ev.message)
+  }
+
+  if (ev.session && typeof ev.session === 'object') {
+    const normalized = normalizeAgentSession(ev.session)
+    if (normalized) {
+      aiAgentSession.set(normalized)
+    }
+  } else if (ev.step && typeof ev.step === 'object') {
+    const normStep = normalizeAgentStep(ev.step, Number(ev.step_index) || 1)
+    if (normStep) {
+      aiAgentSession.update((prev) => {
+        const base = prev || {
+          case_id: evCaseId || activeId,
+          case_name: get(activeRECase)?.name || '',
+          goal: '',
+          mode: 'auto',
+          status: 'running',
+          profile_id: get(activeAIProfile)?.id || '',
+          model: get(activeAIProfile)?.model || '',
+          target_apk: get(activeRECase)?.target_apk || '',
+          package_name: get(activeRECase)?.package_name || '',
+          target_so: get(activeRECase)?.target_so || '',
+          device_serial: '',
+          max_steps: 8,
+          steps: [],
+          final_summary: '',
+          pending_approval: null,
+          total_prompt_tokens: 0,
+          total_completion_tokens: 0,
+          last_error: '',
+          created_at: ev.timestamp || '',
+          updated_at: ev.timestamp || '',
+        }
+        const nextSteps = Array.isArray(base.steps) ? [...base.steps] : []
+        const existingIdx = nextSteps.findIndex((s) => s.index === normStep.index)
+        if (existingIdx >= 0) {
+          nextSteps[existingIdx] = normStep
+        } else {
+          nextSteps.push(normStep)
+        }
+        return {
+          ...base,
+          steps: nextSteps,
+          updated_at: ev.timestamp || base.updated_at,
+        }
+      })
+    }
+  }
+
+  const terminalPhases = new Set(['awaiting_approval', 'completed', 'paused', 'error'])
+  const activePhases = new Set(['started', 'thinking', 'tool_start', 'tool_done', 'step_saved'])
+  const sessStatus = ev.session?.status
+
+  if (terminalPhases.has(phase) || (sessStatus && sessStatus !== 'running')) {
+    aiAgentRunning.set(false)
+    if (phase === 'completed' || phase === 'paused' || phase === 'awaiting_approval') {
+      aiAgentLiveMessage.set('')
+    }
+  } else if (activePhases.has(phase) || sessStatus === 'running') {
+    aiAgentRunning.set(true)
+  }
+}
+
+/**
+ * Start or resume an autonomous AI Agent run for a case.
+ */
+export async function runAIAgent(req = {}) {
+  const api = appApi()
+  if (!api?.StartAIAgent) {
+    throw new Error(translate('aiAgent.toast.backendUnavailable'))
+  }
+
+  const activeCase = get(activeRECase) || {}
+  const activeProf = get(activeAIProfile) || {}
+  const targetCaseId = resolveCaseId(req.case_id || req.caseId)
+  aiAgentActiveCaseId.set(targetCaseId)
+
+  const payload = {
+    case_id: targetCaseId,
+    case_name: String(req.case_name ?? activeCase.name ?? '').trim(),
+    goal: String(req.goal ?? '').trim(),
+    follow_up: String(req.follow_up ?? '').trim(),
+    mode: req.mode === 'step' ? 'step' : 'auto',
+    profile_id: String(req.profile_id ?? activeProf.id ?? '').trim(),
+    locale: String(req.locale ?? get(locale) ?? 'en').trim(),
+    max_steps: Number.isFinite(Number(req.max_steps)) && Number(req.max_steps) > 0 ? Math.round(Number(req.max_steps)) : 8,
+    target_apk: String(req.target_apk ?? activeCase.target_apk ?? '').trim(),
+    package_name: String(req.package_name ?? activeCase.package_name ?? '').trim(),
+    target_so: String(req.target_so ?? activeCase.target_so ?? '').trim(),
+    device_serial: String(req.device_serial ?? '').trim(),
+    resume: Boolean(req.resume),
+  }
+
+  aiAgentRunning.set(true)
+  aiAgentPhase.set('started')
+  aiAgentLiveMessage.set('')
+
+  try {
+    const raw = await api.StartAIAgent(payload)
+    const normalized = normalizeAgentSession(raw)
+    if (normalized) {
+      aiAgentSession.set(normalized)
+      syncStatusFromSession(normalized)
+    } else {
+      aiAgentRunning.set(false)
+      aiAgentPhase.set('')
+    }
+    return normalized
+  } catch (err) {
+    aiAgentRunning.set(false)
+    aiAgentPhase.set('error')
+    aiAgentLiveMessage.set(err?.message || String(err))
+    throw err
+  }
+}
+
+/**
+ * Approve or skip the pending tool step in Step-by-Step mode.
+ */
+export async function approveAgentStep(caseId = '', approve = true) {
+  const api = appApi()
+  if (!api?.ApproveAIAgentStep) {
+    throw new Error(translate('aiAgent.toast.backendUnavailable'))
+  }
+
+  const targetCaseId = resolveCaseId(caseId || get(aiAgentSession)?.case_id)
+  aiAgentRunning.set(true)
+  aiAgentPhase.set(approve ? 'tool_start' : 'thinking')
+  aiAgentLiveMessage.set('')
+
+  try {
+    const raw = await api.ApproveAIAgentStep(targetCaseId, Boolean(approve))
+    const normalized = normalizeAgentSession(raw)
+    if (normalized) {
+      aiAgentSession.set(normalized)
+      syncStatusFromSession(normalized)
+    } else {
+      aiAgentRunning.set(false)
+      aiAgentPhase.set('')
+    }
+    return normalized
+  } catch (err) {
+    aiAgentRunning.set(false)
+    aiAgentPhase.set('error')
+    aiAgentLiveMessage.set(err?.message || String(err))
+    throw err
+  }
+}
+
+/**
+ * Cancel an actively running AI Agent session for a case.
+ */
+export async function cancelAIAgent(caseId = '') {
+  const api = appApi()
+  if (!api?.CancelAIAgent) {
+    return false
+  }
+  const targetCaseId = resolveCaseId(caseId || get(aiAgentSession)?.case_id)
+  try {
+    const cancelled = Boolean(await api.CancelAIAgent(targetCaseId))
+    if (cancelled) {
+      aiAgentRunning.set(false)
+      aiAgentPhase.set('paused')
+      aiAgentLiveMessage.set('')
+    }
+    return cancelled
+  } catch (err) {
+    console.error('[aiAgentState] cancelAIAgent failed:', err)
+    return false
+  }
+}
+
+/**
+ * Clear the persisted AI Agent session cache for a case.
+ */
+export async function clearAIAgentCache(caseId = '') {
+  const api = appApi()
+  if (!api?.ClearAIAgentSession) {
+    throw new Error(translate('aiAgent.toast.backendUnavailable'))
+  }
+  const targetCaseId = resolveCaseId(caseId || get(aiAgentSession)?.case_id)
+  await api.ClearAIAgentSession(targetCaseId)
+  aiAgentSession.set(null)
+  aiAgentRunning.set(false)
+  aiAgentPhase.set('')
+  aiAgentLiveMessage.set('')
+}

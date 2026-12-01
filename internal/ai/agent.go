@@ -195,6 +195,20 @@ func (a *activeAgentRun) enqueueSteering(note SwarmSteeringNote) {
 	a.steeringMu.Unlock()
 }
 
+func (a *activeAgentRun) peekSteering() []SwarmSteeringNote {
+	if a == nil {
+		return nil
+	}
+	a.steeringMu.Lock()
+	if len(a.steering) == 0 {
+		a.steeringMu.Unlock()
+		return nil
+	}
+	cp := append([]SwarmSteeringNote(nil), a.steering...)
+	a.steeringMu.Unlock()
+	return cp
+}
+
 func (a *activeAgentRun) drainSteering() []SwarmSteeringNote {
 	if a == nil {
 		return nil
@@ -1282,7 +1296,7 @@ func (r *AgentRunner) executeLoop(
 				summary = strings.TrimSpace(decision.Plan)
 			}
 			if summary == "" {
-				summary = strings.TrimSpace(comp.Content)
+				summary = strings.TrimSpace(lastRawContent)
 			}
 			summary = sanitizeAgentOutput(summary, cfg.RedactSecrets, profileSecrets)
 
@@ -1498,25 +1512,33 @@ func (r *AgentRunner) executeLoop(
 
 // --- Internal Helpers ---
 
-func consumeAgentSteeringNotes(session *AgentSession, drained []SwarmSteeringNote) []string {
-	if session == nil {
-		return nil
+func mergeUnrecordedSteeringNotes(session *AgentSession, pending []SwarmSteeringNote) {
+	if session == nil || len(pending) == 0 {
+		return
 	}
-	seenIDs := make(map[string]int, len(session.SteeringHistory))
-	for i, n := range session.SteeringHistory {
+	seenIDs := make(map[string]struct{}, len(session.SteeringHistory))
+	for _, n := range session.SteeringHistory {
 		if n.ID != "" {
-			seenIDs[n.ID] = i
+			seenIDs[n.ID] = struct{}{}
 		}
 	}
-	for _, note := range drained {
+	for _, note := range pending {
 		if note.ID != "" {
 			if _, exists := seenIDs[note.ID]; exists {
 				continue
 			}
-			seenIDs[note.ID] = len(session.SteeringHistory)
+			seenIDs[note.ID] = struct{}{}
 		}
+		note.Applied = false
 		session.SteeringHistory = append(session.SteeringHistory, note)
 	}
+}
+
+func consumeAgentSteeringNotes(session *AgentSession, drained []SwarmSteeringNote) []string {
+	if session == nil {
+		return nil
+	}
+	mergeUnrecordedSteeringNotes(session, drained)
 	var messages []string
 	for i := range session.SteeringHistory {
 		if !session.SteeringHistory[i].Applied && strings.TrimSpace(session.SteeringHistory[i].Message) != "" {
@@ -1863,6 +1885,9 @@ func (r *AgentRunner) persistSession(run *activeAgentRun, path string, session *
 		return nil
 	}
 	if run != nil {
+		// Preserve any live mid-flight steering notes queued while this step was
+		// running so they are never lost on cancel/pause/approval/error/finish.
+		mergeUnrecordedSteeringNotes(session, run.peekSteering())
 		run.session = session.Clone()
 	}
 	r.mu.Unlock()

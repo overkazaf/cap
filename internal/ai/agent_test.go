@@ -1996,3 +1996,140 @@ func TestAgentLiveSteeringAndPausedSteering(t *testing.T) {
 		t.Fatalf("expected 2nd steering note unapplied on disk, got %+v", reloaded.SteeringHistory)
 	}
 }
+
+func TestAgentLiveSteeringPreservedOnCancelAndConsumedOnResume(t *testing.T) {
+	capDir := t.TempDir()
+	mgr, err := NewManager(capDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	inTool := make(chan struct{})
+	var calls atomic.Int32
+	var sawSteeringOnResume atomic.Bool
+
+	baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, m := range body.Messages {
+			if m.Role == "user" && strings.Contains(m.Content, "Must survive cancel and apply on resume") {
+				sawSteeringOnResume.Store(true)
+			}
+		}
+
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		if n == 1 {
+			content = mustJSON(t, map[string]any{
+				"thought": "Start blocking tool",
+				"plan":    "Run cancelable_tool",
+				"action":  "tool",
+				"tool":    "cancelable_tool",
+			})
+		} else {
+			content = mustJSON(t, map[string]any{
+				"thought": "Consumed preserved steering on resume",
+				"plan":    "Finish",
+				"action":  "finish",
+				"summary": "Resumed with preserved steering.",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+		})
+	}))
+	attach(mgr.client)
+
+	if _, err := mgr.UpsertProfile(ProviderConfig{
+		ID:       "p-steer-cancel",
+		Name:     "SteerCancel",
+		Provider: ProviderOpenAICompat,
+		BaseURL:  baseURL + "/v1",
+		APIKey:   "sk-steer-cancel-123456",
+		Model:    "gpt-4.1",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	_ = mgr.SetActiveProfile("p-steer-cancel")
+
+	tools := []AgentToolSpec{{Name: "cancelable_tool", Description: "Waits until cancelled"}}
+	execTool := func(ctx context.Context, call AgentToolCall) (string, error) {
+		close(inTool)
+		<-ctx.Done()
+		return "", ctx.Err()
+	}
+
+	doneCh := make(chan *AgentSession, 1)
+	go func() {
+		s, runErr := mgr.RunAgent(context.Background(), AgentRunRequest{
+			CaseID:   "case-agent-steer-cancel",
+			Goal:     "Preserve live steering across cancel",
+			Mode:     AgentModeAuto,
+			MaxSteps: 5,
+		}, tools, execTool, nil)
+		if runErr != nil {
+			t.Errorf("RunAgent error: %v", runErr)
+		}
+		doneCh <- s
+	}()
+
+	select {
+	case <-inTool:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for tool execution")
+	}
+
+	if !mgr.SteerAgent("case-agent-steer-cancel", "Must survive cancel and apply on resume") {
+		t.Fatal("expected SteerAgent to return true for active run")
+	}
+	if !mgr.CancelAgent("case-agent-steer-cancel") {
+		t.Fatal("expected CancelAgent to cancel active run")
+	}
+
+	var paused *AgentSession
+	select {
+	case paused = <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for cancelled run to pause")
+	}
+	if paused.Status != AgentStatusPaused {
+		t.Fatalf("Status = %q, want paused", paused.Status)
+	}
+	if len(paused.SteeringHistory) != 1 || paused.SteeringHistory[0].Applied {
+		t.Fatalf("expected unconsumed steering note preserved with Applied=false, got %+v", paused.SteeringHistory)
+	}
+
+	// Reload from disk and verify note was persisted cleanly.
+	fromDisk, err := mgr.GetAgentSession("case-agent-steer-cancel")
+	if err != nil {
+		t.Fatalf("GetAgentSession: %v", err)
+	}
+	if len(fromDisk.SteeringHistory) != 1 || fromDisk.SteeringHistory[0].Applied ||
+		fromDisk.SteeringHistory[0].Message != "Must survive cancel and apply on resume" {
+		t.Fatalf("expected preserved steering note on disk, got %+v", fromDisk.SteeringHistory)
+	}
+
+	// Resume session -> steering note must be injected and marked Applied=true!
+	resumed, err := mgr.RunAgent(context.Background(), AgentRunRequest{
+		CaseID:   "case-agent-steer-cancel",
+		Mode:     AgentModeAuto,
+		MaxSteps: 5,
+		Resume:   true,
+	}, tools, execTool, nil)
+	if err != nil {
+		t.Fatalf("RunAgent(resume): %v", err)
+	}
+	if !sawSteeringOnResume.Load() {
+		t.Fatal("expected preserved steering note to be injected on resumed turn")
+	}
+	if len(resumed.SteeringHistory) != 1 || !resumed.SteeringHistory[0].Applied {
+		t.Fatalf("expected steering note Applied=true after resume, got %+v", resumed.SteeringHistory)
+	}
+}

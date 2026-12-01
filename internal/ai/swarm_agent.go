@@ -3431,7 +3431,7 @@ func (r *SwarmRunner) updateMilestonesFromToolSuccess(
 		}
 
 	case "http_probe":
-		if jsonBoolFieldTrue(output, "expect_passed", false) {
+		if jsonHTTPProbeAssertionsPassed(output) {
 			r.updateMilestone(active, path, SwarmMilestoneParityVerified, MilestoneStatusVerified, role, "Live endpoint assertion passed via http_probe.", emit)
 		}
 
@@ -3485,6 +3485,32 @@ func jsonBoolFieldTrue(raw string, field string, matchZeroInt bool) bool {
 		if f, ok := val.(float64); ok {
 			return f == 0
 		}
+	}
+	return false
+}
+
+// jsonHTTPProbeAssertionsPassed returns true only when an http_probe output
+// explicitly ran at least one assertion (has_assertions=true or non-empty
+// assertions array) AND expect_passed=true. An unasserted HTTP probe (e.g.
+// HTTP 401/500 with assertions: []) never verifies parity_verified.
+func jsonHTTPProbeAssertionsPassed(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+		return false
+	}
+	passed, ok := m["expect_passed"].(bool)
+	if !ok || !passed {
+		return false
+	}
+	if has, ok := m["has_assertions"].(bool); ok {
+		return has
+	}
+	if assertions, ok := m["assertions"].([]any); ok {
+		return len(assertions) > 0
 	}
 	return false
 }

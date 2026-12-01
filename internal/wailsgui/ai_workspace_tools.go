@@ -872,8 +872,14 @@ func (a *App) toolHTTPProbe(ctx context.Context, args map[string]any) (string, e
 			if scheme != "http" && scheme != "https" {
 				return fmt.Errorf("redirect to disallowed scheme %q", req.URL.Scheme)
 			}
-			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[len(via)-1].URL.Host) {
-				stripSensitiveRedirectHeaders(req.Header)
+			if len(via) > 0 {
+				orig := via[0].URL
+				prev := via[len(via)-1].URL
+				crossHost := !strings.EqualFold(req.URL.Host, orig.Host) || !strings.EqualFold(req.URL.Host, prev.Host)
+				downgrade := strings.EqualFold(orig.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https")
+				if crossHost || downgrade {
+					stripSensitiveRedirectHeaders(req.Header)
+				}
 			}
 			return nil
 		},
@@ -926,11 +932,11 @@ func (a *App) toolHTTPProbe(ctx context.Context, args map[string]any) (string, e
 	)
 
 	assertions := make([]httpProbeAssertion, 0, 2)
-	expectPassed := true
+	allAssertionsPassed := true
 	if hasExpectStatus {
 		passed := resp.StatusCode == expectStatus
 		if !passed {
-			expectPassed = false
+			allAssertionsPassed = false
 		}
 		assertions = append(assertions, httpProbeAssertion{
 			Type:     "status",
@@ -942,7 +948,7 @@ func (a *App) toolHTTPProbe(ctx context.Context, args map[string]any) (string, e
 	if expectContains != "" {
 		passed := strings.Contains(bodyForAssert, expectContains)
 		if !passed {
-			expectPassed = false
+			allAssertionsPassed = false
 		}
 		safeExpected, n := ai.RedactSecrets(expectContains)
 		redactedTotal += n
@@ -953,6 +959,8 @@ func (a *App) toolHTTPProbe(ctx context.Context, args map[string]any) (string, e
 			Passed:   passed,
 		})
 	}
+	hasAssertions := len(assertions) > 0
+	expectPassed := hasAssertions && allAssertionsPassed
 
 	finalURL := parsedURL.String()
 	if resp.Request != nil && resp.Request.URL != nil {
@@ -972,6 +980,7 @@ func (a *App) toolHTTPProbe(ctx context.Context, args map[string]any) (string, e
 		"body_preview":     bodyPreview,
 		"request_headers":  redactedReqHeaders,
 		"response_headers": redactedRespHeaders,
+		"has_assertions":   hasAssertions,
 		"expect_passed":    expectPassed,
 		"assertions":       assertions,
 		"redacted_count":   redactedTotal,

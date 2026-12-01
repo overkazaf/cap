@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/overkazaf/cap/internal/ai"
@@ -819,5 +820,123 @@ func TestHTTPProbeLiveAndSecurity(t *testing.T) {
 		},
 	}); err == nil {
 		t.Fatal("expected body > 256KiB to fail")
+	}
+}
+
+func TestHTTPProbeTwoHopCrossHostRedirectStripsAllSensitiveHeadersAndUnassertedExpectPassed(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	toolCtx := newAgentToolContext(ai.AgentRunRequest{CaseID: "case-probe-2hop"})
+	handler := app.makeAllExpertToolHandler(toolCtx)
+
+	// Host B serves /hop1 -> 302 /hop2 (same-host second hop) and /unauth -> 401.
+	var (
+		mu             sync.Mutex
+		hop1Seen       map[string]string
+		hop2Seen       map[string]string
+		unauthRequests int
+	)
+	hostB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		snap := map[string]string{
+			"Authorization": r.Header.Get("Authorization"),
+			"Cookie":        r.Header.Get("Cookie"),
+			"X-Api-Key":     r.Header.Get("X-Api-Key"),
+			"Token":         r.Header.Get("Token"),
+			"X-Token":       r.Header.Get("X-Token"),
+			"X-Secret":      r.Header.Get("X-Secret"),
+			"X-Safe":        r.Header.Get("X-Safe"),
+		}
+		switch r.URL.Path {
+		case "/hop1":
+			mu.Lock()
+			hop1Seen = snap
+			mu.Unlock()
+			http.Redirect(w, r, "/hop2", http.StatusFound)
+		case "/hop2":
+			mu.Lock()
+			hop2Seen = snap
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("hop2-ok"))
+		case "/unauth":
+			mu.Lock()
+			unauthRequests++
+			mu.Unlock()
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer hostB.Close()
+
+	// Host A redirects to Host B /hop1 (different port => different host).
+	hostA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, hostB.URL+"/hop1", http.StatusFound)
+	}))
+	defer hostA.Close()
+
+	// 1. Two-hop redirect (host-a -> host-b/hop1 -> host-b/hop2) must strip ALL sensitive headers on BOTH hops.
+	raw, err := handler(context.Background(), ai.AgentToolCall{
+		Tool: "http_probe",
+		Args: map[string]any{
+			"url":              hostA.URL + "/start",
+			"follow_redirects": true,
+			"headers": map[string]any{
+				"Authorization": "Bearer super-secret-auth",
+				"Cookie":        "sid=super-secret-cookie",
+				"X-Api-Key":     "ak-super-secret",
+				"Token":         "tok-super-secret",
+				"X-Token":       "xtok-super-secret",
+				"X-Secret":      "xsec-super-secret",
+				"X-Safe":        "keep-me",
+			},
+			"expect_status":   200,
+			"expect_contains": "hop2-ok",
+		},
+	})
+	if err != nil {
+		t.Fatalf("http_probe 2-hop redirect failed: %v", err)
+	}
+	var res map[string]any
+	if err := json.Unmarshal([]byte(raw), &res); err != nil {
+		t.Fatalf("unmarshal 2-hop output: %v", err)
+	}
+	if res["has_assertions"] != true || res["expect_passed"] != true {
+		t.Fatalf("expected has_assertions=true and expect_passed=true, got %+v", res)
+	}
+
+	mu.Lock()
+	h1, h2 := hop1Seen, hop2Seen
+	mu.Unlock()
+	for hopName, hdrs := range map[string]map[string]string{"hop1": h1, "hop2": h2} {
+		for _, k := range []string{"Authorization", "Cookie", "X-Api-Key", "Token", "X-Token", "X-Secret"} {
+			if hdrs[k] != "" {
+				t.Errorf("%s received leaked sensitive header %s=%q", hopName, k, hdrs[k])
+			}
+		}
+		if hdrs["X-Safe"] != "keep-me" {
+			t.Errorf("%s expected non-sensitive X-Safe header preserved, got %q", hopName, hdrs["X-Safe"])
+		}
+	}
+
+	// 2. Unasserted HTTP 401 probe must report has_assertions=false AND expect_passed=false.
+	unauthRaw, err := handler(context.Background(), ai.AgentToolCall{
+		Tool: "http_probe",
+		Args: map[string]any{
+			"url": hostB.URL + "/unauth",
+		},
+	})
+	if err != nil {
+		t.Fatalf("http_probe /unauth failed: %v", err)
+	}
+	var unauthRes map[string]any
+	if err := json.Unmarshal([]byte(unauthRaw), &unauthRes); err != nil {
+		t.Fatalf("unmarshal /unauth output: %v", err)
+	}
+	if int(unauthRes["status_code"].(float64)) != http.StatusUnauthorized {
+		t.Fatalf("status_code = %v, want 401", unauthRes["status_code"])
+	}
+	if unauthRes["has_assertions"] != false || unauthRes["expect_passed"] != false {
+		t.Fatalf("unasserted 401 probe must report has_assertions=false & expect_passed=false, got %+v", unauthRes)
 	}
 }

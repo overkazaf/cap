@@ -874,8 +874,16 @@
     }
     steeringBusy = true
     try {
-      await steerAISwarm(currentCaseId, steerRole, cleanText)
+      const ok = await steerAISwarm(currentCaseId, steerRole, cleanText)
       if (destroyed) return
+      if (ok === false) {
+        toast.error(
+          translate('aiSwarm.steering.failedToast', {
+            error: translate('aiSwarm.toast.steeringUnavailable'),
+          }),
+        )
+        return
+      }
       recentSteerFeedback = {
         id: `local-${Date.now()}`,
         role: steerRole,

@@ -1569,3 +1569,122 @@ func TestSwarmLiveMidFlightSteering(t *testing.T) {
 		t.Fatalf("expected SteeringHistory[0].Applied=true, got %+v", sess.SteeringHistory)
 	}
 }
+
+func TestSwarmHTTPProbeMilestoneRequiresAssertions(t *testing.T) {
+	// Subtest 1: Unasserted HTTP 401 probe (even if expect_passed were true with empty assertions)
+	// must NEVER mark parity_verified as verified.
+	t.Run("unasserted_401_does_not_verify_parity", func(t *testing.T) {
+		var calls atomic.Int32
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, sysPrompt, _, _ := decodeOpenAIRequest(r)
+			if detectSwarmPromptRole(sysPrompt) == "synthesis" {
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"executive_summary": "Probe returned 401 without assertions.",
+					"overall_verdict":   "conditional",
+				}), "", 15, 10)
+				return
+			}
+			if calls.Add(1) == 1 {
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought": "Probe endpoint without assertions",
+					"plan":    "Run http_probe",
+					"action":  "tool",
+					"tool":    "http_probe",
+					"args":    map[string]any{"url": "https://api.example.test/v1/unauth"},
+				}), "", 15, 10)
+				return
+			}
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":    "Endpoint returned 401",
+				"plan":       "Finish conditional",
+				"action":     "finish",
+				"summary":    "Received HTTP 401 from unasserted probe.",
+				"verdict":    "conditional",
+				"confidence": 0.4,
+			}), "", 15, 10)
+		})
+
+		runner, store, _, baseURL, _ := setupSwarmTestEnv(t, handler)
+		addSwarmTestProfile(t, store, "p-probe-unasserted", "Probe", baseURL, "gpt-4.1", "sk-probe-test-123456", true)
+
+		provider := func(role string) ([]AgentToolSpec, AgentToolHandler) {
+			return []AgentToolSpec{{Name: "http_probe", Description: "HTTP probe"}},
+				func(ctx context.Context, call AgentToolCall) (string, error) {
+					return `{"status_code":401,"has_assertions":false,"expect_passed":false,"assertions":[]}`, nil
+				}
+		}
+
+		sess, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+			CaseID:           "case-probe-unasserted",
+			Goal:             "Check unasserted 401 probe does not verify parity",
+			Roles:            []string{SwarmRoleAlgo},
+			MaxStepsPerAgent: 4,
+		}, provider, nil)
+		if err != nil {
+			t.Fatalf("RunSwarm: %v", err)
+		}
+		if sess.Milestones[SwarmMilestoneParityVerified] == MilestoneStatusVerified {
+			t.Fatalf("unasserted HTTP 401 probe falsely marked parity_verified=verified: %+v", sess.Milestones)
+		}
+		// Even legacy payload with expect_passed:true + assertions:[] must NOT verify!
+		if jsonHTTPProbeAssertionsPassed(`{"status_code":401,"expect_passed":true,"assertions":[]}`) {
+			t.Fatal("jsonHTTPProbeAssertionsPassed returned true for empty assertions")
+		}
+	})
+
+	// Subtest 2: Asserted passing HTTP 200 probe DOES mark parity_verified as verified.
+	t.Run("asserted_passing_probe_verifies_parity", func(t *testing.T) {
+		var calls atomic.Int32
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, sysPrompt, _, _ := decodeOpenAIRequest(r)
+			if detectSwarmPromptRole(sysPrompt) == "synthesis" {
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"executive_summary": "Asserted probe verified live parity.",
+					"overall_verdict":   "confirmed",
+				}), "", 15, 10)
+				return
+			}
+			if calls.Add(1) == 1 {
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought": "Probe endpoint with strict status+body assertions",
+					"plan":    "Run http_probe",
+					"action":  "tool",
+					"tool":    "http_probe",
+					"args":    map[string]any{"url": "https://api.example.test/v1/ok", "expect_status": 200, "expect_contains": "ok"},
+				}), "", 15, 10)
+				return
+			}
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":    "Asserted probe passed",
+				"plan":       "Finish confirmed",
+				"action":     "finish",
+				"summary":    "Live endpoint verified via asserted http_probe.",
+				"verdict":    "confirmed",
+				"confidence": 0.98,
+			}), "", 15, 10)
+		})
+
+		runner, store, _, baseURL, _ := setupSwarmTestEnv(t, handler)
+		addSwarmTestProfile(t, store, "p-probe-asserted", "ProbeOK", baseURL, "gpt-4.1", "sk-probe-ok-123456", true)
+
+		provider := func(role string) ([]AgentToolSpec, AgentToolHandler) {
+			return []AgentToolSpec{{Name: "http_probe", Description: "HTTP probe"}},
+				func(ctx context.Context, call AgentToolCall) (string, error) {
+					return `{"status_code":200,"has_assertions":true,"expect_passed":true,"assertions":[{"type":"status","expected":200,"actual":200,"passed":true}]}`, nil
+				}
+		}
+
+		sess, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+			CaseID:           "case-probe-asserted",
+			Goal:             "Check asserted passing probe verifies parity",
+			Roles:            []string{SwarmRoleAlgo},
+			MaxStepsPerAgent: 4,
+		}, provider, nil)
+		if err != nil {
+			t.Fatalf("RunSwarm: %v", err)
+		}
+		if sess.Milestones[SwarmMilestoneParityVerified] != MilestoneStatusVerified {
+			t.Fatalf("expected asserted passing probe to verify parity_verified, got %+v", sess.Milestones)
+		}
+	})
+}

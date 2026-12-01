@@ -107,12 +107,12 @@ const TOUR_TRACKS = {
       selector: '[data-tour="pipeline-intake"]',
       i18nKey: 'intakeApk',
     }),
-    makeTourStep('stage-reverse', 'stage-reverse', {
+    makeTourStep('stage-reverse', 'reverse-hub', {
       subTab: 're-static',
       selector: '[data-tour="stage-bar"]',
       i18nKey: 'stageReverse',
     }),
-    makeTourStep('stage-emulate', 'stage-emulate', {
+    makeTourStep('stage-emulate', 'reverse-hub', {
       subTab: 're-emulate',
       selector: '[data-tour="stage-bar"]',
       i18nKey: 'stageEmulate',
@@ -134,17 +134,17 @@ const TOUR_TRACKS = {
       selector: '[data-tour="pipeline-mode"]',
       i18nKey: 'liveWelcomeHub',
     }),
-    makeTourStep('stage-intake-proxy', 'stage-intake', {
+    makeTourStep('stage-intake-proxy', 'capture-hub', {
       subTab: 'capture',
       selector: '[data-tour="topbar-proxy"]',
       i18nKey: 'stageIntakeProxy',
     }),
-    makeTourStep('stage-traffic-flows', 'stage-traffic', {
+    makeTourStep('stage-traffic-flows', 'capture-hub', {
       subTab: 'flows',
       selector: '[data-tour="stage-bar"]',
       i18nKey: 'stageTrafficFlows',
     }),
-    makeTourStep('stage-reverse-dynamic', 'stage-reverse', {
+    makeTourStep('stage-reverse-dynamic', 'reverse-hub', {
       subTab: 'trace',
       selector: '[data-tour="stage-bar"]',
       i18nKey: 'stageReverseDynamic',
@@ -154,7 +154,8 @@ const TOUR_TRACKS = {
       selector: '[data-tour="pipeline-parity"]',
       i18nKey: 'parityPromote',
     }),
-    makeTourStep('stage-gateway', 'stage-gateway', {
+    makeTourStep('stage-gateway', 'publish-hub', {
+      subTab: 'gateway',
       selector: '[data-tour="stage-bar"]',
       i18nKey: 'stageGateway',
     }),
@@ -170,7 +171,7 @@ const TOUR_TRACKS = {
       selector: '[data-tour="pipeline-tabs"]',
       i18nKey: 'demoNotebook',
     }),
-    makeTourStep('demo-static', 'stage-reverse', {
+    makeTourStep('demo-static', 'reverse-hub', {
       subTab: 're-static',
       selector: '[data-tour="stage-bar"]',
       i18nKey: 'demoStatic',
@@ -272,7 +273,7 @@ const CHECKLIST_CATALOG = {
     id: 'proxy-running',
     titleKey: 'onboarding.checklist.items.proxy-running.title',
     descKey: 'onboarding.checklist.items.proxy-running.desc',
-    targetPage: 'stage-intake',
+    targetPage: 'capture-hub',
     targetSubTab: 'capture',
     hubTab: '',
     detect: (ctx) => Boolean(ctx?.proxyRunning),
@@ -281,7 +282,7 @@ const CHECKLIST_CATALOG = {
     id: 'traffic-captured',
     titleKey: 'onboarding.checklist.items.traffic-captured.title',
     descKey: 'onboarding.checklist.items.traffic-captured.desc',
-    targetPage: 'stage-traffic',
+    targetPage: 'capture-hub',
     targetSubTab: 'flows',
     hubTab: '',
     detect: (ctx) => Number(ctx?.flowCount || 0) > 0,
@@ -290,7 +291,7 @@ const CHECKLIST_CATALOG = {
     id: 'reverse-artifacts',
     titleKey: 'onboarding.checklist.items.reverse-artifacts.title',
     descKey: 'onboarding.checklist.items.reverse-artifacts.desc',
-    targetPage: 'stage-reverse',
+    targetPage: 'reverse-hub',
     targetSubTab: 're-static',
     hubTab: '',
     detect: (ctx) => (ctx?.activeCase?.artifacts?.length || 0) >= 2,
@@ -317,8 +318,8 @@ const CHECKLIST_CATALOG = {
     id: 'signer-promoted',
     titleKey: 'onboarding.checklist.items.signer-promoted.title',
     descKey: 'onboarding.checklist.items.signer-promoted.desc',
-    targetPage: 'stage-gateway',
-    targetSubTab: '',
+    targetPage: 'publish-hub',
+    targetSubTab: 'gateway',
     hubTab: '',
     detect: (ctx) => Boolean(ctx?.snapshot?.promoted_signer_id),
   },

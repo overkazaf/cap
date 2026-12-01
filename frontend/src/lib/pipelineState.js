@@ -30,7 +30,7 @@ function appApi() {
 }
 
 /**
- * Update the remembered active sub-tab for one of the 4 multi-tool pipeline stages.
+ * Update the remembered active sub-tab for one of the multi-tool workspace hubs.
  */
 export function setStageSubTab(stageId, subTab) {
   const cleanStage = normalizeStageRoute(stageId)
@@ -41,38 +41,41 @@ export function setStageSubTab(stageId, subTab) {
 
 /**
  * Normalize backend stage IDs (`stage-1-intake`..`stage-5-gateway`) or legacy page IDs
- * into canonical pipeline stage routes (`stage-intake`..`stage-gateway` | `pipeline`).
+ * into canonical workspace hub routes (`capture-hub` | `reverse-hub` | `publish-hub` | `pipeline`).
  */
 export function normalizeStageRoute(rawStage) {
   const s = String(rawStage || '').trim().toLowerCase()
   switch (s) {
+    case 'capture-hub':
     case 'stage-1-intake':
     case 'stage-intake':
     case 'capture':
     case 'recon':
-      return 'stage-intake'
     case 'stage-2-traffic':
     case 'stage-traffic':
     case 'flows':
     case 'rules':
     case 'plugins':
-      return 'stage-traffic'
+      return 'capture-hub'
+    case 'reverse-hub':
     case 'stage-3-reverse':
     case 'stage-reverse':
     case 'trace':
     case 're-static':
+    case 'relab':
     case 're-defense':
     case 'frida':
-      return 'stage-reverse'
     case 'stage-4-emulate':
     case 'stage-emulate':
     case 're-emulate':
     case 're-crypto':
-      return 'stage-emulate'
+      return 'reverse-hub'
+    case 'publish-hub':
     case 'stage-5-gateway':
     case 'stage-gateway':
     case 'gateway':
-      return 'stage-gateway'
+    case 'terminal':
+      return 'publish-hub'
     case 'pipeline':
     case 'notebook':
       return 'pipeline'
@@ -219,7 +222,7 @@ function applyRELabCaseContext({ apkPath, binaryPath, packageName, subTab, deobf
 }
 
 /**
- * Jump to a 5-stage pipeline route (`stage-intake`..`stage-gateway` or `pipeline`),
+ * Jump to a workspace hub route (`capture-hub`, `reverse-hub`, `publish-hub`, or `pipeline`),
  * updating `stageSubTabs` and pushing active case context into `reLabHandoff`,
  * `reconHandoff`, or `fridaHandoff` before navigating.
  */
@@ -232,14 +235,15 @@ export function jumpToPipelineStage(stageId, subTab = '', caseObj = null) {
   const packageName = String(c.package_name || snap?.package_name || '').trim()
   const targetDomain = String(c.target_domain || snap?.target_domain || '').trim()
 
-  const targetStage = normalizeStageRoute(stageId)
+  const rawStage = String(stageId || '').trim().toLowerCase()
+  const targetStage = normalizeStageRoute(rawStage)
   const rawSub = String(subTab || '').trim().toLowerCase()
 
-  if (targetStage === 'stage-intake') {
+  if (targetStage === 'capture-hub') {
     const reconSubTabs = ['recon', 'domain', 'site', 'subdomains', 'ports', 'history']
-    if (reconSubTabs.includes(rawSub)) {
-      const reconTab = rawSub === 'recon' ? (targetDomain.includes('://') ? 'site' : 'domain') : rawSub
-      setStageSubTab('stage-intake', 'recon')
+    if (reconSubTabs.includes(rawSub) || (!rawSub && rawStage === 'recon')) {
+      const reconTab = !rawSub || rawSub === 'recon' ? (targetDomain.includes('://') ? 'site' : 'domain') : rawSub
+      setStageSubTab('capture-hub', 'recon')
       if (targetDomain) {
         reconState.target = targetDomain
       }
@@ -252,32 +256,54 @@ export function jumpToPipelineStage(stageId, subTab = '', caseObj = null) {
       }
       reconState.pendingHandoff = payload
       reconHandoff.set(payload)
+    } else if (['flows', 'rules', 'plugins', 'capture'].includes(rawSub)) {
+      setStageSubTab('capture-hub', rawSub)
+    } else if (!rawSub && (rawStage === 'stage-1-intake' || rawStage === 'stage-intake' || rawStage === 'capture')) {
+      setStageSubTab('capture-hub', 'capture')
+    } else if (!rawSub && (rawStage === 'rules' || rawStage === 'plugins')) {
+      setStageSubTab('capture-hub', rawStage)
     } else {
-      setStageSubTab('stage-intake', 'capture')
+      setStageSubTab('capture-hub', 'flows')
     }
-    navigate('stage-intake')
+    navigate('capture-hub')
     return
   }
 
-  if (targetStage === 'stage-traffic') {
-    const allowed = ['flows', 'rules', 'plugins']
-    const resolved = allowed.includes(rawSub) ? rawSub : 'flows'
-    setStageSubTab('stage-traffic', resolved)
-    navigate('stage-traffic')
-    return
-  }
-
-  if (targetStage === 'stage-reverse') {
-    if (rawSub === 're-defense' || rawSub === 'deobf' || rawSub === 'audit' || rawSub === 'scripts' || rawSub === 'vmp_trace' || rawSub === 'tls') {
+  if (targetStage === 'reverse-hub') {
+    if (
+      rawSub === 're-crypto' ||
+      rawSub === 'cryptolab' ||
+      rawSub === 'dfa' ||
+      rawSub === 'protobuf' ||
+      rawSub === 'pipeline' ||
+      (!rawSub && rawStage === 're-crypto')
+    ) {
+      const cryptoMode = ['pipeline', 'protobuf', 'dfa'].includes(rawSub) ? rawSub : 'pipeline'
+      setStageSubTab('reverse-hub', 're-crypto')
+      applyRELabCaseContext({ apkPath, binaryPath, packageName, subTab: 'cryptolab', deobfView: '', cryptoMode })
+    } else if (
+      rawSub === 're-emulate' ||
+      rawSub === 'emulate' ||
+      rawSub === 'exectrace' ||
+      (!rawSub && (rawStage === 'stage-4-emulate' || rawStage === 'stage-emulate' || rawStage === 're-emulate'))
+    ) {
+      const emuSub = rawSub === 'exectrace' ? 'exectrace' : 'emulate'
+      setStageSubTab('reverse-hub', 're-emulate')
+      applyRELabCaseContext({ apkPath, binaryPath, packageName, subTab: emuSub, deobfView: '', cryptoMode: '' })
+    } else if (
+      rawSub === 're-defense' ||
+      rawSub === 'deobf' ||
+      rawSub === 'audit' ||
+      rawSub === 'scripts' ||
+      rawSub === 'vmp_trace' ||
+      rawSub === 'tls' ||
+      (!rawSub && rawStage === 're-defense')
+    ) {
       const deobfView = ['audit', 'scripts', 'vmp_trace', 'tls'].includes(rawSub) ? rawSub : 'audit'
-      setStageSubTab('stage-reverse', 're-defense')
+      setStageSubTab('reverse-hub', 're-defense')
       applyRELabCaseContext({ apkPath, binaryPath, packageName, subTab: 'deobf', deobfView, cryptoMode: '' })
-    } else if (rawSub === 're-static' || rawSub === 'jadx' || rawSub === 'native') {
-      const staticTab = rawSub === 'jadx' ? 'jadx' : (rawSub === 'native' ? 'native' : (binaryPath ? 'native' : 'jadx'))
-      setStageSubTab('stage-reverse', 're-static')
-      applyRELabCaseContext({ apkPath, binaryPath, packageName, subTab: staticTab, deobfView: '', cryptoMode: '' })
-    } else if (rawSub === 'frida') {
-      setStageSubTab('stage-reverse', 'frida')
+    } else if (rawSub === 'frida' || (!rawSub && rawStage === 'frida')) {
+      setStageSubTab('reverse-hub', 'frida')
       if (packageName) {
         fridaState.target = packageName
       }
@@ -293,29 +319,24 @@ export function jumpToPipelineStage(stageId, subTab = '', caseObj = null) {
         leftTab: '',
         generatedHook: null,
       })
+    } else if (rawSub === 'trace' || (!rawSub && rawStage === 'trace')) {
+      setStageSubTab('reverse-hub', 'trace')
     } else {
-      setStageSubTab('stage-reverse', 'trace')
+      const staticTab = rawSub === 'jadx' ? 'jadx' : (rawSub === 'native' ? 'native' : (binaryPath ? 'native' : 'jadx'))
+      setStageSubTab('reverse-hub', 're-static')
+      applyRELabCaseContext({ apkPath, binaryPath, packageName, subTab: staticTab, deobfView: '', cryptoMode: '' })
     }
-    navigate('stage-reverse')
+    navigate('reverse-hub')
     return
   }
 
-  if (targetStage === 'stage-emulate') {
-    if (rawSub === 're-crypto' || rawSub === 'cryptolab' || rawSub === 'dfa' || rawSub === 'protobuf' || rawSub === 'pipeline') {
-      const cryptoMode = ['pipeline', 'protobuf', 'dfa'].includes(rawSub) ? rawSub : 'pipeline'
-      setStageSubTab('stage-emulate', 're-crypto')
-      applyRELabCaseContext({ apkPath, binaryPath, packageName, subTab: 'cryptolab', deobfView: '', cryptoMode })
+  if (targetStage === 'publish-hub') {
+    if (rawSub === 'terminal' || (!rawSub && rawStage === 'terminal')) {
+      setStageSubTab('publish-hub', 'terminal')
     } else {
-      const emuSub = rawSub === 'exectrace' ? 'exectrace' : 'emulate'
-      setStageSubTab('stage-emulate', 're-emulate')
-      applyRELabCaseContext({ apkPath, binaryPath, packageName, subTab: emuSub, deobfView: '', cryptoMode: '' })
+      setStageSubTab('publish-hub', 'gateway')
     }
-    navigate('stage-emulate')
-    return
-  }
-
-  if (targetStage === 'stage-gateway') {
-    navigate('stage-gateway')
+    navigate('publish-hub')
     return
   }
 

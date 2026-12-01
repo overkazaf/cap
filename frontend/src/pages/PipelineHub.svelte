@@ -20,12 +20,7 @@
     selectRECase,
   } from '../lib/notebookState.js'
   import { isAIConfigured } from '../lib/aiState.js'
-  import {
-    openAIAgentDrawer,
-    openAISwarmDrawer,
-    promptGoalAfterAPKImport,
-  } from '../lib/aiAgentState.js'
-  import { aiSwarmRunning } from '../lib/aiSwarmState.js'
+  import { promptGoalAfterAPKImport } from '../lib/aiAgentState.js'
   import { reHarnessRunning } from '../lib/reHarnessState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatDuration, formatTime } from '../lib/format.js'
@@ -50,11 +45,11 @@
   ]
 
   const FALLBACK_STAGES = [
-    { id: 'stage-1-intake', order: 1, target_page: 'stage-intake', target_sub_tab: 'capture', status: 'ready', artifact_count: 0, note_count: 0 },
-    { id: 'stage-2-traffic', order: 2, target_page: 'stage-traffic', target_sub_tab: 'flows', status: 'pending', artifact_count: 0, note_count: 0 },
-    { id: 'stage-3-reverse', order: 3, target_page: 'stage-reverse', target_sub_tab: 'trace', status: 'pending', artifact_count: 0, note_count: 0 },
-    { id: 'stage-4-emulate', order: 4, target_page: 'stage-emulate', target_sub_tab: 're-emulate', status: 'pending', artifact_count: 0, note_count: 0 },
-    { id: 'stage-5-gateway', order: 5, target_page: 'stage-gateway', target_sub_tab: '', status: 'pending', artifact_count: 0, note_count: 0 },
+    { id: 'stage-1-intake', order: 1, target_page: 'capture-hub', target_sub_tab: 'capture', status: 'ready', artifact_count: 0, note_count: 0 },
+    { id: 'stage-2-traffic', order: 2, target_page: 'capture-hub', target_sub_tab: 'flows', status: 'pending', artifact_count: 0, note_count: 0 },
+    { id: 'stage-3-reverse', order: 3, target_page: 'reverse-hub', target_sub_tab: 're-static', status: 'pending', artifact_count: 0, note_count: 0 },
+    { id: 'stage-4-emulate', order: 4, target_page: 'reverse-hub', target_sub_tab: 're-emulate', status: 'pending', artifact_count: 0, note_count: 0 },
+    { id: 'stage-5-gateway', order: 5, target_page: 'publish-hub', target_sub_tab: 'gateway', status: 'pending', artifact_count: 0, note_count: 0 },
   ]
 
   const PROMOTE_ENGINES = ['python', 'node', 'shell', 'unidbg', 'qiling', 'http']
@@ -401,15 +396,18 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         return 'radar'
       case 'stage-2-traffic':
       case 'stage-traffic':
+      case 'capture-hub':
         return 'activity'
       case 'stage-3-reverse':
       case 'stage-reverse':
+      case 'reverse-hub':
         return 'file-code'
       case 'stage-4-emulate':
       case 'stage-emulate':
         return 'cpu'
       case 'stage-5-gateway':
       case 'stage-gateway':
+      case 'publish-hub':
         return 'globe'
       default:
         return 'layers'
@@ -1049,18 +1047,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   <header class="cmd-bar">
     <div class="cmd-bar-top">
       <div class="cmd-left">
-        <div class="cmd-brand">
-          <span class="brand-glyph">
-            <Icon name="layers" size={15} />
-          </span>
-          <div class="brand-copy">
-            <h1 class="brand-title">{$t('pipeline.page.title')}</h1>
-            <p class="brand-sub">{$t('pipeline.page.subtitle')}</p>
-          </div>
-        </div>
-
-        <span class="cmd-sep" aria-hidden="true"></span>
-
         <!-- Active Case Picker -->
         <div class="case-picker-wrap">
           <Icon name="box" size={13} />
@@ -1129,33 +1115,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         {/if}
 
         <Button
-          variant="secondary"
-          size="sm"
-          icon="sparkles"
-          on:click={() => openAIAgentDrawer({ caseId: $activeRECase?.id || '', mode: 'single' })}
-        >
-          {$t('aiAgent.topbar.label')}
-        </Button>
-
-        <Button
-          variant={$aiSwarmRunning ? 'primary' : 'secondary'}
-          size="sm"
-          icon="zap"
-          on:click={() => openAISwarmDrawer({ caseId: $activeRECase?.id || '' })}
-        >
-          {$t('pipeline.topbar.multiAgentSwarm')}
-        </Button>
-
-        <Button
-          variant={activeTab === 'harness' ? 'primary' : 'secondary'}
-          size="sm"
-          icon="columns"
-          on:click={() => pipelineHubTab.set('harness')}
-        >
-          {$t('pipeline.topbar.harnessStudio')}
-        </Button>
-
-        <Button
           variant="primary"
           size="sm"
           icon="plus"
@@ -1196,15 +1155,15 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
       <button
         type="button"
         role="tab"
-        aria-selected={activeTab === 'parity'}
+        aria-selected={activeTab === 'harness'}
         class="hub-tab"
-        class:active={activeTab === 'parity'}
-        on:click={() => pipelineHubTab.set('parity')}
+        class:active={activeTab === 'harness'}
+        on:click={() => pipelineHubTab.set('harness')}
       >
-        <Icon name="shield-check" size={13} />
-        <span>{$t('pipeline.tabs.parity')}</span>
-        {#if hasParityIndicator}
-          <span class="tab-ok-dot" aria-hidden="true"></span>
+        <Icon name="columns" size={13} />
+        <span>{$t('pipeline.tabs.harness')}</span>
+        {#if $reHarnessRunning}
+          <span class="tab-pulse" aria-hidden="true"></span>
         {/if}
       </button>
 
@@ -1226,15 +1185,15 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
       <button
         type="button"
         role="tab"
-        aria-selected={activeTab === 'harness'}
+        aria-selected={activeTab === 'parity'}
         class="hub-tab"
-        class:active={activeTab === 'harness'}
-        on:click={() => pipelineHubTab.set('harness')}
+        class:active={activeTab === 'parity'}
+        on:click={() => pipelineHubTab.set('parity')}
       >
-        <Icon name="columns" size={13} />
-        <span>{$t('pipeline.tabs.harness')}</span>
-        {#if $reHarnessRunning}
-          <span class="tab-pulse" aria-hidden="true"></span>
+        <Icon name="shield-check" size={13} />
+        <span>{$t('pipeline.tabs.parity')}</span>
+        {#if hasParityIndicator}
+          <span class="tab-ok-dot" aria-hidden="true"></span>
         {/if}
       </button>
     </div>
@@ -1658,7 +1617,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                     variant={rec.severity === 'high' ? 'primary' : 'secondary'}
                     size="xs"
                     iconRight="arrow-right"
-                    on:click={() => jumpToPipelineStage(rec.action_stage || 'stage-reverse', rec.action_sub_tab || '', $activeRECase)}
+                    on:click={() => jumpToPipelineStage(rec.action_stage || 'reverse-hub', rec.action_sub_tab || '', $activeRECase)}
                   >
                     {$t('pipeline.recommendations.executeBtn')}
                   </Button>
@@ -2094,7 +2053,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                   variant="success"
                   size="xs"
                   iconRight="arrow-right"
-                  on:click={() => jumpToPipelineStage('stage-gateway', '', $activeRECase)}
+                  on:click={() => jumpToPipelineStage('publish-hub', 'gateway', $activeRECase)}
                 >
                   {$t('pipeline.parity.goToGatewayBtn')}
                 </Button>
@@ -2274,10 +2233,10 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     flex-shrink: 0;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-default);
-    padding: 10px 16px 0;
+    padding: 8px 16px 0;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 6px;
   }
 
   .cmd-bar-top {
@@ -2291,53 +2250,9 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   .cmd-left {
     display: flex;
     align-items: center;
-    gap: 12px;
+    gap: 10px;
     flex-wrap: wrap;
     min-width: 0;
-  }
-
-  .cmd-brand {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-  }
-
-  .brand-glyph {
-    width: 30px;
-    height: 30px;
-    border-radius: var(--radius-md);
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
-    color: var(--accent);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-
-  .brand-copy {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-
-  .brand-title {
-    font-size: var(--text-md);
-    font-weight: 700;
-    color: var(--text-primary);
-    line-height: 1.2;
-  }
-
-  .brand-sub {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    line-height: 1.2;
-  }
-
-  .cmd-sep {
-    width: 1px;
-    height: 22px;
-    background: var(--border-default);
   }
 
   .case-picker-wrap {

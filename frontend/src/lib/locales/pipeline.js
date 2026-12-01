@@ -20,10 +20,10 @@ registerMessages('pipeline', {
       healthPartial: '{ready}/{total} Tools',
     },
     tabs: {
-      overview: 'Pipeline Control',
-      parity: 'Parity & Promote',
-      notebook: 'Case Guide & Notes',
-      harness: 'Multi-Model Harness & Writeup',
+      overview: 'Overview',
+      parity: 'Parity',
+      notebook: 'Notebook',
+      harness: 'AI Harness & Writeup',
     },
     status: {
       pending: 'Pending',
@@ -275,10 +275,10 @@ registerMessages('pipeline', {
       healthPartial: '{ready}/{total} 工具就绪',
     },
     tabs: {
-      overview: '流水线总控',
-      parity: '签名校验与一键服务化',
-      notebook: '案例向导与笔记',
-      harness: '多模型逆向与报告',
+      overview: '总览',
+      parity: '签名校验',
+      notebook: '案例笔记',
+      harness: 'AI 协同与报告',
     },
     status: {
       pending: '待开始',

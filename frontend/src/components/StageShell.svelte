@@ -4,7 +4,6 @@
   import '../lib/locales/onboarding.js'
   import { t } from '../lib/i18n.js'
   import { navigate } from '../lib/navigation.js'
-  import { activeRECase, openNoteDrawer, RE_MODULES } from '../lib/notebookState.js'
   import {
     onboardingState,
     STAGE_GUIDES,
@@ -13,7 +12,7 @@
   } from '../lib/onboardingState.js'
   import Icon from './Icon.svelte'
 
-  export let stageNumber = '01'
+  export let stageNumber = ''
   export let stageTitle = ''
   /** @type {Array<{ id: string, label: string, icon?: string, badge?: number|string|boolean }>} */
   export let tabs = []
@@ -25,10 +24,29 @@
 
   const dispatch = createEventDispatcher()
 
-  function resolveNoteModule(tabId) {
-    const clean = String(tabId || '').trim()
-    if (RE_MODULES.includes(clean)) return clean
-    return 'general'
+  function resolveGuideKey(tabId, fallbackNum) {
+    switch (String(tabId || '').trim()) {
+      case 'capture':
+      case 'recon':
+        return '01'
+      case 'flows':
+      case 'rules':
+      case 'plugins':
+        return '02'
+      case 're-static':
+      case 'frida':
+      case 'trace':
+      case 're-defense':
+        return '03'
+      case 're-emulate':
+      case 're-crypto':
+        return '04'
+      case 'gateway':
+      case 'terminal':
+        return '05'
+      default:
+        return String(fallbackNum || '').trim()
+    }
   }
 
   function handleSelectTab(tabId) {
@@ -50,34 +68,16 @@
     }
   }
 
-  function handleOpenPipelineHub() {
-    navigate('pipeline')
-  }
-
-  function handleQuickNote() {
-    openNoteDrawer({
-      tab: 'note',
-      module: resolveNoteModule(activeTab),
-    })
-  }
-
-  $: stageGuide = STAGE_GUIDES[stageNumber] || null
-  $: guideOpen = Boolean(stageGuide && $onboardingState?.stageGuideOpen?.[stageNumber])
+  $: guideKey = resolveGuideKey(activeTab, stageNumber)
+  $: stageGuide = STAGE_GUIDES[guideKey] || null
+  $: guideOpen = Boolean(stageGuide && $onboardingState?.stageGuideOpen?.[guideKey])
 </script>
 
 <div class="stage-shell">
   <header class="stage-bar" data-tour="stage-bar">
     <div class="stage-bar-left">
-      <div class="stage-pill" title={`${$t('pipeline.shell.stagePrefix')} ${stageNumber}${stageTitle ? ` · ${stageTitle}` : ''}`}>
-        <span class="stage-num mono tabular-nums">{stageNumber}</span>
-        {#if stageTitle}
-          <span class="stage-title">{stageTitle}</span>
-        {/if}
-      </div>
-
       {#if tabs && tabs.length > 0}
-        <span class="bar-divider" aria-hidden="true"></span>
-        <div class="subtab-strip" role="tablist">
+        <div class="subtab-strip" role="tablist" aria-label={stageTitle || undefined}>
           {#each tabs as tab (tab.id)}
             {@const isSelected = activeTab === tab.id}
             <button
@@ -104,54 +104,28 @@
     </div>
 
     <div class="stage-bar-right">
-      <button
-        type="button"
-        class="case-chip"
-        class:has-case={Boolean($activeRECase?.name)}
-        title={$t('pipeline.shell.caseChipTooltip')}
-        on:click={handleOpenPipelineHub}
-      >
-        <Icon name="box" size={13} />
-        <span class="case-name truncate">
-          {$activeRECase?.name || $t('pipeline.shell.noActiveCase')}
-        </span>
-        {#if $activeRECase?.target_apk}
-          <span class="apk-pill mono">{$t('pipeline.shell.apkBadge')}</span>
-        {/if}
-      </button>
-
       {#if stageGuide}
         <button
           type="button"
-          class="action-pill guide-btn"
+          class="guide-icon-btn"
           class:active={guideOpen}
           aria-expanded={guideOpen}
+          aria-label={guideOpen ? $t('onboarding.stageGuides.toggleHide') : $t('onboarding.stageGuides.toggleOpen')}
           title={guideOpen ? $t('onboarding.stageGuides.toggleHide') : $t('onboarding.stageGuides.toggleOpen')}
-          on:click={() => toggleStageGuide(stageNumber)}
+          on:click={() => toggleStageGuide(guideKey)}
         >
           <Icon name="info" size={13} />
-          <span>{guideOpen ? $t('onboarding.stageGuides.toggleHide') : $t('onboarding.stageGuides.toggleOpen')}</span>
         </button>
       {/if}
-
-      <button
-        type="button"
-        class="action-pill note-btn"
-        title={$t('pipeline.shell.quickNoteTooltip')}
-        on:click={handleQuickNote}
-      >
-        <Icon name="pin" size={13} />
-        <span>{$t('pipeline.shell.quickNoteBtn')}</span>
-      </button>
 
       {#if nextStageId || nextStageLabel || onNextStage}
         <button
           type="button"
-          class="action-pill next-btn"
+          class="next-link"
           on:click={handleNextStage}
         >
           <span>{nextStageLabel || $t('pipeline.shell.nextStageFallback')}</span>
-          <Icon name="arrow-right" size={13} />
+          <Icon name="arrow-right" size={12} />
         </button>
       {/if}
     </div>
@@ -180,7 +154,7 @@
             class="guide-close-btn"
             title={$t('onboarding.stageGuides.toggleHide')}
             aria-label={$t('onboarding.stageGuides.toggleHide')}
-            on:click={() => toggleStageGuide(stageNumber)}
+            on:click={() => toggleStageGuide(guideKey)}
           >
             <Icon name="x" size={13} />
           </button>
@@ -240,22 +214,21 @@
   }
 
   .stage-bar {
-    height: 44px;
+    height: 36px;
     flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 0 14px;
+    gap: 10px;
+    padding: 0 12px;
     background: var(--bg-header);
-    border-bottom: 1px solid var(--border-default);
+    border-bottom: 1px solid var(--border-subtle);
     user-select: none;
   }
 
   .stage-bar-left {
     display: flex;
     align-items: center;
-    gap: 10px;
     min-width: 0;
     flex: 1;
     overflow-x: auto;
@@ -266,55 +239,10 @@
     display: none;
   }
 
-  .stage-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    height: 26px;
-    padding: 0 9px 0 6px;
-    border-radius: var(--radius-full);
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
-    flex-shrink: 0;
-  }
-
-  .stage-num {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 20px;
-    height: 18px;
-    padding: 0 5px;
-    border-radius: var(--radius-full);
-    background: var(--accent);
-    color: var(--text-inverse);
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-  }
-
-  .stage-title {
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--text-primary);
-    white-space: nowrap;
-  }
-
-  .bar-divider {
-    width: 1px;
-    height: 18px;
-    background: var(--border-default);
-    flex-shrink: 0;
-  }
-
   .subtab-strip {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
-    padding: 3px;
-    border-radius: var(--radius-md);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    gap: 3px;
     flex-shrink: 0;
   }
 
@@ -324,12 +252,12 @@
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
     background: transparent;
-    color: var(--text-secondary);
+    color: var(--text-muted);
     font-size: var(--text-xs);
     font-weight: 500;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     cursor: pointer;
     white-space: nowrap;
     transition:
@@ -344,11 +272,10 @@
   }
 
   .subtab-pill.active {
-    background: var(--bg-active);
+    background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--accent);
     font-weight: 600;
-    box-shadow: var(--shadow-sm);
   }
 
   .subtab-dot {
@@ -361,14 +288,14 @@
   }
 
   .subtab-count {
-    min-width: 16px;
-    height: 16px;
-    padding: 0 5px;
+    min-width: 15px;
+    height: 15px;
+    padding: 0 4px;
     border-radius: var(--radius-full);
     background: var(--bg-subtle);
     border: 1px solid var(--border-default);
     color: var(--text-secondary);
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 600;
     display: inline-flex;
     align-items: center;
@@ -376,7 +303,7 @@
   }
 
   .subtab-pill.active .subtab-count {
-    background: var(--accent-soft);
+    background: var(--bg-header);
     border-color: var(--accent-border);
     color: var(--accent);
   }
@@ -384,23 +311,20 @@
   .stage-bar-right {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex-shrink: 0;
   }
 
-  .case-chip {
-    height: 28px;
-    max-width: 210px;
-    padding: 0 9px;
+  .guide-icon-btn {
+    width: 24px;
+    height: 24px;
     border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-surface);
+    border: 1px solid transparent;
+    background: transparent;
     color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    justify-content: center;
     cursor: pointer;
     transition:
       background var(--transition-fast),
@@ -408,47 +332,29 @@
       color var(--transition-fast);
   }
 
-  .case-chip.has-case {
-    color: var(--text-primary);
-    border-color: var(--border-strong);
-  }
-
-  .case-chip:hover {
+  .guide-icon-btn:hover {
     background: var(--bg-hover);
-    border-color: var(--accent-border);
     color: var(--text-primary);
   }
 
-  .case-name {
-    min-width: 0;
-    max-width: 130px;
+  .guide-icon-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
   }
 
-  .apk-pill {
-    height: 16px;
-    padding: 0 5px;
-    border-radius: var(--radius-xs);
-    background: var(--status-success-bg);
-    border: 1px solid var(--status-success-border);
-    color: var(--status-success);
-    font-size: 9.5px;
-    font-weight: 700;
-    display: inline-flex;
-    align-items: center;
-    letter-spacing: 0.04em;
-    flex-shrink: 0;
-  }
-
-  .action-pill {
-    height: 28px;
-    padding: 0 10px;
+  .next-link {
+    height: 24px;
+    padding: 0 8px;
     border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
     font-size: var(--text-xs);
     font-weight: 600;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
     cursor: pointer;
     white-space: nowrap;
     transition:
@@ -457,43 +363,10 @@
       color var(--transition-fast);
   }
 
-  .guide-btn {
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-  }
-
-  .guide-btn:hover {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
-    color: var(--text-primary);
-  }
-
-  .guide-btn.active {
+  .next-link:hover {
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--accent);
-  }
-
-  .note-btn {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-  }
-
-  .note-btn:hover {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
-  }
-
-  .next-btn {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
-
-  .next-btn:hover {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--text-inverse);
   }
 
   /* ==================== Stage Quick-Guide Strip ==================== */

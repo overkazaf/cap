@@ -3,7 +3,7 @@
   import { applyTheme, currentTheme, getThemeMeta } from './lib/theme.js'
   import {
     PAGES,
-    PAGE_GROUPS,
+    PRIMARY_PAGES,
     SUB_TOOLS,
     currentPage,
     navigate,
@@ -83,6 +83,8 @@
   const GITHUB_REPO_URL = 'https://github.com/overkazaf/cap'
 
   let sidebarExpanded = true
+  let utilityMenuOpen = false
+  let utilityMenuEl = null
   let version = 'v0.2.0'
   let proxyRunning = false
   let proxyPaused = false
@@ -139,10 +141,31 @@
     toast.info(translate('common.toast.themeSwitched', { theme: translate(`common.themes.${target}`) }))
   }
 
+  async function handlePickTheme(mode) {
+    const target = mode === 'light' ? 'light' : 'dark'
+    const isCurrentlyLight = $currentTheme === 'light'
+    if ((target === 'light') !== isCurrentlyLight) {
+      await selectTheme(target)
+      toast.info(translate('common.toast.themeSwitched', { theme: translate(`common.themes.${target}`) }))
+    }
+    utilityMenuOpen = false
+  }
+
   function handleSelectLocale(code) {
     const next = setLocale(code)
     const meta = getLocaleMeta(next)
     toast.info(translate('common.toast.languageSwitched', { lang: meta.nativeLabel }))
+    utilityMenuOpen = false
+  }
+
+  function toggleUtilityMenu() {
+    utilityMenuOpen = !utilityMenuOpen
+  }
+
+  function handleWindowClick(e) {
+    if (utilityMenuOpen && utilityMenuEl && !utilityMenuEl.contains(e.target)) {
+      utilityMenuOpen = false
+    }
   }
 
   function handleToggleLocale() {
@@ -280,11 +303,9 @@
 
   function resolveNoteModule(pageId) {
     let mod = pageId
-    if (pageId === 'stage-intake') mod = $stageSubTabs?.['stage-intake'] || 'capture'
-    else if (pageId === 'stage-traffic') mod = $stageSubTabs?.['stage-traffic'] || 'flows'
-    else if (pageId === 'stage-reverse') mod = $stageSubTabs?.['stage-reverse'] || 'trace'
-    else if (pageId === 'stage-emulate') mod = $stageSubTabs?.['stage-emulate'] || 're-emulate'
-    else if (pageId === 'stage-gateway') mod = 'gateway'
+    if (pageId === 'capture-hub') mod = $stageSubTabs?.['capture-hub'] || 'flows'
+    else if (pageId === 'reverse-hub') mod = $stageSubTabs?.['reverse-hub'] || 're-static'
+    else if (pageId === 'publish-hub') mod = $stageSubTabs?.['publish-hub'] || 'gateway'
     return RE_MODULES.includes(mod) ? mod : 'general'
   }
 
@@ -305,6 +326,12 @@
   }
 
   function handleGlobalKeydown(e) {
+    if (e.key === 'Escape' && utilityMenuOpen) {
+      e.preventDefault()
+      utilityMenuOpen = false
+      return
+    }
+
     if (hasPrimaryMod(e)) {
       const key = e.key.toLowerCase()
       if (key === 'k') {
@@ -328,6 +355,11 @@
         return
       }
       if (!e.shiftKey && !e.altKey && ((key >= '0' && key <= '9') || key === ',')) {
+        if (key === '0') {
+          e.preventDefault()
+          navigate('terminal')
+          return
+        }
         const target = PAGES.find((p) => p.shortcut && p.shortcut === key)
         if (target) {
           e.preventDefault()
@@ -452,32 +484,28 @@
   $: alternateLocaleMeta = SUPPORTED_LOCALES.find((l) => l.id !== $locale) || SUPPORTED_LOCALES[0]
   $: activeThemeLabel = $t(`common.themes.${$currentTheme}`)
 
-  $: activeStage1Tab = $stageSubTabs?.['stage-intake'] || 'capture'
-  $: activeStage2Tab = $stageSubTabs?.['stage-traffic'] || 'flows'
-  $: activeStage3Tab = $stageSubTabs?.['stage-reverse'] || 'trace'
-  $: activeStage4Tab = $stageSubTabs?.['stage-emulate'] || 're-emulate'
+  $: activeCaptureTab = $stageSubTabs?.['capture-hub'] || 'flows'
+  $: activeReverseTab = $stageSubTabs?.['reverse-hub'] || 're-static'
+  $: activePublishTab = $stageSubTabs?.['publish-hub'] || 'gateway'
 
-  $: stage1Tabs = [
-    { id: 'capture', label: $t('common.nav.pages.capture.label'), icon: 'radio', badge: proxyRunning },
-    { id: 'recon', label: $t('common.nav.pages.recon.label'), icon: 'radar', badge: reconRunning },
-  ]
-  $: stage2Tabs = [
+  $: captureHubTabs = [
     { id: 'flows', label: $t('common.nav.pages.flows.label'), icon: 'activity', badge: flowCount > 0 ? formatCount(flowCount) : '' },
+    { id: 'capture', label: $t('common.nav.pages.capture.label'), icon: 'radio', badge: proxyRunning },
     { id: 'rules', label: $t('common.nav.pages.rules.label'), icon: 'sliders', badge: pendingBreakpoints > 0 ? pendingBreakpoints : (activeRuleCount > 0 ? activeRuleCount : '') },
+    { id: 'recon', label: $t('common.nav.pages.recon.label'), icon: 'radar', badge: reconRunning },
     { id: 'plugins', label: $t('common.nav.pages.plugins.label'), icon: 'puzzle' },
   ]
-  $: stage3Tabs = [
-    { id: 'trace', label: $t('common.nav.pages.trace.label'), icon: 'git-branch' },
+  $: reverseHubTabs = [
     { id: 're-static', label: $t('common.nav.pages.re-static.label'), icon: 'file-code' },
     { id: 'frida', label: $t('common.nav.pages.frida.label'), icon: 'zap', badge: fridaRunning },
-    { id: 're-defense', label: $t('common.nav.pages.re-defense.label'), icon: 'shield' },
-  ]
-  $: stage4Tabs = [
+    { id: 'trace', label: $t('common.nav.pages.trace.label'), icon: 'git-branch' },
     { id: 're-emulate', label: $t('common.nav.pages.re-emulate.label'), icon: 'cpu', badge: reJobRunning },
     { id: 're-crypto', label: $t('common.nav.pages.re-crypto.label'), icon: 'key' },
+    { id: 're-defense', label: $t('common.nav.pages.re-defense.label'), icon: 'shield' },
   ]
-  $: stage5Tabs = [
+  $: publishHubTabs = [
     { id: 'gateway', label: $t('common.nav.pages.gateway.label'), icon: 'globe', badge: gatewayRunning },
+    { id: 'terminal', label: $t('common.nav.pages.terminal.label'), icon: 'terminal' },
   ]
 
   $: paletteCommands = [
@@ -501,6 +529,7 @@
         label: $t('common.palette.commands.goTo', { label }),
         category: $t('common.palette.categories.subtools'),
         icon: tool.icon,
+        shortcut: tool.shortcut ? ['Mod', tool.shortcut] : undefined,
         keywords: `${tool.id} ${tool.stageId} ${label} ${$t(tool.titleKey)} ${$t(tool.subtitleKey)}`,
         badge: tool.stageNum,
         run: () => navigate(tool.id),
@@ -679,7 +708,7 @@
   ]
 </script>
 
-<svelte:window on:keydown={handleGlobalKeydown} />
+<svelte:window on:keydown={handleGlobalKeydown} on:click={handleWindowClick} />
 
 <div class="workbench" class:sidebar-compact={!sidebarExpanded}>
   <!-- Left Navigation Rail -->
@@ -706,82 +735,72 @@
     </div>
 
     <nav class="nav-scroll">
-      {#each PAGE_GROUPS as group}
-        {#if sidebarExpanded}
-          <div class="nav-group-label">{$t(group.labelKey)}</div>
-        {:else}
-          <div class="nav-divider"></div>
-        {/if}
-        {#each PAGES.filter((p) => p.group === group.id) as page (page.id)}
-          <button
-            class="nav-item"
-            class:active={$currentPage === page.id}
-            title={(!sidebarExpanded ? $t(page.labelKey) : $t(page.titleKey)) +
-              (page.shortcut ? ` (${MOD_LABEL}${page.shortcut})` : '')}
-            aria-current={$currentPage === page.id ? 'page' : undefined}
-            on:click={() => navigate(page.id)}
-          >
-            <span class="nav-icon-wrap">
-              <Icon name={page.icon} size={16} strokeWidth={1.8} />
+      {#each PRIMARY_PAGES as page (page.id)}
+        <button
+          class="nav-item"
+          class:active={$currentPage === page.id}
+          title={(!sidebarExpanded ? $t(page.labelKey) : $t(page.subtitleKey)) +
+            (page.shortcut ? ` (${MOD_LABEL}${page.shortcut})` : '')}
+          aria-current={$currentPage === page.id ? 'page' : undefined}
+          on:click={() => navigate(page.id)}
+        >
+          <span class="nav-icon-wrap">
+            <Icon name={page.icon} size={16} strokeWidth={1.8} />
+            {#if !sidebarExpanded}
               {#if page.id === 'pipeline' && $pipelineIntakeRunning}
                 <span class="nav-dot"></span>
-              {/if}
-              {#if page.id === 'stage-intake' && (proxyRunning || reconRunning)}
-                <span class="nav-dot" class:paused={proxyRunning && proxyPaused && !reconRunning}></span>
-              {/if}
-              {#if page.id === 'stage-traffic' && pendingBreakpoints > 0 && !sidebarExpanded}
+              {:else if page.id === 'capture-hub' && pendingBreakpoints > 0}
                 <span class="nav-dot warn"></span>
-              {/if}
-              {#if page.id === 'stage-reverse' && fridaRunning && !sidebarExpanded}
+              {:else if page.id === 'capture-hub' && (proxyRunning || reconRunning)}
+                <span class="nav-dot" class:paused={proxyRunning && proxyPaused && !reconRunning}></span>
+              {:else if page.id === 'reverse-hub' && (fridaRunning || reJobRunning)}
+                <span class="nav-dot"></span>
+              {:else if page.id === 'publish-hub' && gatewayRunning}
                 <span class="nav-dot"></span>
               {/if}
-              {#if page.id === 'stage-emulate' && reJobRunning && !sidebarExpanded}
-                <span class="nav-dot"></span>
-              {/if}
-              {#if page.id === 'stage-gateway' && gatewayRunning && !sidebarExpanded}
-                <span class="nav-dot"></span>
+            {/if}
+          </span>
+
+          {#if sidebarExpanded}
+            <span class="nav-label">{$t(page.labelKey)}</span>
+            <span class="nav-meta">
+              {#if page.id === 'pipeline' && $pipelineIntakeRunning}
+                <span class="pill-live">{$t('common.sidebar.intakeBadge')}</span>
+              {:else if page.id === 'capture-hub' && pendingBreakpoints > 0}
+                <span class="pill-warn mono tabular-nums">{pendingBreakpoints}</span>
+              {:else if page.id === 'capture-hub' && proxyRunning}
+                <span class="pill-live" class:paused={proxyPaused}>
+                  {proxyPaused ? $t('common.sidebar.pausedBadge') : $t('common.sidebar.liveBadge')}
+                </span>
+              {:else if page.id === 'capture-hub' && reconRunning}
+                <span class="pill-live">{$t('common.sidebar.reconBadge')}</span>
+              {:else if page.id === 'capture-hub' && flowCount > 0}
+                <span class="pill-count mono tabular-nums">{formatCount(flowCount)}</span>
+              {:else if page.id === 'reverse-hub' && fridaRunning}
+                <span class="pill-live">{$t('common.sidebar.hookBadge')}</span>
+              {:else if page.id === 'reverse-hub' && reJobRunning}
+                <span class="pill-live">{$t('common.sidebar.reJobBadge')}</span>
+              {:else if page.id === 'publish-hub' && gatewayRunning}
+                <span class="pill-live">{$t('common.sidebar.gwBadge')}</span>
               {/if}
             </span>
-
-            {#if sidebarExpanded}
-              <span class="nav-label">{$t(page.labelKey)}</span>
-              <span class="nav-meta">
-                {#if page.id === 'pipeline' && $pipelineIntakeRunning}
-                  <span class="pill-live">{$t('common.sidebar.intakeBadge')}</span>
-                {:else if page.id === 'stage-intake' && proxyRunning}
-                  <span class="pill-live" class:paused={proxyPaused}>
-                    {proxyPaused ? $t('common.sidebar.pausedBadge') : $t('common.sidebar.liveBadge')}
-                  </span>
-                {:else if page.id === 'stage-intake' && reconRunning}
-                  <span class="pill-live">{$t('common.sidebar.reconBadge')}</span>
-                {:else if page.id === 'stage-traffic' && pendingBreakpoints > 0}
-                  <span class="pill-warn mono tabular-nums">{pendingBreakpoints}</span>
-                {:else if page.id === 'stage-traffic' && flowCount > 0}
-                  <span class="pill-count mono tabular-nums">{formatCount(flowCount)}</span>
-                {:else if page.id === 'stage-reverse' && fridaRunning}
-                  <span class="pill-live">{$t('common.sidebar.hookBadge')}</span>
-                {:else if page.id === 'stage-emulate' && reJobRunning}
-                  <span class="pill-live">{$t('common.sidebar.reJobBadge')}</span>
-                {:else if page.id === 'stage-gateway' && gatewayRunning}
-                  <span class="pill-live">{$t('common.sidebar.gwBadge')}</span>
-                {/if}
-              </span>
-            {/if}
-          </button>
-        {/each}
+          {/if}
+        </button>
       {/each}
     </nav>
 
     <div class="sidebar-footer">
       <button
         class="rail-action"
-        title={$t('common.sidebar.commandsTooltip', { mod: MOD_LABEL })}
-        on:click={openPalette}
+        class:active={$currentPage === 'settings'}
+        title={`${$t('common.nav.pages.settings.title')} (${MOD_LABEL},)`}
+        aria-current={$currentPage === 'settings' ? 'page' : undefined}
+        on:click={() => navigate('settings')}
       >
-        <Icon name="command" size={15} />
+        <Icon name="settings" size={15} />
         {#if sidebarExpanded}
-          <span class="rail-action-label">{$t('common.sidebar.commands')}</span>
-          <Kbd keys={['Mod', 'K']} size="xs" />
+          <span class="rail-action-label">{$t('common.nav.pages.settings.label')}</span>
+          <Kbd keys={['Mod', ',']} size="xs" />
         {/if}
       </button>
       <button
@@ -804,13 +823,11 @@
   <div class="shell-main">
     <!-- Top Desktop Workbench Header -->
     <header class="topbar">
-      <div class="topbar-left">
+      <div class="topbar-left" title={$t(activeMeta.subtitleKey)}>
         <span class="page-icon">
           <Icon name={activeMeta.icon} size={15} />
         </span>
         <span class="page-title">{$t(activeMeta.titleKey)}</span>
-        <span class="page-sep" aria-hidden="true">/</span>
-        <span class="page-subtitle truncate">{$t(activeMeta.subtitleKey)}</span>
       </div>
 
       <div class="topbar-center">
@@ -827,7 +844,7 @@
       </div>
 
       <div class="topbar-right">
-        <!-- Autonomous AI Agent Trigger Pill -->
+        <!-- 1. Autonomous AI Agent Trigger Pill (Single / Swarm) -->
         <button
           class="ai-agent-pill"
           class:active={$aiAgentDrawerOpen}
@@ -843,33 +860,15 @@
           <Kbd keys={['Mod', 'I']} size="xs" />
         </button>
 
-        <!-- Quick Note + Active Case Pill -->
-        <button
-          class="quick-note-pill"
-          data-tour="topbar-note"
-          class:active={$noteDrawerOpen}
-          class:has-case={Boolean($activeRECase?.name)}
-          title={$activeRECase?.name
-            ? $t('common.topbar.quickNoteCaseTooltip', { name: $activeRECase.name, mod: MOD_LABEL })
-            : $t('common.topbar.quickNoteTooltip', { mod: MOD_LABEL })}
-          on:click={toggleQuickNoteDrawer}
-        >
-          <Icon name="bookmark" size={14} />
-          <span class="quick-note-text truncate">
-            {$activeRECase?.name || $t('common.topbar.quickNoteLabel')}
-          </span>
-          <Kbd keys={['Mod', 'J']} size="xs" />
-        </button>
-
-        <!-- Live Proxy Status & Quick Controls -->
-        <div
-          class="proxy-pill"
-          data-tour="topbar-proxy"
-          class:running={proxyRunning && !proxyPaused}
-          class:paused={proxyRunning && proxyPaused}
-        >
-          <span class="proxy-indicator"></span>
-          {#if proxyRunning}
+        <!-- 2. Compact Proxy Quick Pill -->
+        {#if proxyRunning}
+          <div
+            class="proxy-pill"
+            data-tour="topbar-proxy"
+            class:running={!proxyPaused}
+            class:paused={proxyPaused}
+          >
+            <span class="proxy-indicator"></span>
             <button
               class="proxy-addr-btn mono tabular-nums"
               title={$t('common.topbar.proxyOpenCapture')}
@@ -895,53 +894,136 @@
             >
               <Icon name="square" size={11} />
             </button>
-          {:else}
-            <span class="proxy-idle-label">{$t('common.topbar.proxyOff')}</span>
-            <button
-              class="proxy-start-btn"
-              disabled={proxyBusy}
-              title={$t('common.topbar.proxyStartTooltip', { addr: defaultProxyAddr })}
-              on:click={toggleProxyQuick}
-            >
-              <Icon name="play" size={11} />
-              <span>{$t('common.topbar.proxyStart')}</span>
-            </button>
+          </div>
+        {:else}
+          <button
+            class="proxy-pill idle"
+            data-tour="topbar-proxy"
+            disabled={proxyBusy}
+            title={$t('common.topbar.proxyStartTooltip', { addr: defaultProxyAddr })}
+            on:click={toggleProxyQuick}
+          >
+            <span class="proxy-indicator"></span>
+            <Icon name="play" size={11} />
+            <span>{$t('common.topbar.proxyStartPill')}</span>
+          </button>
+        {/if}
+
+        <!-- 3. Quick Note + Active Case Pill -->
+        <button
+          class="quick-note-pill"
+          data-tour="topbar-note"
+          class:active={$noteDrawerOpen}
+          class:has-case={Boolean($activeRECase?.name)}
+          title={$activeRECase?.name
+            ? $t('common.topbar.quickNoteCaseTooltip', { name: $activeRECase.name, mod: MOD_LABEL })
+            : $t('common.topbar.quickNoteTooltip', { mod: MOD_LABEL })}
+          on:click={toggleQuickNoteDrawer}
+        >
+          <Icon name="bookmark" size={14} />
+          <span class="quick-note-text truncate">
+            {$activeRECase?.name || $t('common.topbar.quickNoteLabel')}
+          </span>
+          <Kbd keys={['Mod', 'J']} size="xs" />
+        </button>
+
+        <!-- 4. Compact Utility Menu Popover (Language / Theme / Guide) -->
+        <div class="utility-menu-wrap" bind:this={utilityMenuEl}>
+          <button
+            type="button"
+            class="topbar-icon-btn"
+            class:active={utilityMenuOpen}
+            aria-haspopup="menu"
+            aria-expanded={utilityMenuOpen}
+            aria-label={$t('common.topbar.utilityMenuAria')}
+            title={$t('common.topbar.utilityMenuTooltip')}
+            on:click|stopPropagation={toggleUtilityMenu}
+          >
+            <Icon name="more-vertical" size={15} />
+          </button>
+
+          {#if utilityMenuOpen}
+            <div class="utility-popover" role="menu" aria-label={$t('common.topbar.utilityMenuAria')}>
+              <div class="util-section">
+                <div class="util-section-label">{$t('common.topbar.menuLanguageLabel')}</div>
+                <div class="util-seg-group">
+                  {#each SUPPORTED_LOCALES as lang (lang.id)}
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={$locale === lang.id}
+                      class="util-seg-btn"
+                      class:active={$locale === lang.id}
+                      on:click={() => handleSelectLocale(lang.id)}
+                    >
+                      <span>{lang.nativeLabel}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="util-divider" aria-hidden="true"></div>
+
+              <div class="util-section">
+                <div class="util-section-label">{$t('common.topbar.menuThemeLabel')}</div>
+                <div class="util-seg-group">
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={$currentTheme === 'light'}
+                    class="util-seg-btn"
+                    class:active={$currentTheme === 'light'}
+                    on:click={() => handlePickTheme('light')}
+                  >
+                    <Icon name="sun" size={12} />
+                    <span>{$t('common.topbar.menuThemeLight')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={$currentTheme !== 'light'}
+                    class="util-seg-btn"
+                    class:active={$currentTheme !== 'light'}
+                    on:click={() => handlePickTheme('dark')}
+                  >
+                    <Icon name="moon" size={12} />
+                    <span>{$t('common.topbar.menuThemeDark')}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="util-divider" aria-hidden="true"></div>
+
+              <div class="util-section">
+                <div class="util-section-label">{$t('common.topbar.menuGuideLabel')}</div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="util-menu-item"
+                  on:click={() => {
+                    utilityMenuOpen = false
+                    openWelcomeModal()
+                  }}
+                >
+                  <Icon name="info" size={13} />
+                  <span>{$t('common.topbar.menuOpenWelcome')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="util-menu-item"
+                  on:click={() => {
+                    utilityMenuOpen = false
+                    startTour()
+                  }}
+                >
+                  <Icon name="target" size={13} />
+                  <span>{$t('common.topbar.menuStartTour')}</span>
+                </button>
+              </div>
+            </div>
           {/if}
         </div>
-
-        <!-- Compact Interactive Onboarding Guide Button -->
-        <button
-          class="guide-pill"
-          title={$t('onboarding.topbar.guideTooltip')}
-          on:click={openWelcomeModal}
-        >
-          <Icon name="info" size={13} />
-          <span>{$t('onboarding.topbar.guideBtn')}</span>
-        </button>
-
-        <!-- Compact Language Switcher Pill -->
-        <button
-          class="lang-pill"
-          title={$t('common.topbar.langTooltip', {
-            current: activeLocaleMeta.nativeLabel,
-            next: alternateLocaleMeta.nativeLabel,
-          })}
-          aria-label={$t('common.topbar.langAria')}
-          on:click={handleToggleLocale}
-        >
-          <span class="lang-seg" class:active={$locale === 'en'}>EN</span>
-          <span class="lang-div" aria-hidden="true">/</span>
-          <span class="lang-seg" class:active={$locale === 'zh-CN'}>中文</span>
-        </button>
-
-        <button
-          class="topbar-icon-btn"
-          title={$t('common.topbar.themeTooltip', { theme: activeThemeLabel })}
-          aria-label={$t('common.topbar.themeAria')}
-          on:click={toggleLightDark}
-        >
-          <Icon name={$currentTheme === 'light' ? 'moon' : 'sun'} size={15} />
-        </button>
       </div>
     </header>
 
@@ -949,89 +1031,68 @@
     <main class="workspace">
       {#if $currentPage === 'pipeline'}
         <PipelineHub />
-      {:else if $currentPage === 'stage-intake'}
-        <StageShell
-          stageNumber="01"
-          stageTitle={$t('common.nav.stages.stage1Short')}
-          tabs={stage1Tabs}
-          activeTab={activeStage1Tab}
-          nextStageId="stage-traffic"
-          nextStageLabel={$t('common.nav.stages.nextToTraffic')}
-          onSelectTab={(id) => setStageSubTab('stage-intake', id)}
-        >
-          {#if activeStage1Tab === 'recon'}
-            <Recon />
-          {:else}
-            <Capture />
-          {/if}
-        </StageShell>
-      {:else if $currentPage === 'stage-traffic'}
+      {:else if $currentPage === 'capture-hub'}
         <StageShell
           stageNumber="02"
-          stageTitle={$t('common.nav.stages.stage2Short')}
-          tabs={stage2Tabs}
-          activeTab={activeStage2Tab}
-          nextStageId="stage-reverse"
-          nextStageLabel={$t('common.nav.stages.nextToReverse')}
-          onSelectTab={(id) => setStageSubTab('stage-traffic', id)}
+          stageTitle={$t('common.nav.pages.capture-hub.title')}
+          tabs={captureHubTabs}
+          activeTab={activeCaptureTab}
+          nextStageId="reverse-hub"
+          nextStageLabel={$t('common.nav.stages.nextToReverseHub')}
+          onSelectTab={(id) => setStageSubTab('capture-hub', id)}
         >
-          {#if activeStage2Tab === 'rules'}
+          {#if activeCaptureTab === 'capture'}
+            <Capture />
+          {:else if activeCaptureTab === 'rules'}
             <Rules />
-          {:else if activeStage2Tab === 'plugins'}
+          {:else if activeCaptureTab === 'recon'}
+            <Recon />
+          {:else if activeCaptureTab === 'plugins'}
             <Plugins />
           {:else}
             <Flows />
           {/if}
         </StageShell>
-      {:else if $currentPage === 'stage-reverse'}
+      {:else if $currentPage === 'reverse-hub'}
         <StageShell
           stageNumber="03"
-          stageTitle={$t('common.nav.stages.stage3Short')}
-          tabs={stage3Tabs}
-          activeTab={activeStage3Tab}
-          nextStageId="stage-emulate"
-          nextStageLabel={$t('common.nav.stages.nextToEmulate')}
-          onSelectTab={(id) => setStageSubTab('stage-reverse', id)}
+          stageTitle={$t('common.nav.pages.reverse-hub.title')}
+          tabs={reverseHubTabs}
+          activeTab={activeReverseTab}
+          nextStageId="publish-hub"
+          nextStageLabel={$t('common.nav.stages.nextToPublishHub')}
+          onSelectTab={(id) => setStageSubTab('reverse-hub', id)}
         >
-          {#if activeStage3Tab === 're-static'}
-            <RELab section="re-static" />
-          {:else if activeStage3Tab === 'frida'}
+          {#if activeReverseTab === 'frida'}
             <Frida />
-          {:else if activeStage3Tab === 're-defense'}
+          {:else if activeReverseTab === 'trace'}
+            <DeepTrace />
+          {:else if activeReverseTab === 're-emulate'}
+            <RELab section="re-emulate" />
+          {:else if activeReverseTab === 're-crypto'}
+            <RELab section="re-crypto" />
+          {:else if activeReverseTab === 're-defense'}
             <RELab section="re-defense" />
           {:else}
-            <DeepTrace />
+            <RELab section="re-static" />
           {/if}
         </StageShell>
-      {:else if $currentPage === 'stage-emulate'}
-        <StageShell
-          stageNumber="04"
-          stageTitle={$t('common.nav.stages.stage4Short')}
-          tabs={stage4Tabs}
-          activeTab={activeStage4Tab}
-          nextStageId="stage-gateway"
-          nextStageLabel={$t('common.nav.stages.nextToGateway')}
-          onSelectTab={(id) => setStageSubTab('stage-emulate', id)}
-        >
-          {#if activeStage4Tab === 're-crypto'}
-            <RELab section="re-crypto" />
-          {:else}
-            <RELab section="re-emulate" />
-          {/if}
-        </StageShell>
-      {:else if $currentPage === 'stage-gateway'}
+      {:else if $currentPage === 'publish-hub'}
         <StageShell
           stageNumber="05"
-          stageTitle={$t('common.nav.stages.stage5Short')}
-          tabs={stage5Tabs}
-          activeTab="gateway"
+          stageTitle={$t('common.nav.pages.publish-hub.title')}
+          tabs={publishHubTabs}
+          activeTab={activePublishTab}
           nextStageId="pipeline"
-          nextStageLabel={$t('common.nav.stages.backToHub')}
+          nextStageLabel={$t('common.nav.stages.backToOverview')}
+          onSelectTab={(id) => setStageSubTab('publish-hub', id)}
         >
-          <Gateway />
+          {#if activePublishTab === 'terminal'}
+            <Terminal />
+          {:else}
+            <Gateway />
+          {/if}
         </StageShell>
-      {:else if $currentPage === 'terminal'}
-        <Terminal />
       {:else if $currentPage === 'settings'}
         <Settings />
       {/if}
@@ -1285,53 +1346,29 @@
   .nav-scroll {
     flex: 1;
     overflow-y: auto;
-    padding: 8px;
+    padding: 10px 8px;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 4px;
   }
 
   .sidebar-compact .nav-scroll {
-    padding: 8px 6px;
+    padding: 10px 6px;
     align-items: center;
-  }
-
-  .nav-group-label {
-    padding: 10px 8px 4px;
-    font-size: 10px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--text-faint);
-  }
-
-  .nav-group-label:first-child {
-    padding-top: 2px;
-  }
-
-  .nav-divider {
-    width: 24px;
-    height: 1px;
-    background: var(--border-subtle);
-    margin: 6px 0;
-  }
-
-  .nav-divider:first-child {
-    display: none;
   }
 
   .nav-item {
     position: relative;
     width: 100%;
-    height: 32px;
-    padding: 0 9px;
+    height: 36px;
+    padding: 0 10px;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text-muted);
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 10px;
     cursor: pointer;
     font-size: var(--text-sm);
     font-weight: 500;
@@ -1458,7 +1495,7 @@
     width: 100%;
     height: 30px;
     padding: 0 8px;
-    border: none;
+    border: 1px solid transparent;
     border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text-muted);
@@ -1467,7 +1504,10 @@
     gap: 8px;
     cursor: pointer;
     font-size: var(--text-xs);
-    transition: background var(--transition-fast), color var(--transition-fast);
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast),
+      border-color var(--transition-fast);
   }
 
   .sidebar-compact .rail-action {
@@ -1479,6 +1519,13 @@
   .rail-action:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  .rail-action.active {
+    background: var(--bg-active);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
   }
 
   .rail-action-label {
@@ -1529,17 +1576,6 @@
     font-weight: 600;
     color: var(--text-primary);
     white-space: nowrap;
-  }
-
-  .page-sep {
-    color: var(--text-faint);
-    font-size: var(--text-xs);
-  }
-
-  .page-subtitle {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    min-width: 0;
   }
 
   .topbar-center {
@@ -1734,29 +1770,30 @@
     font-weight: 600;
   }
 
-  .proxy-idle-label {
-    color: var(--text-muted);
+  .proxy-pill.idle {
+    padding: 0 10px;
+    color: var(--text-secondary);
     font-weight: 500;
-  }
-
-  .proxy-start-btn {
-    height: 20px;
-    padding: 0 8px;
-    border: 1px solid var(--status-success-border);
-    border-radius: var(--radius-full);
-    background: var(--status-success-bg);
-    color: var(--status-success);
-    font-size: 11px;
-    font-weight: 600;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
     cursor: pointer;
-    transition: background var(--transition-fast);
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
   }
 
-  .proxy-start-btn:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--status-success) 24%, transparent);
+  .proxy-pill.idle:hover:not(:disabled) {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .proxy-pill.idle:hover:not(:disabled) .proxy-indicator {
+    background: var(--status-success);
+  }
+
+  .proxy-pill.idle:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
   }
 
   .proxy-mini-btn {
@@ -1783,62 +1820,10 @@
     color: var(--status-danger);
   }
 
-  .guide-pill {
-    height: 28px;
-    padding: 0 9px;
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
+  .utility-menu-wrap {
+    position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    font-size: var(--text-xs);
-    font-weight: 600;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
-  }
-
-  .guide-pill:hover {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
-
-  .lang-pill {
-    height: 28px;
-    padding: 0 8px;
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
-  }
-
-  .lang-pill:hover {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
-  }
-
-  .lang-seg {
-    color: var(--text-faint);
-    transition: color var(--transition-fast);
-  }
-
-  .lang-seg.active {
-    color: var(--accent);
-  }
-
-  .lang-div {
-    color: var(--border-strong);
-    font-weight: 400;
   }
 
   .topbar-icon-btn {
@@ -1855,9 +1840,111 @@
     transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
   }
 
-  .topbar-icon-btn:hover {
+  .topbar-icon-btn:hover,
+  .topbar-icon-btn.active {
     background: var(--bg-hover);
-    border-color: var(--border-strong);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .utility-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    width: 224px;
+    padding: 8px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-lg);
+    z-index: var(--z-dropdown);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .util-section {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .util-section-label {
+    padding: 0 4px;
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-faint);
+  }
+
+  .util-seg-group {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .util-seg-btn {
+    height: 26px;
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .util-seg-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .util-seg-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .util-divider {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 2px 0;
+  }
+
+  .util-menu-item {
+    width: 100%;
+    height: 28px;
+    padding: 0 8px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    text-align: left;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .util-menu-item:hover {
+    background: var(--bg-hover);
     color: var(--text-primary);
   }
 
@@ -1972,8 +2059,6 @@
   }
 
   @media (max-width: 1040px) {
-    .page-sep,
-    .page-subtitle,
     .status-hint {
       display: none;
     }

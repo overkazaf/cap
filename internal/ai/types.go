@@ -214,7 +214,7 @@ func ListProviderPresets() []ProviderPreset {
 			Provider:        ProviderOpenAICompat,
 			BaseURL:         "https://open.bigmodel.cn/api/paas/v4",
 			DefaultModel:    "glm-5.3-flash",
-			SuggestedModels: []string{"glm-5.3-flash", "glm-4-flash", "glm-4-plus"},
+			SuggestedModels: []string{"glm-5.3-flash", "glm-5.3", "glm-4-flash", "glm-4-plus"},
 			RequiresAPIKey:  true,
 			Description:     "Zhipu AI BigModel OpenAI-compatible endpoint for GLM models.",
 		},

@@ -1,0 +1,1060 @@
+package ai
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func setupSwarmTestEnv(t *testing.T, handler http.Handler) (*SwarmRunner, *ConfigStore, *UsageStore, string, string) {
+	t.Helper()
+	capDir := t.TempDir()
+	store, err := NewConfigStore(capDir)
+	if err != nil {
+		t.Fatalf("NewConfigStore failed: %v", err)
+	}
+	usage, err := NewUsageStore(capDir)
+	if err != nil {
+		t.Fatalf("NewUsageStore failed: %v", err)
+	}
+	baseURL, attach := startLocalHTTPTestServer(t, handler)
+	client := NewClient()
+	attach(client)
+
+	runner := NewSwarmRunner(capDir, store, client)
+	runner.SetUsageStore(usage)
+	return runner, store, usage, baseURL, capDir
+}
+
+func addSwarmTestProfile(t *testing.T, store *ConfigStore, id, name, baseURL, model, apiKey string, setActive bool) {
+	t.Helper()
+	_, err := store.UpsertProfile(ProviderConfig{
+		ID:       id,
+		Name:     name,
+		Provider: ProviderOpenAICompat,
+		BaseURL:  baseURL,
+		APIKey:   apiKey,
+		Model:    model,
+		Enabled:  true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertProfile(%s): %v", id, err)
+	}
+	if setActive {
+		if err := store.SetActiveProfile(id); err != nil {
+			t.Fatalf("SetActiveProfile(%s): %v", id, err)
+		}
+	}
+}
+
+func detectSwarmPromptRole(systemPrompt string) string {
+	switch {
+	case strings.Contains(systemPrompt, "Swarm Lead Synthesizer"):
+		return "synthesis"
+	case strings.Contains(systemPrompt, SwarmRoleStatic):
+		return SwarmRoleStatic
+	case strings.Contains(systemPrompt, SwarmRoleDynamic):
+		return SwarmRoleDynamic
+	case strings.Contains(systemPrompt, SwarmRoleAlgo):
+		return SwarmRoleAlgo
+	case strings.Contains(systemPrompt, SwarmRoleDeploy):
+		return SwarmRoleDeploy
+	default:
+		return "unknown"
+	}
+}
+
+func TestDefaultSwarmRolesAndGLMPreset(t *testing.T) {
+	roles := DefaultSwarmRoles()
+	if len(roles) != 4 {
+		t.Fatalf("DefaultSwarmRoles() len = %d, want 4", len(roles))
+	}
+	wantRoles := []string{SwarmRoleStatic, SwarmRoleDynamic, SwarmRoleAlgo, SwarmRoleDeploy}
+	for i, want := range wantRoles {
+		if roles[i].Role != want {
+			t.Errorf("roles[%d].Role = %q, want %q", i, roles[i].Role, want)
+		}
+		if roles[i].Phase != i+1 {
+			t.Errorf("roles[%d].Phase = %d, want %d", i, roles[i].Phase, i+1)
+		}
+		if roles[i].TitleEN == "" || roles[i].TitleZH == "" || roles[i].GoalFocus == "" {
+			t.Errorf("roles[%d] missing titles or goal_focus: %+v", i, roles[i])
+		}
+		if !roles[i].Enabled {
+			t.Errorf("roles[%d] expected Enabled=true", i)
+		}
+	}
+
+	presets := ListProviderPresets()
+	foundGLM := false
+	hasGLM53 := false
+	for _, p := range presets {
+		if p.ID == "glm" {
+			foundGLM = true
+			for _, m := range p.SuggestedModels {
+				if m == "glm-5.3" {
+					hasGLM53 = true
+					break
+				}
+			}
+		}
+	}
+	if !foundGLM {
+		t.Fatal("ListProviderPresets() missing glm preset")
+	}
+	if !hasGLM53 {
+		t.Fatal("glm preset missing \"glm-5.3\" in SuggestedModels")
+	}
+}
+
+func TestSwarmConcurrentTrueParallelism(t *testing.T) {
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var arrived atomic.Int32
+	releaseBarrier := make(chan struct{})
+	var releaseOnce sync.Once
+
+	var mu sync.Mutex
+	seenModelsByRole := make(map[string]string)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		model, sysPrompt, _, err := decodeOpenAIRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		role := detectSwarmPromptRole(sysPrompt)
+		if role == "synthesis" {
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"executive_summary":  "Concurrent 3-role swarm verified static, dynamic, and algo signals.",
+				"phase_progress":     map[string]string{"static": "done", "dynamic": "done", "algo": "done"},
+				"verified_endpoints": []string{"POST https://api.example.com/v1/sign"},
+				"recovered_algo":     "HMAC-SHA256(body, key)",
+				"deployment_ready":   false,
+				"remaining_gaps":     []string{"deploy phase not requested"},
+				"recommended_next":   []string{"run service-deployer"},
+				"overall_verdict":    "confirmed",
+			}), "", 90, 45)
+			return
+		}
+
+		mu.Lock()
+		seenModelsByRole[role] = model
+		mu.Unlock()
+
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer inFlight.Add(-1)
+
+		// Synchronization barrier proving at least 2 (in fact 3) agents execute simultaneously.
+		if arrived.Add(1) >= 3 {
+			releaseOnce.Do(func() { close(releaseBarrier) })
+		}
+		select {
+		case <-releaseBarrier:
+		case <-r.Context().Done():
+			return
+		case <-time.After(3 * time.Second):
+			// Timeout safety; assertion below will catch non-concurrent execution.
+		}
+
+		writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+			"thought":      fmt.Sprintf("%s reasoning in parallel", role),
+			"plan":         fmt.Sprintf("Finish %s phase", role),
+			"action":       "finish",
+			"summary":      fmt.Sprintf("%s completed concurrently", role),
+			"key_findings": []string{fmt.Sprintf("%s verified evidence", role)},
+			"verdict":      "confirmed",
+			"confidence":   0.92,
+			"blackboard": []map[string]any{
+				{
+					"kind":     "finding",
+					"title":    role + " discovery",
+					"value":    "val-" + role,
+					"evidence": "parallel-run",
+				},
+			},
+		}), "chain-of-thought-"+role, 120, 60)
+	})
+
+	runner, store, usage, baseURL, _ := setupSwarmTestEnv(t, handler)
+	addSwarmTestProfile(t, store, "prof-deepseek", "DeepSeek V4", baseURL, "deepseek-v4-flash", "sk-ds-secret", true)
+	addSwarmTestProfile(t, store, "prof-glm53", "GLM 5.3", baseURL, "glm-5.3", "sk-glm-secret", false)
+	addSwarmTestProfile(t, store, "prof-glmflash", "GLM 5.3 Flash", baseURL, "glm-5.3-flash", "sk-glmf-secret", false)
+
+	var eventsMu sync.Mutex
+	var events []SwarmEvent
+	thinkingBeforeDone := make(map[string]bool)
+
+	sess, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:           "case-concurrent-1",
+		CaseName:         "Concurrent Swarm Demo",
+		Goal:             "Analyze app concurrently across static, dynamic, and algo specialists",
+		ExecutionMode:    SwarmExecConcurrent,
+		MaxConcurrency:   3,
+		MaxStepsPerAgent: 4,
+		Roles:            []string{SwarmRoleStatic, SwarmRoleDynamic, SwarmRoleAlgo},
+		RoleModels: map[string]string{
+			SwarmRoleStatic:  "prof-deepseek",
+			SwarmRoleDynamic: "prof-glmflash",
+			SwarmRoleAlgo:    "prof-glm53",
+		},
+		SynthesisProfileID: "prof-glm53",
+	}, func(role string) ([]AgentToolSpec, AgentToolHandler) {
+		return []AgentToolSpec{{Name: "tool_" + role, Description: "Role-specific tool"}}, func(ctx context.Context, call AgentToolCall) (string, error) {
+			return "ok", nil
+		}
+	}, func(ev SwarmEvent) {
+		eventsMu.Lock()
+		events = append(events, ev)
+		if ev.Phase == SwarmEventAgentThinking && ev.Role != "" {
+			thinkingBeforeDone[ev.Role] = true
+		}
+		eventsMu.Unlock()
+	})
+	if err != nil {
+		t.Fatalf("RunSwarm failed: %v", err)
+	}
+
+	if peak := maxInFlight.Load(); peak < 2 {
+		t.Fatalf("expected true concurrency with maxInFlight >= 2, got %d", peak)
+	}
+	if sess.Status != SwarmStatusCompleted {
+		t.Fatalf("session.Status = %q, want %q", sess.Status, SwarmStatusCompleted)
+	}
+	if sess.ExecutionMode != SwarmExecConcurrent {
+		t.Fatalf("session.ExecutionMode = %q, want %q", sess.ExecutionMode, SwarmExecConcurrent)
+	}
+	if len(sess.Lanes) != 3 {
+		t.Fatalf("len(sess.Lanes) = %d, want 3", len(sess.Lanes))
+	}
+
+	// Verify per-role model overrides took effect.
+	if seenModelsByRole[SwarmRoleStatic] != "deepseek-v4-flash" {
+		t.Errorf("static model = %q, want deepseek-v4-flash", seenModelsByRole[SwarmRoleStatic])
+	}
+	if seenModelsByRole[SwarmRoleDynamic] != "glm-5.3-flash" {
+		t.Errorf("dynamic model = %q, want glm-5.3-flash", seenModelsByRole[SwarmRoleDynamic])
+	}
+	if seenModelsByRole[SwarmRoleAlgo] != "glm-5.3" {
+		t.Errorf("algo model = %q, want glm-5.3", seenModelsByRole[SwarmRoleAlgo])
+	}
+
+	// Verify thinking events fired for every specialist role.
+	for _, role := range []string{SwarmRoleStatic, SwarmRoleDynamic, SwarmRoleAlgo} {
+		if !thinkingBeforeDone[role] {
+			t.Errorf("expected SwarmEventAgentThinking event for role %s", role)
+		}
+	}
+
+	// Verify UsageStore captured all 3 lane calls + 1 synthesis call under UsageKindSwarm.
+	summary := usage.Summary("case-concurrent-1", 20)
+	if summary.TotalCalls != 4 {
+		t.Fatalf("UsageStore TotalCalls = %d, want 4 (3 lanes + 1 synthesis)", summary.TotalCalls)
+	}
+	expectedPrompt := 120*3 + 90
+	expectedComp := 60*3 + 45
+	if summary.TotalPromptTokens != expectedPrompt || summary.TotalCompletionTokens != expectedComp {
+		t.Fatalf("UsageStore tokens = (%d, %d), want (%d, %d)",
+			summary.TotalPromptTokens, summary.TotalCompletionTokens, expectedPrompt, expectedComp)
+	}
+	if len(summary.ByKind) != 1 || summary.ByKind[0].Key != UsageKindSwarm {
+		t.Fatalf("UsageStore ByKind = %+v, want single key %q", summary.ByKind, UsageKindSwarm)
+	}
+	if sess.TotalPromptTokens != expectedPrompt || sess.TotalCompletionTokens != expectedComp || sess.TotalTokens != expectedPrompt+expectedComp {
+		t.Fatalf("session tokens = (%d, %d, %d), want (%d, %d, %d)",
+			sess.TotalPromptTokens, sess.TotalCompletionTokens, sess.TotalTokens,
+			expectedPrompt, expectedComp, expectedPrompt+expectedComp)
+	}
+}
+
+func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
+	var wave1InFlight atomic.Int32
+	var wave1Peak atomic.Int32
+	var wave1Arrived atomic.Int32
+	var wave1Done atomic.Int32
+	var wave2Done atomic.Int32
+	wave1Barrier := make(chan struct{})
+	var wave1ReleaseOnce sync.Once
+
+	var mu sync.Mutex
+	roleStepCount := make(map[string]int)
+	algoSawPrompt := ""
+	deploySawPrompt := ""
+	wave2StartedAfterWave1 := false
+	wave3StartedAfterWave2 := false
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sysPrompt, userPrompt, err := decodeOpenAIRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		role := detectSwarmPromptRole(sysPrompt)
+
+		if role == "synthesis" {
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"executive_summary": "End-to-end 4-phase reverse engineering completed: static JNI offset, dynamic Frida hook, verified SHA-256 parity, and exported Docker gateway.",
+				"phase_progress": map[string]string{
+					"static":  "Recovered JNI_OnLoad @ 0x401200 in libsign.so",
+					"dynamic": "Captured POST https://api.demo.test/v2/sign with X-Sign=deadbeef",
+					"algo":    "Byte-for-byte parity confirmed via pure Python SHA-256 signer",
+					"deploy":  "Published /gw/demo-sign and exported Dockerfile + openapi.json",
+				},
+				"verified_endpoints": []string{"POST https://api.demo.test/v2/sign", "/gw/demo-sign"},
+				"recovered_algo":     "SHA-256(ts + body + salt_991)",
+				"deployment_ready":   true,
+				"deployment_paths":   []string{"/tmp/cap/deployments/case-staged/Dockerfile", "/tmp/cap/deployments/case-staged/openapi.json"},
+				"remaining_gaps":     []string{},
+				"recommended_next":   []string{"Run docker compose up to verify container health"},
+				"overall_verdict":    "confirmed",
+			}), "", 150, 90)
+			return
+		}
+
+		mu.Lock()
+		roleStepCount[role]++
+		stepNum := roleStepCount[role]
+		mu.Unlock()
+
+		switch role {
+		case SwarmRoleStatic:
+			if stepNum == 1 {
+				// Synchronize with dynamic-debugger in Wave 1 to prove concurrent Wave 1 execution.
+				cur := wave1InFlight.Add(1)
+				for {
+					prev := wave1Peak.Load()
+					if cur <= prev || wave1Peak.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				if wave1Arrived.Add(1) >= 2 {
+					wave1ReleaseOnce.Do(func() { close(wave1Barrier) })
+				}
+				select {
+				case <-wave1Barrier:
+				case <-r.Context().Done():
+					wave1InFlight.Add(-1)
+					return
+				case <-time.After(3 * time.Second):
+				}
+				wave1InFlight.Add(-1)
+
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought": "Inspect JNI exports in libsign.so",
+					"plan":    "Run jadx_search_source for sign entry",
+					"action":  "tool",
+					"tool":    "jadx_search_source",
+					"args":    map[string]any{"query": "nativeSign"},
+					"blackboard": []map[string]any{
+						{
+							"kind":     "symbol",
+							"title":    "JNI nativeSign",
+							"value":    "libsign.so!JNI_OnLoad @ 0x401200",
+							"evidence": "RegisterNatives table entry #0",
+						},
+					},
+				}), "", 100, 40)
+				return
+			}
+			wave1Done.Add(1)
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Static analysis complete",
+				"plan":         "Publish static conclusion",
+				"action":       "finish",
+				"summary":      "Located nativeSign at 0x401200 using SHA-256 salt_991.",
+				"key_findings": []string{"Static salt constant salt_991 found in .rodata"},
+				"verdict":      "confirmed",
+				"confidence":   0.95,
+			}), "", 100, 40)
+
+		case SwarmRoleDynamic:
+			if stepNum == 1 {
+				cur := wave1InFlight.Add(1)
+				for {
+					prev := wave1Peak.Load()
+					if cur <= prev || wave1Peak.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				if wave1Arrived.Add(1) >= 2 {
+					wave1ReleaseOnce.Do(func() { close(wave1Barrier) })
+				}
+				select {
+				case <-wave1Barrier:
+				case <-r.Context().Done():
+					wave1InFlight.Add(-1)
+					return
+				case <-time.After(3 * time.Second):
+				}
+				wave1InFlight.Add(-1)
+
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought": "Attach Frida hook to capture live X-Sign",
+					"plan":    "Run frida_run_hook",
+					"action":  "tool",
+					"tool":    "frida_run_hook",
+					"args":    map[string]any{"target": "nativeSign"},
+					"blackboard": []map[string]any{
+						{
+							"kind":     "endpoint",
+							"title":    "Target Sign Endpoint",
+							"value":    "POST https://api.demo.test/v2/sign",
+							"evidence": "flow #42",
+						},
+						{
+							"kind":     "hook",
+							"title":    "Captured X-Sign",
+							"value":    "X-Sign=deadbeef1234",
+							"evidence": "Frida onLeave",
+						},
+					},
+				}), "", 110, 45)
+				return
+			}
+			wave1Done.Add(1)
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Dynamic capture complete",
+				"plan":         "Publish dynamic conclusion",
+				"action":       "finish",
+				"summary":      "Captured live signature X-Sign=deadbeef1234 on POST https://api.demo.test/v2/sign.",
+				"key_findings": []string{"Captured flow #42 with X-Sign=deadbeef1234"},
+				"verdict":      "confirmed",
+				"confidence":   0.93,
+			}), "", 110, 45)
+
+		case SwarmRoleAlgo:
+			if stepNum == 1 {
+				mu.Lock()
+				algoSawPrompt = userPrompt
+				wave2StartedAfterWave1 = wave1Done.Load() >= 2
+				mu.Unlock()
+
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought": "Verify reproduced Python signer against captured X-Sign=deadbeef1234",
+					"plan":    "Run verify_parity",
+					"action":  "tool",
+					"tool":    "verify_parity",
+					"args":    map[string]any{"expected_sig": "deadbeef1234", "candidate_sig": "deadbeef1234"},
+					"blackboard": []map[string]any{
+						{
+							"kind":     "parity",
+							"title":    "X-Sign Byte-for-Byte Parity",
+							"value":    "EXACT_MATCH SHA-256(ts+body+salt_991) == deadbeef1234",
+							"evidence": "verify_parity passed",
+						},
+					},
+				}), "", 130, 50)
+				return
+			}
+			wave2Done.Add(1)
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Algorithm parity proven",
+				"plan":         "Finish algo phase",
+				"action":       "finish",
+				"summary":      "Reconstructed pure Python SHA-256 signer with 100% parity.",
+				"key_findings": []string{"Parity verified for SHA-256(ts+body+salt_991)"},
+				"verdict":      "confirmed",
+				"confidence":   0.98,
+			}), "", 130, 50)
+
+		case SwarmRoleDeploy:
+			if stepNum == 1 {
+				mu.Lock()
+				deploySawPrompt = userPrompt
+				wave3StartedAfterWave2 = wave2Done.Load() >= 1
+				mu.Unlock()
+
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought": "Export production Docker and OpenAPI bundle",
+					"plan":    "Run export_deployment",
+					"action":  "tool",
+					"tool":    "export_deployment",
+					"args":    map[string]any{"case_id": "case-staged"},
+					"blackboard": []map[string]any{
+						{
+							"kind":     "gateway",
+							"title":    "Gateway Route",
+							"value":    "/gw/demo-sign",
+							"evidence": "promote_gateway",
+						},
+						{
+							"kind":     "deploy",
+							"title":    "Dockerfile",
+							"value":    "/tmp/cap/deployments/case-staged/Dockerfile",
+							"evidence": "export_deployment",
+						},
+					},
+				}), "", 125, 55)
+				return
+			}
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Deployment bundle ready",
+				"plan":         "Finish deploy phase",
+				"action":       "finish",
+				"summary":      "Promoted /gw/demo-sign and exported Docker deployment files.",
+				"key_findings": []string{"Exported Dockerfile and openapi.json"},
+				"verdict":      "confirmed",
+				"confidence":   0.99,
+			}), "", 125, 55)
+		}
+	})
+
+	runner, store, _, baseURL, capDir := setupSwarmTestEnv(t, handler)
+	addSwarmTestProfile(t, store, "prof-main", "Main Model", baseURL, "glm-5.3", "sk-test-key-999", true)
+
+	toolCallsByRole := make(map[string][]string)
+	var toolMu sync.Mutex
+	toolProvider := func(role string) ([]AgentToolSpec, AgentToolHandler) {
+		var specs []AgentToolSpec
+		switch role {
+		case SwarmRoleStatic:
+			specs = []AgentToolSpec{{Name: "jadx_search_source", Description: "Search JADX"}}
+		case SwarmRoleDynamic:
+			specs = []AgentToolSpec{{Name: "frida_run_hook", Description: "Run Frida hook"}}
+		case SwarmRoleAlgo:
+			specs = []AgentToolSpec{{Name: "verify_parity", Description: "Verify signature parity"}}
+		case SwarmRoleDeploy:
+			specs = []AgentToolSpec{{Name: "export_deployment", Description: "Export gateway bundle"}}
+		}
+		return specs, func(ctx context.Context, call AgentToolCall) (string, error) {
+			toolMu.Lock()
+			toolCallsByRole[role] = append(toolCallsByRole[role], call.Tool)
+			toolMu.Unlock()
+			return fmt.Sprintf("tool %s executed ok for %s", call.Tool, role), nil
+		}
+	}
+
+	var bbEventCount atomic.Int32
+	var toolStartCount atomic.Int32
+	var toolDoneCount atomic.Int32
+
+	sess, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:           "case-staged",
+		CaseName:         "Staged Pipeline Case",
+		Goal:             "Full Static -> Dynamic -> Algo Parity -> Deployable Gateway",
+		ExecutionMode:    SwarmExecStaged,
+		MaxConcurrency:   4,
+		MaxStepsPerAgent: 6,
+		TargetAPK:        "/tmp/demo.apk",
+		PackageName:      "com.demo.app",
+		TargetSO:         "libsign.so",
+	}, toolProvider, func(ev SwarmEvent) {
+		switch ev.Phase {
+		case SwarmEventBlackboardAdded:
+			bbEventCount.Add(1)
+		case SwarmEventAgentToolStart:
+			toolStartCount.Add(1)
+		case SwarmEventAgentToolDone:
+			toolDoneCount.Add(1)
+		}
+	})
+	if err != nil {
+		t.Fatalf("RunSwarm staged failed: %v", err)
+	}
+
+	if wave1Peak.Load() < 2 {
+		t.Fatalf("Wave 1 expected static+dynamic concurrency >= 2, got %d", wave1Peak.Load())
+	}
+	if !wave2StartedAfterWave1 {
+		t.Fatal("Wave 2 (algo-restorer) started before Wave 1 completed")
+	}
+	if !wave3StartedAfterWave2 {
+		t.Fatal("Wave 3 (service-deployer) started before Wave 2 completed")
+	}
+
+	// Verify Wave 2 prompt received exact Wave 1 Blackboard entries!
+	for _, want := range []string{
+		"libsign.so!JNI_OnLoad @ 0x401200",
+		"POST https://api.demo.test/v2/sign",
+		"X-Sign=deadbeef1234",
+		"Static salt constant salt_991 found in .rodata",
+	} {
+		if !strings.Contains(algoSawPrompt, want) {
+			t.Errorf("algo-restorer prompt missing Wave 1 Blackboard entry %q\nprompt:\n%s", want, algoSawPrompt)
+		}
+	}
+
+	// Verify Wave 3 prompt received BOTH Wave 1 AND Wave 2 Blackboard entries!
+	for _, want := range []string{
+		"libsign.so!JNI_OnLoad @ 0x401200",
+		"X-Sign=deadbeef1234",
+		"EXACT_MATCH SHA-256(ts+body+salt_991) == deadbeef1234",
+	} {
+		if !strings.Contains(deploySawPrompt, want) {
+			t.Errorf("service-deployer prompt missing prior Blackboard entry %q\nprompt:\n%s", want, deploySawPrompt)
+		}
+	}
+
+	if sess.Status != SwarmStatusCompleted {
+		t.Fatalf("sess.Status = %q, want %q", sess.Status, SwarmStatusCompleted)
+	}
+	if len(sess.Lanes) != 4 {
+		t.Fatalf("len(sess.Lanes) = %d, want 4", len(sess.Lanes))
+	}
+	if bbEventCount.Load() < 5 {
+		t.Fatalf("expected >= 5 SwarmEventBlackboardAdded events, got %d", bbEventCount.Load())
+	}
+	if toolStartCount.Load() != 4 || toolDoneCount.Load() != 4 {
+		t.Fatalf("expected 4 tool_start and 4 tool_done events, got %d / %d", toolStartCount.Load(), toolDoneCount.Load())
+	}
+	if sess.Synthesis == nil || !sess.Synthesis.DeploymentReady || sess.Synthesis.OverallVerdict != HarnessVerdictConfirmed {
+		t.Fatalf("unexpected synthesis: %+v", sess.Synthesis)
+	}
+	if len(sess.Synthesis.DeploymentPaths) < 2 {
+		t.Fatalf("expected >= 2 DeploymentPaths, got %v", sess.Synthesis.DeploymentPaths)
+	}
+
+	// Verify atomic 0600 file and 0700 directory permissions on Unix.
+	sessPath := filepath.Join(capDir, "ai-swarm", "case-staged.json")
+	info, err := os.Stat(sessPath)
+	if err != nil {
+		t.Fatalf("expected persisted session file at %s: %v", sessPath, err)
+	}
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Errorf("session file perm = %o, want 0600", perm)
+		}
+		dirInfo, err := os.Stat(filepath.Join(capDir, "ai-swarm"))
+		if err != nil {
+			t.Fatalf("stat ai-swarm dir: %v", err)
+		}
+		if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+			t.Errorf("ai-swarm dir perm = %o, want 0700", perm)
+		}
+	}
+}
+
+func TestSwarmPersistenceReloadResumeFollowUpUnlimitedAndUsage(t *testing.T) {
+	var mu sync.Mutex
+	staticCalls := 0
+	algoCalls := 0
+	followUpSeen := false
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sysPrompt, userPrompt, err := decodeOpenAIRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		role := detectSwarmPromptRole(sysPrompt)
+		if role == "synthesis" {
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"executive_summary": "Synthesized across resumed and follow-up turns.",
+				"overall_verdict":   "confirmed",
+			}), "", 40, 20)
+			return
+		}
+
+		if strings.Contains(userPrompt, "Verify salt rotation edge case") {
+			mu.Lock()
+			followUpSeen = true
+			mu.Unlock()
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Checked follow-up instruction",
+				"plan":         "Finish follow-up",
+				"action":       "finish",
+				"summary":      "Confirmed salt rotation is epoch-aligned.",
+				"key_findings": []string{"Salt rotates every 3600s"},
+				"verdict":      "confirmed",
+				"confidence":   0.96,
+			}), "", 75, 35)
+			return
+		}
+
+		switch role {
+		case SwarmRoleStatic:
+			mu.Lock()
+			staticCalls++
+			mu.Unlock()
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Found symbol immediately",
+				"plan":         "Finish static",
+				"action":       "finish",
+				"summary":      "Static symbol sub_401000 located.",
+				"key_findings": []string{"sub_401000 is the signing routine"},
+				"verdict":      "confirmed",
+				"confidence":   0.9,
+			}), "", 50, 25)
+
+		case SwarmRoleAlgo:
+			mu.Lock()
+			algoCalls++
+			n := algoCalls
+			mu.Unlock()
+
+			// Step 1 (Run 1, cap=1 -> pauses after step 1);
+			// Steps 2, 3, 4 (Run 2, unlimited -1 -> runs multiple tool steps then finishes on step 5).
+			if n <= 4 {
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought": fmt.Sprintf("Algo iteration %d", n),
+					"plan":    fmt.Sprintf("Probe crypto #%d", n),
+					"action":  "tool",
+					"tool":    "crypto_analyze",
+					"args":    map[string]any{"iter": n},
+				}), "", 60, 30)
+				return
+			}
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Parity matched after 4 tool iterations",
+				"plan":         "Finish algo",
+				"action":       "finish",
+				"summary":      "Algorithm restored and parity verified.",
+				"key_findings": []string{"Algo parity confirmed on iteration 5"},
+				"verdict":      "confirmed",
+				"confidence":   0.97,
+			}), "", 65, 30)
+		}
+	})
+
+	runner, store, usage, baseURL, capDir := setupSwarmTestEnv(t, handler)
+	addSwarmTestProfile(t, store, "p1", "Default", baseURL, "deepseek-v4-flash", "sk-key", true)
+
+	toolProvider := func(role string) ([]AgentToolSpec, AgentToolHandler) {
+		return []AgentToolSpec{{Name: "crypto_analyze", Description: "Analyze crypto"}}, func(ctx context.Context, call AgentToolCall) (string, error) {
+			return fmt.Sprintf("crypto ok args=%v", call.Args), nil
+		}
+	}
+
+	// Path-traversal guard check.
+	if _, err := runner.GetSession("../escape"); err == nil {
+		t.Fatal("expected path traversal caseID to be rejected")
+	}
+
+	// Run 1: MaxStepsPerAgent = 1 -> static finishes in 1 step, algo runs 1 tool step and pauses.
+	var sawPausedEvent bool
+	sess1, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:           "case-resume",
+		Goal:             "Restore signer algorithm",
+		ExecutionMode:    SwarmExecStaged,
+		MaxStepsPerAgent: 1,
+		Roles:            []string{SwarmRoleStatic, SwarmRoleAlgo},
+	}, toolProvider, func(ev SwarmEvent) {
+		if ev.Phase == SwarmEventPaused {
+			sawPausedEvent = true
+		}
+	})
+	if err != nil {
+		t.Fatalf("Run 1 failed: %v", err)
+	}
+	if sess1.Status != SwarmStatusPaused || !sawPausedEvent {
+		t.Fatalf("Run 1 status = %q (sawPaused=%v), want paused", sess1.Status, sawPausedEvent)
+	}
+	if sess1.Lanes[0].Status != SwarmLaneStatusCompleted {
+		t.Fatalf("Run 1 static lane status = %q, want completed", sess1.Lanes[0].Status)
+	}
+	if sess1.Lanes[1].Status != SwarmLaneStatusPaused || len(sess1.Lanes[1].Steps) != 1 {
+		t.Fatalf("Run 1 algo lane = (status=%q, steps=%d), want (paused, 1)", sess1.Lanes[1].Status, len(sess1.Lanes[1].Steps))
+	}
+
+	// Reload from disk with a brand-new SwarmRunner instance and verify Cached: true.
+	reloadedRunner := NewSwarmRunner(capDir, store, runner.client)
+	reloadedRunner.SetUsageStore(usage)
+
+	loaded, err := reloadedRunner.GetSession("case-resume")
+	if err != nil {
+		t.Fatalf("GetSession reload failed: %v", err)
+	}
+	if loaded.ID != sess1.ID || len(loaded.Lanes) != 2 {
+		t.Fatalf("reloaded session mismatch: %+v", loaded)
+	}
+	if !loaded.Lanes[0].Steps[0].Cached || !loaded.Lanes[1].Steps[0].Cached {
+		t.Fatalf("expected reloaded steps to have Cached=true")
+	}
+	list, err := reloadedRunner.ListSessions()
+	if err != nil || len(list) != 1 || list[0].CaseID != "case-resume" {
+		t.Fatalf("ListSessions = (%d, %v), want 1 session for case-resume", len(list), err)
+	}
+
+	// Run 2: Resume with AgentMaxStepsUnlimited (-1). Static should NOT re-run; algo runs steps 2..5 and finishes!
+	sess2, err := reloadedRunner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:           "case-resume",
+		Resume:           true,
+		MaxStepsPerAgent: AgentMaxStepsUnlimited,
+	}, toolProvider, nil)
+	if err != nil {
+		t.Fatalf("Run 2 (Resume unlimited) failed: %v", err)
+	}
+	if sess2.Status != SwarmStatusCompleted {
+		t.Fatalf("Run 2 status = %q, want completed", sess2.Status)
+	}
+	if sess2.MaxStepsPerAgent != AgentMaxStepsUnlimited {
+		t.Fatalf("Run 2 MaxStepsPerAgent = %d, want %d", sess2.MaxStepsPerAgent, AgentMaxStepsUnlimited)
+	}
+	mu.Lock()
+	scAfterResume := staticCalls
+	acAfterResume := algoCalls
+	mu.Unlock()
+	if scAfterResume != 1 {
+		t.Errorf("completed static lane should not re-run on pure Resume: staticCalls = %d, want 1", scAfterResume)
+	}
+	if acAfterResume != 5 {
+		t.Errorf("algo lane should execute 4 additional steps in unlimited mode: algoCalls = %d, want 5", acAfterResume)
+	}
+	if len(sess2.Lanes[1].Steps) != 5 {
+		t.Fatalf("algo lane steps len = %d, want 5", len(sess2.Lanes[1].Steps))
+	}
+	if !sess2.Lanes[1].Steps[0].Cached || sess2.Lanes[1].Steps[1].Cached {
+		t.Errorf("expected step[0].Cached=true and step[1].Cached=false, got (%v, %v)",
+			sess2.Lanes[1].Steps[0].Cached, sess2.Lanes[1].Steps[1].Cached)
+	}
+
+	// Run 3: Follow-up instruction continues from cached session and appends steps.
+	sess3, err := reloadedRunner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:   "case-resume",
+		FollowUp: "Verify salt rotation edge case",
+		Roles:    []string{SwarmRoleAlgo},
+	}, toolProvider, nil)
+	if err != nil {
+		t.Fatalf("Run 3 (FollowUp) failed: %v", err)
+	}
+	mu.Lock()
+	sawFU := followUpSeen
+	mu.Unlock()
+	if !sawFU {
+		t.Fatal("expected follow-up instruction to be delivered in specialist prompt")
+	}
+	if sess3.Status != SwarmStatusCompleted {
+		t.Fatalf("Run 3 status = %q, want completed", sess3.Status)
+	}
+	if len(sess3.Lanes) != 1 || len(sess3.Lanes[0].Steps) != 6 {
+		t.Fatalf("Run 3 algo steps = %d, want 6 (5 prior cached + 1 follow-up)", len(sess3.Lanes[0].Steps))
+	}
+	if !sess3.Lanes[0].Steps[4].Cached || sess3.Lanes[0].Steps[5].Cached {
+		t.Errorf("expected prior step cached and new follow-up step uncached")
+	}
+
+	// Verify UsageStore recorded all calls across Run 1 + Run 2 + Run 3.
+	uSum := usage.Summary("case-resume", 50)
+	if uSum.TotalCalls < 9 {
+		t.Fatalf("expected >= 9 UsageStore calls across 3 runs, got %d", uSum.TotalCalls)
+	}
+	if uSum.TotalTokens <= 0 {
+		t.Fatalf("expected positive TotalTokens in UsageStore, got %d", uSum.TotalTokens)
+	}
+
+	// ClearSession deletes persisted file and resets GetSession to idle.
+	if err := reloadedRunner.ClearSession("case-resume"); err != nil {
+		t.Fatalf("ClearSession failed: %v", err)
+	}
+	idle, err := reloadedRunner.GetSession("case-resume")
+	if err != nil {
+		t.Fatalf("GetSession after ClearSession failed: %v", err)
+	}
+	if idle.Status != SwarmStatusIdle || len(idle.Lanes) != 0 || len(idle.Blackboard) != 0 {
+		t.Fatalf("expected clean idle session after ClearSession, got %+v", idle)
+	}
+}
+
+func TestSwarmCancelAndCancelAll(t *testing.T) {
+	cleanupCh := make(chan struct{})
+	t.Cleanup(func() { close(cleanupCh) })
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-cleanupCh:
+			return
+		case <-time.After(10 * time.Second):
+			writeOpenAIMockResp(w, `{"action":"finish","summary":"late"}`, "", 10, 5)
+		}
+	})
+
+	runner, store, _, baseURL, _ := setupSwarmTestEnv(t, handler)
+	addSwarmTestProfile(t, store, "p1", "Slow", baseURL, "glm-5.3", "sk-secret", true)
+
+	// 1. CancelSwarm(caseID) cancels a running swarm cleanly.
+	thinkingHit := make(chan struct{})
+	var thinkingOnce sync.Once
+	var cancelledEvent atomic.Bool
+
+	doneCh := make(chan *SwarmSession, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		sess, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+			CaseID:        "case-cancel-1",
+			Goal:          "Long running analysis",
+			ExecutionMode: SwarmExecConcurrent,
+			Roles:         []string{SwarmRoleStatic, SwarmRoleDynamic},
+		}, nil, func(ev SwarmEvent) {
+			if ev.Phase == SwarmEventAgentThinking {
+				thinkingOnce.Do(func() { close(thinkingHit) })
+			}
+			if ev.Phase == SwarmEventCancelled {
+				cancelledEvent.Store(true)
+			}
+		})
+		doneCh <- sess
+		errCh <- err
+	}()
+
+	select {
+	case <-thinkingHit:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SwarmEventAgentThinking before cancel")
+	}
+
+	if !runner.CancelSwarm("case-cancel-1") {
+		t.Fatal("CancelSwarm returned false for active case")
+	}
+
+	var sess *SwarmSession
+	select {
+	case sess = <-doneCh:
+		if err := <-errCh; err != nil {
+			t.Fatalf("RunSwarm returned unexpected error on cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for cancelled RunSwarm to return")
+	}
+
+	if sess.Status != SwarmStatusCancelled {
+		t.Fatalf("cancelled session status = %q, want %q", sess.Status, SwarmStatusCancelled)
+	}
+	if !cancelledEvent.Load() {
+		t.Fatal("expected SwarmEventCancelled to be emitted")
+	}
+	if runner.CancelSwarm("case-cancel-1") {
+		t.Fatal("CancelSwarm should return false after run has ended")
+	}
+
+	// 2. CancelAll() stops multiple concurrent cases.
+	var readyCount atomic.Int32
+	allReady := make(chan struct{})
+	var allReadyOnce sync.Once
+	var wg sync.WaitGroup
+	var statuses [2]string
+	for idx, cid := range []string{"case-cancel-a", "case-cancel-b"} {
+		wg.Add(1)
+		go func(i int, caseID string) {
+			defer wg.Done()
+			var once sync.Once
+			s, _ := runner.RunSwarm(context.Background(), SwarmRunRequest{
+				CaseID: caseID,
+				Goal:   "Run until CancelAll",
+				Roles:  []string{SwarmRoleStatic},
+			}, nil, func(ev SwarmEvent) {
+				if ev.Phase == SwarmEventAgentThinking {
+					once.Do(func() {
+						if readyCount.Add(1) >= 2 {
+							allReadyOnce.Do(func() { close(allReady) })
+						}
+					})
+				}
+			})
+			if s != nil {
+				statuses[i] = s.Status
+			}
+		}(idx, cid)
+	}
+
+	select {
+	case <-allReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for both cases to start before CancelAll")
+	}
+	runner.CancelAll()
+	wg.Wait()
+
+	for i, st := range statuses {
+		if st != SwarmStatusCancelled {
+			t.Errorf("case %d status after CancelAll = %q, want %q", i, st, SwarmStatusCancelled)
+		}
+	}
+}
+
+func TestSwarmSynthesisFallbackAndSecretRedaction(t *testing.T) {
+	const rawAPIKey = "sk-super-secret-swarm-token-1234567890"
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sysPrompt, _, err := decodeOpenAIRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		role := detectSwarmPromptRole(sysPrompt)
+		if role == "synthesis" {
+			// Force LLM synthesis failure so deterministic fallback runs.
+			http.Error(w, `{"error":{"message":"upstream timeout with `+rawAPIKey+`"}}`, http.StatusBadGateway)
+			return
+		}
+		writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+			"thought":      "Found deploy artifact with leaked key " + rawAPIKey,
+			"plan":         "Publish deploy path",
+			"action":       "finish",
+			"summary":      "Exported gateway bundle safely (raw key " + rawAPIKey + ")",
+			"key_findings": []string{"Gateway route /gw/payments ready"},
+			"verdict":      "confirmed",
+			"confidence":   0.91,
+			"blackboard": []map[string]any{
+				{
+					"kind":     "endpoint",
+					"title":    "Payment API",
+					"value":    "POST https://pay.example.test/v1/order",
+					"evidence": "captured",
+				},
+				{
+					"kind":     "deploy",
+					"title":    "Docker Compose",
+					"value":    "/tmp/deployments/case-fallback/docker-compose.yml",
+					"evidence": "key=" + rawAPIKey,
+				},
+			},
+		}), "", 80, 40)
+	})
+
+	runner, store, _, baseURL, capDir := setupSwarmTestEnv(t, handler)
+	addSwarmTestProfile(t, store, "p-secret", "Secret Profile", baseURL, "glm-5.3", rawAPIKey, true)
+
+	sess, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID: "case-fallback",
+		Goal:   "Verify deterministic synthesis fallback and redaction",
+		Roles:  []string{SwarmRoleDeploy},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("RunSwarm failed: %v", err)
+	}
+
+	if sess.Synthesis == nil {
+		t.Fatal("expected deterministic fallback synthesis, got nil")
+	}
+	if sess.Synthesis.SynthesisModel != "deterministic-fallback" {
+		t.Errorf("SynthesisModel = %q, want deterministic-fallback", sess.Synthesis.SynthesisModel)
+	}
+	if !sess.Synthesis.DeploymentReady {
+		t.Errorf("expected DeploymentReady=true from Blackboard deploy entry")
+	}
+	if len(sess.Synthesis.DeploymentPaths) == 0 || sess.Synthesis.DeploymentPaths[0] != "/tmp/deployments/case-fallback/docker-compose.yml" {
+		t.Errorf("unexpected DeploymentPaths: %v", sess.Synthesis.DeploymentPaths)
+	}
+	if len(sess.Synthesis.VerifiedEndpoints) == 0 {
+		t.Errorf("expected VerifiedEndpoints populated from Blackboard")
+	}
+
+	// Ensure raw API key never appears in persisted JSON on disk!
+	rawDisk, err := os.ReadFile(filepath.Join(capDir, "ai-swarm", "case-fallback.json"))
+	if err != nil {
+		t.Fatalf("read persisted file: %v", err)
+	}
+	if strings.Contains(string(rawDisk), rawAPIKey) {
+		t.Fatal("persisted swarm session JSON leaked raw API key!")
+	}
+	if !json.Valid(rawDisk) {
+		t.Fatal("persisted swarm session is not valid JSON")
+	}
+}

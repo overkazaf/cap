@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,7 +21,52 @@ const (
 	maxResponseBodyBytes = 4 * 1024 * 1024
 	maxErrorExcerptBytes = 512
 	anthropicAPIVersion  = "2023-06-01"
+
+	// DefaultResilientAgentTimeoutSec is the per-request timeout floor applied
+	// for deep reasoning and long-running reverse-engineering agent calls.
+	DefaultResilientAgentTimeoutSec = 180
+
+	defaultRetryMaxRetries = 4
+	maxRetryMaxRetries     = 8
+	defaultRetryBaseDelay  = 1500 * time.Millisecond
+	defaultRetryMaxDelay   = 25 * time.Second
+	minMaxTokensStepDown   = 4096
 )
+
+var maxTokensStepDownLadder = []int{32768, 16384, 8192, 4096}
+
+// RetryPolicy configures automatic retry, exponential backoff, Retry-After
+// handling, timeout floor, and HTTP 400 max_tokens step-down for
+// Client.CompleteResilient.
+type RetryPolicy struct {
+	MaxRetries    int
+	NoRetry       bool
+	BaseDelay     time.Duration
+	MaxDelay      time.Duration
+	MinTimeoutSec int
+	OnRetry       func(attempt int, statusCode int, reason string, wait time.Duration)
+}
+
+type providerHTTPError struct {
+	Provider   string
+	StatusCode int
+	Message    string        // already redacted via RedactLiteralSecrets
+	RetryAfter time.Duration // parsed Retry-After duration (> 0 when present)
+}
+
+func (e *providerHTTPError) Error() string {
+	return fmt.Sprintf("%s HTTP %d: %s", e.Provider, e.StatusCode, e.Message)
+}
+
+type providerTransportError struct {
+	Message   string // already redacted via RedactLiteralSecrets
+	Transient bool
+	Timeout   bool
+}
+
+func (e *providerTransportError) Error() string {
+	return e.Message
+}
 
 var thinkTagBlockRe = regexp.MustCompile(`(?is)<think\b[^>]*>(.*?)</think>`)
 
@@ -34,7 +82,8 @@ type CompletionResponse struct {
 // using pure Go net/http with strict URL validation, bounded reads, and secret
 // redaction on all returned error messages.
 type Client struct {
-	httpClient *http.Client
+	httpClient             *http.Client
+	attemptTimeoutOverride time.Duration // internal test hook; 0 uses profile.TimeoutSec
 }
 
 // NewClient constructs a hardened pure-Go HTTP client for AI providers.
@@ -89,18 +138,332 @@ func (c *Client) Complete(ctx context.Context, profile ProviderConfig, systemPro
 	}
 	p := normalizeProfileDefaults(profile)
 	secrets := collectProfileSecrets(p)
+	baseURL, err := validateProfileForRequest(p, secrets)
+	if err != nil {
+		return nil, err
+	}
+	return c.completeOnce(ctx, p, baseURL, systemPrompt, userPrompt, secrets)
+}
+
+// CompleteResilient executes a chat completion request with automatic retries
+// on transient HTTP and network failures, Retry-After / jittered exponential
+// backoff, optional per-request timeout floor, and automatic HTTP 400
+// max_tokens step-down.
+func (c *Client) CompleteResilient(ctx context.Context, profile ProviderConfig, systemPrompt, userPrompt string, policy RetryPolicy) (*CompletionResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	p := normalizeProfileDefaults(profile)
+	pol := normalizeRetryPolicy(policy)
+	if pol.MinTimeoutSec > 0 && p.TimeoutSec < pol.MinTimeoutSec {
+		p.TimeoutSec = pol.MinTimeoutSec
+		if p.TimeoutSec > MaxTimeoutSec {
+			p.TimeoutSec = MaxTimeoutSec
+		}
+	}
+	secrets := collectProfileSecrets(p)
+	baseURL, err := validateProfileForRequest(p, secrets)
+	if err != nil {
+		return nil, err
+	}
+
+	transientRetries := 0
+	retryAttempt := 0
+	for {
+		if ctx.Err() != nil {
+			return nil, sanitizeProviderError(ctx.Err(), secrets...)
+		}
+
+		resp, err := c.completeOnce(ctx, p, baseURL, systemPrompt, userPrompt, secrets)
+		if err == nil {
+			return resp, nil
+		}
+
+		// Never retry if the caller's parent context has been canceled or expired.
+		if ctx.Err() != nil {
+			return nil, sanitizeProviderError(err, secrets...)
+		}
+		if pol.NoRetry {
+			return nil, err
+		}
+
+		// Automatic HTTP 400 max_tokens step-down (32768 -> 16384 -> 8192 -> 4096).
+		var httpErr *providerHTTPError
+		if errors.As(err, &httpErr) && isHTTPMaxTokensLimitError(httpErr) {
+			if nextTokens, ok := nextMaxTokensStepDown(p.MaxTokens); ok {
+				prevTokens := p.MaxTokens
+				p.MaxTokens = nextTokens
+				retryAttempt++
+				if pol.OnRetry != nil {
+					reason := RedactLiteralSecrets(
+						fmt.Sprintf("HTTP 400 max_tokens limit (stepping down %d -> %d): %s", prevTokens, nextTokens, httpErr.Message),
+						secrets...,
+					)
+					pol.OnRetry(retryAttempt, httpErr.StatusCode, reason, 0)
+				}
+				continue
+			}
+		}
+
+		transient, statusCode := IsTransientAIError(err)
+		if !transient || transientRetries >= pol.MaxRetries {
+			return nil, err
+		}
+
+		transientRetries++
+		retryAttempt++
+
+		var wait time.Duration
+		if httpErr != nil && httpErr.RetryAfter > 0 {
+			wait = min(httpErr.RetryAfter, pol.MaxDelay)
+		} else {
+			wait = computeBackoffWithJitter(pol.BaseDelay, pol.MaxDelay, transientRetries)
+		}
+
+		if pol.OnRetry != nil {
+			reason := RedactLiteralSecrets(err.Error(), secrets...)
+			pol.OnRetry(retryAttempt, statusCode, reason, wait)
+		}
+
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, sanitizeProviderError(ctx.Err(), secrets...)
+			}
+		}
+	}
+}
+
+// IsTransientAIError reports whether err represents a transient AI provider
+// HTTP status or transport failure that is safe to retry, along with the HTTP
+// status code (or 0 for transport/non-HTTP errors).
+func IsTransientAIError(err error) (transient bool, statusCode int) {
+	if err == nil {
+		return false, 0
+	}
+	if errors.Is(err, context.Canceled) {
+		return false, 0
+	}
+	var httpErr *providerHTTPError
+	if errors.As(err, &httpErr) {
+		return isTransientHTTPStatus(httpErr.StatusCode), httpErr.StatusCode
+	}
+	var trErr *providerTransportError
+	if errors.As(err, &trErr) {
+		return trErr.Transient, 0
+	}
+	if isTransientTransportErr(err, nil) {
+		return true, 0
+	}
+	return false, 0
+}
+
+func (c *Client) attemptTimeout(p ProviderConfig) time.Duration {
+	if c != nil && c.attemptTimeoutOverride > 0 {
+		return c.attemptTimeoutOverride
+	}
+	return time.Duration(p.TimeoutSec) * time.Second
+}
+
+func validateProfileForRequest(p ProviderConfig, secrets []string) (*url.URL, error) {
 	if !IsValidProvider(p.Provider) {
-		return nil, fmt.Errorf("unsupported AI provider %q", p.Provider)
+		return nil, sanitizeProviderError(fmt.Errorf("unsupported AI provider %q", p.Provider), secrets...)
 	}
 	if p.Model == "" {
 		return nil, errors.New("AI profile model is required")
 	}
 	baseURL, err := ValidateBaseURL(p.BaseURL)
 	if err != nil {
-		return nil, fmt.Errorf("invalid AI profile base_url: %w", err)
+		return nil, sanitizeProviderError(fmt.Errorf("invalid AI profile base_url: %w", err), secrets...)
 	}
+	return baseURL, nil
+}
 
-	timeout := time.Duration(p.TimeoutSec) * time.Second
+func normalizeRetryPolicy(policy RetryPolicy) RetryPolicy {
+	if policy.NoRetry {
+		policy.MaxRetries = 0
+	} else {
+		if policy.MaxRetries <= 0 {
+			policy.MaxRetries = defaultRetryMaxRetries
+		}
+		if policy.MaxRetries > maxRetryMaxRetries {
+			policy.MaxRetries = maxRetryMaxRetries
+		}
+	}
+	if policy.BaseDelay <= 0 {
+		policy.BaseDelay = defaultRetryBaseDelay
+	}
+	if policy.MaxDelay <= 0 {
+		policy.MaxDelay = defaultRetryMaxDelay
+	}
+	if policy.BaseDelay > policy.MaxDelay {
+		policy.BaseDelay = policy.MaxDelay
+	}
+	if policy.MinTimeoutSec > MaxTimeoutSec {
+		policy.MinTimeoutSec = MaxTimeoutSec
+	}
+	return policy
+}
+
+func isTransientHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusRequestTimeout, // 408
+		http.StatusTooManyRequests,     // 429
+		http.StatusInternalServerError, // 500
+		http.StatusBadGateway,          // 502
+		http.StatusServiceUnavailable,  // 503
+		http.StatusGatewayTimeout,      // 504
+		520, 522, 524:                  // Cloudflare / edge gateway transient statuses
+		return true
+	default:
+		return false
+	}
+}
+
+func isTransientTransportErr(err error, reqCtxErr error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtxErr, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		if netErr.Timeout() {
+			return true
+		}
+		if temp, ok := any(netErr).(interface{ Temporary() bool }); ok && temp.Temporary() {
+			return true
+		}
+	}
+	low := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"connection reset",
+		"broken pipe",
+		"tls handshake timeout",
+		"server closed idle connection",
+		"unexpected eof",
+		"i/o timeout",
+		"context deadline exceeded",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	if strings.HasSuffix(low, ": eof") || low == "eof" {
+		return true
+	}
+	return false
+}
+
+func isHTTPMaxTokensLimitError(httpErr *providerHTTPError) bool {
+	if httpErr == nil || httpErr.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	low := strings.ToLower(httpErr.Message)
+	for _, exact := range []string{
+		"max_tokens",
+		"max_completion_tokens",
+		"maxoutputtokens",
+		"max_output_tokens",
+		"num_predict",
+	} {
+		if strings.Contains(low, exact) {
+			return true
+		}
+	}
+	if strings.Contains(low, "token") {
+		for _, kw := range []string{
+			"limit",
+			"exceed",
+			"maximum",
+			"too large",
+			"too high",
+			"range",
+			"at most",
+			"less than",
+			"must be <=",
+		} {
+			if strings.Contains(low, kw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func nextMaxTokensStepDown(current int) (int, bool) {
+	if current <= minMaxTokensStepDown {
+		return current, false
+	}
+	for _, rung := range maxTokensStepDownLadder {
+		if rung < current {
+			return rung, true
+		}
+	}
+	return minMaxTokensStepDown, true
+}
+
+func parseRetryAfter(header string, now time.Time) time.Duration {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs > 0 {
+			return time.Duration(secs) * time.Second
+		}
+		return 0
+	}
+	if ts, err := http.ParseTime(trimmed); err == nil {
+		if d := ts.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func computeBackoffWithJitter(base, maxDelay time.Duration, attempt int) time.Duration {
+	if base <= 0 {
+		base = defaultRetryBaseDelay
+	}
+	if maxDelay <= 0 {
+		maxDelay = defaultRetryMaxDelay
+	}
+	delay := base
+	for i := 1; i < attempt; i++ {
+		if delay >= maxDelay/2 {
+			delay = maxDelay
+			break
+		}
+		delay *= 2
+	}
+	if delay > maxDelay {
+		delay = maxDelay
+	}
+	// Apply +/-20% jitter in [0.8, 1.2).
+	factor := 0.8 + rand.Float64()*0.4
+	jittered := time.Duration(float64(delay) * factor)
+	if jittered > maxDelay {
+		jittered = maxDelay
+	}
+	if jittered < 0 {
+		jittered = 0
+	}
+	return jittered
+}
+
+func (c *Client) completeOnce(ctx context.Context, p ProviderConfig, baseURL *url.URL, systemPrompt, userPrompt string, secrets []string) (*CompletionResponse, error) {
+	timeout := c.attemptTimeout(p)
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -108,6 +471,7 @@ func (c *Client) Complete(ctx context.Context, profile ProviderConfig, systemPro
 		endpoint string
 		payload  []byte
 		headers  = make(map[string]string)
+		err      error
 	)
 
 	switch p.Provider {
@@ -224,13 +588,25 @@ func (c *Client) Complete(ctx context.Context, profile ProviderConfig, systemPro
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, sanitizeProviderError(fmt.Errorf("%s request failed: %w", p.Provider, err), secrets...)
+		transient := ctx.Err() == nil && isTransientTransportErr(err, reqCtx.Err())
+		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded)
+		return nil, &providerTransportError{
+			Message:   RedactLiteralSecrets(fmt.Sprintf("%s request failed: %v", p.Provider, err), secrets...),
+			Transient: transient,
+			Timeout:   timedOut,
+		}
 	}
 	defer resp.Body.Close()
 
 	respBody, err := readBoundedBody(resp.Body, maxResponseBodyBytes)
 	if err != nil {
-		return nil, sanitizeProviderError(fmt.Errorf("read %s response: %w", p.Provider, err), secrets...)
+		transient := ctx.Err() == nil && isTransientTransportErr(err, reqCtx.Err())
+		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded)
+		return nil, &providerTransportError{
+			Message:   RedactLiteralSecrets(fmt.Sprintf("read %s response: %v", p.Provider, err), secrets...),
+			Transient: transient,
+			Timeout:   timedOut,
+		}
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -241,10 +617,13 @@ func (c *Client) Complete(ctx context.Context, profile ProviderConfig, systemPro
 		if len(msg) > maxErrorExcerptBytes {
 			msg = truncatePrefixUTF8(msg, maxErrorExcerptBytes) + "..."
 		}
-		return nil, sanitizeProviderError(
-			fmt.Errorf("%s HTTP %d: %s", p.Provider, resp.StatusCode, msg),
-			secrets...,
-		)
+		redactedMsg := RedactLiteralSecrets(msg, secrets...)
+		return nil, &providerHTTPError{
+			Provider:   p.Provider,
+			StatusCode: resp.StatusCode,
+			Message:    redactedMsg,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+		}
 	}
 
 	parsed, err := parseProviderResponse(p.Provider, respBody)

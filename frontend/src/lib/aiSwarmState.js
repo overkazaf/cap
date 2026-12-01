@@ -55,12 +55,21 @@ export const SWARM_ROLES = [
 ]
 
 export const SWARM_ROLE_IDS = SWARM_ROLES.map((r) => r.id)
+export const SWARM_MILESTONES = [
+  'static_mapped',
+  'dynamic_captured',
+  'algo_reproduced',
+  'parity_verified',
+  'service_deployed',
+]
 export const SWARM_STEP_OPTIONS = [12, 30, 60, 100, 200]
 export const SWARM_STEPS_UNLIMITED = -1
+export const SWARM_ROUNDS_UNLIMITED = -1
 export const SWARM_CONCURRENCY_OPTIONS = [2, 3, 4]
 export const SWARM_EXEC_MODES = ['staged', 'concurrent']
 
 const ROLE_META_MAP = new Map(SWARM_ROLES.map((r) => [r.id, r]))
+const MILESTONE_KEY_SET = new Set(SWARM_MILESTONES)
 const ACTIVE_SESSION_STATUSES = new Set(['running', 'synthesizing'])
 const ACTIVE_EVENT_PHASES = new Set([
   'started',
@@ -71,6 +80,11 @@ const ACTIVE_EVENT_PHASES = new Set([
   'blackboard_added',
   'agent_done',
   'synthesizing',
+  'round_started',
+  'compacted',
+  'retrying',
+  'milestone_updated',
+  'steering_injected',
 ])
 const TERMINAL_EVENT_PHASES = new Set(['completed', 'paused', 'cancelled', 'error'])
 
@@ -138,6 +152,67 @@ export function formatSwarmLiveMessage(ev, tr = translate) {
     : Array.isArray(ev?.session?.lanes)
       ? ev.session.lanes.length
       : 0
+  const roundNum =
+    typeof ev === 'object' &&
+    Number.isFinite(Number(ev.round ?? ev.current_round ?? ev.session?.current_round)) &&
+    Number(ev.round ?? ev.current_round ?? ev.session?.current_round) > 0
+      ? Math.round(Number(ev.round ?? ev.current_round ?? ev.session?.current_round))
+      : 0
+  const compactionCount =
+    typeof ev === 'object' &&
+    Number.isFinite(Number(ev.compactionCount ?? ev.compaction_count ?? ev.count)) &&
+    Number(ev.compactionCount ?? ev.compaction_count ?? ev.count) > 0
+      ? Math.round(Number(ev.compactionCount ?? ev.compaction_count ?? ev.count))
+      : 0
+  const retryAttempt =
+    typeof ev === 'object' &&
+    Number.isFinite(Number(ev.retryAttempt ?? ev.retry_attempt ?? ev.attempt ?? ev.retry_count ?? ev.count)) &&
+    Number(ev.retryAttempt ?? ev.retry_attempt ?? ev.attempt ?? ev.retry_count ?? ev.count) > 0
+      ? Math.round(Number(ev.retryAttempt ?? ev.retry_attempt ?? ev.attempt ?? ev.retry_count ?? ev.count))
+      : 0
+  const milestoneKey =
+    typeof ev === 'object' ? String(ev.milestone ?? ev.milestone_key ?? '').trim().toLowerCase() : ''
+  const milestoneStatusRaw =
+    typeof ev === 'object' ? String(ev.milestoneStatus ?? ev.milestone_status ?? ev.status ?? '').trim() : ''
+  const steeringRole =
+    typeof ev === 'object' ? String(ev.steering?.role ?? ev.role ?? '').trim() : ''
+
+  if (phase === 'round_started') {
+    const roundMatch = rawMsg.match(/Round\s+#?(\d+)/i)
+    const r = roundNum || (roundMatch ? Number(roundMatch[1]) : 1)
+    return tr('aiSwarm.live.roundStarted', { round: Math.max(1, r) })
+  }
+
+  if (phase === 'compacted') {
+    const countMatch = rawMsg.match(/(?:#|x|×|第\s*)(\d+)/i)
+    const c = compactionCount || (countMatch ? Number(countMatch[1]) : 1)
+    return tr('aiSwarm.live.compacted', { count: Math.max(1, c) })
+  }
+
+  if (phase === 'retrying') {
+    const attemptMatch = rawMsg.match(/(?:retry|attempt|#|第\s*)\s*#?(\d+)/i)
+    const a = retryAttempt || (attemptMatch ? Number(attemptMatch[1]) : 1)
+    return tr('aiSwarm.live.retrying', { attempt: Math.max(1, a) })
+  }
+
+  if (phase === 'milestone_updated') {
+    if (milestoneKey && MILESTONE_KEY_SET.has(milestoneKey)) {
+      const normStatus = normalizeMilestoneStatus(milestoneStatusRaw)
+      return tr('aiSwarm.live.milestoneUpdated', {
+        stage: tr(`aiSwarm.milestones.${milestoneKey}`),
+        status: tr(`aiSwarm.milestoneStatus.${normStatus}`),
+      })
+    }
+    return tr('aiSwarm.live.milestonesSynced')
+  }
+
+  if (phase === 'steering_injected') {
+    if (steeringRole && ROLE_META_MAP.has(steeringRole)) {
+      const meta = getSwarmRoleMeta(steeringRole)
+      return tr('aiSwarm.live.steeringInjectedRole', { role: tr(meta.shortKey) })
+    }
+    return tr('aiSwarm.live.steeringInjected')
+  }
 
   if (phase === 'agent_tool_start') {
     const toolMatch = rawMsg.match(/^Running tool\s+(.+)$/i)
@@ -189,6 +264,21 @@ export function formatSwarmLiveMessage(ev, tr = translate) {
     const thinkMatch = rawMsg.match(/^Step\s+(\d+):\s*thinking/i)
     if (thinkMatch) return tr('aiSwarm.live.stepThinking', { step: thinkMatch[1] })
 
+    const roundFallback = rawMsg.match(/^Round\s+#?(\d+)\b/i)
+    if (roundFallback) return tr('aiSwarm.live.roundStarted', { round: Number(roundFallback[1]) || 1 })
+
+    const compactFallback = rawMsg.match(/^Context\s+(?:auto-)?compacted(?:\s*\(?#?(\d+)\)?)?/i)
+    if (compactFallback) {
+      return tr('aiSwarm.live.compacted', { count: Number(compactFallback[1]) || 1 })
+    }
+
+    const retryFallback = rawMsg.match(/^(?:Transient provider retry|Retrying|Provider retry)\s*#?(\d+)?/i)
+    if (retryFallback) {
+      return tr('aiSwarm.live.retrying', { attempt: Number(retryFallback[1]) || 1 })
+    }
+
+    if (/^Live steering injected\b/i.test(rawMsg)) return tr('aiSwarm.live.steeringInjected')
+    if (/^Milestones?\s+updated\b/i.test(rawMsg)) return tr('aiSwarm.live.milestonesSynced')
     if (/^Synthesizing\b/i.test(rawMsg)) return tr('aiSwarm.live.synthesizing')
     if (/^Swarm started\b/i.test(rawMsg)) return tr('aiSwarm.dock.liveFallback')
     if (/^Swarm cancelled/i.test(rawMsg)) return tr('aiSwarm.live.cancelled')
@@ -209,6 +299,110 @@ function resolveCaseId(explicitCaseId = '') {
 }
 
 // ==================== Normalizers ====================
+
+function toCleanStringList(arr) {
+  if (!Array.isArray(arr)) return []
+  return arr.map((s) => String(s || '').trim()).filter(Boolean)
+}
+
+function mergeUniqueStrings(base, extra, cap = 40) {
+  const out = []
+  const seen = new Set()
+  for (const item of [...toCleanStringList(base), ...toCleanStringList(extra)]) {
+    const key = item.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(item)
+    if (out.length >= cap) break
+  }
+  return out
+}
+
+export function normalizeMilestoneStatus(raw) {
+  const clean = String(raw || '').trim().toLowerCase()
+  if (clean === 'verified' || clean === 'done' || clean === 'completed' || clean === 'passed') {
+    return 'verified'
+  }
+  if (clean === 'running' || clean === 'active' || clean === 'in_progress') {
+    return 'running'
+  }
+  if (clean === 'gap' || clean === 'failed' || clean === 'blocked' || clean === 'missing') {
+    return 'gap'
+  }
+  return 'pending'
+}
+
+export function normalizeMilestones(raw) {
+  const result = {}
+  const src = raw && typeof raw === 'object' ? raw : {}
+  for (const key of SWARM_MILESTONES) {
+    result[key] = normalizeMilestoneStatus(src[key])
+  }
+  return result
+}
+
+export function normalizeWorkingMemory(raw, { allowNull = false } = {}) {
+  if (!raw || typeof raw !== 'object') {
+    if (allowNull) return null
+    return {
+      summary: '',
+      confirmed_facts: [],
+      rejected_hypotheses: [],
+      artifact_paths: [],
+      open_questions: [],
+      compacted_up_to_step: 0,
+      compaction_count: 0,
+    }
+  }
+  return {
+    summary: typeof raw.summary === 'string' ? raw.summary : '',
+    confirmed_facts: toCleanStringList(raw.confirmed_facts),
+    rejected_hypotheses: toCleanStringList(raw.rejected_hypotheses),
+    artifact_paths: toCleanStringList(raw.artifact_paths),
+    open_questions: toCleanStringList(raw.open_questions),
+    compacted_up_to_step:
+      Number.isFinite(Number(raw.compacted_up_to_step)) && Number(raw.compacted_up_to_step) >= 0
+        ? Math.round(Number(raw.compacted_up_to_step))
+        : 0,
+    compaction_count:
+      Number.isFinite(Number(raw.compaction_count)) && Number(raw.compaction_count) >= 0
+        ? Math.round(Number(raw.compaction_count))
+        : 0,
+  }
+}
+
+function mergeWorkingMemory(prev, incoming) {
+  const base = normalizeWorkingMemory(prev, { allowNull: false })
+  if (!incoming || typeof incoming !== 'object') return base
+  const inc = normalizeWorkingMemory(incoming, { allowNull: false })
+  return {
+    summary: inc.summary || base.summary,
+    confirmed_facts: mergeUniqueStrings(base.confirmed_facts, inc.confirmed_facts, 40),
+    rejected_hypotheses: mergeUniqueStrings(base.rejected_hypotheses, inc.rejected_hypotheses, 20),
+    artifact_paths: mergeUniqueStrings(base.artifact_paths, inc.artifact_paths, 40),
+    open_questions: mergeUniqueStrings(base.open_questions, inc.open_questions, 20),
+    compacted_up_to_step: Math.max(base.compacted_up_to_step, inc.compacted_up_to_step),
+    compaction_count: Math.max(base.compaction_count, inc.compaction_count),
+  }
+}
+
+export function normalizeSteeringEntry(raw, fallbackIndex = 0) {
+  if (!raw || typeof raw !== 'object') return null
+  const message = String(raw.message || '').trim()
+  if (!message) return null
+  const role = String(raw.role || '').trim()
+  const roundVal = Number(raw.round)
+  return {
+    id:
+      String(raw.id || '').trim() ||
+      `steer-${role || 'all'}-${fallbackIndex}-${message.slice(0, 16)}`,
+    role,
+    message,
+    round: Number.isFinite(roundVal) && roundVal >= 1 ? Math.round(roundVal) : 1,
+    applied: Boolean(raw.applied),
+    timestamp: typeof raw.timestamp === 'string' ? raw.timestamp : '',
+  }
+}
 
 export function normalizeSwarmStep(raw, fallbackIndex = 1) {
   if (!raw || typeof raw !== 'object') return null
@@ -271,6 +465,21 @@ export function normalizeSwarmLane(raw, fallbackIndex = 0) {
   const totalTokens = Number.isFinite(Number(raw.total_tokens))
     ? Number(raw.total_tokens)
     : promptTokens + completionTokens
+  const workingMemory = normalizeWorkingMemory(raw.working_memory, { allowNull: true })
+  const compactionCount = Math.max(
+    Number.isFinite(Number(raw.compaction_count)) && Number(raw.compaction_count) >= 0
+      ? Math.round(Number(raw.compaction_count))
+      : 0,
+    workingMemory?.compaction_count || 0,
+  )
+  const retryCount =
+    Number.isFinite(Number(raw.retry_count)) && Number(raw.retry_count) >= 0
+      ? Math.round(Number(raw.retry_count))
+      : 0
+  const currentRound =
+    Number.isFinite(Number(raw.current_round)) && Number(raw.current_round) >= 1
+      ? Math.round(Number(raw.current_round))
+      : 1
 
   return {
     role,
@@ -299,6 +508,10 @@ export function normalizeSwarmLane(raw, fallbackIndex = 0) {
     error: typeof raw.error === 'string' ? raw.error : '',
     started_at: typeof raw.started_at === 'string' ? raw.started_at : '',
     completed_at: typeof raw.completed_at === 'string' ? raw.completed_at : '',
+    compaction_count: compactionCount,
+    retry_count: retryCount,
+    current_round: currentRound,
+    working_memory: workingMemory,
   }
 }
 
@@ -363,6 +576,11 @@ export function normalizeSwarmSession(raw) {
     ? raw.blackboard.map((entry, idx) => normalizeBlackboardEntry(entry, idx)).filter(Boolean)
     : []
   const synthesis = raw.synthesis ? normalizeSwarmSynthesis(raw.synthesis) : null
+  const workingMemory = normalizeWorkingMemory(raw.working_memory, { allowNull: false })
+  const milestones = normalizeMilestones(raw.milestones)
+  const steeringHistory = Array.isArray(raw.steering_history)
+    ? raw.steering_history.map((s, idx) => normalizeSteeringEntry(s, idx)).filter(Boolean)
+    : []
 
   const hasData = Boolean(
     raw.id ||
@@ -370,6 +588,9 @@ export function normalizeSwarmSession(raw) {
       lanes.length > 0 ||
       blackboard.length > 0 ||
       synthesis ||
+      steeringHistory.length > 0 ||
+      workingMemory.summary ||
+      workingMemory.confirmed_facts.length > 0 ||
       raw.last_error ||
       (raw.status && raw.status !== 'idle'),
   )
@@ -377,6 +598,7 @@ export function normalizeSwarmSession(raw) {
 
   const lanePromptSum = lanes.reduce((acc, l) => acc + (Number(l.prompt_tokens) || 0), 0)
   const laneCompletionSum = lanes.reduce((acc, l) => acc + (Number(l.completion_tokens) || 0), 0)
+  const laneCompactionSum = lanes.reduce((acc, l) => acc + (Number(l.compaction_count) || 0), 0)
   const synthIn = Number(synthesis?.prompt_tokens) || 0
   const synthOut = Number(synthesis?.completion_tokens) || 0
   const promptTokens = Math.max(
@@ -392,6 +614,26 @@ export function normalizeSwarmSession(raw) {
     promptTokens + completionTokens,
   )
 
+  const infiniteMode = Boolean(raw.infinite_mode)
+  const currentRound =
+    Number.isFinite(Number(raw.current_round)) && Number(raw.current_round) >= 1
+      ? Math.round(Number(raw.current_round))
+      : 1
+  let maxRounds = infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1
+  if (raw.max_rounds !== undefined && raw.max_rounds !== null && raw.max_rounds !== '') {
+    const parsedMaxRounds = Number(raw.max_rounds)
+    if (Number.isFinite(parsedMaxRounds)) {
+      maxRounds = parsedMaxRounds < 0 ? SWARM_ROUNDS_UNLIMITED : Math.max(1, Math.round(parsedMaxRounds))
+    }
+  }
+  const compactionCount = Math.max(
+    Number.isFinite(Number(raw.compaction_count)) && Number(raw.compaction_count) >= 0
+      ? Math.round(Number(raw.compaction_count))
+      : 0,
+    workingMemory.compaction_count || 0,
+    laneCompactionSum,
+  )
+
   return {
     id: typeof raw.id === 'string' ? raw.id : '',
     case_id: typeof raw.case_id === 'string' ? raw.case_id : '',
@@ -399,7 +641,17 @@ export function normalizeSwarmSession(raw) {
     goal: typeof raw.goal === 'string' ? raw.goal : '',
     execution_mode: raw.execution_mode === 'concurrent' ? 'concurrent' : 'staged',
     max_concurrency: clampSwarmConcurrency(raw.max_concurrency, 4),
-    max_steps_per_agent: clampSwarmSteps(raw.max_steps_per_agent, 30),
+    max_steps_per_agent: clampSwarmSteps(
+      raw.max_steps_per_agent,
+      infiniteMode ? SWARM_STEPS_UNLIMITED : 30,
+    ),
+    infinite_mode: infiniteMode,
+    current_round: currentRound,
+    max_rounds: maxRounds,
+    compaction_count: compactionCount,
+    working_memory: workingMemory,
+    milestones,
+    steering_history: steeringHistory,
     target_apk: typeof raw.target_apk === 'string' ? raw.target_apk : '',
     package_name: typeof raw.package_name === 'string' ? raw.package_name : '',
     target_so: typeof raw.target_so === 'string' ? raw.target_so : '',
@@ -524,6 +776,15 @@ export async function startAISwarm(req = {}) {
     }
   }
 
+  const infiniteMode = req.infinite_mode === undefined ? true : Boolean(req.infinite_mode)
+  let maxRounds = infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1
+  if (req.max_rounds !== undefined && req.max_rounds !== null && req.max_rounds !== '') {
+    const parsed = Number(req.max_rounds)
+    if (Number.isFinite(parsed)) {
+      maxRounds = parsed < 0 ? SWARM_ROUNDS_UNLIMITED : Math.max(1, Math.round(parsed))
+    }
+  }
+
   const payload = {
     case_id: caseId,
     case_name: String(req.case_name ?? activeCase?.name ?? '').trim(),
@@ -531,7 +792,12 @@ export async function startAISwarm(req = {}) {
     follow_up: String(req.follow_up || '').trim(),
     execution_mode: req.execution_mode === 'concurrent' ? 'concurrent' : 'staged',
     max_concurrency: clampSwarmConcurrency(req.max_concurrency, 4),
-    max_steps_per_agent: clampSwarmSteps(req.max_steps_per_agent, 30),
+    max_steps_per_agent: clampSwarmSteps(
+      req.max_steps_per_agent,
+      infiniteMode ? SWARM_STEPS_UNLIMITED : 30,
+    ),
+    infinite_mode: infiniteMode,
+    max_rounds: maxRounds,
     roles,
     role_models: roleModels,
     synthesis_profile_id: String(req.synthesis_profile_id || '').trim(),
@@ -581,6 +847,38 @@ export async function cancelAISwarm(caseId = '') {
   return Boolean(await api.CancelAISwarm(targetId))
 }
 
+export async function steerAISwarm(caseId = '', role = '', message = '') {
+  const cleanMessage = String(message || '').trim()
+  if (!cleanMessage) {
+    throw new Error(translate('aiSwarm.steering.emptyHint'))
+  }
+  const api = appApi()
+  if (!api?.SteerAISwarm) {
+    throw new Error(translate('aiSwarm.toast.steeringUnavailable'))
+  }
+  const targetId = resolveCaseId(caseId)
+  const cleanRole = String(role || '').trim()
+  const res = await api.SteerAISwarm(targetId, cleanRole, cleanMessage)
+  if (res && typeof res === 'object') {
+    if (Array.isArray(res.lanes) || res.status) {
+      const normalized = normalizeSwarmSession(res)
+      if (normalized) aiSwarmSession.set(normalized)
+    } else if (res.message) {
+      const entry = normalizeSteeringEntry(res)
+      if (entry) {
+        aiSwarmSession.update((prev) => {
+          if (!prev) return prev
+          return {
+            ...prev,
+            steering_history: mergeSteeringEntry(prev.steering_history, entry),
+          }
+        })
+      }
+    }
+  }
+  return res ?? true
+}
+
 export async function clearAISwarmSession(caseId = '') {
   const api = appApi()
   if (!api?.ClearAISwarmSession) {
@@ -612,9 +910,31 @@ function mergeBlackboardEntry(list, entry) {
   return arr
 }
 
+function mergeSteeringEntry(list, entry) {
+  const arr = Array.isArray(list) ? [...list] : []
+  const idx = arr.findIndex(
+    (item) =>
+      (entry.id && item.id === entry.id) ||
+      (item.role === entry.role &&
+        item.message === entry.message &&
+        item.round === entry.round),
+  )
+  if (idx >= 0) {
+    arr[idx] = {
+      ...arr[idx],
+      ...entry,
+      applied: Boolean(arr[idx].applied || entry.applied),
+    }
+  } else {
+    arr.push(entry)
+  }
+  return arr
+}
+
 /**
  * Apply a live `ai:agent-swarm` Wails event into reactive stores.
- * Event payload: { session_id, case_id, phase, role, model, step_index, message, step, entry, session, timestamp }
+ * Event payload: { session_id, case_id, phase, role, model, step_index, message, step, entry, session,
+ *   round, compaction_count, retry_attempt, attempt, working_memory, milestones, milestone, milestone_status, steering, timestamp }
  */
 export function applySwarmEvent(ev) {
   if (!ev || typeof ev !== 'object') return
@@ -631,6 +951,26 @@ export function applySwarmEvent(ev) {
   const phase = typeof ev.phase === 'string' ? ev.phase : ''
   const role = String(ev.role || '').trim()
 
+  const evRound =
+    Number.isFinite(Number(ev.round ?? ev.current_round ?? ev.session?.current_round)) &&
+    Number(ev.round ?? ev.current_round ?? ev.session?.current_round) > 0
+      ? Math.round(Number(ev.round ?? ev.current_round ?? ev.session?.current_round))
+      : 0
+  const evCompactionCount =
+    Number.isFinite(Number(ev.compaction_count ?? ev.compactionCount ?? ev.count)) &&
+    Number(ev.compaction_count ?? ev.compactionCount ?? ev.count) > 0
+      ? Math.round(Number(ev.compaction_count ?? ev.compactionCount ?? ev.count))
+      : phase === 'compacted'
+        ? (Number(currentSession?.compaction_count) || 0) + 1
+        : 0
+  const evRetryAttempt =
+    Number.isFinite(Number(ev.retry_attempt ?? ev.retryAttempt ?? ev.attempt ?? ev.retry_count ?? ev.count)) &&
+    Number(ev.retry_attempt ?? ev.retryAttempt ?? ev.attempt ?? ev.retry_count ?? ev.count) > 0
+      ? Math.round(Number(ev.retry_attempt ?? ev.retryAttempt ?? ev.attempt ?? ev.retry_count ?? ev.count))
+      : 0
+  const evMilestoneKey = String(ev.milestone ?? ev.milestone_key ?? '').trim().toLowerCase()
+  const evMilestoneStatus = String(ev.milestone_status ?? ev.milestoneStatus ?? ev.status ?? '').trim()
+
   if (phase) {
     aiSwarmPhase.set(phase)
   }
@@ -641,6 +981,12 @@ export function applySwarmEvent(ev) {
     stepIndex: Number.isFinite(Number(ev.step_index)) ? Number(ev.step_index) : 0,
     entryTitle: String(ev.entry?.title || '').trim(),
     laneCount: Array.isArray(ev.session?.lanes) ? ev.session.lanes.length : 0,
+    round: evRound || (phase === 'round_started' ? (Number(currentSession?.current_round) || 1) + 1 : 0),
+    compactionCount: evCompactionCount,
+    retryAttempt: evRetryAttempt || (phase === 'retrying' ? 1 : 0),
+    milestone: evMilestoneKey,
+    milestoneStatus: evMilestoneStatus,
+    steering: ev.steering && typeof ev.steering === 'object' ? ev.steering : null,
     message: typeof ev.message === 'string' ? ev.message : '',
   }
   const localizedMsg = formatSwarmLiveMessage(liveEventPayload, translate)
@@ -649,7 +995,7 @@ export function applySwarmEvent(ev) {
     aiSwarmLiveMessage.set(localizedMsg)
   }
 
-  if (role) {
+  if (role && phase !== 'steering_injected') {
     aiSwarmLaneActivity.update((prev) => {
       const next = { ...(prev || {}) }
       if (phase === 'agent_done' || TERMINAL_EVENT_PHASES.has(phase)) {
@@ -663,6 +1009,10 @@ export function applySwarmEvent(ev) {
           stepIndex: Number.isFinite(Number(ev.step_index))
             ? Number(ev.step_index)
             : prev?.[role]?.stepIndex || 0,
+          retryAttempt:
+            phase === 'retrying'
+              ? evRetryAttempt || (prev?.[role]?.retryAttempt || 0) + 1
+              : 0,
           updatedAt: Date.now(),
         }
       }
@@ -677,6 +1027,26 @@ export function applySwarmEvent(ev) {
         const normEntry = normalizeBlackboardEntry(ev.entry, normalized.blackboard.length)
         if (normEntry) {
           normalized.blackboard = mergeBlackboardEntry(normalized.blackboard, normEntry)
+        }
+      }
+      if (ev.milestones && typeof ev.milestones === 'object') {
+        normalized.milestones = normalizeMilestones({
+          ...normalized.milestones,
+          ...ev.milestones,
+        })
+      } else if (evMilestoneKey && MILESTONE_KEY_SET.has(evMilestoneKey) && evMilestoneStatus) {
+        normalized.milestones = normalizeMilestones({
+          ...normalized.milestones,
+          [evMilestoneKey]: evMilestoneStatus,
+        })
+      }
+      if (ev.working_memory && typeof ev.working_memory === 'object') {
+        normalized.working_memory = mergeWorkingMemory(normalized.working_memory, ev.working_memory)
+      }
+      if (ev.steering && typeof ev.steering === 'object') {
+        const normSteering = normalizeSteeringEntry(ev.steering, normalized.steering_history.length)
+        if (normSteering) {
+          normalized.steering_history = mergeSteeringEntry(normalized.steering_history, normSteering)
         }
       }
       aiSwarmSession.set(normalized)
@@ -694,6 +1064,138 @@ export function applySwarmEvent(ev) {
           }
         })
       }
+    }
+
+    if (phase === 'round_started') {
+      aiSwarmSession.update((prev) => {
+        if (!prev) return prev
+        const nextRound = evRound > 0 ? evRound : (Number(prev.current_round) || 1) + 1
+        const nextLanes = role
+          ? (Array.isArray(prev.lanes) ? prev.lanes : []).map((lane) =>
+              lane.role === role ? { ...lane, current_round: nextRound } : lane,
+            )
+          : prev.lanes
+        return {
+          ...prev,
+          current_round: Math.max(Number(prev.current_round) || 1, nextRound),
+          lanes: nextLanes,
+          updated_at: ev.timestamp || prev.updated_at,
+        }
+      })
+    }
+
+    if (phase === 'compacted') {
+      aiSwarmSession.update((prev) => {
+        if (!prev) return prev
+        const nextCount = Math.max(
+          (Number(prev.compaction_count) || 0) + 1,
+          Number.isFinite(Number(ev.compaction_count)) ? Math.round(Number(ev.compaction_count)) : 0,
+        )
+        const nextWM = ev.working_memory
+          ? mergeWorkingMemory(prev.working_memory, {
+              ...ev.working_memory,
+              compaction_count: Math.max(
+                Number(ev.working_memory.compaction_count) || 0,
+                nextCount,
+              ),
+            })
+          : {
+              ...normalizeWorkingMemory(prev.working_memory, { allowNull: false }),
+              compaction_count: Math.max(
+                Number(prev.working_memory?.compaction_count) || 0,
+                nextCount,
+              ),
+            }
+        const nextLanes = role
+          ? (Array.isArray(prev.lanes) ? prev.lanes : []).map((lane) => {
+              if (lane.role !== role) return lane
+              const laneNextCount = (Number(lane.compaction_count) || 0) + 1
+              return {
+                ...lane,
+                compaction_count: laneNextCount,
+                working_memory: ev.working_memory
+                  ? mergeWorkingMemory(lane.working_memory, ev.working_memory)
+                  : lane.working_memory,
+              }
+            })
+          : prev.lanes
+        return {
+          ...prev,
+          compaction_count: nextCount,
+          working_memory: nextWM,
+          lanes: nextLanes,
+          updated_at: ev.timestamp || prev.updated_at,
+        }
+      })
+    }
+
+    if (phase === 'retrying' && role) {
+      aiSwarmSession.update((prev) => {
+        if (!prev) return prev
+        const nextLanes = (Array.isArray(prev.lanes) ? prev.lanes : []).map((lane) => {
+          if (lane.role !== role) return lane
+          const nextRetries = Math.max(
+            (Number(lane.retry_count) || 0) + 1,
+            evRetryAttempt,
+          )
+          return {
+            ...lane,
+            retry_count: nextRetries,
+            status: lane.status === 'pending' ? 'running' : lane.status,
+          }
+        })
+        return {
+          ...prev,
+          lanes: nextLanes,
+          updated_at: ev.timestamp || prev.updated_at,
+        }
+      })
+    }
+
+    if (
+      phase === 'milestone_updated' ||
+      (ev.milestones && typeof ev.milestones === 'object') ||
+      (evMilestoneKey && MILESTONE_KEY_SET.has(evMilestoneKey) && evMilestoneStatus)
+    ) {
+      aiSwarmSession.update((prev) => {
+        if (!prev) return prev
+        const merged = { ...(prev.milestones || {}) }
+        if (ev.milestones && typeof ev.milestones === 'object') {
+          Object.assign(merged, ev.milestones)
+        }
+        if (evMilestoneKey && MILESTONE_KEY_SET.has(evMilestoneKey) && evMilestoneStatus) {
+          merged[evMilestoneKey] = evMilestoneStatus
+        }
+        return {
+          ...prev,
+          milestones: normalizeMilestones(merged),
+          updated_at: ev.timestamp || prev.updated_at,
+        }
+      })
+    }
+
+    if (phase === 'steering_injected' || (ev.steering && typeof ev.steering === 'object')) {
+      aiSwarmSession.update((prev) => {
+        if (!prev) return prev
+        const rawSteering =
+          ev.steering && typeof ev.steering === 'object'
+            ? ev.steering
+            : {
+                id: ev.steering_id || ev.id || '',
+                role: role || '',
+                message: String(ev.steering_message || ev.message || '').trim(),
+                round: evRound || prev.current_round || 1,
+                applied: Boolean(ev.applied),
+                timestamp: ev.timestamp || new Date().toISOString(),
+              }
+        const normSteering = normalizeSteeringEntry(rawSteering, prev.steering_history?.length || 0)
+        if (!normSteering) return prev
+        return {
+          ...prev,
+          steering_history: mergeSteeringEntry(prev.steering_history, normSteering),
+          updated_at: ev.timestamp || prev.updated_at,
+        }
+      })
     }
 
     if (ev.step && typeof ev.step === 'object' && role) {

@@ -178,7 +178,7 @@ func TestListProviderPresets(t *testing.T) {
 			glmPreset.DefaultModel != "glm-5.3-flash" {
 			t.Errorf("unexpected glm preset config: %+v", glmPreset)
 		}
-		wantModels := []string{"glm-5.3-flash", "glm-4-flash", "glm-4-plus"}
+		wantModels := []string{"glm-5.3-flash", "glm-5.3", "glm-4-flash", "glm-4-plus"}
 		if len(glmPreset.SuggestedModels) != len(wantModels) {
 			t.Errorf("glm SuggestedModels = %v, want %v", glmPreset.SuggestedModels, wantModels)
 		} else {

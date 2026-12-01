@@ -1060,6 +1060,49 @@ export async function generateREWriteup(req = {}) {
   return writeup
 }
 
+export async function deleteREWriteup(caseId = '', writeupId = '') {
+  const api = appApi()
+  if (!api?.DeleteREWriteup) {
+    throw new Error(translate('reHarness.harness.toast.backendUnavailable'))
+  }
+  const targetCaseId = resolveCaseId(caseId)
+  const cleanWriteupId = String(writeupId || '').trim()
+  if (!cleanWriteupId) {
+    throw new Error('writeupId is required')
+  }
+
+  const prevRun = get(reHarnessRun)
+  const prevWriteups = Array.isArray(prevRun?.writeups) ? prevRun.writeups : []
+  const deletedIdx = prevWriteups.findIndex((w) => w.id === cleanWriteupId)
+  const wasActive = get(reHarnessActiveWriteupId) === cleanWriteupId
+
+  const raw = await api.DeleteREWriteup(targetCaseId, cleanWriteupId)
+  const normalized = normalizeHarnessRun(raw)
+  reHarnessRun.set(normalized)
+
+  if (!normalized || normalized.writeups.length === 0) {
+    syncRunStatus(normalized)
+    reHarnessActiveWriteupId.set('')
+    return normalized
+  }
+
+  if (wasActive) {
+    const remaining = normalized.writeups
+    let nextSelected = remaining[remaining.length - 1]
+    if (deletedIdx >= 0) {
+      if (deletedIdx - 1 >= 0 && remaining[deletedIdx - 1]) {
+        nextSelected = remaining[deletedIdx - 1]
+      } else if (remaining[deletedIdx]) {
+        nextSelected = remaining[deletedIdx]
+      }
+    }
+    reHarnessActiveWriteupId.set(nextSelected ? nextSelected.id : '')
+  }
+
+  syncRunStatus(normalized)
+  return normalized
+}
+
 /**
  * Apply a live `ai:harness` Wails event into reactive stores.
  * Event payload: { run_id, case_id, phase, profile_id, model, step_index, message, step, run, timestamp }

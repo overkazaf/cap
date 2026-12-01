@@ -32,6 +32,7 @@
     cancelREHarness,
     clearREHarnessRun,
     generateREWriteup,
+    deleteREWriteup,
     applyHarnessEvent,
     parseMarkdownBlocks,
     parseInlineTokens,
@@ -86,6 +87,9 @@
   let paperFullscreenOpen = false
   let savingNote = false
   let lastSavedNoteWriteupId = ''
+  let confirmDeleteWriteupId = ''
+  let confirmDeleteSource = '' // 'history' | 'viewer' | ''
+  let deletingWriteupId = ''
 
   $: profiles = Array.isArray($aiConfig?.profiles) ? $aiConfig.profiles : []
   $: enabledProfiles = profiles.filter((p) => p && p.enabled)
@@ -123,6 +127,20 @@
 
   $: if (!activeWriteup || activeWriteup.format !== 'html_arxiv') {
     paperFullscreenOpen = false
+  }
+
+  $: if (confirmDeleteWriteupId && !writeups.some((w) => w.id === confirmDeleteWriteupId)) {
+    confirmDeleteWriteupId = ''
+    confirmDeleteSource = ''
+  }
+
+  $: if (
+    confirmDeleteWriteupId &&
+    confirmDeleteSource === 'viewer' &&
+    activeWriteup?.id !== confirmDeleteWriteupId
+  ) {
+    confirmDeleteWriteupId = ''
+    confirmDeleteSource = ''
   }
 
   $: finishedTrialsCount = trials.filter((tr) =>
@@ -183,6 +201,8 @@
   $: if (lastLoadedCaseId !== currentCaseId) {
     lastLoadedCaseId = currentCaseId
     confirmClear = false
+    confirmDeleteWriteupId = ''
+    confirmDeleteSource = ''
     loadREHarnessRun(currentCaseId).then((loaded) => {
       if (destroyed || !loaded) return
       if (loaded.goal && !goal) {
@@ -367,6 +387,8 @@
       await clearREHarnessRun(currentCaseId)
       if (destroyed) return
       confirmClear = false
+      confirmDeleteWriteupId = ''
+      confirmDeleteSource = ''
       expandedTrials = {}
       expandedOutputs = {}
       toast.success(translate('reHarness.harness.toast.cleared'))
@@ -444,10 +466,70 @@
     await copyToClipboard(code, translate(msgKey))
   }
 
+  function selectHistoryWriteup(item) {
+    if (!item?.id || deletingWriteupId) return
+    confirmDeleteWriteupId = ''
+    confirmDeleteSource = ''
+    reHarnessActiveWriteupId.set(item.id)
+    if (item.format === 'html_arxiv') {
+      htmlViewMode = 'preview'
+    } else {
+      mdViewMode = 'preview'
+    }
+  }
+
+  function requestDeleteWriteup(writeupId, source) {
+    if (!writeupId || deletingWriteupId) return
+    confirmDeleteWriteupId = writeupId
+    confirmDeleteSource = source
+  }
+
+  function cancelDeleteWriteup() {
+    if (deletingWriteupId) return
+    confirmDeleteWriteupId = ''
+    confirmDeleteSource = ''
+  }
+
+  async function handleConfirmDeleteWriteup(writeup) {
+    const targetId = String(writeup?.id || '').trim()
+    if (!targetId || deletingWriteupId) return
+    deletingWriteupId = targetId
+    try {
+      await deleteREWriteup(currentCaseId, targetId)
+      if (destroyed) return
+      if (lastSavedNoteWriteupId === targetId) {
+        lastSavedNoteWriteupId = ''
+      }
+      confirmDeleteWriteupId = ''
+      confirmDeleteSource = ''
+      toast.success(
+        translate('reHarness.harness.toast.writeupDeleted', {
+          title: writeup?.title || writeup?.skill_name || writeup?.skill_id || targetId,
+        }),
+      )
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(
+          translate('reHarness.harness.toast.writeupDeleteFailed', {
+            error: err?.message || err,
+          }),
+        )
+      }
+    } finally {
+      if (!destroyed) deletingWriteupId = ''
+    }
+  }
+
   function handleWindowKeydown(e) {
-    if (paperFullscreenOpen && e.key === 'Escape') {
-      e.preventDefault()
-      paperFullscreenOpen = false
+    if (e.key === 'Escape') {
+      if (paperFullscreenOpen) {
+        e.preventDefault()
+        paperFullscreenOpen = false
+      } else if (confirmDeleteWriteupId && !deletingWriteupId) {
+        e.preventDefault()
+        confirmDeleteWriteupId = ''
+        confirmDeleteSource = ''
+      }
     }
   }
 
@@ -1486,27 +1568,64 @@
         <div class="history-pills">
           {#each writeupsNewestFirst as item (item.id)}
             {@const isCurrent = activeWriteup?.id === item.id}
-            <button
-              type="button"
-              class="history-pill"
+            {@const isConfirming = confirmDeleteWriteupId === item.id && confirmDeleteSource === 'history'}
+            {@const isDeleting = deletingWriteupId === item.id}
+            <div
+              class="history-pill-item"
               class:active={isCurrent}
-              on:click={() => {
-                reHarnessActiveWriteupId.set(item.id)
-                if (item.format === 'html_arxiv') {
-                  htmlViewMode = 'preview'
-                } else {
-                  mdViewMode = 'preview'
-                }
-              }}
+              class:confirming={isConfirming}
             >
-              <Badge variant={item.format === 'html_arxiv' ? 'purple' : 'info'} size="xs" mono>
-                {$t(`reHarness.formats.${item.format}`)}
-              </Badge>
-              <span class="truncate history-title">{item.title || item.skill_name || item.skill_id}</span>
-              {#if item.created_at}
-                <span class="history-time mono">{formatTime(item.created_at)}</span>
+              <button
+                type="button"
+                class="history-pill-select"
+                disabled={Boolean(deletingWriteupId)}
+                on:click={() => selectHistoryWriteup(item)}
+              >
+                <Badge variant={item.format === 'html_arxiv' ? 'purple' : 'info'} size="xs" mono>
+                  {$t(`reHarness.formats.${item.format}`)}
+                </Badge>
+                <span class="truncate history-title">{item.title || item.skill_name || item.skill_id}</span>
+                {#if item.created_at}
+                  <span class="history-time mono">{formatTime(item.created_at)}</span>
+                {/if}
+              </button>
+
+              {#if isConfirming}
+                <span class="history-confirm-group">
+                  <button
+                    type="button"
+                    class="history-confirm-btn danger"
+                    disabled={Boolean(deletingWriteupId)}
+                    on:click={() => handleConfirmDeleteWriteup(item)}
+                  >
+                    {isDeleting
+                      ? $t('reHarness.harness.writeup.deletingBtn')
+                      : $t('reHarness.harness.writeup.confirmDeleteBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    class="history-confirm-btn cancel"
+                    disabled={Boolean(deletingWriteupId)}
+                    on:click={cancelDeleteWriteup}
+                  >
+                    {$t('reHarness.harness.writeup.cancelDeleteBtn')}
+                  </button>
+                </span>
+              {:else}
+                <button
+                  type="button"
+                  class="history-delete-btn"
+                  disabled={Boolean(deletingWriteupId)}
+                  title={$t('reHarness.harness.writeup.deleteBtn')}
+                  aria-label={$t('reHarness.harness.writeup.deleteItemAria', {
+                    title: item.title || item.skill_name || item.skill_id,
+                  })}
+                  on:click={() => requestDeleteWriteup(item.id, 'history')}
+                >
+                  <Icon name="trash" size={12} />
+                </button>
               {/if}
-            </button>
+            </div>
           {/each}
         </div>
       </div>
@@ -1639,6 +1758,42 @@
                 {$t('reHarness.harness.writeup.saveNoteBtn')}
               {/if}
             </Button>
+
+            {#if confirmDeleteWriteupId === activeWriteup.id && confirmDeleteSource === 'viewer'}
+              <div class="viewer-delete-confirm">
+                <Button
+                  variant="danger"
+                  size="xs"
+                  icon="trash"
+                  loading={deletingWriteupId === activeWriteup.id}
+                  disabled={Boolean(deletingWriteupId) && deletingWriteupId !== activeWriteup.id}
+                  on:click={() => handleConfirmDeleteWriteup(activeWriteup)}
+                >
+                  {deletingWriteupId === activeWriteup.id
+                    ? $t('reHarness.harness.writeup.deletingBtn')
+                    : $t('reHarness.harness.writeup.confirmDeleteBtn')}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={Boolean(deletingWriteupId)}
+                  on:click={cancelDeleteWriteup}
+                >
+                  {$t('reHarness.harness.writeup.cancelDeleteBtn')}
+                </Button>
+              </div>
+            {:else}
+              <Button
+                variant="ghost"
+                size="xs"
+                icon="trash"
+                disabled={Boolean(deletingWriteupId)}
+                title={$t('reHarness.harness.writeup.deleteBtn')}
+                on:click={() => requestDeleteWriteup(activeWriteup.id, 'viewer')}
+              >
+                {$t('reHarness.harness.writeup.deleteBtn')}
+              </Button>
+            {/if}
           </div>
         </div>
 
@@ -3118,34 +3273,140 @@
     flex-wrap: wrap;
   }
 
-  .history-pill {
+  .history-pill-item {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    max-width: 300px;
+    max-width: 100%;
     height: 30px;
-    padding: 0 9px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-default);
     background: var(--bg-elevated);
     color: var(--text-secondary);
     font-size: var(--text-xs);
-    cursor: pointer;
+    overflow: hidden;
     transition:
       border-color var(--transition-fast),
       background var(--transition-fast),
       color var(--transition-fast);
   }
 
-  .history-pill:hover {
+  .history-pill-item:hover {
     border-color: var(--border-strong);
     color: var(--text-primary);
   }
 
-  .history-pill.active {
+  .history-pill-item.active {
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--text-primary);
+  }
+
+  .history-pill-item.confirming {
+    border-color: var(--status-danger-border);
+  }
+
+  .history-pill-select {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 280px;
+    height: 100%;
+    padding: 0 8px 0 9px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    min-width: 0;
+  }
+
+  .history-pill-select:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .history-delete-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 100%;
+    padding: 0;
+    border: none;
+    border-left: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .history-delete-btn:hover:not(:disabled) {
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+  }
+
+  .history-delete-btn:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+
+  .history-confirm-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 100%;
+    padding: 0 5px;
+    border-left: 1px solid var(--status-danger-border);
+    background: var(--status-danger-bg);
+    flex-shrink: 0;
+  }
+
+  .history-confirm-btn {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast),
+      opacity var(--transition-fast);
+  }
+
+  .history-confirm-btn.danger {
+    background: var(--status-danger);
+    border-color: var(--status-danger);
+    color: var(--text-inverse);
+  }
+
+  .history-confirm-btn.danger:hover:not(:disabled) {
+    opacity: 0.9;
+  }
+
+  .history-confirm-btn.cancel {
+    background: var(--bg-elevated);
+    border-color: var(--border-default);
+    color: var(--text-secondary);
+  }
+
+  .history-confirm-btn.cancel:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .history-confirm-btn:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
   }
 
   .history-title {
@@ -3156,6 +3417,12 @@
     font-size: var(--text-2xs);
     color: var(--text-muted);
     flex-shrink: 0;
+  }
+
+  .viewer-delete-confirm {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
 
   .writeup-empty {

@@ -568,6 +568,140 @@ func (r *HarnessRunner) ClearRun(caseID string) error {
 	return nil
 }
 
+// DeleteWriteup deletes a single generated writeup identified by writeupID from
+// the active or persisted HarnessRun for caseID, atomically persists the updated
+// run (0600), and safely removes the writeup's on-disk report file if it resides
+// strictly inside the runner's managed reports directory.
+func (r *HarnessRunner) DeleteWriteup(caseID, writeupID string) (*HarnessRun, error) {
+	if r == nil {
+		return nil, errors.New("harness runner is nil")
+	}
+	cleanCaseID := strings.TrimSpace(caseID)
+	path, err := r.harnessFilePath(cleanCaseID)
+	if err != nil {
+		return nil, err
+	}
+	cleanWriteupID := strings.TrimSpace(writeupID)
+	if cleanWriteupID == "" {
+		return nil, errors.New("writeup_id is required")
+	}
+
+	// Lock order: always acquire fileMu before mu.
+	r.fileMu.Lock()
+	defer r.fileMu.Unlock()
+
+	var (
+		snap            *HarnessRun
+		savedPath       string
+		stillReferenced bool
+	)
+
+	r.mu.Lock()
+	act, hasActive := r.active[cleanCaseID]
+	if hasActive && act != nil && !act.discard && act.run != nil {
+		idx := -1
+		for i, w := range act.run.Writeups {
+			if strings.TrimSpace(w.ID) == cleanWriteupID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			r.mu.Unlock()
+			return nil, fmt.Errorf("writeup %q not found for case %q", cleanWriteupID, cleanCaseID)
+		}
+
+		prevWriteups := act.run.Writeups
+		prevUpdatedAt := act.run.UpdatedAt
+		prevCreatedAt := act.run.CreatedAt
+		savedPath = strings.TrimSpace(prevWriteups[idx].SavedPath)
+
+		nextWriteups := make([]GeneratedWriteup, 0, len(prevWriteups)-1)
+		for i, w := range prevWriteups {
+			if i == idx {
+				continue
+			}
+			if savedPath != "" && filepath.Clean(strings.TrimSpace(w.SavedPath)) == filepath.Clean(savedPath) {
+				stillReferenced = true
+			}
+			nextWriteups = append(nextWriteups, w)
+		}
+
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		act.run.Writeups = nextWriteups
+		recomputeRunTotalsLocked(act.run)
+		act.run.UpdatedAt = now
+		if act.run.CreatedAt == "" {
+			act.run.CreatedAt = now
+		}
+		snap = act.run.Clone()
+		r.mu.Unlock()
+
+		if err := r.writeHarnessRunSnapshot(path, snap); err != nil {
+			r.mu.Lock()
+			if cur, ok := r.active[cleanCaseID]; ok && cur == act && !cur.discard && cur.run != nil {
+				cur.run.Writeups = prevWriteups
+				cur.run.UpdatedAt = prevUpdatedAt
+				cur.run.CreatedAt = prevCreatedAt
+				recomputeRunTotalsLocked(cur.run)
+			}
+			r.mu.Unlock()
+			return nil, err
+		}
+	} else {
+		r.mu.Unlock()
+
+		run, exists, loadErr := readHarnessRunFile(path)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if !exists || run == nil {
+			return nil, fmt.Errorf("writeup %q not found for case %q", cleanWriteupID, cleanCaseID)
+		}
+		normalizeDetachedRunStatus(run)
+
+		idx := -1
+		for i, w := range run.Writeups {
+			if strings.TrimSpace(w.ID) == cleanWriteupID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return nil, fmt.Errorf("writeup %q not found for case %q", cleanWriteupID, cleanCaseID)
+		}
+
+		savedPath = strings.TrimSpace(run.Writeups[idx].SavedPath)
+		nextWriteups := make([]GeneratedWriteup, 0, len(run.Writeups)-1)
+		for i, w := range run.Writeups {
+			if i == idx {
+				continue
+			}
+			if savedPath != "" && filepath.Clean(strings.TrimSpace(w.SavedPath)) == filepath.Clean(savedPath) {
+				stillReferenced = true
+			}
+			nextWriteups = append(nextWriteups, w)
+		}
+
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		run.Writeups = nextWriteups
+		recomputeRunTotalsLocked(run)
+		run.UpdatedAt = now
+		if run.CreatedAt == "" {
+			run.CreatedAt = now
+		}
+		if err := r.writeHarnessRunSnapshot(path, run); err != nil {
+			return nil, err
+		}
+		snap = run.Clone()
+	}
+
+	if savedPath != "" && !stillReferenced {
+		r.removeManagedWriteupFile(savedPath)
+	}
+	return snap, nil
+}
+
 // CancelRun cancels the active harness or writeup run for caseID, reporting whether one was active.
 func (r *HarnessRunner) CancelRun(caseID string) bool {
 	cleanID := strings.TrimSpace(caseID)
@@ -3303,6 +3437,10 @@ func (r *HarnessRunner) persistRun(act *activeHarnessRun, path string) error {
 	snap := act.run.Clone()
 	r.mu.Unlock()
 
+	return r.writeHarnessRunSnapshot(path, snap)
+}
+
+func (r *HarnessRunner) writeHarnessRunSnapshot(path string, snap *HarnessRun) error {
 	if err := os.MkdirAll(r.harnessDir, 0o700); err != nil {
 		return fmt.Errorf("create harness directory: %w", err)
 	}
@@ -3314,6 +3452,58 @@ func (r *HarnessRunner) persistRun(act *activeHarnessRun, path string) error {
 	}
 	data = append(data, '\n')
 	return writeFileAtomicPrivate(path, data)
+}
+
+// removeManagedWriteupFile deletes savedPath ONLY if its resolved parent directory
+// and canonical path reside strictly inside r.reportsDir and it is a regular file.
+// Any path outside the managed reports directory (e.g. tampered run JSON or symlink
+// escape) is silently skipped; os.ErrNotExist is ignored.
+func (r *HarnessRunner) removeManagedWriteupFile(savedPath string) {
+	cleanSaved := strings.TrimSpace(savedPath)
+	if cleanSaved == "" || strings.TrimSpace(r.reportsDir) == "" {
+		return
+	}
+
+	absReportsDir, err := filepath.Abs(filepath.Clean(r.reportsDir))
+	if err != nil {
+		return
+	}
+	realReportsDir, err := filepath.EvalSymlinks(absReportsDir)
+	if err != nil {
+		return
+	}
+
+	absTarget, err := filepath.Abs(filepath.Clean(cleanSaved))
+	if err != nil {
+		return
+	}
+	base := filepath.Base(absTarget)
+	if base == "" || base == "." || base == ".." || base == string(os.PathSeparator) {
+		return
+	}
+	realParent, err := filepath.EvalSymlinks(filepath.Dir(absTarget))
+	if err != nil {
+		return
+	}
+	resolvedTarget := filepath.Clean(filepath.Join(realParent, base))
+
+	rel, err := filepath.Rel(realReportsDir, resolvedTarget)
+	if err != nil || rel == "" || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+		return
+	}
+
+	fi, err := os.Lstat(resolvedTarget)
+	if err != nil {
+		return
+	}
+	if !fi.Mode().IsRegular() {
+		return
+	}
+
+	if err := os.Remove(resolvedTarget); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return
+	}
 }
 
 func (r *HarnessRunner) harnessFilePath(caseID string) (string, error) {

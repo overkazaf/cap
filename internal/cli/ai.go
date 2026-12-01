@@ -48,7 +48,7 @@ failure diagnosis and validated code patching:
   skills    — List, inspect, discover, and import configurable RE skills (SKILL.md)
   harness   — Run a multi-model RE harness campaign with cross-model consensus
   swarm     — Run a concurrent 4-phase multi-agent RE swarm (Static → Dynamic → Algo → Deploy)
-  writeup   — Generate a Markdown technical writeup or academic arXiv HTML report
+  writeup   — Generate, list, or delete Markdown technical writeups and arXiv HTML reports
 
 Examples:
   cap ai status
@@ -63,7 +63,9 @@ Examples:
   cap ai skills --discover
   cap ai harness --goal "Audit APK hardening and locate JNI signing entrypoints" --models prof1,prof2 --skills android-re-methodology
   cap ai swarm --goal "Recover X-Sign, verify parity, and export OpenAPI gateway" --mode staged --apk ./target.apk
-  cap ai writeup --skill arxiv-writeup --case <case-id> --author 0xAF --out ./report.html`,
+  cap ai writeup --skill arxiv-writeup --case <case-id> --author 0xAF --out ./report.html
+  cap ai writeup --case <case-id> --list
+  cap ai writeup --case <case-id> --delete <writeup-id>`,
 	}
 
 	cmd.AddCommand(
@@ -1392,24 +1394,88 @@ func newAIHarnessCmd() *cobra.Command {
 
 func newAIWriteupCmd() *cobra.Command {
 	var (
-		skillID   string
-		caseID    string
-		profileID string
-		author    string
-		outPath   string
-		locale    string
-		notesText string
-		jsonOut   bool
+		skillID      string
+		caseID       string
+		profileID    string
+		author       string
+		outPath      string
+		locale       string
+		notesText    string
+		listWriteups bool
+		deleteID     string
+		jsonOut      bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "writeup",
-		Short: "Generate a Markdown reverse writeup or academic arXiv HTML paper",
+		Short: "Generate, list, or delete Markdown reverse writeups and academic arXiv HTML papers",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out := cmd.OutOrStdout()
 			mgr, err := openAIManager()
 			if err != nil {
 				return err
+			}
+
+			if cleanDeleteID := strings.TrimSpace(deleteID); cleanDeleteID != "" {
+				resolvedCaseID, _, _, _, _, _ := resolveCLICaseContext(caseID, mgr, false)
+				updatedRun, delErr := mgr.DeleteWriteup(resolvedCaseID, cleanDeleteID)
+				if delErr != nil {
+					return delErr
+				}
+				if jsonOut {
+					enc := json.NewEncoder(out)
+					enc.SetIndent("", "  ")
+					return enc.Encode(map[string]any{
+						"deleted":   cleanDeleteID,
+						"case_id":   resolvedCaseID,
+						"remaining": len(updatedRun.Writeups),
+						"run":       updatedRun,
+					})
+				}
+				fmt.Fprintf(out, "Deleted writeup %s from case %s (%d remaining).\n",
+					cleanDeleteID, resolvedCaseID, len(updatedRun.Writeups))
+				return nil
+			}
+
+			if listWriteups {
+				resolvedCaseID, _, _, _, _, _ := resolveCLICaseContext(caseID, mgr, false)
+				run, loadErr := mgr.GetHarnessRun(resolvedCaseID)
+				if loadErr != nil {
+					return loadErr
+				}
+				writeups := run.Writeups
+				if writeups == nil {
+					writeups = []ai.GeneratedWriteup{}
+				}
+				if jsonOut {
+					enc := json.NewEncoder(out)
+					enc.SetIndent("", "  ")
+					return enc.Encode(writeups)
+				}
+				styled := isStyledWriter(out)
+				th := cliTheme(styled)
+				if styled {
+					printSectionHeader(out, th, i18n.T("cli.ai.writeup.title"), fmt.Sprintf("%s · %d", resolvedCaseID, len(writeups)))
+				}
+				if len(writeups) == 0 {
+					fmt.Fprintf(out, "No saved writeups for case %s.\n", resolvedCaseID)
+					return nil
+				}
+				fmt.Fprintf(out, "%-18s %-11s %-18s %-20s %-20s %s\n", "ID", "FORMAT", "SKILL", "MODEL", "CREATED", "TITLE")
+				for _, w := range writeups {
+					created := w.CreatedAt
+					if len(created) > 19 {
+						created = created[:19]
+					}
+					fmt.Fprintf(out, "%-18s %-11s %-18s %-20s %-20s %s\n",
+						tui.Truncate(w.ID, 18),
+						tui.Truncate(w.Format, 11),
+						tui.Truncate(w.SkillID, 18),
+						tui.Truncate(w.Model, 20),
+						created,
+						tui.Truncate(w.Title, 44))
+				}
+				return nil
 			}
 
 			resolvedCaseID, caseName, _, _, _, ctxSummary := resolveCLICaseContext(caseID, mgr, true)
@@ -1485,6 +1551,8 @@ func newAIWriteupCmd() *cobra.Command {
 	cmd.Flags().StringVar(&outPath, "out", "", "optional output file path to write the generated report")
 	cmd.Flags().StringVar(&locale, "locale", "", "response language (en, zh-CN)")
 	cmd.Flags().StringVar(&notesText, "notes", "", "optional extra caveats or guidance for the writeup")
+	cmd.Flags().BoolVar(&listWriteups, "list", false, "list saved generated writeups for the target case")
+	cmd.Flags().StringVar(&deleteID, "delete", "", "delete a saved writeup by ID from the target case")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
 	return cmd
 }

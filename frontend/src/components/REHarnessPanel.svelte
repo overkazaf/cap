@@ -1,5 +1,6 @@
 <script>
   import { onMount, onDestroy } from 'svelte'
+  import { fade, scale } from 'svelte/transition'
   import '../lib/locales/reHarness.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
@@ -32,6 +33,9 @@
     clearREHarnessRun,
     generateREWriteup,
     applyHarnessEvent,
+    parseMarkdownBlocks,
+    parseInlineTokens,
+    computeFallbackWriteupQuality,
   } from '../lib/reHarnessState.js'
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
@@ -78,6 +82,8 @@
   let writeupSaveToDisk = true
   let generatingWriteup = false
   let htmlViewMode = 'preview' // 'preview' | 'source'
+  let mdViewMode = 'preview' // 'preview' | 'source'
+  let paperFullscreenOpen = false
   let savingNote = false
   let lastSavedNoteWriteupId = ''
 
@@ -99,6 +105,25 @@
   $: activeWriteup =
     writeups.find((w) => w.id === $reHarnessActiveWriteupId) ||
     (writeups.length > 0 ? writeups[writeups.length - 1] : null)
+
+  $: activeQuality = activeWriteup
+    ? activeWriteup.quality || computeFallbackWriteupQuality(activeWriteup)
+    : null
+  $: activeQualityMissing = Array.isArray(activeQuality?.missing) ? activeQuality.missing : []
+  $: activeQualityMissingTooltip =
+    activeQuality && !activeQuality.passed && activeQualityMissing.length > 0
+      ? $t('reHarness.harness.writeup.qualityMissingTooltip', {
+          items: activeQualityMissing.join(', '),
+        })
+      : ''
+  $: parsedMarkdownBlocks =
+    activeWriteup && activeWriteup.format !== 'html_arxiv' && mdViewMode === 'preview'
+      ? parseMarkdownBlocks(activeWriteup.content)
+      : []
+
+  $: if (!activeWriteup || activeWriteup.format !== 'html_arxiv') {
+    paperFullscreenOpen = false
+  }
 
   $: finishedTrialsCount = trials.filter((tr) =>
     ['completed', 'error', 'cancelled', 'paused'].includes(tr.status),
@@ -354,9 +379,10 @@
     }
   }
 
-  async function handleGenerateWriteup() {
+  async function handleGenerateWriteup(overrideSkillId = '') {
     if (generatingWriteup) return
-    if (!writeupSkillId) {
+    const targetSkillId = String(overrideSkillId || writeupSkillId || '').trim()
+    if (!targetSkillId) {
       toast.error(translate('reHarness.harness.validation.selectWriteupSkill'))
       return
     }
@@ -366,7 +392,7 @@
       const created = await generateREWriteup({
         case_id: currentCaseId,
         case_name: currentCaseName,
-        skill_id: writeupSkillId,
+        skill_id: targetSkillId,
         profile_id: writeupProfileId,
         author: String(writeupAuthor || '0xAF').trim() || '0xAF',
         locale: $locale,
@@ -377,10 +403,12 @@
       if (destroyed) return
       if (created?.format === 'html_arxiv') {
         htmlViewMode = 'preview'
+      } else {
+        mdViewMode = 'preview'
       }
       toast.success(
         translate('reHarness.harness.toast.writeupGenerated', {
-          title: created?.title || created?.skill_name || writeupSkillId,
+          title: created?.title || created?.skill_name || targetSkillId,
         }),
       )
     } catch (err) {
@@ -391,6 +419,35 @@
       }
     } finally {
       if (!destroyed) generatingWriteup = false
+    }
+  }
+
+  async function handleRegenerateWriteup(writeup) {
+    if (generatingWriteup) return
+    const preferredId = String(writeup?.skill_id || '').trim()
+    const validIds = new Set(availableWriteupSkills.map((s) => s.id))
+    const targetSkillId =
+      preferredId && validIds.has(preferredId)
+        ? preferredId
+        : writeupSkillId || availableWriteupSkills[0]?.id || ''
+    if (targetSkillId && validIds.has(targetSkillId)) {
+      writeupSkillId = targetSkillId
+    }
+    await handleGenerateWriteup(targetSkillId)
+  }
+
+  async function copyCodeBlock(code, isMermaid = false) {
+    if (!code) return
+    const msgKey = isMermaid
+      ? 'reHarness.harness.toast.copiedMermaid'
+      : 'reHarness.harness.toast.copiedCode'
+    await copyToClipboard(code, translate(msgKey))
+  }
+
+  function handleWindowKeydown(e) {
+    if (paperFullscreenOpen && e.key === 'Escape') {
+      e.preventDefault()
+      paperFullscreenOpen = false
     }
   }
 
@@ -515,6 +572,8 @@
     }
   })
 </script>
+
+<svelte:window on:keydown={handleWindowKeydown} />
 
 <div class="re-harness-panel">
   <!-- Active Case Header & Controls -->
@@ -1409,7 +1468,7 @@
           icon="sparkles"
           loading={generatingWriteup}
           disabled={enabledProfiles.length === 0 || !writeupSkillId}
-          on:click={handleGenerateWriteup}
+          on:click={() => handleGenerateWriteup()}
         >
           {generatingWriteup
             ? $t('reHarness.harness.writeup.generatingBtn')
@@ -1435,6 +1494,8 @@
                 reHarnessActiveWriteupId.set(item.id)
                 if (item.format === 'html_arxiv') {
                   htmlViewMode = 'preview'
+                } else {
+                  mdViewMode = 'preview'
                 }
               }}
             >
@@ -1509,6 +1570,36 @@
                   <span>{$t('reHarness.harness.writeup.sourceTab')}</span>
                 </button>
               </div>
+
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="maximize"
+                on:click={() => (paperFullscreenOpen = true)}
+              >
+                {$t('reHarness.harness.writeup.fullscreenBtn')}
+              </Button>
+            {:else}
+              <div class="segmented-pills">
+                <button
+                  type="button"
+                  class="seg-pill"
+                  class:active={mdViewMode === 'preview'}
+                  on:click={() => (mdViewMode = 'preview')}
+                >
+                  <Icon name="eye" size={12} />
+                  <span>{$t('reHarness.harness.writeup.mdPreviewTab')}</span>
+                </button>
+                <button
+                  type="button"
+                  class="seg-pill"
+                  class:active={mdViewMode === 'source'}
+                  on:click={() => (mdViewMode = 'source')}
+                >
+                  <Icon name="code" size={12} />
+                  <span>{$t('reHarness.harness.writeup.mdSourceTab')}</span>
+                </button>
+              </div>
             {/if}
 
             <Button
@@ -1577,7 +1668,81 @@
           </div>
         {/if}
 
-        <!-- Safe Output Body (strict sandbox="" iframe for arXiv HTML, no raw HTML injection) -->
+        <!-- Format & Completeness Quality Telemetry Strip -->
+        {#if activeQuality}
+          <div
+            class="quality-audit-bar"
+            class:is-pass={activeQuality.passed}
+            class:is-warn={!activeQuality.passed}
+          >
+            <div class="quality-audit-left">
+              <span class="quality-status-wrap" title={activeQualityMissingTooltip || undefined}>
+                {#if activeQuality.passed}
+                  <Badge variant="success" size="xs" dot>
+                    {$t('reHarness.harness.writeup.qualityPass')}
+                  </Badge>
+                {:else}
+                  <Badge variant="warning" size="xs" dot>
+                    {$t('reHarness.harness.writeup.qualityNeedsExpansion')}
+                  </Badge>
+                {/if}
+              </span>
+
+              {#if activeQuality.estimated}
+                <Badge variant="neutral" size="xs">
+                  {$t('reHarness.harness.writeup.qualityEstimatedTag')}
+                </Badge>
+              {/if}
+
+              <div class="quality-pills mono tabular-nums">
+                <span class="quality-pill">
+                  {$t('reHarness.harness.writeup.qualitySections', { count: activeQuality.sections })}
+                </span>
+                <span class="quality-pill">
+                  {$t('reHarness.harness.writeup.qualityTables', { count: activeQuality.tables })}
+                </span>
+                <span class="quality-pill">
+                  {$t('reHarness.harness.writeup.qualityFigures', { count: activeQuality.figures })}
+                </span>
+                <span class="quality-pill">
+                  {$t('reHarness.harness.writeup.qualityCode', { count: activeQuality.code_blocks })}
+                </span>
+                <span class="quality-pill">
+                  {$t('reHarness.harness.writeup.qualityChars', {
+                    count: formatCount(activeQuality.char_count),
+                  })}
+                </span>
+                {#if activeWriteup.format === 'html_arxiv' && activeQuality.has_house_css}
+                  <span class="quality-pill quality-pill-ok">
+                    <Icon name="check" size={10} />
+                    <span>{$t('reHarness.harness.writeup.qualityHouseCss')}</span>
+                  </span>
+                {/if}
+              </div>
+
+              {#if !activeQuality.passed && activeQualityMissing.length > 0}
+                <span class="quality-missing-hint mono truncate" title={activeQualityMissingTooltip}>
+                  {activeQualityMissing.join(' · ')}
+                </span>
+              {/if}
+            </div>
+
+            <div class="quality-audit-actions">
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="refresh"
+                loading={generatingWriteup}
+                disabled={enabledProfiles.length === 0 || (!activeWriteup.skill_id && !writeupSkillId)}
+                on:click={() => handleRegenerateWriteup(activeWriteup)}
+              >
+                {$t('reHarness.harness.writeup.regenerateFullBtn')}
+              </Button>
+            </div>
+          </div>
+        {/if}
+
+        <!-- Safe Output Body (strict sandbox="" iframe for arXiv HTML, zero raw HTML Markdown reader) -->
         {#if activeWriteup.format === 'html_arxiv' && htmlViewMode === 'preview'}
           <div class="arxiv-frame-wrap">
             <iframe
@@ -1589,6 +1754,147 @@
               srcdoc={activeWriteup.content}
             ></iframe>
           </div>
+        {:else if activeWriteup.format !== 'html_arxiv' && mdViewMode === 'preview'}
+          <article class="md-reader">
+            {#each parsedMarkdownBlocks as block (block.id)}
+              {#if block.type === 'heading'}
+                {#if block.level === 1}
+                  <h1 class="md-h1">
+                    {#each parseInlineTokens(block.text) as tok, ti (ti)}
+                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                    {/each}
+                  </h1>
+                {:else if block.level === 2}
+                  <h2 class="md-h2">
+                    {#each parseInlineTokens(block.text) as tok, ti (ti)}
+                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                    {/each}
+                  </h2>
+                {:else if block.level === 3}
+                  <h3 class="md-h3">
+                    {#each parseInlineTokens(block.text) as tok, ti (ti)}
+                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                    {/each}
+                  </h3>
+                {:else}
+                  <h4 class="md-h4">
+                    {#each parseInlineTokens(block.text) as tok, ti (ti)}
+                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                    {/each}
+                  </h4>
+                {/if}
+              {:else if block.type === 'table'}
+                <div class="md-table-wrap">
+                  <table class="md-table">
+                    <thead>
+                      <tr>
+                        {#each block.headers as header, ci (ci)}
+                          <th style="text-align: {block.alignments[ci] || 'left'}">
+                            {#each parseInlineTokens(header) as tok, ti (ti)}
+                              {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                            {/each}
+                          </th>
+                        {/each}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {#each block.rows as row, ri (ri)}
+                        <tr>
+                          {#each row as cell, ci (ci)}
+                            <td style="text-align: {block.alignments[ci] || 'left'}">
+                              {#each parseInlineTokens(cell) as tok, ti (ti)}
+                                {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                              {/each}
+                            </td>
+                          {/each}
+                        </tr>
+                      {/each}
+                    </tbody>
+                  </table>
+                </div>
+              {:else if block.type === 'mermaid'}
+                <div class="md-diagram-card">
+                  <div class="md-card-head">
+                    <div class="md-card-head-left">
+                      <Icon name="layers" size={12} />
+                      <Badge variant="purple" size="xs" dot>
+                        {$t('reHarness.harness.writeup.mermaidBadge')}
+                      </Badge>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="copy"
+                      on:click={() => copyCodeBlock(block.code, true)}
+                    >
+                      {$t('reHarness.harness.writeup.copyCodeBtn')}
+                    </Button>
+                  </div>
+                  <pre class="md-code-pre mono"><code>{block.code}</code></pre>
+                </div>
+              {:else if block.type === 'code'}
+                <div class="md-code-card">
+                  <div class="md-card-head">
+                    <div class="md-card-head-left">
+                      <Icon name="code" size={12} />
+                      <Badge variant="neutral" size="xs" mono>
+                        {block.lang || $t('reHarness.harness.writeup.codePlainLabel')}
+                      </Badge>
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="copy"
+                      on:click={() => copyCodeBlock(block.code, false)}
+                    >
+                      {$t('reHarness.harness.writeup.copyCodeBtn')}
+                    </Button>
+                  </div>
+                  <pre class="md-code-pre mono"><code>{block.code}</code></pre>
+                </div>
+              {:else if block.type === 'blockquote'}
+                <blockquote class="md-blockquote">
+                  {#each block.paragraphs as para, pi (pi)}
+                    <p>
+                      {#each parseInlineTokens(para) as tok, ti (ti)}
+                        {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                      {/each}
+                    </p>
+                  {/each}
+                </blockquote>
+              {:else if block.type === 'list'}
+                {#if block.ordered}
+                  <ol class="md-list md-ol">
+                    {#each block.items as item, ii (ii)}
+                      <li>
+                        {#each parseInlineTokens(item) as tok, ti (ti)}
+                          {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                        {/each}
+                      </li>
+                    {/each}
+                  </ol>
+                {:else}
+                  <ul class="md-list md-ul">
+                    {#each block.items as item, ii (ii)}
+                      <li>
+                        {#each parseInlineTokens(item) as tok, ti (ti)}
+                          {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                        {/each}
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+              {:else if block.type === 'hr'}
+                <hr class="md-hr" />
+              {:else if block.type === 'paragraph'}
+                <p class="md-p">
+                  {#each parseInlineTokens(block.text) as tok, ti (ti)}
+                    {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                  {/each}
+                </p>
+              {/if}
+            {/each}
+          </article>
         {:else}
           <pre class="writeup-source mono"><code>{activeWriteup.content}</code></pre>
         {/if}
@@ -1596,6 +1902,107 @@
     {/if}
   </section>
 </div>
+
+<!-- Fullscreen arXiv HTML Paper Reading Modal (strict sandbox="" zero scripts) -->
+{#if paperFullscreenOpen && activeWriteup && activeWriteup.format === 'html_arxiv'}
+  <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
+  <div
+    class="paper-modal-backdrop"
+    transition:fade={{ duration: 130 }}
+    on:click|self={() => (paperFullscreenOpen = false)}
+  >
+    <div
+      class="paper-modal-shell"
+      role="dialog"
+      aria-modal="true"
+      aria-label={$t('reHarness.harness.writeup.fullscreenModalAria', {
+        title: activeWriteup.title || activeWriteup.skill_name || 'arXiv',
+      })}
+      transition:scale={{ start: 0.97, duration: 140 }}
+    >
+      <header class="paper-modal-header">
+        <div class="paper-modal-title-group">
+          <h4 class="paper-modal-title truncate" title={activeWriteup.title}>
+            {activeWriteup.title || activeWriteup.skill_name || activeWriteup.skill_id}
+          </h4>
+          <div class="paper-modal-badges">
+            <Badge variant="purple" size="xs" mono>
+              {$t('reHarness.formats.html_arxiv')}
+            </Badge>
+            {#if activeWriteup.model}
+              <Badge variant="neutral" size="xs" mono>{activeWriteup.model}</Badge>
+            {/if}
+            <Badge variant="success" size="xs" dot>
+              {$t('reHarness.harness.writeup.sandboxBadge')}
+            </Badge>
+            {#if activeQuality}
+              <span class="quality-status-wrap" title={activeQualityMissingTooltip || undefined}>
+                <Badge variant={activeQuality.passed ? 'success' : 'warning'} size="xs" dot>
+                  {activeQuality.passed
+                    ? $t('reHarness.harness.writeup.qualityPass')
+                    : $t('reHarness.harness.writeup.qualityNeedsExpansion')}
+                </Badge>
+              </span>
+            {/if}
+          </div>
+        </div>
+
+        <div class="paper-modal-actions">
+          <Button
+            variant="secondary"
+            size="xs"
+            icon="copy"
+            on:click={() => copyWriteupContent(activeWriteup)}
+          >
+            {$t('reHarness.harness.writeup.copyHtmlBtn')}
+          </Button>
+          <Button
+            variant="secondary"
+            size="xs"
+            icon="download"
+            on:click={() => downloadWriteup(activeWriteup)}
+          >
+            {$t('reHarness.harness.writeup.downloadHtmlBtn')}
+          </Button>
+          <Button
+            variant={lastSavedNoteWriteupId === activeWriteup.id ? 'success' : 'secondary'}
+            size="xs"
+            icon={lastSavedNoteWriteupId === activeWriteup.id ? 'check' : 'bookmark'}
+            loading={savingNote}
+            on:click={() => handleSaveWriteupToNote(activeWriteup)}
+          >
+            {#if savingNote}
+              {$t('reHarness.harness.writeup.savingNoteBtn')}
+            {:else if lastSavedNoteWriteupId === activeWriteup.id}
+              {$t('reHarness.harness.writeup.savedNoteBadge')}
+            {:else}
+              {$t('reHarness.harness.writeup.saveNoteBtn')}
+            {/if}
+          </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="x"
+            on:click={() => (paperFullscreenOpen = false)}
+          >
+            {$t('reHarness.harness.writeup.exitFullscreenBtn')}
+          </Button>
+        </div>
+      </header>
+
+      <div class="paper-modal-body">
+        <iframe
+          class="paper-modal-iframe"
+          title={$t('reHarness.harness.writeup.iframeTitle', {
+            title: activeWriteup.title || activeWriteup.skill_name || 'arXiv',
+          })}
+          sandbox=""
+          srcdoc={activeWriteup.content}
+        ></iframe>
+      </div>
+    </div>
+  </div>
+{/if}
 
 <style>
   .re-harness-panel {
@@ -2836,19 +3243,320 @@
     text-decoration: underline;
   }
 
+  /* Quality Audit Telemetry Strip */
+  .quality-audit-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 8px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+  }
+
+  .quality-audit-bar.is-pass {
+    border-color: var(--status-success-border);
+    background: color-mix(in srgb, var(--status-success-bg) 55%, var(--bg-elevated));
+  }
+
+  .quality-audit-bar.is-warn {
+    border-color: var(--status-warning-border);
+    background: color-mix(in srgb, var(--status-warning-bg) 55%, var(--bg-elevated));
+  }
+
+  .quality-audit-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+    flex: 1 1 320px;
+  }
+
+  .quality-status-wrap {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .quality-pills {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .quality-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-size: var(--text-2xs);
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .quality-pill-ok {
+    color: var(--status-success);
+    border-color: var(--status-success-border);
+    background: var(--status-success-bg);
+  }
+
+  .quality-missing-hint {
+    max-width: 280px;
+    font-size: var(--text-2xs);
+    color: var(--status-warning);
+  }
+
+  .quality-audit-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  /* arXiv Paper Preview Frame */
   .arxiv-frame-wrap {
     border-radius: var(--radius-md);
     overflow: hidden;
-    border: 1px solid var(--border-default);
+    border: 1px solid var(--border-strong);
     background: #ffffff;
+    box-shadow: var(--shadow-sm);
   }
 
   .arxiv-preview-frame {
     display: block;
     width: 100%;
-    height: 640px;
+    height: 760px;
     border: none;
     background: #ffffff;
+  }
+
+  /* Pure-Svelte Zero Raw-HTML Formatted Markdown Reader */
+  .md-reader {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 22px 26px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    max-height: 760px;
+    overflow-y: auto;
+    line-height: var(--leading-relaxed);
+  }
+
+  .md-h1 {
+    font-size: var(--text-xl);
+    font-weight: 700;
+    color: var(--text-primary);
+    line-height: var(--leading-tight);
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-strong);
+    margin-top: 4px;
+  }
+
+  .md-h2 {
+    font-size: var(--text-lg);
+    font-weight: 650;
+    color: var(--text-primary);
+    line-height: var(--leading-tight);
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border-default);
+    margin-top: 10px;
+  }
+
+  .md-h3 {
+    font-size: var(--text-md);
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: var(--leading-tight);
+    margin-top: 6px;
+  }
+
+  .md-h4 {
+    font-size: var(--text-base);
+    font-weight: 600;
+    color: var(--text-secondary);
+    line-height: var(--leading-tight);
+    margin-top: 4px;
+  }
+
+  .md-p {
+    font-size: var(--text-base);
+    color: var(--text-secondary);
+    line-height: var(--leading-relaxed);
+  }
+
+  .md-p strong,
+  .md-list strong,
+  .md-blockquote strong,
+  .md-table strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .md-inline-code {
+    font-size: 0.9em;
+    padding: 1px 5px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--accent);
+    word-break: break-word;
+  }
+
+  .md-link {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .md-link:hover {
+    color: var(--accent-hover);
+  }
+
+  .md-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+  }
+
+  .md-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--text-sm);
+    line-height: var(--leading-normal);
+  }
+
+  .md-table th {
+    padding: 8px 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-strong);
+    white-space: nowrap;
+  }
+
+  .md-table td {
+    padding: 7px 12px;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border-subtle);
+    vertical-align: top;
+  }
+
+  .md-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+
+  .md-table tbody tr:nth-child(even) {
+    background: var(--bg-subtle);
+  }
+
+  .md-table tbody tr:hover {
+    background: var(--bg-hover);
+  }
+
+  .md-code-card,
+  .md-diagram-card {
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-default);
+    background: var(--bg-app);
+    overflow: hidden;
+  }
+
+  .md-diagram-card {
+    border-color: var(--status-purple-border);
+    background: color-mix(in srgb, var(--status-purple-bg) 30%, var(--bg-app));
+  }
+
+  .md-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .md-diagram-card .md-card-head {
+    background: var(--status-purple-bg);
+    border-bottom-color: var(--status-purple-border);
+  }
+
+  .md-card-head-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-muted);
+  }
+
+  .md-diagram-card .md-card-head-left {
+    color: var(--status-purple);
+  }
+
+  .md-code-pre {
+    margin: 0;
+    padding: 12px 14px;
+    font-size: var(--text-xs);
+    line-height: var(--leading-relaxed);
+    color: var(--text-primary);
+    overflow-x: auto;
+    white-space: pre;
+  }
+
+  .md-blockquote {
+    margin: 0;
+    padding: 10px 14px;
+    border-left: 3px solid var(--accent);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    background: var(--accent-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .md-blockquote p {
+    font-size: var(--text-sm);
+    color: var(--text-primary);
+    line-height: var(--leading-normal);
+  }
+
+  .md-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-left: 20px;
+    font-size: var(--text-base);
+    color: var(--text-secondary);
+    line-height: var(--leading-relaxed);
+  }
+
+  .md-ul {
+    list-style: disc;
+  }
+
+  .md-ol {
+    list-style: decimal;
+  }
+
+  .md-list li::marker {
+    color: var(--accent);
+  }
+
+  .md-hr {
+    border: none;
+    border-top: 1px solid var(--border-default);
+    margin: 4px 0;
   }
 
   .writeup-source {
@@ -2862,7 +3570,90 @@
     line-height: var(--leading-relaxed);
     white-space: pre-wrap;
     word-break: break-word;
-    max-height: 600px;
+    max-height: 760px;
     overflow: auto;
+  }
+
+  /* Fullscreen arXiv HTML Paper Reading Modal */
+  .paper-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    background: rgba(7, 9, 14, 0.78);
+    backdrop-filter: blur(6px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+
+  .paper-modal-shell {
+    width: 94vw;
+    height: 92vh;
+    max-width: 1520px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: var(--radius-xl);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    box-shadow: var(--shadow-lg);
+  }
+
+  .paper-modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 11px 16px;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--border-default);
+    flex-shrink: 0;
+  }
+
+  .paper-modal-title-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+    flex: 1 1 320px;
+  }
+
+  .paper-modal-title {
+    font-size: var(--text-base);
+    font-weight: 600;
+    color: var(--text-primary);
+    max-width: 460px;
+  }
+
+  .paper-modal-badges {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .paper-modal-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .paper-modal-body {
+    flex: 1;
+    min-height: 0;
+    background: #ffffff;
+  }
+
+  .paper-modal-iframe {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: none;
+    background: #ffffff;
   }
 </style>

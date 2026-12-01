@@ -1573,3 +1573,242 @@ func TestEnsureSelfContainedHTMLDocument_TruncatedPlacesSVGInsideBody(t *testing
 		t.Fatalf("expected <figure> (%d) before </body> (%d) before </html> (%d)", figIdx, bodyCloseIdx, htmlCloseIdx)
 	}
 }
+
+func TestDeleteWriteupAndPathConfinement(t *testing.T) {
+	var mode atomic.Value
+	mode.Store("markdown")
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode.Load().(string) {
+		case "markdown":
+			writeOpenAIMockResp(w, makeCompliantMarkdownWriteup("Delete Test Markdown", "Details"), "", 120, 80)
+		default:
+			writeOpenAIMockResp(w, makeCompliantArxivHTMLWriteup("Delete Test arXiv", "Details"), "", 150, 90)
+		}
+	})
+
+	runner, store, _, baseURL := setupHarnessTestEnv(t, handler)
+	if _, err := store.UpsertProfile(ProviderConfig{
+		ID:       "prof-del",
+		Name:     "Delete Writer",
+		Provider: ProviderOpenAICompat,
+		BaseURL:  baseURL + "/v1",
+		APIKey:   "sk-delete-test-1234",
+		Model:    "del-model",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	_ = store.SetActiveProfile("prof-del")
+
+	caseID := "case-delete-writeup"
+	mdSkill := HarnessSkillContext{
+		ID:           "reverse-writeup",
+		Name:         "Reverse Writeup",
+		OutputFormat: WriteupFormatMarkdown,
+		PromptBody:   "Generate markdown writeup.",
+	}
+	arxivSkill := HarnessSkillContext{
+		ID:           "arxiv-writeup",
+		Name:         "arXiv Paper",
+		OutputFormat: WriteupFormatHTMLArxiv,
+		PromptBody:   "Generate arXiv paper.",
+	}
+
+	mdW, err := runner.GenerateWriteup(context.Background(), WriteupGenerateRequest{
+		CaseID:     caseID,
+		SkillID:    "reverse-writeup",
+		SaveToDisk: true,
+	}, mdSkill, nil)
+	if err != nil {
+		t.Fatalf("GenerateWriteup(markdown): %v", err)
+	}
+	mode.Store("arxiv")
+	htmlW, err := runner.GenerateWriteup(context.Background(), WriteupGenerateRequest{
+		CaseID:     caseID,
+		SkillID:    "arxiv-writeup",
+		SaveToDisk: true,
+	}, arxivSkill, nil)
+	if err != nil {
+		t.Fatalf("GenerateWriteup(arxiv): %v", err)
+	}
+
+	// Both files must exist before deletion.
+	if _, err := os.Stat(mdW.SavedPath); err != nil {
+		t.Fatalf("expected markdown report on disk: %v", err)
+	}
+	if _, err := os.Stat(htmlW.SavedPath); err != nil {
+		t.Fatalf("expected html report on disk: %v", err)
+	}
+
+	// 1. Validation errors.
+	if _, err := runner.DeleteWriteup(caseID, ""); err == nil {
+		t.Fatal("expected error for empty writeupID")
+	}
+	if _, err := runner.DeleteWriteup("../escape", mdW.ID); err == nil {
+		t.Fatal("expected error for invalid caseID")
+	}
+	if _, err := runner.DeleteWriteup(caseID, "wrp-does-not-exist"); err == nil {
+		t.Fatal("expected error for unknown writeupID")
+	}
+
+	// 2. Delete Markdown writeup: removes entry and managed .md file, preserves .html.
+	updated, err := runner.DeleteWriteup(caseID, mdW.ID)
+	if err != nil {
+		t.Fatalf("DeleteWriteup(md): %v", err)
+	}
+	if len(updated.Writeups) != 1 || updated.Writeups[0].ID != htmlW.ID {
+		t.Fatalf("expected only html writeup remaining, got %+v", updated.Writeups)
+	}
+	if _, err := os.Stat(mdW.SavedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected deleted markdown report to be removed from disk, stat err=%v", err)
+	}
+	if _, err := os.Stat(htmlW.SavedPath); err != nil {
+		t.Fatalf("expected remaining html report to still exist: %v", err)
+	}
+
+	// Verify persisted file has 0600 permissions and only 1 writeup.
+	runPath, err := runner.harnessFilePath(caseID)
+	if err != nil {
+		t.Fatalf("harnessFilePath: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, statErr := os.Stat(runPath); statErr != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 persisted run JSON, statErr=%v perm=%o", statErr, fi.Mode().Perm())
+		}
+	}
+	reloaded, err := runner.GetRun(caseID)
+	if err != nil || len(reloaded.Writeups) != 1 || reloaded.Writeups[0].ID != htmlW.ID {
+		t.Fatalf("reloaded GetRun mismatch: err=%v writeups=%+v", err, reloaded.Writeups)
+	}
+
+	// 3. Delete writeup whose on-disk file was already deleted (os.ErrNotExist ignored).
+	if err := os.Remove(htmlW.SavedPath); err != nil {
+		t.Fatalf("pre-remove html report: %v", err)
+	}
+	updated2, err := runner.DeleteWriteup(caseID, htmlW.ID)
+	if err != nil {
+		t.Fatalf("DeleteWriteup(already-missing file): %v", err)
+	}
+	if len(updated2.Writeups) != 0 {
+		t.Fatalf("expected 0 writeups remaining, got %d", len(updated2.Writeups))
+	}
+
+	// 4. Path confinement: tampered SavedPath entries must NEVER delete files outside reportsDir.
+	outsideDir := t.TempDir()
+	outsideDirect := filepath.Join(outsideDir, "direct-secret.txt")
+	if err := os.WriteFile(outsideDirect, []byte("keep-direct"), 0o600); err != nil {
+		t.Fatalf("write outsideDirect: %v", err)
+	}
+	outsideSymlinkTarget := filepath.Join(outsideDir, "symlink-secret.txt")
+	if err := os.WriteFile(outsideSymlinkTarget, []byte("keep-symlink"), 0o600); err != nil {
+		t.Fatalf("write outsideSymlinkTarget: %v", err)
+	}
+	capDirEscape := filepath.Join(filepath.Dir(runner.ReportsDir()), "escape-sentinel.txt")
+	if err := os.WriteFile(capDirEscape, []byte("keep-capdir"), 0o600); err != nil {
+		t.Fatalf("write capDirEscape: %v", err)
+	}
+
+	symDir := filepath.Join(runner.ReportsDir(), "sym-escape-dir")
+	symFile := filepath.Join(runner.ReportsDir(), "sym-escape-file.md")
+	symlinksSupported := runtime.GOOS != "windows"
+	if symlinksSupported {
+		if err := os.Symlink(outsideDir, symDir); err != nil {
+			t.Fatalf("symlink dir: %v", err)
+		}
+		if err := os.Symlink(outsideSymlinkTarget, symFile); err != nil {
+			t.Fatalf("symlink file: %v", err)
+		}
+	}
+
+	tamperedRun := &HarnessRun{
+		ID:         "hrn-tampered",
+		CaseID:     caseID,
+		ProfileIDs: []string{},
+		Status:     HarnessStatusCompleted,
+		Trials:     []HarnessTrial{},
+		Writeups: []GeneratedWriteup{
+			{ID: "wrp-outside", SkillID: "reverse-writeup", Format: WriteupFormatMarkdown, Title: "Outside", SavedPath: outsideDirect},
+			{ID: "wrp-dotdot", SkillID: "reverse-writeup", Format: WriteupFormatMarkdown, Title: "DotDot", SavedPath: filepath.Join(runner.ReportsDir(), "..", "escape-sentinel.txt")},
+			{ID: "wrp-symdir", SkillID: "reverse-writeup", Format: WriteupFormatMarkdown, Title: "SymDir", SavedPath: filepath.Join(symDir, "direct-secret.txt")},
+			{ID: "wrp-symfile", SkillID: "reverse-writeup", Format: WriteupFormatMarkdown, Title: "SymFile", SavedPath: symFile},
+		},
+		CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	rawTampered, err := json.MarshalIndent(tamperedRun, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal tampered run: %v", err)
+	}
+	if err := os.WriteFile(runPath, rawTampered, 0o600); err != nil {
+		t.Fatalf("write tampered run: %v", err)
+	}
+
+	for _, wid := range []string{"wrp-outside", "wrp-dotdot", "wrp-symdir", "wrp-symfile"} {
+		if _, err := runner.DeleteWriteup(caseID, wid); err != nil {
+			t.Fatalf("DeleteWriteup(%s): %v", wid, err)
+		}
+	}
+
+	for _, protected := range []string{outsideDirect, outsideSymlinkTarget, capDirEscape} {
+		if _, err := os.Stat(protected); err != nil {
+			t.Fatalf("path confinement breach: protected file %s was removed or inaccessible: %v", protected, err)
+		}
+	}
+	if symlinksSupported {
+		if _, err := os.Lstat(symFile); err != nil {
+			t.Fatalf("expected symlink file inside reportsDir to be skipped (non-regular): %v", err)
+		}
+	}
+
+	// 5. Concurrent DeleteWriteup + GetRun against an active in-memory run (-race coverage).
+	managedFile := filepath.Join(runner.ReportsDir(), "active-managed.md")
+	if err := os.WriteFile(managedFile, []byte("# Active Managed\n"), 0o600); err != nil {
+		t.Fatalf("write managedFile: %v", err)
+	}
+	act := &activeHarnessRun{
+		run: &HarnessRun{
+			ID:         "hrn-active",
+			CaseID:     caseID,
+			ProfileIDs: []string{},
+			Status:     HarnessStatusRunning,
+			Trials:     []HarnessTrial{},
+			Writeups: []GeneratedWriteup{
+				{ID: "wrp-act-1", Format: WriteupFormatMarkdown, Title: "Act 1", SavedPath: managedFile, PromptTokens: 10, CompletionTokens: 5},
+				{ID: "wrp-act-2", Format: WriteupFormatHTMLArxiv, Title: "Act 2", PromptTokens: 20, CompletionTokens: 10},
+			},
+			TotalPromptTokens:     30,
+			TotalCompletionTokens: 15,
+			TotalTokens:           45,
+		},
+	}
+	if err := runner.registerActiveRun(caseID, act); err != nil {
+		t.Fatalf("registerActiveRun: %v", err)
+	}
+	defer runner.unregisterActiveRun(caseID, act, nil)
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				_, _ = runner.GetRun(caseID)
+			}
+		}()
+	}
+	afterActDel, err := runner.DeleteWriteup(caseID, "wrp-act-1")
+	wg.Wait()
+	if err != nil {
+		t.Fatalf("DeleteWriteup(active): %v", err)
+	}
+	if len(afterActDel.Writeups) != 1 || afterActDel.Writeups[0].ID != "wrp-act-2" {
+		t.Fatalf("unexpected active run writeups after delete: %+v", afterActDel.Writeups)
+	}
+	if afterActDel.TotalTokens != 30 {
+		t.Fatalf("expected recomputed TotalTokens=30, got %d", afterActDel.TotalTokens)
+	}
+	if _, err := os.Stat(managedFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected active managed file to be removed, stat err=%v", err)
+	}
+}

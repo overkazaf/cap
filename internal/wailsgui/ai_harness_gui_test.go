@@ -505,3 +505,124 @@ func TestGenerateREWriteupHydratesSingleModelAgentSession(t *testing.T) {
 		t.Fatalf("expected cached single-model AgentSession summary to be hydrated into writeup prompt")
 	}
 }
+
+func TestDeleteREWriteupGUI(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer func() {
+		if app.aiMgr != nil {
+			app.aiMgr.CancelAllAgents()
+			app.aiMgr.CancelAllHarnesses()
+		}
+	}()
+
+	createdCase, err := app.UpsertRECase(notes.UpsertCaseRequest{
+		Name:        "Writeup Delete GUI Case",
+		PackageName: "com.example.delwriteup",
+		TargetSO:    "libdel.so",
+	})
+	if err != nil {
+		t.Fatalf("UpsertRECase: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ := io.ReadAll(r.Body)
+		bodyStr := string(rawBody)
+		content := "# Reverse Writeup: Delete Test\n\n## Summary\nVerified `libdel.so`.\n"
+		if strings.Contains(bodyStr, "html_arxiv") || strings.Contains(bodyStr, "arxiv-writeup") {
+			content = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Delete Test arXiv Paper</title></head><body><h1>Delete Test arXiv Paper</h1><p>Content</p></body></html>`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-del-gui",
+			"model": "del-model",
+			"choices": []map[string]any{
+				{
+					"index":         0,
+					"message":       map[string]any{"role": "assistant", "content": content},
+					"finish_reason": "stop",
+				},
+			},
+			"usage": map[string]any{"prompt_tokens": 80, "completion_tokens": 40, "total_tokens": 120},
+		})
+	}))
+	defer srv.Close()
+
+	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
+		ID:       "prof-del-gui",
+		Name:     "GUI Delete Writer",
+		Provider: ai.ProviderOpenAICompat,
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-del-gui-test",
+		Model:    "del-model",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertAIProfile: %v", err)
+	}
+
+	mdW, err := app.GenerateREWriteup(ai.WriteupGenerateRequest{
+		CaseID:     createdCase.ID,
+		SkillID:    "reverse-writeup",
+		ProfileID:  "prof-del-gui",
+		SaveToDisk: true,
+	})
+	if err != nil {
+		t.Fatalf("GenerateREWriteup(markdown): %v", err)
+	}
+	arxivW, err := app.GenerateREWriteup(ai.WriteupGenerateRequest{
+		CaseID:     createdCase.ID,
+		SkillID:    "arxiv-writeup",
+		ProfileID:  "prof-del-gui",
+		SaveToDisk: true,
+	})
+	if err != nil {
+		t.Fatalf("GenerateREWriteup(arxiv): %v", err)
+	}
+
+	if _, err := os.Stat(mdW.SavedPath); err != nil {
+		t.Fatalf("expected md file on disk: %v", err)
+	}
+	if _, err := os.Stat(arxivW.SavedPath); err != nil {
+		t.Fatalf("expected arxiv file on disk: %v", err)
+	}
+
+	// Delete the Markdown writeup via Wails RPC.
+	afterFirst, err := app.DeleteREWriteup(createdCase.ID, mdW.ID)
+	if err != nil {
+		t.Fatalf("DeleteREWriteup(md): %v", err)
+	}
+	if len(afterFirst.Writeups) != 1 || afterFirst.Writeups[0].ID != arxivW.ID {
+		t.Fatalf("expected only arxiv writeup remaining, got %+v", afterFirst.Writeups)
+	}
+	if _, err := os.Stat(mdW.SavedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted md file to be removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(arxivW.SavedPath); err != nil {
+		t.Fatalf("expected remaining arxiv file on disk: %v", err)
+	}
+
+	// Deleting an already-removed ID returns an error.
+	if _, err := app.DeleteREWriteup(createdCase.ID, mdW.ID); err == nil {
+		t.Fatal("expected error when deleting already-removed writeup")
+	}
+
+	// Delete the remaining arXiv HTML writeup.
+	afterSecond, err := app.DeleteREWriteup(createdCase.ID, arxivW.ID)
+	if err != nil {
+		t.Fatalf("DeleteREWriteup(arxiv): %v", err)
+	}
+	if len(afterSecond.Writeups) != 0 {
+		t.Fatalf("expected 0 writeups remaining, got %d", len(afterSecond.Writeups))
+	}
+	if _, err := os.Stat(arxivW.SavedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected deleted arxiv file to be removed, stat err=%v", err)
+	}
+
+	// Persisted reload confirms empty writeups slice.
+	reloaded, err := app.GetREHarnessRun(createdCase.ID)
+	if err != nil {
+		t.Fatalf("GetREHarnessRun: %v", err)
+	}
+	if len(reloaded.Writeups) != 0 {
+		t.Fatalf("expected 0 writeups on reload, got %d", len(reloaded.Writeups))
+	}
+}

@@ -344,6 +344,15 @@ func (m *Manager) GenerateWriteupStream(
 	return m.harness.GenerateWriteup(ctx, req, skillToHarnessContext(sk), emit)
 }
 
+// DeleteWriteup deletes a single generated writeup from the active or persisted
+// HarnessRun for caseID, safely removing its managed on-disk report file if present.
+func (m *Manager) DeleteWriteup(caseID, writeupID string) (*HarnessRun, error) {
+	if m == nil || m.harness == nil {
+		return nil, errors.New("harness runner is not initialized")
+	}
+	return m.harness.DeleteWriteup(caseID, writeupID)
+}
+
 // GetUsageSummary returns aggregated AI token usage statistics and recent calls.
 func (m *Manager) GetUsageSummary(caseID string, limit int) *UsageSummary {
 	if m == nil || m.usage == nil {

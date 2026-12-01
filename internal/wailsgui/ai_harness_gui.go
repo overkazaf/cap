@@ -157,6 +157,16 @@ func (a *App) GenerateREWriteup(req ai.WriteupGenerateRequest) (*ai.GeneratedWri
 	return mgr.GenerateWriteupStream(a.appBaseContext(), req, a.emitHarnessEvent)
 }
 
+// DeleteREWriteup removes a single generated writeup from the case's harness run
+// and safely cleans up its managed report file on disk, returning the updated run.
+func (a *App) DeleteREWriteup(caseID, writeupID string) (*ai.HarnessRun, error) {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.DeleteWriteup(a.resolveAgentCaseID(caseID), writeupID)
+}
+
 func (a *App) lookupCaseForHarness(caseID string) *notes.Case {
 	notesMgr, err := a.ensureNotesManager()
 	if err != nil || notesMgr == nil {

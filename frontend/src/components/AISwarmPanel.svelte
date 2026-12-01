@@ -21,8 +21,10 @@
   import {
     SWARM_ROLES,
     SWARM_ROLE_IDS,
+    SWARM_MILESTONES,
     SWARM_STEP_OPTIONS,
     SWARM_STEPS_UNLIMITED,
+    SWARM_ROUNDS_UNLIMITED,
     SWARM_CONCURRENCY_OPTIONS,
     getSwarmRoleMeta,
     formatSwarmLiveMessage,
@@ -36,6 +38,7 @@
     loadAISwarmSession,
     startAISwarm,
     cancelAISwarm,
+    steerAISwarm,
     clearAISwarmSession,
     applySwarmEvent,
   } from '../lib/aiSwarmState.js'
@@ -59,9 +62,10 @@
   let setupExpanded = true
   let wasRunning = false
   let goal = ''
+  let infiniteMode = true
   let executionMode = 'staged' // 'staged' | 'concurrent'
   let maxConcurrency = 4
-  let maxStepsPerAgent = 30
+  let maxStepsPerAgent = SWARM_STEPS_UNLIMITED
   let synthesisProfileId = ''
   let selectedRoles = [...SWARM_ROLE_IDS]
   let roleModels = {
@@ -71,13 +75,14 @@
     'service-deployer': '',
   }
 
-  // Blackboard & lane UI state
+  // Blackboard, milestone, memory & lane UI state
   let blackboardExpanded = true
+  let workingMemoryOpen = false
   let laneStepsExpanded = {}
   let expandedThinking = {}
   let expandedOutputs = {}
 
-  // Action busy flags
+  // Action busy flags & live steering state
   let launching = false
   let resuming = false
   let stopping = false
@@ -87,6 +92,10 @@
   let savingNote = false
   let savedNoteSessionId = ''
   let followUpInput = ''
+  let steerRole = ''
+  let steerInput = ''
+  let steeringBusy = false
+  let recentSteerFeedback = null
 
   // 200ms live ticking timer state
   let runStartedAt = 0
@@ -131,6 +140,31 @@
   )
   $: showStickyFollowUp = Boolean(!$aiSwarmRunning && session)
 
+  // Infinite Session, Milestones, Working Memory & Steering reactives
+  $: effectiveInfiniteMode = session ? Boolean(session.infinite_mode) : infiniteMode
+  $: currentRound = Math.max(1, Number(session?.current_round) || 1)
+  $: compactionCount = Math.max(0, Number(session?.compaction_count) || 0)
+  $: workingMemory = session?.working_memory || null
+  $: hasWorkingMemoryData = Boolean(
+    workingMemory &&
+      (workingMemory.summary ||
+        workingMemory.confirmed_facts?.length > 0 ||
+        workingMemory.artifact_paths?.length > 0 ||
+        workingMemory.rejected_hypotheses?.length > 0 ||
+        workingMemory.open_questions?.length > 0),
+  )
+  $: showMemoryButton = Boolean(compactionCount > 0 || hasWorkingMemoryData)
+  $: milestoneItems = SWARM_MILESTONES.map((key) => ({
+    key,
+    label: $t(`aiSwarm.milestones.${key}`),
+    status: session?.milestones?.[key] || 'pending',
+  }))
+  $: steeringHistory = Array.isArray(session?.steering_history) ? session.steering_history : []
+  $: latestSteering =
+    steeringHistory.length > 0
+      ? steeringHistory[steeringHistory.length - 1]
+      : recentSteerFeedback
+
   // Prune stale per-role or synthesis profile selections if a profile is disabled/deleted
   $: {
     const validIds = new Set(enabledProfiles.map((p) => p.id))
@@ -173,6 +207,8 @@
     lastLoadedCaseId = currentCaseId
     confirmClear = false
     savedNoteSessionId = ''
+    workingMemoryOpen = false
+    recentSteerFeedback = null
     loadAISwarmSession(currentCaseId).then((loaded) => {
       if (destroyed) return
       if (!loaded) {
@@ -187,6 +223,9 @@
       }
       if (loaded.max_concurrency) {
         maxConcurrency = loaded.max_concurrency
+      }
+      if (typeof loaded.infinite_mode === 'boolean') {
+        infiniteMode = loaded.infinite_mode
       }
       if (loaded.max_steps_per_agent) {
         maxStepsPerAgent = loaded.max_steps_per_agent
@@ -547,6 +586,17 @@
   function laneLiveStatusInfo(lane, activityMap) {
     const act = activityMap?.[lane.role]
     if (lane.status === 'running' || (act && $aiSwarmRunning)) {
+      if (act?.phase === 'retrying') {
+        const attempt = Math.max(1, Number(act.retryAttempt) || Number(lane.retry_count) || 1)
+        const label = $t('aiSwarm.lanes.retryingStatus', { attempt })
+        return {
+          text: $t('aiSwarm.live.retrying', { attempt }),
+          chipText: label,
+          variant: 'warning',
+          pulse: true,
+          isTool: false,
+        }
+      }
       const lastStep =
         Array.isArray(lane.steps) && lane.steps.length > 0
           ? lane.steps[lane.steps.length - 1]
@@ -627,6 +677,16 @@
     }
   }
 
+  function toggleInfiniteMode() {
+    if ($aiSwarmRunning) return
+    infiniteMode = !infiniteMode
+    if (infiniteMode) {
+      maxStepsPerAgent = SWARM_STEPS_UNLIMITED
+    } else if (maxStepsPerAgent === SWARM_STEPS_UNLIMITED) {
+      maxStepsPerAgent = 30
+    }
+  }
+
   function applyGoalPreset() {
     goal = translate('aiSwarm.setup.presetGoal')
     selectedRoles = [...SWARM_ROLE_IDS]
@@ -675,6 +735,7 @@
 
     launching = true
     confirmClear = false
+    recentSteerFeedback = null
     try {
       const res = await startAISwarm({
         case_id: currentCaseId,
@@ -684,6 +745,8 @@
         execution_mode: executionMode,
         max_concurrency: maxConcurrency,
         max_steps_per_agent: maxStepsPerAgent,
+        infinite_mode: infiniteMode,
+        max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
         roles: selectedRoles,
         role_models: buildRoleModelsPayload(),
         synthesis_profile_id: synthesisProfileId,
@@ -734,6 +797,8 @@
         execution_mode: executionMode,
         max_concurrency: maxConcurrency,
         max_steps_per_agent: maxStepsPerAgent,
+        infinite_mode: infiniteMode,
+        max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
         roles: effectiveRoles,
         role_models: buildRoleModelsPayload(),
         synthesis_profile_id: synthesisProfileId,
@@ -785,6 +850,9 @@
       expandedThinking = {}
       expandedOutputs = {}
       followUpInput = ''
+      steerInput = ''
+      recentSteerFeedback = null
+      workingMemoryOpen = false
       savedNoteSessionId = ''
       setupExpanded = true
       toast.success(translate('aiSwarm.toast.cleared'))
@@ -794,6 +862,43 @@
       }
     } finally {
       if (!destroyed) clearing = false
+    }
+  }
+
+  async function handleSendSteering() {
+    if (steeringBusy || !$aiSwarmRunning) return
+    const cleanText = String(steerInput || '').trim()
+    if (!cleanText) {
+      toast.info(translate('aiSwarm.steering.emptyHint'))
+      return
+    }
+    steeringBusy = true
+    try {
+      await steerAISwarm(currentCaseId, steerRole, cleanText)
+      if (destroyed) return
+      recentSteerFeedback = {
+        id: `local-${Date.now()}`,
+        role: steerRole,
+        message: cleanText,
+        round: currentRound,
+        applied: false,
+        timestamp: new Date().toISOString(),
+      }
+      steerInput = ''
+      toast.success(translate('aiSwarm.steering.sentToast'))
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiSwarm.steering.failedToast', { error: err?.message || err }))
+      }
+    } finally {
+      if (!destroyed) steeringBusy = false
+    }
+  }
+
+  function handleSteeringKeydown(e) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      handleSendSteering()
     }
   }
 
@@ -923,6 +1028,11 @@
         <span class="context-summary truncate" title={collapsedSummaryText}>
           {compactSummaryText}
         </span>
+        {#if effectiveInfiniteMode}
+          <span class="tonal-pill v-accent infinite-strip-badge">
+            {$t('aiSwarm.setup.infiniteBadge')}
+          </span>
+        {/if}
         {#if session?.status && session.status !== 'idle' && !$aiSwarmRunning}
           <span class="tonal-pill v-{statusBadgeVariant(session.status)}">
             <span class="pill-dot"></span>
@@ -976,6 +1086,11 @@
           <span class="case-pill mono">
             {currentCaseName || $t('aiSwarm.header.noCase')}
           </span>
+          {#if effectiveInfiniteMode}
+            <span class="tonal-pill v-accent infinite-strip-badge">
+              {$t('aiSwarm.setup.infiniteBadge')}
+            </span>
+          {/if}
           {#if session?.status && session.status !== 'idle'}
             <span class="tonal-pill v-{statusBadgeVariant(session.status)}">
               <span class="pill-dot" class:pulse={$aiSwarmRunning}></span>
@@ -1007,6 +1122,171 @@
         </Button>
       </div>
     </header>
+  {/if}
+
+  <!-- Slim 5-Stage Live Milestone Progress Strip + Expandable Working Memory Inspector -->
+  {#if session}
+    <div class="milestone-rail-wrap" class:compact-rail={compact}>
+      <div class="milestone-strip" aria-label={$t('aiSwarm.milestones.ariaLabel')}>
+        <div class="milestone-chips">
+          {#each milestoneItems as item, mIdx (item.key)}
+            <span
+              class="milestone-chip s-{item.status}"
+              title={`${item.label} · ${$t(`aiSwarm.milestoneStatus.${item.status}`)}`}
+            >
+              {#if item.status === 'verified'}
+                <Icon name="check" size={10} />
+              {:else if item.status === 'running'}
+                <span class="pill-dot pulse"></span>
+              {:else if item.status === 'gap'}
+                <Icon name="alert-triangle" size={10} />
+              {:else}
+                <span class="pill-dot pending-dot"></span>
+              {/if}
+              <span>{item.label}</span>
+            </span>
+            {#if mIdx < milestoneItems.length - 1}
+              <span class="milestone-arrow" aria-hidden="true">
+                <Icon name="chevron-right" size={10} />
+              </span>
+            {/if}
+          {/each}
+        </div>
+
+        <div class="milestone-meta">
+          <span class="tonal-pill v-neutral mono tabular-nums">
+            {$t('aiSwarm.milestones.roundBadge', { round: currentRound })}
+          </span>
+          {#if showMemoryButton}
+            <button
+              type="button"
+              class="memory-pill-btn"
+              class:active={workingMemoryOpen}
+              aria-expanded={workingMemoryOpen}
+              on:click={() => (workingMemoryOpen = !workingMemoryOpen)}
+            >
+              <Icon name="layers" size={11} />
+              <span>
+                {compactionCount > 0
+                  ? $t('aiSwarm.milestones.compactionBtn', { count: compactionCount })
+                  : $t('aiSwarm.milestones.memoryBtn')}
+              </span>
+              <Icon name={workingMemoryOpen ? 'chevron-up' : 'chevron-down'} size={10} />
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      {#if workingMemoryOpen}
+        <div class="memory-inspector">
+          <div class="memory-inspector-head">
+            <div class="memory-head-left">
+              <Icon name="layers" size={12} />
+              <span class="memory-title">{$t('aiSwarm.memory.title')}</span>
+              {#if workingMemory?.compacted_up_to_step > 0}
+                <span class="memory-caption mono tabular-nums">
+                  {$t('aiSwarm.memory.compactedUpTo', { step: workingMemory.compacted_up_to_step })}
+                </span>
+              {/if}
+            </div>
+            <button
+              type="button"
+              class="strip-icon-btn"
+              title={$t('aiSwarm.memory.close')}
+              aria-label={$t('aiSwarm.memory.close')}
+              on:click={() => (workingMemoryOpen = false)}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          </div>
+
+          {#if !hasWorkingMemoryData}
+            <p class="memory-empty">{$t('aiSwarm.memory.empty')}</p>
+          {:else}
+            <div class="memory-sections">
+              {#if workingMemory.summary}
+                <div class="memory-block">
+                  <span class="memory-sub-label">{$t('aiSwarm.memory.summary')}</span>
+                  <p class="memory-summary-text">{workingMemory.summary}</p>
+                </div>
+              {/if}
+
+              {#if workingMemory.confirmed_facts.length > 0}
+                <div class="memory-block">
+                  <span class="memory-sub-label">
+                    {$t('aiSwarm.memory.confirmedFacts', { count: workingMemory.confirmed_facts.length })}
+                  </span>
+                  <ul class="memory-list">
+                    {#each workingMemory.confirmed_facts as fact, fIdx (`wm-fact-${fIdx}`)}
+                      <li>{fact}</li>
+                    {/each}
+                  </ul>
+                </div>
+              {/if}
+
+              {#if workingMemory.artifact_paths.length > 0}
+                <div class="memory-block">
+                  <span class="memory-sub-label">
+                    {$t('aiSwarm.memory.artifactPaths', { count: workingMemory.artifact_paths.length })}
+                  </span>
+                  <div class="memory-paths">
+                    {#each workingMemory.artifact_paths as artPath, aIdx (`wm-art-${aIdx}`)}
+                      <div class="copy-row">
+                        <Icon name="file-code" size={11} />
+                        <code class="mono truncate">{artPath}</code>
+                        <button
+                          type="button"
+                          class="row-copy-btn always-soft"
+                          title={$t('aiSwarm.synthesis.copyPath')}
+                          aria-label={$t('aiSwarm.synthesis.copyPath')}
+                          on:click={() => handleCopyText(artPath, true)}
+                        >
+                          <Icon name="copy" size={11} />
+                        </button>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
+              {#if workingMemory.rejected_hypotheses.length > 0 || workingMemory.open_questions.length > 0}
+                <div class="memory-two-col" class:single-col={compact}>
+                  {#if workingMemory.rejected_hypotheses.length > 0}
+                    <div class="memory-block muted-block">
+                      <span class="memory-sub-label">
+                        {$t('aiSwarm.memory.rejectedHypotheses', {
+                          count: workingMemory.rejected_hypotheses.length,
+                        })}
+                      </span>
+                      <ul class="memory-list muted">
+                        {#each workingMemory.rejected_hypotheses as rej, rIdx (`wm-rej-${rIdx}`)}
+                          <li>{rej}</li>
+                        {/each}
+                      </ul>
+                    </div>
+                  {/if}
+
+                  {#if workingMemory.open_questions.length > 0}
+                    <div class="memory-block warn-block">
+                      <span class="memory-sub-label">
+                        {$t('aiSwarm.memory.openQuestions', {
+                          count: workingMemory.open_questions.length,
+                        })}
+                      </span>
+                      <ul class="memory-list">
+                        {#each workingMemory.open_questions as q, qIdx (`wm-q-${qIdx}`)}
+                          <li>{q}</li>
+                        {/each}
+                      </ul>
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </div>
   {/if}
 
   <!-- Scrollable Content Area -->
@@ -1141,6 +1421,31 @@
                     </div>
                   </div>
                 {/each}
+              </div>
+            </div>
+
+            <!-- Infinite Session Mode Toggle -->
+            <div class="infinite-mode-row" class:enabled={infiniteMode}>
+              <div class="infinite-mode-copy">
+                <span class="infinite-mode-title">{$t('aiSwarm.setup.infiniteTitle')}</span>
+                <span class="infinite-mode-hint">{$t('aiSwarm.setup.infiniteHint')}</span>
+              </div>
+              <div class="infinite-mode-control">
+                <span class="infinite-mode-state">
+                  {infiniteMode ? $t('aiSwarm.setup.infiniteOn') : $t('aiSwarm.setup.infiniteOff')}
+                </span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={infiniteMode}
+                  aria-label={$t('aiSwarm.setup.infiniteTitle')}
+                  class="aurora-switch"
+                  class:checked={infiniteMode}
+                  disabled={$aiSwarmRunning}
+                  on:click={toggleInfiniteMode}
+                >
+                  <span class="aurora-switch-thumb"></span>
+                </button>
               </div>
             </div>
 
@@ -1436,6 +1741,23 @@
                   </span>
                   {#if lane.model}
                     <span class="model-tag mono" title={lane.model}>{lane.model}</span>
+                  {/if}
+                  {#if lane.current_round > 1}
+                    <span class="tonal-pill v-neutral mono tabular-nums lane-micro-pill">
+                      {$t('aiSwarm.lanes.roundMicro', { round: lane.current_round })}
+                    </span>
+                  {/if}
+                  {#if lane.compaction_count > 0}
+                    <span class="tonal-pill v-purple mono tabular-nums lane-micro-pill">
+                      <Icon name="layers" size={10} />
+                      <span>{$t('aiSwarm.lanes.compactedMicro', { count: lane.compaction_count })}</span>
+                    </span>
+                  {/if}
+                  {#if lane.retry_count > 0}
+                    <span class="tonal-pill v-warning mono tabular-nums lane-micro-pill">
+                      <Icon name="repeat" size={10} />
+                      <span>{$t('aiSwarm.lanes.retriedMicro', { count: lane.retry_count })}</span>
+                    </span>
                   {/if}
                 </div>
 
@@ -1906,42 +2228,101 @@
     {/if}
   </div>
 
-  <!-- Sleek Docked Footer Bar (Live Status while running, Follow-up & Continue when idle) -->
+  <!-- Sleek Docked Footer Bar (Live Status + Mid-Flight Steering while running, Follow-up & Continue when idle) -->
   {#if $aiSwarmRunning}
     <footer class="bottom-dock live-dock" class:edge-dock={compact}>
-      <div class="dock-left">
-        <span class="status-dot v-accent pulse"></span>
-        <span class="dock-active-count tabular-nums">
-          {$t('aiSwarm.dock.activeLanesCompact', {
-            active: Math.max(activeLaneCount, 1),
-            total: lanes.length || selectedRoles.length,
-          })}
-        </span>
-        <span class="metric-sep">·</span>
-        <span class="dock-message truncate" title={liveDockMessage}>
-          {liveDockMessage}
-        </span>
+      <div class="dock-status-row">
+        <div class="dock-left">
+          <span class="status-dot v-accent pulse"></span>
+          <span class="dock-active-count tabular-nums">
+            {$t('aiSwarm.dock.activeLanesCompact', {
+              active: Math.max(activeLaneCount, 1),
+              total: lanes.length || selectedRoles.length,
+            })}
+          </span>
+          <span class="metric-sep">·</span>
+          <span class="dock-message truncate" title={liveDockMessage}>
+            {liveDockMessage}
+          </span>
+        </div>
+
+        <div class="dock-right">
+          <span class="dock-telemetry mono tabular-nums">
+            {displayElapsedText} · {$t('aiSwarm.dock.tokShort', { count: formatCount(totalTokens) })}
+          </span>
+
+          <button
+            type="button"
+            class="soft-danger-btn"
+            disabled={stopping}
+            on:click={handleStopAll}
+          >
+            {#if stopping}
+              <span class="mini-spinner" aria-hidden="true"></span>
+            {:else}
+              <Icon name="square" size={11} />
+            {/if}
+            <span>{stopping ? $t('aiSwarm.dock.stopping') : $t('aiSwarm.dock.stopAllShort')}</span>
+          </button>
+        </div>
       </div>
 
-      <div class="dock-right">
-        <span class="dock-telemetry mono tabular-nums">
-          {displayElapsedText} · {$t('aiSwarm.dock.tokShort', { count: formatCount(totalTokens) })}
-        </span>
+      <!-- Live Mid-Flight Steering Input (injects guidance WITHOUT stopping running swarm) -->
+      <div class="dock-steering-row">
+        <select
+          class="cap-input steering-role-select"
+          aria-label={$t('aiSwarm.steering.targetAria')}
+          disabled={steeringBusy}
+          bind:value={steerRole}
+        >
+          <option value="">{$t('aiSwarm.steering.targetAll')}</option>
+          {#each SWARM_ROLES as roleMeta (roleMeta.id)}
+            <option value={roleMeta.id}>{$t(roleMeta.shortKey)}</option>
+          {/each}
+        </select>
+
+        <input
+          type="text"
+          class="cap-input steering-input"
+          placeholder={$t('aiSwarm.steering.placeholder')}
+          disabled={steeringBusy}
+          bind:value={steerInput}
+          on:keydown={handleSteeringKeydown}
+        />
 
         <button
           type="button"
-          class="soft-danger-btn"
-          disabled={stopping}
-          on:click={handleStopAll}
+          class="steer-send-btn"
+          disabled={steeringBusy || !steerInput.trim()}
+          on:click={handleSendSteering}
         >
-          {#if stopping}
+          {#if steeringBusy}
             <span class="mini-spinner" aria-hidden="true"></span>
           {:else}
-            <Icon name="square" size={11} />
+            <Icon name="send" size={11} />
           {/if}
-          <span>{stopping ? $t('aiSwarm.dock.stopping') : $t('aiSwarm.dock.stopAllShort')}</span>
+          <span>{steeringBusy ? $t('aiSwarm.steering.sending') : $t('aiSwarm.steering.sendBtn')}</span>
         </button>
       </div>
+
+      {#if latestSteering}
+        <div class="dock-steering-feedback">
+          <span class="tonal-pill v-success steering-ack-pill">
+            <Icon name="check" size={10} />
+            <span>
+              {latestSteering.applied
+                ? $t('aiSwarm.steering.appliedPill', { round: latestSteering.round || currentRound })
+                : $t('aiSwarm.steering.queuedPill')}
+            </span>
+          </span>
+          {#if latestSteering.role}
+            <span class="bb-role-tag">{roleShortLabel(latestSteering.role)}</span>
+          {/if}
+          <span class="steering-ack-text truncate" title={latestSteering.message}>
+            {latestSteering.message}
+          </span>
+        </div>
+      {/if}
     </footer>
   {:else if showStickyFollowUp}
     <footer class="bottom-dock followup-dock" class:edge-dock={compact}>
@@ -2114,6 +2495,249 @@
 
   .strip-icon-btn.spinning :global(svg) {
     animation: cap-spin 0.8s linear infinite;
+  }
+
+  .infinite-strip-badge {
+    font-weight: 600;
+    letter-spacing: -0.005em;
+  }
+
+  /* ==================== 5-Stage Live Milestone Progress Strip & Working Memory ==================== */
+  .milestone-rail-wrap {
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .milestone-rail-wrap.compact-rail {
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+    border-top: none;
+    border-bottom: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-surface) 88%, var(--bg-app));
+  }
+
+  .milestone-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 34px;
+    padding: 5px 12px;
+  }
+
+  .compact-rail .milestone-strip {
+    padding: 5px 16px;
+  }
+
+  .milestone-chips {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .milestone-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .milestone-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 21px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: none;
+    font-size: 10.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .milestone-chip.s-verified {
+    background: color-mix(in srgb, var(--status-success) 11%, transparent);
+    color: var(--status-success);
+    font-weight: 600;
+  }
+
+  .milestone-chip.s-running {
+    background: color-mix(in srgb, var(--accent) 11%, transparent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .milestone-chip.s-gap {
+    background: color-mix(in srgb, var(--status-warning) 12%, transparent);
+    color: var(--status-warning);
+    font-weight: 600;
+  }
+
+  .milestone-chip.s-pending {
+    background: color-mix(in srgb, var(--text-primary) 4.5%, transparent);
+    color: var(--text-muted);
+  }
+
+  .pending-dot {
+    opacity: 0.45;
+  }
+
+  .milestone-arrow {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-faint);
+    flex-shrink: 0;
+    opacity: 0.65;
+  }
+
+  .milestone-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .memory-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 21px;
+    padding: 0 7px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--status-purple) 11%, transparent);
+    color: var(--status-purple);
+    font-size: 10.5px;
+    font-weight: 550;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .memory-pill-btn:hover,
+  .memory-pill-btn.active {
+    background: color-mix(in srgb, var(--status-purple) 18%, transparent);
+  }
+
+  .memory-inspector {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px 12px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    max-height: 220px;
+    overflow-y: auto;
+  }
+
+  .compact-rail .memory-inspector {
+    padding: 10px 16px 12px;
+  }
+
+  .memory-inspector-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .memory-head-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--status-purple);
+  }
+
+  .memory-title {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .memory-caption {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .memory-empty {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: var(--leading-normal);
+  }
+
+  .memory-sections {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .memory-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--text-primary) 2.6%, transparent);
+  }
+
+  .memory-block.muted-block {
+    background: color-mix(in srgb, var(--text-primary) 2%, transparent);
+  }
+
+  .memory-block.warn-block {
+    background: color-mix(in srgb, var(--status-warning) 7%, transparent);
+  }
+
+  .memory-sub-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .memory-summary-text {
+    font-size: 11.5px;
+    color: var(--text-primary);
+    line-height: 1.55;
+    white-space: pre-wrap;
+  }
+
+  .memory-list {
+    padding-left: 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+
+  .memory-list.muted {
+    color: var(--text-muted);
+  }
+
+  .memory-paths {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .memory-two-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .memory-two-col.single-col {
+    grid-template-columns: 1fr;
   }
 
   /* ==================== Standalone Header ==================== */
@@ -2566,6 +3190,92 @@
     font-size: 11px;
     padding: 0 7px;
     border-color: var(--border-subtle);
+  }
+
+  .infinite-mode-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
+    transition: background var(--transition-fast);
+  }
+
+  .infinite-mode-row.enabled {
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+  }
+
+  .infinite-mode-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .infinite-mode-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .infinite-mode-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: var(--leading-normal);
+  }
+
+  .infinite-mode-control {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  .infinite-mode-state {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .aurora-switch {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    width: 34px;
+    height: 19px;
+    padding: 2px;
+    border: none;
+    border-radius: var(--radius-full);
+    background: color-mix(in srgb, var(--text-primary) 16%, transparent);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast);
+  }
+
+  .aurora-switch.checked {
+    background: var(--accent);
+  }
+
+  .aurora-switch:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .aurora-switch-thumb {
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: var(--bg-surface);
+    box-shadow: var(--shadow-sm);
+    transform: translateX(0);
+    transition: transform var(--transition-fast);
+  }
+
+  .aurora-switch.checked .aurora-switch-thumb {
+    transform: translateX(15px);
   }
 
   .controls-bar {
@@ -3082,6 +3792,12 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .lane-micro-pill {
+    height: 18px;
+    padding: 0 5px;
+    font-size: 10px;
   }
 
   .lane-status-chip {
@@ -3708,6 +4424,94 @@
     border-top: 1px solid var(--border-subtle);
     padding: 9px 16px;
     box-shadow: none;
+  }
+
+  .bottom-dock.live-dock {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 7px;
+  }
+
+  .dock-status-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .dock-steering-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-top: 7px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .steering-role-select {
+    width: auto;
+    min-width: 84px;
+    max-width: 108px;
+    height: 27px;
+    padding: 0 6px;
+    font-size: 11px;
+    border-color: var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .steering-input {
+    flex: 1 1 160px;
+    min-width: 0;
+    height: 27px;
+    font-size: 11.5px;
+    padding: 0 8px;
+    border-color: var(--border-subtle);
+  }
+
+  .steer-send-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 27px;
+    padding: 0 9px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent);
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .steer-send-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  .steer-send-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .dock-steering-feedback {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .steering-ack-pill {
+    flex-shrink: 0;
+  }
+
+  .steering-ack-text {
+    font-size: 11px;
+    color: var(--text-muted);
+    min-width: 0;
+    flex: 1;
   }
 
   .dock-left {

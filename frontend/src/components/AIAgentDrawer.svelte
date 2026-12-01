@@ -994,7 +994,7 @@
       transition:fly={{ x: 44, duration: 170 }}
     >
       <!-- Header -->
-      <header class="drawer-header">
+      <header class="drawer-header" class:swarm-mode={$aiDrawerMode === 'swarm'}>
         <div class="header-left">
           <div class="header-title-row">
             <span class="agent-emblem" aria-hidden="true">
@@ -2184,9 +2184,9 @@
     align-items: center;
     gap: 2px;
     padding: 2px;
-    border-radius: var(--radius-md);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+    border: 1px solid var(--border-subtle);
     margin-left: 4px;
     flex-shrink: 0;
   }
@@ -2195,16 +2195,17 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 4px 9px;
-    border-radius: calc(var(--radius-md) - 2px);
+    height: 24px;
+    padding: 0 9px;
+    border-radius: calc(var(--radius-sm) - 2px);
     border: 1px solid transparent;
     background: transparent;
-    color: var(--text-secondary);
+    color: var(--text-muted);
     font-size: var(--text-xs);
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
-    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+    transition: background var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
   }
 
   .drawer-mode-btn:hover {
@@ -2212,10 +2213,11 @@
   }
 
   .drawer-mode-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
+    background: var(--bg-elevated);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
     font-weight: 600;
+    box-shadow: var(--shadow-sm);
   }
 
   .mode-live-dot {
@@ -2241,6 +2243,8 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    padding: 0;
+    border: none;
   }
 
   /* Header */
@@ -2249,10 +2253,15 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 12px;
-    padding: 14px 18px;
+    padding: 13px 16px;
     background: var(--bg-header);
-    border-bottom: 1px solid var(--border-default);
+    border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
+  }
+
+  .drawer-header.swarm-mode {
+    align-items: center;
+    padding: 10px 16px;
   }
 
   .header-left {
@@ -2274,8 +2283,8 @@
     width: 24px;
     height: 24px;
     border-radius: var(--radius-sm);
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border: none;
     color: var(--accent);
     display: inline-flex;
     align-items: center;

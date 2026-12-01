@@ -25,9 +25,11 @@
     SWARM_STEPS_UNLIMITED,
     SWARM_CONCURRENCY_OPTIONS,
     getSwarmRoleMeta,
+    formatSwarmLiveMessage,
     aiSwarmSession,
     aiSwarmRunning,
     aiSwarmLiveMessage,
+    aiSwarmLiveEvent,
     aiSwarmActiveRoleFilter,
     aiSwarmPhase,
     aiSwarmLaneActivity,
@@ -38,14 +40,14 @@
     applySwarmEvent,
   } from '../lib/aiSwarmState.js'
   import Icon from './Icon.svelte'
-  import Badge from './Badge.svelte'
   import Button from './Button.svelte'
   import EmptyState from './EmptyState.svelte'
 
   export let compact = false
   export let onOpenWriteup = null
 
-  const OUTPUT_PREVIEW_LIMIT = 420
+  const THINKING_COLLAPSE_CHARS = 260
+  const THINKING_COLLAPSE_LINES = 4
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
 
@@ -72,6 +74,7 @@
   // Blackboard & lane UI state
   let blackboardExpanded = true
   let laneStepsExpanded = {}
+  let expandedThinking = {}
   let expandedOutputs = {}
 
   // Action busy flags
@@ -171,7 +174,11 @@
     confirmClear = false
     savedNoteSessionId = ''
     loadAISwarmSession(currentCaseId).then((loaded) => {
-      if (destroyed || !loaded) return
+      if (destroyed) return
+      if (!loaded) {
+        setupExpanded = true
+        return
+      }
       if (loaded.goal && !goal) {
         goal = loaded.goal
       }
@@ -184,6 +191,9 @@
       if (loaded.max_steps_per_agent) {
         maxStepsPerAgent = loaded.max_steps_per_agent
       }
+      if (loaded.lanes?.length > 0 || loaded.blackboard?.length > 0 || loaded.synthesis) {
+        setupExpanded = false
+      }
     })
   }
 
@@ -195,14 +205,33 @@
     maxStepsPerAgent === SWARM_STEPS_UNLIMITED
       ? $t('aiSwarm.setup.stepsUnlimited')
       : $t('aiSwarm.setup.stepsFinite', { n: maxStepsPerAgent })
+  $: compactStepsLabel =
+    maxStepsPerAgent === SWARM_STEPS_UNLIMITED
+      ? $t('aiSwarm.setup.stepsUnlimitedShort')
+      : $t('aiSwarm.setup.stepsFinite', { n: maxStepsPerAgent })
   $: collapsedSummaryText = $t('aiSwarm.setup.collapsedSummary', {
     roles: selectedRoles.length,
     mode: collapsedModeLabel,
     concurrency: maxConcurrency,
     steps: collapsedStepsLabel,
   })
+  $: compactSummaryText = $t('aiSwarm.setup.compactSummary', {
+    roles: selectedRoles.length,
+    mode: collapsedModeLabel,
+    steps: compactStepsLabel,
+  })
 
-  $: displayElapsedText = formatLiveClock($aiSwarmRunning ? liveElapsedMs : Number(session?.elapsed_ms) || 0)
+  $: displayElapsedText = formatLiveClock(
+    $aiSwarmRunning ? liveElapsedMs : Number(session?.elapsed_ms) || 0,
+  )
+
+  $: liveDockMessage = resolveLiveDockMessage(
+    $aiSwarmLiveEvent,
+    $aiSwarmLiveMessage,
+    $aiSwarmLaneActivity,
+    lanes,
+    $t,
+  )
 
   $: synthesisPhaseItems = SWARM_ROLES.map((roleMeta) => {
     const lane = laneByRole.get(roleMeta.id)
@@ -218,6 +247,31 @@
       variant,
     }
   })
+
+  function resolveLiveDockMessage(liveEv, liveMsg, activityMap, laneList, tr) {
+    if (liveEv) {
+      const formatted = formatSwarmLiveMessage(liveEv, tr)
+      if (formatted) return formatted
+    }
+    const activities = activityMap ? Object.values(activityMap) : []
+    const latestToolAct = activities.find((a) => a && a.phase === 'agent_tool_start' && a.tool)
+    if (latestToolAct) {
+      return tr('aiSwarm.live.callingTool', { tool: latestToolAct.tool })
+    }
+    for (const lane of laneList || []) {
+      if (lane.status === 'running' && Array.isArray(lane.steps) && lane.steps.length > 0) {
+        const last = lane.steps[lane.steps.length - 1]
+        if (last?.status === 'running' && last?.tool) {
+          return tr('aiSwarm.live.callingTool', { tool: last.tool })
+        }
+      }
+    }
+    if (liveMsg) {
+      const formatted = formatSwarmLiveMessage(liveMsg, tr)
+      if (formatted) return formatted
+    }
+    return tr('aiSwarm.dock.liveFallback')
+  }
 
   function startElapsedTimer() {
     if (elapsedTimer) return
@@ -362,6 +416,134 @@
     return translated === key ? clean : translated
   }
 
+  function toolIcon(toolName) {
+    const name = String(toolName || '').toLowerCase()
+    if (name.includes('jadx') || name.includes('search') || name.includes('grep') || name.includes('find')) {
+      return 'search'
+    }
+    if (name.includes('apk') || name.includes('tls') || name.includes('deobf')) return 'shield-check'
+    if (name.includes('device') || name.includes('android') || name.includes('adb')) return 'smartphone'
+    if (name.includes('frida') || name.includes('hook')) return 'zap'
+    if (
+      name.includes('static') ||
+      name.includes('so') ||
+      name.includes('emul') ||
+      name.includes('sign') ||
+      name.includes('r2') ||
+      name.includes('elf')
+    ) {
+      return 'cpu'
+    }
+    if (name.includes('shell') || name.includes('cmd') || name.includes('exec')) return 'terminal'
+    if (name.includes('note') || name.includes('case') || name.includes('blackboard')) return 'bookmark'
+    if (name.includes('recon') || name.includes('domain')) return 'radar'
+    if (name.includes('flow') || name.includes('traffic') || name.includes('capture')) return 'activity'
+    if (name.includes('gateway') || name.includes('deploy') || name.includes('docker')) return 'box'
+    return 'code'
+  }
+
+  function formatToolArgEntries(args) {
+    if (!args || typeof args !== 'object') return []
+    const entries = Object.entries(args)
+    if (entries.length === 0) return []
+    return entries.map(([key, val]) => {
+      if (typeof val === 'string') {
+        const trimmed = val.trim()
+        const looksLikePath =
+          (/^(?:\/|~\/|[A-Za-z]:\\)/.test(trimmed) || trimmed.split('/').length >= 4) &&
+          /[\\/]/.test(trimmed)
+        if (looksLikePath) {
+          const segs = trimmed.split(/[\\/]/).filter(Boolean)
+          const base = segs[segs.length - 1] || trimmed
+          const displayBase = base.length > 36 ? `${base.slice(0, 33)}…` : base
+          return {
+            key,
+            display: `"${displayBase}"`,
+            full: trimmed,
+            isPath: true,
+          }
+        }
+        const compactVal = trimmed.length > 44 ? `${trimmed.slice(0, 41)}…` : trimmed
+        return {
+          key,
+          display: `"${compactVal}"`,
+          full: trimmed,
+          isPath: false,
+        }
+      }
+      if (typeof val === 'number' || typeof val === 'boolean' || val === null) {
+        return {
+          key,
+          display: String(val),
+          full: String(val),
+          isPath: false,
+        }
+      }
+      if (Array.isArray(val)) {
+        let fullJson = ''
+        try {
+          fullJson = JSON.stringify(val)
+        } catch (_) {
+          fullJson = String(val)
+        }
+        const display =
+          fullJson.length <= 36 ? fullJson : `[${val.length} items]`
+        return { key, display, full: fullJson, isPath: false }
+      }
+      let fullJson = ''
+      try {
+        fullJson = JSON.stringify(val)
+      } catch (_) {
+        fullJson = String(val)
+      }
+      const display = fullJson.length > 40 ? `${fullJson.slice(0, 37)}…` : fullJson
+      return { key, display, full: fullJson, isPath: false }
+    })
+  }
+
+  function formatByteSize(text) {
+    const bytes = new TextEncoder().encode(String(text || '')).length
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  }
+
+  function formatOutputMeta(text) {
+    const str = String(text || '')
+    const lines = str ? str.split('\n').length : 0
+    return $t('aiSwarm.lanes.outputPreviewMeta', {
+      lines,
+      size: formatByteSize(str),
+    })
+  }
+
+  function isLongThinking(text) {
+    if (!text) return false
+    return text.length > THINKING_COLLAPSE_CHARS || text.split('\n').length > THINKING_COLLAPSE_LINES
+  }
+
+  function toggleThinkingExpand(key) {
+    expandedThinking = {
+      ...expandedThinking,
+      [key]: !expandedThinking[key],
+    }
+  }
+
+  function isOutputOpen(key, step) {
+    if (key in expandedOutputs) {
+      return Boolean(expandedOutputs[key])
+    }
+    return Boolean(step?.error)
+  }
+
+  function toggleOutputExpand(key, step) {
+    const cur = isOutputOpen(key, step)
+    expandedOutputs = {
+      ...expandedOutputs,
+      [key]: !cur,
+    }
+  }
+
   function laneLiveStatusInfo(lane, activityMap) {
     const act = activityMap?.[lane.role]
     if (lane.status === 'running' || (act && $aiSwarmRunning)) {
@@ -374,21 +556,28 @@
         (lastStep?.status === 'running' ? lastStep.tool : '')
       if (activeTool) {
         return {
-          text: $t('aiSwarm.status.toolRunning', { tool: activeTool }),
+          text: $t('aiSwarm.live.callingTool', { tool: activeTool }),
+          chipText: activeTool,
           variant: 'accent',
           pulse: true,
+          isTool: true,
         }
       }
       return {
         text: $t('aiSwarm.status.thinking'),
+        chipText: $t('aiSwarm.status.thinking'),
         variant: 'accent',
         pulse: true,
+        isTool: false,
       }
     }
+    const label = formatStatusText(lane.status)
     return {
-      text: formatStatusText(lane.status),
+      text: label,
+      chipText: label,
       variant: statusBadgeVariant(lane.status),
       pulse: false,
+      isTool: false,
     }
   }
 
@@ -405,7 +594,10 @@
     if (lane.role in laneStepsExpanded) {
       return Boolean(laneStepsExpanded[lane.role])
     }
-    return lane.status === 'running' || (Array.isArray(lane.steps) && lane.steps.length > 0 && lane.steps.length <= 4)
+    return (
+      lane.status === 'running' ||
+      (Array.isArray(lane.steps) && lane.steps.length > 0 && lane.steps.length <= 4)
+    )
   }
 
   function toggleLaneSteps(roleId) {
@@ -414,23 +606,6 @@
     laneStepsExpanded = {
       ...laneStepsExpanded,
       [roleId]: !current,
-    }
-  }
-
-  function toggleOutputExpand(key) {
-    expandedOutputs = {
-      ...expandedOutputs,
-      [key]: !expandedOutputs[key],
-    }
-  }
-
-  function formatArgsInline(args) {
-    if (!args || typeof args !== 'object') return ''
-    try {
-      const text = JSON.stringify(args)
-      return text.length > 180 ? `${text.slice(0, 180)}...` : text
-    } catch (_) {
-      return ''
     }
   }
 
@@ -607,6 +782,7 @@
       if (destroyed) return
       confirmClear = false
       laneStepsExpanded = {}
+      expandedThinking = {}
       expandedOutputs = {}
       followUpInput = ''
       savedNoteSessionId = ''
@@ -733,415 +909,478 @@
 </script>
 
 <div class="swarm-panel" class:compact>
-  <!-- Top Header -->
-  <header class="swarm-header">
-    <div class="header-main">
-      <div class="header-title-row">
-        <span class="aurora-mark" aria-hidden="true">
-          <Icon name="sparkles" size={14} />
+  <!-- Top Bar: Slim Context & Config Strip in compact drawer mode, Full Header in standalone mode -->
+  {#if compact}
+    <div class="compact-context-strip">
+      <div class="context-left">
+        <span
+          class="case-pill mono truncate"
+          title={currentCaseName || $t('aiSwarm.header.noCase')}
+        >
+          <Icon name="folder" size={11} />
+          <span class="truncate">{currentCaseName || $t('aiSwarm.header.noCase')}</span>
         </span>
-        <h3 class="header-title">{$t('aiSwarm.header.title')}</h3>
-        <Badge variant="neutral" size="xs" mono>
-          {currentCaseName || $t('aiSwarm.header.noCase')}
-        </Badge>
-        {#if session?.status && session.status !== 'idle'}
-          <Badge
-            variant={statusBadgeVariant(session.status)}
-            size="xs"
-            dot
-            pulse={$aiSwarmRunning}
-          >
-            {formatStatusText(session.status)}
-          </Badge>
-        {/if}
-      </div>
-      {#if !compact}
-        <p class="header-subtitle">{$t('aiSwarm.header.subtitle')}</p>
-      {/if}
-    </div>
-
-    <div class="header-actions">
-      <Button
-        variant="ghost"
-        size="xs"
-        icon="refresh"
-        loading={refreshing}
-        title={$t('aiSwarm.header.refresh')}
-        on:click={handleRefresh}
-      >
-        {#if !compact}{$t('aiSwarm.header.refresh')}{/if}
-      </Button>
-      <Button
-        variant="secondary"
-        size="xs"
-        icon="settings"
-        on:click={openAISettings}
-      >
-        {$t('aiSwarm.header.configureAI')}
-      </Button>
-    </div>
-  </header>
-
-  {#if enabledProfiles.length === 0}
-    <div class="no-profile-banner">
-      <Icon name="alert-triangle" size={15} />
-      <span class="banner-text">{$t('aiSwarm.header.noProfileBanner')}</span>
-      <Button variant="primary" size="xs" icon="settings" on:click={openAISettings}>
-        {$t('aiSwarm.header.configureAI')}
-      </Button>
-    </div>
-  {/if}
-
-  <!-- Section 1: Expert 4-Role Swarm Setup (Auto-collapses while running) -->
-  <section class="swarm-card setup-card" class:collapsed={!setupExpanded}>
-    <div class="section-head">
-      <div class="section-title-group">
-        <Icon name="sliders" size={14} />
-        <span class="section-title">{$t('aiSwarm.setup.title')}</span>
-        {#if !setupExpanded}
-          <span class="collapsed-summary mono">{collapsedSummaryText}</span>
-        {:else}
-          <Badge variant="accent" size="xs" mono>
-            {$t('aiSwarm.setup.rolesSelected', { count: selectedRoles.length })}
-          </Badge>
+        <span class="context-summary truncate" title={collapsedSummaryText}>
+          {compactSummaryText}
+        </span>
+        {#if session?.status && session.status !== 'idle' && !$aiSwarmRunning}
+          <span class="tonal-pill v-{statusBadgeVariant(session.status)}">
+            <span class="pill-dot"></span>
+            <span>{formatStatusText(session.status)}</span>
+          </span>
         {/if}
       </div>
 
-      <div class="section-head-actions">
-        {#if !setupExpanded && goal}
-          <span class="collapsed-goal truncate" title={goal}>{goal}</span>
-        {/if}
-        <Button
-          variant="ghost"
-          size="xs"
-          icon={setupExpanded ? 'chevron-up' : 'chevron-down'}
+      <div class="context-right">
+        <button
+          type="button"
+          class="strip-btn"
+          class:active={setupExpanded}
           on:click={() => (setupExpanded = !setupExpanded)}
         >
-          {setupExpanded ? $t('aiSwarm.setup.collapse') : $t('aiSwarm.setup.expand')}
-        </Button>
+          <span>{setupExpanded ? $t('aiSwarm.setup.collapse') : $t('aiSwarm.setup.expand')}</span>
+          <Icon name={setupExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+        </button>
+
+        <button
+          type="button"
+          class="strip-icon-btn"
+          class:spinning={refreshing}
+          disabled={refreshing}
+          title={$t('aiSwarm.header.refresh')}
+          aria-label={$t('aiSwarm.header.refresh')}
+          on:click={handleRefresh}
+        >
+          <Icon name="refresh" size={12} />
+        </button>
+
+        <button
+          type="button"
+          class="strip-btn"
+          title={$t('aiSwarm.header.configureAI')}
+          on:click={openAISettings}
+        >
+          <Icon name="settings" size={12} />
+          <span>{$t('aiSwarm.header.aiShort')}</span>
+        </button>
       </div>
     </div>
-
-    {#if setupExpanded}
-      <div class="setup-body">
-        <!-- Mission Goal + 1-Click Full Lifecycle Preset -->
-        <div class="goal-block">
-          <div class="field-head">
-            <label class="field-label" for="swarm-goal-input">
-              {$t('aiSwarm.setup.goalLabel')}
-            </label>
-            <Button
-              variant="subtle"
-              size="xs"
-              icon="zap"
-              disabled={$aiSwarmRunning}
-              on:click={applyGoalPreset}
-            >
-              {$t('aiSwarm.setup.presetBtn')}
-            </Button>
-          </div>
-          <textarea
-            id="swarm-goal-input"
-            class="cap-input goal-textarea"
-            rows={compact ? 2 : 3}
-            disabled={$aiSwarmRunning}
-            placeholder={$t('aiSwarm.setup.goalPlaceholder')}
-            bind:value={goal}
-          ></textarea>
-        </div>
-
-        <!-- 4 Specialist Role Cards Grid with Per-Role Model Picker -->
-        <div class="roles-section">
-          <div class="field-head">
-            <span class="field-label">{$t('aiSwarm.setup.rolesHeader')}</span>
-            {#if selectedRoles.length === 0}
-              <span class="warn-hint">{$t('aiSwarm.setup.selectRoleHint')}</span>
-            {/if}
-          </div>
-
-          <div class="role-cards-grid" class:compact-grid={compact}>
-            {#each SWARM_ROLES as roleMeta (roleMeta.id)}
-              {@const checked = selectedRoles.includes(roleMeta.id)}
-              <div
-                class="role-card tone-{roleMeta.tone}"
-                class:selected={checked}
-              >
-                <div class="role-card-top">
-                  <label class="role-toggle-label">
-                    <input
-                      type="checkbox"
-                      class="role-checkbox"
-                      checked={checked}
-                      disabled={$aiSwarmRunning}
-                      on:change={() => toggleRoleSelection(roleMeta.id)}
-                    />
-                    <span class="phase-num mono">{roleMeta.phaseLabel}</span>
-                    <span class="role-icon-wrap tone-{roleMeta.tone}">
-                      <Icon name={roleMeta.icon} size={13} />
-                    </span>
-                    <span class="role-name">{$t(roleMeta.titleKey)}</span>
-                  </label>
-                </div>
-
-                {#if !compact}
-                  <p class="role-desc">{$t(roleMeta.descKey)}</p>
-                {/if}
-
-                <div class="role-model-row">
-                  <label class="role-model-label" for={`role-model-${roleMeta.id}`}>
-                    {$t('aiSwarm.setup.modelLabel')}
-                  </label>
-                  <select
-                    id={`role-model-${roleMeta.id}`}
-                    class="cap-input role-model-select"
-                    disabled={!checked || $aiSwarmRunning}
-                    value={roleModels[roleMeta.id] || ''}
-                    on:change={(e) => setRoleModel(roleMeta.id, e.currentTarget.value)}
-                  >
-                    <option value="">{$t('aiSwarm.setup.modelAuto')}</option>
-                    {#each enabledProfiles as profile (profile.id)}
-                      <option value={profile.id}>{profileOptionLabel(profile)}</option>
-                    {/each}
-                  </select>
-                </div>
-              </div>
-            {/each}
-          </div>
-        </div>
-
-        <!-- Compact Control Row: Mode, Concurrency, Steps, Synthesis Model, Launch -->
-        <div class="controls-bar">
-          <div class="control-group mode-group">
-            <span class="control-label">{$t('aiSwarm.setup.modeLabel')}</span>
-            <div class="segmented">
-              <button
-                type="button"
-                class="seg-btn"
-                class:active={executionMode === 'staged'}
-                disabled={$aiSwarmRunning}
-                on:click={() => (executionMode = 'staged')}
-              >
-                <Icon name="git-branch" size={12} />
-                <span>{$t('aiSwarm.setup.modeStaged')}</span>
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                class:active={executionMode === 'concurrent'}
-                disabled={$aiSwarmRunning}
-                on:click={() => (executionMode = 'concurrent')}
-              >
-                <Icon name="zap" size={12} />
-                <span>{$t('aiSwarm.setup.modeConcurrent')}</span>
-              </button>
-            </div>
-            <span class="mode-hint">
-              {executionMode === 'staged'
-                ? $t('aiSwarm.setup.modeStagedHint')
-                : $t('aiSwarm.setup.modeConcurrentHint')}
+  {:else}
+    <header class="swarm-header">
+      <div class="header-main">
+        <div class="header-title-row">
+          <span class="aurora-mark" aria-hidden="true">
+            <Icon name="sparkles" size={14} />
+          </span>
+          <h3 class="header-title">{$t('aiSwarm.header.title')}</h3>
+          <span class="case-pill mono">
+            {currentCaseName || $t('aiSwarm.header.noCase')}
+          </span>
+          {#if session?.status && session.status !== 'idle'}
+            <span class="tonal-pill v-{statusBadgeVariant(session.status)}">
+              <span class="pill-dot" class:pulse={$aiSwarmRunning}></span>
+              <span>{formatStatusText(session.status)}</span>
             </span>
-          </div>
-
-          <div class="control-group">
-            <span class="control-label">{$t('aiSwarm.setup.concurrencyLabel')}</span>
-            <div class="pill-group">
-              {#each SWARM_CONCURRENCY_OPTIONS as n (n)}
-                <button
-                  type="button"
-                  class="mini-pill mono"
-                  class:active={maxConcurrency === n}
-                  disabled={$aiSwarmRunning}
-                  on:click={() => (maxConcurrency = n)}
-                >
-                  {n}∥
-                </button>
-              {/each}
-            </div>
-          </div>
-
-          <div class="control-group">
-            <label class="control-label" for="swarm-steps-select">
-              {$t('aiSwarm.setup.stepsLabel')}
-            </label>
-            <select
-              id="swarm-steps-select"
-              class="cap-input compact-select mono"
-              disabled={$aiSwarmRunning}
-              bind:value={maxStepsPerAgent}
-            >
-              {#each SWARM_STEP_OPTIONS as stepOpt (stepOpt)}
-                <option value={stepOpt}>{$t('aiSwarm.setup.stepsFinite', { n: stepOpt })}</option>
-              {/each}
-              <option value={SWARM_STEPS_UNLIMITED}>{$t('aiSwarm.setup.stepsUnlimited')}</option>
-            </select>
-          </div>
-
-          <div class="control-group">
-            <label class="control-label" for="swarm-synth-select">
-              {$t('aiSwarm.setup.synthesisModelLabel')}
-            </label>
-            <select
-              id="swarm-synth-select"
-              class="cap-input compact-select"
-              disabled={$aiSwarmRunning}
-              bind:value={synthesisProfileId}
-            >
-              <option value="">{$t('aiSwarm.setup.modelAuto')}</option>
-              {#each enabledProfiles as profile (profile.id)}
-                <option value={profile.id}>{profileOptionLabel(profile)}</option>
-              {/each}
-            </select>
-          </div>
+          {/if}
         </div>
-
-        <!-- Active RE Skills + Launch CTA -->
-        <div class="skills-launch-row">
-          <div class="skills-block">
-            <div class="skills-head">
-              <span class="control-label">{$t('aiSwarm.setup.skillsLabel')}</span>
-              {#if availableSkills.length > 0}
-                <div class="skills-quick-actions">
-                  <button
-                    type="button"
-                    class="link-btn"
-                    disabled={$aiSwarmRunning}
-                    on:click={() => setSelectedAgentSkillIds(availableSkills.map((s) => s.id))}
-                  >
-                    {$t('aiSwarm.setup.skillsSelectAll')}
-                  </button>
-                  <span class="dot-sep">·</span>
-                  <button
-                    type="button"
-                    class="link-btn"
-                    disabled={$aiSwarmRunning}
-                    on:click={() => setSelectedAgentSkillIds([])}
-                  >
-                    {$t('aiSwarm.setup.skillsClear')}
-                  </button>
-                </div>
-              {/if}
-            </div>
-
-            {#if availableSkills.length > 0}
-              <div class="skill-chips">
-                {#each availableSkills as skill (skill.id)}
-                  {@const activeSkill = selectedSkillSet.has(skill.id)}
-                  <button
-                    type="button"
-                    class="skill-chip"
-                    class:active={activeSkill}
-                    disabled={$aiSwarmRunning}
-                    title={skill.description || skill.name}
-                    on:click={() => toggleSelectedAgentSkill(skill.id)}
-                  >
-                    <Icon name={activeSkill ? 'check' : 'puzzle'} size={11} />
-                    <span>{skill.name}</span>
-                  </button>
-                {/each}
-              </div>
-            {:else}
-              <span class="muted-inline">{$t('aiSwarm.setup.skillsEmpty')}</span>
-            {/if}
-          </div>
-
-          <div class="launch-cta-wrap">
-            <Button
-              variant="primary"
-              size="md"
-              icon="zap"
-              loading={launching}
-              disabled={!canLaunch}
-              on:click={handleLaunchSwarm}
-            >
-              {launching ? $t('aiSwarm.setup.launching') : $t('aiSwarm.setup.launchBtn')}
-            </Button>
-          </div>
-        </div>
+        <p class="header-subtitle">{$t('aiSwarm.header.subtitle')}</p>
       </div>
-    {/if}
-  </section>
 
-  <!-- Section 2: Live Shared Evidence Blackboard -->
-  {#if session || blackboard.length > 0}
-    <section class="swarm-card blackboard-card">
-      <div class="section-head">
-        <div class="section-title-group">
-          <Icon name="database" size={14} />
-          <span class="section-title">{$t('aiSwarm.blackboard.title')}</span>
-          <Badge variant={blackboard.length > 0 ? 'accent' : 'neutral'} size="xs" mono>
-            {$t('aiSwarm.blackboard.count', { count: blackboard.length })}
-          </Badge>
-        </div>
+      <div class="header-actions">
         <Button
           variant="ghost"
           size="xs"
-          icon={blackboardExpanded ? 'chevron-up' : 'chevron-down'}
-          on:click={() => (blackboardExpanded = !blackboardExpanded)}
+          icon="refresh"
+          loading={refreshing}
+          title={$t('aiSwarm.header.refresh')}
+          on:click={handleRefresh}
         >
-          {blackboardExpanded ? $t('aiSwarm.blackboard.collapse') : $t('aiSwarm.blackboard.expand')}
+          {$t('aiSwarm.header.refresh')}
+        </Button>
+        <Button
+          variant="secondary"
+          size="xs"
+          icon="settings"
+          on:click={openAISettings}
+        >
+          {$t('aiSwarm.header.configureAI')}
         </Button>
       </div>
-
-      {#if blackboardExpanded}
-        {#if blackboard.length === 0}
-          <p class="blackboard-empty">{$t('aiSwarm.blackboard.empty')}</p>
-        {:else}
-          <div class="blackboard-strip" use:autoScrollLatest={blackboard.length}>
-            {#each blackboard as entry (entry.id)}
-              {@const entryMeta = getSwarmRoleMeta(entry.role)}
-              <div class="bb-item">
-                <div class="bb-item-meta">
-                  <Badge variant={blackboardKindVariant(entry.kind)} size="xs">
-                    {formatKindLabel(entry.kind)}
-                  </Badge>
-                  <span class="bb-role-pill tone-{entryMeta.tone}">
-                    {roleShortLabel(entry.role)}
-                  </span>
-                  <span class="bb-title">{entry.title}</span>
-                  {#if entry.timestamp}
-                    <span class="bb-time mono">{formatTime(entry.timestamp)}</span>
-                  {/if}
-                </div>
-                <div class="bb-value-row">
-                  <code class="bb-value mono">{entry.value}</code>
-                  <button
-                    type="button"
-                    class="icon-copy-btn"
-                    title={$t('aiSwarm.blackboard.copyValue')}
-                    on:click={() => handleCopyText(entry.value, false)}
-                  >
-                    <Icon name="copy" size={12} />
-                  </button>
-                </div>
-                {#if entry.evidence}
-                  <p class="bb-evidence">{entry.evidence}</p>
-                {/if}
-              </div>
-            {/each}
-          </div>
-        {/if}
-      {/if}
-    </section>
+    </header>
   {/if}
 
-  <!-- Section 3: Live Concurrent Agent Lanes -->
-  <section class="lanes-section">
-    <div class="lanes-toolbar">
-      <div class="section-title-group">
-        <Icon name="layers" size={14} />
-        <span class="section-title">{$t('aiSwarm.lanes.sectionTitle')}</span>
+  <!-- Scrollable Content Area -->
+  <div class="swarm-body">
+    {#if enabledProfiles.length === 0}
+      <div class="no-profile-banner">
+        <Icon name="alert-triangle" size={14} />
+        <span class="banner-text">{$t('aiSwarm.header.noProfileBanner')}</span>
+        <Button variant="primary" size="xs" icon="settings" on:click={openAISettings}>
+          {$t('aiSwarm.header.configureAI')}
+        </Button>
+      </div>
+    {/if}
+
+    <!-- Section 1: Expert 4-Role Swarm Setup (In compact mode, only shown when expanded via top strip) -->
+    {#if !compact || setupExpanded}
+      <section class="surface-section setup-section" class:collapsed={!compact && !setupExpanded}>
+        {#if !compact}
+          <div class="section-bar">
+            <div class="section-bar-left">
+              <Icon name="sliders" size={13} />
+              <span class="section-title">{$t('aiSwarm.setup.title')}</span>
+              {#if !setupExpanded}
+                <span class="muted-summary mono">{collapsedSummaryText}</span>
+              {:else}
+                <span class="tonal-pill v-neutral mono">
+                  {$t('aiSwarm.setup.rolesSelected', { count: selectedRoles.length })}
+                </span>
+              {/if}
+            </div>
+            <div class="section-bar-right">
+              {#if !setupExpanded && goal}
+                <span class="collapsed-goal truncate" title={goal}>{goal}</span>
+              {/if}
+              <button
+                type="button"
+                class="section-toggle-btn"
+                on:click={() => (setupExpanded = !setupExpanded)}
+              >
+                <span>{setupExpanded ? $t('aiSwarm.setup.collapse') : $t('aiSwarm.setup.expand')}</span>
+                <Icon name={setupExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        {#if setupExpanded}
+          <div class="setup-body" class:has-top-divider={!compact}>
+            <!-- Mission Goal + 1-Click Full Lifecycle Preset -->
+            <div class="goal-block">
+              <div class="field-head">
+                <label class="field-label" for="swarm-goal-input">
+                  {$t('aiSwarm.setup.goalLabel')}
+                </label>
+                <button
+                  type="button"
+                  class="subtle-action-btn"
+                  disabled={$aiSwarmRunning}
+                  on:click={applyGoalPreset}
+                >
+                  <Icon name="zap" size={11} />
+                  <span>{$t('aiSwarm.setup.presetBtn')}</span>
+                </button>
+              </div>
+              <textarea
+                id="swarm-goal-input"
+                class="cap-input goal-textarea"
+                rows={compact ? 2 : 3}
+                disabled={$aiSwarmRunning}
+                placeholder={$t('aiSwarm.setup.goalPlaceholder')}
+                bind:value={goal}
+              ></textarea>
+            </div>
+
+            <!-- 4 Specialist Role Cards Grid with Per-Role Model Picker -->
+            <div class="roles-section">
+              <div class="field-head">
+                <span class="field-label">{$t('aiSwarm.setup.rolesHeader')}</span>
+                {#if selectedRoles.length === 0}
+                  <span class="warn-hint">{$t('aiSwarm.setup.selectRoleHint')}</span>
+                {:else}
+                  <span class="tonal-pill v-neutral mono">
+                    {$t('aiSwarm.setup.rolesSelected', { count: selectedRoles.length })}
+                  </span>
+                {/if}
+              </div>
+
+              <div class="role-cards-grid" class:compact-grid={compact}>
+                {#each SWARM_ROLES as roleMeta (roleMeta.id)}
+                  {@const checked = selectedRoles.includes(roleMeta.id)}
+                  <div
+                    class="role-card tone-{roleMeta.tone}"
+                    class:selected={checked}
+                  >
+                    <div class="role-card-top">
+                      <label class="role-toggle-label">
+                        <input
+                          type="checkbox"
+                          class="role-checkbox"
+                          checked={checked}
+                          disabled={$aiSwarmRunning}
+                          on:change={() => toggleRoleSelection(roleMeta.id)}
+                        />
+                        <span class="phase-num mono">{roleMeta.phaseLabel}</span>
+                        <span class="role-icon-wrap tone-{roleMeta.tone}">
+                          <Icon name={roleMeta.icon} size={12} />
+                        </span>
+                        <span class="role-name">{$t(roleMeta.titleKey)}</span>
+                      </label>
+                    </div>
+
+                    {#if !compact}
+                      <p class="role-desc">{$t(roleMeta.descKey)}</p>
+                    {/if}
+
+                    <div class="role-model-row">
+                      <label class="role-model-label" for={`role-model-${roleMeta.id}`}>
+                        {$t('aiSwarm.setup.modelLabel')}
+                      </label>
+                      <select
+                        id={`role-model-${roleMeta.id}`}
+                        class="cap-input role-model-select"
+                        disabled={!checked || $aiSwarmRunning}
+                        value={roleModels[roleMeta.id] || ''}
+                        on:change={(e) => setRoleModel(roleMeta.id, e.currentTarget.value)}
+                      >
+                        <option value="">{$t('aiSwarm.setup.modelAuto')}</option>
+                        {#each enabledProfiles as profile (profile.id)}
+                          <option value={profile.id}>{profileOptionLabel(profile)}</option>
+                        {/each}
+                      </select>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            </div>
+
+            <!-- Compact Control Row: Mode, Concurrency, Steps, Synthesis Model -->
+            <div class="controls-bar">
+              <div class="control-group mode-group">
+                <span class="control-label">{$t('aiSwarm.setup.modeLabel')}</span>
+                <div class="segmented">
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    class:active={executionMode === 'staged'}
+                    disabled={$aiSwarmRunning}
+                    on:click={() => (executionMode = 'staged')}
+                  >
+                    <Icon name="git-branch" size={11} />
+                    <span>{$t('aiSwarm.setup.modeStaged')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    class:active={executionMode === 'concurrent'}
+                    disabled={$aiSwarmRunning}
+                    on:click={() => (executionMode = 'concurrent')}
+                  >
+                    <Icon name="zap" size={11} />
+                    <span>{$t('aiSwarm.setup.modeConcurrent')}</span>
+                  </button>
+                </div>
+                <span class="mode-hint">
+                  {executionMode === 'staged'
+                    ? $t('aiSwarm.setup.modeStagedHint')
+                    : $t('aiSwarm.setup.modeConcurrentHint')}
+                </span>
+              </div>
+
+              <div class="control-group">
+                <span class="control-label">{$t('aiSwarm.setup.concurrencyLabel')}</span>
+                <div class="pill-group">
+                  {#each SWARM_CONCURRENCY_OPTIONS as n (n)}
+                    <button
+                      type="button"
+                      class="mini-pill mono"
+                      class:active={maxConcurrency === n}
+                      disabled={$aiSwarmRunning}
+                      on:click={() => (maxConcurrency = n)}
+                    >
+                      {n}∥
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="control-group">
+                <label class="control-label" for="swarm-steps-select">
+                  {$t('aiSwarm.setup.stepsLabel')}
+                </label>
+                <select
+                  id="swarm-steps-select"
+                  class="cap-input compact-select mono"
+                  disabled={$aiSwarmRunning}
+                  bind:value={maxStepsPerAgent}
+                >
+                  {#each SWARM_STEP_OPTIONS as stepOpt (stepOpt)}
+                    <option value={stepOpt}>{$t('aiSwarm.setup.stepsFinite', { n: stepOpt })}</option>
+                  {/each}
+                  <option value={SWARM_STEPS_UNLIMITED}>{$t('aiSwarm.setup.stepsUnlimited')}</option>
+                </select>
+              </div>
+
+              <div class="control-group">
+                <label class="control-label" for="swarm-synth-select">
+                  {$t('aiSwarm.setup.synthesisModelLabel')}
+                </label>
+                <select
+                  id="swarm-synth-select"
+                  class="cap-input compact-select"
+                  disabled={$aiSwarmRunning}
+                  bind:value={synthesisProfileId}
+                >
+                  <option value="">{$t('aiSwarm.setup.modelAuto')}</option>
+                  {#each enabledProfiles as profile (profile.id)}
+                    <option value={profile.id}>{profileOptionLabel(profile)}</option>
+                  {/each}
+                </select>
+              </div>
+            </div>
+
+            <!-- Active RE Skills + Launch CTA -->
+            <div class="skills-launch-row">
+              <div class="skills-block">
+                <div class="skills-head">
+                  <span class="control-label">{$t('aiSwarm.setup.skillsLabel')}</span>
+                  {#if availableSkills.length > 0}
+                    <div class="skills-quick-actions">
+                      <button
+                        type="button"
+                        class="link-btn"
+                        disabled={$aiSwarmRunning}
+                        on:click={() => setSelectedAgentSkillIds(availableSkills.map((s) => s.id))}
+                      >
+                        {$t('aiSwarm.setup.skillsSelectAll')}
+                      </button>
+                      <span class="dot-sep">·</span>
+                      <button
+                        type="button"
+                        class="link-btn"
+                        disabled={$aiSwarmRunning}
+                        on:click={() => setSelectedAgentSkillIds([])}
+                      >
+                        {$t('aiSwarm.setup.skillsClear')}
+                      </button>
+                    </div>
+                  {/if}
+                </div>
+
+                {#if availableSkills.length > 0}
+                  <div class="skill-chips">
+                    {#each availableSkills as skill (skill.id)}
+                      {@const activeSkill = selectedSkillSet.has(skill.id)}
+                      <button
+                        type="button"
+                        class="skill-chip"
+                        class:active={activeSkill}
+                        disabled={$aiSwarmRunning}
+                        title={skill.description || skill.name}
+                        on:click={() => toggleSelectedAgentSkill(skill.id)}
+                      >
+                        <Icon name={activeSkill ? 'check' : 'puzzle'} size={11} />
+                        <span>{skill.name}</span>
+                      </button>
+                    {/each}
+                  </div>
+                {:else}
+                  <span class="muted-inline">{$t('aiSwarm.setup.skillsEmpty')}</span>
+                {/if}
+              </div>
+
+              <div class="launch-cta-wrap">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="zap"
+                  loading={launching}
+                  disabled={!canLaunch}
+                  on:click={handleLaunchSwarm}
+                >
+                  {launching ? $t('aiSwarm.setup.launching') : $t('aiSwarm.setup.launchBtn')}
+                </Button>
+              </div>
+            </div>
+          </div>
+        {/if}
+      </section>
+    {/if}
+
+    <!-- Section 2: Compact Scannable Shared Evidence Blackboard -->
+    {#if session || blackboard.length > 0}
+      <section class="surface-section blackboard-section">
+        <div class="section-bar">
+          <div class="section-bar-left">
+            <Icon name="database" size={13} />
+            <span class="section-title">{$t('aiSwarm.blackboard.title')}</span>
+            <span class="count-pill mono tabular-nums">{blackboard.length}</span>
+          </div>
+          <button
+            type="button"
+            class="section-toggle-btn"
+            on:click={() => (blackboardExpanded = !blackboardExpanded)}
+          >
+            <span>
+              {blackboardExpanded ? $t('aiSwarm.blackboard.collapse') : $t('aiSwarm.blackboard.expand')}
+            </span>
+            <Icon name={blackboardExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+          </button>
+        </div>
+
+        {#if blackboardExpanded}
+          {#if blackboard.length === 0}
+            <p class="blackboard-empty">{$t('aiSwarm.blackboard.empty')}</p>
+          {:else}
+            <div class="blackboard-feed" use:autoScrollLatest={blackboard.length}>
+              {#each blackboard as entry (entry.id)}
+                <div class="bb-row">
+                  <div class="bb-row-top">
+                    <span class="tonal-pill v-{blackboardKindVariant(entry.kind)}">
+                      {formatKindLabel(entry.kind)}
+                    </span>
+                    <span class="bb-role-tag">{roleShortLabel(entry.role)}</span>
+                    <span class="bb-title">{entry.title}</span>
+                    <div class="bb-row-right">
+                      {#if entry.timestamp}
+                        <span class="bb-time mono tabular-nums">{formatTime(entry.timestamp)}</span>
+                      {/if}
+                      <button
+                        type="button"
+                        class="row-copy-btn"
+                        title={$t('aiSwarm.blackboard.copyValue')}
+                        aria-label={$t('aiSwarm.blackboard.copyValue')}
+                        on:click={() => handleCopyText(entry.value, false)}
+                      >
+                        <Icon name="copy" size={11} />
+                      </button>
+                    </div>
+                  </div>
+
+                  <code class="bb-code mono">{entry.value}</code>
+
+                  {#if entry.evidence}
+                    <p class="bb-detail">{entry.evidence}</p>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
+        {/if}
+      </section>
+    {/if}
+
+    <!-- Section 3: Concurrent Agent Lanes & Structured Step Timeline -->
+    <section class="lanes-section">
+      <div class="lanes-header-bar">
+        <div class="section-bar-left">
+          <Icon name="layers" size={13} />
+          <span class="section-title">{$t('aiSwarm.lanes.sectionTitle')}</span>
+        </div>
       </div>
 
       {#if lanes.length > 0}
-        <div class="role-filter-pills">
+        <div class="lane-tabs" role="tablist" aria-label={$t('aiSwarm.lanes.sectionTitle')}>
           <button
             type="button"
-            class="filter-pill"
+            role="tab"
+            aria-selected={activeFilter === 'all'}
+            class="lane-tab"
             class:active={activeFilter === 'all'}
             on:click={() => aiSwarmActiveRoleFilter.set('all')}
           >
-            <span>{$t('aiSwarm.lanes.filterAll')}</span>
-            <span class="pill-count mono">{lanes.length}</span>
+            <span>{$t('aiSwarm.lanes.filterAllShort')}</span>
+            <span class="tab-count mono tabular-nums">{lanes.length}</span>
           </button>
 
           {#each SWARM_ROLES as roleMeta (roleMeta.id)}
@@ -1150,7 +1389,9 @@
               {@const laneRunning = lane.status === 'running'}
               <button
                 type="button"
-                class="filter-pill tone-{roleMeta.tone}"
+                role="tab"
+                aria-selected={activeFilter === roleMeta.id}
+                class="lane-tab"
                 class:active={activeFilter === roleMeta.id}
                 on:click={() => aiSwarmActiveRoleFilter.set(roleMeta.id)}
               >
@@ -1159,483 +1400,551 @@
                   class:pulse={laneRunning}
                 ></span>
                 <span>{$t(roleMeta.shortKey)}</span>
-                <span class="pill-count mono">{lane.steps.length}</span>
+                <span class="tab-count mono tabular-nums">{lane.steps.length}</span>
               </button>
             {/if}
           {/each}
         </div>
       {/if}
-    </div>
 
-    {#if lanes.length === 0}
-      <div class="swarm-card empty-wrap">
-        <EmptyState
-          icon="sparkles"
-          title={$t('aiSwarm.lanes.emptyTitle')}
-          description={$t('aiSwarm.lanes.emptyDesc')}
-        />
-      </div>
-    {:else}
-      <div
-        class="lanes-grid"
-        class:single-col={compact || activeFilter !== 'all' || visibleLanes.length === 1}
-      >
-        {#each visibleLanes as lane (lane.role)}
-          {@const meta = getSwarmRoleMeta(lane.role)}
-          {@const liveStatus = laneLiveStatusInfo(lane, $aiSwarmLaneActivity)}
-          {@const stepsOpen = isLaneStepsOpen(lane)}
-          {@const laneStepSig = `${lane.role}:${lane.steps.length}:${liveStatus.text}:${lane.steps[lane.steps.length - 1]?.output?.length || 0}`}
-          <article class="swarm-card lane-card tone-{meta.tone}">
-            <div class="lane-accent-bar tone-{meta.tone}" aria-hidden="true"></div>
+      {#if lanes.length === 0}
+        <div class="surface-section empty-wrap">
+          <EmptyState
+            icon="sparkles"
+            title={$t('aiSwarm.lanes.emptyTitle')}
+            description={$t('aiSwarm.lanes.emptyDesc')}
+          />
+        </div>
+      {:else}
+        <div
+          class="lanes-grid"
+          class:single-col={compact || activeFilter !== 'all' || visibleLanes.length === 1}
+        >
+          {#each visibleLanes as lane (lane.role)}
+            {@const meta = getSwarmRoleMeta(lane.role)}
+            {@const liveStatus = laneLiveStatusInfo(lane, $aiSwarmLaneActivity)}
+            {@const stepsOpen = isLaneStepsOpen(lane)}
+            {@const laneStepSig = `${lane.role}:${lane.steps.length}:${liveStatus.text}:${lane.steps[lane.steps.length - 1]?.output?.length || 0}`}
+            <article class="surface-section lane-card">
+              <!-- Lane Header -->
+              <div class="lane-head">
+                <div class="lane-identity">
+                  <span class="role-badge tone-{meta.tone}">
+                    <span class="mono">{String(lane.phase || meta.phase).padStart(2, '0')}</span>
+                    <Icon name={meta.icon} size={12} />
+                    <span>{roleTitle(lane)}</span>
+                  </span>
+                  {#if lane.model}
+                    <span class="model-tag mono" title={lane.model}>{lane.model}</span>
+                  {/if}
+                </div>
 
-            <div class="lane-header">
-              <div class="lane-identity">
-                <span class="phase-chip mono tone-{meta.tone}">
-                  {$t('aiSwarm.lanes.phaseBadge', { phase: String(lane.phase || meta.phase).padStart(2, '0') })}
+                <span
+                  class="lane-status-chip v-{liveStatus.variant}"
+                  class:mono={liveStatus.isTool}
+                  title={liveStatus.text}
+                >
+                  {#if liveStatus.pulse}
+                    <span class="mini-spinner" aria-hidden="true"></span>
+                  {:else}
+                    <span class="pill-dot"></span>
+                  {/if}
+                  <span class="truncate">{liveStatus.chipText}</span>
                 </span>
-                <span class="lane-icon tone-{meta.tone}">
-                  <Icon name={meta.icon} size={14} />
+              </div>
+
+              <!-- Compact Inline Metrics Row -->
+              <div class="lane-metrics-inline tabular-nums">
+                <span>{laneStepProgressText(lane)}</span>
+                <span class="metric-sep">·</span>
+                <span>
+                  {$t('aiSwarm.lanes.tokensShort', { total: formatCount(lane.total_tokens) })}
+                  {#if lane.total_tokens > 0}
+                    <span class="tok-breakdown mono">
+                      (↑{formatCount(lane.prompt_tokens)} ↓{formatCount(lane.completion_tokens)})
+                    </span>
+                  {/if}
                 </span>
-                <span class="lane-title">{roleTitle(lane)}</span>
-                {#if lane.model}
-                  <Badge variant="neutral" size="xs" mono>{lane.model}</Badge>
+                <span class="metric-sep">·</span>
+                <span class="mono">
+                  {lane.elapsed_ms > 0
+                    ? formatDuration(lane.elapsed_ms)
+                    : lane.status === 'running'
+                      ? displayElapsedText
+                      : '—'}
+                </span>
+              </div>
+
+              {#if lane.error}
+                <div class="lane-error-row">
+                  <Icon name="alert-circle" size={13} />
+                  <span>{lane.error}</span>
+                </div>
+              {/if}
+
+              <!-- Structured Step Timeline Accordion -->
+              <div class="lane-steps-section">
+                <button
+                  type="button"
+                  class="steps-accordion-btn"
+                  on:click={() => toggleLaneSteps(lane.role)}
+                >
+                  <Icon name={stepsOpen ? 'chevron-down' : 'chevron-right'} size={13} />
+                  <span>{$t('aiSwarm.lanes.thinkingSteps', { count: lane.steps.length })}</span>
+                </button>
+
+                {#if stepsOpen}
+                  <div class="steps-timeline-scroll" use:autoScrollLatest={laneStepSig}>
+                    {#if lane.steps.length === 0}
+                      <div class="step-placeholder">
+                        <span class="status-dot v-accent" class:pulse={lane.status === 'running'}></span>
+                        <span>{$t('aiSwarm.lanes.noStepsYet')}</span>
+                      </div>
+                    {:else}
+                      <div class="timeline-rail">
+                        {#each lane.steps as step, idx (`${lane.role}-${step.index}-${idx}`)}
+                          {@const stepKey = `${lane.role}:${step.index}:${idx}`}
+                          {@const longThinking = isLongThinking(step.thinking)}
+                          {@const thinkingOpen = Boolean(expandedThinking[stepKey])}
+                          {@const argEntries = formatToolArgEntries(step.tool_args)}
+                          {@const obsOpen = isOutputOpen(stepKey, step)}
+                          {@const isStepActive = step.status === 'running' || step.status === 'thinking'}
+                          <div class="timeline-item" class:active={isStepActive}>
+                            <span
+                              class="timeline-node"
+                              class:active={isStepActive}
+                              class:error={Boolean(step.error)}
+                              aria-hidden="true"
+                            ></span>
+
+                            <div class="step-head">
+                              <span class="step-num mono">#{step.index}</span>
+                              {#if step.cached}
+                                <span class="tonal-pill v-neutral">{$t('aiSwarm.lanes.cachedBadge')}</span>
+                              {/if}
+                              <span class="step-meta mono tabular-nums">
+                                {#if step.duration_ms > 0}{formatDuration(step.duration_ms)}{/if}
+                                {#if step.prompt_tokens + step.completion_tokens > 0}
+                                  {#if step.duration_ms > 0} · {/if}{formatCount(
+                                    step.prompt_tokens + step.completion_tokens,
+                                  )} tok
+                                {/if}
+                              </span>
+                            </div>
+
+                            {#if step.thinking}
+                              <div class="thinking-block">
+                                <p
+                                  class="thinking-prose"
+                                  class:clamped={longThinking && !thinkingOpen}
+                                >
+                                  {step.thinking}
+                                </p>
+                                {#if longThinking}
+                                  <button
+                                    type="button"
+                                    class="inline-expand-btn"
+                                    on:click={() => toggleThinkingExpand(stepKey)}
+                                  >
+                                    <span>
+                                      {thinkingOpen
+                                        ? $t('aiSwarm.lanes.showLessThinking')
+                                        : $t('aiSwarm.lanes.showMoreThinking')}
+                                    </span>
+                                    <Icon name={thinkingOpen ? 'chevron-up' : 'chevron-down'} size={11} />
+                                  </button>
+                                {/if}
+                              </div>
+                            {/if}
+
+                            {#if step.plan}
+                              <p class="step-plan">
+                                <span class="plan-label">{$t('aiSwarm.lanes.planLabel')}</span>
+                                <span class="plan-text">{step.plan}</span>
+                              </p>
+                            {/if}
+
+                            {#if step.tool}
+                              <div class="tool-call-bar">
+                                <span class="tool-name-group">
+                                  <Icon name={toolIcon(step.tool)} size={12} />
+                                  <code class="tool-name mono">{step.tool}</code>
+                                </span>
+                                {#if argEntries.length > 0}
+                                  <div class="arg-chips">
+                                    {#each argEntries as arg (`${stepKey}-arg-${arg.key}`)}
+                                      <span class="arg-chip mono" title={`${arg.key}=${arg.full}`}>
+                                        <span class="arg-key">{arg.key}</span><span class="arg-eq">=</span><span class="arg-val">{arg.display}</span>
+                                      </span>
+                                    {/each}
+                                  </div>
+                                {/if}
+                              </div>
+                            {/if}
+
+                            {#if step.output || step.error}
+                              <div class="step-obs" class:is-error={Boolean(step.error)}>
+                                <div class="obs-head-row">
+                                  <button
+                                    type="button"
+                                    class="obs-toggle-btn"
+                                    on:click={() => toggleOutputExpand(stepKey, step)}
+                                  >
+                                    <span class="obs-status-icon" class:err={Boolean(step.error)}>
+                                      <Icon name={step.error ? 'alert-circle' : 'check'} size={11} />
+                                    </span>
+                                    <span class="obs-label">
+                                      {step.error
+                                        ? $t('aiSwarm.lanes.outputFailed')
+                                        : $t('aiSwarm.lanes.outputSuccess')}
+                                    </span>
+                                    {#if step.output}
+                                      <span class="obs-meta mono tabular-nums">
+                                        {formatOutputMeta(step.output)}
+                                      </span>
+                                    {/if}
+                                    <Icon name={obsOpen ? 'chevron-up' : 'chevron-down'} size={11} />
+                                  </button>
+                                  {#if step.output || step.error}
+                                    <button
+                                      type="button"
+                                      class="row-copy-btn always-soft"
+                                      title={$t('aiSwarm.blackboard.copyValue')}
+                                      aria-label={$t('aiSwarm.blackboard.copyValue')}
+                                      on:click={() => handleCopyText(step.error || step.output, false)}
+                                    >
+                                      <Icon name="copy" size={11} />
+                                    </button>
+                                  {/if}
+                                </div>
+
+                                {#if obsOpen}
+                                  {#if step.error}
+                                    <pre class="obs-pre error-pre mono">{step.error}</pre>
+                                  {/if}
+                                  {#if step.output}
+                                    <pre class="obs-pre mono">{step.output}</pre>
+                                  {/if}
+                                {/if}
+                              </div>
+                            {/if}
+                          </div>
+                        {/each}
+
+                        {#if lane.status === 'running'}
+                          <div class="timeline-live-row">
+                            <span class="mini-spinner" aria-hidden="true"></span>
+                            <span>{liveStatus.text}</span>
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
                 {/if}
               </div>
 
-              <Badge variant={liveStatus.variant} size="xs" dot pulse={liveStatus.pulse}>
-                {liveStatus.text}
-              </Badge>
-            </div>
-
-            <!-- Telemetry Strip -->
-            <div class="lane-metrics mono tabular-nums">
-              <span class="metric-item">
-                <Icon name="activity" size={11} />
-                <span>{laneStepProgressText(lane)}</span>
-              </span>
-              <span class="metric-sep">·</span>
-              <span class="metric-item">
-                {$t('aiSwarm.lanes.tokensIn')} {formatCount(lane.prompt_tokens)}
-              </span>
-              <span class="metric-sep">·</span>
-              <span class="metric-item">
-                {$t('aiSwarm.lanes.tokensOut')} {formatCount(lane.completion_tokens)}
-              </span>
-              <span class="metric-sep">·</span>
-              <span class="metric-item strong-metric">
-                {$t('aiSwarm.lanes.tokensTotal')} {formatCount(lane.total_tokens)}
-              </span>
-              <span class="metric-sep">·</span>
-              <span class="metric-item">
-                <Icon name="clock" size={11} />
-                <span>{lane.elapsed_ms > 0 ? formatDuration(lane.elapsed_ms) : (lane.status === 'running' ? displayElapsedText : '—')}</span>
-              </span>
-            </div>
-
-            {#if lane.error}
-              <div class="lane-error-box">
-                <Icon name="alert-circle" size={13} />
-                <span>{lane.error}</span>
-              </div>
-            {/if}
-
-            <!-- Expandable AI Thinking & Tool Steps -->
-            <div class="steps-accordion">
-              <button
-                type="button"
-                class="steps-toggle-btn"
-                on:click={() => toggleLaneSteps(lane.role)}
-              >
-                <Icon name={stepsOpen ? 'chevron-down' : 'chevron-right'} size={13} />
-                <Icon name="terminal" size={12} />
-                <span>{$t('aiSwarm.lanes.thinkingSteps', { count: lane.steps.length })}</span>
-              </button>
-
-              {#if stepsOpen}
-                <div class="steps-scroll" use:autoScrollLatest={laneStepSig}>
-                  {#if lane.steps.length === 0}
-                    <div class="step-placeholder">
-                      <span class="status-dot v-accent" class:pulse={lane.status === 'running'}></span>
-                      <span>{$t('aiSwarm.lanes.noStepsYet')}</span>
-                    </div>
-                  {:else}
-                    {#each lane.steps as step, idx (`${lane.role}-${step.index}-${idx}`)}
-                      {@const outKey = `${lane.role}:${step.index}:${idx}`}
-                      {@const isLongOut = step.output && step.output.length > OUTPUT_PREVIEW_LIMIT}
-                      {@const isOutExpanded = Boolean(expandedOutputs[outKey])}
-                      {@const argsText = formatArgsInline(step.tool_args)}
-                      <div class="step-row">
-                        <div class="step-row-head">
-                          <span class="step-idx mono">#{step.index}</span>
-                          {#if step.tool}
-                            <Badge variant="accent" size="xs" mono>{step.tool}</Badge>
-                          {/if}
-                          {#if step.cached}
-                            <Badge variant="neutral" size="xs">{$t('aiSwarm.lanes.cachedBadge')}</Badge>
-                          {/if}
-                          <span class="step-meta mono tabular-nums">
-                            {#if step.duration_ms > 0}{formatDuration(step.duration_ms)}{/if}
-                            {#if step.prompt_tokens + step.completion_tokens > 0}
-                              · {formatCount(step.prompt_tokens + step.completion_tokens)} tok
-                            {/if}
-                          </span>
-                        </div>
-
-                        {#if step.thinking}
-                          <p class="step-thinking">{step.thinking}</p>
-                        {/if}
-
-                        {#if step.plan}
-                          <p class="step-plan">
-                            <span class="step-kv-label">{$t('aiSwarm.lanes.planLabel')}:</span>
-                            <span>{step.plan}</span>
-                          </p>
-                        {/if}
-
-                        {#if argsText}
-                          <div class="step-args mono">
-                            <span class="step-kv-label">{$t('aiSwarm.lanes.argsLabel')}:</span>
-                            <span>{argsText}</span>
-                          </div>
-                        {/if}
-
-                        {#if step.output}
-                          <div class="step-output-wrap">
-                            <pre class="step-output mono">{isLongOut && !isOutExpanded
-                                ? `${step.output.slice(0, OUTPUT_PREVIEW_LIMIT)}...`
-                                : step.output}</pre>
-                            {#if isLongOut}
-                              <button
-                                type="button"
-                                class="link-btn"
-                                on:click={() => toggleOutputExpand(outKey)}
-                              >
-                                {isOutExpanded
-                                  ? $t('aiSwarm.lanes.showLess')
-                                  : $t('aiSwarm.lanes.showMore')}
-                              </button>
-                            {/if}
-                          </div>
-                        {/if}
-
-                        {#if step.error}
-                          <div class="step-error mono">{step.error}</div>
-                        {/if}
-                      </div>
-                    {/each}
-                  {/if}
-
-                  {#if lane.status === 'running'}
-                    <div class="step-live-pulse">
-                      <span class="status-dot v-accent pulse"></span>
-                      <span>{liveStatus.text}</span>
-                    </div>
-                  {/if}
-                </div>
-              {/if}
-            </div>
-
-            <!-- Key Findings -->
-            {#if lane.key_findings.length > 0}
-              <div class="lane-findings">
-                <div class="sub-label">
-                  <Icon name="target" size={12} />
-                  <span>{$t('aiSwarm.lanes.keyFindings', { count: lane.key_findings.length })}</span>
-                </div>
-                <ul class="findings-list">
-                  {#each lane.key_findings as finding, fIdx (`${lane.role}-f-${fIdx}`)}
-                    <li>{finding}</li>
-                  {/each}
-                </ul>
-              </div>
-            {/if}
-
-            <!-- Conclusion -->
-            {#if lane.conclusion}
-              <div class="lane-conclusion">
-                <div class="conclusion-head">
-                  <span class="sub-label">
-                    <Icon name="check-circle" size={12} />
-                    <span>{$t('aiSwarm.lanes.conclusion')}</span>
-                  </span>
-                  <div class="conclusion-badges">
-                    {#if lane.verdict}
-                      <Badge variant={verdictBadgeVariant(lane.verdict)} size="xs">
-                        {formatVerdictText(lane.verdict)}
-                      </Badge>
-                    {/if}
-                    {#if lane.confidence > 0}
-                      <Badge variant="neutral" size="xs" mono>
-                        {$t('aiSwarm.lanes.confidence', {
-                          pct: Math.round(lane.confidence > 1 ? lane.confidence : lane.confidence * 100),
-                        })}
-                      </Badge>
-                    {/if}
-                  </div>
-                </div>
-                <p class="conclusion-text">{lane.conclusion}</p>
-              </div>
-            {/if}
-          </article>
-        {/each}
-      </div>
-    {/if}
-  </section>
-
-  <!-- Section 4: 4-Phase Lead Synthesis & Deployment Ready Card -->
-  {#if showSynthesisSection}
-    <section class="swarm-card synthesis-card">
-      <div class="section-head">
-        <div class="section-title-group">
-          <span class="aurora-mark small" aria-hidden="true">
-            <Icon name="shield-check" size={13} />
-          </span>
-          <span class="section-title">{$t('aiSwarm.synthesis.title')}</span>
-          {#if synthesis?.overall_verdict}
-            <Badge variant={verdictBadgeVariant(synthesis.overall_verdict)} size="xs">
-              {formatVerdictText(synthesis.overall_verdict)}
-            </Badge>
-          {/if}
-          {#if synthesis}
-            <Badge
-              variant={synthesis.deployment_ready ? 'success' : 'neutral'}
-              size="xs"
-              dot
-            >
-              {synthesis.deployment_ready
-                ? $t('aiSwarm.synthesis.deploymentReady')
-                : $t('aiSwarm.synthesis.deploymentPending')}
-            </Badge>
-          {/if}
-        </div>
-
-        {#if synthesis?.synthesis_model}
-          <span class="synth-model-tag mono">
-            {$t('aiSwarm.synthesis.modelTag', { model: synthesis.synthesis_model })}
-          </span>
-        {/if}
-      </div>
-
-      {#if !synthesis}
-        <div class="synthesizing-banner">
-          <span class="status-dot v-accent pulse"></span>
-          <span>{$t('aiSwarm.synthesis.synthesizingBanner')}</span>
-        </div>
-      {:else}
-        <div class="synthesis-body">
-          {#if synthesis.executive_summary}
-            <div class="synth-block">
-              <div class="sub-label">{$t('aiSwarm.synthesis.executiveSummary')}</div>
-              <p class="exec-summary">{synthesis.executive_summary}</p>
-            </div>
-          {/if}
-
-          <!-- 4-Phase Status Chips -->
-          <div class="synth-block">
-            <div class="sub-label">{$t('aiSwarm.synthesis.phaseStatusTitle')}</div>
-            <div class="phase-status-grid" class:compact-phases={compact}>
-              {#each synthesisPhaseItems as item (item.roleMeta.id)}
-                <div class="phase-status-chip tone-{item.roleMeta.tone}">
-                  <div class="phase-chip-top">
-                    <span class="phase-num mono">{item.roleMeta.phaseLabel}</span>
-                    <Icon name={item.roleMeta.icon} size={12} />
-                    <span class="phase-chip-name">{item.label}</span>
-                  </div>
-                  <span class="phase-chip-val">{item.progressText}</span>
-                </div>
-              {/each}
-            </div>
-          </div>
-
-          <!-- Verified Endpoints -->
-          {#if synthesis.verified_endpoints.length > 0}
-            <div class="synth-block">
-              <div class="sub-label">
-                <Icon name="link" size={12} />
-                <span>
-                  {$t('aiSwarm.synthesis.verifiedEndpoints', {
-                    count: synthesis.verified_endpoints.length,
-                  })}
-                </span>
-              </div>
-              <div class="copy-list">
-                {#each synthesis.verified_endpoints as ep, idx (`ep-${idx}`)}
-                  <div class="copy-row">
-                    <code class="mono truncate">{ep}</code>
-                    <button
-                      type="button"
-                      class="icon-copy-btn"
-                      title={$t('aiSwarm.blackboard.copyValue')}
-                      on:click={() => handleCopyText(ep, false)}
-                    >
-                      <Icon name="copy" size={12} />
-                    </button>
-                  </div>
-                {/each}
-              </div>
-            </div>
-          {/if}
-
-          <!-- Recovered Algorithm -->
-          {#if synthesis.recovered_algo}
-            <div class="synth-block">
-              <div class="field-head">
-                <span class="sub-label">
-                  <Icon name="code" size={12} />
-                  <span>{$t('aiSwarm.synthesis.recoveredAlgo')}</span>
-                </span>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="copy"
-                  on:click={() => handleCopyText(synthesis.recovered_algo, false)}
-                >
-                  {$t('aiSwarm.synthesis.copyAlgo')}
-                </Button>
-              </div>
-              <pre class="algo-pre mono">{synthesis.recovered_algo}</pre>
-            </div>
-          {/if}
-
-          <!-- Deployment Artifacts & Copyable File Paths -->
-          {#if synthesis.deployment_paths.length > 0}
-            <div class="synth-block">
-              <div class="sub-label">
-                <Icon name="box" size={12} />
-                <span>{$t('aiSwarm.synthesis.deploymentPaths')}</span>
-              </div>
-              <div class="copy-list">
-                {#each synthesis.deployment_paths as pathItem, idx (`path-${idx}`)}
-                  <div class="copy-row deploy-row">
-                    <Icon name="file-code" size={13} />
-                    <code class="mono truncate">{pathItem}</code>
-                    <button
-                      type="button"
-                      class="icon-copy-btn"
-                      title={$t('aiSwarm.synthesis.copyPath')}
-                      on:click={() => handleCopyText(pathItem, true)}
-                    >
-                      <Icon name="copy" size={12} />
-                    </button>
-                  </div>
-                {/each}
-              </div>
-            </div>
-          {/if}
-
-          <!-- Remaining Gaps & Recommended Next -->
-          {#if synthesis.remaining_gaps.length > 0 || synthesis.recommended_next.length > 0}
-            <div class="gaps-next-grid" class:single-col={compact}>
-              {#if synthesis.remaining_gaps.length > 0}
-                <div class="synth-subcard warn-card">
+              <!-- Key Findings -->
+              {#if lane.key_findings.length > 0}
+                <div class="lane-sub-section">
                   <div class="sub-label">
-                    <Icon name="alert-triangle" size={12} />
-                    <span>{$t('aiSwarm.synthesis.remainingGaps')}</span>
+                    <Icon name="target" size={12} />
+                    <span>{$t('aiSwarm.lanes.keyFindings', { count: lane.key_findings.length })}</span>
                   </div>
                   <ul class="findings-list">
-                    {#each synthesis.remaining_gaps as gap, idx (`gap-${idx}`)}
-                      <li>{gap}</li>
+                    {#each lane.key_findings as finding, fIdx (`${lane.role}-f-${fIdx}`)}
+                      <li>{finding}</li>
                     {/each}
                   </ul>
                 </div>
               {/if}
-              {#if synthesis.recommended_next.length > 0}
-                <div class="synth-subcard">
-                  <div class="sub-label">
-                    <Icon name="arrow-right" size={12} />
-                    <span>{$t('aiSwarm.synthesis.recommendedNext')}</span>
+
+              <!-- Conclusion -->
+              {#if lane.conclusion}
+                <div class="lane-sub-section">
+                  <div class="conclusion-head">
+                    <span class="sub-label">
+                      <Icon name="check-circle" size={12} />
+                      <span>{$t('aiSwarm.lanes.conclusion')}</span>
+                    </span>
+                    <div class="conclusion-badges">
+                      {#if lane.verdict}
+                        <span class="tonal-pill v-{verdictBadgeVariant(lane.verdict)}">
+                          {formatVerdictText(lane.verdict)}
+                        </span>
+                      {/if}
+                      {#if lane.confidence > 0}
+                        <span class="tonal-pill v-neutral mono tabular-nums">
+                          {$t('aiSwarm.lanes.confidence', {
+                            pct: Math.round(lane.confidence > 1 ? lane.confidence : lane.confidence * 100),
+                          })}
+                        </span>
+                      {/if}
+                    </div>
                   </div>
-                  <ul class="findings-list">
-                    {#each synthesis.recommended_next as rec, idx (`rec-${idx}`)}
-                      <li>{rec}</li>
-                    {/each}
-                  </ul>
+                  <p class="conclusion-text">{lane.conclusion}</p>
                 </div>
               {/if}
-            </div>
-          {/if}
-
-          <!-- Synthesis Actions Footer -->
-          <div class="synthesis-actions">
-            <Button
-              variant="secondary"
-              size="sm"
-              icon={savedNoteSessionId && savedNoteSessionId === (session?.id || 'saved') ? 'check' : 'pin'}
-              loading={savingNote}
-              on:click={handleSaveSynthesisToNote}
-            >
-              {#if savingNote}
-                {$t('aiSwarm.synthesis.savingNote')}
-              {:else if savedNoteSessionId && savedNoteSessionId === (session?.id || 'saved')}
-                {$t('aiSwarm.synthesis.noteSaved')}
-              {:else}
-                {$t('aiSwarm.synthesis.saveToNote')}
-              {/if}
-            </Button>
-
-            <Button
-              variant="primary"
-              size="sm"
-              icon="file-text"
-              on:click={handleOpenWriteup}
-            >
-              {$t('aiSwarm.synthesis.openWriteup')}
-            </Button>
-          </div>
+            </article>
+          {/each}
         </div>
       {/if}
     </section>
-  {/if}
 
-  {#if session?.last_error && !$aiSwarmRunning}
-    <div class="session-error-banner">
-      <Icon name="alert-circle" size={14} />
-      <span>{session.last_error}</span>
-    </div>
-  {/if}
+    <!-- Section 4: 4-Phase Lead Synthesis & Deployment Ready Card -->
+    {#if showSynthesisSection}
+      <section class="surface-section synthesis-section">
+        <div class="section-bar">
+          <div class="section-bar-left">
+            <span class="synth-icon" aria-hidden="true">
+              <Icon name="shield-check" size={13} />
+            </span>
+            <span class="section-title">{$t('aiSwarm.synthesis.title')}</span>
+            {#if synthesis?.overall_verdict}
+              <span class="tonal-pill v-{verdictBadgeVariant(synthesis.overall_verdict)}">
+                {formatVerdictText(synthesis.overall_verdict)}
+              </span>
+            {/if}
+            {#if synthesis}
+              <span class="tonal-pill v-{synthesis.deployment_ready ? 'success' : 'neutral'}">
+                <span class="pill-dot"></span>
+                <span>
+                  {synthesis.deployment_ready
+                    ? $t('aiSwarm.synthesis.deploymentReady')
+                    : $t('aiSwarm.synthesis.deploymentPending')}
+                </span>
+              </span>
+            {/if}
+          </div>
 
-  <!-- Pinned Bottom Live Dock & Sticky Follow-up / 1-Click Continue Bar -->
+          {#if synthesis?.synthesis_model}
+            <span class="synth-model-tag mono">
+              {$t('aiSwarm.synthesis.modelTag', { model: synthesis.synthesis_model })}
+            </span>
+          {/if}
+        </div>
+
+        {#if !synthesis}
+          <div class="synthesizing-banner">
+            <span class="mini-spinner" aria-hidden="true"></span>
+            <span>{$t('aiSwarm.synthesis.synthesizingBanner')}</span>
+          </div>
+        {:else}
+          <div class="synthesis-body">
+            {#if synthesis.executive_summary}
+              <div class="synth-block">
+                <div class="sub-label">{$t('aiSwarm.synthesis.executiveSummary')}</div>
+                <p class="exec-summary">{synthesis.executive_summary}</p>
+              </div>
+            {/if}
+
+            <!-- 4-Phase Status Chips -->
+            <div class="synth-block">
+              <div class="sub-label">{$t('aiSwarm.synthesis.phaseStatusTitle')}</div>
+              <div class="phase-status-grid" class:compact-phases={compact}>
+                {#each synthesisPhaseItems as item (item.roleMeta.id)}
+                  <div class="phase-status-chip">
+                    <div class="phase-chip-top">
+                      <span class="phase-num mono">{item.roleMeta.phaseLabel}</span>
+                      <span class="role-icon-inline tone-{item.roleMeta.tone}">
+                        <Icon name={item.roleMeta.icon} size={12} />
+                      </span>
+                      <span class="phase-chip-name">{item.label}</span>
+                    </div>
+                    <span class="phase-chip-val">{item.progressText}</span>
+                  </div>
+                {/each}
+              </div>
+            </div>
+
+            <!-- Verified Endpoints -->
+            {#if synthesis.verified_endpoints.length > 0}
+              <div class="synth-block">
+                <div class="sub-label">
+                  <Icon name="link" size={12} />
+                  <span>
+                    {$t('aiSwarm.synthesis.verifiedEndpoints', {
+                      count: synthesis.verified_endpoints.length,
+                    })}
+                  </span>
+                </div>
+                <div class="copy-list">
+                  {#each synthesis.verified_endpoints as ep, idx (`ep-${idx}`)}
+                    <div class="copy-row">
+                      <code class="mono truncate">{ep}</code>
+                      <button
+                        type="button"
+                        class="row-copy-btn always-soft"
+                        title={$t('aiSwarm.blackboard.copyValue')}
+                        aria-label={$t('aiSwarm.blackboard.copyValue')}
+                        on:click={() => handleCopyText(ep, false)}
+                      >
+                        <Icon name="copy" size={11} />
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <!-- Recovered Algorithm -->
+            {#if synthesis.recovered_algo}
+              <div class="synth-block">
+                <div class="field-head">
+                  <span class="sub-label">
+                    <Icon name="code" size={12} />
+                    <span>{$t('aiSwarm.synthesis.recoveredAlgo')}</span>
+                  </span>
+                  <button
+                    type="button"
+                    class="subtle-action-btn"
+                    on:click={() => handleCopyText(synthesis.recovered_algo, false)}
+                  >
+                    <Icon name="copy" size={11} />
+                    <span>{$t('aiSwarm.synthesis.copyAlgo')}</span>
+                  </button>
+                </div>
+                <pre class="algo-pre mono">{synthesis.recovered_algo}</pre>
+              </div>
+            {/if}
+
+            <!-- Deployment Artifacts & Copyable File Paths -->
+            {#if synthesis.deployment_paths.length > 0}
+              <div class="synth-block">
+                <div class="sub-label">
+                  <Icon name="box" size={12} />
+                  <span>{$t('aiSwarm.synthesis.deploymentPaths')}</span>
+                </div>
+                <div class="copy-list">
+                  {#each synthesis.deployment_paths as pathItem, idx (`path-${idx}`)}
+                    <div class="copy-row deploy-row">
+                      <Icon name="file-code" size={12} />
+                      <code class="mono truncate">{pathItem}</code>
+                      <button
+                        type="button"
+                        class="row-copy-btn always-soft"
+                        title={$t('aiSwarm.synthesis.copyPath')}
+                        aria-label={$t('aiSwarm.synthesis.copyPath')}
+                        on:click={() => handleCopyText(pathItem, true)}
+                      >
+                        <Icon name="copy" size={11} />
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <!-- Remaining Gaps & Recommended Next -->
+            {#if synthesis.remaining_gaps.length > 0 || synthesis.recommended_next.length > 0}
+              <div class="gaps-next-grid" class:single-col={compact}>
+                {#if synthesis.remaining_gaps.length > 0}
+                  <div class="synth-subcard warn-card">
+                    <div class="sub-label">
+                      <Icon name="alert-triangle" size={12} />
+                      <span>{$t('aiSwarm.synthesis.remainingGaps')}</span>
+                    </div>
+                    <ul class="findings-list">
+                      {#each synthesis.remaining_gaps as gap, idx (`gap-${idx}`)}
+                        <li>{gap}</li>
+                      {/each}
+                    </ul>
+                  </div>
+                {/if}
+                {#if synthesis.recommended_next.length > 0}
+                  <div class="synth-subcard">
+                    <div class="sub-label">
+                      <Icon name="arrow-right" size={12} />
+                      <span>{$t('aiSwarm.synthesis.recommendedNext')}</span>
+                    </div>
+                    <ul class="findings-list">
+                      {#each synthesis.recommended_next as rec, idx (`rec-${idx}`)}
+                        <li>{rec}</li>
+                      {/each}
+                    </ul>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            <!-- Synthesis Actions Footer -->
+            <div class="synthesis-actions">
+              <Button
+                variant="secondary"
+                size="xs"
+                icon={savedNoteSessionId && savedNoteSessionId === (session?.id || 'saved') ? 'check' : 'pin'}
+                loading={savingNote}
+                on:click={handleSaveSynthesisToNote}
+              >
+                {#if savingNote}
+                  {$t('aiSwarm.synthesis.savingNote')}
+                {:else if savedNoteSessionId && savedNoteSessionId === (session?.id || 'saved')}
+                  {$t('aiSwarm.synthesis.noteSaved')}
+                {:else}
+                  {$t('aiSwarm.synthesis.saveToNote')}
+                {/if}
+              </Button>
+
+              <Button
+                variant="primary"
+                size="xs"
+                icon="file-text"
+                on:click={handleOpenWriteup}
+              >
+                {$t('aiSwarm.synthesis.openWriteup')}
+              </Button>
+            </div>
+          </div>
+        {/if}
+      </section>
+    {/if}
+
+    {#if session?.last_error && !$aiSwarmRunning}
+      <div class="session-error-banner">
+        <Icon name="alert-circle" size={14} />
+        <span>{session.last_error}</span>
+      </div>
+    {/if}
+  </div>
+
+  <!-- Sleek Docked Footer Bar (Live Status while running, Follow-up & Continue when idle) -->
   {#if $aiSwarmRunning}
-    <div class="bottom-dock live-dock">
+    <footer class="bottom-dock live-dock" class:edge-dock={compact}>
       <div class="dock-left">
         <span class="status-dot v-accent pulse"></span>
-        <span class="dock-title">{$t('aiSwarm.dock.liveTitle')}</span>
-        <Badge variant="accent" size="xs" mono>
-          {$t('aiSwarm.dock.activeLanes', {
+        <span class="dock-active-count tabular-nums">
+          {$t('aiSwarm.dock.activeLanesCompact', {
             active: Math.max(activeLaneCount, 1),
             total: lanes.length || selectedRoles.length,
           })}
-        </Badge>
-        <span class="dock-message truncate">
-          {$aiSwarmLiveMessage || $t('aiSwarm.dock.liveFallback')}
+        </span>
+        <span class="metric-sep">·</span>
+        <span class="dock-message truncate" title={liveDockMessage}>
+          {liveDockMessage}
         </span>
       </div>
 
       <div class="dock-right">
-        <div class="dock-stats mono tabular-nums">
-          <span class="dock-stat">
-            <Icon name="clock" size={12} />
-            <span>{displayElapsedText}</span>
-          </span>
-          <span class="metric-sep">·</span>
-          <span class="dock-stat">
-            {$t('aiSwarm.dock.tokens')}: {formatCount(totalTokens)}
-          </span>
-        </div>
+        <span class="dock-telemetry mono tabular-nums">
+          {displayElapsedText} · {$t('aiSwarm.dock.tokShort', { count: formatCount(totalTokens) })}
+        </span>
 
-        <Button
-          variant="danger"
-          size="sm"
-          icon="square"
-          loading={stopping}
+        <button
+          type="button"
+          class="soft-danger-btn"
+          disabled={stopping}
           on:click={handleStopAll}
         >
-          {stopping ? $t('aiSwarm.dock.stopping') : $t('aiSwarm.dock.stopAll')}
-        </Button>
+          {#if stopping}
+            <span class="mini-spinner" aria-hidden="true"></span>
+          {:else}
+            <Icon name="square" size={11} />
+          {/if}
+          <span>{stopping ? $t('aiSwarm.dock.stopping') : $t('aiSwarm.dock.stopAllShort')}</span>
+        </button>
       </div>
-    </div>
+    </footer>
   {:else if showStickyFollowUp}
-    <div class="bottom-dock followup-dock">
+    <footer class="bottom-dock followup-dock" class:edge-dock={compact}>
       <input
         type="text"
         class="cap-input followup-input"
@@ -1654,7 +1963,11 @@
           disabled={enabledProfiles.length === 0}
           on:click={handleContinueSwarm}
         >
-          {resuming ? $t('aiSwarm.dock.continuing') : $t('aiSwarm.dock.continueBtn')}
+          {resuming
+            ? $t('aiSwarm.dock.continuing')
+            : compact
+              ? $t('aiSwarm.dock.continueShort')
+              : $t('aiSwarm.dock.continueBtn')}
         </Button>
 
         {#if confirmClear}
@@ -1680,13 +1993,14 @@
             variant="ghost"
             size="sm"
             icon="trash"
+            title={$t('aiSwarm.dock.clearBtn')}
             on:click={() => (confirmClear = true)}
           >
-            {$t('aiSwarm.dock.clearBtn')}
+            {#if !compact}{$t('aiSwarm.dock.clearBtn')}{:else}{$t('aiSwarm.dock.clearShort')}{/if}
           </Button>
         {/if}
       </div>
-    </div>
+    </footer>
   {/if}
 </div>
 
@@ -1694,16 +2008,115 @@
   .swarm-panel {
     display: flex;
     flex-direction: column;
-    gap: var(--space-3);
+    gap: 12px;
     min-height: 100%;
     color: var(--text-primary);
   }
 
   .swarm-panel.compact {
-    gap: var(--space-2);
+    height: 100%;
+    min-height: 0;
+    gap: 0;
+    overflow: hidden;
+    background: var(--bg-app);
   }
 
-  /* Header */
+  /* ==================== Compact Context & Config Strip ==================== */
+  .compact-context-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 38px;
+    padding: 6px 16px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .context-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .case-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 220px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+    color: var(--text-primary);
+    font-size: 11px;
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .context-summary {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    min-width: 0;
+  }
+
+  .context-right {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .strip-btn,
+  .strip-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 24px;
+    border-radius: var(--radius-xs);
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .strip-btn {
+    padding: 0 7px;
+  }
+
+  .strip-icon-btn {
+    width: 24px;
+    padding: 0;
+  }
+
+  .strip-btn:hover,
+  .strip-icon-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+    color: var(--text-primary);
+  }
+
+  .strip-btn.active {
+    background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+    color: var(--text-primary);
+  }
+
+  .strip-icon-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .strip-icon-btn.spinning :global(svg) {
+    animation: cap-spin 0.8s linear infinite;
+  }
+
+  /* ==================== Standalone Header ==================== */
   .swarm-header {
     display: flex;
     align-items: flex-start;
@@ -1730,18 +2143,12 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
     border-radius: var(--radius-sm);
-    background: linear-gradient(135deg, var(--accent-soft), var(--status-purple-bg));
-    border: 1px solid var(--accent-border);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
     color: var(--accent);
     flex-shrink: 0;
-  }
-
-  .aurora-mark.small {
-    width: 22px;
-    height: 22px;
   }
 
   .header-title {
@@ -1764,14 +2171,107 @@
     flex-shrink: 0;
   }
 
+  /* ==================== Scrollable Body ==================== */
+  .swarm-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .compact .swarm-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 16px 16px;
+    gap: 12px;
+  }
+
+  /* ==================== Soft Tonal Pills (Zero Heavy Borders) ==================== */
+  .tonal-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 19px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    border: none;
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .tonal-pill.v-neutral {
+    background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+    color: var(--text-secondary);
+  }
+
+  .tonal-pill.v-accent {
+    background: color-mix(in srgb, var(--accent) 11%, transparent);
+    color: var(--accent);
+  }
+
+  .tonal-pill.v-info {
+    background: color-mix(in srgb, var(--status-info) 11%, transparent);
+    color: var(--status-info);
+  }
+
+  .tonal-pill.v-success {
+    background: color-mix(in srgb, var(--status-success) 11%, transparent);
+    color: var(--status-success);
+  }
+
+  .tonal-pill.v-warning {
+    background: color-mix(in srgb, var(--status-warning) 12%, transparent);
+    color: var(--status-warning);
+  }
+
+  .tonal-pill.v-danger {
+    background: color-mix(in srgb, var(--status-danger) 12%, transparent);
+    color: var(--status-danger);
+  }
+
+  .tonal-pill.v-purple {
+    background: color-mix(in srgb, var(--status-purple) 11%, transparent);
+    color: var(--status-purple);
+  }
+
+  .pill-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: currentColor;
+    flex-shrink: 0;
+  }
+
+  .pill-dot.pulse {
+    animation: cap-pulse 1.5s ease-in-out infinite;
+  }
+
+  .count-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 20px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--radius-full);
+    background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  /* ==================== Banners ==================== */
   .no-profile-banner {
     display: flex;
     align-items: center;
     gap: var(--space-2);
-    padding: var(--space-2) var(--space-3);
+    padding: 8px 12px;
     border-radius: var(--radius-md);
     background: var(--status-warning-bg);
-    border: 1px solid var(--status-warning-border);
+    border: 1px solid color-mix(in srgb, var(--status-warning) 22%, transparent);
     color: var(--status-warning);
     font-size: var(--text-xs);
   }
@@ -1781,65 +2281,64 @@
     color: var(--text-primary);
   }
 
-  /* Cards */
-  .swarm-card {
+  .session-error-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: var(--radius-md);
+    background: var(--status-danger-bg);
+    border: 1px solid color-mix(in srgb, var(--status-danger) 24%, transparent);
+    color: var(--status-danger);
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+  }
+
+  /* ==================== Surface Sections (Single Hairline Elevation) ==================== */
+  .surface-section {
     background: var(--bg-surface);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-lg);
-    padding: var(--space-3);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
     display: flex;
     flex-direction: column;
-    gap: var(--space-3);
+    overflow: hidden;
   }
 
-  .compact .swarm-card {
-    padding: 10px;
-    gap: var(--space-2);
-  }
-
-  .setup-card.collapsed {
-    padding: var(--space-2) var(--space-3);
-    gap: 0;
-    background: linear-gradient(90deg, var(--bg-surface), var(--bg-elevated));
-  }
-
-  .section-head {
+  .section-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: var(--space-2);
-    min-height: 24px;
+    padding: 8px 12px;
+    min-height: 36px;
   }
 
-  .section-title-group {
+  .section-bar-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex-wrap: wrap;
+    color: var(--text-muted);
+  }
+
+  .section-bar-right {
     display: flex;
     align-items: center;
     gap: var(--space-2);
     min-width: 0;
-    flex-wrap: wrap;
-    color: var(--text-secondary);
   }
 
   .section-title {
-    font-size: var(--text-sm);
+    font-size: 12.5px;
     font-weight: 600;
     color: var(--text-primary);
+    letter-spacing: -0.005em;
   }
 
-  .section-head-actions {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    min-width: 0;
-  }
-
-  .collapsed-summary {
-    font-size: var(--text-xs);
-    color: var(--accent);
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
-    padding: 2px 7px;
-    border-radius: var(--radius-xs);
+  .muted-summary {
+    font-size: 11px;
+    color: var(--text-muted);
   }
 
   .collapsed-goal {
@@ -1848,11 +2347,37 @@
     color: var(--text-muted);
   }
 
-  /* Setup Body */
+  .section-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 22px;
+    padding: 0 6px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .section-toggle-btn:hover {
+    background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+    color: var(--text-primary);
+  }
+
+  /* ==================== Setup Section ==================== */
   .setup-body {
     display: flex;
     flex-direction: column;
-    gap: var(--space-3);
+    gap: 12px;
+    padding: 12px;
+  }
+
+  .setup-body.has-top-divider {
+    border-top: 1px solid var(--border-subtle);
   }
 
   .goal-block,
@@ -1871,7 +2396,7 @@
 
   .field-label,
   .control-label {
-    font-size: var(--text-xs);
+    font-size: 11px;
     font-weight: 600;
     color: var(--text-secondary);
   }
@@ -1881,28 +2406,55 @@
     color: var(--status-warning);
   }
 
+  .subtle-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .subtle-action-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--text-primary) 9%, transparent);
+    color: var(--text-primary);
+  }
+
+  .subtle-action-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
   .goal-textarea {
     width: 100%;
     height: auto;
     padding: 8px 10px;
     resize: vertical;
     line-height: var(--leading-normal);
-    font-size: var(--text-sm);
+    font-size: 12px;
+    border-color: var(--border-subtle);
   }
 
-  /* 4 Role Cards Grid */
   .role-cards-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--space-2);
+    gap: 8px;
   }
 
   .role-cards-grid.compact-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  @media (max-width: 720px) {
-    .role-cards-grid {
+  @media (max-width: 680px) {
+    .role-cards-grid,
+    .role-cards-grid.compact-grid {
       grid-template-columns: 1fr;
     }
   }
@@ -1911,37 +2463,18 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 9px 10px;
-    border-radius: var(--radius-md);
-    background: var(--bg-elevated);
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
     border: 1px solid var(--border-subtle);
-    opacity: 0.65;
-    transition: border-color var(--transition-fast), opacity var(--transition-fast), background var(--transition-fast);
+    opacity: 0.58;
+    transition: opacity var(--transition-fast), background var(--transition-fast), border-color var(--transition-fast);
   }
 
   .role-card.selected {
     opacity: 1;
-    border-color: var(--border-strong);
-  }
-
-  .role-card.selected.tone-info {
-    border-color: var(--status-info-border);
-    background: linear-gradient(180deg, var(--status-info-bg), var(--bg-elevated) 55%);
-  }
-
-  .role-card.selected.tone-warning {
-    border-color: var(--status-warning-border);
-    background: linear-gradient(180deg, var(--status-warning-bg), var(--bg-elevated) 55%);
-  }
-
-  .role-card.selected.tone-purple {
-    border-color: var(--status-purple-border);
-    background: linear-gradient(180deg, var(--status-purple-bg), var(--bg-elevated) 55%);
-  }
-
-  .role-card.selected.tone-success {
-    border-color: var(--status-success-border);
-    background: linear-gradient(180deg, var(--status-success-bg), var(--bg-elevated) 55%);
+    background: var(--bg-elevated);
+    border-color: var(--border-default);
   }
 
   .role-card-top {
@@ -1953,63 +2486,63 @@
   .role-toggle-label {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     cursor: pointer;
     user-select: none;
   }
 
   .role-checkbox {
     accent-color: var(--accent);
-    width: 14px;
-    height: 14px;
+    width: 13px;
+    height: 13px;
     cursor: pointer;
   }
 
   .phase-num {
-    font-size: var(--text-2xs);
-    font-weight: 700;
+    font-size: 10px;
+    font-weight: 600;
     color: var(--text-muted);
-    letter-spacing: 0.04em;
+    letter-spacing: 0.03em;
   }
 
   .role-icon-wrap {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 20px;
-    height: 20px;
+    width: 18px;
+    height: 18px;
     border-radius: var(--radius-xs);
-    background: var(--bg-subtle);
+    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
   }
 
   .role-icon-wrap.tone-info,
-  .lane-icon.tone-info {
+  .role-icon-inline.tone-info {
     color: var(--status-info);
   }
 
   .role-icon-wrap.tone-warning,
-  .lane-icon.tone-warning {
+  .role-icon-inline.tone-warning {
     color: var(--status-warning);
   }
 
   .role-icon-wrap.tone-purple,
-  .lane-icon.tone-purple {
+  .role-icon-inline.tone-purple {
     color: var(--status-purple);
   }
 
   .role-icon-wrap.tone-success,
-  .lane-icon.tone-success {
+  .role-icon-inline.tone-success {
     color: var(--status-success);
   }
 
   .role-name {
-    font-size: var(--text-sm);
+    font-size: 12px;
     font-weight: 600;
     color: var(--text-primary);
   }
 
   .role-desc {
-    font-size: var(--text-xs);
+    font-size: 11px;
     color: var(--text-muted);
     line-height: var(--leading-normal);
   }
@@ -2017,11 +2550,11 @@
   .role-model-row {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
+    gap: 6px;
   }
 
   .role-model-label {
-    font-size: var(--text-2xs);
+    font-size: 10.5px;
     color: var(--text-muted);
     white-space: nowrap;
   }
@@ -2029,37 +2562,36 @@
   .role-model-select {
     flex: 1;
     min-width: 0;
-    height: 26px;
-    font-size: var(--text-xs);
+    height: 25px;
+    font-size: 11px;
     padding: 0 7px;
+    border-color: var(--border-subtle);
   }
 
-  /* Controls Bar */
   .controls-bar {
     display: flex;
     flex-wrap: wrap;
     align-items: flex-start;
-    gap: var(--space-3);
-    padding: 10px;
-    border-radius: var(--radius-md);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
+    gap: 12px;
+    padding: 9px 10px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
   }
 
   .control-group {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 4px;
   }
 
   .mode-group {
-    flex: 1 1 240px;
+    flex: 1 1 220px;
   }
 
   .segmented {
     display: inline-flex;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
+    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+    border: 1px solid var(--border-subtle);
     border-radius: var(--radius-sm);
     padding: 2px;
     gap: 2px;
@@ -2069,23 +2601,25 @@
   .seg-btn {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 9px;
-    border: none;
-    border-radius: var(--radius-xs);
+    gap: 4px;
+    height: 23px;
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: calc(var(--radius-sm) - 2px);
     background: transparent;
     color: var(--text-muted);
-    font-size: var(--text-xs);
+    font-size: 11px;
     font-weight: 500;
     cursor: pointer;
     transition: background var(--transition-fast), color var(--transition-fast);
   }
 
   .seg-btn.active {
-    background: var(--accent-soft);
-    color: var(--accent);
+    background: var(--bg-elevated);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
     font-weight: 600;
+    box-shadow: var(--shadow-sm);
   }
 
   .seg-btn:disabled {
@@ -2094,68 +2628,68 @@
   }
 
   .mode-hint {
-    font-size: var(--text-2xs);
+    font-size: 10.5px;
     color: var(--text-muted);
     line-height: var(--leading-tight);
   }
 
   .pill-group {
     display: inline-flex;
-    gap: 4px;
+    gap: 3px;
   }
 
   .mini-pill {
-    height: 28px;
-    min-width: 34px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
+    height: 26px;
+    min-width: 32px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: none;
+    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+    color: var(--text-muted);
+    font-size: 11px;
     font-weight: 600;
     cursor: pointer;
-    transition: all var(--transition-fast);
+    transition: background var(--transition-fast), color var(--transition-fast);
   }
 
   .mini-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
     color: var(--accent);
   }
 
   .mini-pill:disabled {
-    opacity: 0.5;
+    opacity: 0.45;
     cursor: not-allowed;
   }
 
   .compact-select {
-    height: 28px;
-    font-size: var(--text-xs);
-    min-width: 118px;
+    height: 26px;
+    font-size: 11px;
+    min-width: 112px;
+    border-color: var(--border-subtle);
   }
 
-  /* Skills & Launch Row */
   .skills-launch-row {
     display: flex;
     align-items: flex-end;
     justify-content: space-between;
-    gap: var(--space-3);
+    gap: 10px;
     flex-wrap: wrap;
+    padding-top: 2px;
   }
 
   .skills-block {
-    flex: 1 1 240px;
+    flex: 1 1 220px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
     min-width: 0;
   }
 
   .skills-head {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
+    gap: 8px;
   }
 
   .skills-quick-actions {
@@ -2167,13 +2701,14 @@
   .link-btn {
     border: none;
     background: transparent;
-    color: var(--accent);
-    font-size: var(--text-xs);
+    color: var(--text-muted);
+    font-size: 11px;
     cursor: pointer;
     padding: 0;
   }
 
   .link-btn:hover:not(:disabled) {
+    color: var(--text-primary);
     text-decoration: underline;
   }
 
@@ -2190,38 +2725,41 @@
   .skill-chips {
     display: flex;
     flex-wrap: wrap;
-    gap: 5px;
+    gap: 4px;
   }
 
   .skill-chip {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 23px;
+    height: 22px;
     padding: 0 8px;
     border-radius: var(--radius-full);
-    border: 1px solid var(--border-default);
-    background: var(--bg-elevated);
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
+    border: none;
+    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+    color: var(--text-muted);
+    font-size: 11px;
     cursor: pointer;
-    transition: all var(--transition-fast);
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .skill-chip:hover:not(:disabled) {
+    color: var(--text-primary);
   }
 
   .skill-chip.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
     color: var(--accent);
     font-weight: 500;
   }
 
   .skill-chip:disabled {
-    opacity: 0.5;
+    opacity: 0.45;
     cursor: not-allowed;
   }
 
   .muted-inline {
-    font-size: var(--text-xs);
+    font-size: 11px;
     color: var(--text-faint);
   }
 
@@ -2229,187 +2767,208 @@
     flex-shrink: 0;
   }
 
-  /* Section 2: Blackboard */
-  .blackboard-card {
-    border-color: var(--accent-border);
-    background: linear-gradient(180deg, var(--bg-surface), var(--bg-elevated));
-  }
-
+  /* ==================== Section 2: Compact Scannable Evidence Blackboard ==================== */
   .blackboard-empty {
-    font-size: var(--text-xs);
+    font-size: 11.5px;
     color: var(--text-muted);
-    padding: 4px 0;
+    padding: 10px 12px;
+    border-top: 1px solid var(--border-subtle);
   }
 
-  .blackboard-strip {
+  .blackboard-feed {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    max-height: 210px;
+    max-height: 190px;
     overflow-y: auto;
-    padding-right: 4px;
+    border-top: 1px solid var(--border-subtle);
   }
 
-  .bb-item {
+  .bb-row {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    padding: 7px 9px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    transition: background var(--transition-fast);
   }
 
-  .bb-item-meta {
+  .bb-row:last-child {
+    border-bottom: none;
+  }
+
+  .bb-row:hover {
+    background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
+  }
+
+  .bb-row-top {
     display: flex;
     align-items: center;
     gap: 6px;
-    flex-wrap: wrap;
+    min-width: 0;
   }
 
-  .bb-role-pill {
-    font-size: var(--text-2xs);
-    font-weight: 600;
-    padding: 1px 6px;
-    border-radius: var(--radius-full);
-    border: 1px solid var(--border-default);
-    background: var(--bg-subtle);
-    color: var(--text-secondary);
-  }
-
-  .bb-role-pill.tone-info {
-    color: var(--status-info);
-    border-color: var(--status-info-border);
-    background: var(--status-info-bg);
-  }
-
-  .bb-role-pill.tone-warning {
-    color: var(--status-warning);
-    border-color: var(--status-warning-border);
-    background: var(--status-warning-bg);
-  }
-
-  .bb-role-pill.tone-purple {
-    color: var(--status-purple);
-    border-color: var(--status-purple-border);
-    background: var(--status-purple-bg);
-  }
-
-  .bb-role-pill.tone-success {
-    color: var(--status-success);
-    border-color: var(--status-success-border);
-    background: var(--status-success-bg);
-  }
-
-  .bb-title {
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .bb-time {
-    margin-left: auto;
-    font-size: var(--text-2xs);
-    color: var(--text-faint);
-  }
-
-  .bb-value-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .bb-value {
-    font-size: var(--text-xs);
-    color: var(--accent);
-    word-break: break-all;
-  }
-
-  .bb-evidence {
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-    line-height: var(--leading-normal);
-  }
-
-  .icon-copy-btn {
+  .bb-role-tag {
     display: inline-flex;
     align-items: center;
-    justify-content: center;
-    width: 22px;
-    height: 22px;
+    height: 19px;
+    padding: 0 6px;
     border-radius: var(--radius-xs);
-    border: 1px solid transparent;
-    background: transparent;
+    background: color-mix(in srgb, var(--text-primary) 5.5%, transparent);
     color: var(--text-muted);
-    cursor: pointer;
+    font-size: 10.5px;
+    font-weight: 500;
+    white-space: nowrap;
     flex-shrink: 0;
   }
 
-  .icon-copy-btn:hover {
-    background: var(--bg-hover);
+  .bb-title {
+    font-size: 12.5px;
+    font-weight: 550;
     color: var(--text-primary);
-    border-color: var(--border-default);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  /* Section 3: Lanes */
+  .bb-row-right {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .bb-time {
+    font-size: 10.5px;
+    color: var(--text-faint);
+  }
+
+  .row-copy-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-xs);
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    opacity: 0.25;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: opacity var(--transition-fast), background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .bb-row:hover .row-copy-btn,
+  .row-copy-btn:focus-visible,
+  .row-copy-btn.always-soft {
+    opacity: 0.7;
+  }
+
+  .row-copy-btn:hover {
+    opacity: 1;
+    background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+    color: var(--text-primary);
+  }
+
+  .bb-code {
+    display: block;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    background: color-mix(in srgb, var(--text-primary) 3%, transparent);
+    padding: 4px 8px;
+    border-radius: 6px;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .bb-detail {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+
+  /* ==================== Section 3: Concurrent Agent Lanes ==================== */
   .lanes-section {
     display: flex;
     flex-direction: column;
-    gap: var(--space-2);
+    gap: 8px;
   }
 
-  .lanes-toolbar {
+  .lanes-header-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-2);
-    flex-wrap: wrap;
+    padding: 0 2px;
   }
 
-  .role-filter-pills {
+  .lane-tabs {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 5px;
+    gap: 2px;
+    border-bottom: 1px solid var(--border-subtle);
+    overflow-x: auto;
+    scrollbar-width: none;
   }
 
-  .filter-pill {
+  .lane-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .lane-tab {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 26px;
-    padding: 0 9px;
-    border-radius: var(--radius-full);
-    border: 1px solid var(--border-default);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-    transition: all var(--transition-fast);
-  }
-
-  .filter-pill:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .filter-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .pill-count {
-    font-size: var(--text-2xs);
+    height: 30px;
+    padding: 0 10px;
+    border: none;
+    border-radius: var(--radius-xs) var(--radius-xs) 0 0;
+    background: transparent;
     color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: color var(--transition-fast), background var(--transition-fast);
+  }
+
+  .lane-tab:hover {
+    color: var(--text-primary);
+    background: color-mix(in srgb, var(--text-primary) 3.5%, transparent);
+  }
+
+  .lane-tab.active {
+    color: var(--text-primary);
+    font-weight: 600;
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+  }
+
+  .lane-tab.active::after {
+    content: '';
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: 0;
+    height: 2px;
+    border-radius: 2px 2px 0 0;
+    background: var(--accent);
+  }
+
+  .tab-count {
+    font-size: 10.5px;
+    color: var(--text-faint);
+  }
+
+  .lane-tab.active .tab-count {
+    color: var(--text-secondary);
   }
 
   .status-dot {
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
     flex-shrink: 0;
     background: var(--text-faint);
@@ -2442,7 +3001,7 @@
   .lanes-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--space-3);
+    gap: 10px;
   }
 
   .lanes-grid.single-col {
@@ -2455,254 +3014,439 @@
     }
   }
 
+  /* ==================== Clean Lane Card ==================== */
   .lane-card {
-    position: relative;
-    overflow: hidden;
-    gap: 10px;
+    gap: 0;
   }
 
-  .lane-accent-bar {
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 0;
-    height: 2px;
-    background: var(--accent);
-  }
-
-  .lane-accent-bar.tone-info {
-    background: var(--status-info);
-  }
-
-  .lane-accent-bar.tone-warning {
-    background: var(--status-warning);
-  }
-
-  .lane-accent-bar.tone-purple {
-    background: var(--status-purple);
-  }
-
-  .lane-accent-bar.tone-success {
-    background: var(--status-success);
-  }
-
-  .lane-header {
+  .lane-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-2);
+    gap: 8px;
+    padding: 10px 12px 6px;
     flex-wrap: wrap;
   }
 
   .lane-identity {
     display: flex;
     align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
+    gap: 7px;
     min-width: 0;
+    flex-wrap: wrap;
   }
 
-  .phase-chip {
-    font-size: var(--text-2xs);
-    font-weight: 700;
-    padding: 2px 6px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-default);
-    background: var(--bg-subtle);
-    color: var(--text-secondary);
-  }
-
-  .phase-chip.tone-info {
-    color: var(--status-info);
-    background: var(--status-info-bg);
-    border-color: var(--status-info-border);
-  }
-
-  .phase-chip.tone-warning {
-    color: var(--status-warning);
-    background: var(--status-warning-bg);
-    border-color: var(--status-warning-border);
-  }
-
-  .phase-chip.tone-purple {
-    color: var(--status-purple);
-    background: var(--status-purple-bg);
-    border-color: var(--status-purple-border);
-  }
-
-  .phase-chip.tone-success {
-    color: var(--status-success);
-    background: var(--status-success-bg);
-    border-color: var(--status-success-border);
-  }
-
-  .lane-icon {
+  .role-badge {
     display: inline-flex;
     align-items: center;
-  }
-
-  .lane-title {
-    font-size: var(--text-sm);
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    font-size: 12px;
     font-weight: 600;
     color: var(--text-primary);
+    background: color-mix(in srgb, var(--text-primary) 6%, transparent);
   }
 
-  .lane-metrics {
+  .role-badge.tone-info {
+    background: color-mix(in srgb, var(--status-info) 11%, transparent);
+    color: var(--status-info);
+  }
+
+  .role-badge.tone-warning {
+    background: color-mix(in srgb, var(--status-warning) 12%, transparent);
+    color: var(--status-warning);
+  }
+
+  .role-badge.tone-purple {
+    background: color-mix(in srgb, var(--status-purple) 11%, transparent);
+    color: var(--status-purple);
+  }
+
+  .role-badge.tone-success {
+    background: color-mix(in srgb, var(--status-success) 11%, transparent);
+    color: var(--status-success);
+  }
+
+  .model-tag {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 5.5%, transparent);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lane-status-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    max-width: 240px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    border: none;
+    font-size: 11px;
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .lane-status-chip.v-accent {
+    background: color-mix(in srgb, var(--accent) 11%, transparent);
+    color: var(--accent);
+  }
+
+  .lane-status-chip.v-success {
+    background: color-mix(in srgb, var(--status-success) 11%, transparent);
+    color: var(--status-success);
+  }
+
+  .lane-status-chip.v-warning {
+    background: color-mix(in srgb, var(--status-warning) 12%, transparent);
+    color: var(--status-warning);
+  }
+
+  .lane-status-chip.v-danger {
+    background: color-mix(in srgb, var(--status-danger) 12%, transparent);
+    color: var(--status-danger);
+  }
+
+  .lane-status-chip.v-neutral {
+    background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+    color: var(--text-muted);
+  }
+
+  .mini-spinner {
+    width: 10px;
+    height: 10px;
+    border: 1.5px solid currentColor;
+    border-top-color: transparent;
+    border-radius: 50%;
+    flex-shrink: 0;
+    animation: cap-spin 0.7s linear infinite;
+  }
+
+  .lane-metrics-inline {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 5px;
-    font-size: var(--text-2xs);
+    gap: 6px;
+    padding: 0 12px 9px;
+    font-size: 11.5px;
     color: var(--text-muted);
-    padding: 5px 8px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
   }
 
-  .metric-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
+  .tok-breakdown {
+    font-size: 10.5px;
+    color: var(--text-faint);
+    margin-left: 2px;
   }
 
-  .strong-metric {
-    color: var(--text-secondary);
-    font-weight: 600;
-  }
-
-  .lane-error-box,
-  .session-error-banner {
+  .lane-error-row {
     display: flex;
     align-items: flex-start;
     gap: 6px;
-    padding: 7px 9px;
-    border-radius: var(--radius-sm);
+    padding: 8px 12px;
+    border-top: 1px solid var(--border-subtle);
     background: var(--status-danger-bg);
-    border: 1px solid var(--status-danger-border);
     color: var(--status-danger);
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
+    font-size: 11.5px;
+    line-height: 1.45;
   }
 
-  /* Steps Accordion */
-  .steps-accordion {
+  /* ==================== Structured Step Timeline ==================== */
+  .lane-steps-section {
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .steps-accordion-btn {
     display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .steps-toggle-btn {
-    display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     width: 100%;
-    padding: 5px 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-elevated);
+    padding: 7px 12px;
+    border: none;
+    background: transparent;
     color: var(--text-secondary);
-    font-size: var(--text-xs);
+    font-size: 11.5px;
     font-weight: 500;
     cursor: pointer;
     text-align: left;
+    transition: background var(--transition-fast), color var(--transition-fast);
   }
 
-  .steps-toggle-btn:hover {
-    background: var(--bg-hover);
+  .steps-accordion-btn:hover {
+    background: color-mix(in srgb, var(--text-primary) 3%, transparent);
     color: var(--text-primary);
   }
 
-  .steps-scroll {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    max-height: 280px;
+  .steps-timeline-scroll {
+    max-height: 360px;
     overflow-y: auto;
-    padding: 6px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
+    padding: 4px 12px 12px;
   }
 
-  .step-placeholder,
-  .step-live-pulse {
+  .step-placeholder {
     display: flex;
     align-items: center;
     gap: 7px;
-    font-size: var(--text-xs);
+    font-size: 11.5px;
     color: var(--text-muted);
-    padding: 4px 2px;
+    padding: 6px 4px;
   }
 
-  .step-row {
+  .timeline-rail {
+    position: relative;
+    margin-left: 6px;
+    padding-left: 15px;
+    border-left: 1.5px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    padding: 7px 8px;
-    border-radius: var(--radius-xs);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    gap: 14px;
   }
 
-  .step-row-head {
+  .timeline-item {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .timeline-node {
+    position: absolute;
+    left: -20px;
+    top: 4px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--bg-surface);
+    border: 1.5px solid var(--border-strong);
+  }
+
+  .timeline-node.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  .timeline-node.error {
+    background: var(--status-danger);
+    border-color: var(--status-danger);
+  }
+
+  .step-head {
     display: flex;
     align-items: center;
     gap: 6px;
-    flex-wrap: wrap;
+    min-height: 18px;
   }
 
-  .step-idx {
-    font-size: var(--text-2xs);
-    font-weight: 700;
+  .step-num {
+    font-size: 11px;
+    font-weight: 600;
     color: var(--text-muted);
   }
 
   .step-meta {
     margin-left: auto;
-    font-size: var(--text-2xs);
+    font-size: 10.5px;
     color: var(--text-faint);
   }
 
-  .step-thinking {
-    font-size: var(--text-xs);
+  .thinking-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 10px;
+    border-left: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    background: color-mix(in srgb, var(--text-primary) 2.2%, transparent);
+    border-radius: 0 6px 6px 0;
+  }
+
+  .thinking-prose {
+    font-size: 12px;
+    line-height: 1.65;
     color: var(--text-secondary);
-    line-height: var(--leading-normal);
     white-space: pre-wrap;
     word-break: break-word;
   }
 
+  .thinking-prose.clamped {
+    max-height: 82px;
+    overflow: hidden;
+    -webkit-mask-image: linear-gradient(180deg, #000 58%, transparent 100%);
+    mask-image: linear-gradient(180deg, #000 58%, transparent 100%);
+  }
+
+  .inline-expand-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    align-self: flex-start;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 1px 0;
+    transition: color var(--transition-fast);
+  }
+
+  .inline-expand-btn:hover {
+    color: var(--text-primary);
+  }
+
   .step-plan {
-    font-size: var(--text-xs);
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 11.5px;
+    line-height: 1.5;
     color: var(--text-muted);
   }
 
-  .step-kv-label {
+  .plan-label {
+    font-size: 10.5px;
     font-weight: 600;
+    color: var(--text-faint);
+    text-transform: uppercase;
+    flex-shrink: 0;
+  }
+
+  .plan-text {
     color: var(--text-secondary);
-    margin-right: 4px;
+    word-break: break-word;
   }
 
-  .step-args {
-    font-size: var(--text-2xs);
+  /* Formatted Tool Call Bar + Key-Value Argument Chips */
+  .tool-call-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 9px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--text-primary) 3.5%, transparent);
+  }
+
+  .tool-name-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--text-primary);
+    flex-shrink: 0;
+  }
+
+  .tool-name {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .arg-chips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .arg-chip {
+    display: inline-flex;
+    align-items: center;
+    max-width: 100%;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+    font-size: 11px;
+    line-height: 1.45;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .arg-key {
     color: var(--text-muted);
-    word-break: break-all;
   }
 
-  .step-output-wrap {
+  .arg-eq {
+    color: var(--text-faint);
+    margin: 0 1px;
+  }
+
+  .arg-val {
+    color: var(--text-secondary);
+  }
+
+  /* Collapsible Tool Observation Row */
+  .step-obs {
     display: flex;
     flex-direction: column;
-    gap: 3px;
-    align-items: flex-start;
+    gap: 4px;
   }
 
-  .step-output {
-    width: 100%;
-    padding: 6px 8px;
+  .obs-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .obs-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 6px 0 4px;
+    border: none;
     border-radius: var(--radius-xs);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    font-size: var(--text-2xs);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .obs-toggle-btn:hover {
+    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+    color: var(--text-primary);
+  }
+
+  .obs-status-icon {
+    display: inline-flex;
+    align-items: center;
+    color: var(--status-success);
+  }
+
+  .obs-status-icon.err {
+    color: var(--status-danger);
+  }
+
+  .obs-label {
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .obs-meta {
+    font-size: 10.5px;
+    color: var(--text-faint);
+  }
+
+  .obs-pre {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--text-primary) 3%, transparent);
+    font-size: 11px;
+    line-height: 1.5;
     color: var(--text-secondary);
     white-space: pre-wrap;
     word-break: break-word;
@@ -2710,29 +3454,34 @@
     overflow-y: auto;
   }
 
-  .step-error {
-    font-size: var(--text-2xs);
+  .obs-pre.error-pre {
+    background: var(--status-danger-bg);
     color: var(--status-danger);
-    word-break: break-word;
   }
 
-  /* Findings & Conclusion */
-  .lane-findings,
-  .lane-conclusion {
+  .timeline-live-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 11.5px;
+    color: var(--accent);
+    padding-top: 2px;
+  }
+
+  /* ==================== Lane Findings & Conclusion ==================== */
+  .lane-sub-section {
     display: flex;
     flex-direction: column;
-    gap: 5px;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
+    gap: 6px;
+    padding: 10px 12px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   .sub-label {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: var(--text-xs);
+    font-size: 11.5px;
     font-weight: 600;
     color: var(--text-secondary);
   }
@@ -2742,9 +3491,9 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    font-size: var(--text-xs);
+    font-size: 12px;
     color: var(--text-secondary);
-    line-height: var(--leading-normal);
+    line-height: 1.55;
   }
 
   .conclusion-head {
@@ -2758,43 +3507,44 @@
   .conclusion-badges {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
   }
 
   .conclusion-text {
-    font-size: var(--text-xs);
+    font-size: 12px;
     color: var(--text-primary);
-    line-height: var(--leading-relaxed);
+    line-height: 1.6;
     white-space: pre-wrap;
   }
 
-  /* Section 4: Lead Synthesis Card */
-  .synthesis-card {
-    border-color: var(--status-success-border);
-    background: linear-gradient(180deg, var(--bg-surface), var(--bg-elevated));
+  /* ==================== Section 4: Lead Synthesis Card ==================== */
+  .synth-icon {
+    display: inline-flex;
+    align-items: center;
+    color: var(--status-success);
   }
 
   .synth-model-tag {
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
+    font-size: 10.5px;
+    color: var(--text-faint);
   }
 
   .synthesizing-banner {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 10px;
-    border-radius: var(--radius-sm);
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
-    font-size: var(--text-xs);
+    padding: 10px 12px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 12px;
     color: var(--accent);
   }
 
   .synthesis-body {
     display: flex;
     flex-direction: column;
-    gap: var(--space-3);
+    gap: 12px;
+    padding: 12px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   .synth-block {
@@ -2804,9 +3554,9 @@
   }
 
   .exec-summary {
-    font-size: var(--text-sm);
+    font-size: 12.5px;
     color: var(--text-primary);
-    line-height: var(--leading-relaxed);
+    line-height: 1.65;
     white-space: pre-wrap;
   }
 
@@ -2830,26 +3580,9 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    padding: 7px 8px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .phase-status-chip.tone-info {
-    border-color: var(--status-info-border);
-  }
-
-  .phase-status-chip.tone-warning {
-    border-color: var(--status-warning-border);
-  }
-
-  .phase-status-chip.tone-purple {
-    border-color: var(--status-purple-border);
-  }
-
-  .phase-status-chip.tone-success {
-    border-color: var(--status-success-border);
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--text-primary) 3%, transparent);
   }
 
   .phase-chip-top {
@@ -2859,16 +3592,21 @@
     color: var(--text-secondary);
   }
 
+  .role-icon-inline {
+    display: inline-flex;
+    align-items: center;
+  }
+
   .phase-chip-name {
-    font-size: var(--text-xs);
+    font-size: 11.5px;
     font-weight: 600;
     color: var(--text-primary);
   }
 
   .phase-chip-val {
-    font-size: var(--text-2xs);
+    font-size: 11px;
     color: var(--text-muted);
-    line-height: var(--leading-tight);
+    line-height: 1.35;
   }
 
   .copy-list {
@@ -2882,11 +3620,10 @@
     align-items: center;
     gap: 8px;
     padding: 5px 8px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    font-size: var(--text-xs);
-    color: var(--text-primary);
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--text-primary) 3.5%, transparent);
+    font-size: 11.5px;
+    color: var(--text-secondary);
   }
 
   .copy-row code {
@@ -2895,16 +3632,16 @@
   }
 
   .deploy-row {
-    border-color: var(--status-success-border);
     color: var(--status-success);
+    background: color-mix(in srgb, var(--status-success) 8%, transparent);
   }
 
   .algo-pre {
     padding: 9px 10px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    font-size: var(--text-xs);
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--text-primary) 3%, transparent);
+    font-size: 11.5px;
+    line-height: 1.5;
     color: var(--text-primary);
     white-space: pre-wrap;
     word-break: break-word;
@@ -2915,7 +3652,7 @@
   .gaps-next-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: var(--space-2);
+    gap: 8px;
   }
 
   .gaps-next-grid.single-col {
@@ -2927,27 +3664,25 @@
     flex-direction: column;
     gap: 5px;
     padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--text-primary) 3%, transparent);
   }
 
   .synth-subcard.warn-card {
-    border-color: var(--status-warning-border);
-    background: var(--status-warning-bg);
+    background: color-mix(in srgb, var(--status-warning) 8%, transparent);
   }
 
   .synthesis-actions {
     display: flex;
     align-items: center;
     justify-content: flex-end;
-    gap: var(--space-2);
+    gap: 8px;
     flex-wrap: wrap;
-    padding-top: 4px;
+    padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
   }
 
-  /* Pinned Bottom Live Dock & Follow-up Bar */
+  /* ==================== Sleek Docked Bottom Footer Bar ==================== */
   .bottom-dock {
     position: sticky;
     bottom: 0;
@@ -2955,37 +3690,44 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: var(--space-2);
-    flex-wrap: wrap;
-    padding: 9px 12px;
-    border-radius: var(--radius-lg);
+    gap: 10px;
+    padding: 10px 14px;
+    border-radius: var(--radius-md);
     background: var(--bg-elevated);
-    border: 1px solid var(--border-strong);
-    box-shadow: var(--shadow-md);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-sm);
+    flex-shrink: 0;
   }
 
-  .live-dock {
-    border-color: var(--accent-border);
-    background: linear-gradient(90deg, var(--bg-elevated), var(--bg-active));
+  .bottom-dock.edge-dock {
+    position: relative;
+    border-radius: 0;
+    border-left: none;
+    border-right: none;
+    border-bottom: none;
+    border-top: 1px solid var(--border-subtle);
+    padding: 9px 16px;
+    box-shadow: none;
   }
 
   .dock-left {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     min-width: 0;
-    flex: 1 1 220px;
+    flex: 1;
   }
 
-  .dock-title {
-    font-size: var(--text-xs);
-    font-weight: 700;
-    color: var(--accent);
+  .dock-active-count {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .dock-message {
-    font-size: var(--text-xs);
+    font-size: 12px;
     color: var(--text-secondary);
     min-width: 0;
     flex: 1;
@@ -2994,28 +3736,50 @@
   .dock-right {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
+    gap: 10px;
     flex-shrink: 0;
   }
 
-  .dock-stats {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
+  .dock-telemetry {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
   }
 
-  .dock-stat {
+  .soft-danger-btn {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    justify-content: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    background: var(--status-danger-bg);
+    border: 1px solid color-mix(in srgb, var(--status-danger) 26%, transparent);
+    color: var(--status-danger);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .soft-danger-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--status-danger) 20%, transparent);
+    border-color: color-mix(in srgb, var(--status-danger) 40%, transparent);
+  }
+
+  .soft-danger-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .followup-input {
-    flex: 1 1 220px;
+    flex: 1 1 200px;
     min-width: 0;
     height: 30px;
+    font-size: 12px;
+    border-color: var(--border-subtle);
   }
 
   .followup-actions {

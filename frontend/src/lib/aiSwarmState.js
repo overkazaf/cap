@@ -112,11 +112,91 @@ export function clampSwarmConcurrency(value, fallback = 4) {
 export const aiSwarmSession = writable(null)
 export const aiSwarmRunning = writable(false)
 export const aiSwarmLiveMessage = writable('')
+export const aiSwarmLiveEvent = writable(null)
 export const aiSwarmActiveRoleFilter = writable('all')
 export const aiSwarmPhase = writable('')
 export const aiSwarmActiveCaseId = writable('')
 export const aiSwarmSessionsList = writable([])
 export const aiSwarmLaneActivity = writable({})
+
+/**
+ * Format a swarm live event (or raw backend status string) into a localized human-readable message.
+ * Prevents hardcoded English strings like "Running tool jadx_search_source" from leaking into zh-CN UI.
+ */
+export function formatSwarmLiveMessage(ev, tr = translate) {
+  if (!ev) return ''
+  const phase = typeof ev === 'string' ? '' : String(ev.phase || '').trim().toLowerCase()
+  const rawMsg = typeof ev === 'string' ? ev.trim() : String(ev.message || '').trim()
+  const toolFromEvent = typeof ev === 'object' ? String(ev.tool || ev.step?.tool || '').trim() : ''
+  const stepIdx = typeof ev === 'object' && Number.isFinite(Number(ev.step_index ?? ev.stepIndex))
+    ? Number(ev.step_index ?? ev.stepIndex)
+    : 0
+  const role = typeof ev === 'object' ? String(ev.role || '').trim() : ''
+  const entryTitle = typeof ev === 'object' ? String(ev.entryTitle || ev.entry?.title || '').trim() : ''
+  const laneCount = typeof ev === 'object' && Number.isFinite(Number(ev.laneCount))
+    ? Number(ev.laneCount)
+    : Array.isArray(ev?.session?.lanes)
+      ? ev.session.lanes.length
+      : 0
+
+  if (phase === 'agent_tool_start') {
+    const toolMatch = rawMsg.match(/^Running tool\s+(.+)$/i)
+    const toolName = toolFromEvent || (toolMatch ? toolMatch[1].trim() : '')
+    if (toolName) return tr('aiSwarm.live.callingTool', { tool: toolName })
+  }
+
+  if (phase === 'agent_tool_done') {
+    const toolMatch = rawMsg.match(/^Tool\s+(\S+)\s+finished/i)
+    const toolName = toolFromEvent || (toolMatch ? toolMatch[1].trim() : '')
+    if (toolName) return tr('aiSwarm.live.toolFinished', { tool: toolName })
+  }
+
+  if (phase === 'agent_thinking') {
+    if (stepIdx > 0) return tr('aiSwarm.live.stepThinking', { step: stepIdx })
+    return tr('aiSwarm.live.thinking')
+  }
+
+  if (phase === 'agent_started' && role) {
+    const meta = getSwarmRoleMeta(role)
+    return tr('aiSwarm.live.laneStarted', { role: tr(meta.titleKey) })
+  }
+
+  if (phase === 'blackboard_added' && entryTitle) {
+    return tr('aiSwarm.live.blackboardAdded', { title: entryTitle })
+  }
+
+  if (phase === 'synthesizing') {
+    return tr('aiSwarm.live.synthesizing')
+  }
+
+  if (phase === 'started') {
+    if (laneCount > 0) return tr('aiSwarm.live.started', { count: laneCount })
+    return tr('aiSwarm.dock.liveFallback')
+  }
+
+  if (phase === 'cancelled') {
+    return tr('aiSwarm.live.cancelled')
+  }
+
+  // Pattern fallback for raw English messages from backend regardless of phase
+  if (rawMsg) {
+    const runMatch = rawMsg.match(/^Running tool\s+(.+)$/i)
+    if (runMatch) return tr('aiSwarm.live.callingTool', { tool: runMatch[1].trim() })
+
+    const doneMatch = rawMsg.match(/^Tool\s+(\S+)\s+finished/i)
+    if (doneMatch) return tr('aiSwarm.live.toolFinished', { tool: doneMatch[1].trim() })
+
+    const thinkMatch = rawMsg.match(/^Step\s+(\d+):\s*thinking/i)
+    if (thinkMatch) return tr('aiSwarm.live.stepThinking', { step: thinkMatch[1] })
+
+    if (/^Synthesizing\b/i.test(rawMsg)) return tr('aiSwarm.live.synthesizing')
+    if (/^Swarm started\b/i.test(rawMsg)) return tr('aiSwarm.dock.liveFallback')
+    if (/^Swarm cancelled/i.test(rawMsg)) return tr('aiSwarm.live.cancelled')
+    return rawMsg
+  }
+
+  return ''
+}
 
 function appApi() {
   return window?.go?.wailsgui?.App
@@ -348,6 +428,7 @@ function syncSessionState(session) {
     aiSwarmRunning.set(false)
     aiSwarmPhase.set('')
     aiSwarmLiveMessage.set('')
+    aiSwarmLiveEvent.set(null)
     aiSwarmLaneActivity.set({})
     return
   }
@@ -356,6 +437,7 @@ function syncSessionState(session) {
   aiSwarmPhase.set(session.status === 'idle' ? '' : session.status)
   if (!active) {
     aiSwarmLiveMessage.set('')
+    aiSwarmLiveEvent.set(null)
     aiSwarmLaneActivity.set({})
   }
 }
@@ -466,7 +548,8 @@ export async function startAISwarm(req = {}) {
 
   aiSwarmRunning.set(true)
   aiSwarmPhase.set('started')
-  aiSwarmLiveMessage.set(translate('aiSwarm.dock.liveFallback'))
+  aiSwarmLiveEvent.set({ phase: 'started', laneCount: roles.length })
+  aiSwarmLiveMessage.set(translate('aiSwarm.live.started', { count: roles.length }))
   aiSwarmLaneActivity.set({})
 
   try {
@@ -551,8 +634,19 @@ export function applySwarmEvent(ev) {
   if (phase) {
     aiSwarmPhase.set(phase)
   }
-  if (typeof ev.message === 'string' && ev.message.trim()) {
-    aiSwarmLiveMessage.set(ev.message)
+  const liveEventPayload = {
+    phase,
+    role,
+    tool: String(ev.step?.tool || '').trim(),
+    stepIndex: Number.isFinite(Number(ev.step_index)) ? Number(ev.step_index) : 0,
+    entryTitle: String(ev.entry?.title || '').trim(),
+    laneCount: Array.isArray(ev.session?.lanes) ? ev.session.lanes.length : 0,
+    message: typeof ev.message === 'string' ? ev.message : '',
+  }
+  const localizedMsg = formatSwarmLiveMessage(liveEventPayload, translate)
+  if (localizedMsg) {
+    aiSwarmLiveEvent.set(liveEventPayload)
+    aiSwarmLiveMessage.set(localizedMsg)
   }
 
   if (role) {
@@ -696,6 +790,7 @@ export function applySwarmEvent(ev) {
     aiSwarmLaneActivity.set({})
     if (phase === 'completed') {
       aiSwarmLiveMessage.set('')
+      aiSwarmLiveEvent.set(null)
     }
   } else if (ACTIVE_EVENT_PHASES.has(phase) || ACTIVE_SESSION_STATUSES.has(sessionStatus)) {
     aiSwarmRunning.set(true)

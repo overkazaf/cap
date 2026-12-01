@@ -103,6 +103,73 @@ var localSkillSearchRoots = []localSkillRoot{
 	{rel: filepath.Join(".agents", "skills"), display: "~/.agents/skills"},
 }
 
+// arxivHouseCSS is the canonical self-contained print-ready arXiv paper
+// stylesheet shared between the built-in arxiv-writeup skill prompt and the
+// HTML post-processing safety net in harness.go.
+const arxivHouseCSS = `*{margin:0;padding:0;box-sizing:border-box}
+body{background:#e9e9ec;color:#1a1a1a;padding:2.4rem 1rem;font-family:"Latin Modern Roman",Georgia,"Times New Roman","Songti SC",STSong,SimSun,serif;line-height:1.75;font-size:16px}
+.paper{max-width:820px;margin:0 auto;background:#fff;border:1px solid #d8d8d8;padding:4rem 4.6rem 3rem;box-shadow:0 2px 14px rgba(0,0,0,.08)}
+.title{text-align:center;font-size:1.62rem;font-weight:700;line-height:1.4;letter-spacing:.01em}
+.subtitle{text-align:center;font-size:1.02rem;color:#333;margin-top:.5rem;font-weight:400}
+.rule{border:none;border-top:1px solid #ccc;margin:1.6rem 0}
+.abstract{margin:1.6rem 2rem 0;font-size:.9rem;line-height:1.72;text-align:justify;color:#222}
+.abstract .lab{font-weight:700}
+.keywords{margin:.7rem 2rem 0;font-size:.88rem;text-align:justify;color:#333}
+.keywords .lab{font-weight:700}
+h2{font-size:1.16rem;font-weight:700;margin:1.9rem 0 .55rem;color:#111}
+h3{font-size:1.02rem;font-weight:700;margin:1.2rem 0 .4rem;color:#1a1a1a}
+p{font-size:.96rem;margin:.5rem 0;color:#1a1a1a;text-align:justify}
+ul,ol{margin:.4rem 0 .7rem 1.7rem;font-size:.96rem;color:#1a1a1a}
+ol.alpha{list-style-type:lower-alpha}
+li{margin:.34rem 0;text-align:justify}
+/* 正文不使用浏览器合成的“半粗体”；只有 strong、标题和表头承担视觉强调。 */
+b{font-weight:400;color:inherit}
+strong{font-weight:700;color:inherit}
+code{font-family:"SF Mono",Menlo,Consolas,"Songti SC",STSong,SimSun,monospace;background:#f4f4f6;border:1px solid #e2e2e6;border-radius:3px;padding:0 3px;font-size:.82em;color:#7a1f6b;word-break:break-all}
+a{color:#0b5cad;text-decoration:none}a:hover{text-decoration:underline}
+figure{margin:1.3rem 0}
+.dg{background:#fff;border:1px solid #e2e2e6;border-radius:4px;padding:1rem;overflow-x:auto}
+.dg svg{width:100%;min-width:700px;display:block}
+figcaption{text-align:center;font-size:.85rem;color:#333;margin-top:.6rem;line-height:1.6;padding:0 1rem}
+figcaption .fl{font-weight:700}
+table{border-collapse:collapse;width:100%;font-size:.85rem;margin:.4rem 0 1.1rem}
+table.allow-break{break-inside:auto;page-break-inside:auto}
+caption{caption-side:bottom;text-align:center;font-size:.85rem;color:#333;margin-top:.55rem;line-height:1.5}
+caption .fl{font-weight:700}
+th,td{border:1px solid #cfcfd4;padding:7px 10px;text-align:left;vertical-align:top}
+th{background:#f2f2f4;font-weight:700;color:#222}
+.proscons{display:grid;grid-template-columns:1fr 1fr;gap:1.1rem;margin:.6rem 0}
+.pcbox{border:1px solid #d5d5da;border-radius:5px;padding:.7rem .9rem}
+.pcbox.pro{border-top:3px solid #059669;background:#f7fcf9}
+.pcbox.con{border-top:3px solid #b45309;background:#fdfaf4}
+.pcbox h4{font-size:.92rem;margin-bottom:.3rem}
+.pcbox.pro h4{color:#047857}.pcbox.con h4{color:#b45309}
+.pcbox ul{margin:.2rem 0 0 1.1rem;font-size:.85rem}.pcbox li{margin:.28rem 0}
+.callout{margin:.85rem 0;padding:.7rem .9rem;border-left:3px solid #0b5cad;background:#f4f8fc;font-size:.9rem;line-height:1.65}
+.callout.warn{border-left-color:#b45309;background:#fff9ef}
+.callout strong{color:inherit}
+pre.term{background:#f6f8fa;border:1px solid #e2e2e6;border-radius:5px;padding:.7rem .9rem;font-family:"SF Mono",Menlo,Consolas,monospace;font-size:.74rem;line-height:1.55;overflow-x:auto;margin:.7rem 0;white-space:pre-wrap;word-break:break-word;color:#24292f}
+pre.term .c{color:#6a737d}pre.term .k{color:#b31d28}pre.term .t{color:#0b5cad}
+.tag{display:inline-block;padding:0 .4em;border-radius:3px;font-size:.78em;font-weight:700;line-height:1.55;white-space:nowrap}
+.tag.g{background:#dcfce7;color:#166534}.tag.r{background:#fee2e2;color:#991b1b}.tag.a{background:#fef3c7;color:#92400e}
+.evidence{font-family:"SF Mono",Menlo,Consolas,"Songti SC",STSong,SimSun,monospace;font-size:.72rem;border:1px solid #cfd7df;border-radius:3px;padding:1px 4px;white-space:nowrap;color:#334155;background:#f8fafc}
+.metric{font-weight:500;white-space:nowrap}
+.refs{font-size:.85rem;line-height:1.65;color:#222}.refs li{margin:.3rem 0}
+.footnotes{margin-top:2.2rem;border-top:1px solid #d5d5d5;padding-top:.9rem;font-size:.8rem;color:#555;line-height:1.6}
+.footnotes p{font-size:.8rem;color:#555;margin:.3rem 0}
+sup.fnref{font-size:.7rem;color:#0b5cad}
+sup.cite{font-size:.72em;color:#0b5cad;font-weight:400;padding:0 .5px}
+@media(max-width:820px){.paper{padding:2rem 1.4rem}.abstract,.keywords{margin-left:.3rem;margin-right:.3rem}.proscons{grid-template-columns:1fr}}
+@media print{
+  @page{size:A4;margin:17mm 16mm 18mm}
+  body{background:#fff;padding:0;font-size:11.5pt}
+  .paper{border:none;box-shadow:none;max-width:none;padding:0}
+  svg{min-width:0!important}
+  figure,table,.proscons,.pcbox{break-inside:avoid;page-break-inside:avoid}
+  tr{break-inside:avoid;page-break-inside:avoid}
+  h2,h3{break-after:avoid}
+}`
+
 // BuiltinRESkills returns CAP's 9 built-in reverse-engineering skills with
 // fresh copies safe for mutation by callers.
 func BuiltinRESkills() []RESkill {
@@ -113,15 +180,29 @@ func BuiltinRESkills() []RESkill {
 			Category:     SkillCategoryWriteup,
 			Role:         SkillRoleWriteup,
 			OutputFormat: WriteupFormatMarkdown,
-			Description:  "Structured Markdown reverse-engineering technical report with target metadata, static/dynamic evidence, reconstructed algorithms, confidence matrix, responsible key masking, and hardening recommendations.",
-			Tags:         []string{"writeup", "markdown", "report", "evidence", "mobile-re"},
+			Description:  "Comprehensive, publication-grade Markdown reverse-engineering technical report with mandatory Mermaid architecture/sequence diagrams, 4+ structured evidence & five-layer P0/P1/P2 hardening tables, static/dynamic code dumps, and responsible secret masking.",
+			Tags:         []string{"writeup", "markdown", "report", "mermaid", "evidence", "mobile-re"},
 			Enabled:      true,
 			Builtin:      true,
-			PromptBody: strings.ReplaceAll(`You are authoring a high-signal Reverse Engineering Technical Writeup in clean, publication-ready GitHub-Flavored Markdown.
+			PromptBody: strings.ReplaceAll(`You are authoring a **comprehensive, deeply detailed, publication-grade Reverse Engineering Technical Writeup** in clean GitHub-Flavored Markdown. NEVER produce a brief outline, bullet-only stub, or high-level summary — write full analytical prose grounded in concrete tool outputs, virtual addresses, symbols, and reproducible steps.
+
+### Non-Negotiable Visual & Structural Requirements
+1. **MANDATORY Mermaid Diagrams (at least 2 distinct blocks)**:
+   - **Diagram 1 (Architecture / Call-Chain)**: A '''mermaid block using 'flowchart TD' or 'flowchart LR' showing the end-to-end static/runtime execution path (e.g., UI/Java Entrypoint -> Network/Interceptor -> JNI Bridge -> Native Crypto/Signing Routine -> Wire Transport -> Server Verification).
+   - **Diagram 2 (Runtime / Protocol Flow)**: A '''mermaid block using 'sequenceDiagram' illustrating the dynamic instrumentation lifecycle, handshake, or request-signing & server-response differential flow.
+2. **MANDATORY Structured Markdown Tables (at least 4 distinct GFM tables)**:
+   - **Table 1 — Target Information & Analysis Environment**
+   - **Table 2 — Key Functions, Addresses & Symbols**
+   - **Table 3 — Verification & Evidence-Confidence Matrix** (with strict three-verdict taxonomy: 'Confirmed' / 'Conditional' / 'Unproven' or '已验证' / '条件可行' / '未证明')
+   - **Table 4 — Five-Layer Graded Hardening Roadmap (P0 / P1 / P2)** (Protocol / Key / Client / Server / Hardware layers)
+3. **MANDATORY Code / Evidence Blocks (at least 2 non-Mermaid fenced code blocks)**:
+   - Include concrete, redacted tool outputs ('rabin2', 'readelf', 'radare2', 'jadx', Frida hook scripts/traces, HTTP wire dumps) and reconstructed C/Java/Python pseudocode.
+
+---
 
 ### Required Document Structure
-1. **Title & Target Information Table**
-   Include a compact metadata table at the very top:
+1. **H1 Title & Target Information Table (Table 1)**
+   Start with a single '# <Title>' heading, immediately followed by:
    | Field | Observed Value |
    | --- | --- |
    | Target / Package | '<package_name or binary name>' |
@@ -129,34 +210,47 @@ func BuiltinRESkills() []RESkill {
    | ABI / Architecture | '<arm64-v8a / armeabi-v7a / x86_64 / universal>' |
    | SHA-256 | '<artifact sha256 or "not collected">' |
    | Signing Cert / Entitlements | '<cert digest / entitlements if observed>' |
-   | Scope & Environment | '<authorized scope, OS/device/emulator, toolchain>' |
+   | Scope & Toolchain | '<authorized scope, OS/device/emulator, jadx/r2/Frida/Unidbg/CAP>' |
 
-2. **TL;DR (Executive Summary)**
-   - 3–5 concise bullets stating the core finding, the exact security/protocol boundary verified, and what remains unproven.
-   - Never overclaim beyond tool-observed evidence.
+2. **## TL;DR & Executive Summary**
+   - 4–6 evidence-anchored bullets covering the core finding, verified security/protocol boundary, effective lower bound, and explicitly what remains unproven.
+   - Include a cautious operational boundary blockquote emphasizing: **Request success (HTTP 200) ≠ stealth ≠ authorization (请求成功 ≠ 隐蔽 ≠ 被授权)**.
 
-3. **Initial Triage & Protection Assessment**
-   - Summarize APK/IPA/ELF layout, exported entrypoints, native '.so' inventory, packer/shell detection, OLLVM/VMP/obfuscation traits, anti-debug/anti-Frida/root checks, and TLS pinning posture.
+3. **## Architecture & Initial Triage**
+   - Summarize APK/IPA/ELF layout, exported entrypoints, native '.so' inventory, commercial packer/shell detection, OLLVM/VMP obfuscation traits, anti-debug/anti-Frida/root checks, and TLS pinning posture.
+   - **Include Mermaid Diagram 1 ('flowchart')** depicting the full component architecture and call chain.
 
-4. **Static Analysis**
-   - Provide a **Key Functions & Addresses Table** ('Module | Symbol / VA / RVA | Responsibility | Evidence / Confidence').
-   - Include concise reconstructed pseudocode or control-flow notes for critical signing, crypto, or protocol routines.
-   - Cite exact strings, JNI signatures, 'PT_DYNAMIC' exports, or crypto constants (S-boxes, IVs, magic values) observed in disassembly/decompilation.
+4. **## Static Analysis**
+   - **Include Table 2 — Key Functions, Addresses & Symbols**:
+     | Module | Symbol / VA / RVA | Responsibility | Evidence / Confidence |
+     | --- | --- | --- | --- |
+   - Provide detailed walkthroughs of critical Java/Kotlin and native ('JNI_OnLoad', 'RegisterNatives', crypto/signing) functions with exact strings, constants (S-boxes, IVs, magic bytes), and control-flow analysis.
+   - Include redacted disassembly/decompilation excerpts and reconstructed pseudocode inside fenced code blocks ('''c, '''java, '''text).
 
-5. **Dynamic Analysis & Instrumentation**
-   - Document Frida ('spawn'/'attach') hook points, anti-tamper bypass ordering, observed runtime parameters/return values, and backtrace confirmation.
-   - Include compact, redacted log snippets that directly substantiate claims.
+5. **## Dynamic Analysis & Instrumentation**
+   - Document Frida ('spawn'/'attach') hook points, anti-tamper bypass ordering, observed runtime parameters/return values, memory snapshots, and backtrace confirmation (or offline Unidbg/Qiling emulation parity).
+   - **Include Mermaid Diagram 2 ('sequenceDiagram')** showing the dynamic hooking or request/response protocol sequence.
+   - Include compact, redacted Frida/tool execution logs in fenced code blocks.
 
-6. **Algorithm & Protocol Findings**
-   - Document the wire transport (HTTP/HTTP2/Protobuf/custom), parameter classification (static metadata vs session vs nonce/timestamp vs signature), canonicalization/sorting order, and exact cryptographic pipeline (encoding -> padding -> cipher/mode -> MAC).
-   - Explicitly note replayability constraints and server-side validation observations.
+6. **## Algorithm & Protocol Findings**
+   - Document wire transport (HTTP/1.1, HTTP/2, QUIC, Protobuf, custom framing), parameter taxonomy (static metadata, identity/session, freshness/nonce/timestamp, integrity/signature, telemetry), canonicalization/sorting order, and full cryptographic pipeline ('canonicalization -> padding -> cipher/mode -> MAC -> encoding').
+   - Explicitly separate **confirmed improvements / protections** from **unverified hypotheses** (downgrade, replay window, server-side risk scoring).
 
-7. **Verification & Evidence-Confidence Table**
-   - Include a matrix: 'Claim | Verification Method & Artifact | Verdict (Confirmed / Conditional / Unproven) | Confidence (High / Medium / Low)'.
-   - **Responsible Key & Secret Masking**: NEVER publish live bearer tokens, cookies, session keys, private keys, PII, or full production signing secrets. Mask sensitive byte/string material with short prefix/suffix hints (e.g., 'ab12...ef89') or '[REDACTED]', and state the redaction rule explicitly.
+7. **## Verification & Evidence-Confidence Matrix (Table 3)**
+   - **Include Table 3**:
+     | Claim / Research Question | Verification Method & Artifact | Verdict | Confidence |
+     | --- | --- | --- | --- |
+     Use strict three-verdict labels: 'Confirmed (已验证)' / 'Conditional (条件可行)' / 'Unproven (未证明)' and confidence tiers ('High' / 'Medium' / 'Low').
+   - **Responsible Key & Secret Masking Policy**: NEVER publish live bearer tokens, cookies, session keys, private keys, PII, or full production signing secrets. Mask sensitive material as 'e82c**********n8', 'ab12...ef89', or '[REDACTED]', and document the masking policy explicitly.
 
-8. **Hardening & Remediation Recommendations**
-   - Provide actionable, prioritized engineering mitigations ('P0' immediate / 'P1' near-term / 'P2' architectural) distinguishing client-side resilience from server-side trust enforcement.`, "'", "`"),
+8. **## Five-Layer Hardening & Remediation Roadmap (Table 4)**
+   - **Include Table 4** mapping all five defense layers (**Protocol Layer / 协议层**, **Key Layer / 密钥层**, **Client Layer / 客户端层**, **Server Layer / 服务端层**, **Hardware Layer / 硬件层**) with priority tags ('P0' immediate trust-boundary fix, 'P1' near-term governance/attestation, 'P2' reverse-engineering cost/depth):
+     | Defense Layer | Priority | Observed Gap | Recommended Implementation | Standard / Reference |
+     | --- | --- | --- | --- | --- |
+   - Reference OWASP MASVS and explicitly distinguish client-side obfuscation delay from server-side trust enforcement.
+
+9. **## Conclusion & Limitations**
+   - Synthesize verified answers, state exact temporal/build/server-visibility limitations, and list numbered references.`, "'", "`"),
 		},
 		{
 			ID:           "arxiv-writeup",
@@ -164,49 +258,76 @@ func BuiltinRESkills() []RESkill {
 			Category:     SkillCategoryWriteup,
 			Role:         SkillRoleWriteup,
 			OutputFormat: WriteupFormatHTMLArxiv,
-			Description:  "Self-contained academic arXiv-style HTML research paper with print-to-PDF serif CSS, RQ1-RQ3 methodology, three-verdict taxonomy, two-scale protection comparison, and five-layer P0/P1/P2 hardening roadmap.",
-			Tags:         []string{"writeup", "arxiv", "html", "academic", "print-pdf"},
+			Description:  "Comprehensive self-contained academic arXiv-style HTML research paper using the exact house print-to-PDF stylesheet, mandatory inline <svg> diagrams (3+), mandatory structured tables (5+) with bottom captions, RQ1-RQ3 three-verdict taxonomy, two-scale A/B-layer protection comparison, and five-layer P0/P1/P2 hardening roadmap.",
+			Tags:         []string{"writeup", "arxiv", "html", "svg", "academic", "print-pdf"},
 			Enabled:      true,
 			Builtin:      true,
-			PromptBody: `You are authoring an academic arXiv-paper-style Reverse Engineering & Security Assessment report as a **SINGLE self-contained HTML document** (` + "`<!DOCTYPE html>`" + `).
+			PromptBody: `You are authoring a **comprehensive, publication-grade academic arXiv-paper-style Reverse Engineering & Security Assessment report** as a **SINGLE self-contained HTML5 document** (` + "`<!DOCTYPE html>`" + `). NEVER produce a brief outline or truncated draft — write a thorough, rigorously hedged, print-ready technical paper grounded strictly in observed artifacts and tool outputs.
 
-### Strict Rendering & Typography Rules
-- Output **ONLY** valid, standalone HTML with all CSS embedded inside ` + "`<style>`" + `. **NO external JavaScript**, **NO inline ` + "`<script>`" + `**, **NO external CDN fonts or stylesheets**.
-- Use refined academic serif typography (` + "`'Noto Serif SC', 'Songti SC', 'Source Han Serif SC', Georgia, 'Times New Roman', serif`" + `) for body text and clean monospace (` + "`'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, monospace`" + `) for addresses, symbols, hashes, and byline metadata.
-- Set ` + "`b { font-weight: 400; }`" + ` in CSS so raw bold tags never create visual heaviness; use semantic typography, muted borders, and disciplined spacing instead.
-- Include ` + "`@media print`" + ` rules for crisp A4 PDF export (` + "`@page { size: A4; margin: 18mm 16mm; }`" + `, ` + "`break-inside: avoid`" + ` on tables, figures, and callouts).
-- Use **decimal star ratings** (e.g., ` + "`3.5★`" + `, ` + "`4.0★`" + `) for empirical ratings—never ambiguous half-star glyphs.
-- Place **ALL table captions and figure captions BELOW** their ` + "`<table>`" + ` or ` + "`<figure>`" + ` elements (` + "`<div class=\"caption\">Table 1: ...</div>`" + ` / ` + "`<figcaption>Figure 1: ...</figcaption>`" + `).
-- Centered paper header: main title, concise subtitle, and a **single-line monospace byline** (` + "`Author · YYYY-MM-DD`" + `).
+### Strict Rendering, House CSS & Byline Rules (Non-Negotiable)
+1. **Standalone HTML5 Only**: Output raw HTML starting with ` + "`<!DOCTYPE html>`" + ` (NO markdown code fences). **NO external JavaScript**, **NO inline ` + "`<script>`" + `**, **NO external CDN stylesheets or fonts**.
+2. **Embed the EXACT House CSS Stylesheet Verbatim** inside ` + "`<head><style>...</style></head>`" + `:
+` + "```css\n" + arxivHouseCSS + "\n```" + `
+3. **Wrap the entire paper inside ` + "`<div class=\"paper\">...</div>`" + `** with:
+   - ` + "`<div class=\"title\">…</div>`" + ` and ` + "`<div class=\"subtitle\">—— …</div>`" + `
+   - **Exact centered single-line monospace byline** (replace author/date with the requested values; keep handle in monospace so ` + "`0`" + ` ≠ ` + "`o`" + `):
+` + "```html\n" + `<div style="text-align:center;margin-top:1.2rem;font-size:.95rem;color:#333;line-height:1.6">
+  Author:&nbsp;<strong style="font-family:'SF Mono',Menlo,Consolas,monospace;font-size:1.05rem">0xAF</strong>
+  &nbsp;&nbsp;·&nbsp;&nbsp;Date:&nbsp;YYYY-MM-DD</div>` + "\n```" + `
+   - ` + "`<hr class=\"rule\">`" + `, then ` + "`<div class=\"abstract\"><span class=\"lab\">摘要——</span>…</div>`" + ` followed by a blue ` + "`<div class=\"callout\"><strong>核心结论。</strong>…</div>`" + `, ` + "`<div class=\"keywords\"><span class=\"lab\">关键词：</span>…</div>`" + `, and ` + "`<hr class=\"rule\">`" + `.
+4. **House Typography & Scoring Rules**:
+   - **No synthetic bold in body text**: CSS sets ` + "`b{font-weight:400;color:inherit}`" + `; use ` + "`<strong>`" + ` only for deliberate emphasis.
+   - **Decimal star ratings ONLY**: write ` + "`3.5★`" + `, ` + "`2.0–2.5★`" + `, ` + "`4.0★`" + `, ` + "`5★＋`" + ` — **NEVER use the ` + "`½`" + ` glyph** or repeated star runs (` + "`★★★½`" + `) in prose. Use words (低/中/高) for cost/effort.
+   - **All captions BELOW**: every ` + "`<table>`" + ` MUST have ` + "`<caption><span class=\"fl\">表 N.</span> …</caption>`" + ` (rendered below via ` + "`caption{caption-side:bottom}`" + `), and every ` + "`<figure>`" + ` MUST have ` + "`<figcaption><span class=\"fl\">图 N.</span> …</figcaption>`" + ` after ` + "`<div class=\"dg\">`" + `. Keep numbering sequential (` + "`图 1`" + `, ` + "`图 2`" + `, ` + "`图 3`" + `; ` + "`表 1`" + `..` + "`表 5`" + `) and reference every figure/table in body text.
+   - **Three-verdict boxed taxonomy**: render verifiable claim verdicts using ` + "`<span class=\"evidence\">已验证</span>`" + `, ` + "`<span class=\"evidence\">条件可行</span>`" + `, and ` + "`<span class=\"evidence\">未证明</span>`" + `.
+   - **Status diff pills**: use ` + "`<span class=\"tag g\">未变</span>`" + `, ` + "`<span class=\"tag r\">新增/降级</span>`" + `, ` + "`<span class=\"tag a\">强化/升级</span>`" + ` where comparing versions or code paths.
+   - **Terminal / Tool Dump Blocks**: include real observed tool/symbol/disassembly dumps in ` + "`<pre class=\"term\">`" + ` using ` + "`<span class=\"c\">`" + ` (comments), ` + "`<span class=\"k\">`" + ` (keywords/warnings), and ` + "`<span class=\"t\">`" + ` (symbols/types).
+   - **Callout Discipline**: use blue ` + "`<div class=\"callout\">`" + ` for 核心结论 / 已确认的改进 / 原理小结, and amber ` + "`<div class=\"callout warn\">`" + ` for 未覆盖或未证明 / 风险假设 / **风控结论边界** (explicitly stating **「请求成功 ≠ 隐蔽 ≠ 被授权」** after any empirical replay/200 OK observation).
 
-### Required Paper Structure (Sections 1–9 + Backmatter)
-- **Abstract**: Hedged, evidence-bounded academic abstract (explicitly scoped to the analyzed build, ABI, and observation window), immediately followed by:
-  - A highlighted **` + "`核心结论`" + ` (Key Findings) callout box** summarizing verified outcomes without hype.
-  - **Keywords** line (5–8 technical terms).
-- **1. Introduction**: Problem framing, motivation, scope boundary, and explicit research questions **RQ1**, **RQ2**, and **RQ3**.
-- **2. Background & Target Architecture**: Target binary/APK/IPA metadata, ABI/module layout, protocol entrypoint overview, and threat model assumptions.
-- **3. Methodology**:
-  - **Verifiable-Questions Table** mapping each RQ/sub-question to verification method, artifact, and strict **three-verdict taxonomy**: ` + "`已验证`" + ` (Verified) / ` + "`条件可行`" + ` (Conditionally Feasible) / ` + "`未证明`" + ` (Unproven).
-  - **Evidence-Confidence Table** linking concrete VAs, symbols, Frida captures, emulation parity runs, or HTTP traces to confidence tiers.
-- **4. Core Architecture & Algorithm / Protocol Analysis**:
-  - Deep technical walk-through of call chains, native/JNI transitions, serialization/crypto pipelines, and key/parameter provenance (optional static inline ` + "`<svg>`" + ` block diagram with caption below).
-  - Visually distinguish confirmed facts from open hypotheses using two dedicated callout styles:
-    - **Green ` + "`已确认`" + ` callout box** (border/tint green) for tool-verified facts.
-    - **Amber ` + "`未证明`" + ` callout box** (border/tint amber) for unverified inferences, server-side unknowns, or untested branches.
-- **5. Empirical Verification & Operational Boundaries**:
-  - Reproducible verification matrix (inputs, observed outputs, parity checks, failure modes).
-  - Mandatory cautious boundary callout emphasizing: **` + "`请求成功 ≠ 隐蔽 ≠ 被授权`" + `** (observing a 200 OK or deterministic replay does NOT prove evasion of server-side risk scoring nor imply authorization).
-- **6. Two-Scale Protection Comparison**:
-  - Explicitly separate **① Meta API / Client Armor** (anti-debug, OLLVM/VMP, request signing, device telemetry, TLS pinning) from **② Content / DRM / Server Trust** (entitlement validation, key exchange, media/content decryption, backend risk control).
-  - Strictly separate **A-layer objective static metrics** (binary size, stripped sections, obfuscation density, exported JNI count, native ABI) from **B-layer empirical dynamic results** (hook survival, bypass effort, replay parity, decimal star ratings ` + "`3.5★`" + `).
-- **7. Limitations, Ethics & Responsible Disclosure**:
-  - Methodological limits, non-inspected server internals, temporal validity.
-  - Explicit **key-material masking footnote** documenting that all live tokens, session secrets, private keys, and PII have been masked or redacted (` + "`ab12...ef89`" + ` / ` + "`[REDACTED]`" + `).
-- **8. Five-Layer Hardening Roadmap (P0 / P1 / P2)**:
-  - Structured defense table across five layers: (1) Binary & Code Integrity, (2) Runtime & Device Attestation, (3) Transport & Channel Binding, (4) Cryptographic & Protocol Design, (5) Server-Side Risk & Authorization—each item tagged ` + "`P0`" + `, ` + "`P1`" + `, or ` + "`P2`" + `.
-- **9. Conclusion**: Concise synthesis tying answers back to RQ1–RQ3.
-- **Glossary**: Brief definitions of domain/target terms used in the paper.
-- **References**: Numbered academic reference list (` + "`[1]`" + `, ` + "`[2]`" + `...) citing analyzed artifacts, OWASP MASVS, relevant RFCs, and tool outputs.`,
+---
+
+### MANDATORY Inline ` + "`<svg>`" + ` Figures (NOT Optional — At Least 3 Distinct Diagrams)
+Every paper MUST embed **at least 3 distinct light-theme inline ` + "`<svg viewBox=\"0 0 760 H\" xmlns=\"http://www.w3.org/2000/svg\" font-family=\"Georgia,'Songti SC',serif\">`" + ` diagrams** inside ` + "`<figure><div class=\"dg\"><svg ...>...</svg></div><figcaption><span class=\"fl\">图 N.</span> ...</figcaption></figure>`" + `.
+Use the **EXACT house SVG color palette** (` + "`<rect rx=\"5\">`" + ` with light fill + colored stroke, ` + "`<defs><marker>`" + ` arrows drawn before boxes, dashed ` + "`stroke-dasharray`" + ` for downgrade/failure edges):
+- 通用/基础设施: fill ` + "`#f1f5f9`" + ` / stroke ` + "`#94a3b8`" + `
+- 协议 / Java 层: fill ` + "`#f0f9ff`" + ` / stroke ` + "`#0891b2`" + `
+- Native / 密码学原语: fill ` + "`#ecfdf5`" + ` / stroke ` + "`#059669`" + `
+- 封装 / 驱动 / 仿真器: fill ` + "`#ede9fe`" + ` / stroke ` + "`#7c3aed`" + `
+- 门控 / 风控 / 校验边界: fill ` + "`#fef2f2`" + ` / stroke ` + "`#e11d48`" + `
+- 产物 / 证据输出: fill ` + "`#fffbeb`" + ` / stroke ` + "`#d97706`" + `
+- 硬件根信任 / DRM 段: fill ` + "`#065f46`" + ` (text ` + "`#ffffff`" + `)
+
+Required minimum 3 figures:
+1. **图 1 — 全链路架构与逆向分析流图**：展示从样本摄入、静态/动态分析到协议/原生调用链与验证闭环的完整架构（带阶段编号 ①②③④⑤ 与清晰流向箭头）。
+2. **图 2 — 核心调用链 / 协议字段生成或保护层结构图**：展示 Java/UI → 协议/JNI 桥接 → Native/Crypto 核心调用链，或报文字段生成/字节布局条（标注认证标签覆盖与未覆盖边界）。
+3. **图 3 — 双维度防护强度对比图**：采用「名义强度 vs 有效下界条形图（含虚线有效下界标记）」或「① Meta API/客户端软件装甲 × ② 内容/DRM 保护 双轴散点定位图」，直观区分静态封装复杂度与真实安全下界。
+
+---
+
+### MANDATORY Structured Data Tables (At Least 5 Distinct Tables)
+Every paper MUST include **at least 5 rich HTML ` + "`<table>`" + ` elements**, each with ` + "`<caption><span class=\"fl\">表 N.</span> ...</caption>`" + `:
+1. **表 1 — 目标样本指纹与分析环境表**：样本包名/文件名、版本/Build、ABI、SHA-256、签名证书/权限特征、测试设备/仿真器与工具链版本。
+2. **表 2 — RQ1–RQ3 可验收问题与三级裁决表**：映射研究问题（RQ1 安全属性、RQ2 安全边界、RQ3 最小复现路径）到具体验证条件与三级裁决（` + "`<span class=\"evidence\">已验证</span>`" + ` / ` + "`<span class=\"evidence\">条件可行</span>`" + ` / ` + "`<span class=\"evidence\">未证明</span>`" + `）。
+3. **表 3 — 证据来源与置信度矩阵**：列为「来源 | 回答的问题 | 符号/地址/输出摘录 | 置信度（高/中/待验证）」。
+4. **表 4 — A 层客观静态量化指标表 + B 层实测/双刻度防护评分表**：严格拆分 **A 层（客观静态指标：可执行段体积/符号裁剪/混淆特征/JNI 导出/字符串密度）** 与 **B 层（实测破解产能与双刻度十进制星级评分，如 ` + "`3.5★`" + `）**；明确分离 **① Meta API / 客户端软件装甲** 与 **② 内容 / DRM 资产保护**（不压成一个总星级），并显式标注 **「静态封装分 ≠ 抗逆向难度 ≠ 安全下界」**。
+5. **表 5 — 五层分级加固路线图**：覆盖 **协议层 / 密钥层 / 客户端层 / 服务端层 / 硬件层** × ` + "`P0`" + `/` + "`P1`" + `/` + "`P2`" + ` × 当前缺口 × 建议实现 × 竞品/标准参照（如 OWASP MASVS / HPKE / Key Attestation / MSL）× 验收标准。
+
+---
+
+### Required Paper Skeleton (Sections 1–9 + Backmatter, Numbered in Order)
+- **Abstract + 核心结论 callout + Keywords**
+- **1 引言**：研究动机、范围边界、明确提出 **RQ1 / RQ2 / RQ3**、本文贡献与章节路线图。
+- **2 背景与目标架构**：样本与系统背景、**表 1**、架构/版本演进梳理。
+- **3 方法论与评测框架**：3.1 可验收问题与三级裁决（**表 2**）；3.2 纵向/横向与攻击者能力模型；3.3 分析环境与工具链；3.4 证据来源与置信度矩阵（**表 3**）。
+- **4 核心架构、加密与协议分析**：4.1 全链路架构（**图 1**）；4.2 调用链/加密原理与字段结构（**图 2**）；4.3 威胁模型与安全属性（配对输出蓝色 ` + "`已确认的改进`" + ` ` + "`.callout`" + ` 与琥珀色 ` + "`未覆盖或未证明`" + ` ` + "`.callout.warn`" + `）；4.4 降级/重放/组合风险（未获端到端实证时标为「高价值风险假设」）。
+- **5 逆向还原与实证验证**：关键符号/JNI/原生逆向路径、真实 ` + "`<pre class=\"term\">`" + ` 工具转储块、最小必要复现路径与实证结果；每组实证结果后附琥珀色 ` + "`<div class=\"callout warn\"><strong>风控结论边界。</strong>请求成功 ≠ 隐蔽 ≠ 被授权…</div>`" + `。
+- **6 双维度防护对标与强度评估**：独立刻度 ① Meta API/客户端软件装甲 vs ② 内容/DRM 保护；**表 4**（A 层静态量化 + B 层实测双刻度评分，十进制星级 ` + "`3.5★`" + `）；**图 3** 双维度防护强度对比图；强调「静态封装分 ≠ 抗逆向难度 ≠ 安全下界」。
+- **7 研究限制与伦理边界**：证据边界、服务端黑盒限制、负责任披露与密钥脱敏原则（掩码实密钥如 ` + "`e82c**********n8`" + ` / ` + "`[REDACTED]`" + `）。
+- **8 五层分级加固建议**：**表 5**（协议层/密钥层/客户端层/服务端层/硬件层 × ` + "`P0`" + `/` + "`P1`" + `/` + "`P2`" + `），阐明客户端混淆仅延缓逆向，不能替代协议认证、设备证明与服务端鉴权。
+- **9 结论**：逐一收敛回答 **RQ1 / RQ2 / RQ3**，不过度声称。
+- **术语表（Glossary）**：解释文中核心缩略语（AEAD、JNI、OLLVM、VMP、TEE/SEP、Widevine、OWASP MASVS 等）。
+- **参考文献（References）**：使用 ` + "`<ol class=\"refs\">`" + ` 编号列出 ` + "`[1]`" + `、` + "`[2]`" + `… 并与正文 ` + "`<sup class=\"cite\">[N]</sup>`" + ` 对应。
+- **脚注（Footnotes）**：使用 ` + "`<div class=\"footnotes\">`" + ` 与 ` + "`<sup class=\"fnref\">`" + ` 说明密钥脱敏策略与样本指纹信息。`,
 		},
 		{
 			ID:          "re-planner",

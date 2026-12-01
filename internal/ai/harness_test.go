@@ -55,15 +55,21 @@ func writeOpenAIMockResp(w http.ResponseWriter, content, reasoning string, promp
 }
 
 func decodeOpenAIRequest(r *http.Request) (model, systemPrompt, userPrompt string, err error) {
+	model, systemPrompt, userPrompt, _, err = decodeOpenAIRequestWithBudget(r)
+	return model, systemPrompt, userPrompt, err
+}
+
+func decodeOpenAIRequestWithBudget(r *http.Request) (model, systemPrompt, userPrompt string, maxTokens int, err error) {
 	var body struct {
-		Model    string `json:"model"`
-		Messages []struct {
+		Model     string `json:"model"`
+		MaxTokens int    `json:"max_tokens"`
+		Messages  []struct {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"messages"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		return "", "", "", err
+		return "", "", "", 0, err
 	}
 	for _, m := range body.Messages {
 		switch m.Role {
@@ -73,7 +79,173 @@ func decodeOpenAIRequest(r *http.Request) (model, systemPrompt, userPrompt strin
 			userPrompt = m.Content
 		}
 	}
-	return body.Model, systemPrompt, userPrompt, nil
+	return body.Model, systemPrompt, userPrompt, body.MaxTokens, nil
+}
+
+func makeCompliantMarkdownWriteup(title, extraBody string) string {
+	return fmt.Sprintf(`# %s
+
+| Field | Observed Value |
+| --- | --- |
+| Target / Package | com.demo.app / libsign.so |
+| Version / Build | 5.2.0 (5201) |
+| ABI / Architecture | arm64-v8a |
+| SHA-256 | deadbeef00112233445566778899aabbccddeeff |
+
+## TL;DR & Executive Summary
+
+Confirmed AES-256-CBC request signing at sub_401200 inside libsign.so via static radare2 disassembly and dynamic Frida instrumentation.
+> Operational boundary: HTTP 200 request success does not imply stealth or authorization (请求成功 ≠ 隐蔽 ≠ 被授权).
+
+%s
+
+## Architecture & Initial Triage
+
+The APK ships an unencrypted DEX entrypoint bridging via JNI_OnLoad into libsign.so. Standard ELF PT_LOAD and PT_DYNAMIC headers remain intact while local symbol tables are stripped.
+
+`+"```mermaid"+`
+flowchart LR
+  A[Java Signer] --> B[JNI_OnLoad]
+  B --> C[sub_401200 AES-256-CBC]
+  C --> D[HTTPS Request]
+`+"```"+`
+
+## Static Analysis
+
+| Module | Symbol / VA / RVA | Responsibility | Evidence / Confidence |
+| --- | --- | --- | --- |
+| libsign.so | JNI_OnLoad (0x401000) | RegisterNatives table init | radare2 export / High |
+| libsign.so | sub_401200 | AES-256-CBC key schedule | S-box & Te0 xref / High |
+
+`+"```c"+`
+int native_sign(const uint8_t *in, size_t len, uint8_t *out) {
+    // Reconstructed AES-256-CBC signing routine at 0x401200
+    return aes256_cbc_encrypt(in, len, out);
+}
+`+"```"+`
+
+## Dynamic Analysis & Instrumentation
+
+`+"```mermaid"+`
+sequenceDiagram
+  participant App
+  participant Frida
+  participant Native
+  App->>Frida: call nativeSign(payload)
+  Frida->>Native: Interceptor.attach sub_401200
+  Native-->>App: signed digest
+`+"```"+`
+
+`+"```text"+`
+$ frida -U -f com.demo.app -l trace_sign.js
+[hook] sub_401200 len=128 iv=0102...0e0f out=9f8e...1a2b
+`+"```"+`
+
+## Verification & Evidence-Confidence Matrix
+
+| Claim | Verification Method & Artifact | Verdict | Confidence |
+| --- | --- | --- | --- |
+| AES-256-CBC at sub_401200 | r2 disassembly + Frida hook | Confirmed (已验证) | High |
+| .init_array XOR decoder | Unidbg pending | Conditional (条件可行) | Medium |
+
+## Five-Layer Hardening Roadmap
+
+| Defense Layer | Priority | Observed Gap | Recommended Implementation | Reference |
+| --- | --- | --- | --- | --- |
+| Protocol Layer | P0 | Static symmetric signing | Ephemeral HPKE + AEAD | OWASP MASVS-CRYPTO |
+| Server Layer | P0 | Replay window unverified | Nonce + timestamp binding | OWASP MASVS-AUTH |
+
+## Conclusion & Limitations
+
+All live secrets are masked (e.g., ab12...ef89 / [REDACTED]). Server-side risk engines were not directly inspected and remain out of scope for claims of stealth or authorization.`, title, extraBody)
+}
+
+func makeCompliantArxivHTMLWriteup(title, extraBody string) string {
+	filler := strings.Repeat("本节结合静态反编译与动态插桩输出对关键调用路径、参数规范化流程、对称/非对称加密原语以及服务端验收边界进行了逐项交叉核验。", 12)
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>%s</title>
+<style>
+%s
+</style>
+</head>
+<body>
+<div class="paper">
+<div class="title">%s</div>
+<div class="subtitle">—— 基于静态与动态证据链的安全评估报告</div>
+<div style="text-align:center;margin-top:1.2rem;font-size:.95rem;color:#333;line-height:1.6">Author:&nbsp;<strong style="font-family:'SF Mono',Menlo,Consolas,monospace;font-size:1.05rem">0xAF</strong>&nbsp;&nbsp;·&nbsp;&nbsp;Date:&nbsp;2026-01-01</div>
+<hr class="rule">
+<div class="abstract"><span class="lab">摘要——</span> 本文针对目标样本的核心签名与保护机制开展严谨的静态与动态分析，在明确实验边界的前提下给出可验证结论。%s</div>
+<div class="callout"><strong>核心结论。</strong>已确认核心原生模块位于 <code>libsign.so</code> 的 <code>sub_401200</code>，采用 AES-256-CBC；服务端风控与隐蔽性未被证明。</div>
+<div class="keywords"><span class="lab">关键词：</span>移动逆向；AES-256-CBC；JNI；威胁模型；分级加固</div>
+<hr class="rule">
+
+<h2>1 引言</h2>
+<p>研究问题包括 RQ1（安全属性）、RQ2（攻击者能力边界）与 RQ3（最小复现路径）。%s</p>
+
+<h2>2 背景与目标架构</h2>
+<table>
+<tr><th>属性</th><th>观测值</th></tr>
+<tr><td>包名 / 模块</td><td><code>com.demo.app</code> / <code>libsign.so</code></td></tr>
+<tr><td>ABI / SHA-256</td><td><code>arm64-v8a</code> / <code>deadbeef...</code></td></tr>
+<caption><span class="fl">表 1.</span> 目标样本指纹与分析环境表。</caption>
+</table>
+
+<h2>3 方法论与证据矩阵</h2>
+<table>
+<tr><th>研究问题</th><th>可验收判定条件</th><th>三级裁决</th></tr>
+<tr><td>RQ1 核心加密原语</td><td>r2 反汇编 + Frida 运行时输入输出一致</td><td><span class="evidence">已验证</span></td></tr>
+<tr><td>RQ2 服务端风控绕过</td><td>无服务端日志对照</td><td><span class="evidence">未证明</span></td></tr>
+<caption><span class="fl">表 2.</span> RQ1–RQ3 可验收问题与三级裁决表。</caption>
+</table>
+<table>
+<tr><th>来源</th><th>回答的问题</th><th>符号/地址摘录</th><th>置信度</th></tr>
+<tr><td>radare2</td><td>定位 JNI 入口</td><td><code>JNI_OnLoad @ 0x401000</code></td><td>高</td></tr>
+<caption><span class="fl">表 3.</span> 证据来源与置信度矩阵。</caption>
+</table>
+
+<h2>4 核心架构与协议分析</h2>
+<figure>
+<div class="dg"><svg viewBox="0 0 760 160" xmlns="http://www.w3.org/2000/svg" font-family="Georgia,'Songti SC',serif"><rect x="20" y="30" width="200" height="80" rx="5" fill="#f0f9ff" stroke="#0891b2"/><text x="120" y="75" text-anchor="middle" font-size="12">① Java / Protocol</text><rect x="280" y="30" width="200" height="80" rx="5" fill="#ecfdf5" stroke="#059669"/><text x="380" y="75" text-anchor="middle" font-size="12">② Native AES-256-CBC</text><rect x="540" y="30" width="200" height="80" rx="5" fill="#fffbeb" stroke="#d97706"/><text x="640" y="75" text-anchor="middle" font-size="12">③ Wire &amp; Verdict</text></svg></div>
+<figcaption><span class="fl">图 1.</span> 全链路架构与逆向分析流图。</figcaption>
+</figure>
+<figure>
+<div class="dg"><svg viewBox="0 0 760 160" xmlns="http://www.w3.org/2000/svg" font-family="Georgia,'Songti SC',serif"><rect x="20" y="30" width="320" height="80" rx="5" fill="#ede9fe" stroke="#7c3aed"/><text x="180" y="75" text-anchor="middle" font-size="12">JNI_OnLoad -&gt; RegisterNatives</text><rect x="400" y="30" width="340" height="80" rx="5" fill="#fef2f2" stroke="#e11d48"/><text x="570" y="75" text-anchor="middle" font-size="12">sub_401200 Cipher Pipeline</text></svg></div>
+<figcaption><span class="fl">图 2.</span> 核心调用链与字节结构图。</figcaption>
+</figure>
+<pre class="term">$ rabin2 -E libsign.so <span class="c"># JNI exports</span>
+<span class="t">JNI_OnLoad</span> 0x401000
+<span class="k">sub_401200</span> AES_set_encrypt_key</pre>
+<div class="callout"><strong>已确认的改进。</strong><ul><li>原生符号裁剪与动态 JNI 注册已启用。</li></ul></div>
+<div class="callout warn"><strong>风控结论边界。</strong>请求成功 ≠ 隐蔽 ≠ 被授权。%s</div>
+
+<h2>5 双维度防护评估与对标</h2>
+<table>
+<tr><th>刻度</th><th>A 层静态指标</th><th>B 层实测评分</th></tr>
+<tr><td>① Meta API / 客户端装甲</td><td>ELF stripped + JNI 动态注册</td><td><span class="metric">3.5★</span></td></tr>
+<tr><td>② 内容 / DRM 保护</td><td>未观测硬件 TEE DRM 绑定</td><td><span class="metric">2.0★</span></td></tr>
+<caption><span class="fl">表 4.</span> A 层客观静态指标与 B 层双刻度防护评分表（静态封装分 ≠ 抗逆向难度 ≠ 安全下界）。</caption>
+</table>
+<figure>
+<div class="dg"><svg viewBox="0 0 760 160" xmlns="http://www.w3.org/2000/svg" font-family="Georgia,'Songti SC',serif"><rect x="20" y="30" width="720" height="90" rx="5" fill="#f1f5f9" stroke="#94a3b8"/><text x="380" y="80" text-anchor="middle" font-size="12">名义强度 3.5★ vs 有效下界 2.0★</text></svg></div>
+<figcaption><span class="fl">图 3.</span> 双维度防护强度对比图。</figcaption>
+</figure>
+
+<h2>6 五层分级加固与结论</h2>
+<table>
+<tr><th>层级</th><th>优先级</th><th>当前缺口</th><th>建议实现</th><th>标准参照</th></tr>
+<tr><td>协议层</td><td>P0</td><td>缺少完整报文认证</td><td>AEAD + 临时会话密钥</td><td>OWASP MASVS</td></tr>
+<tr><td>服务端层</td><td>P0</td><td>重放窗口待收敛</td><td>Nonce + 时间窗校验</td><td>OWASP MASVS</td></tr>
+<caption><span class="fl">表 5.</span> 五层分级加固路线图。</caption>
+</table>
+<p>综上，RQ1 已获确认，RQ2 服务端隐蔽性未证明，RQ3 最小复现路径明确。%s</p>
+<ol class="refs"><li>OWASP Mobile Application Security Verification Standard (MASVS).</li></ol>
+<div class="footnotes"><p><sup class="fnref">1</sup> 密钥脱敏说明：所有真实密钥与令牌均已掩码处理（如 e82c**********n8 / [REDACTED]）。</p></div>
+</div>
+</body>
+</html>`, title, arxivHouseCSS, title, extraBody, filler, extraBody, filler)
 }
 
 func TestHarnessRunSequentialAndParallelConsensus(t *testing.T) {
@@ -519,10 +691,10 @@ func TestGenerateWriteupMarkdownAndHTMLArxiv(t *testing.T) {
 
 		switch mode.Load().(string) {
 		case "markdown":
-			md := "```markdown\n# LibSign Reverse Engineering Writeup\n\n## Summary\nConfirmed AES-256-CBC.\nLeaked key: " + leakedOutputKey + "\nAuth: " + leakedBearer + "\n```"
+			md := "```markdown\n" + makeCompliantMarkdownWriteup("LibSign Reverse Engineering Writeup", "Leaked key: "+leakedOutputKey+"\nAuth: "+leakedBearer) + "\n```"
 			writeOpenAIMockResp(w, md, "", 200, 140)
 		case "html_fenced":
-			rawHTML := "Here is the complete arXiv HTML paper:\n```html\n<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>Cryptographic Analysis of LibSign</title></head>\n<body><h1>Cryptographic Analysis of LibSign</h1><p>Token: " + leakedOutputKey + "</p></body>\n</html>\n```\nDone!"
+			rawHTML := "Here is the complete arXiv HTML paper:\n```html\n" + makeCompliantArxivHTMLWriteup("Cryptographic Analysis of LibSign", "Token: "+leakedOutputKey) + "\n```\nDone!"
 			writeOpenAIMockResp(w, rawHTML, "", 310, 260)
 		case "html_partial":
 			partial := "<body><section><h2>1. Abstract</h2><p>Emulated nativeSign via Unidbg.</p></section></body>"
@@ -676,13 +848,23 @@ func TestGenerateWriteupMarkdownAndHTMLArxiv(t *testing.T) {
 		t.Fatalf("len(reloaded.Writeups) = %d, want 3", len(reloaded.Writeups))
 	}
 
-	// Verify writeup usage records reached UsageStore.
+	// Verify writeup usage records reached UsageStore (1 markdown + 1 html_fenced + 2 html_partial with expansion pass).
 	uSum := usage.Summary(caseID, 20)
-	if uSum.TotalCalls != 3 {
-		t.Fatalf("UsageStore writeup calls = %d, want 3", uSum.TotalCalls)
+	if uSum.TotalCalls != 4 {
+		t.Fatalf("UsageStore writeup calls = %d, want 4", uSum.TotalCalls)
+	}
+	if mdWriteup.Quality == nil || !mdWriteup.Quality.Passed {
+		t.Fatalf("expected compliant markdown writeup quality Passed=true, got %+v", mdWriteup.Quality)
+	}
+	if htmlWriteup.Quality == nil || !htmlWriteup.Quality.Passed {
+		t.Fatalf("expected compliant html_arxiv writeup quality Passed=true, got %+v", htmlWriteup.Quality)
+	}
+	if partialWriteup.Quality == nil || !partialWriteup.Quality.HasHouseCSS || partialWriteup.Quality.Figures < 1 {
+		t.Fatalf("expected partial HTML safety net to inject house CSS and fallback SVG, got %+v", partialWriteup.Quality)
 	}
 
 	// 4. Verify writeup retention cap (maxHarnessWriteups = 10).
+	mode.Store("html_fenced")
 	for i := 0; i < 9; i++ {
 		if _, err := runner.GenerateWriteup(context.Background(), WriteupGenerateRequest{
 			CaseID:  caseID,
@@ -704,7 +886,7 @@ func TestHarnessAutoWriteupEndToEnd(t *testing.T) {
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, sysPrompt, _, _ := decodeOpenAIRequest(r)
 		if strings.Contains(sysPrompt, "OUTPUT FORMAT CONTRACT (html_arxiv)") {
-			writeOpenAIMockResp(w, "```html\n<!DOCTYPE html><html><head><title>Auto ArXiv Report</title></head><body><h1>Auto ArXiv Report</h1><p>Done</p></body></html>\n```", "", 150, 90)
+			writeOpenAIMockResp(w, "```html\n"+makeCompliantArxivHTMLWriteup("Auto ArXiv Report", "RSA-2048 PSS verified.")+"\n```", "", 150, 90)
 			return
 		}
 		writeOpenAIMockResp(w, `{"action":"finish","summary":"Confirmed signer logic","key_findings":["RSA-2048 PSS verified"],"verdict":"confirmed","confidence":0.95}`, "", 100, 50)
@@ -917,5 +1099,355 @@ func TestHarnessPathTraversalAndValidation(t *testing.T) {
 	}
 	if run.Trials[0].Steps[0].Status != "error" || !strings.Contains(run.Trials[0].Steps[0].Error, "adb device offline") {
 		t.Fatalf("expected step 1 error recorded, got %+v", run.Trials[0].Steps[0])
+	}
+}
+
+func TestEvaluateWriteupQuality(t *testing.T) {
+	t.Run("brief_html_fails_all_checks", func(t *testing.T) {
+		brief := `<!DOCTYPE html><html><head><title>Short</title></head><body><h2>Intro</h2><p>Tiny draft.</p></body></html>`
+		q := EvaluateWriteupQuality(brief, WriteupFormatHTMLArxiv)
+		if q.Passed {
+			t.Fatalf("expected brief HTML draft to fail quality audit, got %+v", q)
+		}
+		if q.Sections != 1 || q.Tables != 0 || q.Figures != 0 || q.CodeBlocks != 0 || q.HasHouseCSS {
+			t.Fatalf("unexpected brief HTML metrics: %+v", q)
+		}
+		if len(q.Missing) < 5 {
+			t.Fatalf("expected detailed Missing gaps for brief HTML, got %v", q.Missing)
+		}
+	})
+
+	t.Run("full_arxiv_html_passes", func(t *testing.T) {
+		full := makeCompliantArxivHTMLWriteup("Full arXiv Assessment", "Detailed verification data.")
+		q := EvaluateWriteupQuality(full, WriteupFormatHTMLArxiv)
+		if !q.Passed || len(q.Missing) != 0 {
+			t.Fatalf("expected full arXiv HTML to pass quality audit, got %+v", q)
+		}
+		if q.Sections < 6 || q.Tables < 4 || q.Figures < 3 || q.CodeBlocks < 1 || !q.HasHouseCSS || q.CharCount < 3500 {
+			t.Fatalf("unexpected full arXiv HTML metrics: %+v", q)
+		}
+	})
+
+	t.Run("brief_markdown_fails_checks", func(t *testing.T) {
+		briefMD := "# Tiny Writeup\n\n## Summary\nFound AES.\n"
+		q := EvaluateWriteupQuality(briefMD, WriteupFormatMarkdown)
+		if q.Passed {
+			t.Fatalf("expected brief Markdown draft to fail quality audit, got %+v", q)
+		}
+		if q.Sections != 1 || q.Tables != 0 || q.Figures != 0 || q.CodeBlocks != 0 {
+			t.Fatalf("unexpected brief Markdown metrics: %+v", q)
+		}
+		if len(q.Missing) != 5 {
+			t.Fatalf("expected 5 Missing gaps for brief Markdown, got %v", q.Missing)
+		}
+	})
+
+	t.Run("full_markdown_passes", func(t *testing.T) {
+		fullMD := makeCompliantMarkdownWriteup("Complete Native RE Writeup", "Additional verified analysis context.")
+		q := EvaluateWriteupQuality(fullMD, WriteupFormatMarkdown)
+		if !q.Passed || len(q.Missing) != 0 {
+			t.Fatalf("expected full Markdown writeup to pass quality audit, got %+v", q)
+		}
+		if q.Sections < 5 || q.Tables < 4 || q.Figures != 2 || q.CodeBlocks != 2 || q.CharCount < 1800 {
+			t.Fatalf("unexpected full Markdown metrics: %+v", q)
+		}
+	})
+}
+
+func TestGenerateWriteupQualityExpansionAndTokenBudget(t *testing.T) {
+	t.Run("html_arxiv_brief_triggers_expansion_and_boosts_max_tokens", func(t *testing.T) {
+		var calls atomic.Int32
+		var sawFullSkillBody atomic.Bool
+		var sawLongStepOutput atomic.Bool
+		var sawStepArgs atomic.Bool
+		var sawThinking atomic.Bool
+		var sawExpansionPrompt atomic.Bool
+		var minRequestedMaxTokens atomic.Int64
+		minRequestedMaxTokens.Store(1 << 30)
+
+		longSkillTail := "UNIQUE_SKILL_TAIL_MARKER_48K_UNTRUNCATED"
+		longStepTail := "UNIQUE_STEP_OUTPUT_TAIL_2400B"
+
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, sysPrompt, usrPrompt, maxTok, err := decodeOpenAIRequestWithBudget(r)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			for {
+				cur := minRequestedMaxTokens.Load()
+				if int64(maxTok) >= cur || minRequestedMaxTokens.CompareAndSwap(cur, int64(maxTok)) {
+					break
+				}
+			}
+			if strings.Contains(sysPrompt, longSkillTail) {
+				sawFullSkillBody.Store(true)
+			}
+			if strings.Contains(usrPrompt, longStepTail) {
+				sawLongStepOutput.Store(true)
+			}
+			if strings.Contains(usrPrompt, `"binary":"libsign.so"`) {
+				sawStepArgs.Store(true)
+			}
+			if strings.Contains(usrPrompt, "Inspecting PT_DYNAMIC exports") {
+				sawThinking.Store(true)
+			}
+
+			n := calls.Add(1)
+			if n == 1 {
+				// First draft intentionally too brief and missing figures/tables/CSS.
+				writeOpenAIMockResp(w, "<!DOCTYPE html><html><head><title>Brief Draft</title></head><body><h2>1 Intro</h2><p>Short outline only.</p></body></html>", "", 400, 120)
+				return
+			}
+			if strings.Contains(usrPrompt, "MISSING / FAILED REQUIREMENTS") {
+				sawExpansionPrompt.Store(true)
+			}
+			fullHTML := makeCompliantArxivHTMLWriteup("Expanded arXiv Security Assessment", "Expanded with full SVGs and tables.")
+			writeOpenAIMockResp(w, fullHTML, "", 900, 1800)
+		})
+
+		runner, store, usage, baseURL := setupHarnessTestEnv(t, handler)
+		_, err := store.UpsertProfile(ProviderConfig{
+			ID:         "prof-low-budget",
+			Name:       "Low Budget Writer",
+			Provider:   ProviderOpenAICompat,
+			BaseURL:    baseURL + "/v1",
+			Model:      "writer-pro",
+			MaxTokens:  2048, // Deliberately low; writeup engine must boost to >= 16384.
+			TimeoutSec: 30,   // Deliberately low; writeup engine must boost to >= 180.
+			Enabled:    true,
+		})
+		if err != nil {
+			t.Fatalf("UpsertProfile failed: %v", err)
+		}
+
+		// Pre-seed a persisted harness run with rich step output (>1200 bytes) to verify prompt detail expansion.
+		caseID := "case-expansion-arxiv"
+		seedPath, err := runner.harnessFilePath(caseID)
+		if err != nil {
+			t.Fatalf("harnessFilePath failed: %v", err)
+		}
+		longStepOut := strings.Repeat("A", 2000) + "\n" + longStepTail
+		seedRun := &HarnessRun{
+			ID:          "hrn-seed",
+			CaseID:      caseID,
+			CaseName:    "Expansion Test Case",
+			Goal:        "Reverse engineer libsign.so",
+			PackageName: "com.demo.expand",
+			TargetSO:    "libsign.so",
+			Status:      HarnessStatusCompleted,
+			ProfileIDs:  []string{"prof-low-budget"},
+			Trials: []HarnessTrial{{
+				ProfileID:  "prof-low-budget",
+				Model:      "writer-pro",
+				Status:     HarnessTrialStatusCompleted,
+				Verdict:    HarnessVerdictConfirmed,
+				Conclusion: "Confirmed AES-256-CBC at 0x401200.",
+				Steps: []AgentStep{{
+					Index:    1,
+					Status:   "done",
+					Tool:     "inspect_elf",
+					ToolArgs: map[string]any{"binary": "libsign.so"},
+					Thinking: "Inspecting PT_DYNAMIC exports before disassembly",
+					Plan:     "Dump JNI exports",
+					Output:   longStepOut,
+				}},
+			}},
+		}
+		seedAct := &activeHarnessRun{run: seedRun}
+		if err := runner.persistRun(seedAct, seedPath); err != nil {
+			t.Fatalf("persist seed run failed: %v", err)
+		}
+
+		// Build a 16 KiB writeup skill body (> old 12 KiB limit, < new 48 KiB limit).
+		bigSkillBody := strings.Repeat("Detailed house rule line.\n", 620) + longSkillTail
+		skill := HarnessSkillContext{
+			ID:           "arxiv-writeup",
+			Name:         "arXiv Paper",
+			OutputFormat: WriteupFormatHTMLArxiv,
+			PromptBody:   bigSkillBody,
+		}
+
+		var sawExpansionEvent atomic.Bool
+		writeup, err := runner.GenerateWriteup(context.Background(), WriteupGenerateRequest{
+			CaseID:    caseID,
+			SkillID:   "arxiv-writeup",
+			ProfileID: "prof-low-budget",
+			Author:    "0xAF",
+			Locale:    "zh-CN",
+		}, skill, func(ev HarnessEvent) {
+			if ev.Phase == HarnessEventWriting && strings.Contains(ev.Message, "strict expansion pass") {
+				sawExpansionEvent.Store(true)
+			}
+		})
+		if err != nil {
+			t.Fatalf("GenerateWriteup failed: %v", err)
+		}
+
+		if calls.Load() != 2 {
+			t.Fatalf("expected exactly 2 LLM calls (initial + 1 expansion pass), got %d", calls.Load())
+		}
+		if minRequestedMaxTokens.Load() < minWriteupMaxTokens {
+			t.Fatalf("requested max_tokens = %d, want >= %d", minRequestedMaxTokens.Load(), minWriteupMaxTokens)
+		}
+		if !sawFullSkillBody.Load() {
+			t.Fatal("writeup skill body >12 KiB was truncated prematurely")
+		}
+		if !sawLongStepOutput.Load() || !sawStepArgs.Load() || !sawThinking.Load() {
+			t.Fatalf("expanded evidence missing in user prompt: longOut=%v args=%v thinking=%v",
+				sawLongStepOutput.Load(), sawStepArgs.Load(), sawThinking.Load())
+		}
+		if !sawExpansionPrompt.Load() {
+			t.Fatal("expected expansion pass prompt to include MISSING / FAILED REQUIREMENTS")
+		}
+		if !sawExpansionEvent.Load() {
+			t.Fatal("expected HarnessEventWriting expansion status event")
+		}
+		if writeup.Quality == nil || !writeup.Quality.Passed {
+			t.Fatalf("expected final writeup.Quality.Passed=true, got %+v", writeup.Quality)
+		}
+		if writeup.PromptTokens != 1300 || writeup.CompletionTokens != 1920 {
+			t.Fatalf("writeup token sum = (%d, %d), want (1300, 1920)", writeup.PromptTokens, writeup.CompletionTokens)
+		}
+
+		// Verify BOTH calls were recorded in UsageStore.
+		uSum := usage.Summary(caseID, 20)
+		if uSum.TotalCalls != 2 || uSum.TotalPromptTokens != 1300 || uSum.TotalCompletionTokens != 1920 {
+			t.Fatalf("UsageStore summary = (calls=%d, prompt=%d, comp=%d), want (2, 1300, 1920)",
+				uSum.TotalCalls, uSum.TotalPromptTokens, uSum.TotalCompletionTokens)
+		}
+	})
+
+	t.Run("expansion_never_degrades_quality", func(t *testing.T) {
+		var calls atomic.Int32
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				// Partial but richer draft (has 3 headings + 2 tables + 1 mermaid, still misses target).
+				writeOpenAIMockResp(w, "# Better First Draft\n\n## Sec 1\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n## Sec 2\n| C | D |\n| --- | --- |\n| 3 | 4 |\n\n## Sec 3\n```mermaid\nflowchart LR\n  A-->B\n```\n", "", 200, 100)
+				return
+			}
+			// Second pass returns an inferior stub; engine must keep the higher-scoring first draft!
+			writeOpenAIMockResp(w, "# Worse Stub\n\nToo short.", "", 300, 20)
+		})
+
+		runner, store, _, baseURL := setupHarnessTestEnv(t, handler)
+		_, _ = store.UpsertProfile(ProviderConfig{ID: "p1", Name: "P1", Provider: ProviderOpenAICompat, BaseURL: baseURL + "/v1", Model: "m1", Enabled: true})
+
+		writeup, err := runner.GenerateWriteup(context.Background(), WriteupGenerateRequest{
+			CaseID:    "case-no-degrade",
+			SkillID:   "reverse-writeup",
+			ProfileID: "p1",
+		}, HarnessSkillContext{ID: "reverse-writeup", OutputFormat: WriteupFormatMarkdown, PromptBody: "Write report."}, nil)
+		if err != nil {
+			t.Fatalf("GenerateWriteup failed: %v", err)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 2 LLM calls, got %d", calls.Load())
+		}
+		if !strings.Contains(writeup.Content, "Better First Draft") {
+			t.Fatalf("expansion pass degraded quality instead of keeping better draft; got:\n%s", writeup.Content)
+		}
+	})
+}
+
+func TestWriteupDeterministicCSSAndSVGSafetyNet(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Stub model omits house CSS, omits inline <svg> figures, and emits ugly ½ glyphs on every pass.
+		stubHTML := `<!DOCTYPE html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>Stub Unstyled Paper</title></head>
+<body>
+<div class="paper">
+<h2>1 引言</h2>
+<p>当前客户端装甲评分为 3½★，附加模块评分为 ½★。</p>
+<h2>2 结论</h2>
+<p>验证完成。</p>
+</div>
+</body>
+</html>`
+		writeOpenAIMockResp(w, stubHTML, "", 150, 90)
+	})
+
+	runner, store, _, baseURL := setupHarnessTestEnv(t, handler)
+	_, _ = store.UpsertProfile(ProviderConfig{ID: "p-stub", Name: "Stub", Provider: ProviderOpenAICompat, BaseURL: baseURL + "/v1", Model: "stub-model", Enabled: true})
+
+	caseID := "case-safety-net"
+	seedPath, err := runner.harnessFilePath(caseID)
+	if err != nil {
+		t.Fatalf("harnessFilePath failed: %v", err)
+	}
+	seedRun := &HarnessRun{
+		ID:          "hrn-safe",
+		CaseID:      caseID,
+		CaseName:    "SafetyNet Case",
+		PackageName: "com.target.wallet",
+		TargetSO:    "libvault.so",
+		Status:      HarnessStatusCompleted,
+		Trials: []HarnessTrial{{
+			Model:  "model-x",
+			Status: HarnessTrialStatusCompleted,
+			Steps:  []AgentStep{{Index: 1, Tool: "r2_disasm", Status: "done"}},
+		}},
+		Consensus: &HarnessConsensus{
+			OverallVerdict: HarnessVerdictConfirmed,
+			AgreedFindings: []string{"AES-GCM verified"},
+		},
+	}
+	if err := runner.persistRun(&activeHarnessRun{run: seedRun}, seedPath); err != nil {
+		t.Fatalf("persist seed run failed: %v", err)
+	}
+
+	writeup, err := runner.GenerateWriteup(context.Background(), WriteupGenerateRequest{
+		CaseID:    caseID,
+		SkillID:   "arxiv-writeup",
+		ProfileID: "p-stub",
+		Author:    "0xAF",
+		Locale:    "zh-CN",
+	}, HarnessSkillContext{
+		ID:           "arxiv-writeup",
+		Name:         "arXiv Paper",
+		OutputFormat: WriteupFormatHTMLArxiv,
+		PromptBody:   "Generate arXiv paper.",
+	}, nil)
+	if err != nil {
+		t.Fatalf("GenerateWriteup failed: %v", err)
+	}
+
+	// Verify exact house CSS was deterministically injected into <head>.
+	for _, cssMarker := range []string{".paper{", "caption-side:bottom", ".callout{", ".evidence{", "b{font-weight:400"} {
+		if !strings.Contains(writeup.Content, cssMarker) {
+			t.Errorf("expected injected house CSS marker %q in output", cssMarker)
+		}
+	}
+
+	// Verify ½ half-star glyph was cleanly replaced.
+	if strings.Contains(writeup.Content, "½") {
+		t.Fatal("expected all ½ glyphs to be replaced cleanly")
+	}
+	if !strings.Contains(writeup.Content, "3.5★") || !strings.Contains(writeup.Content, "0.5★") {
+		t.Fatalf("expected 3½★ -> 3.5★ and ½★ -> 0.5★ in output, got:\n%s", writeup.Content)
+	}
+
+	// Verify deterministic fallback inline <svg> figure populated with real HarnessRun metadata.
+	for _, svgNeedle := range []string{
+		"<svg viewBox=\"0 0 760 240\"",
+		"图 1.</span> CAP 案例分析架构与证据流转图",
+		"libvault.so",
+		"com.target.wallet",
+		"已验证 (Confirmed)",
+	} {
+		if !strings.Contains(writeup.Content, svgNeedle) {
+			t.Errorf("expected deterministic fallback SVG content %q in output", svgNeedle)
+		}
+	}
+
+	if writeup.Quality == nil {
+		t.Fatal("expected non-nil writeup.Quality")
+	}
+	if !writeup.Quality.HasHouseCSS {
+		t.Fatalf("expected Quality.HasHouseCSS=true after CSS injection, got %+v", writeup.Quality)
+	}
+	if writeup.Quality.Figures < 1 {
+		t.Fatalf("expected Quality.Figures >= 1 after fallback SVG injection, got %+v", writeup.Quality)
 	}
 }

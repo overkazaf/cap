@@ -65,7 +65,23 @@ func TestBuiltinRESkills(t *testing.T) {
 
 	// Verify key domain requirements in reverse-writeup and arxiv-writeup prompts.
 	rev := seen["reverse-writeup"]
-	for _, needle := range []string{"SHA-256", "TL;DR", "Static Analysis", "Frida", "Evidence-Confidence", "Hardening"} {
+	for _, needle := range []string{
+		"SHA-256",
+		"TL;DR",
+		"Static Analysis",
+		"Frida",
+		"Evidence-Confidence",
+		"Hardening",
+		"```mermaid",
+		"flowchart",
+		"sequenceDiagram",
+		"Target Information",
+		"Key Functions",
+		"Five-Layer",
+		"P0",
+		"P1",
+		"P2",
+	} {
 		if !strings.Contains(rev.PromptBody, needle) {
 			t.Errorf("reverse-writeup prompt missing expected guidance %q", needle)
 		}
@@ -74,7 +90,27 @@ func TestBuiltinRESkills(t *testing.T) {
 	arxiv := seen["arxiv-writeup"]
 	for _, needle := range []string{
 		"<!DOCTYPE html>",
-		"b { font-weight: 400; }",
+		".paper",
+		"caption-side:bottom",
+		".evidence",
+		"b{font-weight:400",
+		".callout.warn",
+		"pre.term",
+		".tag.g",
+		".proscons",
+		".refs",
+		".footnotes",
+		"@media print",
+		"0xAF",
+		"viewBox=\"0 0 760 H\"",
+		"图 1",
+		"图 2",
+		"图 3",
+		"表 1",
+		"表 2",
+		"表 3",
+		"表 4",
+		"表 5",
 		"核心结论",
 		"RQ1",
 		"已验证",
@@ -82,6 +118,7 @@ func TestBuiltinRESkills(t *testing.T) {
 		"未证明",
 		"已确认",
 		"请求成功 ≠ 隐蔽 ≠ 被授权",
+		"静态封装分 ≠ 抗逆向难度 ≠ 安全下界",
 		"3.5★",
 		"P0",
 		"Glossary",

@@ -166,6 +166,24 @@ func (m *Manager) RunSwarm(
 	return m.swarm.RunSwarm(ctx, req, provider, emit)
 }
 
+// SteerSwarm injects a live mid-flight operator guidance note into an active
+// (or paused) multi-agent RE swarm session for caseID.
+func (m *Manager) SteerSwarm(caseID, role, message string) bool {
+	if m == nil || m.swarm == nil {
+		return false
+	}
+	return m.swarm.SteerSwarm(caseID, role, message)
+}
+
+// SteerAgent injects a live mid-flight operator guidance note into an active
+// (or paused) single-agent ReAct session for caseID.
+func (m *Manager) SteerAgent(caseID, message string) bool {
+	if m == nil || m.agent == nil {
+		return false
+	}
+	return m.agent.SteerAgent(caseID, message)
+}
+
 // ListSkills returns all built-in (with overrides) and custom RE skills.
 func (m *Manager) ListSkills() []RESkill {
 	if m == nil || m.skills == nil {

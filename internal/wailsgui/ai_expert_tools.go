@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -1098,6 +1100,16 @@ func (a *App) toolExportDeployment(_ context.Context, toolCtx *agentToolContext,
 		return "", fmt.Errorf("write docker-compose.yml: %w", err)
 	}
 
+	files := []string{openAPIPath, dockerfilePath, composePath}
+	var scriptFiles []string
+	wsCaseID := firstNonEmpty(rawCaseID, ctxCaseID)
+	if wsCaseID != "" {
+		if bundled, bundleErr := a.bundleWorkspaceScriptsForDeployment(wsCaseID, deployDir); bundleErr == nil && len(bundled) > 0 {
+			scriptFiles = bundled
+			files = append(files, bundled...)
+		}
+	}
+
 	routes := gwMgr.ListRoutes()
 	signers := gwMgr.ListSigners()
 	routeSummary := make([]map[string]any, 0, len(routes))
@@ -1113,18 +1125,147 @@ func (a *App) toolExportDeployment(_ context.Context, toolCtx *agentToolContext,
 		})
 	}
 
-	return compactJSON(map[string]any{
+	out := map[string]any{
 		"deploy_dir":          deployDir,
 		"subdir":              safeSubdir,
 		"listen_addr":         dockerBundle.ListenAddr,
 		"openapi_path":        openAPIPath,
 		"dockerfile_path":     dockerfilePath,
 		"docker_compose_path": composePath,
-		"files":               []string{openAPIPath, dockerfilePath, composePath},
+		"files":               files,
 		"route_count":         len(routes),
 		"signer_count":        len(signers),
 		"routes":              routeSummary,
-	}), nil
+	}
+	if len(scriptFiles) > 0 {
+		out["scripts_dir"] = filepath.Join(deployDir, "scripts")
+		out["script_files"] = scriptFiles
+	}
+	return compactJSON(out), nil
+}
+
+const (
+	maxDeployBundledScripts    = 50
+	maxDeployBundledTotalBytes = 4 * 1024 * 1024
+)
+
+var allowedDeployScriptExts = map[string]struct{}{
+	".py":   {},
+	".js":   {},
+	".mjs":  {},
+	".sh":   {},
+	".json": {},
+	".yaml": {},
+}
+
+func (a *App) bundleWorkspaceScriptsForDeployment(caseID, deployDir string) ([]string, error) {
+	safeCaseID, err := validateSafeWorkspaceCaseID(caseID)
+	if err != nil {
+		return nil, err
+	}
+	capDir, _ := a.expertCapDirAndJadx()
+	candidateDir := filepath.Clean(filepath.Join(capDir, "workspaces", safeCaseID))
+	fi, statErr := os.Lstat(candidateDir)
+	if statErr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return nil, nil
+	}
+	wsDir, err := a.workspaceDirForCase(caseID)
+	if err != nil {
+		return nil, err
+	}
+	realWSRoot, err := filepath.EvalSymlinks(wsDir)
+	if err != nil {
+		return nil, err
+	}
+
+	scriptsOutDir := filepath.Join(deployDir, "scripts")
+	if err := ensureStrictSubpath(deployDir, scriptsOutDir); err != nil {
+		return nil, err
+	}
+
+	type candidate struct {
+		srcPath string
+		relPath string
+		size    int64
+	}
+	var candidates []candidate
+	var totalBytes int64
+
+	_ = filepath.WalkDir(wsDir, func(path string, d fs.DirEntry, werr error) error {
+		if werr != nil || path == wsDir {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(d.Name()))
+		if _, ok := allowedDeployScriptExts[ext]; !ok {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil || !info.Mode().IsRegular() {
+			return nil
+		}
+		if info.Size() > maxWorkspaceWriteBytes {
+			return nil
+		}
+		resolved, evalErr := filepath.EvalSymlinks(path)
+		if evalErr != nil || ensureStrictSubpath(realWSRoot, resolved) != nil {
+			return nil
+		}
+		rel, relErr := filepath.Rel(wsDir, path)
+		if relErr != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+			return nil
+		}
+		if len(candidates) >= maxDeployBundledScripts || totalBytes+info.Size() > maxDeployBundledTotalBytes {
+			return fs.SkipAll
+		}
+		totalBytes += info.Size()
+		candidates = append(candidates, candidate{
+			srcPath: path,
+			relPath: rel,
+			size:    info.Size(),
+		})
+		return nil
+	})
+
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].relPath < candidates[j].relPath
+	})
+
+	if err := os.MkdirAll(scriptsOutDir, 0o700); err != nil {
+		return nil, err
+	}
+
+	copied := make([]string, 0, len(candidates))
+	for _, item := range candidates {
+		dstPath := filepath.Clean(filepath.Join(scriptsOutDir, item.relPath))
+		if err := ensureStrictSubpath(scriptsOutDir, dstPath); err != nil {
+			continue
+		}
+		raw, truncated, readErr := readBoundedFile(item.srcPath, maxWorkspaceWriteBytes)
+		if readErr != nil || truncated {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+			continue
+		}
+		if err := fsutil.WriteFileAtomic(dstPath, raw, 0o600); err != nil {
+			continue
+		}
+		copied = append(copied, dstPath)
+	}
+	return copied, nil
 }
 
 // ==================== Expert Tool Helpers ====================

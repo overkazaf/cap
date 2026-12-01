@@ -1468,3 +1468,531 @@ func TestAgentSwitchModeApproveHandsFree(t *testing.T) {
 		t.Fatalf("len(Steps) = %d, want 3", len(finished.Steps))
 	}
 }
+
+func TestAgentRollingCompactionBoundedPrompt(t *testing.T) {
+	capDir := t.TempDir()
+	mgr, err := NewManager(capDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.agent.retryBaseDelay = 5 * time.Millisecond
+	mgr.agent.retryMaxDelay = 20 * time.Millisecond
+	mgr.agent.compactionKeepRecent = 2
+	mgr.agent.compactionCharThreshold = 1500
+
+	var (
+		mu             sync.Mutex
+		agentPrompts   []string
+		compactionHits int
+		turn           int
+	)
+
+	baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var sysPrompt, userPrompt string
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				sysPrompt += m.Content
+			} else if m.Role == "user" {
+				userPrompt += m.Content
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(sysPrompt, "working-memory compactor") {
+			mu.Lock()
+			compactionHits++
+			mu.Unlock()
+			content := mustJSON(t, map[string]any{
+				"summary":         "Compacted earlier probe steps; JNI_OnLoad verified at 0x2200.",
+				"confirmed_facts": []string{"JNI_OnLoad at 0x2200"},
+				"artifact_paths":  []string{"/tmp/libsign.so"},
+				"open_questions":  []string{"Finish final summary"},
+			})
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+				"usage":   map[string]any{"prompt_tokens": 20, "completion_tokens": 15},
+			})
+			return
+		}
+
+		mu.Lock()
+		turn++
+		curTurn := turn
+		agentPrompts = append(agentPrompts, userPrompt)
+		mu.Unlock()
+
+		var content string
+		if curTurn <= 5 {
+			content = mustJSON(t, map[string]any{
+				"thought": "Run step tool",
+				"plan":    "Probe chunk",
+				"action":  "tool",
+				"tool":    "probe_chunk",
+				"args":    map[string]any{"n": curTurn},
+			})
+		} else {
+			content = mustJSON(t, map[string]any{
+				"thought": "Done after compaction",
+				"plan":    "Finish",
+				"action":  "finish",
+				"summary": "Completed with rolling compaction.",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+			"usage":   map[string]any{"prompt_tokens": 30, "completion_tokens": 20},
+		})
+	}))
+	attach(mgr.client)
+
+	if _, err := mgr.UpsertProfile(ProviderConfig{
+		ID:       "p-compact",
+		Name:     "Compact",
+		Provider: ProviderOpenAICompat,
+		BaseURL:  baseURL + "/v1",
+		APIKey:   "sk-compact-test-123456",
+		Model:    "gpt-4.1",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	_ = mgr.SetActiveProfile("p-compact")
+
+	var compactedEvents atomic.Int32
+	tools := []AgentToolSpec{{Name: "probe_chunk", Description: "Returns a large diagnostic payload"}}
+	execTool := func(ctx context.Context, call AgentToolCall) (string, error) {
+		return "CHUNK-" + strings.Repeat("X", 900), nil
+	}
+
+	sess, err := mgr.RunAgent(context.Background(), AgentRunRequest{
+		CaseID:   "case-agent-compact",
+		Goal:     "Verify rolling compaction keeps prompt bounded",
+		Mode:     AgentModeAuto,
+		MaxSteps: 10,
+	}, tools, execTool, func(ev AgentEvent) {
+		if ev.Phase == AgentEventCompacted {
+			compactedEvents.Add(1)
+		}
+	})
+	if err != nil {
+		t.Fatalf("RunAgent: %v", err)
+	}
+	if sess.Status != AgentStatusCompleted {
+		t.Fatalf("Status = %q, want completed", sess.Status)
+	}
+	if sess.CompactionCount < 1 || sess.WorkingMemory == nil || sess.WorkingMemory.CompactedUpToStep < 1 {
+		t.Fatalf("expected compaction to fire and persist WorkingMemory, got count=%d wm=%+v", sess.CompactionCount, sess.WorkingMemory)
+	}
+	if compactedEvents.Load() < 1 {
+		t.Fatalf("expected at least 1 AgentEventCompacted event, got %d", compactedEvents.Load())
+	}
+
+	mu.Lock()
+	lastPrompt := agentPrompts[len(agentPrompts)-1]
+	hits := compactionHits
+	mu.Unlock()
+	if hits < 1 {
+		t.Fatalf("expected LLM compaction call, got %d", hits)
+	}
+	if !strings.Contains(lastPrompt, "Working Memory") || !strings.Contains(lastPrompt, "JNI_OnLoad verified at 0x2200") {
+		t.Fatalf("expected final prompt to inject WorkingMemory, got:\n%s", lastPrompt)
+	}
+	if strings.Contains(lastPrompt, "- Step #1 [") {
+		t.Fatalf("expected compacted Step #1 to be omitted from verbatim Recent Steps, got:\n%s", lastPrompt)
+	}
+
+	// Reload from disk to confirm WorkingMemory and CompactionCount persisted.
+	reloaded, err := mgr.GetAgentSession("case-agent-compact")
+	if err != nil {
+		t.Fatalf("GetAgentSession: %v", err)
+	}
+	if reloaded.CompactionCount != sess.CompactionCount || reloaded.WorkingMemory == nil || reloaded.WorkingMemory.CompactedUpToStep != sess.WorkingMemory.CompactedUpToStep {
+		t.Fatalf("reloaded WorkingMemory mismatch: got count=%d wm=%+v", reloaded.CompactionCount, reloaded.WorkingMemory)
+	}
+}
+
+func TestAgentTransientRetryRecovery(t *testing.T) {
+	capDir := t.TempDir()
+	mgr, err := NewManager(capDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.agent.retryBaseDelay = 5 * time.Millisecond
+	mgr.agent.retryMaxDelay = 20 * time.Millisecond
+
+	var calls atomic.Int32
+	baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			w.Header().Set("Retry-After", "0")
+			http.Error(w, "rate limited", http.StatusTooManyRequests)
+			return
+		}
+		if n == 2 {
+			http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		content := mustJSON(t, map[string]any{
+			"thought": "Recovered cleanly",
+			"plan":    "Finish",
+			"action":  "finish",
+			"summary": "Recovered after 429 and 503.",
+		})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+			"usage":   map[string]any{"prompt_tokens": 12, "completion_tokens": 10},
+		})
+	}))
+	attach(mgr.client)
+
+	if _, err := mgr.UpsertProfile(ProviderConfig{
+		ID:       "p-retry",
+		Name:     "Retry",
+		Provider: ProviderOpenAICompat,
+		BaseURL:  baseURL + "/v1",
+		APIKey:   "sk-retry-test-123456",
+		Model:    "gpt-4.1",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	_ = mgr.SetActiveProfile("p-retry")
+
+	var retryEvents atomic.Int32
+	sess, err := mgr.RunAgent(context.Background(), AgentRunRequest{
+		CaseID:   "case-agent-retry",
+		Goal:     "Survive transient 429 and 503",
+		Mode:     AgentModeAuto,
+		MaxSteps: 4,
+	}, []AgentToolSpec{{Name: "noop", Description: "noop"}}, nil, func(ev AgentEvent) {
+		if ev.Phase == AgentEventRetrying {
+			retryEvents.Add(1)
+		}
+	})
+	if err != nil {
+		t.Fatalf("RunAgent failed on transient errors: %v", err)
+	}
+	if sess.Status != AgentStatusCompleted || sess.FinalSummary != "Recovered after 429 and 503." {
+		t.Fatalf("unexpected session after retry recovery: %+v", sess)
+	}
+	if sess.RetryCount != 2 || retryEvents.Load() != 2 {
+		t.Fatalf("expected 2 retries and 2 retrying events, got retryCount=%d events=%d", sess.RetryCount, retryEvents.Load())
+	}
+}
+
+func TestAgentJSONSelfHealingRepairTurn(t *testing.T) {
+	capDir := t.TempDir()
+	mgr, err := NewManager(capDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.agent.retryBaseDelay = 5 * time.Millisecond
+
+	var calls atomic.Int32
+	var sawRepairPrompt atomic.Bool
+	baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, m := range body.Messages {
+			if m.Role == "user" && strings.Contains(m.Content, "not a valid JSON decision object") {
+				sawRepairPrompt.Store(true)
+			}
+		}
+
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		switch n {
+		case 1:
+			// Truncated JSON — must trigger repair turn, NOT silent finish!
+			content = `{"thought": "calling tool", "action": "tool", "tool": "inspect_sym", "args": {"name": "JNI_`
+		case 2:
+			// Repaired valid JSON tool call
+			content = mustJSON(t, map[string]any{
+				"thought": "Repaired tool decision",
+				"plan":    "Inspect JNI_OnLoad",
+				"action":  "tool",
+				"tool":    "inspect_sym",
+				"args":    map[string]any{"name": "JNI_OnLoad"},
+			})
+		default:
+			content = mustJSON(t, map[string]any{
+				"thought": "Tool output verified",
+				"plan":    "Finish",
+				"action":  "finish",
+				"summary": "Repaired JSON executed inspect_sym successfully.",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 8},
+		})
+	}))
+	attach(mgr.client)
+
+	if _, err := mgr.UpsertProfile(ProviderConfig{
+		ID:       "p-repair",
+		Name:     "Repair",
+		Provider: ProviderOpenAICompat,
+		BaseURL:  baseURL + "/v1",
+		APIKey:   "sk-repair-test-123456",
+		Model:    "gpt-4.1",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	_ = mgr.SetActiveProfile("p-repair")
+
+	var toolExecuted atomic.Bool
+	tools := []AgentToolSpec{{Name: "inspect_sym", Description: "Inspect symbol"}}
+	execTool := func(ctx context.Context, call AgentToolCall) (string, error) {
+		toolExecuted.Store(true)
+		return "JNI_OnLoad @ 0x1040", nil
+	}
+
+	sess, err := mgr.RunAgent(context.Background(), AgentRunRequest{
+		CaseID:   "case-agent-repair",
+		Goal:     "Self-heal truncated JSON",
+		Mode:     AgentModeAuto,
+		MaxSteps: 5,
+	}, tools, execTool, nil)
+	if err != nil {
+		t.Fatalf("RunAgent: %v", err)
+	}
+	if !sawRepairPrompt.Load() {
+		t.Fatal("expected JSON repair prompt to be sent on truncated output")
+	}
+	if !toolExecuted.Load() {
+		t.Fatal("expected repaired tool call to execute instead of silent finish")
+	}
+	if sess.Status != AgentStatusCompleted || sess.FinalSummary != "Repaired JSON executed inspect_sym successfully." {
+		t.Fatalf("unexpected session after JSON repair: %+v", sess)
+	}
+}
+
+func TestAgentToolLoopGuardPivotInjection(t *testing.T) {
+	capDir := t.TempDir()
+	mgr, err := NewManager(capDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	var calls atomic.Int32
+	var sawLoopGuardHint atomic.Bool
+	baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, m := range body.Messages {
+			if m.Role == "user" && strings.Contains(m.Content, "LoopGuard triggered") {
+				sawLoopGuardHint.Store(true)
+			}
+		}
+
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		if n <= 2 {
+			// Repeat identical failing tool call twice -> triggers ToolLoopGuard!
+			content = mustJSON(t, map[string]any{
+				"thought": "Try flaky tool",
+				"plan":    "Call flaky_tool",
+				"action":  "tool",
+				"tool":    "flaky_tool",
+				"args":    map[string]any{"target": "bad"},
+			})
+		} else {
+			content = mustJSON(t, map[string]any{
+				"thought": "Pivoting after LoopGuard warning",
+				"plan":    "Finish with pivot summary",
+				"action":  "finish",
+				"summary": "Pivoted cleanly after LoopGuard.",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+		})
+	}))
+	attach(mgr.client)
+
+	if _, err := mgr.UpsertProfile(ProviderConfig{
+		ID:       "p-loop",
+		Name:     "Loop",
+		Provider: ProviderOpenAICompat,
+		BaseURL:  baseURL + "/v1",
+		APIKey:   "sk-loop-test-123456",
+		Model:    "gpt-4.1",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	_ = mgr.SetActiveProfile("p-loop")
+
+	tools := []AgentToolSpec{{Name: "flaky_tool", Description: "Always fails"}}
+	execTool := func(ctx context.Context, call AgentToolCall) (string, error) {
+		return "", errors.New("connection refused")
+	}
+
+	sess, err := mgr.RunAgent(context.Background(), AgentRunRequest{
+		CaseID:   "case-agent-loopguard",
+		Goal:     "Trigger LoopGuard and pivot",
+		Mode:     AgentModeAuto,
+		MaxSteps: 5,
+	}, tools, execTool, nil)
+	if err != nil {
+		t.Fatalf("RunAgent: %v", err)
+	}
+	if !sawLoopGuardHint.Load() {
+		t.Fatal("expected LoopGuard pivot hint to be injected into Turn 3 prompt")
+	}
+	if sess.Status != AgentStatusCompleted {
+		t.Fatalf("Status = %q, want completed", sess.Status)
+	}
+}
+
+func TestAgentLiveSteeringAndPausedSteering(t *testing.T) {
+	capDir := t.TempDir()
+	mgr, err := NewManager(capDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	inTool := make(chan struct{})
+	releaseTool := make(chan struct{})
+	var calls atomic.Int32
+	var sawLiveSteering atomic.Bool
+
+	baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		for _, m := range body.Messages {
+			if m.Role == "user" && strings.Contains(m.Content, "Focus on AES-CBC IV at 0x9900") {
+				sawLiveSteering.Store(true)
+			}
+		}
+
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		if n == 1 {
+			content = mustJSON(t, map[string]any{
+				"thought": "Start first tool",
+				"plan":    "Run wait_tool",
+				"action":  "tool",
+				"tool":    "wait_tool",
+			})
+		} else {
+			content = mustJSON(t, map[string]any{
+				"thought": "Followed operator steering",
+				"plan":    "Finish",
+				"action":  "finish",
+				"summary": "Verified AES-CBC IV at 0x9900 per live steering.",
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+		})
+	}))
+	attach(mgr.client)
+
+	if _, err := mgr.UpsertProfile(ProviderConfig{
+		ID:       "p-steer",
+		Name:     "Steer",
+		Provider: ProviderOpenAICompat,
+		BaseURL:  baseURL + "/v1",
+		APIKey:   "sk-steer-test-123456",
+		Model:    "gpt-4.1",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	_ = mgr.SetActiveProfile("p-steer")
+
+	tools := []AgentToolSpec{{Name: "wait_tool", Description: "Waits for steering"}}
+	execTool := func(ctx context.Context, call AgentToolCall) (string, error) {
+		close(inTool)
+		<-releaseTool
+		return "done", nil
+	}
+
+	var steerEventCount atomic.Int32
+	doneCh := make(chan *AgentSession, 1)
+	go func() {
+		s, runErr := mgr.RunAgent(context.Background(), AgentRunRequest{
+			CaseID:   "case-agent-steer",
+			Goal:     "Find crypto key",
+			Mode:     AgentModeAuto,
+			MaxSteps: 5,
+		}, tools, execTool, func(ev AgentEvent) {
+			if ev.Phase == AgentEventSteeringInjected {
+				steerEventCount.Add(1)
+			}
+		})
+		if runErr != nil {
+			t.Errorf("RunAgent error: %v", runErr)
+		}
+		doneCh <- s
+	}()
+
+	select {
+	case <-inTool:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for tool execution")
+	}
+
+	if !mgr.SteerAgent("case-agent-steer", "Focus on AES-CBC IV at 0x9900") {
+		t.Fatal("expected SteerAgent to return true for active run")
+	}
+	close(releaseTool)
+
+	var sess *AgentSession
+	select {
+	case sess = <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for steered agent to finish")
+	}
+
+	if !sawLiveSteering.Load() {
+		t.Fatal("expected live steering guidance to be injected into next LLM turn")
+	}
+	if steerEventCount.Load() < 1 {
+		t.Fatal("expected AgentEventSteeringInjected event")
+	}
+	if len(sess.SteeringHistory) != 1 || !sess.SteeringHistory[0].Applied {
+		t.Fatalf("expected SteeringHistory[0].Applied=true, got %+v", sess.SteeringHistory)
+	}
+
+	// Also verify paused/idle persisted session steering appends cleanly for next resume.
+	if !mgr.SteerAgent("case-agent-steer", "Queued note for next resume") {
+		t.Fatal("expected SteerAgent to persist note on completed/idle session")
+	}
+	reloaded, err := mgr.GetAgentSession("case-agent-steer")
+	if err != nil {
+		t.Fatalf("GetAgentSession: %v", err)
+	}
+	if len(reloaded.SteeringHistory) != 2 || reloaded.SteeringHistory[1].Applied {
+		t.Fatalf("expected 2nd steering note unapplied on disk, got %+v", reloaded.SteeringHistory)
+	}
+}

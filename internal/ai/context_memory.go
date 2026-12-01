@@ -39,6 +39,29 @@ var (
 	artifactPathRe = regexp.MustCompile(`(?i)(?:^|[\s"'` + "`" + `(\[:,=])((?:/[a-z0-9._@+-]+){2,}|(?:[a-z]:\\[^\s"'` + "`" + `)\],;]+)|(?:[a-z0-9._-]+/)+[a-z0-9._-]+\.(?:apk|so|dex|jar|smali|java|kt|py|js|ts|go|c|cc|cpp|h|hpp|sh|json|yaml|yml|xml|txt|log|bin|elf|pcap|zip|tar|gz|md|cfg|ini|conf))`)
 )
 
+// SwarmSteeringNote represents a live mid-flight operator guidance note
+// injected into an active or paused single-agent or multi-agent swarm session.
+type SwarmSteeringNote struct {
+	ID        string `json:"id"`
+	Role      string `json:"role,omitempty"`
+	Message   string `json:"message"`
+	Round     int    `json:"round,omitempty"`
+	Applied   bool   `json:"applied"`
+	Timestamp string `json:"timestamp"`
+}
+
+// SteeringNote is an alias of SwarmSteeringNote for single-agent clarity.
+type SteeringNote = SwarmSteeringNote
+
+func cloneSteeringNotes(in []SwarmSteeringNote) []SwarmSteeringNote {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]SwarmSteeringNote, len(in))
+	copy(out, in)
+	return out
+}
+
 // WorkingMemory holds a compact, structured summary of older agent steps so
 // long-running sessions maintain continuity without unbounded prompt growth.
 type WorkingMemory struct {

@@ -1500,6 +1500,8 @@ func newAISwarmCmd() *cobra.Command {
 		profileID     string
 		concurrency   int
 		maxSteps      int
+		infinite      bool
+		maxRounds     int
 		apkPath       string
 		packageName   string
 		deviceSerial  string
@@ -1586,6 +1588,32 @@ func newAISwarmCmd() *cobra.Command {
 			var emit func(ai.SwarmEvent)
 			if !jsonOut {
 				emit = func(ev ai.SwarmEvent) {
+					switch ev.Phase {
+					case ai.SwarmEventRoundStarted:
+						fmt.Fprintf(errOut, "[swarm:round #%d] %s\n", max(1, ev.Round), ev.Message)
+						return
+					case ai.SwarmEventCompacted:
+						roleTag := ev.Role
+						if roleTag == "" {
+							roleTag = "session"
+						}
+						fmt.Fprintf(errOut, "[swarm:compacted %s #%d] %s\n", roleTag, ev.CompactionCount, ev.Message)
+						return
+					case ai.SwarmEventRetrying:
+						roleTag := ev.Role
+						if roleTag == "" {
+							roleTag = "swarm"
+						}
+						fmt.Fprintf(errOut, "[swarm:retrying %s attempt=%d] %s\n", roleTag, ev.Attempt, ev.Message)
+						return
+					case ai.SwarmEventMilestoneUpdated:
+						if ev.Milestone != "" && ev.MilestoneStatus != "" {
+							fmt.Fprintf(errOut, "[swarm:milestone %s=%s] %s\n", ev.Milestone, ev.MilestoneStatus, ev.Message)
+						} else if ev.Message != "" {
+							fmt.Fprintf(errOut, "[swarm:milestone] %s\n", ev.Message)
+						}
+						return
+					}
 					if ev.Message == "" && ev.Role == "" {
 						return
 					}
@@ -1613,6 +1641,8 @@ func newAISwarmCmd() *cobra.Command {
 				ExecutionMode:      execMode,
 				MaxConcurrency:     concurrency,
 				MaxStepsPerAgent:   maxSteps,
+				InfiniteMode:       infinite,
+				MaxRounds:          maxRounds,
 				Roles:              roles,
 				RoleModels:         roleModels,
 				SynthesisProfileID: cleanProfile,
@@ -1717,6 +1747,8 @@ func newAISwarmCmd() *cobra.Command {
 	cmd.Flags().StringVar(&profileID, "profile", "", "default AI profile ID for all unmapped roles and lead synthesis")
 	cmd.Flags().IntVar(&concurrency, "concurrency", 4, "max concurrent specialist lanes (1..6)")
 	cmd.Flags().IntVar(&maxSteps, "steps", 12, "max steps per specialist agent (-1 for unlimited)")
+	cmd.Flags().BoolVar(&infinite, "infinite", false, "enable multi-round infinite-session mode with auto-compaction and supervisor convergence")
+	cmd.Flags().IntVar(&maxRounds, "max-rounds", 0, "maximum convergence rounds in infinite mode (-1 for unlimited, 0 for auto)")
 	cmd.Flags().StringVar(&apkPath, "apk", "", "optional target APK file path")
 	cmd.Flags().StringVar(&packageName, "package", "", "optional target Android package name")
 	cmd.Flags().StringVar(&deviceSerial, "device", "", "optional target ADB device serial")

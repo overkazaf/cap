@@ -1058,3 +1058,514 @@ func TestSwarmSynthesisFallbackAndSecretRedaction(t *testing.T) {
 		t.Fatal("persisted swarm session is not valid JSON")
 	}
 }
+
+func TestSwarmRollingCompactionAndTransientRetryRecovery(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		laneTurns      int
+		retryInjected  bool
+		compactionHits int
+		lanePrompts    []string
+	)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sysPrompt, userPrompt, err := decodeOpenAIRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(sysPrompt, "working-memory compactor") {
+			mu.Lock()
+			compactionHits++
+			mu.Unlock()
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"summary":         "Compacted static lane findings; libcore.so JNI mapped.",
+				"confirmed_facts": []string{"Java_com_app_Sign_run @ 0x3300"},
+				"artifact_paths":  []string{"/tmp/libcore.so"},
+			}), "", 18, 12)
+			return
+		}
+		role := detectSwarmPromptRole(sysPrompt)
+		if role == "synthesis" {
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"executive_summary": "Static lane survived 503 retry and rolling compaction.",
+				"phase_progress":    map[string]string{"static": "confirmed"},
+				"overall_verdict":   "confirmed",
+			}), "", 30, 20)
+			return
+		}
+
+		mu.Lock()
+		if !retryInjected {
+			retryInjected = true
+			mu.Unlock()
+			http.Error(w, "service temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		laneTurns++
+		cur := laneTurns
+		lanePrompts = append(lanePrompts, userPrompt)
+		mu.Unlock()
+
+		if cur <= 5 {
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought": "Inspect static chunk",
+				"plan":    fmt.Sprintf("Inspect chunk #%d", cur),
+				"action":  "tool",
+				"tool":    "jadx_search_source",
+				"args":    map[string]any{"query": fmt.Sprintf("chunk_%d", cur)},
+			}), "", 25, 15)
+			return
+		}
+		writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+			"thought":      "All chunks mapped",
+			"plan":         "Finish static lane",
+			"action":       "finish",
+			"summary":      "Static lane mapped libcore.so cleanly.",
+			"key_findings": []string{"Java_com_app_Sign_run @ 0x3300"},
+			"verdict":      "confirmed",
+			"confidence":   0.95,
+		}), "", 25, 15)
+	})
+
+	runner, store, _, baseURL, _ := setupSwarmTestEnv(t, handler)
+	runner.retryBaseDelay = 5 * time.Millisecond
+	runner.retryMaxDelay = 20 * time.Millisecond
+	runner.compactionKeepRecent = 2
+	runner.compactionCharThreshold = 1500
+	addSwarmTestProfile(t, store, "p-swarm-res", "Resilient", baseURL, "gpt-4.1", "sk-swarm-res-123456", true)
+
+	provider := func(role string) ([]AgentToolSpec, AgentToolHandler) {
+		return []AgentToolSpec{{Name: "jadx_search_source", Description: "Search decompiled source"}},
+			func(ctx context.Context, call AgentToolCall) (string, error) {
+				return "MATCH-" + strings.Repeat("A", 900), nil
+			}
+	}
+
+	var retryingEvents, compactedEvents, milestoneEvents atomic.Int32
+	sess, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:           "case-swarm-compact-retry",
+		Goal:             "Verify swarm lane retry + rolling compaction",
+		Roles:            []string{SwarmRoleStatic},
+		MaxStepsPerAgent: 10,
+	}, provider, func(ev SwarmEvent) {
+		switch ev.Phase {
+		case SwarmEventRetrying:
+			retryingEvents.Add(1)
+		case SwarmEventCompacted:
+			compactedEvents.Add(1)
+		case SwarmEventMilestoneUpdated:
+			milestoneEvents.Add(1)
+		}
+	})
+	if err != nil {
+		t.Fatalf("RunSwarm failed: %v", err)
+	}
+	if sess.Status != SwarmStatusCompleted {
+		t.Fatalf("Status = %q, want completed", sess.Status)
+	}
+	if sess.Lanes[0].RetryCount < 1 || retryingEvents.Load() < 1 {
+		t.Fatalf("expected transient retry recovery, got lane.RetryCount=%d events=%d", sess.Lanes[0].RetryCount, retryingEvents.Load())
+	}
+	if sess.CompactionCount < 1 || sess.Lanes[0].CompactionCount < 1 || sess.WorkingMemory == nil || compactedEvents.Load() < 1 {
+		t.Fatalf("expected rolling compaction in swarm lane, got sess.Compactions=%d lane.Compactions=%d events=%d",
+			sess.CompactionCount, sess.Lanes[0].CompactionCount, compactedEvents.Load())
+	}
+	if sess.Milestones[SwarmMilestoneStaticMapped] != MilestoneStatusVerified || milestoneEvents.Load() < 1 {
+		t.Fatalf("expected static_mapped milestone verified, got %+v (events=%d)", sess.Milestones, milestoneEvents.Load())
+	}
+
+	mu.Lock()
+	lastPrompt := lanePrompts[len(lanePrompts)-1]
+	hits := compactionHits
+	mu.Unlock()
+	if hits < 1 {
+		t.Fatalf("expected LLM compaction call, got %d", hits)
+	}
+	if !strings.Contains(lastPrompt, "Working Memory") || strings.Contains(lastPrompt, "- Step #1 [") {
+		t.Fatalf("expected bounded prompt with Working Memory and Step #1 omitted, got:\n%s", lastPrompt)
+	}
+}
+
+func TestSwarmJSONSelfHealingAndLoopGuard(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		algoCalls      int
+		sawRepair      bool
+		sawLoopGuard   bool
+		toolExecutions int
+	)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sysPrompt, userPrompt, err := decodeOpenAIRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		role := detectSwarmPromptRole(sysPrompt)
+		if role == "synthesis" {
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"executive_summary": "Algo lane repaired broken JSON and pivoted after LoopGuard.",
+				"overall_verdict":   "confirmed",
+			}), "", 20, 15)
+			return
+		}
+
+		mu.Lock()
+		if strings.Contains(userPrompt, "not a valid JSON decision object") {
+			sawRepair = true
+		}
+		if strings.Contains(userPrompt, "LoopGuard triggered") {
+			sawLoopGuard = true
+		}
+		algoCalls++
+		cur := algoCalls
+		mu.Unlock()
+
+		switch cur {
+		case 1:
+			// Broken truncated JSON -> must trigger repair turn!
+			writeOpenAIMockResp(w, `{"thought": "running script", "action": "tool", "tool": "workspace_run", "args": {"path": "broken`, "", 10, 5)
+		case 2:
+			// Repaired call #1 (will fail)
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought": "Repaired call",
+				"plan":    "Run broken.py",
+				"action":  "tool",
+				"tool":    "workspace_run",
+				"args":    map[string]any{"path": "broken.py"},
+			}), "", 15, 10)
+		case 3:
+			// Identical failing call #2 -> triggers LoopGuard!
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought": "Retry same call",
+				"plan":    "Run broken.py again",
+				"action":  "tool",
+				"tool":    "workspace_run",
+				"args":    map[string]any{"path": "broken.py"},
+			}), "", 15, 10)
+		default:
+			// Pivot and finish cleanly
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Pivoted after LoopGuard warning",
+				"plan":         "Finish with verified crypto formula",
+				"action":       "finish",
+				"summary":      "Repaired JSON and pivoted cleanly.",
+				"key_findings": []string{"HMAC-SHA256 verified"},
+				"verdict":      "confirmed",
+				"confidence":   0.92,
+			}), "", 20, 15)
+		}
+	})
+
+	runner, store, _, baseURL, _ := setupSwarmTestEnv(t, handler)
+	runner.retryBaseDelay = 5 * time.Millisecond
+	addSwarmTestProfile(t, store, "p-swarm-heal", "Heal", baseURL, "gpt-4.1", "sk-swarm-heal-123456", true)
+
+	provider := func(role string) ([]AgentToolSpec, AgentToolHandler) {
+		return []AgentToolSpec{{Name: "workspace_run", Description: "Run workspace script"}},
+			func(ctx context.Context, call AgentToolCall) (string, error) {
+				mu.Lock()
+				toolExecutions++
+				mu.Unlock()
+				return "", fmt.Errorf("syntax error in broken.py")
+			}
+	}
+
+	sess, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:           "case-swarm-heal-loop",
+		Goal:             "Test JSON self-healing and LoopGuard in swarm",
+		Roles:            []string{SwarmRoleAlgo},
+		MaxStepsPerAgent: 6,
+	}, provider, nil)
+	if err != nil {
+		t.Fatalf("RunSwarm failed: %v", err)
+	}
+	if sess.Status != SwarmStatusCompleted {
+		t.Fatalf("Status = %q, want completed", sess.Status)
+	}
+	mu.Lock()
+	repaired, guarded, execs := sawRepair, sawLoopGuard, toolExecutions
+	mu.Unlock()
+	if !repaired {
+		t.Fatal("expected swarm lane to issue JSON repair turn on truncated output")
+	}
+	if execs != 2 {
+		t.Fatalf("expected 2 tool executions after repair, got %d", execs)
+	}
+	if !guarded {
+		t.Fatal("expected ToolLoopGuard pivot hint in swarm lane prompt after repeated failing call")
+	}
+}
+
+func TestSwarmInfiniteModeMultiRoundSupervisorConvergence(t *testing.T) {
+	var (
+		mu               sync.Mutex
+		algoTurns        int
+		staticTurns      int
+		sawRound2Prompt  bool
+		roundsSeen       []int
+		sawGapMilestone  bool
+		sawVerifiedPar   bool
+	)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sysPrompt, userPrompt, err := decodeOpenAIRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		role := detectSwarmPromptRole(sysPrompt)
+		switch role {
+		case SwarmRoleStatic:
+			mu.Lock()
+			staticTurns++
+			mu.Unlock()
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Static analysis complete",
+				"plan":         "Publish symbol",
+				"action":       "finish",
+				"summary":      "Mapped libsign.so!0x4100.",
+				"key_findings": []string{"JNI_OnLoad @ 0x4100"},
+				"verdict":      "confirmed",
+				"confidence":   0.95,
+				"blackboard": []map[string]any{
+					{"kind": "symbol", "title": "sign_fn", "value": "libsign.so!0x4100"},
+				},
+			}), "", 20, 15)
+
+		case SwarmRoleAlgo:
+			mu.Lock()
+			algoTurns++
+			cur := algoTurns
+			if strings.Contains(userPrompt, "Supervisor Convergence Directive (Round #2)") {
+				sawRound2Prompt = true
+			}
+			mu.Unlock()
+
+			switch cur {
+			case 1:
+				// Round 1: finishes with conditional verdict and NO parity_verified -> triggers Round 2!
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought":      "Drafted candidate signer, parity not yet verified",
+					"plan":         "Finish round 1 draft",
+					"action":       "finish",
+					"summary":      "Drafted HMAC candidate; parity still pending.",
+					"key_findings": []string{"Candidate HMAC-SHA256 draft"},
+					"verdict":      "conditional",
+					"confidence":   0.6,
+				}), "", 20, 15)
+			case 2:
+				// Round 2: runs verify_parity tool -> returns matched=true!
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought": "Verify byte-for-byte parity per Round 2 supervisor directive",
+					"plan":    "Run verify_parity",
+					"action":  "tool",
+					"tool":    "verify_parity",
+					"args":    map[string]any{"expected_sig": "deadbeef", "candidate_sig": "deadbeef"},
+				}), "", 20, 15)
+			default:
+				// Round 2 finish: confirmed + parity blackboard entry -> converges!
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought":      "Parity matched 100%",
+					"plan":         "Finish confirmed",
+					"action":       "finish",
+					"summary":      "Byte-for-byte parity verified in Round 2.",
+					"key_findings": []string{"verify_parity matched deadbeef"},
+					"verdict":      "confirmed",
+					"confidence":   0.99,
+					"blackboard": []map[string]any{
+						{"kind": "parity", "title": "X-Sign parity", "value": "exact match deadbeef"},
+					},
+				}), "", 20, 15)
+			}
+
+		default: // synthesis
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"executive_summary": "Converged in Round 2 with verified parity.",
+				"phase_progress":    map[string]string{"static": "verified", "algo": "parity verified"},
+				"recovered_algo":    "HMAC-SHA256",
+				"overall_verdict":   "confirmed",
+			}), "", 25, 18)
+		}
+	})
+
+	runner, store, _, baseURL, _ := setupSwarmTestEnv(t, handler)
+	addSwarmTestProfile(t, store, "p-inf", "Infinite", baseURL, "gpt-4.1", "sk-inf-test-123456", true)
+
+	provider := func(role string) ([]AgentToolSpec, AgentToolHandler) {
+		return []AgentToolSpec{{Name: "verify_parity", Description: "Compare signatures"}},
+			func(ctx context.Context, call AgentToolCall) (string, error) {
+				return `{"matched":true,"expected_value":"deadbeef","actual_value":"deadbeef"}`, nil
+			}
+	}
+
+	sess, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:           "case-swarm-infinite",
+		Goal:             "Converge static + algo parity across rounds",
+		ExecutionMode:    SwarmExecStaged,
+		Roles:            []string{SwarmRoleStatic, SwarmRoleAlgo},
+		MaxStepsPerAgent: 4,
+		InfiniteMode:     true,
+		MaxRounds:        4,
+	}, provider, func(ev SwarmEvent) {
+		mu.Lock()
+		defer mu.Unlock()
+		if ev.Phase == SwarmEventRoundStarted {
+			roundsSeen = append(roundsSeen, ev.Round)
+		}
+		if ev.Phase == SwarmEventMilestoneUpdated && ev.Milestone == SwarmMilestoneParityVerified {
+			if ev.MilestoneStatus == MilestoneStatusGap {
+				sawGapMilestone = true
+			}
+			if ev.MilestoneStatus == MilestoneStatusVerified {
+				sawVerifiedPar = true
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("RunSwarm(infinite) failed: %v", err)
+	}
+	if sess.Status != SwarmStatusCompleted {
+		t.Fatalf("Status = %q, want completed", sess.Status)
+	}
+	if sess.CurrentRound != 2 {
+		t.Fatalf("CurrentRound = %d, want 2 (converged on round 2)", sess.CurrentRound)
+	}
+	if sess.Milestones[SwarmMilestoneStaticMapped] != MilestoneStatusVerified ||
+		sess.Milestones[SwarmMilestoneAlgoReproduced] != MilestoneStatusVerified ||
+		sess.Milestones[SwarmMilestoneParityVerified] != MilestoneStatusVerified {
+		t.Fatalf("expected static/algo/parity milestones verified, got %+v", sess.Milestones)
+	}
+
+	mu.Lock()
+	stTurns, alTurns, r2Prompt, rSeen, gapSeen, verSeen := staticTurns, algoTurns, sawRound2Prompt, roundsSeen, sawGapMilestone, sawVerifiedPar
+	mu.Unlock()
+	if stTurns != 1 {
+		t.Errorf("expected already-confirmed static-analyst not to be re-run in Round 2 (got %d turns)", stTurns)
+	}
+	if alTurns < 3 || !r2Prompt {
+		t.Errorf("expected algo-restorer to receive Round 2 supervisor directive (turns=%d r2Prompt=%v)", alTurns, r2Prompt)
+	}
+	if len(rSeen) < 2 || rSeen[0] != 1 || rSeen[1] != 2 {
+		t.Errorf("expected round_started events for rounds [1, 2], got %v", rSeen)
+	}
+	if !gapSeen || !verSeen {
+		t.Errorf("expected parity_verified milestone to transition gap -> verified (gap=%v verified=%v)", gapSeen, verSeen)
+	}
+}
+
+func TestSwarmLiveMidFlightSteering(t *testing.T) {
+	inTool := make(chan struct{})
+	releaseTool := make(chan struct{})
+	var (
+		mu             sync.Mutex
+		calls          int
+		sawSteerPrompt bool
+	)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sysPrompt, userPrompt, err := decodeOpenAIRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		role := detectSwarmPromptRole(sysPrompt)
+		if role == "synthesis" {
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"executive_summary": "Swarm followed live mid-flight steering.",
+				"overall_verdict":   "confirmed",
+			}), "", 15, 10)
+			return
+		}
+
+		mu.Lock()
+		if strings.Contains(userPrompt, "Skip libfoo.so and inspect libsign_v2.so instead") {
+			sawSteerPrompt = true
+		}
+		calls++
+		cur := calls
+		mu.Unlock()
+
+		if cur == 1 {
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought": "Run initial tool",
+				"plan":    "Run hold_tool",
+				"action":  "tool",
+				"tool":    "hold_tool",
+			}), "", 15, 10)
+			return
+		}
+		writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+			"thought":      "Pivoted to libsign_v2.so per live steering",
+			"plan":         "Finish",
+			"action":       "finish",
+			"summary":      "Analyzed libsign_v2.so per operator steering.",
+			"key_findings": []string{"libsign_v2.so sign_v2 @ 0x5500"},
+			"verdict":      "confirmed",
+			"confidence":   0.94,
+		}), "", 15, 10)
+	})
+
+	runner, store, _, baseURL, _ := setupSwarmTestEnv(t, handler)
+	addSwarmTestProfile(t, store, "p-swm-steer", "Steer", baseURL, "gpt-4.1", "sk-swm-steer-123456", true)
+
+	provider := func(role string) ([]AgentToolSpec, AgentToolHandler) {
+		return []AgentToolSpec{{Name: "hold_tool", Description: "Blocks until steering injected"}},
+			func(ctx context.Context, call AgentToolCall) (string, error) {
+				close(inTool)
+				<-releaseTool
+				return "ok", nil
+			}
+	}
+
+	var steerEvents atomic.Int32
+	doneCh := make(chan *SwarmSession, 1)
+	go func() {
+		s, runErr := runner.RunSwarm(context.Background(), SwarmRunRequest{
+			CaseID:           "case-swarm-steer",
+			Goal:             "Inspect native signing library",
+			Roles:            []string{SwarmRoleStatic},
+			MaxStepsPerAgent: 4,
+		}, provider, func(ev SwarmEvent) {
+			if ev.Phase == SwarmEventSteeringInjected {
+				steerEvents.Add(1)
+			}
+		})
+		if runErr != nil {
+			t.Errorf("RunSwarm error: %v", runErr)
+		}
+		doneCh <- s
+	}()
+
+	select {
+	case <-inTool:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for swarm lane tool")
+	}
+
+	if !runner.SteerSwarm("case-swarm-steer", SwarmRoleStatic, "Skip libfoo.so and inspect libsign_v2.so instead") {
+		t.Fatal("expected SteerSwarm to return true for active run")
+	}
+	close(releaseTool)
+
+	var sess *SwarmSession
+	select {
+	case sess = <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for steered swarm")
+	}
+
+	mu.Lock()
+	steered := sawSteerPrompt
+	mu.Unlock()
+	if !steered {
+		t.Fatal("expected live steering guidance to be consumed on the next swarm lane turn")
+	}
+	if steerEvents.Load() < 1 {
+		t.Fatal("expected SwarmEventSteeringInjected event")
+	}
+	if len(sess.SteeringHistory) != 1 || !sess.SteeringHistory[0].Applied {
+		t.Fatalf("expected SteeringHistory[0].Applied=true, got %+v", sess.SteeringHistory)
+	}
+}

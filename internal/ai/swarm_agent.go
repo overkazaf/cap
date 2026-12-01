@@ -42,32 +42,57 @@ const (
 	SwarmLaneStatusCancelled = "cancelled"
 
 	// Live event phases emitted during RunSwarm.
-	SwarmEventStarted         = "started"
-	SwarmEventAgentStarted    = "agent_started"
-	SwarmEventAgentThinking   = "agent_thinking"
-	SwarmEventAgentToolStart  = "agent_tool_start"
-	SwarmEventAgentToolDone   = "agent_tool_done"
-	SwarmEventBlackboardAdded = "blackboard_added"
-	SwarmEventAgentDone       = "agent_done"
-	SwarmEventSynthesizing    = "synthesizing"
-	SwarmEventCompleted       = "completed"
-	SwarmEventPaused          = "paused"
-	SwarmEventCancelled       = "cancelled"
-	SwarmEventError           = "error"
+	SwarmEventStarted          = "started"
+	SwarmEventAgentStarted     = "agent_started"
+	SwarmEventAgentThinking    = "agent_thinking"
+	SwarmEventAgentToolStart   = "agent_tool_start"
+	SwarmEventAgentToolDone    = "agent_tool_done"
+	SwarmEventBlackboardAdded  = "blackboard_added"
+	SwarmEventAgentDone        = "agent_done"
+	SwarmEventSynthesizing     = "synthesizing"
+	SwarmEventRoundStarted     = "round_started"
+	SwarmEventCompacted        = "compacted"
+	SwarmEventRetrying         = "retrying"
+	SwarmEventMilestoneUpdated = "milestone_updated"
+	SwarmEventSteeringInjected = "steering_injected"
+	SwarmEventCompleted        = "completed"
+	SwarmEventPaused           = "paused"
+	SwarmEventCancelled        = "cancelled"
+	SwarmEventError            = "error"
+
+	// SwarmRoundsUnlimited runs multi-round supervisor convergence until verified
+	// convergence, plateau guard, or cancellation.
+	SwarmRoundsUnlimited = -1
+
+	// 5-Stage Canonical Milestone keys.
+	SwarmMilestoneStaticMapped    = "static_mapped"
+	SwarmMilestoneDynamicCaptured = "dynamic_captured"
+	SwarmMilestoneAlgoReproduced  = "algo_reproduced"
+	SwarmMilestoneParityVerified  = "parity_verified"
+	SwarmMilestoneServiceDeployed = "service_deployed"
+
+	// Milestone lifecycle values.
+	MilestoneStatusPending  = "pending"
+	MilestoneStatusRunning  = "running"
+	MilestoneStatusVerified = "verified"
+	MilestoneStatusGap      = "gap"
 
 	// Usage ledger kind emitted by the multi-agent RE swarm orchestrator.
 	UsageKindSwarm = "swarm"
 
-	defaultSwarmMaxConcurrency = 4
-	minSwarmMaxConcurrency     = 1
-	maxSwarmMaxConcurrency     = 6
-	defaultSwarmMaxSteps       = 12
-	minSwarmMaxSteps           = 1
-	maxSwarmMaxSteps           = maxAgentMaxSteps
-	maxSwarmBlackboardEntries  = 200
-	maxSwarmBlackboardInPrompt = 48
-	maxSwarmContextBytes       = 24 * 1024
-	maxSwarmPromptStepBytes    = 4096
+	defaultSwarmMaxConcurrency       = 4
+	minSwarmMaxConcurrency           = 1
+	maxSwarmMaxConcurrency           = 6
+	defaultSwarmMaxSteps             = 12
+	minSwarmMaxSteps                 = 1
+	maxSwarmMaxSteps                 = maxAgentMaxSteps
+	maxSwarmBlackboardEntries        = 200
+	maxSwarmBlackboardInPrompt       = 48
+	maxSwarmContextBytes             = 24 * 1024
+	maxSwarmPromptStepBytes          = 4096
+	maxSwarmWorkingMemoryPromptBytes = 10000
+	maxSwarmJSONRepairTurns          = 2
+	maxSwarmZeroProgressRounds       = 2
 )
 
 // SwarmRoleSpec describes one specialist agent role in the 4-phase RE swarm.
@@ -96,27 +121,31 @@ type SwarmBlackboardEntry struct {
 
 // SwarmAgentLane holds the execution state, reasoning steps, and findings of one specialist role.
 type SwarmAgentLane struct {
-	Role             string      `json:"role"`
-	Phase            int         `json:"phase"`
-	TitleEN          string      `json:"title_en"`
-	TitleZH          string      `json:"title_zh"`
-	ProfileID        string      `json:"profile_id"`
-	ProfileName      string      `json:"profile_name,omitempty"`
-	Provider         string      `json:"provider,omitempty"`
-	Model            string      `json:"model"`
-	Status           string      `json:"status"` // pending | running | completed | paused | error | cancelled
-	Steps            []AgentStep `json:"steps"`
-	Conclusion       string      `json:"conclusion,omitempty"`
-	KeyFindings      []string    `json:"key_findings,omitempty"`
-	Verdict          string      `json:"verdict,omitempty"` // confirmed | conditional | unproven
-	Confidence       float64     `json:"confidence,omitempty"`
-	PromptTokens     int         `json:"prompt_tokens"`
-	CompletionTokens int         `json:"completion_tokens"`
-	TotalTokens      int         `json:"total_tokens"`
-	ElapsedMs        int64       `json:"elapsed_ms"`
-	Error            string      `json:"error,omitempty"`
-	StartedAt        string      `json:"started_at,omitempty"`
-	CompletedAt      string      `json:"completed_at,omitempty"`
+	Role             string         `json:"role"`
+	Phase            int            `json:"phase"`
+	TitleEN          string         `json:"title_en"`
+	TitleZH          string         `json:"title_zh"`
+	ProfileID        string         `json:"profile_id"`
+	ProfileName      string         `json:"profile_name,omitempty"`
+	Provider         string         `json:"provider,omitempty"`
+	Model            string         `json:"model"`
+	Status           string         `json:"status"` // pending | running | completed | paused | error | cancelled
+	Steps            []AgentStep    `json:"steps"`
+	Conclusion       string         `json:"conclusion,omitempty"`
+	KeyFindings      []string       `json:"key_findings,omitempty"`
+	Verdict          string         `json:"verdict,omitempty"` // confirmed | conditional | unproven
+	Confidence       float64        `json:"confidence,omitempty"`
+	PromptTokens     int            `json:"prompt_tokens"`
+	CompletionTokens int            `json:"completion_tokens"`
+	TotalTokens      int            `json:"total_tokens"`
+	ElapsedMs        int64          `json:"elapsed_ms"`
+	Error            string         `json:"error,omitempty"`
+	StartedAt        string         `json:"started_at,omitempty"`
+	CompletedAt      string         `json:"completed_at,omitempty"`
+	CompactionCount  int            `json:"compaction_count,omitempty"`
+	WorkingMemory    *WorkingMemory `json:"working_memory,omitempty"`
+	RetryCount       int            `json:"retry_count,omitempty"`
+	CurrentRound     int            `json:"current_round,omitempty"`
 }
 
 // Clone returns a deep copy of SwarmAgentLane.
@@ -126,6 +155,7 @@ func (l SwarmAgentLane) Clone() SwarmAgentLane {
 	if l.KeyFindings != nil {
 		cp.KeyFindings = append([]string(nil), l.KeyFindings...)
 	}
+	cp.WorkingMemory = l.WorkingMemory.Clone()
 	return cp
 }
 
@@ -183,6 +213,13 @@ type SwarmSession struct {
 	ExecutionMode         string                 `json:"execution_mode"`      // "staged" | "concurrent"
 	MaxConcurrency        int                    `json:"max_concurrency"`     // 1..6 (default 4)
 	MaxStepsPerAgent      int                    `json:"max_steps_per_agent"` // 1..200 or -1 (unlimited)
+	InfiniteMode          bool                   `json:"infinite_mode,omitempty"`
+	CurrentRound          int                    `json:"current_round,omitempty"`
+	MaxRounds             int                    `json:"max_rounds,omitempty"`
+	CompactionCount       int                    `json:"compaction_count,omitempty"`
+	WorkingMemory         *WorkingMemory         `json:"working_memory,omitempty"`
+	Milestones            map[string]string      `json:"milestones,omitempty"`
+	SteeringHistory       []SwarmSteeringNote    `json:"steering_history,omitempty"`
 	TargetAPK             string                 `json:"target_apk,omitempty"`
 	PackageName           string                 `json:"package_name,omitempty"`
 	TargetSO              string                 `json:"target_so,omitempty"`
@@ -211,6 +248,9 @@ func (s *SwarmSession) Clone() *SwarmSession {
 	if s.SkillIDs != nil {
 		cp.SkillIDs = append([]string(nil), s.SkillIDs...)
 	}
+	cp.WorkingMemory = s.WorkingMemory.Clone()
+	cp.Milestones = cloneMilestones(s.Milestones)
+	cp.SteeringHistory = cloneSteeringNotes(s.SteeringHistory)
 	cp.Lanes = make([]SwarmAgentLane, len(s.Lanes))
 	for i, lane := range s.Lanes {
 		cp.Lanes[i] = lane.Clone()
@@ -230,8 +270,10 @@ type SwarmRunRequest struct {
 	ExecutionMode      string            `json:"execution_mode,omitempty"`      // "staged" (default) | "concurrent"
 	MaxConcurrency     int               `json:"max_concurrency,omitempty"`     // 1..6
 	MaxStepsPerAgent   int               `json:"max_steps_per_agent,omitempty"` // 1..200 or -1
-	Roles              []string          `json:"roles,omitempty"`               // subset of 4 roles (defaults to all 4)
-	RoleModels         map[string]string `json:"role_models,omitempty"`         // role -> profileID override
+	InfiniteMode       bool              `json:"infinite_mode,omitempty"`
+	MaxRounds          int               `json:"max_rounds,omitempty"` // 0 = auto, <0 = unlimited, >0 = cap
+	Roles              []string          `json:"roles,omitempty"`      // subset of 4 roles (defaults to all 4)
+	RoleModels         map[string]string `json:"role_models,omitempty"`
 	SynthesisProfileID string            `json:"synthesis_profile_id,omitempty"`
 	SkillIDs           []string          `json:"skill_ids,omitempty"`
 	TargetAPK          string            `json:"target_apk,omitempty"`
@@ -245,17 +287,25 @@ type SwarmRunRequest struct {
 
 // SwarmEvent reports live progress transitions during RunSwarm.
 type SwarmEvent struct {
-	SessionID string                `json:"session_id"`
-	CaseID    string                `json:"case_id"`
-	Phase     string                `json:"phase"`
-	Role      string                `json:"role,omitempty"`
-	Model     string                `json:"model,omitempty"`
-	StepIndex int                   `json:"step_index,omitempty"`
-	Message   string                `json:"message,omitempty"`
-	Step      *AgentStep            `json:"step,omitempty"`
-	Entry     *SwarmBlackboardEntry `json:"entry,omitempty"`
-	Session   *SwarmSession         `json:"session,omitempty"`
-	Timestamp string                `json:"timestamp"`
+	SessionID       string                `json:"session_id"`
+	CaseID          string                `json:"case_id"`
+	Phase           string                `json:"phase"`
+	Role            string                `json:"role,omitempty"`
+	Model           string                `json:"model,omitempty"`
+	StepIndex       int                   `json:"step_index,omitempty"`
+	Round           int                   `json:"round,omitempty"`
+	Attempt         int                   `json:"attempt,omitempty"`
+	CompactionCount int                   `json:"compaction_count,omitempty"`
+	Milestone       string                `json:"milestone,omitempty"`
+	MilestoneStatus string                `json:"milestone_status,omitempty"`
+	Milestones      map[string]string     `json:"milestones,omitempty"`
+	WorkingMemory   *WorkingMemory        `json:"working_memory,omitempty"`
+	Steering        *SwarmSteeringNote    `json:"steering,omitempty"`
+	Message         string                `json:"message,omitempty"`
+	Step            *AgentStep            `json:"step,omitempty"`
+	Entry           *SwarmBlackboardEntry `json:"entry,omitempty"`
+	Session         *SwarmSession         `json:"session,omitempty"`
+	Timestamp       string                `json:"timestamp"`
 }
 
 // SwarmToolProvider returns the phase-tailored tool specifications and tool handler for a specialist role.
@@ -301,10 +351,63 @@ func DefaultSwarmRoles() []SwarmRoleSpec {
 }
 
 type activeSwarmRun struct {
-	cancel  context.CancelFunc
-	session *SwarmSession
-	discard bool
-	emitMu  sync.Mutex
+	cancel           context.CancelFunc
+	session          *SwarmSession
+	discard          bool
+	emitMu           sync.Mutex
+	emitFn           func(SwarmEvent)
+	path             string
+	steeringMu       sync.Mutex
+	steering         []SwarmSteeringNote
+	steeringConsumed map[string]map[string]bool // noteID -> role -> consumed
+}
+
+func (a *activeSwarmRun) enqueueSteering(note SwarmSteeringNote) {
+	if a == nil {
+		return
+	}
+	a.steeringMu.Lock()
+	a.steering = append(a.steering, note)
+	a.steeringMu.Unlock()
+}
+
+// consumeSteeringForRole returns all newly applicable steering notes for role
+// (broadcast notes with empty Role or notes targeting role) that role has not
+// yet consumed, along with the IDs of notes consumed so session.SteeringHistory
+// can mark them Applied=true.
+func (a *activeSwarmRun) consumeSteeringForRole(role string) (messages []string, consumedIDs []string) {
+	if a == nil {
+		return nil, nil
+	}
+	normRole := strings.ToLower(strings.TrimSpace(role))
+	a.steeringMu.Lock()
+	defer a.steeringMu.Unlock()
+	if len(a.steering) == 0 {
+		return nil, nil
+	}
+	if a.steeringConsumed == nil {
+		a.steeringConsumed = make(map[string]map[string]bool)
+	}
+	for _, n := range a.steering {
+		target := strings.ToLower(strings.TrimSpace(n.Role))
+		if target != "" && target != "all" && target != normRole {
+			continue
+		}
+		byRole := a.steeringConsumed[n.ID]
+		if byRole == nil {
+			byRole = make(map[string]bool)
+			a.steeringConsumed[n.ID] = byRole
+		}
+		if byRole[normRole] {
+			continue
+		}
+		byRole[normRole] = true
+		if msg := strings.TrimSpace(n.Message); msg != "" {
+			messages = append(messages, msg)
+			consumedIDs = append(consumedIDs, n.ID)
+		}
+	}
+	return messages, consumedIDs
 }
 
 func (a *activeSwarmRun) emit(fn func(SwarmEvent), ev SwarmEvent) {
@@ -328,6 +431,12 @@ type SwarmRunner struct {
 	swarmDir string
 	store    *ConfigStore
 	client   *Client
+
+	// Optional overrides for deterministic unit tests (0 = production defaults).
+	retryBaseDelay          time.Duration
+	retryMaxDelay           time.Duration
+	compactionCharThreshold int
+	compactionKeepRecent    int
 
 	fileMu     sync.Mutex // lock order: always acquire fileMu before mu
 	mu         sync.Mutex
@@ -588,6 +697,115 @@ func (r *SwarmRunner) CancelAll() {
 	}
 }
 
+// SteerSwarm injects a live mid-flight operator guidance note into the active
+// (or persisted paused/idle) swarm session for caseID. Pass role="" or "all"
+// to broadcast to every lane, or a specific role ID (e.g. "algo-restorer").
+func (r *SwarmRunner) SteerSwarm(caseID, role, message string) bool {
+	if r == nil {
+		return false
+	}
+	cleanID := strings.TrimSpace(caseID)
+	cleanMsg := strings.TrimSpace(message)
+	if cleanID == "" || cleanMsg == "" {
+		return false
+	}
+	cleanRole := strings.ToLower(strings.TrimSpace(role))
+	if cleanRole == "all" {
+		cleanRole = ""
+	}
+	path, err := r.swarmFilePath(cleanID)
+	if err != nil {
+		return false
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	r.mu.Lock()
+	if act, ok := r.active[cleanID]; ok && act != nil && !act.discard {
+		round := 1
+		var sessionID string
+		if act.session != nil {
+			if act.session.CurrentRound > 0 {
+				round = act.session.CurrentRound
+			}
+			sessionID = act.session.ID
+		}
+		note := SwarmSteeringNote{
+			ID:        generateHarnessID("steer"),
+			Role:      cleanRole,
+			Message:   cleanMsg,
+			Round:     round,
+			Applied:   false,
+			Timestamp: now,
+		}
+		if act.session != nil {
+			act.session.SteeringHistory = append(act.session.SteeringHistory, note)
+		}
+		act.enqueueSteering(note)
+		emitFn := act.emitFn
+		persistPath := act.path
+		if persistPath == "" {
+			persistPath = path
+		}
+		r.mu.Unlock()
+
+		_ = r.persistSession(act, persistPath)
+		snap := r.snapshotActive(act)
+		noteCopy := note
+		act.emit(emitFn, SwarmEvent{
+			SessionID: sessionID,
+			CaseID:    cleanID,
+			Phase:     SwarmEventSteeringInjected,
+			Role:      cleanRole,
+			Round:     round,
+			Steering:  &noteCopy,
+			Message:   "Live steering injected.",
+			Session:   snap,
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+		})
+		return true
+	}
+	r.mu.Unlock()
+
+	r.fileMu.Lock()
+	defer r.fileMu.Unlock()
+
+	sess, exists, loadErr := readSwarmSessionFile(path)
+	if loadErr != nil || !exists || sess == nil {
+		return false
+	}
+	round := sess.CurrentRound
+	if round < 1 {
+		round = 1
+	}
+	note := SwarmSteeringNote{
+		ID:        generateHarnessID("steer"),
+		Role:      cleanRole,
+		Message:   cleanMsg,
+		Round:     round,
+		Applied:   false,
+		Timestamp: now,
+	}
+	sess.SteeringHistory = append(sess.SteeringHistory, note)
+	sess.UpdatedAt = now
+	if sess.CreatedAt == "" {
+		sess.CreatedAt = now
+	}
+	if err := os.MkdirAll(r.swarmDir, 0o700); err != nil {
+		return false
+	}
+	_ = os.Chmod(r.swarmDir, 0o700)
+	data, err := json.MarshalIndent(sess, "", "  ")
+	if err != nil {
+		return false
+	}
+	data = append(data, '\n')
+	if err := writeFileAtomicPrivate(path, data); err != nil {
+		return false
+	}
+	return true
+}
+
 // --- Core Multi-Agent RE Swarm Execution ---
 
 // RunSwarm orchestrates the 4-phase concurrent RE swarm in either "staged" or
@@ -616,7 +834,11 @@ func (r *SwarmRunner) RunSwarm(
 
 	// Register active slot early so concurrent launches for the same case are rejected cleanly.
 	runCtx, cancel := context.WithCancel(ctx)
-	active := &activeSwarmRun{cancel: cancel}
+	active := &activeSwarmRun{
+		cancel: cancel,
+		emitFn: emit,
+		path:   path,
+	}
 	if err := r.registerActiveRun(caseID, active); err != nil {
 		cancel()
 		return nil, err
@@ -732,6 +954,18 @@ func (r *SwarmRunner) RunSwarm(
 		} else {
 			session.MaxStepsPerAgent = normalizeSwarmMaxSteps(session.MaxStepsPerAgent)
 		}
+		if req.InfiniteMode {
+			session.InfiniteMode = true
+		}
+		if req.MaxRounds != 0 {
+			session.MaxRounds = normalizeSwarmMaxRounds(req.MaxRounds, session.InfiniteMode)
+		} else {
+			session.MaxRounds = normalizeSwarmMaxRounds(session.MaxRounds, session.InfiniteMode)
+		}
+		if session.CurrentRound < 1 {
+			session.CurrentRound = 1
+		}
+		session.Milestones = cloneMilestones(session.Milestones)
 		if strings.TrimSpace(req.TargetAPK) != "" {
 			session.TargetAPK = strings.TrimSpace(req.TargetAPK)
 		}
@@ -803,6 +1037,10 @@ func (r *SwarmRunner) RunSwarm(
 			ExecutionMode:      normalizeSwarmExecMode(req.ExecutionMode),
 			MaxConcurrency:     normalizeSwarmConcurrency(req.MaxConcurrency),
 			MaxStepsPerAgent:   normalizeSwarmMaxSteps(req.MaxStepsPerAgent),
+			InfiniteMode:       req.InfiniteMode,
+			CurrentRound:       1,
+			MaxRounds:          normalizeSwarmMaxRounds(req.MaxRounds, req.InfiniteMode),
+			Milestones:         defaultSwarmMilestones(),
 			TargetAPK:          strings.TrimSpace(req.TargetAPK),
 			PackageName:        strings.TrimSpace(req.PackageName),
 			TargetSO:           strings.TrimSpace(req.TargetSO),
@@ -814,6 +1052,13 @@ func (r *SwarmRunner) RunSwarm(
 			Blackboard:         []SwarmBlackboardEntry{},
 			CreatedAt:          now,
 			UpdatedAt:          now,
+		}
+	}
+
+	// Enqueue any unapplied persisted steering notes so resumed lanes immediately receive them.
+	for _, note := range session.SteeringHistory {
+		if !note.Applied && strings.TrimSpace(note.Message) != "" {
+			active.enqueueSteering(note)
 		}
 	}
 
@@ -830,102 +1075,159 @@ func (r *SwarmRunner) RunSwarm(
 	}
 
 	active.emit(emit, SwarmEvent{
-		SessionID: session.ID,
-		CaseID:    caseID,
-		Phase:     SwarmEventStarted,
-		Message:   fmt.Sprintf("Swarm started (%s mode, %d specialist lane(s), concurrency=%d).", session.ExecutionMode, len(session.Lanes), session.MaxConcurrency),
-		Session:   r.snapshotActive(active),
-		Timestamp: time.Now().UTC().Format(time.RFC3339),
+		SessionID:  session.ID,
+		CaseID:     caseID,
+		Phase:      SwarmEventStarted,
+		Round:      session.CurrentRound,
+		Milestones: cloneMilestones(session.Milestones),
+		Message:    fmt.Sprintf("Swarm started (%s mode, %d specialist lane(s), concurrency=%d).", session.ExecutionMode, len(session.Lanes), session.MaxConcurrency),
+		Session:    r.snapshotActive(active),
+		Timestamp:  time.Now().UTC().Format(time.RFC3339),
 	})
 
 	// Resolve skills once for the run.
 	activeSkills := r.resolveSwarmSkills(session.SkillIDs)
-
-	// Decide which lane indices should execute in this invocation.
-	runnable := make([]bool, len(session.Lanes))
-	for i, lane := range session.Lanes {
-		if followUp != "" {
-			runnable[i] = true
-			continue
-		}
-		if req.Resume && existing != nil && lane.Status == SwarmLaneStatusCompleted {
-			runnable[i] = false
-			continue
-		}
-		runnable[i] = true
-	}
-
-	// Build waves according to ExecutionMode.
-	var waves [][]int
-	if session.ExecutionMode == SwarmExecConcurrent {
-		all := make([]int, 0, len(session.Lanes))
-		for i := range session.Lanes {
-			if runnable[i] {
-				all = append(all, i)
-			}
-		}
-		if len(all) > 0 {
-			waves = append(waves, all)
-		}
-	} else {
-		// Staged: Wave 1 (phase 1 & 2 concurrently) -> Wave 2 (phase 3) -> Wave 3 (phase 4)
-		var wave1, wave2, wave3 []int
-		for i, lane := range session.Lanes {
-			if !runnable[i] {
-				continue
-			}
-			switch {
-			case lane.Phase <= 2:
-				wave1 = append(wave1, i)
-			case lane.Phase == 3:
-				wave2 = append(wave2, i)
-			default:
-				wave3 = append(wave3, i)
-			}
-		}
-		if len(wave1) > 0 {
-			waves = append(waves, wave1)
-		}
-		if len(wave2) > 0 {
-			waves = append(waves, wave2)
-		}
-		if len(wave3) > 0 {
-			waves = append(waves, wave3)
-		}
-	}
 
 	roleSpecMap := make(map[string]SwarmRoleSpec, len(roleSpecs))
 	for _, spec := range roleSpecs {
 		roleSpecMap[spec.Role] = spec
 	}
 
+	startRound := session.CurrentRound
+	if startRound < 1 {
+		startRound = 1
+	}
+	multiRoundEnabled := session.InfiniteMode || session.MaxRounds > 1 || session.MaxRounds < 0
+	consecutiveZeroProgress := 0
+	var roundDirectives map[string]string
+
 	sem := make(chan struct{}, session.MaxConcurrency)
-	for _, wave := range waves {
+	for round := startRound; ; round++ {
 		if runCtx.Err() != nil {
 			r.markPendingLanesCancelled(active)
 			break
 		}
-		var wg sync.WaitGroup
-		for _, laneIdx := range wave {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-runCtx.Done():
-					r.markLaneCancelled(active, idx)
-					return
+
+		r.mu.Lock()
+		active.session.CurrentRound = round
+		bbBefore := len(active.session.Blackboard)
+		milestonesBefore := countVerifiedMilestones(active.session.Milestones)
+		steeringBefore := len(active.session.SteeringHistory)
+
+		// Decide which lane indices should execute in this round.
+		runnable := make([]bool, len(active.session.Lanes))
+		for i := range active.session.Lanes {
+			lane := &active.session.Lanes[i]
+			if round == startRound {
+				if followUp != "" {
+					runnable[i] = true
+				} else if req.Resume && existing != nil && lane.Status == SwarmLaneStatusCompleted {
+					runnable[i] = false
+				} else {
+					runnable[i] = true
 				}
-				r.mu.Lock()
-				roleName := active.session.Lanes[idx].Role
-				r.mu.Unlock()
-				spec := roleSpecMap[roleName]
-				prof := roleProfiles[roleName]
-				r.executeLane(runCtx, active, path, idx, spec, prof, req, followUp, activeSkills, locale, toolProvider, emit)
-			}(laneIdx)
+			} else {
+				if _, wake := roundDirectives[lane.Role]; wake {
+					runnable[i] = true
+					lane.Status = SwarmLaneStatusPending
+					lane.Error = ""
+				}
+			}
 		}
-		wg.Wait()
+		execMode := active.session.ExecutionMode
+		r.mu.Unlock()
+
+		if round > startRound || multiRoundEnabled {
+			_ = r.persistSession(active, path)
+			active.emit(emit, SwarmEvent{
+				SessionID:  session.ID,
+				CaseID:     caseID,
+				Phase:      SwarmEventRoundStarted,
+				Round:      round,
+				Milestones: cloneMilestones(r.snapshotActive(active).Milestones),
+				Message:    fmt.Sprintf("Round #%d started.", round),
+				Session:    r.snapshotActive(active),
+				Timestamp:  time.Now().UTC().Format(time.RFC3339),
+			})
+		}
+
+		waves := buildSwarmWaves(active.session.Lanes, runnable, execMode)
+		if len(waves) == 0 {
+			break
+		}
+
+		for _, wave := range waves {
+			if runCtx.Err() != nil {
+				r.markPendingLanesCancelled(active)
+				break
+			}
+			var wg sync.WaitGroup
+			for _, laneIdx := range wave {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-runCtx.Done():
+						r.markLaneCancelled(active, idx)
+						return
+					}
+					r.mu.Lock()
+					roleName := active.session.Lanes[idx].Role
+					r.mu.Unlock()
+					spec := roleSpecMap[roleName]
+					prof := roleProfiles[roleName]
+					directive := ""
+					if roundDirectives != nil {
+						directive = roundDirectives[roleName]
+					}
+					r.executeLane(runCtx, active, path, idx, round, directive, spec, prof, req, followUp, activeSkills, locale, toolProvider, emit)
+				}(laneIdx)
+			}
+			wg.Wait()
+		}
+
+		if runCtx.Err() != nil {
+			break
+		}
+
+		// Single-round mode preserves exact backward-compatible behavior.
+		if !multiRoundEnabled {
+			break
+		}
+		if session.MaxRounds > 0 && round >= session.MaxRounds {
+			break
+		}
+
+		// Supervisor Convergence Check after round completes.
+		snapAfterRound := r.snapshotActive(active)
+		converged, gapMilestones, nextDirectives := evaluateSwarmConvergence(snapAfterRound, roleSpecs)
+		if converged {
+			break
+		}
+
+		bbAfter := len(snapAfterRound.Blackboard)
+		milestonesAfter := countVerifiedMilestones(snapAfterRound.Milestones)
+		steeringAfter := len(snapAfterRound.SteeringHistory)
+		if bbAfter <= bbBefore && milestonesAfter <= milestonesBefore && steeringAfter <= steeringBefore {
+			consecutiveZeroProgress++
+		} else {
+			consecutiveZeroProgress = 0
+		}
+
+		// Mark unmet milestones as "gap" and notify UI live.
+		for _, mKey := range gapMilestones {
+			r.updateMilestone(active, path, mKey, MilestoneStatusGap, "", fmt.Sprintf("Milestone %s not yet verified after round #%d.", mKey, round), emit)
+		}
+
+		if consecutiveZeroProgress >= maxSwarmZeroProgressRounds {
+			break
+		}
+		if len(nextDirectives) == 0 {
+			break
+		}
+		roundDirectives = nextDirectives
 	}
 
 	// Handle cancellation cleanly.
@@ -1078,6 +1380,8 @@ func (r *SwarmRunner) executeLane(
 	active *activeSwarmRun,
 	path string,
 	laneIdx int,
+	round int,
+	roundDirective string,
 	spec SwarmRoleSpec,
 	profile ProviderConfig,
 	req SwarmRunRequest,
@@ -1091,6 +1395,9 @@ func (r *SwarmRunner) executeLane(
 	profileSecrets := collectProfileSecrets(profile)
 	laneStart := time.Now()
 	startedAt := laneStart.UTC().Format(time.RFC3339Nano)
+	if round < 1 {
+		round = 1
+	}
 
 	var tools []AgentToolSpec
 	var execTool AgentToolHandler
@@ -1111,16 +1418,33 @@ func (r *SwarmRunner) executeLane(
 	lane := &active.session.Lanes[laneIdx]
 	lane.Status = SwarmLaneStatusRunning
 	lane.Error = ""
+	lane.CurrentRound = round
 	if lane.StartedAt == "" {
 		lane.StartedAt = startedAt
 	}
 	steps := cloneAgentSteps(lane.Steps)
+	laneWM := lane.WorkingMemory.Clone()
 	promptTokens := lane.PromptTokens
 	completionTokens := lane.CompletionTokens
 	priorLaneElapsedMs := lane.ElapsedMs
 	r.mu.Unlock()
 
 	followUpStartIdx := len(steps)
+	loopGuard := NewToolLoopGuard()
+	var loopGuardHint string
+
+	keepRecent := r.compactionKeepRecent
+	if keepRecent <= 0 {
+		keepRecent = DefaultKeepRecentSteps
+	}
+	charThreshold := r.compactionCharThreshold
+	if charThreshold <= 0 {
+		charThreshold = DefaultCompactionCharThreshold
+	}
+
+	if mKey := primaryMilestoneForRole(spec.Role); mKey != "" {
+		r.updateMilestone(active, path, mKey, MilestoneStatusRunning, spec.Role, fmt.Sprintf("Specialist %s started (round #%d).", spec.Role, round), emit)
+	}
 
 	_ = r.persistSession(active, path)
 	active.emit(emit, SwarmEvent{
@@ -1130,6 +1454,7 @@ func (r *SwarmRunner) executeLane(
 		Role:      spec.Role,
 		Model:     profile.Model,
 		StepIndex: len(steps),
+		Round:     round,
 		Message:   fmt.Sprintf("Started specialist lane %s (%s)", spec.TitleEN, profile.Model),
 		Session:   r.snapshotActive(active),
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -1144,7 +1469,12 @@ func (r *SwarmRunner) executeLane(
 		r.mu.Lock()
 		ln := &active.session.Lanes[laneIdx]
 		ln.Status = status
+		ln.CurrentRound = round
 		ln.Steps = cloneAgentSteps(steps)
+		if laneWM != nil {
+			ln.WorkingMemory = laneWM.Clone()
+			ln.CompactionCount = laneWM.CompactionCount
+		}
 		if conclusion != "" || status != SwarmLaneStatusCancelled {
 			ln.Conclusion = conclusion
 		}
@@ -1166,6 +1496,12 @@ func (r *SwarmRunner) executeLane(
 		recomputeSwarmTotalsLocked(active.session)
 		r.mu.Unlock()
 
+		if status == SwarmLaneStatusCompleted && verdict == HarnessVerdictConfirmed {
+			if mKey := confirmedMilestoneForRole(spec.Role); mKey != "" {
+				r.updateMilestone(active, path, mKey, MilestoneStatusVerified, spec.Role, fmt.Sprintf("Specialist %s confirmed milestone %s.", spec.Role, mKey), emit)
+			}
+		}
+
 		_ = r.persistSession(active, path)
 		msg := fmt.Sprintf("Specialist %s finished (%s)", spec.Role, status)
 		if errMsg != "" {
@@ -1182,6 +1518,7 @@ func (r *SwarmRunner) executeLane(
 			Role:      spec.Role,
 			Model:     profile.Model,
 			StepIndex: len(steps),
+			Round:     round,
 			Message:   msg,
 			Step:      stepCopy,
 			Session:   r.snapshotActive(active),
@@ -1196,12 +1533,92 @@ func (r *SwarmRunner) executeLane(
 			return
 		}
 
+		// 1. Automatic Per-Lane Rolling Context Compaction.
+		compactedUpTo := 0
+		if laneWM != nil {
+			compactedUpTo = laneWM.CompactedUpToStep
+		}
+		if NeedsCompaction(steps, compactedUpTo, keepRecent, charThreshold) {
+			newMem, _, cPromptTok, cCompTok, didCompact := CompactStepsWithLLM(
+				ctx, r.client, profile, laneWM, steps, keepRecent, locale, cfg.RedactSecrets,
+			)
+			if ctx.Err() != nil {
+				finishLane(SwarmLaneStatusCancelled, "", nil, "", 0, "", nil)
+				return
+			}
+			if didCompact && newMem != nil {
+				laneWM = newMem
+				promptTokens += cPromptTok
+				completionTokens += cCompTok
+				if cPromptTok > 0 || cCompTok > 0 {
+					r.recordUsage(UsageRecord{
+						Kind:             UsageKindSwarm,
+						ProfileID:        profile.ID,
+						Provider:         profile.Provider,
+						Model:            profile.Model,
+						CaseID:           caseID,
+						Scope:            spec.Role,
+						Label:            fmt.Sprintf("swarm %s compaction #%d", spec.Role, laneWM.CompactionCount),
+						PromptTokens:     cPromptTok,
+						CompletionTokens: cCompTok,
+						TotalTokens:      cPromptTok + cCompTok,
+						Success:          true,
+					})
+				}
+
+				r.mu.Lock()
+				ln := &active.session.Lanes[laneIdx]
+				ln.WorkingMemory = laneWM.Clone()
+				ln.CompactionCount = laneWM.CompactionCount
+				ln.PromptTokens = promptTokens
+				ln.CompletionTokens = completionTokens
+				ln.TotalTokens = promptTokens + completionTokens
+				if active.session.WorkingMemory == nil {
+					active.session.WorkingMemory = &WorkingMemory{}
+				}
+				active.session.WorkingMemory.Merge(laneWM)
+				active.session.CompactionCount++
+				active.session.WorkingMemory.CompactionCount = active.session.CompactionCount
+				sessCompactions := active.session.CompactionCount
+				recomputeSwarmTotalsLocked(active.session)
+				r.mu.Unlock()
+
+				_ = r.persistSession(active, path)
+				active.emit(emit, SwarmEvent{
+					SessionID:       sessionID,
+					CaseID:          caseID,
+					Phase:           SwarmEventCompacted,
+					Role:            spec.Role,
+					Model:           profile.Model,
+					StepIndex:       len(steps),
+					Round:           round,
+					CompactionCount: sessCompactions,
+					WorkingMemory:   laneWM.Clone(),
+					Message:         fmt.Sprintf("Context auto-compacted (#%d, up to step #%d).", sessCompactions, laneWM.CompactedUpToStep),
+					Session:         r.snapshotActive(active),
+					Timestamp:       time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+		}
+
+		// 2. Drain live mid-flight steering notes targeting this lane (or broadcast).
+		steeringMsgs, consumedIDs := active.consumeSteeringForRole(spec.Role)
+		if len(consumedIDs) > 0 {
+			r.markSteeringApplied(active, path, consumedIDs)
+		}
+
 		stepIdx := len(steps) + 1
 		stepStart := time.Now()
+		currentHint := loopGuardHint
+		loopGuardHint = ""
 
 		// Capture live Blackboard + peer lane summaries before each LLM turn.
 		sessSnap := r.snapshotActive(active)
-		userPrompt := buildSwarmLaneUserPrompt(sessSnap, spec, req.CaseContextSummary, steps, followUp, followUpStartIdx, iter+1, stepBudget, cfg.RedactSecrets)
+		userPrompt := buildSwarmLaneUserPrompt(
+			sessSnap, spec, req.CaseContextSummary, laneWM, steps,
+			followUp, followUpStartIdx, round, roundDirective,
+			steeringMsgs, currentHint, iter+1, stepBudget, cfg.RedactSecrets,
+		)
 
 		// Emit agent_thinking BEFORE the LLM call so the UI immediately reflects live reasoning.
 		active.emit(emit, SwarmEvent{
@@ -1211,12 +1628,45 @@ func (r *SwarmRunner) executeLane(
 			Role:      spec.Role,
 			Model:     profile.Model,
 			StepIndex: stepIdx,
+			Round:     round,
 			Message:   fmt.Sprintf("Step %d: thinking...", stepIdx),
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		})
 
+		retryPolicy := RetryPolicy{
+			MaxRetries:    4,
+			BaseDelay:     r.retryBaseDelay,
+			MaxDelay:      r.retryMaxDelay,
+			MinTimeoutSec: DefaultResilientAgentTimeoutSec,
+			OnRetry: func(attempt int, statusCode int, reason string, wait time.Duration) {
+				r.mu.Lock()
+				if active.session != nil && laneIdx >= 0 && laneIdx < len(active.session.Lanes) {
+					active.session.Lanes[laneIdx].RetryCount++
+				}
+				r.mu.Unlock()
+				retryMsg := fmt.Sprintf("Transient provider retry #%d", attempt)
+				if statusCode > 0 {
+					retryMsg = fmt.Sprintf("Transient provider retry #%d (HTTP %d, backoff %s): %s", attempt, statusCode, wait.Round(time.Millisecond), reason)
+				} else if reason != "" {
+					retryMsg = fmt.Sprintf("Transient provider retry #%d (backoff %s): %s", attempt, wait.Round(time.Millisecond), reason)
+				}
+				active.emit(emit, SwarmEvent{
+					SessionID: sessionID,
+					CaseID:    caseID,
+					Phase:     SwarmEventRetrying,
+					Role:      spec.Role,
+					Model:     profile.Model,
+					StepIndex: stepIdx,
+					Round:     round,
+					Attempt:   attempt,
+					Message:   retryMsg,
+					Timestamp: time.Now().UTC().Format(time.RFC3339),
+				})
+			},
+		}
+
 		llmStart := time.Now()
-		comp, err := r.client.Complete(ctx, profile, systemPrompt, userPrompt)
+		comp, err := r.client.CompleteResilient(ctx, profile, systemPrompt, userPrompt, retryPolicy)
 		llmLatencyMs := time.Since(llmStart).Milliseconds()
 
 		if ctx.Err() != nil {
@@ -1240,7 +1690,45 @@ func (r *SwarmRunner) executeLane(
 			return
 		}
 
-		decision := parseSwarmAgentDecision(comp.Content)
+		// 3. Strict JSON parsing with up to 2 Self-Healing Repair Turns on malformed/truncated output.
+		stepPromptTok := comp.PromptTokens
+		stepCompTok := comp.CompletionTokens
+		combinedRawThinking := comp.Thinking
+		lastRawContent := comp.Content
+		decision, parsedOK := parseSwarmAgentDecisionStrict(lastRawContent)
+		if !parsedOK {
+			for repairTurn := 1; repairTurn <= maxSwarmJSONRepairTurns; repairTurn++ {
+				if ctx.Err() != nil {
+					break
+				}
+				repairPrompt := userPrompt + "\n\n" + BuildJSONRepairPrompt(lastRawContent, locale)
+				repairStart := time.Now()
+				repairComp, repairErr := r.client.CompleteResilient(ctx, profile, systemPrompt, repairPrompt, retryPolicy)
+				llmLatencyMs += time.Since(repairStart).Milliseconds()
+				if ctx.Err() != nil {
+					finishLane(SwarmLaneStatusCancelled, "", nil, "", 0, "", nil)
+					return
+				}
+				if repairErr != nil {
+					break
+				}
+				stepPromptTok += repairComp.PromptTokens
+				stepCompTok += repairComp.CompletionTokens
+				if repairComp.Thinking != "" {
+					combinedRawThinking = combineThinking(combinedRawThinking, repairComp.Thinking)
+				}
+				lastRawContent = repairComp.Content
+				if d, ok := parseSwarmAgentDecisionStrict(lastRawContent); ok {
+					decision = d
+					parsedOK = true
+					break
+				}
+			}
+		}
+		if !parsedOK {
+			decision = parseSwarmAgentDecision(lastRawContent)
+		}
+
 		usageLabel := fmt.Sprintf("swarm %s step #%d", spec.Role, stepIdx)
 		switch decision.Action {
 		case "tool":
@@ -1258,17 +1746,17 @@ func (r *SwarmRunner) executeLane(
 			CaseID:           caseID,
 			Scope:            spec.Role,
 			Label:            usageLabel,
-			PromptTokens:     comp.PromptTokens,
-			CompletionTokens: comp.CompletionTokens,
-			TotalTokens:      comp.PromptTokens + comp.CompletionTokens,
+			PromptTokens:     stepPromptTok,
+			CompletionTokens: stepCompTok,
+			TotalTokens:      stepPromptTok + stepCompTok,
 			LatencyMs:        llmLatencyMs,
 			Success:          true,
 		})
 
-		promptTokens += comp.PromptTokens
-		completionTokens += comp.CompletionTokens
+		promptTokens += stepPromptTok
+		completionTokens += stepCompTok
 
-		combinedThinking := combineThinking(comp.Thinking, decision.Thought)
+		combinedThinking := combineThinking(combinedRawThinking, decision.Thought)
 		if combinedThinking != "" {
 			combinedThinking = RedactLiteralSecrets(combinedThinking, profileSecrets...)
 		}
@@ -1279,8 +1767,8 @@ func (r *SwarmRunner) executeLane(
 			Status:           "thinking",
 			Thinking:         combinedThinking,
 			Plan:             RedactLiteralSecrets(strings.TrimSpace(decision.Plan), profileSecrets...),
-			PromptTokens:     comp.PromptTokens,
-			CompletionTokens: comp.CompletionTokens,
+			PromptTokens:     stepPromptTok,
+			CompletionTokens: stepCompTok,
 		}
 
 		// Publish any explicit Blackboard entries immediately so peer lanes can observe them live!
@@ -1294,7 +1782,7 @@ func (r *SwarmRunner) executeLane(
 				summary = strings.TrimSpace(decision.Plan)
 			}
 			if summary == "" {
-				summary = strings.TrimSpace(comp.Content)
+				summary = strings.TrimSpace(lastRawContent)
 			}
 			summary = sanitizeAgentOutput(summary, cfg.RedactSecrets, profileSecrets)
 
@@ -1331,6 +1819,9 @@ func (r *SwarmRunner) executeLane(
 				step.Status = "error"
 				step.Error = fmt.Sprintf("unknown tool %q for role %s", toolName, spec.Role)
 				step.DurationMs = time.Since(stepStart).Milliseconds()
+				if stuck, hint := loopGuard.Record(step.Tool, step.ToolArgs, true, step.Error); stuck {
+					loopGuardHint = hint
+				}
 				steps = append(steps, step)
 
 				r.syncLaneStepsLocked(active, laneIdx, steps, promptTokens, completionTokens)
@@ -1342,6 +1833,7 @@ func (r *SwarmRunner) executeLane(
 					Role:      spec.Role,
 					Model:     profile.Model,
 					StepIndex: step.Index,
+					Round:     round,
 					Message:   step.Error,
 					Step:      stepPtr(step.Clone()),
 					Session:   r.snapshotActive(active),
@@ -1359,6 +1851,7 @@ func (r *SwarmRunner) executeLane(
 			Role:      spec.Role,
 			Model:     profile.Model,
 			StepIndex: step.Index,
+			Round:     round,
 			Message:   fmt.Sprintf("Running tool %s", step.Tool),
 			Step:      stepPtr(step.Clone()),
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -1387,7 +1880,14 @@ func (r *SwarmRunner) executeLane(
 			step.Status = "done"
 			step.Output = cleanOut
 		}
+		if stuck, hint := loopGuard.Record(step.Tool, step.ToolArgs, step.Status == "error", step.Error); stuck {
+			loopGuardHint = hint
+		}
 		steps = append(steps, step)
+
+		if step.Status == "done" {
+			r.updateMilestonesFromToolSuccess(active, path, spec.Role, step.Tool, step.ToolArgs, cleanOut, emit)
+		}
 
 		r.syncLaneStepsLocked(active, laneIdx, steps, promptTokens, completionTokens)
 		_ = r.persistSession(active, path)
@@ -1398,6 +1898,7 @@ func (r *SwarmRunner) executeLane(
 			Role:      spec.Role,
 			Model:     profile.Model,
 			StepIndex: step.Index,
+			Round:     round,
 			Message:   fmt.Sprintf("Tool %s finished (%s)", step.Tool, step.Status),
 			Step:      stepPtr(step.Clone()),
 			Session:   r.snapshotActive(active),
@@ -1579,6 +2080,7 @@ func (r *SwarmRunner) publishBlackboardEntries(
 			Session:   snap,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		})
+		r.updateMilestonesFromBlackboardEntry(active, path, e, emit)
 	}
 }
 
@@ -1680,7 +2182,12 @@ func (r *SwarmRunner) synthesizeSwarm(
 	userPrompt := buildSwarmSynthesisUserPrompt(sessSnap, cfg.RedactSecrets)
 
 	start := time.Now()
-	comp, err := r.client.Complete(ctx, synthProfile, systemPrompt, userPrompt)
+	comp, err := r.client.CompleteResilient(ctx, synthProfile, systemPrompt, userPrompt, RetryPolicy{
+		MaxRetries:    2,
+		BaseDelay:     r.retryBaseDelay,
+		MaxDelay:      r.retryMaxDelay,
+		MinTimeoutSec: DefaultResilientAgentTimeoutSec,
+	})
 	latencyMs := time.Since(start).Milliseconds()
 
 	if ctx.Err() != nil {
@@ -1974,69 +2481,86 @@ type swarmAgentDecision struct {
 	Blackboard  []swarmBlackboardDraft `json:"blackboard"`
 }
 
+func parseSwarmAgentDecisionFromJSON(cand string) (swarmAgentDecision, bool) {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(cand), &probe); err != nil || len(probe) == 0 {
+		return swarmAgentDecision{}, false
+	}
+	recognized := false
+	for _, k := range []string{"action", "tool", "thought", "plan", "summary", "key_findings", "verdict", "blackboard"} {
+		if _, ok := probe[k]; ok {
+			recognized = true
+			break
+		}
+	}
+	if !recognized {
+		return swarmAgentDecision{}, false
+	}
+
+	var d swarmAgentDecision
+	if err := json.Unmarshal([]byte(cand), &d); err != nil {
+		return swarmAgentDecision{}, false
+	}
+	d.Thought = strings.TrimSpace(d.Thought)
+	d.Plan = strings.TrimSpace(d.Plan)
+	d.Tool = strings.TrimSpace(d.Tool)
+	d.Summary = strings.TrimSpace(d.Summary)
+	d.Verdict = strings.TrimSpace(d.Verdict)
+
+	switch strings.ToLower(strings.TrimSpace(d.Action)) {
+	case "tool", "call_tool", "use_tool":
+		d.Action = "tool"
+	case "ask_user", "ask", "question", "clarify":
+		d.Action = "ask_user"
+	case "finish", "final", "done", "complete":
+		d.Action = "finish"
+	case "":
+		if d.Tool != "" {
+			d.Action = "tool"
+		} else {
+			d.Action = "finish"
+		}
+	default:
+		if d.Tool != "" {
+			d.Action = "tool"
+		} else {
+			d.Action = "finish"
+		}
+	}
+
+	if d.Action == "tool" && d.Tool == "" {
+		d.Action = "finish"
+		if d.Summary == "" {
+			d.Summary = d.Plan
+		}
+		if d.Summary == "" {
+			d.Summary = d.Thought
+		}
+	}
+	return d, true
+}
+
+func parseSwarmAgentDecisionStrict(raw string) (swarmAgentDecision, bool) {
+	cand, ok := ExtractStrictJSONObject(raw)
+	if !ok {
+		return swarmAgentDecision{}, false
+	}
+	return parseSwarmAgentDecisionFromJSON(cand)
+}
+
 func parseSwarmAgentDecision(raw string) swarmAgentDecision {
 	cleaned := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
 	if cleaned == "" {
 		return swarmAgentDecision{Action: "finish"}
 	}
+	if d, ok := parseSwarmAgentDecisionStrict(cleaned); ok {
+		return d
+	}
 
 	for _, cand := range collectJSONCandidates(cleaned) {
-		var probe map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(cand), &probe); err != nil || len(probe) == 0 {
-			continue
+		if d, ok := parseSwarmAgentDecisionFromJSON(cand); ok {
+			return d
 		}
-		recognized := false
-		for _, k := range []string{"action", "tool", "thought", "plan", "summary", "key_findings", "verdict", "blackboard"} {
-			if _, ok := probe[k]; ok {
-				recognized = true
-				break
-			}
-		}
-		if !recognized {
-			continue
-		}
-
-		var d swarmAgentDecision
-		if err := json.Unmarshal([]byte(cand), &d); err != nil {
-			continue
-		}
-		d.Thought = strings.TrimSpace(d.Thought)
-		d.Plan = strings.TrimSpace(d.Plan)
-		d.Tool = strings.TrimSpace(d.Tool)
-		d.Summary = strings.TrimSpace(d.Summary)
-		d.Verdict = strings.TrimSpace(d.Verdict)
-
-		switch strings.ToLower(strings.TrimSpace(d.Action)) {
-		case "tool", "call_tool", "use_tool":
-			d.Action = "tool"
-		case "ask_user", "ask", "question", "clarify":
-			d.Action = "ask_user"
-		case "finish", "final", "done", "complete":
-			d.Action = "finish"
-		case "":
-			if d.Tool != "" {
-				d.Action = "tool"
-			} else {
-				d.Action = "finish"
-			}
-		default:
-			if d.Tool != "" {
-				d.Action = "tool"
-			} else {
-				d.Action = "finish"
-			}
-		}
-
-		if d.Action == "tool" && d.Tool == "" {
-			d.Action = "finish"
-			if d.Summary == "" {
-				d.Summary = d.Plan
-			}
-			if d.Summary == "" {
-				d.Summary = d.Thought
-			}
-		}
-		return d
 	}
 
 	// Plain-text fallback: treat response as final conclusion.
@@ -2110,9 +2634,14 @@ func buildSwarmLaneUserPrompt(
 	sess *SwarmSession,
 	spec SwarmRoleSpec,
 	caseContextSummary string,
+	laneWM *WorkingMemory,
 	steps []AgentStep,
 	followUp string,
 	followUpStartIdx int,
+	round int,
+	roundDirective string,
+	steeringMessages []string,
+	loopGuardHint string,
 	currentIter int,
 	stepBudget int,
 	redact bool,
@@ -2133,6 +2662,9 @@ func buildSwarmLaneUserPrompt(
 	fmt.Fprintf(&b, "Swarm Goal: %s\n", clean(sess.Goal))
 	fmt.Fprintf(&b, "Your Specialist Role: Phase %d — %s (%s)\n", spec.Phase, spec.TitleEN, spec.Role)
 	fmt.Fprintf(&b, "Execution Mode: %s\n", sess.ExecutionMode)
+	if round > 1 || sess.InfiniteMode {
+		fmt.Fprintf(&b, "Current Convergence Round: #%d\n", max(1, round))
+	}
 	if sess.TargetAPK != "" {
 		fmt.Fprintf(&b, "Target APK: %s\n", clean(sess.TargetAPK))
 	}
@@ -2200,11 +2732,30 @@ func buildSwarmLaneUserPrompt(
 		}
 	}
 
-	if len(steps) > 0 {
-		b.WriteString("\nYour Previous Steps:\n")
-		for i, st := range steps {
-			if followUp != "" && i == followUpStartIdx {
+	// Inject compacted WorkingMemory for this lane so long-running sessions remain strictly bounded.
+	compactedUpTo := 0
+	if laneWM != nil {
+		compactedUpTo = laneWM.CompactedUpToStep
+		if wmText := laneWM.FormatForPrompt(maxSwarmWorkingMemoryPromptBytes); wmText != "" {
+			b.WriteByte('\n')
+			b.WriteString(clean(wmText))
+			b.WriteByte('\n')
+		}
+	}
+
+	visibleSteps, startOffset := uncompactedStepsWithOffset(steps, compactedUpTo)
+	followUpRendered := false
+	if len(visibleSteps) > 0 {
+		if compactedUpTo > 0 {
+			fmt.Fprintf(&b, "\nYour Recent Steps (after compacted step #%d):\n", compactedUpTo)
+		} else {
+			b.WriteString("\nYour Previous Steps:\n")
+		}
+		for i, st := range visibleSteps {
+			absIdx := startOffset + i
+			if followUp != "" && absIdx == followUpStartIdx {
 				fmt.Fprintf(&b, "\n--- Follow-up Instruction ---\n%s\n---\n", clean(followUp))
+				followUpRendered = true
 			}
 			fmt.Fprintf(&b, "- Step #%d [status=%s", st.Index, st.Status)
 			if st.Tool != "" {
@@ -2235,8 +2786,23 @@ func buildSwarmLaneUserPrompt(
 		}
 	}
 
-	if followUp != "" && len(steps) <= followUpStartIdx {
+	if followUp != "" && !followUpRendered {
 		fmt.Fprintf(&b, "\nFollow-up Instruction:\n%s\n", clean(followUp))
+	}
+
+	if dir := strings.TrimSpace(roundDirective); dir != "" {
+		fmt.Fprintf(&b, "\n## Supervisor Convergence Directive (Round #%d):\n%s\n", max(1, round), clean(dir))
+	}
+
+	if len(steeringMessages) > 0 {
+		b.WriteString("\n## Live Operator Steering (PRIORITY — follow immediately):\n")
+		for _, msg := range steeringMessages {
+			fmt.Fprintf(&b, "- %s\n", clean(msg))
+		}
+	}
+
+	if hint := strings.TrimSpace(loopGuardHint); hint != "" {
+		fmt.Fprintf(&b, "\n## Loop Guard Warning (MANDATORY PIVOT):\n%s\n", clean(hint))
 	}
 
 	b.WriteString("\nDecide your next specialist action and return ONLY the strict JSON object.")
@@ -2476,9 +3042,14 @@ func readSwarmSessionFile(path string) (*SwarmSession, bool, error) {
 	if sess.Blackboard == nil {
 		sess.Blackboard = []SwarmBlackboardEntry{}
 	}
+	sess.Milestones = cloneMilestones(sess.Milestones)
+	if sess.CurrentRound < 1 {
+		sess.CurrentRound = 1
+	}
 	sess.ExecutionMode = normalizeSwarmExecMode(sess.ExecutionMode)
 	sess.MaxConcurrency = normalizeSwarmConcurrency(sess.MaxConcurrency)
 	sess.MaxStepsPerAgent = normalizeSwarmMaxSteps(sess.MaxStepsPerAgent)
+	sess.MaxRounds = normalizeSwarmMaxRounds(sess.MaxRounds, sess.InfiniteMode)
 	return &sess, true, nil
 }
 
@@ -2488,6 +3059,9 @@ func newIdleSwarmSession(caseID string) *SwarmSession {
 		ExecutionMode:    SwarmExecStaged,
 		MaxConcurrency:   defaultSwarmMaxConcurrency,
 		MaxStepsPerAgent: defaultSwarmMaxSteps,
+		CurrentRound:     1,
+		MaxRounds:        1,
+		Milestones:       defaultSwarmMilestones(),
 		Status:           SwarmStatusIdle,
 		Lanes:            []SwarmAgentLane{},
 		Blackboard:       []SwarmBlackboardEntry{},
@@ -2644,4 +3218,431 @@ func mergeUniqueStrings(base, extra []string) []string {
 		out = append(out, t)
 	}
 	return out
+}
+
+// --- 5-Stage Milestones, Multi-Round Supervisor Convergence, Waves & Steering Helpers ---
+
+var canonicalSwarmMilestones = []string{
+	SwarmMilestoneStaticMapped,
+	SwarmMilestoneDynamicCaptured,
+	SwarmMilestoneAlgoReproduced,
+	SwarmMilestoneParityVerified,
+	SwarmMilestoneServiceDeployed,
+}
+
+func defaultSwarmMilestones() map[string]string {
+	m := make(map[string]string, len(canonicalSwarmMilestones))
+	for _, k := range canonicalSwarmMilestones {
+		m[k] = MilestoneStatusPending
+	}
+	return m
+}
+
+func cloneMilestones(in map[string]string) map[string]string {
+	out := defaultSwarmMilestones()
+	for k, v := range in {
+		cleanKey := strings.ToLower(strings.TrimSpace(k))
+		if _, known := out[cleanKey]; known {
+			out[cleanKey] = normalizeMilestoneValue(v)
+		}
+	}
+	return out
+}
+
+func normalizeMilestoneValue(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case MilestoneStatusVerified, "done", "completed", "passed":
+		return MilestoneStatusVerified
+	case MilestoneStatusRunning, "active", "in_progress":
+		return MilestoneStatusRunning
+	case MilestoneStatusGap, "failed", "blocked", "missing":
+		return MilestoneStatusGap
+	default:
+		return MilestoneStatusPending
+	}
+}
+
+func countVerifiedMilestones(m map[string]string) int {
+	n := 0
+	for _, k := range canonicalSwarmMilestones {
+		if m[k] == MilestoneStatusVerified {
+			n++
+		}
+	}
+	return n
+}
+
+func normalizeSwarmMaxRounds(n int, infiniteMode bool) int {
+	if n < 0 {
+		return SwarmRoundsUnlimited
+	}
+	if n == 0 {
+		if infiniteMode {
+			return SwarmRoundsUnlimited
+		}
+		return 1
+	}
+	if n > 50 {
+		return 50
+	}
+	return n
+}
+
+func primaryMilestoneForRole(role string) string {
+	switch role {
+	case SwarmRoleStatic:
+		return SwarmMilestoneStaticMapped
+	case SwarmRoleDynamic:
+		return SwarmMilestoneDynamicCaptured
+	case SwarmRoleAlgo:
+		return SwarmMilestoneAlgoReproduced
+	case SwarmRoleDeploy:
+		return SwarmMilestoneServiceDeployed
+	default:
+		return ""
+	}
+}
+
+func confirmedMilestoneForRole(role string) string {
+	switch role {
+	case SwarmRoleStatic:
+		return SwarmMilestoneStaticMapped
+	case SwarmRoleDynamic:
+		return SwarmMilestoneDynamicCaptured
+	case SwarmRoleAlgo:
+		return SwarmMilestoneAlgoReproduced
+	case SwarmRoleDeploy:
+		return SwarmMilestoneServiceDeployed
+	default:
+		return ""
+	}
+}
+
+func (r *SwarmRunner) updateMilestone(
+	active *activeSwarmRun,
+	path string,
+	key string,
+	status string,
+	role string,
+	reason string,
+	emit func(SwarmEvent),
+) bool {
+	if active == nil {
+		return false
+	}
+	cleanKey := strings.ToLower(strings.TrimSpace(key))
+	cleanStatus := normalizeMilestoneValue(status)
+
+	r.mu.Lock()
+	if active.session == nil {
+		r.mu.Unlock()
+		return false
+	}
+	if active.session.Milestones == nil {
+		active.session.Milestones = defaultSwarmMilestones()
+	}
+	cur, ok := active.session.Milestones[cleanKey]
+	if !ok {
+		r.mu.Unlock()
+		return false
+	}
+	// Never downgrade an already verified milestone.
+	if cur == MilestoneStatusVerified && cleanStatus != MilestoneStatusVerified {
+		r.mu.Unlock()
+		return false
+	}
+	if cur == cleanStatus {
+		r.mu.Unlock()
+		return false
+	}
+	active.session.Milestones[cleanKey] = cleanStatus
+	milestonesCopy := cloneMilestones(active.session.Milestones)
+	sessionID := active.session.ID
+	caseID := active.session.CaseID
+	round := active.session.CurrentRound
+	r.mu.Unlock()
+
+	_ = r.persistSession(active, path)
+	if strings.TrimSpace(reason) == "" {
+		reason = fmt.Sprintf("Milestone %s -> %s", cleanKey, cleanStatus)
+	}
+	active.emit(emit, SwarmEvent{
+		SessionID:       sessionID,
+		CaseID:          caseID,
+		Phase:           SwarmEventMilestoneUpdated,
+		Role:            role,
+		Round:           round,
+		Milestone:       cleanKey,
+		MilestoneStatus: cleanStatus,
+		Milestones:      milestonesCopy,
+		Message:         reason,
+		Session:         r.snapshotActive(active),
+		Timestamp:       time.Now().UTC().Format(time.RFC3339),
+	})
+	return true
+}
+
+func (r *SwarmRunner) updateMilestonesFromToolSuccess(
+	active *activeSwarmRun,
+	path string,
+	role string,
+	toolName string,
+	args map[string]any,
+	output string,
+	emit func(SwarmEvent),
+) {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "apk_intake", "apk_inspect", "deobf_scan", "jadx_search_source", "static_analyze_so", "disasm_function":
+		r.updateMilestone(active, path, SwarmMilestoneStaticMapped, MilestoneStatusVerified, role, fmt.Sprintf("Tool %s verified static mapping.", toolName), emit)
+
+	case "frida_run_hook", "flow_detail":
+		r.updateMilestone(active, path, SwarmMilestoneDynamicCaptured, MilestoneStatusVerified, role, fmt.Sprintf("Tool %s captured dynamic runtime evidence.", toolName), emit)
+
+	case "flows_inspect":
+		if role == SwarmRoleDynamic {
+			r.updateMilestone(active, path, SwarmMilestoneDynamicCaptured, MilestoneStatusVerified, role, "Captured live traffic flows via flows_inspect.", emit)
+		}
+
+	case "workspace_file":
+		action := ""
+		if args != nil {
+			if s, ok := args["action"].(string); ok {
+				action = strings.ToLower(strings.TrimSpace(s))
+			}
+		}
+		if action == "write" || action == "append" || action == "patch" {
+			if role == SwarmRoleAlgo || role == SwarmRoleDeploy {
+				r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, role, "Persisted algorithm artifact via workspace_file.", emit)
+			}
+		}
+
+	case "workspace_run", "emulate_run":
+		if jsonBoolFieldTrue(output, "exit_code", true) || !jsonHasNonZeroExitCode(output) {
+			r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, role, fmt.Sprintf("Executed algorithm harness via %s.", toolName), emit)
+		}
+
+	case "crypto_analyze":
+		r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, role, "Verified cryptographic primitive via crypto_analyze.", emit)
+
+	case "verify_parity":
+		if jsonBoolFieldTrue(output, "matched", false) {
+			r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, role, "Algorithm reproduced and parity matched.", emit)
+			r.updateMilestone(active, path, SwarmMilestoneParityVerified, MilestoneStatusVerified, role, "Byte-for-byte parity verified via verify_parity.", emit)
+		}
+
+	case "http_probe":
+		if jsonBoolFieldTrue(output, "expect_passed", false) {
+			r.updateMilestone(active, path, SwarmMilestoneParityVerified, MilestoneStatusVerified, role, "Live endpoint assertion passed via http_probe.", emit)
+		}
+
+	case "promote_gateway", "export_deployment":
+		r.updateMilestone(active, path, SwarmMilestoneServiceDeployed, MilestoneStatusVerified, role, fmt.Sprintf("Deployment artifact ready via %s.", toolName), emit)
+	}
+}
+
+func (r *SwarmRunner) updateMilestonesFromBlackboardEntry(
+	active *activeSwarmRun,
+	path string,
+	entry SwarmBlackboardEntry,
+	emit func(SwarmEvent),
+) {
+	switch strings.ToLower(strings.TrimSpace(entry.Kind)) {
+	case "symbol":
+		r.updateMilestone(active, path, SwarmMilestoneStaticMapped, MilestoneStatusVerified, entry.Role, "Blackboard symbol mapped: "+entry.Title, emit)
+	case "hook":
+		r.updateMilestone(active, path, SwarmMilestoneDynamicCaptured, MilestoneStatusVerified, entry.Role, "Blackboard runtime hook captured: "+entry.Title, emit)
+	case "endpoint":
+		if entry.Role == SwarmRoleDynamic {
+			r.updateMilestone(active, path, SwarmMilestoneDynamicCaptured, MilestoneStatusVerified, entry.Role, "Blackboard endpoint captured: "+entry.Title, emit)
+		}
+	case "crypto":
+		r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, entry.Role, "Blackboard crypto primitive recorded: "+entry.Title, emit)
+	case "parity":
+		r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, entry.Role, "Blackboard parity evidence recorded: "+entry.Title, emit)
+		r.updateMilestone(active, path, SwarmMilestoneParityVerified, MilestoneStatusVerified, entry.Role, "Blackboard parity verified: "+entry.Title, emit)
+	case "gateway", "deploy":
+		r.updateMilestone(active, path, SwarmMilestoneServiceDeployed, MilestoneStatusVerified, entry.Role, "Blackboard deployment published: "+entry.Title, emit)
+	}
+}
+
+func jsonBoolFieldTrue(raw string, field string, matchZeroInt bool) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+		return false
+	}
+	val, exists := m[field]
+	if !exists {
+		return false
+	}
+	if b, ok := val.(bool); ok {
+		return b
+	}
+	if matchZeroInt {
+		if f, ok := val.(float64); ok {
+			return f == 0
+		}
+	}
+	return false
+}
+
+func jsonHasNonZeroExitCode(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &m); err != nil {
+		return false
+	}
+	if v, ok := m["exit_code"].(float64); ok && v != 0 {
+		return true
+	}
+	return false
+}
+
+func (r *SwarmRunner) markSteeringApplied(active *activeSwarmRun, path string, ids []string) {
+	if active == nil || len(ids) == 0 {
+		return
+	}
+	idSet := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		idSet[id] = struct{}{}
+	}
+	changed := false
+	r.mu.Lock()
+	if active.session != nil {
+		for i := range active.session.SteeringHistory {
+			if _, ok := idSet[active.session.SteeringHistory[i].ID]; ok && !active.session.SteeringHistory[i].Applied {
+				active.session.SteeringHistory[i].Applied = true
+				changed = true
+			}
+		}
+	}
+	r.mu.Unlock()
+	if changed {
+		_ = r.persistSession(active, path)
+	}
+}
+
+func buildSwarmWaves(lanes []SwarmAgentLane, runnable []bool, execMode string) [][]int {
+	var waves [][]int
+	if execMode == SwarmExecConcurrent {
+		all := make([]int, 0, len(lanes))
+		for i := range lanes {
+			if i < len(runnable) && runnable[i] {
+				all = append(all, i)
+			}
+		}
+		if len(all) > 0 {
+			waves = append(waves, all)
+		}
+		return waves
+	}
+
+	var wave1, wave2, wave3 []int
+	for i, lane := range lanes {
+		if i >= len(runnable) || !runnable[i] {
+			continue
+		}
+		switch {
+		case lane.Phase <= 2:
+			wave1 = append(wave1, i)
+		case lane.Phase == 3:
+			wave2 = append(wave2, i)
+		default:
+			wave3 = append(wave3, i)
+		}
+	}
+	if len(wave1) > 0 {
+		waves = append(waves, wave1)
+	}
+	if len(wave2) > 0 {
+		waves = append(waves, wave2)
+	}
+	if len(wave3) > 0 {
+		waves = append(waves, wave3)
+	}
+	return waves
+}
+
+// evaluateSwarmConvergence inspects lane statuses/verdicts and the 5-stage Milestones
+// after a round completes, returning whether convergence criteria are met, any unmet
+// milestones to flag as "gap", and targeted Round N+1 directives per needed role.
+func evaluateSwarmConvergence(sess *SwarmSession, roleSpecs []SwarmRoleSpec) (converged bool, gapMilestones []string, directives map[string]string) {
+	if sess == nil || len(roleSpecs) == 0 {
+		return true, nil, nil
+	}
+	laneByRole := make(map[string]SwarmAgentLane, len(sess.Lanes))
+	for _, ln := range sess.Lanes {
+		laneByRole[ln.Role] = ln
+	}
+	hasRole := make(map[string]bool, len(roleSpecs))
+	for _, sp := range roleSpecs {
+		hasRole[sp.Role] = true
+	}
+
+	milestones := cloneMilestones(sess.Milestones)
+	directives = make(map[string]string)
+	gapSet := make(map[string]bool)
+	addGap := func(mKey string) {
+		if milestones[mKey] != MilestoneStatusVerified && !gapSet[mKey] {
+			gapSet[mKey] = true
+			gapMilestones = append(gapMilestones, mKey)
+		}
+	}
+
+	laneNeedsRetry := func(role string) bool {
+		ln, ok := laneByRole[role]
+		if !ok {
+			return true
+		}
+		if ln.Status != SwarmLaneStatusCompleted {
+			return true
+		}
+		return normalizeVerdict(ln.Verdict, ln.Conclusion) != HarnessVerdictConfirmed
+	}
+
+	if hasRole[SwarmRoleStatic] {
+		if milestones[SwarmMilestoneStaticMapped] != MilestoneStatusVerified || laneNeedsRetry(SwarmRoleStatic) {
+			addGap(SwarmMilestoneStaticMapped)
+			directives[SwarmRoleStatic] = "Static mapping is incomplete or unconfirmed. Inspect remaining JNI/ELF symbols, obfuscated classes, and crypto constants, publish exact symbol entries to the Blackboard, and finish with verdict=confirmed."
+		}
+	}
+
+	if hasRole[SwarmRoleDynamic] {
+		if milestones[SwarmMilestoneDynamicCaptured] != MilestoneStatusVerified || laneNeedsRetry(SwarmRoleDynamic) {
+			addGap(SwarmMilestoneDynamicCaptured)
+			directives[SwarmRoleDynamic] = "Dynamic runtime capture is incomplete or unconfirmed. Capture concrete live request/signature samples or Frida trace evidence, publish hook/endpoint entries to the Blackboard, and finish with verdict=confirmed."
+		}
+	}
+
+	if hasRole[SwarmRoleAlgo] {
+		algoGap := milestones[SwarmMilestoneAlgoReproduced] != MilestoneStatusVerified
+		parityGap := milestones[SwarmMilestoneParityVerified] != MilestoneStatusVerified
+		if algoGap || parityGap || laneNeedsRetry(SwarmRoleAlgo) {
+			if algoGap {
+				addGap(SwarmMilestoneAlgoReproduced)
+			}
+			if parityGap {
+				addGap(SwarmMilestoneParityVerified)
+			}
+			directives[SwarmRoleAlgo] = "Algorithm reproduction or byte-for-byte parity is NOT yet verified (parity_verified gap). Review Blackboard evidence, refine your workspace script, run verify_parity or http_probe until exact match passes, publish a parity entry to the Blackboard, and finish with verdict=confirmed."
+		}
+	}
+
+	if hasRole[SwarmRoleDeploy] {
+		if milestones[SwarmMilestoneServiceDeployed] != MilestoneStatusVerified || laneNeedsRetry(SwarmRoleDeploy) {
+			addGap(SwarmMilestoneServiceDeployed)
+			directives[SwarmRoleDeploy] = "Service deployment is NOT yet verified (service_deployed gap). Promote the verified signer via promote_gateway and export the bundle via export_deployment, verify the endpoint via http_probe if applicable, publish deploy paths to the Blackboard, and finish with verdict=confirmed."
+		}
+	}
+
+	if len(directives) == 0 && len(gapMilestones) == 0 {
+		return true, nil, nil
+	}
+	return false, gapMilestones, directives
 }

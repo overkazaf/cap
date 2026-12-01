@@ -126,6 +126,10 @@ export function normalizeAgentSession(raw) {
       ? raw.skill_ids.map((id) => String(id || '').trim()).filter(Boolean)
       : [],
     max_steps: clampAgentMaxSteps(raw.max_steps),
+    compaction_count: Number.isFinite(Number(raw.compaction_count)) ? Math.max(0, Math.round(Number(raw.compaction_count))) : 0,
+    retry_count: Number.isFinite(Number(raw.retry_count)) ? Math.max(0, Math.round(Number(raw.retry_count))) : 0,
+    working_memory: raw.working_memory && typeof raw.working_memory === 'object' ? raw.working_memory : null,
+    steering_history: Array.isArray(raw.steering_history) ? raw.steering_history : [],
     steps,
     final_summary: typeof raw.final_summary === 'string' ? raw.final_summary : '',
     pending_approval: raw.pending_approval && typeof raw.pending_approval === 'object' ? raw.pending_approval : null,
@@ -346,7 +350,16 @@ export function applyAgentEvent(ev) {
   }
 
   const terminalPhases = new Set(['awaiting_approval', 'completed', 'paused', 'error'])
-  const activePhases = new Set(['started', 'thinking', 'tool_start', 'tool_done', 'step_saved'])
+  const activePhases = new Set([
+    'started',
+    'thinking',
+    'tool_start',
+    'tool_done',
+    'step_saved',
+    'compacted',
+    'retrying',
+    'steering_injected',
+  ])
   const sessStatus = ev.session?.status
 
   if (terminalPhases.has(phase) || (sessStatus && sessStatus !== 'running')) {
@@ -475,6 +488,22 @@ export async function approveAgentStep(caseId = '', approve = true, opts = {}) {
     aiAgentLiveMessage.set(err?.message || String(err))
     throw err
   }
+}
+
+/**
+ * Inject a live mid-flight steering guidance message into the active (or paused) AI Agent run.
+ */
+export async function steerAIAgent(caseId = '', message = '') {
+  const cleanMsg = String(message || '').trim()
+  if (!cleanMsg) {
+    throw new Error(translate('aiAgent.steering.emptyHint'))
+  }
+  const api = appApi()
+  if (!api?.SteerAIAgent) {
+    throw new Error(translate('aiAgent.toast.backendUnavailable'))
+  }
+  const targetCaseId = resolveCaseId(caseId || get(aiAgentSession)?.case_id)
+  return Boolean(await api.SteerAIAgent(targetCaseId, cleanMsg))
 }
 
 /**

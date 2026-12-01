@@ -173,13 +173,13 @@ func (a *App) StartAIAgent(req ai.AgentRunRequest) (*ai.AgentSession, error) {
 	}
 	req = a.hydrateAgentRequest(req)
 	toolCtx := newAgentToolContext(req)
-	specs := expertToolSpecs()
-	handler := a.makeExpertToolHandler(toolCtx)
+	specs := allExpertToolSpecs()
+	handler := a.makeAllExpertToolHandler(toolCtx)
 	return mgr.RunAgent(a.appBaseContext(), req, specs, handler, a.emitAgentEvent)
 }
 
 // ApproveAIAgentStep approves or skips a pending Step-by-Step tool execution and
-// resumes the persisted agent loop using the full 19-tool CAP expert registry.
+// resumes the persisted agent loop using the full 22-tool CAP expert registry.
 func (a *App) ApproveAIAgentStep(caseID string, approve bool) (*ai.AgentSession, error) {
 	mgr, err := a.ensureAIManager()
 	if err != nil {
@@ -196,9 +196,19 @@ func (a *App) ApproveAIAgentStep(caseID string, approve bool) (*ai.AgentSession,
 	}
 	req = a.hydrateAgentRequest(req)
 	toolCtx := newAgentToolContext(req)
-	specs := expertToolSpecs()
-	handler := a.makeExpertToolHandler(toolCtx)
+	specs := allExpertToolSpecs()
+	handler := a.makeAllExpertToolHandler(toolCtx)
 	return mgr.ApproveAgentStep(a.appBaseContext(), resolvedID, approve, specs, handler, a.emitAgentEvent)
+}
+
+// SteerAIAgent injects a live mid-flight operator guidance note into the active
+// (or paused) single-agent session for caseID.
+func (a *App) SteerAIAgent(caseID, message string) (bool, error) {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return false, err
+	}
+	return mgr.SteerAgent(a.resolveAgentCaseID(caseID), message), nil
 }
 
 // SetAIAgentMode switches the persisted (or active) AI Agent session's execution

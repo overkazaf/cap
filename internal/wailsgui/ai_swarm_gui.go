@@ -56,10 +56,10 @@ func (a *App) hydrateSwarmRequest(req ai.SwarmRunRequest) ai.SwarmRunRequest {
 }
 
 func (a *App) makeSwarmToolProvider(toolCtx *agentToolContext) ai.SwarmToolProvider {
-	allSpecs := expertToolSpecs()
-	handler := a.makeExpertToolHandler(toolCtx)
+	allSpecs := allExpertToolSpecs()
+	handler := a.makeAllExpertToolHandler(toolCtx)
 	return func(role string) ([]ai.AgentToolSpec, ai.AgentToolHandler) {
-		return filterToolsForRole(role, allSpecs), handler
+		return filterToolsForRoleV2(role, allSpecs), handler
 	}
 }
 
@@ -115,6 +115,16 @@ func (a *App) CancelAISwarm(caseID string) (bool, error) {
 		return false, err
 	}
 	return mgr.CancelSwarm(a.resolveAgentCaseID(caseID)), nil
+}
+
+// SteerAISwarm injects a live mid-flight operator guidance note into the active
+// (or paused) multi-agent swarm session for caseID (targeting a specific role or all lanes).
+func (a *App) SteerAISwarm(caseID, role, message string) (bool, error) {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return false, err
+	}
+	return mgr.SteerSwarm(a.resolveAgentCaseID(caseID), role, message), nil
 }
 
 // ClearAISwarmSession cancels any active swarm run and deletes its persisted cache file for caseID.

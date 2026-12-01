@@ -122,8 +122,8 @@ func (a *App) StartREHarness(req ai.HarnessRunRequest) (*ai.HarnessRun, error) {
 		TargetSO:     req.TargetSO,
 		DeviceSerial: req.DeviceSerial,
 	})
-	specs := expertToolSpecs()
-	handler := a.makeExpertToolHandler(toolCtx)
+	specs := allExpertToolSpecs()
+	handler := a.makeAllExpertToolHandler(toolCtx)
 	return mgr.RunHarness(a.appBaseContext(), req, specs, handler, a.emitHarnessEvent)
 }
 

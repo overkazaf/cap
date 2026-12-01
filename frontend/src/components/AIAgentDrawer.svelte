@@ -37,6 +37,7 @@
     loadAIAgentSession,
     runAIAgent,
     approveAgentStep,
+    steerAIAgent,
     cancelAIAgent,
     clearAIAgentCache,
     applyAgentEvent,
@@ -62,6 +63,8 @@
   let goalInput = ''
   let selectedPresetId = ''
   let followUpInput = ''
+  let steeringInput = ''
+  let steeringSending = false
 
   let starting = false
   let startingKind = '' // 'start' | 'continue' | 'followup'
@@ -841,6 +844,40 @@
         approvingAuto = false
         skipping = false
       }
+    }
+  }
+
+  async function handleSendSteering() {
+    if (!$aiAgentRunning || steeringSending) return
+    const text = String(steeringInput || '').trim()
+    if (!text) {
+      toast.warning(translate('aiAgent.steering.emptyHint'))
+      return
+    }
+    steeringSending = true
+    try {
+      const ok = await steerAIAgent(currentCaseId, text)
+      if (!destroyed) {
+        if (ok) {
+          steeringInput = ''
+          toast.info(translate('aiAgent.steering.sentToast'))
+        } else {
+          toast.error(translate('aiAgent.steering.failedToast', { error: translate('aiAgent.toast.backendUnavailable') }))
+        }
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiAgent.steering.failedToast', { error: err?.message || err }))
+      }
+    } finally {
+      if (!destroyed) steeringSending = false
+    }
+  }
+
+  function handleSteeringKeydown(e) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault()
+      handleSendSteering()
     }
   }
 
@@ -2094,20 +2131,29 @@
           </div>
 
           <div class="followup-row">
-            <label class="sr-only" for="ai-agent-followup-input">
-              {$t('aiAgent.followup.label')}
-            </label>
-            <input
-              id="ai-agent-followup-input"
-              type="text"
-              class="cap-input followup-input"
-              bind:value={followUpInput}
-              disabled={!$isAIConfigured || $aiAgentRunning || hasPendingApproval}
-              placeholder={$t('aiAgent.followup.placeholder')}
-              on:keydown={handleFollowUpKeydown}
-            />
-
             {#if $aiAgentRunning}
+              <label class="sr-only" for="ai-agent-steering-input">
+                {$t('aiAgent.steering.label')}
+              </label>
+              <input
+                id="ai-agent-steering-input"
+                type="text"
+                class="cap-input followup-input steering-live-input"
+                bind:value={steeringInput}
+                disabled={steeringSending}
+                placeholder={$t('aiAgent.steering.placeholder')}
+                on:keydown={handleSteeringKeydown}
+              />
+              <Button
+                variant="primary"
+                size="sm"
+                icon="send"
+                loading={steeringSending}
+                disabled={steeringSending || !steeringInput.trim()}
+                on:click={handleSendSteering}
+              >
+                {steeringSending ? $t('aiAgent.steering.sendingBtn') : $t('aiAgent.steering.sendBtn')}
+              </Button>
               <Button
                 variant="danger"
                 size="sm"
@@ -2118,6 +2164,18 @@
                 {stopping ? $t('aiAgent.live.stoppingBtn') : $t('aiAgent.live.stopBtn')}
               </Button>
             {:else}
+              <label class="sr-only" for="ai-agent-followup-input">
+                {$t('aiAgent.followup.label')}
+              </label>
+              <input
+                id="ai-agent-followup-input"
+                type="text"
+                class="cap-input followup-input"
+                bind:value={followUpInput}
+                disabled={!$isAIConfigured || hasPendingApproval}
+                placeholder={$t('aiAgent.followup.placeholder')}
+                on:keydown={handleFollowUpKeydown}
+              />
               <Button
                 variant={followUpInput.trim() ? 'secondary' : 'primary'}
                 size="sm"
@@ -3755,6 +3813,15 @@
   .followup-input {
     flex: 1;
     height: 32px;
+  }
+
+  .steering-live-input {
+    border-color: var(--accent-border);
+    background: color-mix(in srgb, var(--accent) 4%, var(--bg-surface));
+  }
+
+  .steering-live-input:focus {
+    border-color: var(--accent);
   }
 
   .agent-skills-bar {

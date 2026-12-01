@@ -1,9 +1,12 @@
 package wailsgui
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -395,5 +398,277 @@ func TestCancelAISwarmInFlight(t *testing.T) {
 	again, err := app.CancelAISwarm("case-cancel-swarm")
 	if err != nil || again {
 		t.Fatalf("expected (false, nil) on idle CancelAISwarm, got (%v, %v)", again, err)
+	}
+}
+
+func TestWails22ToolsSteeringAndDeployScriptBundling(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer func() {
+		if app.aiMgr != nil {
+			app.aiMgr.CancelAllSwarms()
+			app.aiMgr.CancelAllAgents()
+			app.aiMgr.CancelAllHarnesses()
+		}
+	}()
+
+	// 1. Confirm 22-tool registry wiring & V2 role scoping.
+	allSpecs := allExpertToolSpecs()
+	if len(allSpecs) != 22 {
+		t.Fatalf("allExpertToolSpecs() len = %d, want 22", len(allSpecs))
+	}
+	toolCtx := newAgentToolContext(ai.AgentRunRequest{CaseID: "case-deploy-bundle"})
+	provider := app.makeSwarmToolProvider(toolCtx)
+
+	algoSpecs, _ := provider(ai.SwarmRoleAlgo)
+	algoTools := make(map[string]bool, len(algoSpecs))
+	for _, s := range algoSpecs {
+		algoTools[s.Name] = true
+	}
+	for _, want := range []string{"workspace_file", "workspace_run", "http_probe", "verify_parity"} {
+		if !algoTools[want] {
+			t.Errorf("algo-restorer missing expected V2 tool %q", want)
+		}
+	}
+
+	staticSpecs, _ := provider(ai.SwarmRoleStatic)
+	staticTools := make(map[string]bool, len(staticSpecs))
+	for _, s := range staticSpecs {
+		staticTools[s.Name] = true
+	}
+	if !staticTools["workspace_file"] {
+		t.Errorf("static-analyst missing workspace_file")
+	}
+	if staticTools["http_probe"] {
+		t.Errorf("static-analyst should not expose http_probe")
+	}
+
+	// 2. Write workspace script artifacts + one disallowed extension, then run export_deployment.
+	handler := app.makeAllExpertToolHandler(toolCtx)
+	for _, item := range []struct {
+		path    string
+		content string
+	}{
+		{"sign.py", "print('ok')\n"},
+		{"sub/helper.js", "console.log('ok')\n"},
+		{"config.json", "{\"v\":1}\n"},
+		{"ignored.bin", "BINARY"},
+	} {
+		_, err := handler(context.Background(), ai.AgentToolCall{
+			Tool: "workspace_file",
+			Args: map[string]any{
+				"action":  "write",
+				"case_id": "case-deploy-bundle",
+				"path":    item.path,
+				"content": item.content,
+			},
+		})
+		if err != nil {
+			t.Fatalf("workspace_file write(%s): %v", item.path, err)
+		}
+	}
+
+	deployOut, err := handler(context.Background(), ai.AgentToolCall{
+		Tool: "export_deployment",
+		Args: map[string]any{
+			"case_id": "case-deploy-bundle",
+		},
+	})
+	if err != nil {
+		t.Fatalf("export_deployment: %v", err)
+	}
+	var deployParsed struct {
+		DeployDir   string   `json:"deploy_dir"`
+		ScriptsDir  string   `json:"scripts_dir"`
+		Files       []string `json:"files"`
+		ScriptFiles []string `json:"script_files"`
+	}
+	if err := json.Unmarshal([]byte(deployOut), &deployParsed); err != nil {
+		t.Fatalf("unmarshal export_deployment output: %v", err)
+	}
+	if len(deployParsed.ScriptFiles) != 3 {
+		t.Fatalf("expected 3 bundled script files (.py, .js, .json), got %d: %v", len(deployParsed.ScriptFiles), deployParsed.ScriptFiles)
+	}
+	if len(deployParsed.Files) != 6 {
+		t.Fatalf("expected 6 total files (3 bundle + 3 scripts), got %d: %v", len(deployParsed.Files), deployParsed.Files)
+	}
+	for _, rel := range []string{"sign.py", filepath.Join("sub", "helper.js"), "config.json"} {
+		full := filepath.Join(deployParsed.DeployDir, "scripts", rel)
+		if _, statErr := os.Stat(full); statErr != nil {
+			t.Errorf("expected bundled script %s on disk: %v", full, statErr)
+		}
+	}
+	if _, statErr := os.Stat(filepath.Join(deployParsed.DeployDir, "scripts", "ignored.bin")); !os.IsNotExist(statErr) {
+		t.Errorf("expected disallowed extension ignored.bin NOT to be bundled")
+	}
+
+	// 3. Verify SteerAISwarm and SteerAIAgent Wails RPCs end-to-end.
+	var sawSwarmSteer, sawAgentSteer atomic.Bool
+	swarmBlocked := make(chan struct{})
+	swarmRelease := make(chan struct{})
+	agentBlocked := make(chan struct{})
+	agentRelease := make(chan struct{})
+	var swarmCalls, agentCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var sysPrompt, userPrompt string
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				sysPrompt += m.Content
+			} else if m.Role == "user" {
+				userPrompt += m.Content
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		if strings.Contains(sysPrompt, "Swarm Lead Synthesizer") {
+			raw, _ := json.Marshal(map[string]any{
+				"executive_summary": "Steered swarm complete.",
+				"overall_verdict":   "confirmed",
+			})
+			content = string(raw)
+		} else if strings.Contains(sysPrompt, ai.SwarmRoleStatic) {
+			if strings.Contains(userPrompt, "Wails swarm steer check") {
+				sawSwarmSteer.Store(true)
+			}
+			if swarmCalls.Add(1) == 1 {
+				close(swarmBlocked)
+				<-swarmRelease
+				raw, _ := json.Marshal(map[string]any{
+					"thought": "Step 1",
+					"plan":    "List workspace",
+					"action":  "tool",
+					"tool":    "workspace_file",
+					"args":    map[string]any{"action": "list"},
+				})
+				content = string(raw)
+			} else {
+				raw, _ := json.Marshal(map[string]any{
+					"thought":      "Done",
+					"plan":         "Finish",
+					"action":       "finish",
+					"summary":      "Swarm steered cleanly.",
+					"key_findings": []string{"steered"},
+					"verdict":      "confirmed",
+					"confidence":   0.95,
+				})
+				content = string(raw)
+			}
+		} else {
+			if strings.Contains(userPrompt, "Wails agent steer check") {
+				sawAgentSteer.Store(true)
+			}
+			if agentCalls.Add(1) == 1 {
+				close(agentBlocked)
+				<-agentRelease
+				raw, _ := json.Marshal(map[string]any{
+					"thought": "Step 1",
+					"plan":    "List workspace",
+					"action":  "tool",
+					"tool":    "workspace_file",
+					"args":    map[string]any{"action": "list"},
+				})
+				content = string(raw)
+			} else {
+				raw, _ := json.Marshal(map[string]any{
+					"thought": "Done",
+					"plan":    "Finish",
+					"action":  "finish",
+					"summary": "Agent steered cleanly.",
+				})
+				content = string(raw)
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 8},
+		})
+	}))
+	defer srv.Close()
+
+	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
+		ID:       "p-wails-steer",
+		Name:     "Wails Steer",
+		Provider: ai.ProviderOpenAICompat,
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-wails-steer-123456",
+		Model:    "gpt-4.1",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertAIProfile: %v", err)
+	}
+	_ = app.SetActiveAIProfile("p-wails-steer")
+
+	// 3a. SteerAISwarm in-flight
+	swDone := make(chan *ai.SwarmSession, 1)
+	go func() {
+		s, runErr := app.StartAISwarm(ai.SwarmRunRequest{
+			CaseID:           "case-wails-steer-swarm",
+			Goal:             "Test Wails SteerAISwarm",
+			Roles:            []string{ai.SwarmRoleStatic},
+			MaxStepsPerAgent: 4,
+		})
+		if runErr != nil {
+			t.Errorf("StartAISwarm: %v", runErr)
+		}
+		swDone <- s
+	}()
+	select {
+	case <-swarmBlocked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for StartAISwarm")
+	}
+	okSwarm, err := app.SteerAISwarm("case-wails-steer-swarm", ai.SwarmRoleStatic, "Wails swarm steer check")
+	if err != nil || !okSwarm {
+		t.Fatalf("SteerAISwarm = (%v, %v), want (true, nil)", okSwarm, err)
+	}
+	close(swarmRelease)
+	select {
+	case <-swDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for steered swarm completion")
+	}
+	if !sawSwarmSteer.Load() {
+		t.Fatal("expected SteerAISwarm message to reach swarm lane on next turn")
+	}
+
+	// 3b. SteerAIAgent in-flight
+	agDone := make(chan *ai.AgentSession, 1)
+	go func() {
+		s, runErr := app.StartAIAgent(ai.AgentRunRequest{
+			CaseID:   "case-wails-steer-agent",
+			Goal:     "Test Wails SteerAIAgent",
+			Mode:     ai.AgentModeAuto,
+			MaxSteps: 4,
+		})
+		if runErr != nil {
+			t.Errorf("StartAIAgent: %v", runErr)
+		}
+		agDone <- s
+	}()
+	select {
+	case <-agentBlocked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for StartAIAgent")
+	}
+	okAgent, err := app.SteerAIAgent("case-wails-steer-agent", "Wails agent steer check")
+	if err != nil || !okAgent {
+		t.Fatalf("SteerAIAgent = (%v, %v), want (true, nil)", okAgent, err)
+	}
+	close(agentRelease)
+	select {
+	case <-agDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for steered agent completion")
+	}
+	if !sawAgentSteer.Load() {
+		t.Fatal("expected SteerAIAgent message to reach agent on next turn")
 	}
 }

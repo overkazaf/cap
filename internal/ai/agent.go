@@ -32,6 +32,9 @@ const (
 	AgentEventToolDone         = "tool_done"
 	AgentEventAwaitingApproval = "awaiting_approval"
 	AgentEventStepSaved        = "step_saved"
+	AgentEventCompacted        = "compacted"
+	AgentEventRetrying         = "retrying"
+	AgentEventSteeringInjected = "steering_injected"
 	AgentEventCompleted        = "completed"
 	AgentEventPaused           = "paused"
 	AgentEventError            = "error"
@@ -40,11 +43,13 @@ const (
 	// the model finishes, asks the user, hits an approval gate, or is cancelled.
 	AgentMaxStepsUnlimited = -1
 
-	defaultAgentMaxSteps    = 8
-	minAgentMaxSteps        = 1
-	maxAgentMaxSteps        = 200
-	maxAgentStepOutputBytes = 32 * 1024
-	maxAgentPromptStepBytes = 4096
+	defaultAgentMaxSteps             = 8
+	minAgentMaxSteps                 = 1
+	maxAgentMaxSteps                 = 200
+	maxAgentStepOutputBytes          = 32 * 1024
+	maxAgentPromptStepBytes          = 4096
+	maxAgentWorkingMemoryPromptBytes = 10000
+	maxAgentJSONRepairTurns          = 2
 )
 
 // AgentToolSpec describes one callable tool exposed to the ReAct agent.
@@ -87,27 +92,31 @@ func (s AgentStep) Clone() AgentStep {
 
 // AgentSession holds the complete persisted state of a case-scoped ReAct agent.
 type AgentSession struct {
-	CaseID                string      `json:"case_id"`
-	CaseName              string      `json:"case_name,omitempty"`
-	Goal                  string      `json:"goal"`
-	Mode                  string      `json:"mode"` // "auto" | "step"
-	Status                string      `json:"status"`
-	ProfileID             string      `json:"profile_id,omitempty"`
-	Model                 string      `json:"model,omitempty"`
-	TargetAPK             string      `json:"target_apk,omitempty"`
-	PackageName           string      `json:"package_name,omitempty"`
-	TargetSO              string      `json:"target_so,omitempty"`
-	DeviceSerial          string      `json:"device_serial,omitempty"`
-	SkillIDs              []string    `json:"skill_ids,omitempty"`
-	MaxSteps              int         `json:"max_steps"`
-	Steps                 []AgentStep `json:"steps"`
-	FinalSummary          string      `json:"final_summary,omitempty"`
-	PendingApproval       *AgentStep  `json:"pending_approval,omitempty"`
-	TotalPromptTokens     int         `json:"total_prompt_tokens"`
-	TotalCompletionTokens int         `json:"total_completion_tokens"`
-	LastError             string      `json:"last_error,omitempty"`
-	CreatedAt             string      `json:"created_at"`
-	UpdatedAt             string      `json:"updated_at"`
+	CaseID                string              `json:"case_id"`
+	CaseName              string              `json:"case_name,omitempty"`
+	Goal                  string              `json:"goal"`
+	Mode                  string              `json:"mode"` // "auto" | "step"
+	Status                string              `json:"status"`
+	ProfileID             string              `json:"profile_id,omitempty"`
+	Model                 string              `json:"model,omitempty"`
+	TargetAPK             string              `json:"target_apk,omitempty"`
+	PackageName           string              `json:"package_name,omitempty"`
+	TargetSO              string              `json:"target_so,omitempty"`
+	DeviceSerial          string              `json:"device_serial,omitempty"`
+	SkillIDs              []string            `json:"skill_ids,omitempty"`
+	MaxSteps              int                 `json:"max_steps"`
+	CompactionCount       int                 `json:"compaction_count,omitempty"`
+	WorkingMemory         *WorkingMemory      `json:"working_memory,omitempty"`
+	RetryCount            int                 `json:"retry_count,omitempty"`
+	SteeringHistory       []SwarmSteeringNote `json:"steering_history,omitempty"`
+	Steps                 []AgentStep         `json:"steps"`
+	FinalSummary          string              `json:"final_summary,omitempty"`
+	PendingApproval       *AgentStep          `json:"pending_approval,omitempty"`
+	TotalPromptTokens     int                 `json:"total_prompt_tokens"`
+	TotalCompletionTokens int                 `json:"total_completion_tokens"`
+	LastError             string              `json:"last_error,omitempty"`
+	CreatedAt             string              `json:"created_at"`
+	UpdatedAt             string              `json:"updated_at"`
 }
 
 // Clone returns a deep copy of AgentSession.
@@ -119,6 +128,8 @@ func (s *AgentSession) Clone() *AgentSession {
 	if s.SkillIDs != nil {
 		cp.SkillIDs = append([]string(nil), s.SkillIDs...)
 	}
+	cp.WorkingMemory = s.WorkingMemory.Clone()
+	cp.SteeringHistory = cloneSteeringNotes(s.SteeringHistory)
 	cp.Steps = make([]AgentStep, len(s.Steps))
 	for i, step := range s.Steps {
 		cp.Steps[i] = step.Clone()
@@ -151,22 +162,52 @@ type AgentRunRequest struct {
 
 // AgentEvent reports live progress transitions during RunAgent and ApproveAgentStep.
 type AgentEvent struct {
-	CaseID    string        `json:"case_id"`
-	Phase     string        `json:"phase"`
-	StepIndex int           `json:"step_index"`
-	Message   string        `json:"message,omitempty"`
-	Step      *AgentStep    `json:"step,omitempty"`
-	Session   *AgentSession `json:"session,omitempty"`
-	Timestamp string        `json:"timestamp"`
+	CaseID          string             `json:"case_id"`
+	Phase           string             `json:"phase"`
+	StepIndex       int                `json:"step_index"`
+	Attempt         int                `json:"attempt,omitempty"`
+	CompactionCount int                `json:"compaction_count,omitempty"`
+	Message         string             `json:"message,omitempty"`
+	Step            *AgentStep         `json:"step,omitempty"`
+	Steering        *SwarmSteeringNote `json:"steering,omitempty"`
+	Session         *AgentSession      `json:"session,omitempty"`
+	Timestamp       string             `json:"timestamp"`
 }
 
 // AgentToolHandler executes a single tool call selected by the ReAct agent.
 type AgentToolHandler func(ctx context.Context, call AgentToolCall) (string, error)
 
 type activeAgentRun struct {
-	cancel  context.CancelFunc
-	session *AgentSession
-	discard bool
+	cancel     context.CancelFunc
+	session    *AgentSession
+	discard    bool
+	emit       func(AgentEvent)
+	steeringMu sync.Mutex
+	steering   []SwarmSteeringNote
+}
+
+func (a *activeAgentRun) enqueueSteering(note SwarmSteeringNote) {
+	if a == nil {
+		return
+	}
+	a.steeringMu.Lock()
+	a.steering = append(a.steering, note)
+	a.steeringMu.Unlock()
+}
+
+func (a *activeAgentRun) drainSteering() []SwarmSteeringNote {
+	if a == nil {
+		return nil
+	}
+	a.steeringMu.Lock()
+	if len(a.steering) == 0 {
+		a.steeringMu.Unlock()
+		return nil
+	}
+	drained := append([]SwarmSteeringNote(nil), a.steering...)
+	a.steering = nil
+	a.steeringMu.Unlock()
+	return drained
 }
 
 // AgentRunner executes and persists case-scoped goal-driven ReAct agent sessions
@@ -177,6 +218,12 @@ type AgentRunner struct {
 	skillStore *SkillStore
 	client     *Client
 	agentDir   string
+
+	// Optional overrides for deterministic unit tests (0 = production defaults).
+	retryBaseDelay          time.Duration
+	retryMaxDelay           time.Duration
+	compactionCharThreshold int
+	compactionKeepRecent    int
 
 	fileMu  sync.Mutex // lock order: always acquire fileMu before mu
 	mu      sync.Mutex
@@ -526,6 +573,87 @@ func (r *AgentRunner) SwitchAgentMode(caseID, mode string) error {
 	return writeFileAtomicPrivate(path, data)
 }
 
+// SteerAgent injects a live operator guidance message into an active single-agent
+// run (delivered on the very next LLM turn) or appends it to a persisted paused/idle
+// session so it is consumed automatically on the next resume.
+func (r *AgentRunner) SteerAgent(caseID, message string) bool {
+	if r == nil {
+		return false
+	}
+	cleanID := strings.TrimSpace(caseID)
+	cleanMsg := strings.TrimSpace(message)
+	if cleanID == "" || cleanMsg == "" {
+		return false
+	}
+	path, err := r.sessionFilePath(cleanID)
+	if err != nil {
+		return false
+	}
+
+	note := SwarmSteeringNote{
+		ID:        generateHarnessID("steer"),
+		Message:   cleanMsg,
+		Round:     1,
+		Applied:   false,
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+	}
+
+	r.mu.Lock()
+	if run, ok := r.active[cleanID]; ok && run != nil && !run.discard {
+		run.enqueueSteering(note)
+		var stepIdx int
+		var snap *AgentSession
+		if run.session != nil {
+			cp := run.session.Clone()
+			cp.SteeringHistory = append(cp.SteeringHistory, note)
+			run.session = cp
+			stepIdx = len(cp.Steps)
+			snap = cp.Clone()
+		}
+		emitFn := run.emit
+		r.mu.Unlock()
+
+		noteCopy := note
+		emitAgentEvent(emitFn, AgentEvent{
+			CaseID:    cleanID,
+			Phase:     AgentEventSteeringInjected,
+			StepIndex: stepIdx,
+			Message:   "Live steering injected.",
+			Steering:  &noteCopy,
+			Session:   snap,
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+		})
+		return true
+	}
+	r.mu.Unlock()
+
+	r.fileMu.Lock()
+	defer r.fileMu.Unlock()
+
+	sess, exists, loadErr := readAgentSessionFile(path)
+	if loadErr != nil || !exists || sess == nil {
+		return false
+	}
+	sess.SteeringHistory = append(sess.SteeringHistory, note)
+	sess.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	if sess.CreatedAt == "" {
+		sess.CreatedAt = sess.UpdatedAt
+	}
+	if err := os.MkdirAll(r.agentDir, 0o700); err != nil {
+		return false
+	}
+	_ = os.Chmod(r.agentDir, 0o700)
+	data, err := json.MarshalIndent(sess, "", "  ")
+	if err != nil {
+		return false
+	}
+	data = append(data, '\n')
+	if err := writeFileAtomicPrivate(path, data); err != nil {
+		return false
+	}
+	return true
+}
+
 // --- Core ReAct Loop ---
 
 // RunAgent starts a new case-scoped ReAct agent loop or resumes/follows up an
@@ -558,7 +686,7 @@ func (r *AgentRunner) RunAgent(
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
-	run := &activeAgentRun{cancel: cancel}
+	run := &activeAgentRun{cancel: cancel, emit: emit}
 	if err := r.registerActiveRun(caseID, run, req.Locale); err != nil {
 		cancel()
 		return nil, err
@@ -721,7 +849,7 @@ func (r *AgentRunner) ApproveAgentStep(
 	r.mu.Unlock()
 
 	runCtx, cancel := context.WithCancel(ctx)
-	run := &activeAgentRun{cancel: cancel}
+	run := &activeAgentRun{cancel: cancel, emit: emit}
 	if err := r.registerActiveRun(cleanID, run, savedLocale); err != nil {
 		cancel()
 		return nil, err
@@ -873,6 +1001,17 @@ func (r *AgentRunner) executeLoop(
 	activeSkills := r.resolveAgentSkills(session.SkillIDs)
 	systemPrompt := buildAgentSystemPrompt(tools, locale, activeSkills...)
 	followUpStartIdx := len(session.Steps)
+	loopGuard := NewToolLoopGuard()
+	var loopGuardHint string
+
+	keepRecent := r.compactionKeepRecent
+	if keepRecent <= 0 {
+		keepRecent = DefaultKeepRecentSteps
+	}
+	charThreshold := r.compactionCharThreshold
+	if charThreshold <= 0 {
+		charThreshold = DefaultCompactionCharThreshold
+	}
 
 	for iter := 0; stepBudget < 0 || iter < stepBudget; iter++ {
 		if ctx.Err() != nil {
@@ -889,9 +1028,75 @@ func (r *AgentRunner) executeLoop(
 			return session.Clone(), nil
 		}
 
+		// 1. Automatic Rolling Context Compaction so prompt length stays strictly bounded across 500+ steps.
+		compactedUpTo := 0
+		if session.WorkingMemory != nil {
+			compactedUpTo = session.WorkingMemory.CompactedUpToStep
+		}
+		if NeedsCompaction(session.Steps, compactedUpTo, keepRecent, charThreshold) {
+			newMem, _, cPromptTok, cCompTok, didCompact := CompactStepsWithLLM(
+				ctx, r.client, profile, session.WorkingMemory, session.Steps, keepRecent, locale, cfg.RedactSecrets,
+			)
+			if ctx.Err() != nil {
+				session.Status = AgentStatusPaused
+				_ = r.persistSession(run, path, session)
+				emitAgentEvent(emit, AgentEvent{
+					CaseID:    session.CaseID,
+					Phase:     AgentEventPaused,
+					StepIndex: len(session.Steps),
+					Message:   "Agent paused by cancellation.",
+					Session:   session.Clone(),
+					Timestamp: time.Now().UTC().Format(time.RFC3339),
+				})
+				return session.Clone(), nil
+			}
+			if didCompact && newMem != nil {
+				session.WorkingMemory = newMem
+				session.CompactionCount = newMem.CompactionCount
+				session.TotalPromptTokens += cPromptTok
+				session.TotalCompletionTokens += cCompTok
+				if cPromptTok > 0 || cCompTok > 0 {
+					r.recordUsage(UsageRecord{
+						Kind:             UsageKindAgent,
+						ProfileID:        profile.ID,
+						Provider:         profile.Provider,
+						Model:            profile.Model,
+						CaseID:           session.CaseID,
+						Scope:            UsageKindAgent,
+						Label:            fmt.Sprintf("compaction #%d", session.CompactionCount),
+						PromptTokens:     cPromptTok,
+						CompletionTokens: cCompTok,
+						TotalTokens:      cPromptTok + cCompTok,
+						Success:          true,
+					})
+				}
+				_ = r.persistSession(run, path, session)
+				emitAgentEvent(emit, AgentEvent{
+					CaseID:          session.CaseID,
+					Phase:           AgentEventCompacted,
+					StepIndex:       len(session.Steps),
+					CompactionCount: session.CompactionCount,
+					Message:         fmt.Sprintf("Context auto-compacted (#%d, up to step #%d).", session.CompactionCount, newMem.CompactedUpToStep),
+					Session:         session.Clone(),
+					Timestamp:       time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+		}
+
+		// 2. Drain live mid-flight steering notes + any unapplied persisted steering notes.
+		steeringMessages := consumeAgentSteeringNotes(session, run.drainSteering())
+		if len(steeringMessages) > 0 {
+			_ = r.persistSession(run, path, session)
+		}
+
 		stepIdx := len(session.Steps) + 1
 		stepStart := time.Now()
-		userPrompt := buildAgentUserPrompt(session, followUp, followUpStartIdx, iter+1, stepBudget, cfg.RedactSecrets)
+		currentHint := loopGuardHint
+		loopGuardHint = ""
+		userPrompt := buildAgentUserPrompt(
+			session, followUp, followUpStartIdx, iter+1, stepBudget, cfg.RedactSecrets,
+			steeringMessages, currentHint,
+		)
 
 		emitAgentEvent(emit, AgentEvent{
 			CaseID:    session.CaseID,
@@ -900,8 +1105,39 @@ func (r *AgentRunner) executeLoop(
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		})
 
+		retryPolicy := RetryPolicy{
+			MaxRetries:    4,
+			BaseDelay:     r.retryBaseDelay,
+			MaxDelay:      r.retryMaxDelay,
+			MinTimeoutSec: DefaultResilientAgentTimeoutSec,
+			OnRetry: func(attempt int, statusCode int, reason string, wait time.Duration) {
+				session.RetryCount++
+				r.mu.Lock()
+				if run != nil && !run.discard && run.session != nil {
+					cp := run.session.Clone()
+					cp.RetryCount = session.RetryCount
+					run.session = cp
+				}
+				r.mu.Unlock()
+				retryMsg := fmt.Sprintf("Transient provider retry #%d", attempt)
+				if statusCode > 0 {
+					retryMsg = fmt.Sprintf("Transient provider retry #%d (HTTP %d, backoff %s): %s", attempt, statusCode, wait.Round(time.Millisecond), reason)
+				} else if reason != "" {
+					retryMsg = fmt.Sprintf("Transient provider retry #%d (backoff %s): %s", attempt, wait.Round(time.Millisecond), reason)
+				}
+				emitAgentEvent(emit, AgentEvent{
+					CaseID:    session.CaseID,
+					Phase:     AgentEventRetrying,
+					StepIndex: stepIdx,
+					Attempt:   attempt,
+					Message:   retryMsg,
+					Timestamp: time.Now().UTC().Format(time.RFC3339),
+				})
+			},
+		}
+
 		llmStart := time.Now()
-		comp, err := r.client.Complete(ctx, profile, systemPrompt, userPrompt)
+		comp, err := r.client.CompleteResilient(ctx, profile, systemPrompt, userPrompt, retryPolicy)
 		llmLatencyMs := time.Since(llmStart).Milliseconds()
 		if ctx.Err() != nil {
 			session.Status = AgentStatusPaused
@@ -943,7 +1179,54 @@ func (r *AgentRunner) executeLoop(
 			return session.Clone(), errors.New(errMsg)
 		}
 
-		decision := parseAgentDecision(comp.Content)
+		// 3. Strict JSON parsing with up to 2 Self-Healing Repair Turns on malformed/truncated output.
+		totalPromptTok := comp.PromptTokens
+		totalCompTok := comp.CompletionTokens
+		combinedRawThinking := comp.Thinking
+		lastRawContent := comp.Content
+		decision, parsedOK := parseAgentDecisionStrict(lastRawContent)
+		if !parsedOK && (len(tools) > 0 || looksLikeMalformedJSON(lastRawContent)) {
+			for repairTurn := 1; repairTurn <= maxAgentJSONRepairTurns; repairTurn++ {
+				if ctx.Err() != nil {
+					break
+				}
+				repairPrompt := userPrompt + "\n\n" + BuildJSONRepairPrompt(lastRawContent, locale)
+				repairStart := time.Now()
+				repairComp, repairErr := r.client.CompleteResilient(ctx, profile, systemPrompt, repairPrompt, retryPolicy)
+				llmLatencyMs += time.Since(repairStart).Milliseconds()
+				if ctx.Err() != nil {
+					session.Status = AgentStatusPaused
+					_ = r.persistSession(run, path, session)
+					emitAgentEvent(emit, AgentEvent{
+						CaseID:    session.CaseID,
+						Phase:     AgentEventPaused,
+						StepIndex: stepIdx,
+						Message:   "Agent paused by cancellation.",
+						Session:   session.Clone(),
+						Timestamp: time.Now().UTC().Format(time.RFC3339),
+					})
+					return session.Clone(), nil
+				}
+				if repairErr != nil {
+					break
+				}
+				totalPromptTok += repairComp.PromptTokens
+				totalCompTok += repairComp.CompletionTokens
+				if repairComp.Thinking != "" {
+					combinedRawThinking = combineThinking(combinedRawThinking, repairComp.Thinking)
+				}
+				lastRawContent = repairComp.Content
+				if d, ok := parseAgentDecisionStrict(lastRawContent); ok {
+					decision = d
+					parsedOK = true
+					break
+				}
+			}
+		}
+		if !parsedOK {
+			decision = parseAgentDecision(lastRawContent)
+		}
+
 		usageLabel := fmt.Sprintf("step #%d", stepIdx)
 		switch decision.Action {
 		case "tool":
@@ -961,12 +1244,12 @@ func (r *AgentRunner) executeLoop(
 			CaseID:           session.CaseID,
 			Scope:            UsageKindAgent,
 			Label:            usageLabel,
-			PromptTokens:     comp.PromptTokens,
-			CompletionTokens: comp.CompletionTokens,
+			PromptTokens:     totalPromptTok,
+			CompletionTokens: totalCompTok,
 			LatencyMs:        llmLatencyMs,
 			Success:          true,
 		})
-		combinedThinking := combineThinking(comp.Thinking, decision.Thought)
+		combinedThinking := combineThinking(combinedRawThinking, decision.Thought)
 		if combinedThinking != "" {
 			combinedThinking = RedactLiteralSecrets(combinedThinking, profileSecrets...)
 		}
@@ -977,11 +1260,11 @@ func (r *AgentRunner) executeLoop(
 			Status:           "thinking",
 			Thinking:         combinedThinking,
 			Plan:             RedactLiteralSecrets(strings.TrimSpace(decision.Plan), profileSecrets...),
-			PromptTokens:     comp.PromptTokens,
-			CompletionTokens: comp.CompletionTokens,
+			PromptTokens:     totalPromptTok,
+			CompletionTokens: totalCompTok,
 		}
-		session.TotalPromptTokens += comp.PromptTokens
-		session.TotalCompletionTokens += comp.CompletionTokens
+		session.TotalPromptTokens += totalPromptTok
+		session.TotalCompletionTokens += totalCompTok
 
 		emitAgentEvent(emit, AgentEvent{
 			CaseID:    session.CaseID,
@@ -1082,6 +1365,9 @@ func (r *AgentRunner) executeLoop(
 				step.Status = "error"
 				step.Error = fmt.Sprintf("unknown tool %q", toolName)
 				step.DurationMs = time.Since(stepStart).Milliseconds()
+				if stuck, hint := loopGuard.Record(step.Tool, step.ToolArgs, true, step.Error); stuck {
+					loopGuardHint = hint
+				}
 				session.Steps = append(session.Steps, step)
 				if err := r.persistSession(run, path, session); err != nil {
 					return nil, err
@@ -1164,6 +1450,9 @@ func (r *AgentRunner) executeLoop(
 				step.Status = "done"
 				step.Output = cleanOut
 			}
+			if stuck, hint := loopGuard.Record(step.Tool, step.ToolArgs, step.Status == "error", step.Error); stuck {
+				loopGuardHint = hint
+			}
 
 			emitAgentEvent(emit, AgentEvent{
 				CaseID:    session.CaseID,
@@ -1209,6 +1498,46 @@ func (r *AgentRunner) executeLoop(
 
 // --- Internal Helpers ---
 
+func consumeAgentSteeringNotes(session *AgentSession, drained []SwarmSteeringNote) []string {
+	if session == nil {
+		return nil
+	}
+	seenIDs := make(map[string]int, len(session.SteeringHistory))
+	for i, n := range session.SteeringHistory {
+		if n.ID != "" {
+			seenIDs[n.ID] = i
+		}
+	}
+	for _, note := range drained {
+		if note.ID != "" {
+			if _, exists := seenIDs[note.ID]; exists {
+				continue
+			}
+			seenIDs[note.ID] = len(session.SteeringHistory)
+		}
+		session.SteeringHistory = append(session.SteeringHistory, note)
+	}
+	var messages []string
+	for i := range session.SteeringHistory {
+		if !session.SteeringHistory[i].Applied && strings.TrimSpace(session.SteeringHistory[i].Message) != "" {
+			session.SteeringHistory[i].Applied = true
+			messages = append(messages, strings.TrimSpace(session.SteeringHistory[i].Message))
+		}
+	}
+	return messages
+}
+
+func looksLikeMalformedJSON(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return true
+	}
+	low := strings.ToLower(trimmed)
+	return strings.ContainsAny(trimmed, "{}") ||
+		strings.Contains(trimmed, "```") ||
+		strings.Contains(low, "<think")
+}
+
 type agentDecision struct {
 	Thought string         `json:"thought"`
 	Plan    string         `json:"plan"`
@@ -1218,68 +1547,85 @@ type agentDecision struct {
 	Summary string         `json:"summary"`
 }
 
+func parseAgentDecisionFromJSON(cand string) (agentDecision, bool) {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(cand), &probe); err != nil || len(probe) == 0 {
+		return agentDecision{}, false
+	}
+	recognized := false
+	for _, k := range []string{"action", "tool", "thought", "plan", "summary"} {
+		if _, ok := probe[k]; ok {
+			recognized = true
+			break
+		}
+	}
+	if !recognized {
+		return agentDecision{}, false
+	}
+	var d agentDecision
+	if err := json.Unmarshal([]byte(cand), &d); err != nil {
+		return agentDecision{}, false
+	}
+	d.Thought = strings.TrimSpace(d.Thought)
+	d.Plan = strings.TrimSpace(d.Plan)
+	d.Tool = strings.TrimSpace(d.Tool)
+	d.Summary = strings.TrimSpace(d.Summary)
+
+	switch strings.ToLower(strings.TrimSpace(d.Action)) {
+	case "tool", "call_tool", "use_tool":
+		d.Action = "tool"
+	case "ask_user", "ask", "question", "clarify":
+		d.Action = "ask_user"
+	case "finish", "final", "done", "complete":
+		d.Action = "finish"
+	case "":
+		if d.Tool != "" {
+			d.Action = "tool"
+		} else {
+			d.Action = "finish"
+		}
+	default:
+		if d.Tool != "" {
+			d.Action = "tool"
+		} else {
+			d.Action = "finish"
+		}
+	}
+
+	if d.Action == "tool" && d.Tool == "" {
+		d.Action = "finish"
+		if d.Summary == "" {
+			d.Summary = d.Plan
+		}
+		if d.Summary == "" {
+			d.Summary = d.Thought
+		}
+	}
+	return d, true
+}
+
+func parseAgentDecisionStrict(raw string) (agentDecision, bool) {
+	cand, ok := ExtractStrictJSONObject(raw)
+	if !ok {
+		return agentDecision{}, false
+	}
+	return parseAgentDecisionFromJSON(cand)
+}
+
 func parseAgentDecision(raw string) agentDecision {
 	cleaned := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
 	if cleaned == "" {
 		return agentDecision{Action: "finish", Summary: ""}
 	}
+	if d, ok := parseAgentDecisionStrict(cleaned); ok {
+		return d
+	}
 
 	candidates := collectJSONCandidates(cleaned)
 	for _, cand := range candidates {
-		var probe map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(cand), &probe); err != nil || len(probe) == 0 {
-			continue
+		if d, ok := parseAgentDecisionFromJSON(cand); ok {
+			return d
 		}
-		recognized := false
-		for _, k := range []string{"action", "tool", "thought", "plan", "summary"} {
-			if _, ok := probe[k]; ok {
-				recognized = true
-				break
-			}
-		}
-		if !recognized {
-			continue
-		}
-		var d agentDecision
-		if err := json.Unmarshal([]byte(cand), &d); err != nil {
-			continue
-		}
-		d.Thought = strings.TrimSpace(d.Thought)
-		d.Plan = strings.TrimSpace(d.Plan)
-		d.Tool = strings.TrimSpace(d.Tool)
-		d.Summary = strings.TrimSpace(d.Summary)
-
-		switch strings.ToLower(strings.TrimSpace(d.Action)) {
-		case "tool", "call_tool", "use_tool":
-			d.Action = "tool"
-		case "ask_user", "ask", "question", "clarify":
-			d.Action = "ask_user"
-		case "finish", "final", "done", "complete":
-			d.Action = "finish"
-		case "":
-			if d.Tool != "" {
-				d.Action = "tool"
-			} else {
-				d.Action = "finish"
-			}
-		default:
-			if d.Tool != "" {
-				d.Action = "tool"
-			} else {
-				d.Action = "finish"
-			}
-		}
-
-		if d.Action == "tool" && d.Tool == "" {
-			d.Action = "finish"
-			if d.Summary == "" {
-				d.Summary = d.Plan
-			}
-			if d.Summary == "" {
-				d.Summary = d.Thought
-			}
-		}
-		return d
 	}
 
 	// Plain-text fallback: treat model reply as final summary.
@@ -1347,6 +1693,8 @@ func buildAgentUserPrompt(
 	currentIter int,
 	stepBudget int,
 	redact bool,
+	steeringMessages []string,
+	loopGuardHint string,
 ) string {
 	clean := func(s string) string {
 		if !redact || s == "" {
@@ -1380,11 +1728,29 @@ func buildAgentUserPrompt(
 		fmt.Fprintf(&b, "Step Budget: %d of %d in current run\n", currentIter, stepBudget)
 	}
 
-	if len(session.Steps) > 0 {
-		b.WriteString("\nPrevious Steps:\n")
-		for i, st := range session.Steps {
-			if followUp != "" && i == followUpStartIdx {
+	compactedUpTo := 0
+	if session.WorkingMemory != nil {
+		compactedUpTo = session.WorkingMemory.CompactedUpToStep
+		if wmText := session.WorkingMemory.FormatForPrompt(maxAgentWorkingMemoryPromptBytes); wmText != "" {
+			b.WriteByte('\n')
+			b.WriteString(clean(wmText))
+			b.WriteByte('\n')
+		}
+	}
+
+	visibleSteps, startOffset := uncompactedStepsWithOffset(session.Steps, compactedUpTo)
+	followUpRendered := false
+	if len(visibleSteps) > 0 {
+		if compactedUpTo > 0 {
+			fmt.Fprintf(&b, "\nRecent Steps (after compacted step #%d):\n", compactedUpTo)
+		} else {
+			b.WriteString("\nPrevious Steps:\n")
+		}
+		for i, st := range visibleSteps {
+			absIdx := startOffset + i
+			if followUp != "" && absIdx == followUpStartIdx {
 				fmt.Fprintf(&b, "\n--- Follow-up Instruction ---\n%s\n---\n", clean(followUp))
+				followUpRendered = true
 			}
 			fmt.Fprintf(&b, "- Step #%d [status=%s", st.Index, st.Status)
 			if st.Tool != "" {
@@ -1415,8 +1781,19 @@ func buildAgentUserPrompt(
 		}
 	}
 
-	if followUp != "" && len(session.Steps) <= followUpStartIdx {
+	if followUp != "" && !followUpRendered {
 		fmt.Fprintf(&b, "\nFollow-up Instruction:\n%s\n", clean(followUp))
+	}
+
+	if len(steeringMessages) > 0 {
+		b.WriteString("\n## Live Operator Steering (PRIORITY — incorporate immediately):\n")
+		for _, msg := range steeringMessages {
+			fmt.Fprintf(&b, "- %s\n", clean(msg))
+		}
+	}
+
+	if hint := strings.TrimSpace(loopGuardHint); hint != "" {
+		fmt.Fprintf(&b, "\n## Loop Guard Warning (MANDATORY PIVOT):\n%s\n", clean(hint))
 	}
 
 	b.WriteString("\nDecide the next action and return ONLY the strict JSON object.")

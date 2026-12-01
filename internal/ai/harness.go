@@ -56,22 +56,40 @@ const (
 	UsageKindHarness = "harness"
 	UsageKindWriteup = "writeup"
 
-	maxHarnessProfiles       = 6
-	defaultHarnessMaxSteps   = 8
-	minHarnessMaxSteps       = 1
-	maxHarnessMaxSteps       = maxAgentMaxSteps
-	maxHarnessWriteups       = 10
-	maxHarnessContextBytes   = 24 * 1024
-	maxHarnessSkillBodyBytes = 12 * 1024
-	maxHarnessPromptStepLen  = 4096
+	maxHarnessProfiles        = 6
+	defaultHarnessMaxSteps    = 8
+	minHarnessMaxSteps        = 1
+	maxHarnessMaxSteps        = maxAgentMaxSteps
+	maxHarnessWriteups        = 10
+	maxHarnessContextBytes    = 24 * 1024
+	maxHarnessSkillBodyBytes  = 12 * 1024
+	maxHarnessPromptStepLen   = 4096
+	maxWriteupSkillBodyBytes  = 48 * 1024
+	maxWriteupContextBytes    = 28 * 1024
+	maxWriteupStepOutputBytes = 3000
+	minWriteupMaxTokens       = 16384
+	minWriteupTimeoutSec      = 180
 )
 
 var (
-	htmlTitleTagRe     = regexp.MustCompile(`(?is)<title\b[^>]*>(.*?)</title>`)
-	htmlH1TagRe        = regexp.MustCompile(`(?is)<h1\b[^>]*>(.*?)</h1>`)
-	htmlBodyOpenTagRe  = regexp.MustCompile(`(?is)^\s*<body\b[^>]*>`)
-	htmlBodyCloseTagRe = regexp.MustCompile(`(?is)</body>\s*$`)
-	htmlStripTagRe     = regexp.MustCompile(`(?s)<[^>]+>`)
+	htmlTitleTagRe                = regexp.MustCompile(`(?is)<title\b[^>]*>(.*?)</title>`)
+	htmlH1TagRe                   = regexp.MustCompile(`(?is)<h1\b[^>]*>(.*?)</h1>`)
+	htmlTitleDivRe                = regexp.MustCompile(`(?is)<div\b[^>]*class=["'][^"']*\btitle\b[^"']*["'][^>]*>(.*?)</div>`)
+	htmlBodyOpenTagRe             = regexp.MustCompile(`(?is)^\s*<body\b[^>]*>`)
+	htmlBodyCloseTagRe            = regexp.MustCompile(`(?is)</body>\s*$`)
+	htmlStripTagRe                = regexp.MustCompile(`(?s)<[^>]+>`)
+	htmlH2TagRe                   = regexp.MustCompile(`(?i)<h2\b`)
+	htmlTableTagRe                = regexp.MustCompile(`(?i)<table\b`)
+	htmlSVGTagRe                  = regexp.MustCompile(`(?i)<svg\b`)
+	htmlPreTagRe                  = regexp.MustCompile(`(?i)<pre\b`)
+	htmlHeadCloseTagRe            = regexp.MustCompile(`(?i)</head>`)
+	htmlOpenTagRe                 = regexp.MustCompile(`(?i)<html\b[^>]*>`)
+	htmlBodyCloseRe               = regexp.MustCompile(`(?i)</body>`)
+	htmlArticleCloseRe            = regexp.MustCompile(`(?i)</article>`)
+	htmlMainCloseRe               = regexp.MustCompile(`(?i)</main>`)
+	htmlPaperDivCloseBeforeBodyRe = regexp.MustCompile(`(?is)(</div>\s*)(</body>)`)
+	mdTableSepLineRe              = regexp.MustCompile(`^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$`)
+	digitHalfGlyphRe              = regexp.MustCompile(`([0-9])½`)
 )
 
 // HarnessSkillContext carries a decoupled snapshot of a skill's prompt and
@@ -160,19 +178,52 @@ func (c *HarnessConsensus) Clone() *HarnessConsensus {
 	return &cp
 }
 
+// WriteupQualityMetrics reports deterministic structural completeness checks
+// for a generated Markdown or arXiv HTML writeup.
+type WriteupQualityMetrics struct {
+	Sections    int      `json:"sections"`
+	Tables      int      `json:"tables"`
+	Figures     int      `json:"figures"` // inline <svg> count for html_arxiv; mermaid blocks for markdown
+	CodeBlocks  int      `json:"code_blocks"`
+	CharCount   int      `json:"char_count"`
+	HasHouseCSS bool     `json:"has_house_css,omitempty"`
+	Passed      bool     `json:"passed"`
+	Missing     []string `json:"missing,omitempty"`
+}
+
+// Clone returns a deep copy of WriteupQualityMetrics.
+func (q *WriteupQualityMetrics) Clone() *WriteupQualityMetrics {
+	if q == nil {
+		return nil
+	}
+	cp := *q
+	if q.Missing != nil {
+		cp.Missing = append([]string(nil), q.Missing...)
+	}
+	return &cp
+}
+
 // GeneratedWriteup stores a skill-generated Markdown or arXiv HTML report.
 type GeneratedWriteup struct {
-	ID               string `json:"id"`
-	SkillID          string `json:"skill_id"`
-	SkillName        string `json:"skill_name"`
-	Format           string `json:"format"` // "markdown" | "html_arxiv"
-	Title            string `json:"title"`
-	Content          string `json:"content"`
-	SavedPath        string `json:"saved_path,omitempty"`
-	Model            string `json:"model,omitempty"`
-	PromptTokens     int    `json:"prompt_tokens,omitempty"`
-	CompletionTokens int    `json:"completion_tokens,omitempty"`
-	CreatedAt        string `json:"created_at"`
+	ID               string                 `json:"id"`
+	SkillID          string                 `json:"skill_id"`
+	SkillName        string                 `json:"skill_name"`
+	Format           string                 `json:"format"` // "markdown" | "html_arxiv"
+	Title            string                 `json:"title"`
+	Content          string                 `json:"content"`
+	SavedPath        string                 `json:"saved_path,omitempty"`
+	Model            string                 `json:"model,omitempty"`
+	PromptTokens     int                    `json:"prompt_tokens,omitempty"`
+	CompletionTokens int                    `json:"completion_tokens,omitempty"`
+	Quality          *WriteupQualityMetrics `json:"quality,omitempty"`
+	CreatedAt        string                 `json:"created_at"`
+}
+
+// Clone returns a deep copy of GeneratedWriteup.
+func (w GeneratedWriteup) Clone() GeneratedWriteup {
+	cp := w
+	cp.Quality = w.Quality.Clone()
+	return cp
 }
 
 // HarnessRun persists a case-scoped multi-model RE harness run, consensus, and writeups.
@@ -224,7 +275,10 @@ func (r *HarnessRun) Clone() *HarnessRun {
 	}
 	cp.Consensus = r.Consensus.Clone()
 	if r.Writeups != nil {
-		cp.Writeups = append([]GeneratedWriteup(nil), r.Writeups...)
+		cp.Writeups = make([]GeneratedWriteup, len(r.Writeups))
+		for i, w := range r.Writeups {
+			cp.Writeups[i] = w.Clone()
+		}
 	}
 	return &cp
 }
@@ -1630,13 +1684,29 @@ func (r *HarnessRunner) generateWriteupForActive(
 		skillName = skillID
 	}
 
+	// Boost output token budget and timeout so the model has full room to author
+	// comprehensive, publication-grade reports with inline SVGs / Mermaid & tables.
+	writeProfile := profile.Clone()
+	if writeProfile.MaxTokens < minWriteupMaxTokens {
+		writeProfile.MaxTokens = minWriteupMaxTokens
+	}
+	if writeProfile.MaxTokens > MaxTokensLimit {
+		writeProfile.MaxTokens = MaxTokensLimit
+	}
+	if writeProfile.TimeoutSec < minWriteupTimeoutSec {
+		writeProfile.TimeoutSec = minWriteupTimeoutSec
+	}
+	if writeProfile.TimeoutSec > MaxTimeoutSec {
+		writeProfile.TimeoutSec = MaxTimeoutSec
+	}
+
 	active.emit(emit, HarnessEvent{
 		RunID:     runSnap.ID,
 		CaseID:    runSnap.CaseID,
 		Phase:     HarnessEventWriting,
-		ProfileID: profile.ID,
-		Model:     profile.Model,
-		Message:   fmt.Sprintf("Generating %s writeup with %s (%s)...", format, skillName, profile.Model),
+		ProfileID: writeProfile.ID,
+		Model:     writeProfile.Model,
+		Message:   fmt.Sprintf("Generating %s writeup with %s (%s)...", format, skillName, writeProfile.Model),
 		Run:       runSnap,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	})
@@ -1644,8 +1714,28 @@ func (r *HarnessRunner) generateWriteupForActive(
 	systemPrompt := buildWriteupSystemPrompt(skill, format, req.Author, locale)
 	userPrompt := buildWriteupUserPrompt(runSnap, req, format)
 
+	cleanWriteupOutput := func(raw string) string {
+		out := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+		if format == WriteupFormatHTMLArxiv {
+			out = stripMarkdownCodeFence(out, "html", "htm", "xml")
+		} else {
+			out = unwrapOuterMarkdownFence(out)
+		}
+		// Always remove provider credentials; also apply full RedactSecrets when requested.
+		if req.RedactSecrets {
+			out = RedactLiteralSecrets(out, profileSecrets...)
+		} else {
+			for _, sec := range profileSecrets {
+				if st := strings.TrimSpace(sec); st != "" {
+					out = strings.ReplaceAll(out, st, "[REDACTED]")
+				}
+			}
+		}
+		return out
+	}
+
 	start := time.Now()
-	comp, err := r.client.Complete(ctx, profile, systemPrompt, userPrompt)
+	comp, err := r.client.Complete(ctx, writeProfile, systemPrompt, userPrompt)
 	latencyMs := time.Since(start).Milliseconds()
 
 	if ctx.Err() != nil {
@@ -1654,9 +1744,9 @@ func (r *HarnessRunner) generateWriteupForActive(
 	if err != nil {
 		r.recordUsage(UsageRecord{
 			Kind:      UsageKindWriteup,
-			ProfileID: profile.ID,
-			Provider:  profile.Provider,
-			Model:     profile.Model,
+			ProfileID: writeProfile.ID,
+			Provider:  writeProfile.Provider,
+			Model:     writeProfile.Model,
 			CaseID:    runSnap.CaseID,
 			Scope:     UsageKindWriteup,
 			Label:     fmt.Sprintf("writeup · %s", skillID),
@@ -1668,9 +1758,9 @@ func (r *HarnessRunner) generateWriteupForActive(
 
 	r.recordUsage(UsageRecord{
 		Kind:             UsageKindWriteup,
-		ProfileID:        profile.ID,
-		Provider:         profile.Provider,
-		Model:            profile.Model,
+		ProfileID:        writeProfile.ID,
+		Provider:         writeProfile.Provider,
+		Model:            writeProfile.Model,
 		CaseID:           runSnap.CaseID,
 		Scope:            UsageKindWriteup,
 		Label:            fmt.Sprintf("writeup · %s", skillID),
@@ -1681,20 +1771,69 @@ func (r *HarnessRunner) generateWriteupForActive(
 		Success:          true,
 	})
 
-	content := strings.TrimSpace(strings.TrimPrefix(comp.Content, "\uFEFF"))
-	if format == WriteupFormatHTMLArxiv {
-		content = stripMarkdownCodeFence(content, "html", "htm", "xml")
-	} else {
-		content = unwrapOuterMarkdownFence(content)
-	}
+	totalPromptTokens := comp.PromptTokens
+	totalCompletionTokens := comp.CompletionTokens
 
-	// Always remove provider credentials; also apply full RedactSecrets when requested.
-	if req.RedactSecrets {
-		content = RedactLiteralSecrets(content, profileSecrets...)
-	} else {
-		for _, sec := range profileSecrets {
-			if st := strings.TrimSpace(sec); st != "" {
-				content = strings.ReplaceAll(content, st, "[REDACTED]")
+	content := cleanWriteupOutput(comp.Content)
+	q1 := EvaluateWriteupQuality(content, format)
+
+	// Automatic 1-round quality expansion pass if the first draft misses mandatory
+	// structural requirements (sections, tables, inline SVGs / Mermaid, house CSS, depth).
+	if !q1.Passed && ctx.Err() == nil {
+		active.emit(emit, HarnessEvent{
+			RunID:     runSnap.ID,
+			CaseID:    runSnap.CaseID,
+			Phase:     HarnessEventWriting,
+			ProfileID: writeProfile.ID,
+			Model:     writeProfile.Model,
+			Message:   fmt.Sprintf("Draft missing required structure (%s); running strict expansion pass...", strings.Join(q1.Missing, "; ")),
+			Run:       runSnap,
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+		})
+
+		expansionPrompt := buildWriteupExpansionPrompt(content, userPrompt, q1, format, req.Author, locale)
+		expStart := time.Now()
+		expComp, expErr := r.client.Complete(ctx, writeProfile, systemPrompt, expansionPrompt)
+		expLatencyMs := time.Since(expStart).Milliseconds()
+
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if expErr != nil {
+			r.recordUsage(UsageRecord{
+				Kind:      UsageKindWriteup,
+				ProfileID: writeProfile.ID,
+				Provider:  writeProfile.Provider,
+				Model:     writeProfile.Model,
+				CaseID:    runSnap.CaseID,
+				Scope:     UsageKindWriteup,
+				Label:     fmt.Sprintf("writeup · %s (expansion)", skillID),
+				LatencyMs: expLatencyMs,
+				Success:   false,
+			})
+			// Keep the first-pass draft gracefully instead of failing the whole writeup.
+		} else {
+			r.recordUsage(UsageRecord{
+				Kind:             UsageKindWriteup,
+				ProfileID:        writeProfile.ID,
+				Provider:         writeProfile.Provider,
+				Model:            writeProfile.Model,
+				CaseID:           runSnap.CaseID,
+				Scope:            UsageKindWriteup,
+				Label:            fmt.Sprintf("writeup · %s (expansion)", skillID),
+				PromptTokens:     expComp.PromptTokens,
+				CompletionTokens: expComp.CompletionTokens,
+				TotalTokens:      expComp.PromptTokens + expComp.CompletionTokens,
+				LatencyMs:        expLatencyMs,
+				Success:          true,
+			})
+			totalPromptTokens += expComp.PromptTokens
+			totalCompletionTokens += expComp.CompletionTokens
+
+			expanded := cleanWriteupOutput(expComp.Content)
+			q2 := EvaluateWriteupQuality(expanded, format)
+			if isBetterWriteupQuality(q2, q1, format) {
+				content = expanded
 			}
 		}
 	}
@@ -1706,8 +1845,9 @@ func (r *HarnessRunner) generateWriteupForActive(
 	}
 
 	if format == WriteupFormatHTMLArxiv {
-		content = ensureSelfContainedHTMLDocument(content, title, req.Author, locale)
+		content = ensureSelfContainedHTMLDocument(content, title, req.Author, locale, runSnap)
 	}
+	finalQuality := EvaluateWriteupQuality(content, format)
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	writeup := GeneratedWriteup{
@@ -1717,9 +1857,10 @@ func (r *HarnessRunner) generateWriteupForActive(
 		Format:           format,
 		Title:            title,
 		Content:          content,
-		Model:            profile.Model,
-		PromptTokens:     comp.PromptTokens,
-		CompletionTokens: comp.CompletionTokens,
+		Model:            writeProfile.Model,
+		PromptTokens:     totalPromptTokens,
+		CompletionTokens: totalCompletionTokens,
+		Quality:          finalQuality,
 		CreatedAt:        now,
 	}
 
@@ -1732,9 +1873,13 @@ func (r *HarnessRunner) generateWriteupForActive(
 	}
 
 	r.mu.Lock()
-	active.run.Writeups = append(active.run.Writeups, writeup)
+	active.run.Writeups = append(active.run.Writeups, writeup.Clone())
 	if len(active.run.Writeups) > maxHarnessWriteups {
-		active.run.Writeups = append([]GeneratedWriteup(nil), active.run.Writeups[len(active.run.Writeups)-maxHarnessWriteups:]...)
+		trimmed := make([]GeneratedWriteup, maxHarnessWriteups)
+		for i, w := range active.run.Writeups[len(active.run.Writeups)-maxHarnessWriteups:] {
+			trimmed[i] = w.Clone()
+		}
+		active.run.Writeups = trimmed
 	}
 	if active.run.WriteupSkillID == "" {
 		active.run.WriteupSkillID = skillID
@@ -1746,7 +1891,7 @@ func (r *HarnessRunner) generateWriteupForActive(
 		return nil, err
 	}
 
-	cp := writeup
+	cp := writeup.Clone()
 	return &cp, nil
 }
 
@@ -2051,22 +2196,23 @@ func buildWriteupSystemPrompt(skill HarnessSkillContext, format, author, locale 
 		b.WriteString(`
 OUTPUT FORMAT CONTRACT (html_arxiv):
 - Output a SINGLE complete, self-contained HTML5 document starting with <!DOCTYPE html>.
-- Embed all CSS inline inside <style> (zero external CDN links or external fonts/scripts).
-- Format it like an arXiv / LaTeX security research paper (centered title, author byline, abstract box, numbered sections, clean tables, monospace code/hex blocks, findings summary).
+- Embed the FULL house CSS stylesheet inline inside <head><style>...</style></head> (zero external CDN links, external fonts, or JavaScript).
+- Produce a comprehensive, publication-grade arXiv security research paper (NEVER a brief outline): include centered title, single-line monospace byline, abstract + core-findings callout, numbered <h2> sections (at least 6–9), at least 4–5 structured <table> elements with bottom <caption>, at least 3 distinct light-theme inline <svg viewBox="0 0 760 H"> diagrams inside <figure><div class="dg">...</div><figcaption>...</figcaption></figure>, <pre class="term"> tool dumps, blue .callout / amber .callout.warn boxes, .evidence three-verdict tags, glossary, numbered references, and masking footnotes.
+- Use decimal star ratings (e.g. 3.5★) — NEVER use the ½ glyph.
 - Do NOT wrap your HTML output in markdown code fences (` + "```html" + `). Output raw HTML directly.
 `)
 	} else {
 		b.WriteString(`
 OUTPUT FORMAT CONTRACT (markdown):
-- Output clean, well-structured GitHub-Flavored Markdown starting with a single H1 (# Title) heading.
-- Include executive summary, target metadata, methodology, concrete evidence/artifacts, cross-model findings (if present), and reproduction/remediation steps.
+- Output comprehensive, publication-grade GitHub-Flavored Markdown starting with a single H1 (# Title) heading (NEVER a brief outline).
+- Include at least 5–8 ## sections, at least 4 structured GFM Markdown tables (Target Info, Key Functions/Addresses, Evidence-Confidence Matrix, Five-Layer P0/P1/P2 Hardening Roadmap), at least 2 distinct Mermaid diagrams (` + "```mermaid" + ` flowchart + sequenceDiagram), and at least 2 non-Mermaid fenced code blocks (redacted tool outputs, disassembly/pseudocode, Frida hooks).
 - Do NOT wrap the entire document inside an outer markdown code fence.
 `)
 	}
 
 	if body := strings.TrimSpace(skill.PromptBody); body != "" {
-		if len(body) > maxHarnessSkillBodyBytes {
-			body = truncatePrefixUTF8(body, maxHarnessSkillBodyBytes) + "\n... [skill body truncated]"
+		if len(body) > maxWriteupSkillBodyBytes {
+			body = truncatePrefixUTF8(body, maxWriteupSkillBodyBytes) + "\n... [skill body truncated]"
 		}
 		b.WriteString("\nSkill Instructions:\n")
 		b.WriteString(body)
@@ -2134,6 +2280,17 @@ func buildWriteupUserPrompt(run *HarnessRun, req WriteupGenerateRequest, format 
 					fmt.Fprintf(&b, "- %s\n", clean(d))
 				}
 			}
+			if len(run.Consensus.ModelComparison) > 0 {
+				b.WriteString("Model Comparison:\n")
+				models := make([]string, 0, len(run.Consensus.ModelComparison))
+				for k := range run.Consensus.ModelComparison {
+					models = append(models, k)
+				}
+				sort.Strings(models)
+				for _, m := range models {
+					fmt.Fprintf(&b, "- %s: %s\n", m, clean(run.Consensus.ModelComparison[m]))
+				}
+			}
 			if len(run.Consensus.RecommendedNext) > 0 {
 				b.WriteString("Recommended Next Steps:\n")
 				for _, n := range run.Consensus.RecommendedNext {
@@ -2145,8 +2302,11 @@ func buildWriteupUserPrompt(run *HarnessRun, req WriteupGenerateRequest, format 
 		if len(run.Trials) > 0 {
 			b.WriteString("\n=== Multi-Model Trial Evidence ===\n")
 			for i, tr := range run.Trials {
-				fmt.Fprintf(&b, "\nTrial #%d: %s (status=%s, verdict=%s, steps=%d)\n",
-					i+1, tr.Model, tr.Status, tr.Verdict, len(tr.Steps))
+				fmt.Fprintf(&b, "\nTrial #%d: %s (provider=%s, status=%s, verdict=%s, confidence=%.2f, steps=%d)\n",
+					i+1, tr.Model, tr.Provider, tr.Status, tr.Verdict, tr.Confidence, len(tr.Steps))
+				if tr.Error != "" {
+					fmt.Fprintf(&b, "Trial Error: %s\n", clean(tr.Error))
+				}
 				if tr.Conclusion != "" {
 					fmt.Fprintf(&b, "Conclusion: %s\n", clean(tr.Conclusion))
 				}
@@ -2154,14 +2314,36 @@ func buildWriteupUserPrompt(run *HarnessRun, req WriteupGenerateRequest, format 
 					fmt.Fprintf(&b, "- Finding: %s\n", clean(f))
 				}
 				for _, st := range tr.Steps {
-					if st.Tool == "" {
-						continue
+					label := st.Tool
+					if label == "" {
+						label = "reasoning"
 					}
-					out := clean(st.Output)
-					if len(out) > 1200 {
-						out = truncatePrefixUTF8(out, 1200) + "... [truncated]"
+					fmt.Fprintf(&b, "  * Step #%d [%s] (%s):\n", st.Index, label, st.Status)
+					if plan := strings.TrimSpace(st.Plan); plan != "" {
+						fmt.Fprintf(&b, "    Plan: %s\n", clean(plan))
 					}
-					fmt.Fprintf(&b, "  * Step #%d [%s] (%s): %s\n", st.Index, st.Tool, st.Status, out)
+					if think := strings.TrimSpace(st.Thinking); think != "" {
+						think = clean(think)
+						if len(think) > 600 {
+							think = truncatePrefixUTF8(think, 600) + "... [truncated]"
+						}
+						fmt.Fprintf(&b, "    Thinking: %s\n", think)
+					}
+					if len(st.ToolArgs) > 0 {
+						if rawArgs, err := json.Marshal(st.ToolArgs); err == nil {
+							fmt.Fprintf(&b, "    Args: %s\n", clean(string(rawArgs)))
+						}
+					}
+					if out := strings.TrimSpace(st.Output); out != "" {
+						out = clean(out)
+						if len(out) > maxWriteupStepOutputBytes {
+							out = truncatePrefixUTF8(out, maxWriteupStepOutputBytes) + "... [truncated]"
+						}
+						fmt.Fprintf(&b, "    Output:\n%s\n", out)
+					}
+					if errStr := strings.TrimSpace(st.Error); errStr != "" {
+						fmt.Fprintf(&b, "    Error: %s\n", clean(errStr))
+					}
 				}
 			}
 		}
@@ -2169,10 +2351,10 @@ func buildWriteupUserPrompt(run *HarnessRun, req WriteupGenerateRequest, format 
 
 	if ctxSum := strings.TrimSpace(req.CaseContextSummary); ctxSum != "" {
 		ctxSum = clean(ctxSum)
-		if len(ctxSum) > maxHarnessContextBytes {
-			ctxSum = truncatePrefixUTF8(ctxSum, maxHarnessContextBytes) + "\n... [case context truncated]"
+		if len(ctxSum) > maxWriteupContextBytes {
+			ctxSum = truncatePrefixUTF8(ctxSum, maxWriteupContextBytes) + "\n... [case context truncated]"
 		}
-		b.WriteString("\n=== Case Context & Artifacts ===\n")
+		b.WriteString("\n=== Case Context & Pinned Artifacts ===\n")
 		b.WriteString(ctxSum)
 		b.WriteByte('\n')
 	}
@@ -2183,7 +2365,52 @@ func buildWriteupUserPrompt(run *HarnessRun, req WriteupGenerateRequest, format 
 		b.WriteByte('\n')
 	}
 
-	b.WriteString("\nProduce the complete writeup now following the exact output format contract.")
+	b.WriteString("\nProduce the complete, comprehensive, deeply detailed writeup now following the exact output format contract and ALL mandatory figure/table requirements.")
+	return b.String()
+}
+
+func buildWriteupExpansionPrompt(draft, originalUserPrompt string, q *WriteupQualityMetrics, format, author, locale string) string {
+	var b strings.Builder
+	b.WriteString("Your previous draft failed CAP's strict structural quality audit and is too brief or missing mandatory components.\n")
+	if q != nil && len(q.Missing) > 0 {
+		b.WriteString("\nMISSING / FAILED REQUIREMENTS (FIX EVERY SINGLE ONE):\n")
+		for _, item := range q.Missing {
+			fmt.Fprintf(&b, "- %s\n", item)
+		}
+	}
+
+	if format == WriteupFormatHTMLArxiv {
+		b.WriteString(`
+MANDATORY EXPANSION DIRECTIVES (html_arxiv):
+1. Rewrite and expand the draft into a COMPLETE, self-contained HTML5 academic paper starting directly with <!DOCTYPE html> (NO markdown fences).
+2. Embed the EXACT house CSS stylesheet inside <head><style>...</style></head> (including .paper, .title, .subtitle, .abstract, .keywords, b{font-weight:400}, .callout, .callout.warn, pre.term, .tag, .evidence, .dg, caption{caption-side:bottom}, figcaption, .refs, .footnotes, @media print).
+3. Include at least 6–9 numbered <h2> sections, at least 5 structured <table> elements (each with <caption><span class="fl">表 N.</span> ...</caption>), at least 3 distinct light-theme inline <svg viewBox="0 0 760 H"> diagrams inside <figure><div class="dg">...</div><figcaption>...</figcaption></figure>, and <pre class="term"> evidence dumps.
+4. Keep every factual claim strictly grounded in the Original Evidence below; mark unproven items explicitly with <span class="evidence">未证明</span> and amber .callout.warn boxes. Use decimal stars (e.g. 3.5★), never ½.
+`)
+	} else {
+		b.WriteString(`
+MANDATORY EXPANSION DIRECTIVES (markdown):
+1. Rewrite and expand the draft into a COMPLETE, deeply detailed GitHub-Flavored Markdown technical writeup starting directly with a single # Title (NO outer code fence).
+2. Include at least 5–8 ## sections, at least 4 structured GFM Markdown tables (Target Info, Key Functions/Addresses, Evidence-Confidence Matrix, Five-Layer P0/P1/P2 Hardening Roadmap), at least 2 distinct Mermaid diagrams (` + "```mermaid" + ` flowchart + sequenceDiagram), and at least 2 non-Mermaid fenced code blocks with redacted tool dumps / pseudocode.
+3. Ground every finding in the Original Evidence below, clearly separating confirmed evidence from unproven hypotheses, and mask all sensitive secrets.
+`)
+	}
+	if a := strings.TrimSpace(author); a != "" {
+		fmt.Fprintf(&b, "Author byline to preserve: %s\n", a)
+	}
+	if NormalizeLocale(locale) == "zh-CN" {
+		b.WriteString("Language: Simplified Chinese (简体中文) with exact technical identifiers.\n")
+	}
+
+	draftPreview := strings.TrimSpace(draft)
+	if len(draftPreview) > 12*1024 {
+		draftPreview = truncatePrefixUTF8(draftPreview, 12*1024) + "\n... [draft truncated]"
+	}
+	b.WriteString("\n=== Previous Draft (To Expand & Fix) ===\n")
+	b.WriteString(draftPreview)
+	b.WriteString("\n\n=== Original Case Evidence & Requirements ===\n")
+	b.WriteString(originalUserPrompt)
+	b.WriteString("\n\nOutput ONLY the complete, fully compliant final document now.")
 	return b.String()
 }
 
@@ -2405,79 +2632,434 @@ func unwrapExactOuterFence(trimmed string) (string, bool) {
 	return strings.TrimSpace(strings.Join(lines[1:len(lines)-1], "\n")), true
 }
 
-func ensureSelfContainedHTMLDocument(content, title, author, locale string) string {
+// EvaluateWriteupQuality audits structural completeness of a generated
+// Markdown or arXiv HTML writeup without calling an LLM.
+func EvaluateWriteupQuality(content, format string) *WriteupQualityMetrics {
 	trimmed := strings.TrimSpace(content)
+	m := &WriteupQualityMetrics{
+		CharCount: len([]rune(trimmed)),
+	}
+
+	if format == WriteupFormatHTMLArxiv {
+		m.Sections = len(htmlH2TagRe.FindAllStringIndex(trimmed, -1))
+		m.Tables = len(htmlTableTagRe.FindAllStringIndex(trimmed, -1))
+		m.Figures = len(htmlSVGTagRe.FindAllStringIndex(trimmed, -1))
+		m.CodeBlocks = len(htmlPreTagRe.FindAllStringIndex(trimmed, -1))
+		m.HasHouseCSS = hasArxivHouseCSS(trimmed)
+
+		if m.Sections < 6 {
+			m.Missing = append(m.Missing, fmt.Sprintf("need at least 6 <h2> sections (found %d)", m.Sections))
+		}
+		if m.Tables < 4 {
+			m.Missing = append(m.Missing, fmt.Sprintf("need at least 4 <table> data tables (found %d)", m.Tables))
+		}
+		if m.Figures < 2 {
+			m.Missing = append(m.Missing, fmt.Sprintf("need at least 2 inline <svg> figures (found %d)", m.Figures))
+		}
+		if m.CodeBlocks < 1 {
+			m.Missing = append(m.Missing, fmt.Sprintf("need at least 1 <pre> code/dump block (found %d)", m.CodeBlocks))
+		}
+		if !m.HasHouseCSS {
+			m.Missing = append(m.Missing, "missing arXiv house CSS markers (.paper, .callout, .evidence)")
+		}
+		if m.CharCount < 3500 {
+			m.Missing = append(m.Missing, fmt.Sprintf("content too brief: need at least 3500 characters (found %d)", m.CharCount))
+		}
+		m.Passed = len(m.Missing) == 0
+		return m
+	}
+
+	// Markdown structural audit.
+	lines := strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n")
+	inFence := false
+	fenceChar := byte(0)
+	fenceLen := 0
+
+	for _, line := range lines {
+		lt := strings.TrimSpace(line)
+		if !inFence {
+			if ch, n, info, ok := parseFenceOpen(lt); ok {
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+				lang := ""
+				if fields := strings.Fields(strings.ToLower(info)); len(fields) > 0 {
+					lang = fields[0]
+				}
+				if lang == "mermaid" {
+					m.Figures++
+				} else {
+					m.CodeBlocks++
+				}
+				continue
+			}
+			if strings.HasPrefix(lt, "## ") {
+				m.Sections++
+			} else if mdTableSepLineRe.MatchString(line) {
+				m.Tables++
+			}
+		} else {
+			if isFenceClose(lt, fenceChar, fenceLen) {
+				inFence = false
+				fenceChar = 0
+				fenceLen = 0
+			}
+		}
+	}
+
+	if m.Sections < 5 {
+		m.Missing = append(m.Missing, fmt.Sprintf("need at least 5 ## sections (found %d)", m.Sections))
+	}
+	if m.Tables < 3 {
+		m.Missing = append(m.Missing, fmt.Sprintf("need at least 3 GFM Markdown tables (found %d)", m.Tables))
+	}
+	if m.Figures < 2 {
+		m.Missing = append(m.Missing, fmt.Sprintf("need at least 2 mermaid diagrams (found %d)", m.Figures))
+	}
+	if m.CodeBlocks < 2 {
+		m.Missing = append(m.Missing, fmt.Sprintf("need at least 2 fenced code blocks (found %d)", m.CodeBlocks))
+	}
+	if m.CharCount < 1800 {
+		m.Missing = append(m.Missing, fmt.Sprintf("content too brief: need at least 1800 characters (found %d)", m.CharCount))
+	}
+	m.Passed = len(m.Missing) == 0
+	return m
+}
+
+func parseFenceOpen(trimmedLine string) (fenceChar byte, fenceLen int, info string, ok bool) {
+	if len(trimmedLine) < 3 {
+		return 0, 0, "", false
+	}
+	ch := trimmedLine[0]
+	if ch != '`' && ch != '~' {
+		return 0, 0, "", false
+	}
+	n := 0
+	for n < len(trimmedLine) && trimmedLine[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, "", false
+	}
+	rest := strings.TrimSpace(trimmedLine[n:])
+	// Backtick info strings cannot contain backticks in CommonMark (prevents inline ```code``` false positives).
+	if ch == '`' && strings.ContainsRune(rest, '`') {
+		return 0, 0, "", false
+	}
+	return ch, n, rest, true
+}
+
+func isFenceClose(trimmedLine string, fenceChar byte, minLen int) bool {
+	if len(trimmedLine) < minLen {
+		return false
+	}
+	for i := 0; i < len(trimmedLine); i++ {
+		if trimmedLine[i] != fenceChar {
+			return false
+		}
+	}
+	return true
+}
+
+func scoreWriteupQuality(q *WriteupQualityMetrics, format string) int {
+	if q == nil {
+		return 0
+	}
+	score := 0
+	if q.Passed {
+		score += 10000
+	}
+	score += minInt(q.Sections, 12) * 100
+	score += minInt(q.Tables, 8) * 150
+	score += minInt(q.Figures, 6) * 200
+	if format == WriteupFormatHTMLArxiv {
+		score += minInt(q.CodeBlocks, 6) * 80
+		if q.HasHouseCSS {
+			score += 300
+		}
+	} else {
+		score += minInt(q.CodeBlocks, 8) * 100
+	}
+	score += minInt(q.CharCount, 20000) / 20
+	return score
+}
+
+func isBetterWriteupQuality(candidate, baseline *WriteupQualityMetrics, format string) bool {
+	if candidate == nil {
+		return false
+	}
+	if baseline == nil {
+		return true
+	}
+	if candidate.Passed && !baseline.Passed {
+		return true
+	}
+	if !candidate.Passed && baseline.Passed {
+		return false
+	}
+	return scoreWriteupQuality(candidate, format) > scoreWriteupQuality(baseline, format)
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func hasArxivHouseCSS(content string) bool {
+	return strings.Contains(content, ".paper") &&
+		strings.Contains(content, ".callout") &&
+		strings.Contains(content, ".evidence")
+}
+
+func replaceHalfStarGlyph(s string) string {
+	if !strings.ContainsRune(s, '½') {
+		return s
+	}
+	// Preserve numeric decimal formatting for "3½★" -> "3.5★" before replacing any standalone "½" -> "0.5".
+	s = digitHalfGlyphRe.ReplaceAllString(s, "${1}.5")
+	return strings.ReplaceAll(s, "½", "0.5")
+}
+
+func ensureSelfContainedHTMLDocument(content, title, author, locale string, run *HarnessRun) string {
+	trimmed := replaceHalfStarGlyph(strings.TrimSpace(content))
 	low := strings.ToLower(trimmed)
 
-	if strings.HasPrefix(low, "<!doctype html") && strings.Contains(low, "<html") {
+	var doc string
+	switch {
+	case strings.HasPrefix(low, "<!doctype html") && strings.Contains(low, "<html"):
+		doc = trimmed
 		if !strings.Contains(low, "</html>") {
-			return trimmed + "\n</html>"
+			doc += "\n</html>"
 		}
-		return trimmed
-	}
-	if strings.HasPrefix(low, "<html") {
-		out := "<!DOCTYPE html>\n" + trimmed
+		if !hasArxivHouseCSS(doc) {
+			doc = injectArxivHouseCSS(doc, title)
+		}
+	case strings.HasPrefix(low, "<html"):
+		doc = "<!DOCTYPE html>\n" + trimmed
 		if !strings.Contains(low, "</html>") {
-			out += "\n</html>"
+			doc += "\n</html>"
 		}
-		return out
-	}
+		if !hasArxivHouseCSS(doc) {
+			doc = injectArxivHouseCSS(doc, title)
+		}
+	default:
+		// Partial HTML fragment (or plain text): wrap into a self-contained arXiv-style HTML5 page
+		// using the exact house CSS stylesheet and centered single-line monospace byline.
+		langAttr := "en"
+		if NormalizeLocale(locale) == "zh-CN" {
+			langAttr = "zh-CN"
+		}
+		bodyHTML := trimmed
+		if bodyHTML == "" {
+			bodyHTML = "<p>No content generated.</p>"
+		} else if !strings.Contains(bodyHTML, "<") {
+			bodyHTML = "<pre class=\"term\">" + html.EscapeString(bodyHTML) + "</pre>"
+		} else {
+			bodyHTML = strings.TrimSpace(htmlBodyCloseTagRe.ReplaceAllString(htmlBodyOpenTagRe.ReplaceAllString(bodyHTML, ""), ""))
+		}
 
-	// Partial HTML fragment (or plain text): wrap into a self-contained arXiv-style HTML5 page.
-	langAttr := "en"
-	if NormalizeLocale(locale) == "zh-CN" {
-		langAttr = "zh-CN"
-	}
-	bodyHTML := trimmed
-	if bodyHTML == "" {
-		bodyHTML = "<p>No content generated.</p>"
-	} else if !strings.Contains(bodyHTML, "<") {
-		bodyHTML = "<pre>" + html.EscapeString(bodyHTML) + "</pre>"
-	} else {
-		bodyHTML = strings.TrimSpace(htmlBodyCloseTagRe.ReplaceAllString(htmlBodyOpenTagRe.ReplaceAllString(bodyHTML, ""), ""))
-	}
+		escapedTitle := html.EscapeString(title)
+		dateStr := time.Now().UTC().Format("2006-01-02")
+		authorName := strings.TrimSpace(author)
+		if authorName == "" {
+			authorName = "0xAF"
+		}
+		bylineHTML := fmt.Sprintf(`<div style="text-align:center;margin-top:1.2rem;font-size:.95rem;color:#333;line-height:1.6">
+  Author:&nbsp;<strong style="font-family:'SF Mono',Menlo,Consolas,monospace;font-size:1.05rem">%s</strong>
+  &nbsp;&nbsp;·&nbsp;&nbsp;Date:&nbsp;%s</div>`, html.EscapeString(authorName), dateStr)
 
-	escapedTitle := html.EscapeString(title)
-	authorBlock := ""
-	if a := strings.TrimSpace(author); a != "" {
-		authorBlock = fmt.Sprintf("<div class=\"author\">%s</div>\n", html.EscapeString(a))
-	}
-	dateStr := time.Now().UTC().Format("2006-01-02")
-
-	return fmt.Sprintf(`<!DOCTYPE html>
+		doc = fmt.Sprintf(`<!DOCTYPE html>
 <html lang="%s">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>%s</title>
+  <title>%s — %s</title>
   <style>
-    :root { color-scheme: light; }
-    body { font-family: "Computer Modern Serif", Georgia, "Times New Roman", serif; color: #111827; background: #ffffff; margin: 0; padding: 2.5rem 1.25rem; line-height: 1.65; }
-    main { max-width: 820px; margin: 0 auto; }
-    header.paper-header { text-align: center; border-bottom: 1px solid #d1d5db; padding-bottom: 1.25rem; margin-bottom: 2rem; }
-    header.paper-header h1 { font-size: 1.85rem; line-height: 1.25; margin: 0 0 0.6rem 0; font-weight: 700; }
-    header.paper-header .author { font-size: 1.05rem; color: #374151; margin-bottom: 0.25rem; }
-    header.paper-header .date { font-size: 0.9rem; color: #6b7280; }
-    h2, h3 { margin-top: 1.75rem; line-height: 1.3; }
-    pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.9em; }
-    pre { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 0.9rem 1rem; overflow-x: auto; }
-    table { border-collapse: collapse; width: 100%%; margin: 1.25rem 0; font-size: 0.95rem; }
-    th, td { border: 1px solid #d1d5db; padding: 0.45rem 0.65rem; text-align: left; }
-    th { background: #f3f4f6; }
+%s
   </style>
 </head>
 <body>
-  <main>
-    <header class="paper-header">
-      <h1>%s</h1>
-      %s<div class="date">%s</div>
-    </header>
+  <div class="paper">
+    <div class="title">%s</div>
+    %s
+    <hr class="rule">
     <article>
 %s
     </article>
-  </main>
+  </div>
 </body>
-</html>`, langAttr, escapedTitle, escapedTitle, authorBlock, dateStr, bodyHTML)
+</html>`, langAttr, escapedTitle, html.EscapeString(authorName), arxivHouseCSS, escapedTitle, bylineHTML, bodyHTML)
+	}
+
+	// Deterministic safety net: an arXiv HTML paper must never ship with zero inline <svg> figures.
+	if !htmlSVGTagRe.MatchString(doc) {
+		fig := buildFallbackArxivSVGFigure(run, title)
+		doc = injectFallbackSVGFigure(doc, fig)
+	}
+	return doc
+}
+
+func injectArxivHouseCSS(doc, title string) string {
+	styleTag := "\n<style id=\"cap-arxiv-house-css\">\n" + arxivHouseCSS + "\n</style>\n"
+	if loc := htmlHeadCloseTagRe.FindStringIndex(doc); loc != nil {
+		return doc[:loc[0]] + styleTag + doc[loc[0]:]
+	}
+	headBlock := fmt.Sprintf("\n<head>\n<meta charset=\"utf-8\">\n<title>%s</title>%s</head>\n", html.EscapeString(title), styleTag)
+	if loc := htmlOpenTagRe.FindStringIndex(doc); loc != nil {
+		return doc[:loc[1]] + headBlock + doc[loc[1]:]
+	}
+	return headBlock + doc
+}
+
+func injectFallbackSVGFigure(doc, figureHTML string) string {
+	block := "\n" + figureHTML + "\n"
+	if loc := htmlArticleCloseRe.FindStringIndex(doc); loc != nil {
+		return doc[:loc[0]] + block + doc[loc[0]:]
+	}
+	if loc := htmlMainCloseRe.FindStringIndex(doc); loc != nil {
+		return doc[:loc[0]] + block + doc[loc[0]:]
+	}
+	if loc := htmlPaperDivCloseBeforeBodyRe.FindStringSubmatchIndex(doc); loc != nil {
+		// Insert inside the closing .paper </div> before </body>.
+		return doc[:loc[2]] + block + doc[loc[2]:]
+	}
+	if loc := htmlBodyCloseRe.FindStringIndex(doc); loc != nil {
+		return doc[:loc[0]] + block + doc[loc[0]:]
+	}
+	return doc + block
+}
+
+func svgTruncate(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.Join(strings.Fields(s), " "))
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	if maxRunes <= 1 {
+		return string(r[:maxRunes])
+	}
+	return string(r[:maxRunes-1]) + "…"
+}
+
+func buildFallbackArxivSVGFigure(run *HarnessRun, title string) string {
+	targetLabel := "Target Artifact"
+	subTarget := "Static + Dynamic Evidence"
+	trialLabel := "Single / Manual Analysis"
+	trialDetail := "CAP Writeup Pipeline"
+	verdictLabel := "未证明 / 待核验"
+	verdictDetail := "Consensus: N/A"
+	footerMeta := "CAP Automated Evidence Pipeline · Light Inline SVG Safety Net"
+
+	if run != nil {
+		switch {
+		case strings.TrimSpace(run.TargetSO) != "":
+			targetLabel = run.TargetSO
+		case strings.TrimSpace(run.PackageName) != "":
+			targetLabel = run.PackageName
+		case strings.TrimSpace(run.TargetAPK) != "":
+			targetLabel = filepath.Base(run.TargetAPK)
+		case strings.TrimSpace(run.CaseName) != "":
+			targetLabel = run.CaseName
+		case strings.TrimSpace(run.CaseID) != "":
+			targetLabel = run.CaseID
+		}
+		if run.PackageName != "" && run.PackageName != targetLabel {
+			subTarget = run.PackageName
+		} else if run.Goal != "" {
+			subTarget = run.Goal
+		}
+
+		if len(run.Trials) > 0 {
+			totalSteps := 0
+			models := make([]string, 0, len(run.Trials))
+			for _, tr := range run.Trials {
+				totalSteps += len(tr.Steps)
+				if tr.Model != "" {
+					models = append(models, tr.Model)
+				}
+			}
+			trialLabel = fmt.Sprintf("%d Model(s) · %d Step(s)", len(run.Trials), totalSteps)
+			if len(models) > 0 {
+				trialDetail = strings.Join(models, " / ")
+			}
+		}
+
+		if run.Consensus != nil {
+			switch run.Consensus.OverallVerdict {
+			case HarnessVerdictConfirmed:
+				verdictLabel = "已验证 (Confirmed)"
+			case HarnessVerdictConditional:
+				verdictLabel = "条件可行 (Conditional)"
+			default:
+				verdictLabel = "未证明 (Unproven)"
+			}
+			verdictDetail = fmt.Sprintf("Agreed: %d · Divergences: %d", len(run.Consensus.AgreedFindings), len(run.Consensus.Divergences))
+		}
+
+		if run.CaseID != "" {
+			footerMeta = fmt.Sprintf("Case: %s · Trials: %d · Verdict: %s", run.CaseID, len(run.Trials), verdictLabel)
+		}
+	}
+
+	reportLabel := title
+	if strings.TrimSpace(reportLabel) == "" {
+		reportLabel = "arXiv Security Report"
+	}
+
+	return fmt.Sprintf(`<figure>
+  <div class="dg">
+    <svg viewBox="0 0 760 240" xmlns="http://www.w3.org/2000/svg" font-family="Georgia,'Songti SC',serif">
+      <defs>
+        <marker id="cap-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+        </marker>
+      </defs>
+      <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#1e293b">CAP 案例分析架构与证据流转总览</text>
+      <!-- Arrows drawn before boxes -->
+      <line x1="178" y1="92" x2="204" y2="92" stroke="#64748b" stroke-width="1.5" marker-end="url(#cap-arr)"/>
+      <line x1="364" y1="92" x2="390" y2="92" stroke="#64748b" stroke-width="1.5" marker-end="url(#cap-arr)"/>
+      <line x1="550" y1="92" x2="576" y2="92" stroke="#64748b" stroke-width="1.5" marker-end="url(#cap-arr)"/>
+      <line x1="284" y1="138" x2="284" y2="168" stroke="#7c3aed" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#cap-arr)"/>
+      <line x1="470" y1="138" x2="470" y2="168" stroke="#7c3aed" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#cap-arr)"/>
+      <!-- Stage 1 -->
+      <rect x="20" y="48" width="158" height="88" rx="5" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.4"/>
+      <text x="99" y="70" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">① 目标样本输入</text>
+      <text x="99" y="93" text-anchor="middle" font-size="10.5" fill="#0f172a">%s</text>
+      <text x="99" y="114" text-anchor="middle" font-size="9.5" fill="#475569">%s</text>
+      <!-- Stage 2 -->
+      <rect x="206" y="48" width="158" height="88" rx="5" fill="#f0f9ff" stroke="#0891b2" stroke-width="1.4"/>
+      <text x="285" y="70" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0e7490">② 多模型逆向试验</text>
+      <text x="285" y="93" text-anchor="middle" font-size="10.5" fill="#0f172a">%s</text>
+      <text x="285" y="114" text-anchor="middle" font-size="9.5" fill="#475569">%s</text>
+      <!-- Stage 3 -->
+      <rect x="392" y="48" width="158" height="88" rx="5" fill="#ecfdf5" stroke="#059669" stroke-width="1.4"/>
+      <text x="471" y="70" text-anchor="middle" font-size="11.5" font-weight="700" fill="#047857">③ 共识裁决与边界</text>
+      <text x="471" y="93" text-anchor="middle" font-size="10.5" fill="#0f172a">%s</text>
+      <text x="471" y="114" text-anchor="middle" font-size="9.5" fill="#475569">%s</text>
+      <!-- Stage 4 -->
+      <rect x="578" y="48" width="162" height="88" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+      <text x="659" y="70" text-anchor="middle" font-size="11.5" font-weight="700" fill="#b45309">④ 学术报告产出</text>
+      <text x="659" y="93" text-anchor="middle" font-size="10.5" fill="#0f172a">%s</text>
+      <text x="659" y="114" text-anchor="middle" font-size="9.5" fill="#475569">Self-Contained arXiv HTML</text>
+      <!-- Bottom metadata bar -->
+      <rect x="20" y="170" width="720" height="48" rx="5" fill="#ede9fe" stroke="#7c3aed" stroke-width="1.2"/>
+      <text x="380" y="191" text-anchor="middle" font-size="10.5" font-weight="700" fill="#5b21b6">证据链与质量门控审计摘要</text>
+      <text x="380" y="208" text-anchor="middle" font-size="9.5" fill="#3b0764">%s</text>
+    </svg>
+  </div>
+  <figcaption><span class="fl">图 1.</span> CAP 案例分析架构与证据流转图。</figcaption>
+</figure>`,
+		html.EscapeString(svgTruncate(targetLabel, 22)),
+		html.EscapeString(svgTruncate(subTarget, 24)),
+		html.EscapeString(svgTruncate(trialLabel, 22)),
+		html.EscapeString(svgTruncate(trialDetail, 24)),
+		html.EscapeString(svgTruncate(verdictLabel, 22)),
+		html.EscapeString(svgTruncate(verdictDetail, 24)),
+		html.EscapeString(svgTruncate(reportLabel, 22)),
+		html.EscapeString(svgTruncate(footerMeta, 96)),
+	)
 }
 
 func extractWriteupTitle(content, format, fallback string) string {
@@ -2488,6 +3070,11 @@ func extractWriteupTitle(content, format, fallback string) string {
 			}
 		}
 		if m := htmlH1TagRe.FindStringSubmatch(content); len(m) == 2 {
+			if t := cleanHTMLInlineText(m[1]); t != "" {
+				return t
+			}
+		}
+		if m := htmlTitleDivRe.FindStringSubmatch(content); len(m) == 2 {
 			if t := cleanHTMLInlineText(m[1]); t != "" {
 				return t
 			}

@@ -1,12 +1,15 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -15,6 +18,9 @@ import (
 
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/config"
+	"github.com/overkazaf/cap/internal/cryptolab"
+	"github.com/overkazaf/cap/internal/fsutil"
+	"github.com/overkazaf/cap/internal/gateway"
 	"github.com/overkazaf/cap/internal/i18n"
 	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/tui"
@@ -41,6 +47,7 @@ failure diagnosis and validated code patching:
   usage     — Inspect or clear persistent AI token consumption & call history
   skills    — List, inspect, discover, and import configurable RE skills (SKILL.md)
   harness   — Run a multi-model RE harness campaign with cross-model consensus
+  swarm     — Run a concurrent 4-phase multi-agent RE swarm (Static → Dynamic → Algo → Deploy)
   writeup   — Generate a Markdown technical writeup or academic arXiv HTML report
 
 Examples:
@@ -55,6 +62,7 @@ Examples:
   cap ai usage --limit 20
   cap ai skills --discover
   cap ai harness --goal "Audit APK hardening and locate JNI signing entrypoints" --models prof1,prof2 --skills android-re-methodology
+  cap ai swarm --goal "Recover X-Sign, verify parity, and export OpenAPI gateway" --mode staged --apk ./target.apk
   cap ai writeup --skill arxiv-writeup --case <case-id> --author 0xAF --out ./report.html`,
 	}
 
@@ -68,6 +76,7 @@ Examples:
 		newAIUsageCmd(),
 		newAISkillsCmd(),
 		newAIHarnessCmd(),
+		newAISwarmCmd(),
 		newAIWriteupCmd(),
 	)
 	return cmd
@@ -185,8 +194,9 @@ func newAIProfilesCmd() *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "profiles",
-		Short: "List, add, activate, or delete AI provider profiles",
+		Use:     "profiles",
+		Aliases: []string{"list"},
+		Short:   "List, add, activate, or delete AI provider profiles",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out := cmd.OutOrStdout()
 			mgr, err := openAIManager()
@@ -1025,6 +1035,53 @@ func resolveCLICaseContext(caseID string, mgr *ai.Manager, includeAgent bool) (r
 				}
 			}
 		}
+		if sw, getErr := mgr.GetSwarmSession(resolvedID); getErr == nil && sw != nil {
+			if len(sw.Lanes) > 0 || len(sw.Blackboard) > 0 || sw.Synthesis != nil || strings.TrimSpace(sw.Goal) != "" {
+				if caseName == "" && strings.TrimSpace(sw.CaseName) != "" {
+					caseName = strings.TrimSpace(sw.CaseName)
+				}
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString("## Concurrent 4-Phase Multi-Agent RE Swarm Evidence\n")
+				if sw.Goal != "" {
+					fmt.Fprintf(&b, "- Swarm Goal: %s\n", sw.Goal)
+				}
+				for _, lane := range sw.Lanes {
+					fmt.Fprintf(&b, "- Phase %d · %s (%s · %s): %s\n",
+						lane.Phase, lane.Role, lane.Model, lane.Status, strings.TrimSpace(lane.Conclusion))
+				}
+				if len(sw.Blackboard) > 0 {
+					b.WriteString("\n### Shared Evidence Blackboard\n")
+					limit := len(sw.Blackboard)
+					if limit > 30 {
+						limit = 30
+					}
+					for _, e := range sw.Blackboard[:limit] {
+						fmt.Fprintf(&b, "- [%s · %s] %s: `%s`\n", e.Kind, e.Role, e.Title, e.Value)
+					}
+				}
+				if syn := sw.Synthesis; syn != nil {
+					fmt.Fprintf(&b, "\n### Swarm Synthesis (verdict=%s · deploy_ready=%v)\n%s\n",
+						syn.OverallVerdict, syn.DeploymentReady, strings.TrimSpace(syn.ExecutiveSummary))
+					if syn.RecoveredAlgo != "" {
+						fmt.Fprintf(&b, "\n#### Recovered Algorithm\n%s\n", strings.TrimSpace(syn.RecoveredAlgo))
+					}
+					if len(syn.VerifiedEndpoints) > 0 {
+						b.WriteString("\n#### Verified Endpoints\n")
+						for _, ep := range syn.VerifiedEndpoints {
+							fmt.Fprintf(&b, "- `%s`\n", ep)
+						}
+					}
+					if len(syn.DeploymentPaths) > 0 {
+						b.WriteString("\n#### Deployment Paths\n")
+						for _, dp := range syn.DeploymentPaths {
+							fmt.Fprintf(&b, "- `%s`\n", dp)
+						}
+					}
+				}
+			}
+		}
 	}
 
 	return resolvedID, caseName, targetAPK, packageName, targetSO, strings.TrimSpace(b.String())
@@ -1430,4 +1487,586 @@ func newAIWriteupCmd() *cobra.Command {
 	cmd.Flags().StringVar(&notesText, "notes", "", "optional extra caveats or guidance for the writeup")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
 	return cmd
+}
+
+var reCLISafeDeployDir = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+
+func newAISwarmCmd() *cobra.Command {
+	var (
+		goal          string
+		mode          string
+		rolesCSV      string
+		roleModelArgs []string
+		profileID     string
+		concurrency   int
+		maxSteps      int
+		apkPath       string
+		packageName   string
+		deviceSerial  string
+		caseID        string
+		skillsCSV     string
+		resume        bool
+		followUp      string
+		locale        string
+		jsonOut       bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "swarm",
+		Short: "Run a concurrent 4-phase multi-agent RE swarm (Static → Dynamic → Algo → Deploy)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			errOut := cmd.ErrOrStderr()
+
+			cleanGoal := strings.TrimSpace(goal)
+			cleanFollowUp := strings.TrimSpace(followUp)
+			if !resume && cleanFollowUp == "" && cleanGoal == "" {
+				return fmt.Errorf("--goal is required (unless --resume or --follow-up is specified)")
+			}
+
+			execMode := strings.ToLower(strings.TrimSpace(mode))
+			if execMode == "" {
+				execMode = ai.SwarmExecStaged
+			}
+			if execMode != ai.SwarmExecStaged && execMode != ai.SwarmExecConcurrent {
+				return fmt.Errorf("invalid --mode %q (expected staged or concurrent)", mode)
+			}
+
+			mgr, err := openAIManager()
+			if err != nil {
+				return err
+			}
+
+			resolvedCaseID, caseName, caseAPK, casePkg, caseSO, ctxSummary := resolveCLICaseContext(caseID, mgr, false)
+			effAPK := strings.TrimSpace(apkPath)
+			if effAPK == "" {
+				effAPK = caseAPK
+			}
+			effPkg := strings.TrimSpace(packageName)
+			if effPkg == "" {
+				effPkg = casePkg
+			}
+			effLocale := strings.TrimSpace(locale)
+			if effLocale == "" {
+				effLocale = string(i18n.Lang())
+			}
+
+			roles := splitCommaListCLI(rolesCSV)
+			roleModels := make(map[string]string)
+			for _, item := range roleModelArgs {
+				eq := strings.IndexByte(item, '=')
+				if eq <= 0 || eq >= len(item)-1 {
+					return fmt.Errorf("invalid --role-model %q (expected role=profile)", item)
+				}
+				rKey := strings.TrimSpace(item[:eq])
+				pVal := strings.TrimSpace(item[eq+1:])
+				if rKey == "" || pVal == "" {
+					return fmt.Errorf("invalid --role-model %q (expected role=profile)", item)
+				}
+				roleModels[rKey] = pVal
+			}
+
+			cleanProfile := strings.TrimSpace(profileID)
+			if cleanProfile != "" {
+				targetRoles := roles
+				if len(targetRoles) == 0 {
+					for _, spec := range ai.DefaultSwarmRoles() {
+						targetRoles = append(targetRoles, spec.Role)
+					}
+				}
+				for _, r := range targetRoles {
+					if _, exists := roleModels[r]; !exists {
+						roleModels[r] = cleanProfile
+					}
+				}
+			}
+
+			provider := buildCLISwarmToolProvider(resolvedCaseID, effAPK)
+
+			var emit func(ai.SwarmEvent)
+			if !jsonOut {
+				emit = func(ev ai.SwarmEvent) {
+					if ev.Message == "" && ev.Role == "" {
+						return
+					}
+					prefix := fmt.Sprintf("[swarm:%s]", ev.Phase)
+					if ev.Role != "" {
+						if ev.Model != "" {
+							prefix = fmt.Sprintf("[swarm:%s %s/%s]", ev.Phase, ev.Role, ev.Model)
+						} else {
+							prefix = fmt.Sprintf("[swarm:%s %s]", ev.Phase, ev.Role)
+						}
+					}
+					if ev.Message != "" {
+						fmt.Fprintf(errOut, "%s %s\n", prefix, ev.Message)
+					} else {
+						fmt.Fprintln(errOut, prefix)
+					}
+				}
+			}
+
+			req := ai.SwarmRunRequest{
+				CaseID:             resolvedCaseID,
+				CaseName:           caseName,
+				Goal:               cleanGoal,
+				FollowUp:           cleanFollowUp,
+				ExecutionMode:      execMode,
+				MaxConcurrency:     concurrency,
+				MaxStepsPerAgent:   maxSteps,
+				Roles:              roles,
+				RoleModels:         roleModels,
+				SynthesisProfileID: cleanProfile,
+				SkillIDs:           splitCommaListCLI(skillsCSV),
+				TargetAPK:          effAPK,
+				PackageName:        effPkg,
+				TargetSO:           caseSO,
+				DeviceSerial:       strings.TrimSpace(deviceSerial),
+				CaseContextSummary: ctxSummary,
+				Locale:             effLocale,
+				Resume:             resume,
+			}
+
+			sess, err := mgr.RunSwarm(cmdBaseContext(cmd), req, provider, emit)
+			if err != nil {
+				return err
+			}
+
+			if jsonOut {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(sess)
+			}
+
+			styled := isStyledWriter(out)
+			th := cliTheme(styled)
+			if styled {
+				printSectionHeader(out, th, i18n.T("cli.ai.swarm.title"), fmt.Sprintf("%s · %d lanes", sess.Status, len(sess.Lanes)))
+			}
+			fmt.Fprintf(out, "Session ID:   %s (case=%s · mode=%s · status=%s · tokens=%s · %dms)\n",
+				sess.ID, sess.CaseID, sess.ExecutionMode, sess.Status, formatTokenCountCLI(sess.TotalTokens), sess.ElapsedMs)
+			fmt.Fprintf(out, "Goal:         %s\n\n", sess.Goal)
+
+			fmt.Fprintf(out, "%-5s %-18s %-20s %-11s %-11s %-6s %10s %8s\n",
+				"PHASE", "ROLE", "MODEL", "STATUS", "VERDICT", "STEPS", "TOKENS", "ELAPSED")
+			for _, lane := range sess.Lanes {
+				verdict := lane.Verdict
+				if verdict == "" {
+					verdict = "-"
+				}
+				fmt.Fprintf(out, "P%-4d %-18s %-20s %-11s %-11s %-6d %10s %7dms\n",
+					lane.Phase,
+					tui.Truncate(lane.Role, 18),
+					tui.Truncate(lane.Model, 20),
+					lane.Status,
+					verdict,
+					len(lane.Steps),
+					formatTokenCountCLI(lane.TotalTokens),
+					lane.ElapsedMs)
+			}
+
+			if len(sess.Blackboard) > 0 {
+				fmt.Fprintf(out, "\nShared Blackboard (%d entries):\n", len(sess.Blackboard))
+				limit := len(sess.Blackboard)
+				if limit > 12 {
+					limit = 12
+				}
+				for _, entry := range sess.Blackboard[:limit] {
+					fmt.Fprintf(out, "  - [%s · %s] %s: %s\n", entry.Kind, entry.Role, entry.Title, tui.Truncate(entry.Value, 96))
+				}
+			}
+
+			if syn := sess.Synthesis; syn != nil {
+				fmt.Fprintf(out, "\n4-Phase Synthesis (%s · verdict=%s · deployment_ready=%v):\n%s\n",
+					syn.SynthesisModel, syn.OverallVerdict, syn.DeploymentReady, strings.TrimSpace(syn.ExecutiveSummary))
+				if len(syn.VerifiedEndpoints) > 0 {
+					fmt.Fprintln(out, "\nVerified Endpoints:")
+					for _, ep := range syn.VerifiedEndpoints {
+						fmt.Fprintf(out, "  - %s\n", ep)
+					}
+				}
+				if strings.TrimSpace(syn.RecoveredAlgo) != "" {
+					fmt.Fprintf(out, "\nRecovered Algorithm:\n%s\n", strings.TrimSpace(syn.RecoveredAlgo))
+				}
+				if len(syn.DeploymentPaths) > 0 {
+					fmt.Fprintln(out, "\nDeployment Bundle Paths:")
+					for _, dp := range syn.DeploymentPaths {
+						fmt.Fprintf(out, "  - %s\n", dp)
+					}
+				}
+				if len(syn.RemainingGaps) > 0 {
+					fmt.Fprintln(out, "\nRemaining Gaps:")
+					for _, g := range syn.RemainingGaps {
+						fmt.Fprintf(out, "  - %s\n", g)
+					}
+				}
+				if len(syn.RecommendedNext) > 0 {
+					fmt.Fprintln(out, "\nRecommended Next Steps:")
+					for _, n := range syn.RecommendedNext {
+						fmt.Fprintf(out, "  - %s\n", n)
+					}
+				}
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&goal, "goal", "", "end-to-end reverse-engineering mission goal")
+	cmd.Flags().StringVar(&mode, "mode", ai.SwarmExecStaged, "execution mode: staged | concurrent")
+	cmd.Flags().StringVar(&rolesCSV, "roles", "", "comma-separated specialist roles (default all 4: static-analyst,dynamic-debugger,algo-restorer,service-deployer)")
+	cmd.Flags().StringArrayVar(&roleModelArgs, "role-model", nil, "per-role model profile override (repeatable: role=profile)")
+	cmd.Flags().StringVar(&profileID, "profile", "", "default AI profile ID for all unmapped roles and lead synthesis")
+	cmd.Flags().IntVar(&concurrency, "concurrency", 4, "max concurrent specialist lanes (1..6)")
+	cmd.Flags().IntVar(&maxSteps, "steps", 12, "max steps per specialist agent (-1 for unlimited)")
+	cmd.Flags().StringVar(&apkPath, "apk", "", "optional target APK file path")
+	cmd.Flags().StringVar(&packageName, "package", "", "optional target Android package name")
+	cmd.Flags().StringVar(&deviceSerial, "device", "", "optional target ADB device serial")
+	cmd.Flags().StringVar(&caseID, "case", "", "optional RE Case ID (defaults to active case or scratchpad)")
+	cmd.Flags().StringVar(&skillsCSV, "skills", "", "comma-separated RE skill IDs to inject")
+	cmd.Flags().BoolVar(&resume, "resume", false, "resume an existing persisted swarm session for --case")
+	cmd.Flags().StringVar(&followUp, "follow-up", "", "optional follow-up guidance for the swarm")
+	cmd.Flags().StringVar(&locale, "locale", "", "response language (en, zh-CN)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
+	return cmd
+}
+
+func buildCLISwarmToolProvider(defaultCaseID, defaultAPK string) ai.SwarmToolProvider {
+	allTools := []ai.AgentToolSpec{
+		{
+			Name:        "apk_inspect",
+			Description: "Inspect an APK file offline (manifest package name, SHA-256, DEX count, native .so libraries, suggested primary .so).",
+			ArgsHint:    `{"apk_path": "/path/to/app.apk"}`,
+		},
+		{
+			Name:        "crypto_analyze",
+			Description: "Identify unknown encodings/ciphers or run CryptoLab transforms (sha256, hmac_sha256, md5, base64_decode, hex_decode, aes_decrypt, etc.).",
+			ArgsHint:    `{"mode": "identify | run", "input": "payload", "op": "sha256", "params": {"key": "..."}, "input_format": "utf8|hex|base64", "output_format": "hex|utf8|base64"}`,
+		},
+		{
+			Name:        "emulate_run",
+			Description: "Execute a standalone Python or Node signer script with optional stdin JSON and bounded timeout.",
+			ArgsHint:    `{"engine": "python | node", "code": "script source", "input_json": "optional JSON stdin", "timeout_sec": 15}`,
+		},
+		{
+			Name:        "verify_parity",
+			Description: "Byte-compare a reproduced signature candidate against an expected signature value.",
+			ArgsHint:    `{"expected_sig": "expected", "candidate_sig": "candidate", "case_insensitive": false}`,
+		},
+		{
+			Name:        "export_deployment",
+			Description: "Export OpenAPI 3.0.3 spec, Dockerfile, and docker-compose.yml under ~/.cap/deployments/<safeCaseID>/.",
+			ArgsHint:    `{"case_id": "optional", "listen_addr": "0.0.0.0:9090", "out_dir": "optional-subdir"}`,
+		},
+		{
+			Name:        "record_finding",
+			Description: "Record a verified artifact or investigation note into the active RE Case.",
+			ArgsHint:    `{"type": "artifact | note", "kind": "symbol|endpoint|crypto|finding", "label": "title", "value": "content"}`,
+		},
+		{
+			Name:        "shell_probe",
+			Description: "Execute a strictly allowlisted read-only diagnostic command (adb devices -l, frida-ps -U, cap ai status, etc.).",
+			ArgsHint:    `{"command": "cap ai status"}`,
+		},
+	}
+
+	roleAllow := map[string]map[string]bool{
+		ai.SwarmRoleStatic:  {"apk_inspect": true, "crypto_analyze": true, "record_finding": true, "shell_probe": true},
+		ai.SwarmRoleDynamic: {"record_finding": true, "shell_probe": true},
+		ai.SwarmRoleAlgo:    {"crypto_analyze": true, "emulate_run": true, "verify_parity": true, "record_finding": true},
+		ai.SwarmRoleDeploy:  {"verify_parity": true, "export_deployment": true, "record_finding": true},
+	}
+
+	handler := func(ctx context.Context, call ai.AgentToolCall) (string, error) {
+		args := call.Args
+		if args == nil {
+			args = map[string]any{}
+		}
+		strArg := func(k string) string {
+			if v, ok := args[k]; ok && v != nil {
+				if s, ok := v.(string); ok {
+					return strings.TrimSpace(s)
+				}
+				return strings.TrimSpace(fmt.Sprintf("%v", v))
+			}
+			return ""
+		}
+
+		switch strings.TrimSpace(call.Tool) {
+		case "apk_inspect":
+			target := strArg("apk_path")
+			if target == "" {
+				target = strings.TrimSpace(defaultAPK)
+			}
+			if target == "" {
+				return "", fmt.Errorf("apk_path is required")
+			}
+			info, err := notes.InspectAPKQuick(target)
+			if err != nil {
+				return "", err
+			}
+			raw, _ := json.Marshal(info)
+			return string(raw), nil
+
+		case "crypto_analyze":
+			modeStr := strings.ToLower(strArg("mode"))
+			input := ""
+			if v, ok := args["input"].(string); ok {
+				input = v
+			}
+			if input == "" {
+				return "", fmt.Errorf("input is required for crypto_analyze")
+			}
+			if modeStr == "" || modeStr == "identify" {
+				idRes := cryptolab.IdentifyPayload(input)
+				raw, _ := json.Marshal(idRes)
+				return string(raw), nil
+			}
+			op := strings.ToLower(strArg("op"))
+			if op == "" {
+				return "", fmt.Errorf("op is required when mode=run")
+			}
+			inFmt := strings.ToLower(strArg("input_format"))
+			if inFmt == "" {
+				inFmt = "utf8"
+			}
+			params := map[string]string{}
+			if pm, ok := args["params"].(map[string]any); ok {
+				for k, v := range pm {
+					if v != nil {
+						params[k] = fmt.Sprintf("%v", v)
+					}
+				}
+			}
+			res := cryptolab.RunPipeline(cryptolab.PipelineRequest{
+				Input:         input,
+				InputEncoding: inFmt,
+				Steps:         []cryptolab.PipelineStep{{Op: op, Params: params}},
+			})
+			raw, _ := json.Marshal(res)
+			if !res.Success {
+				return string(raw), fmt.Errorf("crypto_analyze run failed: %s", res.Error)
+			}
+			return string(raw), nil
+
+		case "emulate_run":
+			engine := strings.ToLower(strArg("engine"))
+			code, _ := args["code"].(string)
+			if strings.TrimSpace(code) == "" {
+				return "", fmt.Errorf("code is required for emulate_run")
+			}
+			var bin, ext string
+			switch engine {
+			case "python", "python3", "py":
+				bin = "python3"
+				ext = ".py"
+			case "node", "nodejs", "js":
+				bin = "node"
+				ext = ".js"
+			default:
+				return "", fmt.Errorf("CLI emulate_run supports python or node (got %q)", engine)
+			}
+			binPath, err := exec.LookPath(bin)
+			if err != nil {
+				return "", fmt.Errorf("%s not found on PATH: %w", bin, err)
+			}
+			tmpDir, err := os.MkdirTemp("", "cap-cli-swarm-emu-*")
+			if err != nil {
+				return "", err
+			}
+			defer os.RemoveAll(tmpDir)
+			scriptPath := filepath.Join(tmpDir, "signer"+ext)
+			if err := os.WriteFile(scriptPath, []byte(code), 0o600); err != nil {
+				return "", err
+			}
+			timeoutSec := 15
+			if tv, ok := args["timeout_sec"].(float64); ok && tv >= 1 && tv <= 30 {
+				timeoutSec = int(tv)
+			}
+			runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+			defer cancel()
+			c := exec.CommandContext(runCtx, binPath, scriptPath)
+			c.Dir = tmpDir
+			if inJSON, ok := args["input_json"].(string); ok && inJSON != "" {
+				c.Stdin = strings.NewReader(inJSON)
+			}
+			var stdout, stderr bytes.Buffer
+			c.Stdout = &stdout
+			c.Stderr = &stderr
+			runErr := c.Run()
+			exitCode := 0
+			if runErr != nil {
+				if ee, ok := runErr.(*exec.ExitError); ok {
+					exitCode = ee.ExitCode()
+				} else {
+					exitCode = -1
+				}
+			}
+			outStr := stdout.String()
+			if len(outStr) > 32*1024 {
+				outStr = outStr[:32*1024]
+			}
+			errStr := stderr.String()
+			if len(errStr) > 8*1024 {
+				errStr = errStr[:8*1024]
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"engine":    engine,
+				"exit_code": exitCode,
+				"stdout":    outStr,
+				"stderr":    errStr,
+			})
+			return string(raw), nil
+
+		case "verify_parity":
+			exp := strArg("expected_sig")
+			if exp == "" {
+				exp = strArg("expected_value")
+			}
+			cand := strArg("candidate_sig")
+			if cand == "" {
+				cand = strArg("candidate_value")
+			}
+			ci, _ := args["case_insensitive"].(bool)
+			aCmp, bCmp := exp, cand
+			if ci {
+				aCmp = strings.ToLower(aCmp)
+				bCmp = strings.ToLower(bCmp)
+			}
+			matched := exp != "" && aCmp == bCmp
+			firstDiff := -1
+			if !matched {
+				minLen := len(aCmp)
+				if len(bCmp) < minLen {
+					minLen = len(bCmp)
+				}
+				for i := 0; i < minLen; i++ {
+					if aCmp[i] != bCmp[i] {
+						firstDiff = i
+						break
+					}
+				}
+				if firstDiff == -1 && len(aCmp) != len(bCmp) {
+					firstDiff = minLen
+				}
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"matched":           matched,
+				"expected_len":      len(exp),
+				"actual_len":        len(cand),
+				"first_diff_offset": firstDiff,
+			})
+			return string(raw), nil
+
+		case "export_deployment":
+			capDir := config.DefaultDir()
+			gwMgr, err := gateway.NewManager(capDir)
+			if err != nil {
+				return "", err
+			}
+			subdir := strArg("out_dir")
+			if subdir == "" {
+				subdir = strArg("case_id")
+			}
+			if subdir == "" {
+				subdir = defaultCaseID
+			}
+			if !reCLISafeDeployDir.MatchString(subdir) {
+				subdir = "default"
+			}
+			deployDir := filepath.Join(capDir, "deployments", subdir)
+			if err := os.MkdirAll(deployDir, 0o700); err != nil {
+				return "", err
+			}
+			listenAddr := strArg("listen_addr")
+			if listenAddr == "" {
+				listenAddr = "0.0.0.0:9090"
+			}
+			openAPIBytes, err := gwMgr.OpenAPISpecJSON()
+			if err != nil {
+				return "", err
+			}
+			bundle := gwMgr.ExportDockerBundle(listenAddr)
+			openAPIPath := filepath.Join(deployDir, "openapi.json")
+			dockerfilePath := filepath.Join(deployDir, "Dockerfile")
+			composePath := filepath.Join(deployDir, "docker-compose.yml")
+			if err := fsutil.WriteFileAtomic(openAPIPath, openAPIBytes, 0o600); err != nil {
+				return "", err
+			}
+			if err := fsutil.WriteFileAtomic(dockerfilePath, []byte(bundle.Dockerfile), 0o600); err != nil {
+				return "", err
+			}
+			if err := fsutil.WriteFileAtomic(composePath, []byte(bundle.DockerCompose), 0o600); err != nil {
+				return "", err
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"deploy_dir":      deployDir,
+				"openapi_path":    openAPIPath,
+				"dockerfile_path": dockerfilePath,
+				"compose_path":    composePath,
+				"listen_addr":     bundle.ListenAddr,
+			})
+			return string(raw), nil
+
+		case "record_finding":
+			notesMgr, err := notes.NewManager(filepath.Join(config.DefaultDir(), "notes"))
+			if err != nil {
+				return "", err
+			}
+			cid := strArg("case_id")
+			if cid == "" {
+				cid = defaultCaseID
+			}
+			label := strArg("label")
+			if label == "" {
+				label = strArg("title")
+			}
+			value := strArg("value")
+			if value == "" {
+				value = strArg("content")
+			}
+			kind := strArg("kind")
+			if kind == "" {
+				kind = notes.ArtifactKindSymbol
+			}
+			art, err := notesMgr.UpsertArtifact(cid, notes.UpsertArtifactRequest{
+				Kind:   kind,
+				Label:  label,
+				Value:  value,
+				Module: "ai-swarm",
+				Pinned: true,
+			})
+			if err != nil {
+				return "", err
+			}
+			raw, _ := json.Marshal(art)
+			return string(raw), nil
+
+		case "shell_probe":
+			cmdStr := strArg("command")
+			res := ai.RunDiagnosticCommand(ctx, cmdStr, 25*time.Second, nil)
+			raw, _ := json.Marshal(res)
+			if !res.Allowed {
+				return string(raw), fmt.Errorf("command blocked: %s", res.BlockedReason)
+			}
+			return string(raw), nil
+
+		default:
+			return "", fmt.Errorf("tool %q is not available in CLI swarm mode", call.Tool)
+		}
+	}
+
+	return func(role string) ([]ai.AgentToolSpec, ai.AgentToolHandler) {
+		allow, ok := roleAllow[strings.ToLower(strings.TrimSpace(role))]
+		if !ok {
+			cp := make([]ai.AgentToolSpec, len(allTools))
+			copy(cp, allTools)
+			return cp, handler
+		}
+		out := make([]ai.AgentToolSpec, 0, len(allow))
+		for _, spec := range allTools {
+			if allow[spec.Name] {
+				out = append(out, spec)
+			}
+		}
+		return out, handler
+	}
 }

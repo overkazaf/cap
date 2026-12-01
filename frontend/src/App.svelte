@@ -51,10 +51,12 @@
   import { reHarnessRunning } from './lib/reHarnessState.js'
   import {
     openAIAgentDrawer,
+    openAISwarmDrawer,
     closeAIAgentDrawer,
     aiAgentDrawerOpen,
     aiAgentRunning,
   } from './lib/aiAgentState.js'
+  import { aiSwarmRunning } from './lib/aiSwarmState.js'
   import {
     activeRECase,
     refreshRECases,
@@ -515,6 +517,15 @@
       run: toggleAIAgentDrawer,
     },
     {
+      id: 'ai-swarm:open',
+      label: $t('aiSwarm.palette.openSwarm'),
+      category: $t('common.palette.categories.actions'),
+      icon: 'zap',
+      keywords: 'ai swarm multi agent concurrent static dynamic algo deploy blackboard gateway 并发 多智能体 蜂群 黑板 静态 动态 算法 部署',
+      badge: $aiSwarmRunning ? $t('aiSwarm.drawer.swarmRunning') : ($activeRECase?.name || ''),
+      run: () => openAISwarmDrawer({ caseId: $activeRECase?.id || '' }),
+    },
+    {
       id: 're-harness:open',
       label: $t('reHarness.palette.openHarness'),
       category: $t('common.palette.categories.actions'),
@@ -820,13 +831,13 @@
         <button
           class="ai-agent-pill"
           class:active={$aiAgentDrawerOpen}
-          class:running={$aiAgentRunning}
+          class:running={$aiAgentRunning || $aiSwarmRunning}
           title={$t('aiAgent.topbar.tooltip')}
           on:click={toggleAIAgentDrawer}
         >
           <Icon name="sparkles" size={14} />
           <span class="ai-agent-label">{$t('aiAgent.topbar.label')}</span>
-          {#if $aiAgentRunning}
+          {#if $aiAgentRunning || $aiSwarmRunning}
             <span class="agent-live-dot" aria-hidden="true"></span>
           {/if}
           <Kbd keys={['Mod', 'I']} size="xs" />

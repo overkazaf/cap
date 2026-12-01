@@ -122,8 +122,8 @@ func (a *App) StartREHarness(req ai.HarnessRunRequest) (*ai.HarnessRun, error) {
 		TargetSO:     req.TargetSO,
 		DeviceSerial: req.DeviceSerial,
 	})
-	specs := agentToolSpecs()
-	handler := a.makeAgentToolHandler(toolCtx)
+	specs := expertToolSpecs()
+	handler := a.makeExpertToolHandler(toolCtx)
 	return mgr.RunHarness(a.appBaseContext(), req, specs, handler, a.emitHarnessEvent)
 }
 
@@ -145,8 +145,9 @@ func (a *App) ClearREHarnessRun(caseID string) error {
 	return mgr.ClearHarnessRun(a.resolveAgentCaseID(caseID))
 }
 
-// GenerateREWriteup hydrates case metadata, notebook artifacts/notes, and any cached
-// single-model AI Agent session into a skill-driven Markdown or arXiv HTML writeup.
+// GenerateREWriteup hydrates case metadata, notebook artifacts/notes, any cached
+// single-model AI Agent session, and any cached 4-phase Concurrent Swarm session
+// into a skill-driven Markdown or arXiv HTML writeup.
 func (a *App) GenerateREWriteup(req ai.WriteupGenerateRequest) (*ai.GeneratedWriteup, error) {
 	mgr, err := a.ensureAIManager()
 	if err != nil {
@@ -195,7 +196,7 @@ func (a *App) hydrateHarnessRequest(req ai.HarnessRunRequest) ai.HarnessRunReque
 		}
 	}
 	if strings.TrimSpace(req.CaseContextSummary) == "" {
-		req.CaseContextSummary = buildHarnessCaseContextSummary(c, nil)
+		req.CaseContextSummary = buildHarnessCaseContextSummary(c, nil, nil)
 	}
 	return req
 }
@@ -211,6 +212,7 @@ func (a *App) hydrateWriteupRequest(mgr *ai.Manager, req ai.WriteupGenerateReque
 	}
 
 	var agentSess *ai.AgentSession
+	var swarmSess *ai.SwarmSession
 	if mgr != nil {
 		if sess, err := mgr.GetAgentSession(req.CaseID); err == nil && sess != nil {
 			if len(sess.Steps) > 0 || strings.TrimSpace(sess.FinalSummary) != "" || strings.TrimSpace(sess.Goal) != "" {
@@ -220,9 +222,19 @@ func (a *App) hydrateWriteupRequest(mgr *ai.Manager, req ai.WriteupGenerateReque
 				}
 			}
 		}
+		if req.CaseID != "" {
+			if sw, err := mgr.GetSwarmSession(req.CaseID); err == nil && sw != nil {
+				if len(sw.Lanes) > 0 || len(sw.Blackboard) > 0 || sw.Synthesis != nil || strings.TrimSpace(sw.Goal) != "" {
+					swarmSess = sw
+					if strings.TrimSpace(req.CaseName) == "" && strings.TrimSpace(sw.CaseName) != "" {
+						req.CaseName = sw.CaseName
+					}
+				}
+			}
+		}
 	}
 
-	hydrated := buildHarnessCaseContextSummary(c, agentSess)
+	hydrated := buildHarnessCaseContextSummary(c, agentSess, swarmSess)
 	if strings.TrimSpace(req.CaseContextSummary) == "" {
 		req.CaseContextSummary = hydrated
 	} else if hydrated != "" {
@@ -231,7 +243,7 @@ func (a *App) hydrateWriteupRequest(mgr *ai.Manager, req ai.WriteupGenerateReque
 	return req
 }
 
-func buildHarnessCaseContextSummary(c *notes.Case, agentSess *ai.AgentSession) string {
+func buildHarnessCaseContextSummary(c *notes.Case, agentSess *ai.AgentSession, swarmSess *ai.SwarmSession) string {
 	var b strings.Builder
 
 	if c != nil {
@@ -375,7 +387,166 @@ func buildHarnessCaseContextSummary(c *notes.Case, agentSess *ai.AgentSession) s
 		}
 	}
 
+	if swarmSess != nil {
+		appendSwarmSessionSummary(&b, swarmSess)
+	}
+
 	return strings.TrimSpace(b.String())
+}
+
+func appendSwarmSessionSummary(b *strings.Builder, swarmSess *ai.SwarmSession) {
+	if b == nil || swarmSess == nil {
+		return
+	}
+	if b.Len() > 0 {
+		b.WriteByte('\n')
+	}
+	b.WriteString("## Concurrent 4-Phase Multi-Agent RE Swarm Evidence\n")
+	if strings.TrimSpace(swarmSess.Goal) != "" {
+		fmt.Fprintf(b, "- Swarm Goal: %s\n", truncateRunes(strings.TrimSpace(swarmSess.Goal), 400))
+	}
+	if strings.TrimSpace(swarmSess.ExecutionMode) != "" || strings.TrimSpace(swarmSess.Status) != "" {
+		fmt.Fprintf(b, "- Execution Mode: %s | Status: %s\n", strings.TrimSpace(swarmSess.ExecutionMode), strings.TrimSpace(swarmSess.Status))
+	}
+	if strings.TrimSpace(swarmSess.TargetAPK) != "" {
+		fmt.Fprintf(b, "- Target APK: %s\n", strings.TrimSpace(swarmSess.TargetAPK))
+	}
+	if strings.TrimSpace(swarmSess.PackageName) != "" {
+		fmt.Fprintf(b, "- Package Name: %s\n", strings.TrimSpace(swarmSess.PackageName))
+	}
+	if strings.TrimSpace(swarmSess.TargetSO) != "" {
+		fmt.Fprintf(b, "- Target SO: %s\n", strings.TrimSpace(swarmSess.TargetSO))
+	}
+
+	if len(swarmSess.Lanes) > 0 {
+		b.WriteString("\n### Specialist Agent Lanes\n")
+		for _, lane := range swarmSess.Lanes {
+			fmt.Fprintf(b, "- **Phase %d · %s** (model=%s, status=%s",
+				lane.Phase, strings.TrimSpace(lane.Role), strings.TrimSpace(lane.Model), strings.TrimSpace(lane.Status))
+			if strings.TrimSpace(lane.Verdict) != "" {
+				fmt.Fprintf(b, ", verdict=%s", strings.TrimSpace(lane.Verdict))
+			}
+			if lane.Confidence > 0 {
+				fmt.Fprintf(b, ", confidence=%.2f", lane.Confidence)
+			}
+			b.WriteString(")\n")
+			if strings.TrimSpace(lane.Conclusion) != "" {
+				fmt.Fprintf(b, "  - Summary: %s\n", truncateRunes(strings.TrimSpace(lane.Conclusion), 1200))
+			}
+			if len(lane.KeyFindings) > 0 {
+				b.WriteString("  - Key Findings:\n")
+				limit := len(lane.KeyFindings)
+				if limit > 12 {
+					limit = 12
+				}
+				for _, f := range lane.KeyFindings[:limit] {
+					if clean := strings.TrimSpace(f); clean != "" {
+						fmt.Fprintf(b, "    - %s\n", truncateRunes(clean, 300))
+					}
+				}
+			}
+			if len(lane.Steps) > 0 {
+				steps := lane.Steps
+				if len(steps) > 6 {
+					steps = steps[len(steps)-6:]
+				}
+				for _, st := range steps {
+					if strings.TrimSpace(st.Tool) == "" && strings.TrimSpace(st.Output) == "" {
+						continue
+					}
+					fmt.Fprintf(b, "  - Step #%d [%s", st.Index, strings.TrimSpace(st.Status))
+					if strings.TrimSpace(st.Tool) != "" {
+						fmt.Fprintf(b, " · tool=%s", strings.TrimSpace(st.Tool))
+					}
+					b.WriteString("]")
+					if strings.TrimSpace(st.Output) != "" {
+						fmt.Fprintf(b, " %s", truncateRunes(strings.TrimSpace(st.Output), 320))
+					}
+					b.WriteByte('\n')
+				}
+			}
+		}
+	}
+
+	if len(swarmSess.Blackboard) > 0 {
+		b.WriteString("\n### Shared Evidence Blackboard\n")
+		entries := swarmSess.Blackboard
+		if len(entries) > 40 {
+			entries = entries[len(entries)-40:]
+		}
+		for _, entry := range entries {
+			fmt.Fprintf(b, "- [%s · P%d/%s] **%s**: `%s`",
+				strings.TrimSpace(entry.Kind),
+				entry.Phase,
+				strings.TrimSpace(entry.Role),
+				truncateRunes(strings.TrimSpace(entry.Title), 120),
+				truncateRunes(strings.TrimSpace(entry.Value), 280),
+			)
+			if strings.TrimSpace(entry.Evidence) != "" {
+				fmt.Fprintf(b, " — %s", truncateRunes(strings.TrimSpace(entry.Evidence), 220))
+			}
+			b.WriteByte('\n')
+		}
+	}
+
+	if syn := swarmSess.Synthesis; syn != nil {
+		b.WriteString("\n### 4-Phase Swarm Lead Synthesis\n")
+		if strings.TrimSpace(syn.SynthesisModel) != "" || strings.TrimSpace(syn.OverallVerdict) != "" {
+			fmt.Fprintf(b, "- Model: %s | Overall Verdict: %s | Deployment Ready: %v\n",
+				strings.TrimSpace(syn.SynthesisModel),
+				strings.TrimSpace(syn.OverallVerdict),
+				syn.DeploymentReady,
+			)
+		} else {
+			fmt.Fprintf(b, "- Deployment Ready: %v\n", syn.DeploymentReady)
+		}
+		if strings.TrimSpace(syn.ExecutiveSummary) != "" {
+			fmt.Fprintf(b, "\n#### Executive Summary\n%s\n", truncateRunes(strings.TrimSpace(syn.ExecutiveSummary), 2500))
+		}
+		if len(syn.PhaseProgress) > 0 {
+			b.WriteString("\n#### Phase Progress\n")
+			for _, phaseKey := range []string{"static", "dynamic", "algo", "deploy"} {
+				if val := strings.TrimSpace(syn.PhaseProgress[phaseKey]); val != "" {
+					fmt.Fprintf(b, "- %s: %s\n", phaseKey, truncateRunes(val, 240))
+				}
+			}
+		}
+		if len(syn.VerifiedEndpoints) > 0 {
+			b.WriteString("\n#### Verified Interfaces / Endpoints\n")
+			for _, ep := range syn.VerifiedEndpoints {
+				if clean := strings.TrimSpace(ep); clean != "" {
+					fmt.Fprintf(b, "- `%s`\n", truncateRunes(clean, 260))
+				}
+			}
+		}
+		if strings.TrimSpace(syn.RecoveredAlgo) != "" {
+			fmt.Fprintf(b, "\n#### Recovered Algorithm\n%s\n", truncateRunes(strings.TrimSpace(syn.RecoveredAlgo), 2000))
+		}
+		if len(syn.DeploymentPaths) > 0 {
+			b.WriteString("\n#### Deployment Bundle Paths\n")
+			for _, dp := range syn.DeploymentPaths {
+				if clean := strings.TrimSpace(dp); clean != "" {
+					fmt.Fprintf(b, "- `%s`\n", truncateRunes(clean, 260))
+				}
+			}
+		}
+		if len(syn.RemainingGaps) > 0 {
+			b.WriteString("\n#### Remaining Gaps\n")
+			for _, gap := range syn.RemainingGaps {
+				if clean := strings.TrimSpace(gap); clean != "" {
+					fmt.Fprintf(b, "- %s\n", truncateRunes(clean, 240))
+				}
+			}
+		}
+		if len(syn.RecommendedNext) > 0 {
+			b.WriteString("\n#### Recommended Next Steps\n")
+			for _, nxt := range syn.RecommendedNext {
+				if clean := strings.TrimSpace(nxt); clean != "" {
+					fmt.Fprintf(b, "- %s\n", truncateRunes(clean, 240))
+				}
+			}
+		}
+	}
 }
 
 func truncateRunes(s string, maxRunes int) string {

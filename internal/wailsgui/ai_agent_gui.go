@@ -173,13 +173,13 @@ func (a *App) StartAIAgent(req ai.AgentRunRequest) (*ai.AgentSession, error) {
 	}
 	req = a.hydrateAgentRequest(req)
 	toolCtx := newAgentToolContext(req)
-	specs := agentToolSpecs()
-	handler := a.makeAgentToolHandler(toolCtx)
+	specs := expertToolSpecs()
+	handler := a.makeExpertToolHandler(toolCtx)
 	return mgr.RunAgent(a.appBaseContext(), req, specs, handler, a.emitAgentEvent)
 }
 
 // ApproveAIAgentStep approves or skips a pending Step-by-Step tool execution and
-// resumes the persisted agent loop using the full CAP tool registry.
+// resumes the persisted agent loop using the full 19-tool CAP expert registry.
 func (a *App) ApproveAIAgentStep(caseID string, approve bool) (*ai.AgentSession, error) {
 	mgr, err := a.ensureAIManager()
 	if err != nil {
@@ -196,8 +196,8 @@ func (a *App) ApproveAIAgentStep(caseID string, approve bool) (*ai.AgentSession,
 	}
 	req = a.hydrateAgentRequest(req)
 	toolCtx := newAgentToolContext(req)
-	specs := agentToolSpecs()
-	handler := a.makeAgentToolHandler(toolCtx)
+	specs := expertToolSpecs()
+	handler := a.makeExpertToolHandler(toolCtx)
 	return mgr.ApproveAgentStep(a.appBaseContext(), resolvedID, approve, specs, handler, a.emitAgentEvent)
 }
 

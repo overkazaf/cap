@@ -184,6 +184,15 @@ registerMessages('aiSwarm', {
       noteSaved: 'Swarm synthesis saved to Case Note.',
       noteSaveFailed: 'Failed to save Case Note: {error}',
     },
+    drawer: {
+      modeAria: 'AI Agent Drawer Mode',
+      singleTab: 'Single Agent',
+      swarmTab: 'Concurrent Swarm',
+      swarmRunning: 'Swarm Active',
+    },
+    palette: {
+      openSwarm: 'Open Concurrent Multi-Agent RE Swarm',
+    },
   },
   'zh-CN': {
     header: {
@@ -367,6 +376,15 @@ registerMessages('aiSwarm', {
       copiedPath: '已复制路径：{path}',
       noteSaved: '蜂群综合结论已保存到案例笔记。',
       noteSaveFailed: '保存案例笔记失败：{error}',
+    },
+    drawer: {
+      modeAria: 'AI 智能体抽屉模式',
+      singleTab: '单 Agent',
+      swarmTab: '并发蜂群',
+      swarmRunning: '蜂群运行中',
+    },
+    palette: {
+      openSwarm: '打开多智能体并发逆向蜂群',
     },
   },
 })

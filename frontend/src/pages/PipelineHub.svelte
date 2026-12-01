@@ -22,8 +22,10 @@
   import { isAIConfigured } from '../lib/aiState.js'
   import {
     openAIAgentDrawer,
+    openAISwarmDrawer,
     promptGoalAfterAPKImport,
   } from '../lib/aiAgentState.js'
+  import { aiSwarmRunning } from '../lib/aiSwarmState.js'
   import { reHarnessRunning } from '../lib/reHarnessState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatDuration, formatTime } from '../lib/format.js'
@@ -1130,9 +1132,18 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           variant="secondary"
           size="sm"
           icon="sparkles"
-          on:click={() => openAIAgentDrawer({ caseId: $activeRECase?.id || '' })}
+          on:click={() => openAIAgentDrawer({ caseId: $activeRECase?.id || '', mode: 'single' })}
         >
           {$t('aiAgent.topbar.label')}
+        </Button>
+
+        <Button
+          variant={$aiSwarmRunning ? 'primary' : 'secondary'}
+          size="sm"
+          icon="zap"
+          on:click={() => openAISwarmDrawer({ caseId: $activeRECase?.id || '' })}
+        >
+          {$t('pipeline.topbar.multiAgentSwarm')}
         </Button>
 
         <Button

@@ -25,6 +25,7 @@ const (
 	EventReconStatus         = "recon:status"
 	EventAIHeal              = "ai:heal"
 	EventAIAgent             = "ai:agent"
+	EventAISwarm             = "ai:agent-swarm"
 	EventAIHarness           = "ai:harness"
 	EventPipelineProgress    = "pipeline:progress"
 )

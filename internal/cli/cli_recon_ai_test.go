@@ -695,3 +695,178 @@ func TestCLIAISkillsHarnessAndWriteup(t *testing.T) {
 		t.Fatalf("expected written arXiv HTML file at %s, err=%v content=%q", outFile, err, string(rawFile))
 	}
 }
+
+func TestCLIAISwarmSubcommand(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+
+	var algoTurn atomic.Int32
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		var sysPrompt string
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				sysPrompt += m.Content + "\n"
+			}
+		}
+
+		var content string
+		switch {
+		case strings.Contains(sysPrompt, "Swarm Lead Synthesizer"):
+			raw, _ := json.Marshal(map[string]any{
+				"executive_summary":  "CLI Swarm completed Static -> Algo -> Deploy pipeline with verified parity.",
+				"phase_progress":     map[string]string{"static": "done", "algo": "verified", "deploy": "exported"},
+				"verified_endpoints": []string{"POST https://api.cli-swarm.test/v1/sign"},
+				"recovered_algo":     "X-Sign = hex(SHA256(payload))",
+				"deployment_ready":   true,
+				"deployment_paths":   []string{filepath.Join(homeDir, ".cap", "deployments", "case-cli-swarm", "openapi.json")},
+				"remaining_gaps":     []string{},
+				"recommended_next":   []string{"docker compose up"},
+				"overall_verdict":    "confirmed",
+			})
+			content = string(raw)
+		case strings.Contains(sysPrompt, ai.SwarmRoleAlgo):
+			if algoTurn.Add(1) == 1 {
+				raw, _ := json.Marshal(map[string]any{
+					"thought": "Verify parity using CLI verify_parity tool",
+					"plan":    "Check expected vs candidate signature",
+					"action":  "tool",
+					"tool":    "verify_parity",
+					"args": map[string]any{
+						"expected_sig":  "deadbeef",
+						"candidate_sig": "deadbeef",
+					},
+				})
+				content = string(raw)
+			} else {
+				raw, _ := json.Marshal(map[string]any{
+					"thought":      "Parity matched 100%",
+					"plan":         "Complete algo-restorer lane",
+					"action":       "finish",
+					"summary":      "Algorithm parity verified.",
+					"key_findings": []string{"verify_parity matched=true"},
+					"verdict":      "confirmed",
+					"confidence":   0.95,
+					"blackboard": []map[string]any{
+						{
+							"kind":     "parity",
+							"title":    "Parity Match",
+							"value":    "deadbeef",
+							"evidence": "verify_parity",
+						},
+					},
+				})
+				content = string(raw)
+			}
+		case strings.Contains(sysPrompt, ai.SwarmRoleDeploy):
+			raw, _ := json.Marshal(map[string]any{
+				"thought":      "Deployment bundle ready",
+				"plan":         "Finish service-deployer lane",
+				"action":       "finish",
+				"summary":      "Gateway OpenAPI & Docker bundle ready.",
+				"key_findings": []string{"OpenAPI 3.0.3 exported"},
+				"verdict":      "confirmed",
+				"confidence":   0.92,
+			})
+			content = string(raw)
+		default:
+			raw, _ := json.Marshal(map[string]any{
+				"thought":      "Static analysis complete",
+				"plan":         "Finish static-analyst lane",
+				"action":       "finish",
+				"summary":      "Located nativeSign in libcli.so.",
+				"key_findings": []string{"nativeSign@0x1000"},
+				"verdict":      "confirmed",
+				"confidence":   0.90,
+				"blackboard": []map[string]any{
+					{
+						"kind":     "symbol",
+						"title":    "nativeSign",
+						"value":    "libcli.so!0x1000",
+						"evidence": "static triage",
+					},
+				},
+			})
+			content = string(raw)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-cli-swarm",
+			"model": body.Model,
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": content}},
+			},
+			"usage": map[string]any{"prompt_tokens": 70, "completion_tokens": 35, "total_tokens": 105},
+		})
+	}))
+	defer mockSrv.Close()
+
+	if _, err := execCLI(t, "", "ai", "profiles",
+		"--add", "Swarm Primary",
+		"--id", "swarm-p1",
+		"--provider", "openai_compat",
+		"--base-url", mockSrv.URL,
+		"--model", "swarm-model-1",
+		"--api-key", "sk-swarm-1"); err != nil {
+		t.Fatalf("add profile swarm-p1: %v", err)
+	}
+	if _, err := execCLI(t, "", "ai", "profiles",
+		"--add", "Swarm Algo",
+		"--id", "swarm-p2",
+		"--provider", "openai_compat",
+		"--base-url", mockSrv.URL,
+		"--model", "swarm-model-2",
+		"--api-key", "sk-swarm-2"); err != nil {
+		t.Fatalf("add profile swarm-p2: %v", err)
+	}
+
+	// Verify `cap ai list --json` alias works as well.
+	listOut, err := execCLI(t, "", "ai", "list", "--json")
+	if err != nil || !strings.Contains(listOut, "swarm-p1") {
+		t.Fatalf("cap ai list --json failed: err=%v out=%s", err, listOut)
+	}
+
+	// Run `cap ai swarm --json` with per-role model override and staged mode.
+	swOut, err := execCLI(t, "", "ai", "swarm",
+		"--goal", "Recover X-Sign and export deployment bundle",
+		"--mode", "staged",
+		"--roles", "static-analyst,algo-restorer,service-deployer",
+		"--profile", "swarm-p1",
+		"--role-model", "algo-restorer=swarm-p2",
+		"--concurrency", "3",
+		"--steps", "4",
+		"--case", "case-cli-swarm",
+		"--json")
+	if err != nil {
+		t.Fatalf("cap ai swarm --json: %v\n%s", err, swOut)
+	}
+	var sess ai.SwarmSession
+	if err := json.Unmarshal([]byte(swOut), &sess); err != nil {
+		t.Fatalf("unmarshal swarm session: %v\n%s", err, swOut)
+	}
+	if sess.Status != ai.SwarmStatusCompleted {
+		t.Fatalf("expected status=%q, got %q (err=%q)", ai.SwarmStatusCompleted, sess.Status, sess.LastError)
+	}
+	if len(sess.Lanes) != 3 || sess.Synthesis == nil || !sess.Synthesis.DeploymentReady {
+		t.Fatalf("unexpected CLI swarm result: lanes=%d syn=%+v", len(sess.Lanes), sess.Synthesis)
+	}
+	// Confirm per-role model override took effect for algo-restorer.
+	foundAlgoModel := false
+	for _, lane := range sess.Lanes {
+		if lane.Role == ai.SwarmRoleAlgo && lane.Model == "swarm-model-2" {
+			foundAlgoModel = true
+		}
+	}
+	if !foundAlgoModel {
+		t.Fatalf("expected algo-restorer to use swarm-model-2, got lanes=%+v", sess.Lanes)
+	}
+}

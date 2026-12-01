@@ -215,6 +215,7 @@ func (a *App) Shutdown(ctx context.Context) {
 
 	if aiMgr != nil {
 		aiMgr.CancelAllAgents()
+		aiMgr.CancelAllSwarms()
 		aiMgr.CancelAllHarnesses()
 	}
 	if pipelineMgr != nil {

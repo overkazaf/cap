@@ -2,12 +2,13 @@
   import { onMount, onDestroy, tick } from 'svelte'
   import { fade, fly } from 'svelte/transition'
   import '../lib/locales/aiAgent.js'
+  import '../lib/locales/aiSwarm.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { navigate, pipelineHubTab } from '../lib/navigation.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
   import { activeAIProfile, isAIConfigured, refreshAIConfig, requestOpenAISettings } from '../lib/aiState.js'
-  import { activeRECase, refreshRECases } from '../lib/notebookState.js'
+  import { activeRECase, refreshRECases, selectRECase } from '../lib/notebookState.js'
   import {
     agentSkills,
     selectedAgentSkillIds,
@@ -23,6 +24,7 @@
     AGENT_MAX_STEPS_OPTIONS,
     clampAgentMaxSteps,
     aiAgentDrawerOpen,
+    aiDrawerMode,
     aiAgentSession,
     aiAgentRunning,
     aiAgentPhase,
@@ -39,6 +41,8 @@
     clearAIAgentCache,
     applyAgentEvent,
   } from '../lib/aiAgentState.js'
+  import { aiSwarmRunning, applySwarmEvent } from '../lib/aiSwarmState.js'
+  import AISwarmPanel from './AISwarmPanel.svelte'
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
   import Button from './Button.svelte'
@@ -48,6 +52,7 @@
 
   let destroyed = false
   let unsubAgentEvent = null
+  let unsubSwarmEvent = null
 
   // Local form & UI state
   let mode = 'auto' // 'auto' | 'step'
@@ -874,7 +879,13 @@
     }
   }
 
-  function handleOpenWriteupStudio() {
+  async function handleOpenWriteupStudio(swarmSess = null) {
+    const targetCaseId = String(swarmSess?.case_id || '').trim()
+    if (targetCaseId && targetCaseId !== 'scratchpad' && targetCaseId !== String($activeRECase?.id || '').trim()) {
+      try {
+        await selectRECase(targetCaseId)
+      } catch (_) {}
+    }
     closeAIAgentDrawer()
     pipelineHubTab.set('harness')
     navigate('pipeline')
@@ -928,6 +939,12 @@
     const rt = runtimeApi()
     if (rt?.EventsOn) {
       unsubAgentEvent = rt.EventsOn('ai:agent', handleAgentEvent)
+      unsubSwarmEvent = rt.EventsOn('ai:agent-swarm', (ev) => {
+        if (destroyed) return
+        if (!($aiAgentDrawerOpen && $aiDrawerMode === 'swarm')) {
+          applySwarmEvent(ev)
+        }
+      })
     }
     if ($aiAgentDrawerOpen) {
       wasOpen = true
@@ -950,6 +967,12 @@
       } catch (_) {}
       unsubAgentEvent = null
     }
+    if (typeof unsubSwarmEvent === 'function') {
+      try {
+        unsubSwarmEvent()
+      } catch (_) {}
+      unsubSwarmEvent = null
+    }
   })
 </script>
 
@@ -964,6 +987,7 @@
   >
     <div
       class="agent-drawer"
+      class:drawer-wide={$aiDrawerMode === 'swarm'}
       role="dialog"
       aria-modal="true"
       aria-label={$t('aiAgent.header.title')}
@@ -974,10 +998,49 @@
         <div class="header-left">
           <div class="header-title-row">
             <span class="agent-emblem" aria-hidden="true">
-              <Icon name="sparkles" size={14} />
+              <Icon name={$aiDrawerMode === 'swarm' ? 'zap' : 'sparkles'} size={14} />
             </span>
-            <h2 class="drawer-title truncate">{$t('aiAgent.header.title')}</h2>
-            {#if sessionStatus}
+            <h2 class="drawer-title truncate">
+              {$aiDrawerMode === 'swarm' ? $t('aiSwarm.header.title') : $t('aiAgent.header.title')}
+            </h2>
+
+            <!-- Segmented Single Agent | Concurrent Swarm Switcher -->
+            <div
+              class="drawer-mode-switcher"
+              role="tablist"
+              aria-label={$t('aiSwarm.drawer.modeAria')}
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={$aiDrawerMode !== 'swarm'}
+                class="drawer-mode-btn"
+                class:active={$aiDrawerMode !== 'swarm'}
+                on:click={() => aiDrawerMode.set('single')}
+              >
+                <Icon name="sparkles" size={11} />
+                <span>{$t('aiSwarm.drawer.singleTab')}</span>
+                {#if $aiAgentRunning}
+                  <span class="mode-live-dot" aria-hidden="true"></span>
+                {/if}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={$aiDrawerMode === 'swarm'}
+                class="drawer-mode-btn"
+                class:active={$aiDrawerMode === 'swarm'}
+                on:click={() => aiDrawerMode.set('swarm')}
+              >
+                <Icon name="zap" size={11} />
+                <span>{$t('aiSwarm.drawer.swarmTab')}</span>
+                {#if $aiSwarmRunning}
+                  <span class="mode-live-dot swarm" aria-hidden="true"></span>
+                {/if}
+              </button>
+            </div>
+
+            {#if $aiDrawerMode !== 'swarm' && sessionStatus}
               <Badge
                 variant={statusVariant(sessionStatus)}
                 size="xs"
@@ -989,45 +1052,49 @@
             {/if}
           </div>
 
-          <div class="header-meta-row">
-            <span class="case-chip truncate" title={currentCaseName || $t('aiAgent.header.noCase')}>
-              <Icon name="folder" size={11} />
-              <span class="chip-k">{$t('aiAgent.header.activeCase')}:</span>
-              <span class="chip-v truncate">{currentCaseName || $t('aiAgent.header.noCase')}</span>
-            </span>
-
-            {#if $isAIConfigured && $activeAIProfile}
-              <span class="model-pill mono">
-                <Icon name="cpu" size={11} />
-                <span>{$activeAIProfile.name || $activeAIProfile.provider}</span>
-                <span class="pill-sep">·</span>
-                <span class="pill-model">{$activeAIProfile.model}</span>
+          {#if $aiDrawerMode !== 'swarm'}
+            <div class="header-meta-row">
+              <span class="case-chip truncate" title={currentCaseName || $t('aiAgent.header.noCase')}>
+                <Icon name="folder" size={11} />
+                <span class="chip-k">{$t('aiAgent.header.activeCase')}:</span>
+                <span class="chip-v truncate">{currentCaseName || $t('aiAgent.header.noCase')}</span>
               </span>
-            {:else}
-              <Button
-                variant="primary"
-                size="xs"
-                icon="settings"
-                iconRight="arrow-right"
-                on:click={handleGoToAISettings}
-              >
-                {$t('aiAgent.header.configureCta')}
-              </Button>
-            {/if}
-          </div>
+
+              {#if $isAIConfigured && $activeAIProfile}
+                <span class="model-pill mono">
+                  <Icon name="cpu" size={11} />
+                  <span>{$activeAIProfile.name || $activeAIProfile.provider}</span>
+                  <span class="pill-sep">·</span>
+                  <span class="pill-model">{$activeAIProfile.model}</span>
+                </span>
+              {:else}
+                <Button
+                  variant="primary"
+                  size="xs"
+                  icon="settings"
+                  iconRight="arrow-right"
+                  on:click={handleGoToAISettings}
+                >
+                  {$t('aiAgent.header.configureCta')}
+                </Button>
+              {/if}
+            </div>
+          {/if}
         </div>
 
         <div class="header-actions">
-          <Button
-            variant="ghost"
-            size="xs"
-            iconOnly
-            icon="refresh"
-            disabled={$aiAgentRunning}
-            title={$t('aiAgent.header.refreshAria')}
-            aria-label={$t('aiAgent.header.refreshAria')}
-            on:click={handleReloadSession}
-          />
+          {#if $aiDrawerMode !== 'swarm'}
+            <Button
+              variant="ghost"
+              size="xs"
+              iconOnly
+              icon="refresh"
+              disabled={$aiAgentRunning}
+              title={$t('aiAgent.header.refreshAria')}
+              aria-label={$t('aiAgent.header.refreshAria')}
+              on:click={handleReloadSession}
+            />
+          {/if}
           <Button
             variant="ghost"
             size="xs"
@@ -1040,6 +1107,11 @@
         </div>
       </header>
 
+      {#if $aiDrawerMode === 'swarm'}
+        <div class="swarm-drawer-host">
+          <AISwarmPanel compact={true} onOpenWriteup={handleOpenWriteupStudio} />
+        </div>
+      {:else}
       <!-- Scrollable Body + Floating Jump-to-Latest Pill -->
       <div class="drawer-body-wrap">
         <div
@@ -2075,6 +2147,7 @@
           </div>
         </footer>
       {/if}
+      {/if}
     </div>
   </div>
 {/if}
@@ -2099,6 +2172,75 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
+    transition: width 160ms ease;
+  }
+
+  .agent-drawer.drawer-wide {
+    width: min(920px, calc(100vw - 24px));
+  }
+
+  .drawer-mode-switcher {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    margin-left: 4px;
+    flex-shrink: 0;
+  }
+
+  .drawer-mode-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: calc(var(--radius-md) - 2px);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .drawer-mode-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .drawer-mode-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .mode-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: drawerModePulse 1.4s ease-in-out infinite;
+  }
+
+  .mode-live-dot.swarm {
+    background: var(--status-success);
+  }
+
+  @keyframes drawerModePulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.4; transform: scale(0.82); }
+  }
+
+  .swarm-drawer-host {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
   }
 
   /* Header */

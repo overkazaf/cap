@@ -25,7 +25,8 @@ var (
 
 // Manager coordinates AI profile storage, provider calls, single-shot diagnosis,
 // the bounded self-healing auto-fix loop, persistent usage tracking, configurable
-// RE skills, the persistent ReAct agent runner, and the multi-model RE harness.
+// RE skills, the persistent ReAct agent runner, the multi-model RE harness, and
+// the concurrent 4-phase multi-agent RE swarm.
 type Manager struct {
 	store   *ConfigStore
 	usage   *UsageStore
@@ -33,10 +34,12 @@ type Manager struct {
 	skills  *SkillStore
 	agent   *AgentRunner
 	harness *HarnessRunner
+	swarm   *SwarmRunner
 }
 
 // NewManager initializes a Manager backed by <capDir>/ai.json, <capDir>/ai-usage.json,
-// <capDir>/ai-skills/, <capDir>/ai-agent/, <capDir>/ai-harness/, and a pure-Go HTTP client.
+// <capDir>/ai-skills/, <capDir>/ai-agent/, <capDir>/ai-harness/, <capDir>/ai-swarm/,
+// and a pure-Go HTTP client.
 func NewManager(capDir string) (*Manager, error) {
 	store, err := NewConfigStore(capDir)
 	if err != nil {
@@ -58,6 +61,9 @@ func NewManager(capDir string) (*Manager, error) {
 	agent.SetSkillStore(skills)
 	harness := NewHarnessRunner(store, client, baseDir)
 	harness.SetUsageStore(usage)
+	swarm := NewSwarmRunner(baseDir, store, client)
+	swarm.SetUsageStore(usage)
+	swarm.SetSkillStore(skills)
 	return &Manager{
 		store:   store,
 		usage:   usage,
@@ -65,6 +71,7 @@ func NewManager(capDir string) (*Manager, error) {
 		skills:  skills,
 		agent:   agent,
 		harness: harness,
+		swarm:   swarm,
 	}, nil
 }
 
@@ -86,6 +93,77 @@ func (m *Manager) Skills() *SkillStore {
 // Harness returns the underlying multi-model RE HarnessRunner.
 func (m *Manager) Harness() *HarnessRunner {
 	return m.harness
+}
+
+// Swarm returns the underlying 4-phase concurrent multi-agent SwarmRunner.
+func (m *Manager) Swarm() *SwarmRunner {
+	if m == nil {
+		return nil
+	}
+	return m.swarm
+}
+
+// GetSwarmSession loads the persisted or live active swarm session for caseID.
+func (m *Manager) GetSwarmSession(caseID string) (*SwarmSession, error) {
+	if m == nil || m.swarm == nil {
+		return nil, errors.New("swarm runner is not initialized")
+	}
+	return m.swarm.GetSession(caseID)
+}
+
+// ListSwarmSessions lists all persisted and active swarm sessions sorted by UpdatedAt desc.
+func (m *Manager) ListSwarmSessions() ([]SwarmSession, error) {
+	if m == nil || m.swarm == nil {
+		return nil, errors.New("swarm runner is not initialized")
+	}
+	ptrs, err := m.swarm.ListSessions()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]SwarmSession, 0, len(ptrs))
+	for _, s := range ptrs {
+		if s != nil {
+			out = append(out, *s)
+		}
+	}
+	return out, nil
+}
+
+// ClearSwarmSession cancels any active swarm run for caseID and deletes its persisted JSON file.
+func (m *Manager) ClearSwarmSession(caseID string) error {
+	if m == nil || m.swarm == nil {
+		return errors.New("swarm runner is not initialized")
+	}
+	return m.swarm.ClearSession(caseID)
+}
+
+// CancelSwarm cancels an active swarm run for caseID, reporting whether one was running.
+func (m *Manager) CancelSwarm(caseID string) bool {
+	if m == nil || m.swarm == nil {
+		return false
+	}
+	return m.swarm.CancelSwarm(caseID)
+}
+
+// CancelAllSwarms cancels all active multi-agent swarm runs.
+func (m *Manager) CancelAllSwarms() {
+	if m == nil || m.swarm == nil {
+		return
+	}
+	m.swarm.CancelAll()
+}
+
+// RunSwarm executes a 4-phase concurrent multi-agent RE swarm campaign.
+func (m *Manager) RunSwarm(
+	ctx context.Context,
+	req SwarmRunRequest,
+	provider SwarmToolProvider,
+	emit func(SwarmEvent),
+) (*SwarmSession, error) {
+	if m == nil || m.swarm == nil {
+		return nil, errors.New("swarm runner is not initialized")
+	}
+	return m.swarm.RunSwarm(ctx, req, provider, emit)
 }
 
 // ListSkills returns all built-in (with overrides) and custom RE skills.

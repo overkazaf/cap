@@ -5,6 +5,7 @@ import { activeRECase } from './notebookState.js'
 import { locale, translate } from './i18n.js'
 
 export const aiAgentDrawerOpen = writable(false)
+export const aiDrawerMode = writable('single') // 'single' | 'swarm'
 export const aiAgentSession = writable(null)
 export const aiAgentRunning = writable(false)
 export const aiAgentPhase = writable('')
@@ -215,8 +216,12 @@ export async function listAIAgentSessions() {
  * @param {string} [opts.caseId]
  * @param {string} [opts.goal]
  * @param {boolean} [opts.focusGoalInput]
+ * @param {'single'|'swarm'} [opts.mode]
  */
-export function openAIAgentDrawer({ caseId = '', goal = '', focusGoalInput = false } = {}) {
+export function openAIAgentDrawer({ caseId = '', goal = '', focusGoalInput = false, mode = '' } = {}) {
+  if (mode === 'swarm' || mode === 'single') {
+    aiDrawerMode.set(mode)
+  }
   const cleanGoal = typeof goal === 'string' ? goal.trim() : ''
   if (cleanGoal) {
     aiAgentPrefillGoal.set(cleanGoal)
@@ -226,6 +231,16 @@ export function openAIAgentDrawer({ caseId = '', goal = '', focusGoalInput = fal
   }
   aiAgentDrawerOpen.set(true)
   loadAIAgentSession(caseId)
+}
+
+/**
+ * Open the AI Agent drawer directly in Concurrent Multi-Agent RE Swarm mode.
+ *
+ * @param {object} [opts]
+ * @param {string} [opts.caseId]
+ */
+export function openAISwarmDrawer({ caseId = '' } = {}) {
+  openAIAgentDrawer({ caseId, mode: 'swarm' })
 }
 
 /**

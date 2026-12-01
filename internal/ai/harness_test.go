@@ -1451,3 +1451,125 @@ func TestWriteupDeterministicCSSAndSVGSafetyNet(t *testing.T) {
 		t.Fatalf("expected Quality.Figures >= 1 after fallback SVG injection, got %+v", writeup.Quality)
 	}
 }
+
+func TestWriteupTokenFallbackOnHTTP400(t *testing.T) {
+	var seenMaxTokens []int
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			MaxTokens int `json:"max_tokens"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		seenMaxTokens = append(seenMaxTokens, req.MaxTokens)
+		if req.MaxTokens > 16384 {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"message": "Invalid max_tokens: must be <= 16384",
+				},
+			})
+			return
+		}
+		md := strings.Join([]string{
+			"# SignLab Reverse Engineering Writeup",
+			"",
+			"## 1. Target Information",
+			"| Field | Value |",
+			"| --- | --- |",
+			"| Package | com.cap.demo.signlab |",
+			"",
+			"## 2. Architecture",
+			"```mermaid",
+			"flowchart LR",
+			"  A[Java] --> B[JNI]",
+			"```",
+			"",
+			"## 3. Static Analysis",
+			"| Module | Symbol |",
+			"| --- | --- |",
+			"| libsignlab.so | Java_com_cap_demo_SignLab_signRequest |",
+			"```c",
+			"int signRequest() { return 0; }",
+			"```",
+			"",
+			"## 4. Dynamic Analysis",
+			"```mermaid",
+			"sequenceDiagram",
+			"  App->>Native: signRequest()",
+			"```",
+			"```text",
+			"frida hook trace output",
+			"```",
+			"",
+			"## 5. Verification Matrix & Hardening Roadmap",
+			"| Claim | Verdict |",
+			"| --- | --- |",
+			"| SHA-256 parity | Confirmed |",
+			strings.Repeat("Detailed technical analysis grounding every symbol, virtual address, and runtime observation. ", 25),
+		}, "\n")
+		writeOpenAIMockResp(w, md, "", 200, 800)
+	})
+
+	runner, store, _, baseURL := setupHarnessTestEnv(t, handler)
+	if _, err := store.UpsertProfile(ProviderConfig{
+		ID:         "p-capped",
+		Name:       "Capped Model",
+		Provider:   ProviderOpenAICompat,
+		BaseURL:    baseURL + "/v1",
+		APIKey:     "sk-test-1234",
+		Model:      "capped-16k",
+		MaxTokens:  4096,
+		TimeoutSec: 30,
+		Enabled:    true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+
+	writeup, err := runner.GenerateWriteup(context.Background(), WriteupGenerateRequest{
+		CaseID:    "case-fallback",
+		CaseName:  "Fallback Test",
+		SkillID:   "reverse-writeup",
+		ProfileID: "p-capped",
+		Author:    "0xAF",
+	}, HarnessSkillContext{
+		ID:           "reverse-writeup",
+		Name:         "Reverse Engineering Writeup",
+		OutputFormat: WriteupFormatMarkdown,
+		PromptBody:   "Generate writeup.",
+	}, nil)
+	if err != nil {
+		t.Fatalf("GenerateWriteup failed: %v", err)
+	}
+	if len(seenMaxTokens) < 2 || seenMaxTokens[0] != minWriteupMaxTokens || seenMaxTokens[1] != 16384 {
+		t.Fatalf("expected max_tokens fallback sequence [%d, 16384], got %v", minWriteupMaxTokens, seenMaxTokens)
+	}
+	if writeup.Quality == nil || !writeup.Quality.Passed {
+		t.Fatalf("expected passing quality after token fallback, got %+v", writeup.Quality)
+	}
+}
+
+func TestEnsureSelfContainedHTMLDocument_TruncatedPlacesSVGInsideBody(t *testing.T) {
+	truncated := `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><style>.paper{}.callout{}.evidence{}</style></head>
+<body>
+<div class="paper">
+<h2>1 Intro</h2>
+<table><tr><td>truncated cell</`
+
+	doc := ensureSelfContainedHTMLDocument(truncated, "SignLab Paper", "0xAF", "en", nil)
+	if strings.Contains(doc, "<td>truncated cell</") {
+		t.Fatalf("expected incomplete trailing tag to be trimmed, got:\n%s", doc)
+	}
+	figIdx := strings.Index(doc, "<figure>")
+	bodyCloseIdx := strings.Index(strings.ToLower(doc), "</body>")
+	htmlCloseIdx := strings.Index(strings.ToLower(doc), "</html>")
+	if figIdx < 0 || bodyCloseIdx < 0 || htmlCloseIdx < 0 {
+		t.Fatalf("expected <figure>, </body>, and </html> in output, got:\n%s", doc)
+	}
+	if !(figIdx < bodyCloseIdx && bodyCloseIdx < htmlCloseIdx) {
+		t.Fatalf("expected <figure> (%d) before </body> (%d) before </html> (%d)", figIdx, bodyCloseIdx, htmlCloseIdx)
+	}
+}

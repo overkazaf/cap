@@ -67,8 +67,8 @@ const (
 	maxWriteupSkillBodyBytes  = 48 * 1024
 	maxWriteupContextBytes    = 28 * 1024
 	maxWriteupStepOutputBytes = 3000
-	minWriteupMaxTokens       = 16384
-	minWriteupTimeoutSec      = 180
+	minWriteupMaxTokens       = 32768
+	minWriteupTimeoutSec      = 300
 )
 
 var (
@@ -85,6 +85,7 @@ var (
 	htmlHeadCloseTagRe            = regexp.MustCompile(`(?i)</head>`)
 	htmlOpenTagRe                 = regexp.MustCompile(`(?i)<html\b[^>]*>`)
 	htmlBodyCloseRe               = regexp.MustCompile(`(?i)</body>`)
+	htmlCloseRe                   = regexp.MustCompile(`(?i)</html>`)
 	htmlArticleCloseRe            = regexp.MustCompile(`(?i)</article>`)
 	htmlMainCloseRe               = regexp.MustCompile(`(?i)</main>`)
 	htmlPaperDivCloseBeforeBodyRe = regexp.MustCompile(`(?is)(</div>\s*)(</body>)`)
@@ -1735,7 +1736,7 @@ func (r *HarnessRunner) generateWriteupForActive(
 	}
 
 	start := time.Now()
-	comp, err := r.client.Complete(ctx, writeProfile, systemPrompt, userPrompt)
+	comp, err := r.completeWriteupWithTokenFallback(ctx, &writeProfile, systemPrompt, userPrompt)
 	latencyMs := time.Since(start).Milliseconds()
 
 	if ctx.Err() != nil {
@@ -1793,7 +1794,7 @@ func (r *HarnessRunner) generateWriteupForActive(
 
 		expansionPrompt := buildWriteupExpansionPrompt(content, userPrompt, q1, format, req.Author, locale)
 		expStart := time.Now()
-		expComp, expErr := r.client.Complete(ctx, writeProfile, systemPrompt, expansionPrompt)
+		expComp, expErr := r.completeWriteupWithTokenFallback(ctx, &writeProfile, systemPrompt, expansionPrompt)
 		expLatencyMs := time.Since(expStart).Milliseconds()
 
 		if ctx.Err() != nil {
@@ -1893,6 +1894,52 @@ func (r *HarnessRunner) generateWriteupForActive(
 
 	cp := writeup.Clone()
 	return &cp, nil
+}
+
+// completeWriteupWithTokenFallback invokes r.client.Complete with the boosted
+// writeup max_tokens budget (32768+ for reasoning models), and transparently
+// steps down to 16384 -> 8192 if a provider rejects the larger ceiling with an
+// HTTP 400 max_tokens range error.
+func (r *HarnessRunner) completeWriteupWithTokenFallback(
+	ctx context.Context,
+	profile *ProviderConfig,
+	systemPrompt, userPrompt string,
+) (*CompletionResponse, error) {
+	if profile == nil {
+		return nil, errors.New("writeup AI profile is nil")
+	}
+	fallbacks := []int{16384, 8192}
+	for {
+		comp, err := r.client.Complete(ctx, *profile, systemPrompt, userPrompt)
+		if err == nil || ctx.Err() != nil || !isMaxTokensLimitError(err) {
+			return comp, err
+		}
+		nextCap := 0
+		for _, cand := range fallbacks {
+			if profile.MaxTokens > cand {
+				nextCap = cand
+				break
+			}
+		}
+		if nextCap == 0 {
+			return nil, err
+		}
+		profile.MaxTokens = nextCap
+	}
+}
+
+func isMaxTokensLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	if !strings.Contains(low, "http 400") && !strings.Contains(low, "http 422") {
+		return false
+	}
+	return strings.Contains(low, "max_tokens") ||
+		strings.Contains(low, "max_completion_tokens") ||
+		strings.Contains(low, "maxoutputtokens") ||
+		strings.Contains(low, "output tokens")
 }
 
 func (r *HarnessRunner) saveWriteupToDisk(caseID, skillID, format, content string) (string, error) {
@@ -2243,6 +2290,7 @@ func buildWriteupUserPrompt(run *HarnessRun, req WriteupGenerateRequest, format 
 	if req.Author != "" {
 		fmt.Fprintf(&b, "Author: %s\n", clean(strings.TrimSpace(req.Author)))
 	}
+	fmt.Fprintf(&b, "Report Date: %s\n", time.Now().UTC().Format("2006-01-02"))
 	fmt.Fprintf(&b, "Requested Output Format: %s\n", format)
 
 	if run != nil {
@@ -2829,18 +2877,12 @@ func ensureSelfContainedHTMLDocument(content, title, author, locale string, run 
 	var doc string
 	switch {
 	case strings.HasPrefix(low, "<!doctype html") && strings.Contains(low, "<html"):
-		doc = trimmed
-		if !strings.Contains(low, "</html>") {
-			doc += "\n</html>"
-		}
+		doc = closeTruncatedHTMLDocument(trimmed)
 		if !hasArxivHouseCSS(doc) {
 			doc = injectArxivHouseCSS(doc, title)
 		}
 	case strings.HasPrefix(low, "<html"):
-		doc = "<!DOCTYPE html>\n" + trimmed
-		if !strings.Contains(low, "</html>") {
-			doc += "\n</html>"
-		}
+		doc = closeTruncatedHTMLDocument("<!DOCTYPE html>\n" + trimmed)
 		if !hasArxivHouseCSS(doc) {
 			doc = injectArxivHouseCSS(doc, title)
 		}
@@ -2913,6 +2955,27 @@ func injectArxivHouseCSS(doc, title string) string {
 	return headBlock + doc
 }
 
+func closeTruncatedHTMLDocument(doc string) string {
+	low := strings.ToLower(doc)
+	if strings.Contains(low, "</html>") {
+		return doc
+	}
+	// Strip an incomplete trailing HTML tag (e.g., "...mutated vector</") if the model truncated mid-tag.
+	if lastLT := strings.LastIndexByte(doc, '<'); lastLT >= 0 {
+		if lastGT := strings.LastIndexByte(doc, '>'); lastLT > lastGT {
+			doc = strings.TrimRight(doc[:lastLT], " \t\r\n")
+		}
+	}
+	low = strings.ToLower(doc)
+	if !strings.Contains(low, "</body>") {
+		if strings.Contains(low, `class="paper"`) || strings.Contains(low, `class='paper'`) {
+			doc += "\n</div>"
+		}
+		doc += "\n</body>"
+	}
+	return doc + "\n</html>"
+}
+
 func injectFallbackSVGFigure(doc, figureHTML string) string {
 	block := "\n" + figureHTML + "\n"
 	if loc := htmlArticleCloseRe.FindStringIndex(doc); loc != nil {
@@ -2926,6 +2989,9 @@ func injectFallbackSVGFigure(doc, figureHTML string) string {
 		return doc[:loc[2]] + block + doc[loc[2]:]
 	}
 	if loc := htmlBodyCloseRe.FindStringIndex(doc); loc != nil {
+		return doc[:loc[0]] + block + doc[loc[0]:]
+	}
+	if loc := htmlCloseRe.FindStringIndex(doc); loc != nil {
 		return doc[:loc[0]] + block + doc[loc[0]:]
 	}
 	return doc + block

@@ -45,24 +45,25 @@ const (
 	SwarmLaneStatusCancelled   = "cancelled"
 
 	// Live event phases emitted during RunSwarm.
-	SwarmEventStarted          = "started"
-	SwarmEventScheduleDecision = "schedule_decision"
-	SwarmEventAgentStarted     = "agent_started"
-	SwarmEventAgentThinking    = "agent_thinking"
-	SwarmEventAgentToolStart   = "agent_tool_start"
-	SwarmEventAgentToolDone    = "agent_tool_done"
-	SwarmEventBlackboardAdded  = "blackboard_added"
-	SwarmEventAgentDone        = "agent_done"
-	SwarmEventSynthesizing     = "synthesizing"
-	SwarmEventRoundStarted     = "round_started"
-	SwarmEventCompacted        = "compacted"
-	SwarmEventRetrying         = "retrying"
-	SwarmEventMilestoneUpdated = "milestone_updated"
-	SwarmEventSteeringInjected = "steering_injected"
-	SwarmEventCompleted        = "completed"
-	SwarmEventPaused           = "paused"
-	SwarmEventCancelled        = "cancelled"
-	SwarmEventError            = "error"
+	SwarmEventStarted           = "started"
+	SwarmEventScheduleDecision  = "schedule_decision"
+	SwarmEventAgentStarted      = "agent_started"
+	SwarmEventAgentThinking     = "agent_thinking"
+	SwarmEventAgentToolStart    = "agent_tool_start"
+	SwarmEventAgentToolDone     = "agent_tool_done"
+	SwarmEventBlackboardAdded   = "blackboard_added"
+	SwarmEventBlackboardUpdated = "blackboard_updated"
+	SwarmEventAgentDone         = "agent_done"
+	SwarmEventSynthesizing      = "synthesizing"
+	SwarmEventRoundStarted      = "round_started"
+	SwarmEventCompacted         = "compacted"
+	SwarmEventRetrying          = "retrying"
+	SwarmEventMilestoneUpdated  = "milestone_updated"
+	SwarmEventSteeringInjected  = "steering_injected"
+	SwarmEventCompleted         = "completed"
+	SwarmEventPaused            = "paused"
+	SwarmEventCancelled         = "cancelled"
+	SwarmEventError             = "error"
 
 	// SwarmRoundsUnlimited runs multi-round supervisor convergence until verified
 	// convergence, plateau guard, or cancellation.
@@ -110,17 +111,48 @@ type SwarmRoleSpec struct {
 	Enabled   bool   `json:"enabled"`
 }
 
+// SwarmBlackboardRevision records one historical snapshot of a Blackboard entry
+// captured across reason-validated human revisions.
+type SwarmBlackboardRevision struct {
+	Revision          int    `json:"revision"`
+	Title             string `json:"title"`
+	Kind              string `json:"kind"`
+	Value             string `json:"value"`
+	Evidence          string `json:"evidence,omitempty"`
+	Reason            string `json:"reason"`
+	ValidationSummary string `json:"validation_summary,omitempty"`
+	ValidationScore   int    `json:"validation_score,omitempty"`
+	UpdatedBy         string `json:"updated_by"`
+	Timestamp         string `json:"timestamp"`
+}
+
 // SwarmBlackboardEntry records one structured discovery shared live across all swarm lanes.
 type SwarmBlackboardEntry struct {
-	ID        string `json:"id"`
-	Role      string `json:"role"`
-	Model     string `json:"model,omitempty"`
-	Phase     int    `json:"phase"`
-	Kind      string `json:"kind"` // "symbol" | "endpoint" | "crypto" | "hook" | "parity" | "gateway" | "deploy" | "finding"
-	Title     string `json:"title"`
-	Value     string `json:"value"`
-	Evidence  string `json:"evidence,omitempty"`
-	Timestamp string `json:"timestamp"`
+	ID                string                    `json:"id"`
+	Role              string                    `json:"role"`
+	Model             string                    `json:"model,omitempty"`
+	Phase             int                       `json:"phase"`
+	Kind              string                    `json:"kind"` // "symbol" | "endpoint" | "crypto" | "hook" | "parity" | "gateway" | "deploy" | "finding"
+	Title             string                    `json:"title"`
+	Value             string                    `json:"value"`
+	Evidence          string                    `json:"evidence,omitempty"`
+	Timestamp         string                    `json:"timestamp"`
+	Revision          int                       `json:"revision,omitempty"`
+	UpdatedAt         string                    `json:"updated_at,omitempty"`
+	UpdatedBy         string                    `json:"updated_by,omitempty"` // "user" when corrected by user
+	UpdateReason      string                    `json:"update_reason,omitempty"`
+	ValidationSummary string                    `json:"validation_summary,omitempty"`
+	PreviousValue     string                    `json:"previous_value,omitempty"`
+	History           []SwarmBlackboardRevision `json:"history,omitempty"`
+}
+
+// Clone returns a deep copy of SwarmBlackboardEntry.
+func (e SwarmBlackboardEntry) Clone() SwarmBlackboardEntry {
+	cp := e
+	if e.History != nil {
+		cp.History = append([]SwarmBlackboardRevision(nil), e.History...)
+	}
+	return cp
 }
 
 // SwarmAgentLane holds the execution state, reasoning steps, and findings of one specialist role.
@@ -298,7 +330,9 @@ func (s *SwarmSession) Clone() *SwarmSession {
 		cp.Lanes[i] = lane.Clone()
 	}
 	cp.Blackboard = make([]SwarmBlackboardEntry, len(s.Blackboard))
-	copy(cp.Blackboard, s.Blackboard)
+	for i, entry := range s.Blackboard {
+		cp.Blackboard[i] = entry.Clone()
+	}
 	cp.ProgressReports = cloneProgressReports(s.ProgressReports)
 	cp.Synthesis = s.Synthesis.Clone()
 	return &cp
@@ -2362,6 +2396,18 @@ func (r *SwarmRunner) publishBlackboardEntries(
 	existingKeys := make(map[string]struct{}, len(active.session.Blackboard))
 	for _, ex := range active.session.Blackboard {
 		existingKeys[blackboardDedupKey(ex.Kind, ex.Title, ex.Value)] = struct{}{}
+		// Preserve user-corrected entries by blocking agents from re-introducing
+		// superseded or deprecated values from prior revisions.
+		if strings.EqualFold(strings.TrimSpace(ex.UpdatedBy), "user") || ex.Revision > 0 {
+			if prev := strings.TrimSpace(ex.PreviousValue); prev != "" {
+				existingKeys[blackboardDedupKey(ex.Kind, ex.Title, prev)] = struct{}{}
+			}
+			for _, h := range ex.History {
+				existingKeys[blackboardDedupKey(h.Kind, h.Title, h.Value)] = struct{}{}
+				existingKeys[blackboardDedupKey(ex.Kind, ex.Title, h.Value)] = struct{}{}
+				existingKeys[blackboardDedupKey(h.Kind, ex.Title, h.Value)] = struct{}{}
+			}
+		}
 	}
 	sessionID := active.session.ID
 	caseID := active.session.CaseID
@@ -3115,17 +3161,54 @@ func buildSwarmLaneUserPrompt(
 	if len(sess.Blackboard) == 0 {
 		b.WriteString("- (empty so far — publish your discoveries using the \"blackboard\" JSON field)\n")
 	} else {
-		startIdx := 0
-		if len(sess.Blackboard) > maxSwarmBlackboardInPrompt {
-			startIdx = len(sess.Blackboard) - maxSwarmBlackboardInPrompt
-			fmt.Fprintf(&b, "- (%d earlier entries omitted; showing latest %d)\n", startIdx, maxSwarmBlackboardInPrompt)
-		}
-		for _, entry := range sess.Blackboard[startIdx:] {
-			fmt.Fprintf(&b, "- [Phase %d | %s | %s] %s: %s", entry.Phase, entry.Role, entry.Kind, clean(entry.Title), clean(entry.Value))
+		renderBBEntry := func(entry SwarmBlackboardEntry) {
+			fmt.Fprintf(&b, "- [Phase %d | %s | %s]", entry.Phase, entry.Role, entry.Kind)
+			if strings.EqualFold(strings.TrimSpace(entry.UpdatedBy), "user") {
+				rev := entry.Revision
+				if rev < 1 {
+					rev = 1
+				}
+				if reason := clean(strings.TrimSpace(entry.UpdateReason)); reason != "" {
+					fmt.Fprintf(&b, " [USER-VERIFIED v%d | reason: %s]", rev, reason)
+				} else {
+					fmt.Fprintf(&b, " [USER-VERIFIED v%d]", rev)
+				}
+			}
+			fmt.Fprintf(&b, " %s: %s", clean(entry.Title), clean(entry.Value))
 			if entry.Evidence != "" {
 				fmt.Fprintf(&b, " (evidence: %s)", clean(entry.Evidence))
 			}
+			if strings.EqualFold(strings.TrimSpace(entry.UpdatedBy), "user") {
+				if prev := clean(strings.TrimSpace(entry.PreviousValue)); prev != "" && prev != clean(entry.Value) {
+					fmt.Fprintf(&b, " (replaces deprecated: %s)", prev)
+				}
+			}
 			b.WriteByte('\n')
+		}
+
+		startIdx := 0
+		if len(sess.Blackboard) > maxSwarmBlackboardInPrompt {
+			startIdx = len(sess.Blackboard) - maxSwarmBlackboardInPrompt
+			var pinned []SwarmBlackboardEntry
+			for _, entry := range sess.Blackboard[:startIdx] {
+				if strings.EqualFold(strings.TrimSpace(entry.UpdatedBy), "user") || entry.Revision > 0 {
+					pinned = append(pinned, entry)
+				}
+			}
+			omitted := startIdx - len(pinned)
+			if omitted > 0 {
+				fmt.Fprintf(&b, "- (%d earlier entries omitted; showing latest %d", omitted, maxSwarmBlackboardInPrompt)
+				if len(pinned) > 0 {
+					fmt.Fprintf(&b, " + %d pinned user-verified correction(s)", len(pinned))
+				}
+				b.WriteString(")\n")
+			}
+			for _, entry := range pinned {
+				renderBBEntry(entry)
+			}
+		}
+		for _, entry := range sess.Blackboard[startIdx:] {
+			renderBBEntry(entry)
 		}
 	}
 
@@ -3345,7 +3428,19 @@ func buildSwarmSynthesisUserPrompt(sess *SwarmSession, redact bool) string {
 		b.WriteString("(no entries)\n")
 	} else {
 		for _, entry := range sess.Blackboard {
-			fmt.Fprintf(&b, "- [Phase %d | %s | %s] %s: %s", entry.Phase, entry.Role, entry.Kind, clean(entry.Title), clean(entry.Value))
+			fmt.Fprintf(&b, "- [Phase %d | %s | %s]", entry.Phase, entry.Role, entry.Kind)
+			if strings.EqualFold(strings.TrimSpace(entry.UpdatedBy), "user") {
+				rev := entry.Revision
+				if rev < 1 {
+					rev = 1
+				}
+				if reason := clean(strings.TrimSpace(entry.UpdateReason)); reason != "" {
+					fmt.Fprintf(&b, " [USER-VERIFIED v%d | reason: %s]", rev, reason)
+				} else {
+					fmt.Fprintf(&b, " [USER-VERIFIED v%d]", rev)
+				}
+			}
+			fmt.Fprintf(&b, " %s: %s", clean(entry.Title), clean(entry.Value))
 			if entry.Evidence != "" {
 				fmt.Fprintf(&b, " (evidence: %s)", clean(entry.Evidence))
 			}

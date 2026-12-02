@@ -27,7 +27,9 @@
     SWARM_ROUNDS_UNLIMITED,
     SWARM_CONCURRENCY_OPTIONS,
     SWARM_REPORTER_INTERVALS,
+    SWARM_BLACKBOARD_KINDS,
     getSwarmRoleMeta,
+    getDefaultRerunRolesForPhase,
     normalizeExecutionMode,
     formatSwarmLiveMessage,
     aiSwarmSession,
@@ -43,6 +45,7 @@
     cancelAISwarm,
     steerAISwarm,
     triggerAISwarmReport,
+    updateAISwarmBlackboard,
     pickAPKFile,
     listConnectedDevices,
     clearAISwarmSession,
@@ -104,6 +107,22 @@
 
   // Blackboard, milestone, memory, sidecar briefing & lane UI state
   let blackboardExpanded = true
+  let bbPhaseFilter = 'all' // 'all' | 1 | 2 | 3 | 4
+  let bbViewMode = 'grouped' // 'grouped' | 'timeline'
+  let bbCollapsedPhases = {}
+  let bbExpandedRevisions = {}
+  let editingEntryId = ''
+  let bbEditKind = 'finding'
+  let bbEditTitle = ''
+  let bbEditValue = ''
+  let bbEditEvidence = ''
+  let bbEditReason = ''
+  let bbEditAutoRerun = true
+  let bbEditRerunRoles = []
+  let bbEditValidationError = null
+  let bbEditLocalHint = ''
+  let bbSubmitting = false
+  let bbSubmittingPhase = '' // '' | 'validating' | 'rerunning'
   let workingMemoryOpen = false
   let briefingExpanded = true
   let briefingUserToggled = false
@@ -152,6 +171,39 @@
     ? [...session.lanes].sort((a, b) => (a.phase || 0) - (b.phase || 0))
     : []
   $: blackboard = Array.isArray(session?.blackboard) ? session.blackboard : []
+  $: bbPhaseCounts = computeBlackboardPhaseCounts(blackboard)
+  $: filteredBlackboard =
+    bbPhaseFilter === 'all'
+      ? blackboard
+      : blackboard.filter((entry) => resolveEntryPhase(entry) === bbPhaseFilter)
+  $: bbPhaseGroups = SWARM_ROLES.map((roleMeta) => ({
+    key: `phase-${roleMeta.phase}`,
+    showHeader: true,
+    phase: roleMeta.phase,
+    phaseLabel: roleMeta.phaseLabel,
+    roleMeta,
+    entries: blackboard.filter((entry) => resolveEntryPhase(entry) === roleMeta.phase),
+  })).filter((group) => group.entries.length > 0)
+  $: bbDisplayGroups =
+    bbPhaseFilter === 'all' && bbViewMode === 'grouped'
+      ? bbPhaseGroups
+      : filteredBlackboard.length > 0
+        ? [
+            {
+              key: `flat-${bbPhaseFilter}`,
+              showHeader: false,
+              phase: 0,
+              phaseLabel: '',
+              roleMeta: null,
+              entries: filteredBlackboard,
+            },
+          ]
+        : []
+  $: if (!bbSubmitting && editingEntryId && !blackboard.some((entry) => entry.id === editingEntryId)) {
+    editingEntryId = ''
+    bbEditValidationError = null
+    bbEditLocalHint = ''
+  }
   $: synthesis = session?.synthesis || null
   $: showSynthesisSection = Boolean(
     synthesis || $aiSwarmPhase === 'synthesizing' || session?.status === 'synthesizing',
@@ -312,6 +364,14 @@
     devicePickerOpen = false
     conversationOpen = false
     intelTab = 'briefing'
+    bbPhaseFilter = 'all'
+    bbCollapsedPhases = {}
+    bbExpandedRevisions = {}
+    editingEntryId = ''
+    bbEditValidationError = null
+    bbEditLocalHint = ''
+    bbSubmitting = false
+    bbSubmittingPhase = ''
     loadAISwarmSession(currentCaseId).then((loaded) => {
       if (destroyed) return
       if (!loaded) {
@@ -613,6 +673,277 @@
     const key = `aiSwarm.blackboard.kinds.${clean}`
     const translated = $t(key)
     return translated === key ? clean : translated
+  }
+
+  function resolveEntryPhase(entry) {
+    const p = Number(entry?.phase)
+    if (Number.isFinite(p) && p >= 1 && p <= 4) return Math.round(p)
+    return getSwarmRoleMeta(entry?.role).phase || 1
+  }
+
+  function computeBlackboardPhaseCounts(entries) {
+    const counts = { 1: 0, 2: 0, 3: 0, 4: 0 }
+    for (const entry of entries || []) {
+      const p = resolveEntryPhase(entry)
+      if (p >= 1 && p <= 4) {
+        counts[p] += 1
+      }
+    }
+    return counts
+  }
+
+  function selectBlackboardPhaseFilter(nextPhase) {
+    bbPhaseFilter = nextPhase
+    if (!bbSubmitting && editingEntryId && nextPhase !== 'all') {
+      const activeEntry = blackboard.find((entry) => entry.id === editingEntryId)
+      if (activeEntry && resolveEntryPhase(activeEntry) !== nextPhase) {
+        closeBlackboardEditor()
+      }
+    }
+  }
+
+  function toggleBlackboardPhaseGroup(phase) {
+    bbCollapsedPhases = {
+      ...bbCollapsedPhases,
+      [phase]: !bbCollapsedPhases[phase],
+    }
+  }
+
+  function toggleRevisionDetails(entryId) {
+    if (!entryId) return
+    bbExpandedRevisions = {
+      ...bbExpandedRevisions,
+      [entryId]: !bbExpandedRevisions[entryId],
+    }
+  }
+
+  function openBlackboardEditor(entry) {
+    if (!entry || bbSubmitting) return
+    if (editingEntryId === entry.id) {
+      closeBlackboardEditor()
+      return
+    }
+    editingEntryId = entry.id
+    bbEditKind = SWARM_BLACKBOARD_KINDS.includes(entry.kind) ? entry.kind : 'finding'
+    bbEditTitle = entry.title || ''
+    bbEditValue = entry.value || ''
+    bbEditEvidence = entry.evidence || ''
+    bbEditReason = ''
+    bbEditAutoRerun = true
+    const availableLaneRoles = lanes.length > 0 ? lanes.map((l) => l.role) : SWARM_ROLE_IDS
+    bbEditRerunRoles = getDefaultRerunRolesForPhase(resolveEntryPhase(entry), availableLaneRoles)
+    bbEditValidationError = null
+    bbEditLocalHint = ''
+  }
+
+  function closeBlackboardEditor() {
+    if (bbSubmitting) return
+    editingEntryId = ''
+    bbEditValidationError = null
+    bbEditLocalHint = ''
+  }
+
+  function toggleBlackboardRerunRole(roleId) {
+    if (bbSubmitting) return
+    if (bbEditRerunRoles.includes(roleId)) {
+      bbEditRerunRoles = bbEditRerunRoles.filter((id) => id !== roleId)
+    } else {
+      bbEditRerunRoles = SWARM_ROLE_IDS.filter(
+        (id) => id === roleId || bbEditRerunRoles.includes(id),
+      )
+    }
+    if (bbEditLocalHint) bbEditLocalHint = ''
+  }
+
+  function handleBlackboardEditorKeydown(e, entry) {
+    if (e.key === 'Escape' && !bbSubmitting) {
+      e.preventDefault()
+      closeBlackboardEditor()
+    } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !bbSubmitting) {
+      e.preventDefault()
+      handleSubmitBlackboardUpdate(entry)
+    }
+  }
+
+  async function triggerPostUpdateRerun(rerunRoles, rerunPrompt) {
+    if (enabledProfiles.length === 0) {
+      toast.error(translate('aiSwarm.validation.noEnabledProfile'))
+      return
+    }
+    const effectiveGoal = String(goal || session?.goal || '').trim()
+    const effectiveRoles =
+      selectedRoles.length > 0
+        ? selectedRoles
+        : lanes.length > 0
+          ? lanes.map((l) => l.role)
+          : [...SWARM_ROLE_IDS]
+    const payload = {
+      case_id: currentCaseId,
+      case_name: currentCaseName,
+      goal: effectiveGoal,
+      follow_up: rerunPrompt,
+      target_roles: rerunRoles,
+      execution_mode: executionMode,
+      max_concurrency: maxConcurrency,
+      max_steps_per_agent: maxStepsPerAgent,
+      infinite_mode: infiniteMode,
+      max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
+      roles: effectiveRoles,
+      role_models: buildRoleModelsPayload(),
+      synthesis_profile_id: synthesisProfileId,
+      reporter_enabled: reporterEnabled,
+      reporter_interval_sec: reporterIntervalSec,
+      reporter_profile_id: reporterProfileId,
+      skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+      target_apk: overrideAPK || '',
+      package_name: '',
+      target_so: '',
+      device_serial: overrideDevice || '',
+      locale: $locale,
+      resume: true,
+    }
+    try {
+      await startAISwarm(payload)
+    } catch (firstErr) {
+      const msg = String(firstErr?.message || firstErr || '').toLowerCase()
+      if (
+        !destroyed &&
+        (msg.includes('already running') ||
+          msg.includes('in progress') ||
+          msg.includes('正在运行'))
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 450))
+        if (destroyed) return
+        try {
+          await startAISwarm(payload)
+          return
+        } catch (retryErr) {
+          if (!destroyed) {
+            toast.error(
+              translate('aiSwarm.toast.blackboardRerunFailed', {
+                error: retryErr?.message || retryErr,
+              }),
+            )
+          }
+          return
+        }
+      }
+      if (!destroyed) {
+        toast.error(
+          translate('aiSwarm.toast.blackboardRerunFailed', {
+            error: firstErr?.message || firstErr,
+          }),
+        )
+      }
+    }
+  }
+
+  async function handleSubmitBlackboardUpdate(entry) {
+    if (!entry || bbSubmitting) return
+    bbEditLocalHint = ''
+    bbEditValidationError = null
+
+    const cleanKind = String(bbEditKind || entry.kind || 'finding').trim().toLowerCase()
+    const cleanTitle = String(bbEditTitle || '').trim()
+    const cleanValue = String(bbEditValue || '').trim()
+    const cleanEvidence = String(bbEditEvidence || '').trim()
+    const cleanReason = String(bbEditReason || '').trim()
+
+    if (!cleanTitle || !cleanValue) {
+      bbEditLocalHint = translate('aiSwarm.blackboard.titleValueRequiredHint')
+      return
+    }
+    if (
+      cleanKind === String(entry.kind || 'finding').trim().toLowerCase() &&
+      cleanTitle === String(entry.title || '').trim() &&
+      cleanValue === String(entry.value || '').trim() &&
+      cleanEvidence === String(entry.evidence || '').trim()
+    ) {
+      bbEditLocalHint = translate('aiSwarm.blackboard.noChangesHint')
+      return
+    }
+    if (!cleanReason) {
+      bbEditLocalHint = translate('aiSwarm.blackboard.reasonRequiredHint')
+      return
+    }
+    if (bbEditAutoRerun && bbEditRerunRoles.length === 0) {
+      bbEditLocalHint = translate('aiSwarm.blackboard.rerunRolesEmptyHint')
+      return
+    }
+
+    bbSubmitting = true
+    bbSubmittingPhase = 'validating'
+    try {
+      const res = await updateAISwarmBlackboard({
+        case_id: currentCaseId,
+        entry_id: entry.id,
+        kind: cleanKind,
+        title: cleanTitle,
+        value: cleanValue,
+        evidence: cleanEvidence,
+        reason: cleanReason,
+        auto_rerun: bbEditAutoRerun,
+        rerun_roles: bbEditAutoRerun ? [...bbEditRerunRoles] : [],
+        locale: $locale,
+      })
+      if (destroyed) return
+
+      if (!res.updated || !res.validation?.approved) {
+        bbEditValidationError = res.validation
+        return
+      }
+
+      const score = res.validation?.score ?? 100
+      const summary = res.validation?.summary || ''
+      const rerunRoles = Array.isArray(res.rerun_roles) ? res.rerun_roles : []
+      const shouldRerun = Boolean(bbEditAutoRerun && rerunRoles.length > 0)
+
+      if (shouldRerun) {
+        bbSubmittingPhase = 'rerunning'
+        const rolesLabel = rerunRoles.map((r) => roleShortLabel(r)).join(', ')
+        toast.success(
+          summary
+            ? translate('aiSwarm.toast.blackboardUpdatedRerunningSummary', {
+                score,
+                summary,
+                roles: rolesLabel,
+              })
+            : translate('aiSwarm.toast.blackboardUpdatedRerunning', {
+                score,
+                roles: rolesLabel,
+              }),
+        )
+        editingEntryId = ''
+        bbEditValidationError = null
+        bbEditLocalHint = ''
+        if (res.cancelled) {
+          await tick()
+        }
+        await triggerPostUpdateRerun(rerunRoles, res.rerun_prompt || '')
+      } else {
+        editingEntryId = ''
+        bbEditValidationError = null
+        bbEditLocalHint = ''
+        if (summary) {
+          toast.success(translate('aiSwarm.toast.blackboardUpdated', { score, summary }))
+        } else {
+          toast.success(translate('aiSwarm.toast.blackboardUpdatedSimple', { score }))
+        }
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(
+          translate('aiSwarm.toast.blackboardUpdateFailed', {
+            error: err?.message || err,
+          }),
+        )
+      }
+    } finally {
+      if (!destroyed) {
+        bbSubmitting = false
+        bbSubmittingPhase = ''
+      }
+    }
   }
 
   function formatStatusText(status) {
@@ -1347,6 +1678,14 @@
       briefingUserToggled = false
       briefingExpanded = true
       intelTab = 'briefing'
+      bbPhaseFilter = 'all'
+      bbCollapsedPhases = {}
+      bbExpandedRevisions = {}
+      editingEntryId = ''
+      bbEditValidationError = null
+      bbEditLocalHint = ''
+      bbSubmitting = false
+      bbSubmittingPhase = ''
       savedNoteSessionId = ''
       setupExpanded = true
       toast.success(translate('aiSwarm.toast.cleared'))
@@ -2803,7 +3142,7 @@
       </section>
     {/if}
 
-    <!-- Section 2: Compact Scannable Shared Evidence Blackboard -->
+    <!-- Section 2: Compact Scannable Shared Evidence Blackboard (Phase-Filtered & Reason-Validated Editor) -->
     {#if (!fullscreen && (session || blackboard.length > 0)) || (fullscreen && intelTab === 'blackboard')}
       <section class="surface-section blackboard-section" class:in-intel-rail={fullscreen}>
         <div class="section-bar">
@@ -2830,43 +3169,462 @@
           {#if blackboard.length === 0}
             <p class="blackboard-empty">{$t('aiSwarm.blackboard.empty')}</p>
           {:else}
-            <div
-              class="blackboard-feed"
-              class:rail-feed={fullscreen}
-              use:autoScrollLatest={{ key: blackboard.length, onMount: false, enabled: $aiSwarmRunning }}
-            >
-              {#each blackboard as entry (entry.id)}
-                <div class="bb-row">
-                  <div class="bb-row-top">
-                    <span class="tonal-pill v-{blackboardKindVariant(entry.kind)}">
-                      {formatKindLabel(entry.kind)}
-                    </span>
-                    <span class="bb-role-tag">{roleShortLabel(entry.role)}</span>
-                    <span class="bb-title">{entry.title}</span>
-                    <div class="bb-row-right">
-                      {#if entry.timestamp}
-                        <span class="bb-time mono tabular-nums">{formatTime(entry.timestamp)}</span>
-                      {/if}
+            <!-- Phase Filter Strip + View Grouping Toggle -->
+            <div class="bb-controls-bar">
+              <div
+                class="bb-phase-strip"
+                role="tablist"
+                aria-label={$t('aiSwarm.blackboard.phaseFilterAria')}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={bbPhaseFilter === 'all'}
+                  class="bb-phase-chip"
+                  class:active={bbPhaseFilter === 'all'}
+                  on:click={() => selectBlackboardPhaseFilter('all')}
+                >
+                  <span>{$t('aiSwarm.blackboard.filterAll')}</span>
+                  <span class="bb-phase-count mono tabular-nums">({blackboard.length})</span>
+                </button>
+
+                {#each SWARM_ROLES as roleMeta (roleMeta.id)}
+                  {@const phaseCount = bbPhaseCounts[roleMeta.phase] || 0}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={bbPhaseFilter === roleMeta.phase}
+                    class="bb-phase-chip"
+                    class:active={bbPhaseFilter === roleMeta.phase}
+                    class:is-empty={phaseCount === 0}
+                    on:click={() => selectBlackboardPhaseFilter(roleMeta.phase)}
+                  >
+                    <span class="bb-phase-dot tone-{roleMeta.tone}" aria-hidden="true"></span>
+                    <span>{$t(roleMeta.shortKey)}</span>
+                    <span class="bb-phase-count mono tabular-nums">({phaseCount})</span>
+                  </button>
+                {/each}
+              </div>
+
+              {#if bbPhaseFilter === 'all'}
+                <div class="bb-view-row">
+                  <div
+                    class="bb-view-toggle"
+                    role="group"
+                    aria-label={$t('aiSwarm.blackboard.viewModeAria')}
+                  >
+                    <button
+                      type="button"
+                      class="bb-view-btn"
+                      class:active={bbViewMode === 'grouped'}
+                      aria-pressed={bbViewMode === 'grouped'}
+                      on:click={() => (bbViewMode = 'grouped')}
+                    >
+                      <Icon name="layers" size={10} />
+                      <span>{$t('aiSwarm.blackboard.viewGrouped')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="bb-view-btn"
+                      class:active={bbViewMode === 'timeline'}
+                      aria-pressed={bbViewMode === 'timeline'}
+                      on:click={() => (bbViewMode = 'timeline')}
+                    >
+                      <Icon name="clock" size={10} />
+                      <span>{$t('aiSwarm.blackboard.viewTimeline')}</span>
+                    </button>
+                  </div>
+                </div>
+              {/if}
+            </div>
+
+            {#if bbDisplayGroups.length === 0}
+              <p class="blackboard-empty">{$t('aiSwarm.blackboard.phaseEmpty')}</p>
+            {:else}
+              <div
+                class="blackboard-feed"
+                class:rail-feed={fullscreen}
+                class:has-editor={Boolean(editingEntryId)}
+                use:autoScrollLatest={{
+                  key: blackboard.length,
+                  onMount: false,
+                  enabled:
+                    $aiSwarmRunning &&
+                    !editingEntryId &&
+                    bbPhaseFilter === 'all' &&
+                    bbViewMode === 'timeline',
+                }}
+              >
+                {#each bbDisplayGroups as group (group.key)}
+                  {@const isGroupCollapsed = group.showHeader && Boolean(bbCollapsedPhases[group.phase])}
+                  <div class="bb-group-block" class:has-header={group.showHeader}>
+                    {#if group.showHeader}
                       <button
                         type="button"
-                        class="row-copy-btn"
-                        title={$t('aiSwarm.blackboard.copyValue')}
-                        aria-label={$t('aiSwarm.blackboard.copyValue')}
-                        on:click={() => handleCopyText(entry.value, false)}
+                        class="bb-phase-group-head"
+                        aria-expanded={!isGroupCollapsed}
+                        on:click={() => toggleBlackboardPhaseGroup(group.phase)}
                       >
-                        <Icon name="copy" size={11} />
+                        <Icon name={isGroupCollapsed ? 'chevron-right' : 'chevron-down'} size={12} />
+                        <span class="role-icon-inline tone-{group.roleMeta.tone}">
+                          <Icon name={group.roleMeta.icon} size={11} />
+                        </span>
+                        <span class="bb-phase-group-title truncate">
+                          {$t('aiSwarm.blackboard.phaseGroupHeader', {
+                            num: group.phaseLabel,
+                            title: $t(`aiSwarm.blackboard.phaseTitles.${group.roleMeta.phaseKey}`),
+                          })}
+                        </span>
+                        <span class="count-pill mono tabular-nums">{group.entries.length}</span>
                       </button>
-                    </div>
+                    {/if}
+
+                    {#if !isGroupCollapsed}
+                      {#each group.entries as entry (entry.id)}
+                        {@const isEditing = editingEntryId === entry.id}
+                        {@const hasRevision = Number(entry.revision) > 0}
+                        {@const revOpen = Boolean(bbExpandedRevisions[entry.id])}
+                        <div class="bb-row" class:is-editing={isEditing} class:is-revised={hasRevision}>
+                          <div class="bb-row-top">
+                            <span class="tonal-pill v-{blackboardKindVariant(entry.kind)}">
+                              {formatKindLabel(entry.kind)}
+                            </span>
+                            {#if !group.showHeader}
+                              <span class="bb-role-tag">{roleShortLabel(entry.role)}</span>
+                            {/if}
+                            <span class="bb-title" title={entry.title}>{entry.title}</span>
+                            <div class="bb-row-right">
+                              {#if entry.timestamp}
+                                <span class="bb-time mono tabular-nums">{formatTime(entry.timestamp)}</span>
+                              {/if}
+                              <button
+                                type="button"
+                                class="bb-edit-btn"
+                                class:active={isEditing}
+                                disabled={bbSubmitting && !isEditing}
+                                title={$t('aiSwarm.blackboard.editBtnTitle')}
+                                aria-label={$t('aiSwarm.blackboard.editBtnTitle')}
+                                aria-expanded={isEditing}
+                                on:click={() => openBlackboardEditor(entry)}
+                              >
+                                <Icon name="edit" size={11} />
+                                <span>{$t('aiSwarm.blackboard.editBtn')}</span>
+                              </button>
+                              <button
+                                type="button"
+                                class="row-copy-btn"
+                                title={$t('aiSwarm.blackboard.copyValue')}
+                                aria-label={$t('aiSwarm.blackboard.copyValue')}
+                                on:click={() => handleCopyText(entry.value, false)}
+                              >
+                                <Icon name="copy" size={11} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {#if hasRevision}
+                            <div class="bb-rev-strip">
+                              <button
+                                type="button"
+                                class="bb-rev-pill"
+                                class:open={revOpen}
+                                aria-expanded={revOpen}
+                                title={$t('aiSwarm.blackboard.revisionBadgeTitle')}
+                                on:click={() => toggleRevisionDetails(entry.id)}
+                              >
+                                <Icon name="shield-check" size={10} />
+                                <span class="tabular-nums">
+                                  {$t('aiSwarm.blackboard.revisionBadge', { rev: entry.revision })}
+                                </span>
+                                <Icon name={revOpen ? 'chevron-up' : 'chevron-down'} size={10} />
+                              </button>
+                              {#if entry.updated_by === 'user'}
+                                <span class="bb-rev-author">{$t('aiSwarm.blackboard.updatedByUser')}</span>
+                              {/if}
+                              {#if entry.updated_at}
+                                <span class="bb-rev-time mono tabular-nums">{formatTime(entry.updated_at)}</span>
+                              {/if}
+                            </div>
+
+                            {#if revOpen}
+                              <div class="bb-rev-drawer">
+                                {#if entry.previous_value}
+                                  <div class="bb-rev-field">
+                                    <span class="bb-rev-label">{$t('aiSwarm.blackboard.previousValueLabel')}</span>
+                                    <code class="bb-rev-prev mono">{entry.previous_value}</code>
+                                  </div>
+                                {/if}
+                                {#if entry.update_reason}
+                                  <div class="bb-rev-field">
+                                    <span class="bb-rev-label">{$t('aiSwarm.blackboard.reasonLabel')}</span>
+                                    <p class="bb-rev-copy">{entry.update_reason}</p>
+                                  </div>
+                                {/if}
+                                {#if entry.validation_summary}
+                                  <div class="bb-rev-field">
+                                    <span class="bb-rev-label">{$t('aiSwarm.blackboard.validatorSummaryLabel')}</span>
+                                    <p class="bb-rev-summary">{entry.validation_summary}</p>
+                                  </div>
+                                {/if}
+                                {#if Array.isArray(entry.history) && entry.history.length > 0}
+                                  <div class="bb-rev-history">
+                                    <span class="bb-rev-label">
+                                      {$t('aiSwarm.blackboard.historyTitle', { count: entry.history.length })}
+                                    </span>
+                                    <div class="bb-rev-history-list">
+                                      {#each entry.history as hist, hIdx (`${entry.id}-h-${hist.revision}-${hIdx}`)}
+                                        <div class="bb-rev-history-item">
+                                          <div class="bb-rev-history-meta mono tabular-nums">
+                                            <span class="bb-rev-hist-ver">v{hist.revision}</span>
+                                            {#if hist.validation_score > 0}
+                                              <span class="bb-rev-hist-score">
+                                                {$t('aiSwarm.blackboard.historyScore', { score: hist.validation_score })}
+                                              </span>
+                                            {/if}
+                                            {#if hist.timestamp}
+                                              <span class="bb-rev-hist-time">{formatTime(hist.timestamp)}</span>
+                                            {/if}
+                                          </div>
+                                          {#if hist.value}
+                                            <code class="bb-rev-hist-val mono">{hist.value}</code>
+                                          {/if}
+                                          {#if hist.reason}
+                                            <p class="bb-rev-hist-reason">{hist.reason}</p>
+                                          {/if}
+                                        </div>
+                                      {/each}
+                                    </div>
+                                  </div>
+                                {/if}
+                              </div>
+                            {/if}
+                          {/if}
+
+                          {#if !isEditing}
+                            <code class="bb-code mono">{entry.value}</code>
+                            {#if entry.evidence}
+                              <p class="bb-detail">{entry.evidence}</p>
+                            {/if}
+                          {:else}
+                            <div
+                              class="bb-editor"
+                              role="region"
+                              aria-label={$t('aiSwarm.blackboard.editorTitle')}
+                            >
+                              <div class="bb-editor-head">
+                                <span class="bb-editor-title">
+                                  <Icon name="shield-check" size={12} />
+                                  <span>{$t('aiSwarm.blackboard.editorTitle')}</span>
+                                </span>
+                                <button
+                                  type="button"
+                                  class="strip-icon-btn"
+                                  disabled={bbSubmitting}
+                                  title={$t('aiSwarm.blackboard.cancelBtn')}
+                                  aria-label={$t('aiSwarm.blackboard.cancelBtn')}
+                                  on:click={closeBlackboardEditor}
+                                >
+                                  <Icon name="x" size={12} />
+                                </button>
+                              </div>
+
+                              <div class="bb-editor-grid">
+                                <label class="bb-editor-field">
+                                  <span class="bb-editor-label">{$t('aiSwarm.blackboard.fieldKind')}</span>
+                                  <select
+                                    class="cap-input bb-edit-select"
+                                    disabled={bbSubmitting}
+                                    bind:value={bbEditKind}
+                                  >
+                                    {#each SWARM_BLACKBOARD_KINDS as kindOpt (kindOpt)}
+                                      <option value={kindOpt}>{formatKindLabel(kindOpt)}</option>
+                                    {/each}
+                                  </select>
+                                </label>
+
+                                <label class="bb-editor-field">
+                                  <span class="bb-editor-label">{$t('aiSwarm.blackboard.fieldTitle')}</span>
+                                  <input
+                                    type="text"
+                                    class="cap-input bb-edit-input"
+                                    placeholder={$t('aiSwarm.blackboard.fieldTitlePlaceholder')}
+                                    disabled={bbSubmitting}
+                                    bind:value={bbEditTitle}
+                                    on:keydown={(e) => handleBlackboardEditorKeydown(e, entry)}
+                                  />
+                                </label>
+                              </div>
+
+                              <label class="bb-editor-field">
+                                <span class="bb-editor-label">{$t('aiSwarm.blackboard.fieldValue')}</span>
+                                <textarea
+                                  rows="2"
+                                  class="cap-input bb-edit-textarea mono"
+                                  placeholder={$t('aiSwarm.blackboard.fieldValuePlaceholder')}
+                                  disabled={bbSubmitting}
+                                  bind:value={bbEditValue}
+                                  on:keydown={(e) => handleBlackboardEditorKeydown(e, entry)}
+                                ></textarea>
+                              </label>
+
+                              <label class="bb-editor-field">
+                                <span class="bb-editor-label">{$t('aiSwarm.blackboard.fieldEvidence')}</span>
+                                <textarea
+                                  rows="2"
+                                  class="cap-input bb-edit-textarea"
+                                  placeholder={$t('aiSwarm.blackboard.fieldEvidencePlaceholder')}
+                                  disabled={bbSubmitting}
+                                  bind:value={bbEditEvidence}
+                                  on:keydown={(e) => handleBlackboardEditorKeydown(e, entry)}
+                                ></textarea>
+                              </label>
+
+                              <label class="bb-editor-field">
+                                <span class="bb-editor-label-row">
+                                  <span class="bb-editor-label">{$t('aiSwarm.blackboard.fieldReason')}</span>
+                                  <span class="bb-required-pill">{$t('aiSwarm.blackboard.requiredTag')}</span>
+                                </span>
+                                <textarea
+                                  rows="3"
+                                  class="cap-input bb-edit-textarea bb-reason-textarea"
+                                  required
+                                  placeholder={$t('aiSwarm.blackboard.fieldReasonPlaceholder')}
+                                  disabled={bbSubmitting}
+                                  bind:value={bbEditReason}
+                                  on:keydown={(e) => handleBlackboardEditorKeydown(e, entry)}
+                                ></textarea>
+                              </label>
+
+                              <!-- Auto-Rerun & Toggleable Affected Role Chips -->
+                              <div class="bb-rerun-box">
+                                <label class="bb-rerun-toggle">
+                                  <input
+                                    type="checkbox"
+                                    class="role-checkbox"
+                                    disabled={bbSubmitting}
+                                    bind:checked={bbEditAutoRerun}
+                                  />
+                                  <span class="bb-rerun-toggle-text">
+                                    {$t('aiSwarm.blackboard.autoRerunLabel')}
+                                  </span>
+                                </label>
+
+                                {#if bbEditAutoRerun}
+                                  <div class="bb-rerun-roles-wrap">
+                                    <span class="bb-rerun-roles-label">
+                                      {$t('aiSwarm.blackboard.rerunRolesLabel')}
+                                    </span>
+                                    <div class="bb-rerun-role-chips">
+                                      {#each SWARM_ROLES as roleMeta (roleMeta.id)}
+                                        {@const roleActive = bbEditRerunRoles.includes(roleMeta.id)}
+                                        <button
+                                          type="button"
+                                          class="bb-rerun-role-chip"
+                                          class:active={roleActive}
+                                          disabled={bbSubmitting}
+                                          aria-pressed={roleActive}
+                                          on:click={() => toggleBlackboardRerunRole(roleMeta.id)}
+                                        >
+                                          {#if roleActive}
+                                            <Icon name="check" size={10} />
+                                          {:else}
+                                            <span class="bb-phase-dot tone-{roleMeta.tone}" aria-hidden="true"></span>
+                                          {/if}
+                                          <span>{$t(roleMeta.shortKey)}</span>
+                                        </button>
+                                      {/each}
+                                    </div>
+                                  </div>
+                                {/if}
+                              </div>
+
+                              {#if bbEditLocalHint}
+                                <div class="bb-local-hint" role="alert">
+                                  <Icon name="alert-triangle" size={12} />
+                                  <span>{bbEditLocalHint}</span>
+                                </div>
+                              {/if}
+
+                              {#if bbEditValidationError}
+                                <div
+                                  class="bb-validation-card"
+                                  class:is-severe={(bbEditValidationError.score || 0) < 40}
+                                  role="alert"
+                                >
+                                  <div class="bb-validation-head">
+                                    <span class="bb-validation-title">
+                                      <Icon name="alert-triangle" size={13} />
+                                      <span class="tabular-nums">
+                                        {$t('aiSwarm.blackboard.rejectedTitle', {
+                                          score: bbEditValidationError.score ?? 0,
+                                        })}
+                                      </span>
+                                    </span>
+                                    {#if bbEditValidationError.validator_model || bbEditValidationError.fallback}
+                                      <span class="tonal-pill v-neutral mono bb-validator-tag">
+                                        {bbEditValidationError.fallback
+                                          ? $t('aiSwarm.blackboard.validatorFallbackTag')
+                                          : bbEditValidationError.validator_model}
+                                      </span>
+                                    {/if}
+                                  </div>
+
+                                  {#if bbEditValidationError.summary}
+                                    <p class="bb-validation-summary">{bbEditValidationError.summary}</p>
+                                  {/if}
+
+                                  {#if Array.isArray(bbEditValidationError.issues) && bbEditValidationError.issues.length > 0}
+                                    <div class="bb-validation-issues-wrap">
+                                      <span class="bb-validation-issues-heading">
+                                        {$t('aiSwarm.blackboard.issuesHeading')}
+                                      </span>
+                                      <ul class="bb-validation-issues">
+                                        {#each bbEditValidationError.issues as issue, iIdx (`bb-issue-${entry.id}-${iIdx}`)}
+                                          <li>{issue}</li>
+                                        {/each}
+                                      </ul>
+                                    </div>
+                                  {/if}
+                                </div>
+                              {/if}
+
+                              <div class="bb-editor-actions">
+                                <Button
+                                  variant="ghost"
+                                  size="xs"
+                                  disabled={bbSubmitting}
+                                  on:click={closeBlackboardEditor}
+                                >
+                                  {$t('aiSwarm.blackboard.cancelBtn')}
+                                </Button>
+                                <Button
+                                  variant="primary"
+                                  size="xs"
+                                  icon="shield-check"
+                                  loading={bbSubmitting}
+                                  disabled={bbSubmitting}
+                                  on:click={() => handleSubmitBlackboardUpdate(entry)}
+                                >
+                                  {#if bbSubmitting && bbSubmittingPhase === 'rerunning'}
+                                    {$t('aiSwarm.blackboard.rerunningBtn')}
+                                  {:else if bbSubmitting}
+                                    {$t('aiSwarm.blackboard.validatingBtn')}
+                                  {:else if bbEditAutoRerun}
+                                    {$t('aiSwarm.blackboard.submitUpdateAndRerun')}
+                                  {:else}
+                                    {$t('aiSwarm.blackboard.submitUpdateOnly')}
+                                  {/if}
+                                </Button>
+                              </div>
+                            </div>
+                          {/if}
+                        </div>
+                      {/each}
+                    {/if}
                   </div>
-
-                  <code class="bb-code mono">{entry.value}</code>
-
-                  {#if entry.evidence}
-                    <p class="bb-detail">{entry.evidence}</p>
-                  {/if}
-                </div>
-              {/each}
-            </div>
+                {/each}
+              </div>
+            {/if}
           {/if}
         {/if}
       </section>
@@ -5510,27 +6268,203 @@
     border-top: 1px solid var(--border-subtle);
   }
 
+  .bb-controls-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 7px 10px;
+    border-top: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--text-primary) 1.8%, transparent);
+    flex-shrink: 0;
+  }
+
+  .bb-phase-strip {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .bb-phase-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast), opacity var(--transition-fast);
+  }
+
+  .bb-phase-chip:hover {
+    background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+    color: var(--text-primary);
+  }
+
+  .bb-phase-chip.is-empty {
+    opacity: 0.52;
+  }
+
+  .bb-phase-chip.is-empty:hover {
+    opacity: 0.85;
+  }
+
+  .bb-phase-chip.active {
+    opacity: 1;
+    background: var(--bg-elevated);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .bb-phase-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--text-faint);
+  }
+
+  .bb-phase-dot.tone-info {
+    background: var(--status-info);
+  }
+
+  .bb-phase-dot.tone-warning {
+    background: var(--status-warning);
+  }
+
+  .bb-phase-dot.tone-purple {
+    background: var(--status-purple);
+  }
+
+  .bb-phase-dot.tone-success {
+    background: var(--status-success);
+  }
+
+  .bb-phase-count {
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .bb-phase-chip.active .bb-phase-count {
+    color: var(--text-secondary);
+  }
+
+  .bb-view-row {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+  }
+
+  .bb-view-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 4.5%, transparent);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .bb-view-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: 3px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .bb-view-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .bb-view-btn.active {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+
   .blackboard-feed {
     display: flex;
     flex-direction: column;
-    max-height: 240px;
+    max-height: 320px;
     overflow-y: auto;
     overflow-x: hidden;
-    padding: 4px 0;
+    padding: 2px 0;
     border-top: 1px solid var(--border-subtle);
+  }
+
+  .blackboard-feed.has-editor {
+    max-height: 540px;
   }
 
   .blackboard-feed.rail-feed {
     max-height: none;
     overflow: visible;
-    padding: 4px 0;
+    padding: 2px 0;
+  }
+
+  .bb-group-block {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .bb-group-block.has-header + .bb-group-block.has-header {
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .bb-phase-group-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 7px 11px;
+    border: none;
+    border-bottom: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--text-primary) 2.5%, var(--bg-surface));
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .bb-phase-group-head:hover {
+    background: color-mix(in srgb, var(--text-primary) 5%, var(--bg-surface));
+    color: var(--text-primary);
+  }
+
+  .bb-phase-group-title {
+    flex: 1;
+    min-width: 0;
+    letter-spacing: -0.005em;
   }
 
   .bb-row {
     display: flex;
     flex-direction: column;
     gap: 5px;
-    padding: 10px 12px;
+    padding: 9px 12px;
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
     transition: background var(--transition-fast);
@@ -5542,6 +6476,14 @@
 
   .bb-row:hover {
     background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
+  }
+
+  .bb-row.is-revised {
+    background: color-mix(in srgb, var(--status-purple) 2.5%, transparent);
+  }
+
+  .bb-row.is-editing {
+    background: color-mix(in srgb, var(--bg-elevated) 55%, var(--bg-surface));
   }
 
   .bb-row-top {
@@ -5570,6 +6512,7 @@
     font-weight: 550;
     color: var(--text-primary);
     min-width: 0;
+    flex: 1 1 80px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -5586,6 +6529,41 @@
   .bb-time {
     font-size: 10.5px;
     color: var(--text-faint);
+  }
+
+  .bb-edit-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: color-mix(in srgb, var(--text-primary) 4.5%, transparent);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast), opacity var(--transition-fast);
+  }
+
+  .bb-edit-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--text-primary) 9%, transparent);
+    color: var(--text-primary);
+  }
+
+  .bb-edit-btn.active {
+    background: color-mix(in srgb, var(--status-purple) 12%, transparent);
+    border-color: color-mix(in srgb, var(--status-purple) 26%, transparent);
+    color: var(--status-purple);
+    font-weight: 600;
+  }
+
+  .bb-edit-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
   }
 
   .row-copy-btn {
@@ -5616,6 +6594,155 @@
     color: var(--text-primary);
   }
 
+  .bb-rev-strip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .bb-rev-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 19px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    border: 1px solid color-mix(in srgb, var(--status-purple) 20%, transparent);
+    background: color-mix(in srgb, var(--status-purple) 11%, transparent);
+    color: var(--status-purple);
+    font-size: 10.5px;
+    font-weight: 550;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .bb-rev-pill:hover,
+  .bb-rev-pill.open {
+    background: color-mix(in srgb, var(--status-purple) 17%, transparent);
+    border-color: color-mix(in srgb, var(--status-purple) 32%, transparent);
+  }
+
+  .bb-rev-author {
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .bb-rev-time {
+    font-size: 10px;
+    color: var(--text-faint);
+  }
+
+  .bb-rev-drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 9px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--status-purple) 5%, var(--bg-elevated));
+    border: 1px solid color-mix(in srgb, var(--status-purple) 20%, var(--border-subtle));
+  }
+
+  .bb-rev-field {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .bb-rev-label {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-muted);
+    letter-spacing: 0.01em;
+  }
+
+  .bb-rev-prev {
+    display: block;
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--text-muted);
+    text-decoration: line-through;
+    background: color-mix(in srgb, var(--text-primary) 3%, transparent);
+    padding: 3px 6px;
+    border-radius: var(--radius-xs);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .bb-rev-copy,
+  .bb-rev-summary {
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .bb-rev-summary {
+    color: var(--status-purple);
+  }
+
+  .bb-rev-history {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-top: 5px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .bb-rev-history-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .bb-rev-history-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 5px 7px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .bb-rev-history-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .bb-rev-hist-ver {
+    font-weight: 600;
+    color: var(--status-purple);
+  }
+
+  .bb-rev-hist-score {
+    color: var(--status-success);
+  }
+
+  .bb-rev-hist-time {
+    margin-left: auto;
+    color: var(--text-faint);
+  }
+
+  .bb-rev-hist-val {
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  .bb-rev-hist-reason {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    line-height: 1.4;
+    word-break: break-word;
+  }
+
   .bb-code {
     display: block;
     font-size: 11.5px;
@@ -5632,6 +6759,269 @@
     font-size: 11px;
     color: var(--text-muted);
     line-height: 1.45;
+  }
+
+  /* Inline Reason-Validated Evidence Editor */
+  .bb-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 3px;
+    padding: 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .bb-editor-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .bb-editor-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .bb-editor-grid {
+    display: grid;
+    grid-template-columns: 104px minmax(0, 1fr);
+    gap: 7px;
+  }
+
+  .bb-editor-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .bb-editor-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .bb-editor-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .bb-required-pill {
+    display: inline-flex;
+    align-items: center;
+    height: 16px;
+    padding: 0 5px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--status-warning) 12%, transparent);
+    color: var(--status-warning);
+    font-size: 10px;
+    font-weight: 600;
+  }
+
+  .bb-edit-select,
+  .bb-edit-input {
+    width: 100%;
+    height: 27px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    border-color: var(--border-subtle);
+  }
+
+  .bb-edit-textarea {
+    width: 100%;
+    height: auto;
+    padding: 6px 8px;
+    resize: vertical;
+    font-size: 11.5px;
+    line-height: var(--leading-normal);
+    border-color: var(--border-subtle);
+  }
+
+  .bb-reason-textarea {
+    border-color: color-mix(in srgb, var(--status-warning) 26%, var(--border-default));
+  }
+
+  .bb-rerun-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 9px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 2.5%, var(--bg-surface));
+    border: 1px solid var(--border-subtle);
+  }
+
+  .bb-rerun-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .bb-rerun-toggle-text {
+    font-size: 11.5px;
+    font-weight: 550;
+    color: var(--text-primary);
+  }
+
+  .bb-rerun-roles-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 2px;
+  }
+
+  .bb-rerun-roles-label {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .bb-rerun-role-chips {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .bb-rerun-role-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .bb-rerun-role-chip:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-default);
+  }
+
+  .bb-rerun-role-chip.active {
+    background: color-mix(in srgb, var(--accent) 11%, var(--bg-surface));
+    border-color: color-mix(in srgb, var(--accent) 26%, var(--border-subtle));
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .bb-rerun-role-chip:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .bb-local-hint {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 7px 9px;
+    border-radius: var(--radius-xs);
+    background: var(--status-warning-bg);
+    border: 1px solid color-mix(in srgb, var(--status-warning) 28%, transparent);
+    color: var(--status-warning);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  .bb-validation-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 10px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--status-warning) 8%, var(--bg-surface));
+    border: 1px solid color-mix(in srgb, var(--status-warning) 30%, var(--border-subtle));
+  }
+
+  .bb-validation-card.is-severe {
+    background: color-mix(in srgb, var(--status-danger) 8%, var(--bg-surface));
+    border-color: color-mix(in srgb, var(--status-danger) 30%, var(--border-subtle));
+  }
+
+  .bb-validation-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .bb-validation-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--status-warning);
+  }
+
+  .bb-validation-card.is-severe .bb-validation-title {
+    color: var(--status-danger);
+  }
+
+  .bb-validator-tag {
+    max-width: 140px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .bb-validation-summary {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    word-break: break-word;
+  }
+
+  .bb-validation-issues-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .bb-validation-issues-heading {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .bb-validation-issues {
+    margin: 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .bb-editor-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    padding-top: 2px;
   }
 
   /* ==================== Section 3: Concurrent Agent Lanes ==================== */

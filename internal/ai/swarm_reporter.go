@@ -242,8 +242,8 @@ func computeSwarmProgressFingerprint(sess *SwarmSession) string {
 			lastStatus = last.Status
 			lastIdx = last.Index
 		}
-		fmt.Fprintf(&b, "ln:%s=%s:%d:%s:%s:%s:%d:%s|",
-			ln.Role, ln.Status, len(ln.Steps), ln.Verdict, ln.Error, lastTool, lastIdx, lastStatus)
+		fmt.Fprintf(&b, "ln:%s=%s:%s:%d:%s:%s:%s:%d:%s|",
+			ln.Role, ln.Status, ln.GateStatus, len(ln.Steps), ln.Verdict, ln.Error, lastTool, lastIdx, lastStatus)
 	}
 
 	milestones := cloneMilestones(sess.Milestones)
@@ -870,7 +870,7 @@ func buildDeterministicProgressReport(
 
 	laneDigests := make(map[string]string)
 	var blockers []string
-	var activeRoles, completedRoles, errorRoles []string
+	var activeRoles, completedRoles, errorRoles, waitingRoles, blockedRoles []string
 	totalSteps := 0
 
 	if sess != nil {
@@ -884,10 +884,28 @@ func buildDeterministicProgressReport(
 				completedRoles = append(completedRoles, lane.Role)
 			case SwarmLaneStatusError:
 				errorRoles = append(errorRoles, lane.Role)
+			case SwarmLaneStatusWaitingDeps:
+				waitingRoles = append(waitingRoles, lane.Role)
+			case SwarmLaneStatusBlockedDeps:
+				blockedRoles = append(blockedRoles, lane.Role)
 			}
 
 			var detail string
-			if lane.Status == SwarmLaneStatusError && strings.TrimSpace(lane.Error) != "" {
+			if lane.Status == SwarmLaneStatusBlockedDeps {
+				reason := clean(lane.GateReason, 140)
+				if reason == "" {
+					reason = "upstream dependencies not satisfied"
+				}
+				detail = fmt.Sprintf("blocked_deps: %s", reason)
+				blockers = append(blockers, fmt.Sprintf("%s (blocked_deps): %s", lane.Role, reason))
+			} else if lane.Status == SwarmLaneStatusWaitingDeps {
+				reason := clean(lane.GateReason, 140)
+				if reason != "" {
+					detail = fmt.Sprintf("waiting_deps: %s", reason)
+				} else {
+					detail = "waiting_deps (awaiting upstream)"
+				}
+			} else if lane.Status == SwarmLaneStatusError && strings.TrimSpace(lane.Error) != "" {
 				errTxt := clean(lane.Error, 120)
 				detail = fmt.Sprintf("error (%d steps): %s", stepCount, errTxt)
 				blockers = append(blockers, fmt.Sprintf("%s: %s", lane.Role, errTxt))
@@ -953,11 +971,14 @@ func buildDeterministicProgressReport(
 		overallSummary = fmt.Sprintf("当前执行至第 %d 轮（共 %d 步，黑板累计 %d 条证据，新增 %d 条突破）。运行中：%s；已完成：%s；异常：%s。",
 			round, totalSteps, bbTotal, len(breakthroughs),
 			joinOrDash(activeRoles), joinOrDash(completedRoles), joinOrDash(errorRoles))
+		if len(waitingRoles) > 0 || len(blockedRoles) > 0 {
+			overallSummary += fmt.Sprintf("等待前置：%s；门控暂缓：%s。", joinOrDash(waitingRoles), joinOrDash(blockedRoles))
+		}
 		switch {
 		case len(blockers) > 0:
 			recommended = fmt.Sprintf("优先排查阻塞项（%s），必要时通过实时引导（Steer）调整对应子代理方向。", blockers[0])
 		case len(activeRoles) > 0:
-			recommended = "子代理正在并行推进，继续观察黑板新增证据并在需要时介入引导。"
+			recommended = "子代理正在推进，继续观察黑板新增证据并在需要时介入引导。"
 		case pct >= 100:
 			recommended = "核心里程碑均已验证，可检查最终综合报告并导出部署产物或技术 Writeup。"
 		default:
@@ -969,6 +990,9 @@ func buildDeterministicProgressReport(
 		overallSummary = fmt.Sprintf("Swarm round #%d (%d total steps, %d blackboard findings, %d new since last briefing). Active: %s; Completed: %s; Errors: %s.",
 			round, totalSteps, bbTotal, len(breakthroughs),
 			joinOrDash(activeRoles), joinOrDash(completedRoles), joinOrDash(errorRoles))
+		if len(waitingRoles) > 0 || len(blockedRoles) > 0 {
+			overallSummary += fmt.Sprintf(" Waiting deps: %s; Blocked deps: %s.", joinOrDash(waitingRoles), joinOrDash(blockedRoles))
+		}
 		switch {
 		case len(blockers) > 0:
 			recommended = fmt.Sprintf("Investigate blocker (%s) or send live steering to redirect affected lanes.", blockers[0])
@@ -1010,7 +1034,7 @@ func joinOrDash(items []string) string {
 func buildSwarmReporterSystemPrompt(locale string) string {
 	var b strings.Builder
 	b.WriteString("You are CAP's Sidecar Progress Reporter Agent observing a live 4-Phase Multi-Agent Reverse Engineering Swarm.\n")
-	b.WriteString("Your role is strictly observational: synthesize a crisp, 3-dimensional executive briefing across all specialist lanes, milestones, newly added Blackboard deltas, and active blockers without interfering with workers.\n")
+	b.WriteString("Your role is strictly observational: synthesize a crisp, 3-dimensional executive briefing across all specialist lanes, milestones, dependency gates (waiting_deps / blocked_deps), newly added Blackboard deltas, and active blockers without interfering with workers.\n")
 	if NormalizeLocale(locale) == "zh-CN" {
 		b.WriteString("Language requirement: Write headline, overall_summary, lane_digests values, new_breakthroughs, blockers, and recommended_action in clear, concise Simplified Chinese (简体中文). Keep JSON keys, lane role IDs, symbol names, offsets, URLs, and file paths exact.\n\n")
 	} else {
@@ -1053,8 +1077,8 @@ func buildSwarmReporterUserPrompt(
 		fmt.Fprintf(&b, "Case Name: %s\n", clean(sess.CaseName))
 	}
 	fmt.Fprintf(&b, "Goal: %s\n", clean(sess.Goal))
-	fmt.Fprintf(&b, "Session Status: %s | Round: #%d | Elapsed: %dms | Trigger: %s\n",
-		sess.Status, max(1, sess.CurrentRound), elapsedMs, trigger)
+	fmt.Fprintf(&b, "Session Status: %s | Mode: %s | Round: #%d | Elapsed: %dms | Trigger: %s\n",
+		sess.Status, sess.ExecutionMode, max(1, sess.CurrentRound), elapsedMs, trigger)
 
 	milestones := cloneMilestones(sess.Milestones)
 	fmt.Fprintf(&b, "\n5-Stage Milestones (baseline progress=%d%%):\n", computeSwarmProgressPct(sess))
@@ -1066,6 +1090,12 @@ func buildSwarmReporterUserPrompt(
 	for _, lane := range sess.Lanes {
 		fmt.Fprintf(&b, "- %s (phase=%d, status=%s, model=%s, steps=%d",
 			lane.Role, lane.Phase, lane.Status, lane.Model, len(lane.Steps))
+		if lane.GateStatus != "" {
+			fmt.Fprintf(&b, ", gate=%s", lane.GateStatus)
+		}
+		if len(lane.DependsOn) > 0 {
+			fmt.Fprintf(&b, ", depends_on=%s", strings.Join(lane.DependsOn, "+"))
+		}
 		if lane.Verdict != "" {
 			fmt.Fprintf(&b, ", verdict=%s", lane.Verdict)
 		}
@@ -1073,6 +1103,11 @@ func buildSwarmReporterUserPrompt(
 			fmt.Fprintf(&b, ", retries=%d", lane.RetryCount)
 		}
 		b.WriteString(")\n")
+		if strings.TrimSpace(lane.GateReason) != "" &&
+			(lane.Status == SwarmLaneStatusWaitingDeps || lane.Status == SwarmLaneStatusBlockedDeps ||
+				lane.GateStatus == SwarmGateWaiting || lane.GateStatus == SwarmGateBlocked) {
+			fmt.Fprintf(&b, "  gate_reason: %s\n", clean(truncatePrefixUTF8(lane.GateReason, 220)))
+		}
 		if len(lane.Steps) > 0 {
 			last := lane.Steps[len(lane.Steps)-1]
 			if last.Plan != "" {

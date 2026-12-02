@@ -28,6 +28,7 @@
     SWARM_CONCURRENCY_OPTIONS,
     SWARM_REPORTER_INTERVALS,
     getSwarmRoleMeta,
+    normalizeExecutionMode,
     formatSwarmLiveMessage,
     aiSwarmSession,
     aiSwarmRunning,
@@ -84,7 +85,7 @@
   let wasRunning = false
   let goal = ''
   let infiniteMode = true
-  let executionMode = 'staged' // 'staged' | 'concurrent'
+  let executionMode = 'adaptive' // 'adaptive' | 'staged' | 'concurrent'
   let maxConcurrency = 4
   let maxStepsPerAgent = SWARM_STEPS_UNLIMITED
   let synthesisProfileId = ''
@@ -318,7 +319,11 @@
       if (loaded.goal && !goal) {
         goal = loaded.goal
       }
-      if (loaded.execution_mode === 'concurrent' || loaded.execution_mode === 'staged') {
+      if (
+        loaded.execution_mode === 'adaptive' ||
+        loaded.execution_mode === 'staged' ||
+        loaded.execution_mode === 'concurrent'
+      ) {
         executionMode = loaded.execution_mode
       }
       if (loaded.max_concurrency) {
@@ -345,10 +350,12 @@
     })
   }
 
-  $: collapsedModeLabel =
-    executionMode === 'concurrent'
-      ? $t('aiSwarm.setup.modeConcurrent')
-      : $t('aiSwarm.setup.modeStaged')
+  $: activeDisplayMode =
+    $aiSwarmRunning && session?.execution_mode
+      ? normalizeExecutionMode(session.execution_mode, 'adaptive')
+      : normalizeExecutionMode(executionMode, 'adaptive')
+  $: collapsedModeLabel = formatExecutionModeLabel(executionMode, $t)
+  $: ribbonModeLabel = formatExecutionModeLabel(activeDisplayMode, $t)
   $: collapsedStepsLabel =
     maxStepsPerAgent === SWARM_STEPS_UNLIMITED
       ? $t('aiSwarm.setup.stepsUnlimited')
@@ -512,10 +519,35 @@
     return $t(getSwarmRoleMeta(roleId).shortKey)
   }
 
+  function formatExecutionModeLabel(mode, tr = $t) {
+    const norm = normalizeExecutionMode(mode, 'adaptive')
+    if (norm === 'concurrent') return tr('aiSwarm.setup.modeConcurrent')
+    if (norm === 'staged') return tr('aiSwarm.setup.modeStaged')
+    return tr('aiSwarm.setup.modeAdaptive')
+  }
+
+  function executionModeIcon(mode) {
+    const norm = normalizeExecutionMode(mode, 'adaptive')
+    if (norm === 'concurrent') return 'zap'
+    if (norm === 'staged') return 'layers'
+    return 'git-branch'
+  }
+
+  function executionModeVariant(mode) {
+    const norm = normalizeExecutionMode(mode, 'adaptive')
+    if (norm === 'concurrent') return 'warning'
+    if (norm === 'staged') return 'neutral'
+    return 'info'
+  }
+
   function statusBadgeVariant(status) {
     switch (status) {
       case 'completed':
         return 'success'
+      case 'waiting_deps':
+        return 'info'
+      case 'blocked_deps':
+        return 'warning'
       case 'running':
       case 'started':
       case 'synthesizing':
@@ -710,7 +742,48 @@
     }
   }
 
+  function laneGateKind(lane) {
+    if (!lane || lane.status === 'running') return ''
+    if (lane.status === 'blocked_deps' || lane.gate_status === 'blocked') return 'blocked'
+    if (lane.status === 'waiting_deps' || lane.gate_status === 'waiting') return 'waiting'
+    return ''
+  }
+
+  function laneDepInfo(depRoleId, roleMap) {
+    const depLane = roleMap?.get(depRoleId)
+    const status = depLane?.status || 'pending'
+    return {
+      role: depRoleId,
+      label: roleShortLabel(depRoleId),
+      status,
+      completed: status === 'completed',
+      variant: statusBadgeVariant(status),
+    }
+  }
+
   function laneLiveStatusInfo(lane, activityMap) {
+    if (lane.status === 'waiting_deps') {
+      const label = formatStatusText('waiting_deps')
+      return {
+        text: lane.gate_reason || label,
+        chipText: label,
+        variant: 'info',
+        pulse: false,
+        isTool: false,
+        icon: 'clock',
+      }
+    }
+    if (lane.status === 'blocked_deps') {
+      const label = formatStatusText('blocked_deps')
+      return {
+        text: lane.gate_reason || label,
+        chipText: label,
+        variant: 'warning',
+        pulse: false,
+        isTool: false,
+        icon: 'alert-triangle',
+      }
+    }
     const act = activityMap?.[lane.role]
     if (lane.status === 'running' || (act && $aiSwarmRunning)) {
       if (act?.phase === 'retrying') {
@@ -722,6 +795,7 @@
           variant: 'warning',
           pulse: true,
           isTool: false,
+          icon: '',
         }
       }
       const lastStep =
@@ -738,6 +812,7 @@
           variant: 'accent',
           pulse: true,
           isTool: true,
+          icon: '',
         }
       }
       return {
@@ -746,6 +821,7 @@
         variant: 'accent',
         pulse: true,
         isTool: false,
+        icon: '',
       }
     }
     const label = formatStatusText(lane.status)
@@ -755,6 +831,7 @@
       variant: statusBadgeVariant(lane.status),
       pulse: false,
       isTool: false,
+      icon: '',
     }
   }
 
@@ -1066,7 +1143,7 @@
   function applyGoalPreset() {
     goal = translate('aiSwarm.setup.presetGoal')
     selectedRoles = [...SWARM_ROLE_IDS]
-    executionMode = 'staged'
+    executionMode = 'adaptive'
   }
 
   function openAISettings() {
@@ -1435,6 +1512,14 @@
           <span class="truncate">{currentCaseName || $t('aiSwarm.header.noCase')}</span>
         </span>
 
+        <span
+          class="tonal-pill v-{executionModeVariant(activeDisplayMode)} mode-ribbon-pill"
+          title={$t('aiSwarm.setup.modeLabel') + ': ' + ribbonModeLabel}
+        >
+          <Icon name={executionModeIcon(activeDisplayMode)} size={10} />
+          <span>{ribbonModeLabel}</span>
+        </span>
+
         {#if effectiveTargetAPKName}
           <span
             class="material-chip mono truncate"
@@ -1686,6 +1771,10 @@
           <h3 class="header-title">{$t('aiSwarm.header.title')}</h3>
           <span class="case-pill mono">
             {currentCaseName || $t('aiSwarm.header.noCase')}
+          </span>
+          <span class="tonal-pill v-{executionModeVariant(activeDisplayMode)} mode-ribbon-pill">
+            <Icon name={executionModeIcon(activeDisplayMode)} size={10} />
+            <span>{ribbonModeLabel}</span>
           </span>
           {#if effectiveInfiniteMode}
             <span class="tonal-pill v-accent infinite-strip-badge">
@@ -2136,7 +2225,18 @@
             <div class="controls-bar">
               <div class="control-group mode-group">
                 <span class="control-label">{$t('aiSwarm.setup.modeLabel')}</span>
-                <div class="segmented">
+                <div class="segmented mode-segmented">
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    class:active={executionMode === 'adaptive'}
+                    disabled={$aiSwarmRunning}
+                    on:click={() => (executionMode = 'adaptive')}
+                  >
+                    <Icon name="git-branch" size={11} />
+                    <span>{$t('aiSwarm.setup.modeAdaptive')}</span>
+                    <span class="seg-rec-badge">{$t('aiSwarm.setup.modeRecommended')}</span>
+                  </button>
                   <button
                     type="button"
                     class="seg-btn"
@@ -2144,7 +2244,7 @@
                     disabled={$aiSwarmRunning}
                     on:click={() => (executionMode = 'staged')}
                   >
-                    <Icon name="git-branch" size={11} />
+                    <Icon name="layers" size={11} />
                     <span>{$t('aiSwarm.setup.modeStaged')}</span>
                   </button>
                   <button
@@ -2158,10 +2258,17 @@
                     <span>{$t('aiSwarm.setup.modeConcurrent')}</span>
                   </button>
                 </div>
-                <span class="mode-hint">
-                  {executionMode === 'staged'
-                    ? $t('aiSwarm.setup.modeStagedHint')
-                    : $t('aiSwarm.setup.modeConcurrentHint')}
+                <span class="mode-hint" class:mode-hint-warn={executionMode === 'concurrent'}>
+                  {#if executionMode === 'concurrent'}
+                    <Icon name="alert-triangle" size={11} />
+                  {/if}
+                  <span>
+                    {executionMode === 'adaptive'
+                      ? $t('aiSwarm.setup.modeAdaptiveHint')
+                      : executionMode === 'staged'
+                        ? $t('aiSwarm.setup.modeStagedHint')
+                        : $t('aiSwarm.setup.modeConcurrentHint')}
+                  </span>
                 </span>
               </div>
 
@@ -2868,6 +2975,15 @@
             {@const meta = getSwarmRoleMeta(lane.role)}
             {@const liveStatus = laneLiveStatusInfo(lane, $aiSwarmLaneActivity)}
             {@const stepsOpen = isLaneStepsOpen(lane)}
+            {@const gateKind = laneGateKind(lane)}
+            {@const showGateEmptyCard = Boolean(gateKind) && lane.steps.length === 0}
+            {@const showGateInlineBanner =
+              Boolean(gateKind) &&
+              lane.steps.length > 0 &&
+              Boolean(lane.gate_reason || (Array.isArray(lane.depends_on) && lane.depends_on.length > 0))}
+            {@const laneDeps = Array.isArray(lane.depends_on)
+              ? lane.depends_on.map((depRole) => laneDepInfo(depRole, laneByRole))
+              : []}
             {@const laneStepSig = `${lane.role}:${lane.steps.length}:${liveStatus.text}:${lane.steps[lane.steps.length - 1]?.output?.length || 0}`}
             <article
               class="surface-section lane-card"
@@ -2923,6 +3039,8 @@
                   >
                     {#if liveStatus.pulse}
                       <span class="mini-spinner" aria-hidden="true"></span>
+                    {:else if liveStatus.icon}
+                      <Icon name={liveStatus.icon} size={11} />
                     {:else}
                       <span class="pill-dot"></span>
                     {/if}
@@ -2965,7 +3083,100 @@
                 </div>
               {/if}
 
+              <!-- Precondition Gate Empty-State Card (when lane is waiting/blocked on upstream deps with 0 steps) -->
+              {#if showGateEmptyCard}
+                <div
+                  class="lane-gate-card"
+                  class:is-waiting={gateKind === 'waiting'}
+                  class:is-blocked={gateKind === 'blocked'}
+                >
+                  <div class="lane-gate-head">
+                    <span class="lane-gate-icon">
+                      <Icon name={gateKind === 'blocked' ? 'alert-triangle' : 'clock'} size={13} />
+                    </span>
+                    <span class="lane-gate-title">
+                      {gateKind === 'blocked'
+                        ? $t('aiSwarm.lanes.gateBlockedTitle')
+                        : $t('aiSwarm.lanes.gateWaitingTitle')}
+                    </span>
+                  </div>
+
+                  {#if laneDeps.length > 0}
+                    <div class="gate-dep-row">
+                      <span class="gate-dep-label">{$t('aiSwarm.lanes.dependsOn')}</span>
+                      <div class="gate-dep-chips">
+                        {#each laneDeps as dep (`${lane.role}-dep-${dep.role}`)}
+                          <span
+                            class="gate-dep-chip v-{dep.variant}"
+                            title={`${dep.label} · ${formatStatusText(dep.status)}`}
+                          >
+                            {#if dep.completed}
+                              <Icon name="check" size={10} />
+                            {:else}
+                              <span
+                                class="status-dot v-{dep.variant}"
+                                class:pulse={dep.status === 'running'}
+                              ></span>
+                            {/if}
+                            <span>{dep.label}</span>
+                          </span>
+                        {/each}
+                      </div>
+                    </div>
+                  {/if}
+
+                  <p class="lane-gate-reason">
+                    {lane.gate_reason ||
+                      (gateKind === 'blocked'
+                        ? $t('aiSwarm.lanes.gateBlockedFallback')
+                        : $t('aiSwarm.lanes.gateWaitingFallback'))}
+                  </p>
+                </div>
+              {:else if showGateInlineBanner}
+                <!-- Compact Inline Precondition Gate Banner (Round 2 / Resume when previous steps already exist) -->
+                <div
+                  class="lane-gate-banner"
+                  class:is-waiting={gateKind === 'waiting'}
+                  class:is-blocked={gateKind === 'blocked'}
+                >
+                  <div class="lane-gate-banner-top">
+                    <span class="lane-gate-banner-tag">
+                      <Icon name={gateKind === 'blocked' ? 'alert-triangle' : 'clock'} size={11} />
+                      <span>
+                        {gateKind === 'blocked'
+                          ? $t('aiSwarm.lanes.gateBlockedShort')
+                          : $t('aiSwarm.lanes.gateWaitingShort')}
+                      </span>
+                    </span>
+                    {#if laneDeps.length > 0}
+                      <div class="gate-dep-chips compact-deps">
+                        {#each laneDeps as dep (`${lane.role}-ib-dep-${dep.role}`)}
+                          <span
+                            class="gate-dep-chip v-{dep.variant}"
+                            title={`${dep.label} · ${formatStatusText(dep.status)}`}
+                          >
+                            {#if dep.completed}
+                              <Icon name="check" size={9} />
+                            {:else}
+                              <span
+                                class="status-dot v-{dep.variant}"
+                                class:pulse={dep.status === 'running'}
+                              ></span>
+                            {/if}
+                            <span>{dep.label}</span>
+                          </span>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                  {#if lane.gate_reason}
+                    <p class="lane-gate-banner-reason">{lane.gate_reason}</p>
+                  {/if}
+                </div>
+              {/if}
+
               <!-- Structured Step Timeline Accordion -->
+              {#if !showGateEmptyCard}
               <div class="lane-steps-section">
                 <button
                   type="button"
@@ -3128,6 +3339,7 @@
                   </div>
                 {/if}
               </div>
+              {/if}
 
               <!-- Key Findings -->
               {#if lane.key_findings.length > 0}
@@ -4624,7 +4836,11 @@
   }
 
   .mode-group {
-    flex: 1 1 220px;
+    flex: 1 1 280px;
+  }
+
+  .mode-ribbon-pill {
+    font-weight: 550;
   }
 
   .segmented {
@@ -4635,6 +4851,11 @@
     padding: 2px;
     gap: 2px;
     width: fit-content;
+    max-width: 100%;
+  }
+
+  .mode-segmented {
+    flex-wrap: wrap;
   }
 
   .seg-btn {
@@ -4649,6 +4870,7 @@
     color: var(--text-muted);
     font-size: 11px;
     font-weight: 500;
+    white-space: nowrap;
     cursor: pointer;
     transition: background var(--transition-fast), color var(--transition-fast);
   }
@@ -4666,10 +4888,30 @@
     cursor: not-allowed;
   }
 
+  .seg-rec-badge {
+    display: inline-flex;
+    align-items: center;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--status-info) 13%, transparent);
+    color: var(--status-info);
+    font-size: 9.5px;
+    font-weight: 600;
+    line-height: 1;
+  }
+
   .mode-hint {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 4px;
     font-size: 10.5px;
     color: var(--text-muted);
-    line-height: var(--leading-tight);
+    line-height: var(--leading-normal);
+  }
+
+  .mode-hint.mode-hint-warn {
+    color: var(--status-warning);
   }
 
   .pill-group {
@@ -5425,6 +5667,10 @@
     background: var(--accent);
   }
 
+  .status-dot.v-info {
+    background: var(--status-info);
+  }
+
   .status-dot.v-success {
     background: var(--status-success);
   }
@@ -5557,6 +5803,11 @@
     color: var(--accent);
   }
 
+  .lane-status-chip.v-info {
+    background: color-mix(in srgb, var(--status-info) 11%, transparent);
+    color: var(--status-info);
+  }
+
   .lane-status-chip.v-success {
     background: color-mix(in srgb, var(--status-success) 11%, transparent);
     color: var(--status-success);
@@ -5615,6 +5866,190 @@
     font-size: 11.5px;
     line-height: 1.45;
     flex-shrink: 0;
+  }
+
+  /* ==================== Lane Precondition Gate Card & Inline Banner ==================== */
+  .lane-gate-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 10px 12px;
+    padding: 12px 13px;
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--text-primary) 2.6%, var(--bg-elevated));
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .lane-gate-card.is-waiting {
+    background: color-mix(in srgb, var(--status-info) 6%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--status-info) 20%, var(--border-subtle));
+  }
+
+  .lane-gate-card.is-blocked {
+    background: color-mix(in srgb, var(--status-warning) 6.5%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--status-warning) 24%, var(--border-subtle));
+  }
+
+  .lane-gate-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .lane-gate-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    border-radius: var(--radius-xs);
+    flex-shrink: 0;
+  }
+
+  .lane-gate-card.is-waiting .lane-gate-icon {
+    background: color-mix(in srgb, var(--status-info) 13%, transparent);
+    color: var(--status-info);
+  }
+
+  .lane-gate-card.is-blocked .lane-gate-icon {
+    background: color-mix(in srgb, var(--status-warning) 14%, transparent);
+    color: var(--status-warning);
+  }
+
+  .lane-gate-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    letter-spacing: -0.005em;
+  }
+
+  .gate-dep-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .gate-dep-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .gate-dep-chips {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .gate-dep-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 5.5%, transparent);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 550;
+    white-space: nowrap;
+  }
+
+  .gate-dep-chips.compact-deps .gate-dep-chip {
+    height: 18px;
+    padding: 0 6px;
+    font-size: 10px;
+  }
+
+  .gate-dep-chip.v-success {
+    background: color-mix(in srgb, var(--status-success) 11%, transparent);
+    color: var(--status-success);
+  }
+
+  .gate-dep-chip.v-accent {
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    color: var(--accent);
+  }
+
+  .gate-dep-chip.v-info {
+    background: color-mix(in srgb, var(--status-info) 11%, transparent);
+    color: var(--status-info);
+  }
+
+  .gate-dep-chip.v-warning {
+    background: color-mix(in srgb, var(--status-warning) 12%, transparent);
+    color: var(--status-warning);
+  }
+
+  .gate-dep-chip.v-danger {
+    background: color-mix(in srgb, var(--status-danger) 12%, transparent);
+    color: var(--status-danger);
+  }
+
+  .lane-gate-reason {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: var(--leading-relaxed);
+    color: var(--text-secondary);
+    word-break: break-word;
+  }
+
+  .lane-gate-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 8px 12px 2px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--text-primary) 3%, var(--bg-elevated));
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .lane-gate-banner.is-waiting {
+    background: color-mix(in srgb, var(--status-info) 6%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--status-info) 20%, var(--border-subtle));
+  }
+
+  .lane-gate-banner.is-blocked {
+    background: color-mix(in srgb, var(--status-warning) 6.5%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--status-warning) 24%, var(--border-subtle));
+  }
+
+  .lane-gate-banner-top {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .lane-gate-banner-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .lane-gate-banner.is-waiting .lane-gate-banner-tag {
+    color: var(--status-info);
+  }
+
+  .lane-gate-banner.is-blocked .lane-gate-banner-tag {
+    color: var(--status-warning);
+  }
+
+  .lane-gate-banner-reason {
+    margin: 0;
+    font-size: 11px;
+    line-height: var(--leading-normal);
+    color: var(--text-secondary);
+    word-break: break-word;
   }
 
   /* ==================== Structured Step Timeline ==================== */
@@ -6597,6 +7032,11 @@
     border-top: none;
     border-radius: var(--radius-sm);
     padding: 8px 10px;
+  }
+
+  .lane-card.warroom-pane .lane-gate-card,
+  .lane-card.warroom-pane .lane-gate-banner {
+    margin: 0;
   }
 
   .blocker-banner.warroom-blocker {

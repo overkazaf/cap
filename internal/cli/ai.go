@@ -62,7 +62,7 @@ Examples:
   cap ai usage --limit 20
   cap ai skills --discover
   cap ai harness --goal "Audit APK hardening and locate JNI signing entrypoints" --models prof1,prof2 --skills android-re-methodology
-  cap ai swarm --goal "Recover X-Sign, verify parity, and export OpenAPI gateway" --mode staged --apk ./target.apk
+  cap ai swarm --goal "Recover X-Sign, verify parity, and export OpenAPI gateway" --mode adaptive --apk ./target.apk
   cap ai writeup --skill arxiv-writeup --case <case-id> --author 0xAF --out ./report.html
   cap ai writeup --case <case-id> --list
   cap ai writeup --case <case-id> --delete <writeup-id>`,
@@ -1599,10 +1599,10 @@ func newAISwarmCmd() *cobra.Command {
 
 			execMode := strings.ToLower(strings.TrimSpace(mode))
 			if execMode == "" {
-				execMode = ai.SwarmExecStaged
+				execMode = ai.SwarmExecAdaptive
 			}
-			if execMode != ai.SwarmExecStaged && execMode != ai.SwarmExecConcurrent {
-				return fmt.Errorf("invalid --mode %q (expected staged or concurrent)", mode)
+			if execMode != ai.SwarmExecAdaptive && execMode != ai.SwarmExecStaged && execMode != ai.SwarmExecConcurrent {
+				return fmt.Errorf("invalid --mode %q (expected adaptive, staged, or concurrent)", mode)
 			}
 
 			mgr, err := openAIManager()
@@ -1660,6 +1660,13 @@ func newAISwarmCmd() *cobra.Command {
 			if !jsonOut {
 				emit = func(ev ai.SwarmEvent) {
 					switch ev.Phase {
+					case ai.SwarmEventScheduleDecision:
+						if ev.Role != "" {
+							fmt.Fprintf(errOut, "[Scheduler %s] %s\n", ev.Role, ev.Message)
+						} else if ev.Message != "" {
+							fmt.Fprintf(errOut, "[Scheduler] %s\n", ev.Message)
+						}
+						return
 					case ai.SwarmEventRoundStarted:
 						fmt.Fprintf(errOut, "[swarm:round #%d] %s\n", max(1, ev.Round), ev.Message)
 						return
@@ -1757,14 +1764,14 @@ func newAISwarmCmd() *cobra.Command {
 				sess.ID, sess.CaseID, sess.ExecutionMode, sess.Status, formatTokenCountCLI(sess.TotalTokens), sess.ElapsedMs)
 			fmt.Fprintf(out, "Goal:         %s\n\n", sess.Goal)
 
-			fmt.Fprintf(out, "%-5s %-18s %-20s %-11s %-11s %-6s %10s %8s\n",
+			fmt.Fprintf(out, "%-5s %-18s %-20s %-13s %-11s %-6s %10s %8s\n",
 				"PHASE", "ROLE", "MODEL", "STATUS", "VERDICT", "STEPS", "TOKENS", "ELAPSED")
 			for _, lane := range sess.Lanes {
 				verdict := lane.Verdict
 				if verdict == "" {
 					verdict = "-"
 				}
-				fmt.Fprintf(out, "P%-4d %-18s %-20s %-11s %-11s %-6d %10s %7dms\n",
+				fmt.Fprintf(out, "P%-4d %-18s %-20s %-13s %-11s %-6d %10s %7dms\n",
 					lane.Phase,
 					tui.Truncate(lane.Role, 18),
 					tui.Truncate(lane.Model, 20),
@@ -1773,6 +1780,9 @@ func newAISwarmCmd() *cobra.Command {
 					len(lane.Steps),
 					formatTokenCountCLI(lane.TotalTokens),
 					lane.ElapsedMs)
+				if lane.Status == ai.SwarmLaneStatusBlockedDeps && strings.TrimSpace(lane.GateReason) != "" {
+					fmt.Fprintf(out, "      └─ [gate:%s] %s\n", lane.GateStatus, lane.GateReason)
+				}
 			}
 
 			if len(sess.Blackboard) > 0 {
@@ -1822,7 +1832,7 @@ func newAISwarmCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&goal, "goal", "", "end-to-end reverse-engineering mission goal")
-	cmd.Flags().StringVar(&mode, "mode", ai.SwarmExecStaged, "execution mode: staged | concurrent")
+	cmd.Flags().StringVar(&mode, "mode", ai.SwarmExecAdaptive, "execution mode: adaptive | staged | concurrent")
 	cmd.Flags().StringVar(&rolesCSV, "roles", "", "comma-separated specialist roles (default all 4: static-analyst,dynamic-debugger,algo-restorer,service-deployer)")
 	cmd.Flags().StringArrayVar(&roleModelArgs, "role-model", nil, "per-role model profile override (repeatable: role=profile)")
 	cmd.Flags().StringVar(&profileID, "profile", "", "default AI profile ID for all unmapped roles and lead synthesis")

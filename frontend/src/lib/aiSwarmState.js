@@ -67,6 +67,7 @@ export const SWARM_STEPS_UNLIMITED = -1
 export const SWARM_ROUNDS_UNLIMITED = -1
 export const SWARM_CONCURRENCY_OPTIONS = [2, 3, 4]
 export const SWARM_EXEC_MODES = ['staged', 'concurrent']
+export const SWARM_REPORTER_INTERVALS = [30, 45, 60, 120]
 
 const ROLE_META_MAP = new Map(SWARM_ROLES.map((r) => [r.id, r]))
 const MILESTONE_KEY_SET = new Set(SWARM_MILESTONES)
@@ -119,6 +120,13 @@ export function clampSwarmConcurrency(value, fallback = 4) {
   const n = Number(value)
   if (!Number.isFinite(n) || n < 1) return fallback
   return Math.min(6, Math.max(1, Math.round(n)))
+}
+
+export function clampReporterInterval(value, fallback = 45) {
+  if (value === null || value === undefined || value === '') return fallback
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 1) return fallback
+  return Math.min(600, Math.max(10, Math.round(n)))
 }
 
 // ==================== Reactive Stores ====================
@@ -212,6 +220,20 @@ export function formatSwarmLiveMessage(ev, tr = translate) {
       return tr('aiSwarm.live.steeringInjectedRole', { role: tr(meta.shortKey) })
     }
     return tr('aiSwarm.live.steeringInjected')
+  }
+
+  if (phase === 'progress_report') {
+    const reportObj =
+      typeof ev === 'object' && ev.report && typeof ev.report === 'object' ? ev.report : null
+    const seqVal = Number(reportObj?.seq ?? ev.seq)
+    const seq = Number.isFinite(seqVal) && seqVal > 0 ? Math.round(seqVal) : 1
+    const pctVal = Number(reportObj?.progress_pct ?? ev.progress_pct)
+    const pct = Number.isFinite(pctVal) ? Math.min(100, Math.max(0, Math.round(pctVal))) : 0
+    const headline = String(reportObj?.headline || ev.headline || rawMsg || '').trim()
+    if (headline) {
+      return tr('aiSwarm.live.progressReport', { seq, pct, headline })
+    }
+    return tr('aiSwarm.live.progressReportBrief', { seq, pct })
   }
 
   if (phase === 'agent_tool_start') {
@@ -567,6 +589,75 @@ export function normalizeSwarmSynthesis(raw) {
   }
 }
 
+export function normalizeProgressReport(raw, fallbackSeq = 1) {
+  if (!raw || typeof raw !== 'object') return null
+  const seqVal = Number(raw.seq)
+  const seq = Number.isFinite(seqVal) && seqVal > 0 ? Math.round(seqVal) : Math.max(1, Number(fallbackSeq) || 1)
+  const headline = typeof raw.headline === 'string' ? raw.headline.trim() : ''
+  const overallSummary = typeof raw.overall_summary === 'string' ? raw.overall_summary.trim() : ''
+  const laneDigests = {}
+  if (raw.lane_digests && typeof raw.lane_digests === 'object') {
+    for (const [k, v] of Object.entries(raw.lane_digests)) {
+      const cleanKey = String(k || '').trim()
+      const cleanVal = String(v ?? '').trim()
+      if (cleanKey && cleanVal) {
+        laneDigests[cleanKey] = cleanVal
+      }
+    }
+  }
+  const newBreakthroughs = toCleanStringList(raw.new_breakthroughs)
+  const blockers = toCleanStringList(raw.blockers)
+  const recommendedAction =
+    typeof raw.recommended_action === 'string' ? raw.recommended_action.trim() : ''
+
+  const hasContent = Boolean(
+    raw.id ||
+      headline ||
+      overallSummary ||
+      Object.keys(laneDigests).length > 0 ||
+      newBreakthroughs.length > 0 ||
+      blockers.length > 0 ||
+      recommendedAction,
+  )
+  if (!hasContent) return null
+
+  const roundVal = Number(raw.round)
+  const pctVal = Number(raw.progress_pct)
+  const triggerRaw = String(raw.trigger || 'timer').trim().toLowerCase()
+  const trigger =
+    triggerRaw === 'manual' || triggerRaw === 'round_end' ? triggerRaw : 'timer'
+  const timestamp = typeof raw.timestamp === 'string' ? raw.timestamp : ''
+
+  return {
+    id: String(raw.id || '').trim() || `report-${seq}-${timestamp || '0'}`,
+    seq,
+    timestamp,
+    round: Number.isFinite(roundVal) && roundVal >= 1 ? Math.round(roundVal) : 1,
+    elapsed_ms:
+      Number.isFinite(Number(raw.elapsed_ms)) && Number(raw.elapsed_ms) >= 0
+        ? Number(raw.elapsed_ms)
+        : 0,
+    progress_pct: Number.isFinite(pctVal) ? Math.min(100, Math.max(0, Math.round(pctVal))) : 0,
+    headline,
+    overall_summary: overallSummary,
+    lane_digests: laneDigests,
+    new_breakthroughs: newBreakthroughs,
+    blockers,
+    recommended_action: recommendedAction,
+    model: typeof raw.model === 'string' ? raw.model.trim() : '',
+    fallback: Boolean(raw.fallback),
+    prompt_tokens:
+      Number.isFinite(Number(raw.prompt_tokens)) && Number(raw.prompt_tokens) >= 0
+        ? Number(raw.prompt_tokens)
+        : 0,
+    completion_tokens:
+      Number.isFinite(Number(raw.completion_tokens)) && Number(raw.completion_tokens) >= 0
+        ? Number(raw.completion_tokens)
+        : 0,
+    trigger,
+  }
+}
+
 export function normalizeSwarmSession(raw) {
   if (!raw || typeof raw !== 'object') return null
   const lanes = Array.isArray(raw.lanes)
@@ -581,6 +672,12 @@ export function normalizeSwarmSession(raw) {
   const steeringHistory = Array.isArray(raw.steering_history)
     ? raw.steering_history.map((s, idx) => normalizeSteeringEntry(s, idx)).filter(Boolean)
     : []
+  const progressReports = Array.isArray(raw.progress_reports)
+    ? raw.progress_reports
+        .map((r, idx) => normalizeProgressReport(r, idx + 1))
+        .filter(Boolean)
+        .reduce((acc, item) => mergeProgressReport(acc, item), [])
+    : []
 
   const hasData = Boolean(
     raw.id ||
@@ -589,6 +686,7 @@ export function normalizeSwarmSession(raw) {
       blackboard.length > 0 ||
       synthesis ||
       steeringHistory.length > 0 ||
+      progressReports.length > 0 ||
       workingMemory.summary ||
       workingMemory.confirmed_facts.length > 0 ||
       raw.last_error ||
@@ -601,13 +699,18 @@ export function normalizeSwarmSession(raw) {
   const laneCompactionSum = lanes.reduce((acc, l) => acc + (Number(l.compaction_count) || 0), 0)
   const synthIn = Number(synthesis?.prompt_tokens) || 0
   const synthOut = Number(synthesis?.completion_tokens) || 0
+  const reportPromptSum = progressReports.reduce((acc, r) => acc + (Number(r.prompt_tokens) || 0), 0)
+  const reportCompletionSum = progressReports.reduce(
+    (acc, r) => acc + (Number(r.completion_tokens) || 0),
+    0,
+  )
   const promptTokens = Math.max(
     Number.isFinite(Number(raw.total_prompt_tokens)) ? Number(raw.total_prompt_tokens) : 0,
-    lanePromptSum + synthIn,
+    lanePromptSum + synthIn + reportPromptSum,
   )
   const completionTokens = Math.max(
     Number.isFinite(Number(raw.total_completion_tokens)) ? Number(raw.total_completion_tokens) : 0,
-    laneCompletionSum + synthOut,
+    laneCompletionSum + synthOut + reportCompletionSum,
   )
   const totalTokens = Math.max(
     Number.isFinite(Number(raw.total_tokens)) ? Number(raw.total_tokens) : 0,
@@ -652,6 +755,11 @@ export function normalizeSwarmSession(raw) {
     working_memory: workingMemory,
     milestones,
     steering_history: steeringHistory,
+    reporter_enabled: raw.reporter_enabled === undefined ? true : Boolean(raw.reporter_enabled),
+    reporter_interval_sec: clampReporterInterval(raw.reporter_interval_sec, 45),
+    reporter_profile_id:
+      typeof raw.reporter_profile_id === 'string' ? raw.reporter_profile_id.trim() : '',
+    progress_reports: progressReports,
     target_apk: typeof raw.target_apk === 'string' ? raw.target_apk : '',
     package_name: typeof raw.package_name === 'string' ? raw.package_name : '',
     target_so: typeof raw.target_so === 'string' ? raw.target_so : '',
@@ -801,6 +909,9 @@ export async function startAISwarm(req = {}) {
     roles,
     role_models: roleModels,
     synthesis_profile_id: String(req.synthesis_profile_id || '').trim(),
+    reporter_enabled: req.reporter_enabled === undefined ? true : Boolean(req.reporter_enabled),
+    reporter_interval_sec: clampReporterInterval(req.reporter_interval_sec, 45),
+    reporter_profile_id: String(req.reporter_profile_id || '').trim(),
     skill_ids: Array.isArray(req.skill_ids)
       ? req.skill_ids.map((id) => String(id || '').trim()).filter(Boolean)
       : [],
@@ -879,6 +990,31 @@ export async function steerAISwarm(caseId = '', role = '', message = '') {
   return res ?? true
 }
 
+export async function triggerAISwarmReport(caseId = '') {
+  const api = appApi()
+  if (!api?.TriggerAISwarmReport) {
+    throw new Error(translate('aiSwarm.toast.reporterUnavailable'))
+  }
+  const targetId = resolveCaseId(caseId)
+  const raw = await api.TriggerAISwarmReport(targetId)
+  if (!raw || typeof raw !== 'object') return null
+
+  const curSession = get(aiSwarmSession)
+  const fallbackSeq = (curSession?.progress_reports?.length || 0) + 1
+  const normalized = normalizeProgressReport(raw, fallbackSeq)
+  if (normalized) {
+    aiSwarmSession.update((prev) => {
+      if (!prev) return prev
+      return {
+        ...prev,
+        progress_reports: mergeProgressReport(prev.progress_reports, normalized),
+        updated_at: normalized.timestamp || prev.updated_at,
+      }
+    })
+  }
+  return normalized
+}
+
 export async function clearAISwarmSession(caseId = '') {
   const api = appApi()
   if (!api?.ClearAISwarmSession) {
@@ -931,6 +1067,26 @@ function mergeSteeringEntry(list, entry) {
   return arr
 }
 
+function mergeProgressReport(list, report) {
+  const arr = Array.isArray(list) ? [...list] : []
+  if (!report) return arr
+  const idx = arr.findIndex(
+    (item) =>
+      (report.id && item.id && item.id === report.id) ||
+      (Number(report.seq) > 0 && Number(item.seq) === Number(report.seq)),
+  )
+  if (idx >= 0) {
+    arr[idx] = {
+      ...arr[idx],
+      ...report,
+    }
+  } else {
+    arr.push(report)
+  }
+  arr.sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0))
+  return arr
+}
+
 /**
  * Apply a live `ai:agent-swarm` Wails event into reactive stores.
  * Event payload: { session_id, case_id, phase, role, model, step_index, message, step, entry, session,
@@ -970,6 +1126,7 @@ export function applySwarmEvent(ev) {
       : 0
   const evMilestoneKey = String(ev.milestone ?? ev.milestone_key ?? '').trim().toLowerCase()
   const evMilestoneStatus = String(ev.milestone_status ?? ev.milestoneStatus ?? ev.status ?? '').trim()
+  const evReport = ev.report && typeof ev.report === 'object' ? ev.report : null
 
   if (phase) {
     aiSwarmPhase.set(phase)
@@ -987,6 +1144,7 @@ export function applySwarmEvent(ev) {
     milestone: evMilestoneKey,
     milestoneStatus: evMilestoneStatus,
     steering: ev.steering && typeof ev.steering === 'object' ? ev.steering : null,
+    report: evReport,
     message: typeof ev.message === 'string' ? ev.message : '',
   }
   const localizedMsg = formatSwarmLiveMessage(liveEventPayload, translate)
@@ -995,7 +1153,7 @@ export function applySwarmEvent(ev) {
     aiSwarmLiveMessage.set(localizedMsg)
   }
 
-  if (role && phase !== 'steering_injected') {
+  if (role && phase !== 'steering_injected' && phase !== 'progress_report') {
     aiSwarmLaneActivity.update((prev) => {
       const next = { ...(prev || {}) }
       if (phase === 'agent_done' || TERMINAL_EVENT_PHASES.has(phase)) {
@@ -1049,9 +1207,42 @@ export function applySwarmEvent(ev) {
           normalized.steering_history = mergeSteeringEntry(normalized.steering_history, normSteering)
         }
       }
+      if (
+        normalized.id &&
+        currentSession?.id &&
+        normalized.id === currentSession.id &&
+        Array.isArray(currentSession.progress_reports) &&
+        currentSession.progress_reports.length > 0
+      ) {
+        let mergedReports = [...currentSession.progress_reports]
+        for (const incomingRep of normalized.progress_reports) {
+          mergedReports = mergeProgressReport(mergedReports, incomingRep)
+        }
+        normalized.progress_reports = mergedReports
+      }
+      if (evReport) {
+        const normReport = normalizeProgressReport(evReport, normalized.progress_reports.length + 1)
+        if (normReport) {
+          normalized.progress_reports = mergeProgressReport(normalized.progress_reports, normReport)
+        }
+      }
       aiSwarmSession.set(normalized)
     }
   } else {
+    if (evReport && (phase === 'progress_report' || evReport.headline || evReport.overall_summary || evReport.id)) {
+      aiSwarmSession.update((prev) => {
+        if (!prev) return prev
+        const normReport = normalizeProgressReport(evReport, (prev.progress_reports?.length || 0) + 1)
+        if (!normReport) return prev
+        const nextReports = mergeProgressReport(prev.progress_reports, normReport)
+        return {
+          ...prev,
+          progress_reports: nextReports,
+          updated_at: normReport.timestamp || ev.timestamp || prev.updated_at,
+        }
+      })
+    }
+
     if (ev.entry && typeof ev.entry === 'object') {
       const normEntry = normalizeBlackboardEntry(ev.entry, currentSession?.blackboard?.length || 0)
       if (normEntry) {

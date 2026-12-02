@@ -1,5 +1,5 @@
 <script>
-  import { onMount, onDestroy } from 'svelte'
+  import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/aiSwarm.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
@@ -26,6 +26,7 @@
     SWARM_STEPS_UNLIMITED,
     SWARM_ROUNDS_UNLIMITED,
     SWARM_CONCURRENCY_OPTIONS,
+    SWARM_REPORTER_INTERVALS,
     getSwarmRoleMeta,
     formatSwarmLiveMessage,
     aiSwarmSession,
@@ -39,6 +40,7 @@
     startAISwarm,
     cancelAISwarm,
     steerAISwarm,
+    triggerAISwarmReport,
     clearAISwarmSession,
     applySwarmEvent,
   } from '../lib/aiSwarmState.js'
@@ -67,6 +69,9 @@
   let maxConcurrency = 4
   let maxStepsPerAgent = SWARM_STEPS_UNLIMITED
   let synthesisProfileId = ''
+  let reporterEnabled = true
+  let reporterIntervalSec = 45
+  let reporterProfileId = ''
   let selectedRoles = [...SWARM_ROLE_IDS]
   let roleModels = {
     'static-analyst': '',
@@ -75,9 +80,14 @@
     'service-deployer': '',
   }
 
-  // Blackboard, milestone, memory & lane UI state
+  // Blackboard, milestone, memory, sidecar briefing & lane UI state
   let blackboardExpanded = true
   let workingMemoryOpen = false
+  let briefingExpanded = true
+  let briefingUserToggled = false
+  let selectedReportId = ''
+  let lastReportCount = 0
+  let triggeringReport = false
   let laneStepsExpanded = {}
   let expandedThinking = {}
   let expandedOutputs = {}
@@ -92,8 +102,10 @@
   let savingNote = false
   let savedNoteSessionId = ''
   let followUpInput = ''
+  let followUpInputEl = null
   let steerRole = ''
   let steerInput = ''
+  let steerInputEl = null
   let steeringBusy = false
   let recentSteerFeedback = null
 
@@ -165,11 +177,50 @@
       ? steeringHistory[steeringHistory.length - 1]
       : recentSteerFeedback
 
-  // Prune stale per-role or synthesis profile selections if a profile is disabled/deleted
+  // Sidecar Progress Reporter reactives
+  $: progressReports = Array.isArray(session?.progress_reports) ? session.progress_reports : []
+  $: effectiveReporterEnabled = session ? Boolean(session.reporter_enabled) : reporterEnabled
+  $: effectiveReporterInterval = Number(session?.reporter_interval_sec) || reporterIntervalSec || 45
+  $: showBriefingSection = Boolean(
+    (session && effectiveReporterEnabled && $aiSwarmRunning) || progressReports.length > 0,
+  )
+  $: latestReport = progressReports.length > 0 ? progressReports[progressReports.length - 1] : null
+  $: activeReport = selectedReportId
+    ? progressReports.find((r) => r.id === selectedReportId) || latestReport
+    : latestReport
+  $: activeReportHasDigests = Boolean(
+    activeReport &&
+      activeReport.lane_digests &&
+      Object.keys(activeReport.lane_digests).length > 0,
+  )
+  $: activeReportHasGuidance = Boolean(
+    activeReport && (activeReport.blockers.length > 0 || activeReport.recommended_action),
+  )
+
+  // Auto-expand when first briefing arrives (respecting user manual collapse)
+  $: {
+    const count = progressReports.length
+    if (count > lastReportCount) {
+      if (lastReportCount === 0 && !briefingUserToggled) {
+        briefingExpanded = true
+      }
+      lastReportCount = count
+    } else if (count < lastReportCount) {
+      lastReportCount = count
+      if (selectedReportId && !progressReports.some((r) => r.id === selectedReportId)) {
+        selectedReportId = ''
+      }
+    }
+  }
+
+  // Prune stale per-role, synthesis, or reporter profile selections if a profile is disabled/deleted
   $: {
     const validIds = new Set(enabledProfiles.map((p) => p.id))
     if (synthesisProfileId && !validIds.has(synthesisProfileId)) {
       synthesisProfileId = ''
+    }
+    if (reporterProfileId && !validIds.has(reporterProfileId)) {
+      reporterProfileId = ''
     }
     let changed = false
     const nextModels = { ...roleModels }
@@ -209,6 +260,10 @@
     savedNoteSessionId = ''
     workingMemoryOpen = false
     recentSteerFeedback = null
+    selectedReportId = ''
+    lastReportCount = 0
+    briefingUserToggled = false
+    briefingExpanded = true
     loadAISwarmSession(currentCaseId).then((loaded) => {
       if (destroyed) return
       if (!loaded) {
@@ -229,6 +284,15 @@
       }
       if (loaded.max_steps_per_agent) {
         maxStepsPerAgent = loaded.max_steps_per_agent
+      }
+      if (typeof loaded.reporter_enabled === 'boolean') {
+        reporterEnabled = loaded.reporter_enabled
+      }
+      if (loaded.reporter_interval_sec) {
+        reporterIntervalSec = loaded.reporter_interval_sec
+      }
+      if (typeof loaded.reporter_profile_id === 'string') {
+        reporterProfileId = loaded.reporter_profile_id
       }
       if (loaded.lanes?.length > 0 || loaded.blackboard?.length > 0 || loaded.synthesis) {
         setupExpanded = false
@@ -687,6 +751,80 @@
     }
   }
 
+  function toggleReporterEnabled() {
+    if ($aiSwarmRunning) return
+    reporterEnabled = !reporterEnabled
+  }
+
+  function toggleBriefingExpanded() {
+    briefingExpanded = !briefingExpanded
+    briefingUserToggled = true
+  }
+
+  function selectBriefingReport(report) {
+    if (!report) return
+    if (latestReport && report.id === latestReport.id) {
+      selectedReportId = ''
+    } else {
+      selectedReportId = report.id
+    }
+  }
+
+  function reportTriggerVariant(trigger) {
+    if (trigger === 'manual') return 'info'
+    if (trigger === 'round_end') return 'purple'
+    return 'neutral'
+  }
+
+  function formatReportTrigger(trigger) {
+    const clean = String(trigger || 'timer').toLowerCase()
+    const key = `aiSwarm.reporter.triggers.${clean}`
+    const translated = $t(key)
+    return translated === key ? clean : translated
+  }
+
+  async function handleTriggerReport() {
+    if (triggeringReport || !session) return
+    triggeringReport = true
+    try {
+      const report = await triggerAISwarmReport(currentCaseId)
+      if (destroyed) return
+      if (report) {
+        selectedReportId = ''
+        briefingExpanded = true
+        toast.success(translate('aiSwarm.toast.reportTriggered', { seq: report.seq || 1 }))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiSwarm.toast.reportFailed', { error: err?.message || err }))
+      }
+    } finally {
+      if (!destroyed) triggeringReport = false
+    }
+  }
+
+  async function handleFillRecommendedAction(actionText) {
+    const clean = String(actionText || '').trim()
+    if (!clean) return
+    if ($aiSwarmRunning) {
+      steerInput = clean
+      await tick()
+      if (steerInputEl) {
+        steerInputEl.focus()
+        steerInputEl.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+      }
+      toast.info(translate('aiSwarm.toast.steeringPrefilled'))
+    } else {
+      followUpInput = clean
+      await tick()
+      if (followUpInputEl) {
+        followUpInputEl.focus()
+        followUpInputEl.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+      }
+      toast.info(translate('aiSwarm.toast.steeringPrefilled'))
+    }
+  }
+
   function applyGoalPreset() {
     goal = translate('aiSwarm.setup.presetGoal')
     selectedRoles = [...SWARM_ROLE_IDS]
@@ -736,6 +874,10 @@
     launching = true
     confirmClear = false
     recentSteerFeedback = null
+    selectedReportId = ''
+    lastReportCount = 0
+    briefingUserToggled = false
+    briefingExpanded = true
     try {
       const res = await startAISwarm({
         case_id: currentCaseId,
@@ -750,6 +892,9 @@
         roles: selectedRoles,
         role_models: buildRoleModelsPayload(),
         synthesis_profile_id: synthesisProfileId,
+        reporter_enabled: reporterEnabled,
+        reporter_interval_sec: reporterIntervalSec,
+        reporter_profile_id: reporterProfileId,
         skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
         target_apk: currentCase?.target_apk || '',
         package_name: currentCase?.package_name || '',
@@ -802,6 +947,9 @@
         roles: effectiveRoles,
         role_models: buildRoleModelsPayload(),
         synthesis_profile_id: synthesisProfileId,
+        reporter_enabled: reporterEnabled,
+        reporter_interval_sec: reporterIntervalSec,
+        reporter_profile_id: reporterProfileId,
         skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
         target_apk: currentCase?.target_apk || session?.target_apk || '',
         package_name: currentCase?.package_name || session?.package_name || '',
@@ -853,6 +1001,10 @@
       steerInput = ''
       recentSteerFeedback = null
       workingMemoryOpen = false
+      selectedReportId = ''
+      lastReportCount = 0
+      briefingUserToggled = false
+      briefingExpanded = true
       savedNoteSessionId = ''
       setupExpanded = true
       toast.success(translate('aiSwarm.toast.cleared'))
@@ -1432,28 +1584,99 @@
               </div>
             </div>
 
-            <!-- Infinite Session Mode Toggle -->
-            <div class="infinite-mode-row" class:enabled={infiniteMode}>
-              <div class="infinite-mode-copy">
-                <span class="infinite-mode-title">{$t('aiSwarm.setup.infiniteTitle')}</span>
-                <span class="infinite-mode-hint">{$t('aiSwarm.setup.infiniteHint')}</span>
+            <!-- Infinite Session Mode & Sidecar Progress Reporter Row -->
+            <div class="setup-toggles-stack">
+              <div class="infinite-mode-row" class:enabled={infiniteMode}>
+                <div class="infinite-mode-copy">
+                  <span class="infinite-mode-title">{$t('aiSwarm.setup.infiniteTitle')}</span>
+                  <span class="infinite-mode-hint">{$t('aiSwarm.setup.infiniteHint')}</span>
+                </div>
+                <div class="infinite-mode-control">
+                  <span class="infinite-mode-state">
+                    {infiniteMode ? $t('aiSwarm.setup.infiniteOn') : $t('aiSwarm.setup.infiniteOff')}
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={infiniteMode}
+                    aria-label={$t('aiSwarm.setup.infiniteTitle')}
+                    class="aurora-switch"
+                    class:checked={infiniteMode}
+                    disabled={$aiSwarmRunning}
+                    on:click={toggleInfiniteMode}
+                  >
+                    <span class="aurora-switch-thumb"></span>
+                  </button>
+                </div>
               </div>
-              <div class="infinite-mode-control">
-                <span class="infinite-mode-state">
-                  {infiniteMode ? $t('aiSwarm.setup.infiniteOn') : $t('aiSwarm.setup.infiniteOff')}
-                </span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={infiniteMode}
-                  aria-label={$t('aiSwarm.setup.infiniteTitle')}
-                  class="aurora-switch"
-                  class:checked={infiniteMode}
-                  disabled={$aiSwarmRunning}
-                  on:click={toggleInfiniteMode}
-                >
-                  <span class="aurora-switch-thumb"></span>
-                </button>
+
+              <div class="sidecar-config-row" class:enabled={reporterEnabled}>
+                <div class="sidecar-config-top">
+                  <div class="infinite-mode-copy">
+                    <span class="sidecar-config-title">
+                      <Icon name="radar" size={12} />
+                      <span>{$t('aiSwarm.setup.reporterTitle')}</span>
+                    </span>
+                    <span class="infinite-mode-hint">{$t('aiSwarm.setup.reporterHint')}</span>
+                  </div>
+                  <div class="infinite-mode-control">
+                    <span class="infinite-mode-state">
+                      {reporterEnabled
+                        ? $t('aiSwarm.setup.reporterOn')
+                        : $t('aiSwarm.setup.reporterOff')}
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={reporterEnabled}
+                      aria-label={$t('aiSwarm.setup.reporterTitle')}
+                      class="aurora-switch"
+                      class:checked={reporterEnabled}
+                      disabled={$aiSwarmRunning}
+                      on:click={toggleReporterEnabled}
+                    >
+                      <span class="aurora-switch-thumb"></span>
+                    </button>
+                  </div>
+                </div>
+
+                {#if reporterEnabled}
+                  <div class="sidecar-config-options">
+                    <div class="sidecar-opt-group">
+                      <span class="sidecar-opt-label">{$t('aiSwarm.setup.reporterIntervalLabel')}</span>
+                      <div class="pill-group">
+                        {#each SWARM_REPORTER_INTERVALS as sec (sec)}
+                          <button
+                            type="button"
+                            class="mini-pill reporter-interval-pill mono tabular-nums"
+                            class:active={reporterIntervalSec === sec}
+                            disabled={$aiSwarmRunning}
+                            on:click={() => (reporterIntervalSec = sec)}
+                          >
+                            {$t('aiSwarm.setup.reporterIntervalValue', { sec })}
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+
+                    <div class="sidecar-opt-group sidecar-model-group">
+                      <label class="sidecar-opt-label" for="swarm-reporter-model-select">
+                        {$t('aiSwarm.setup.reporterModelLabel')}
+                      </label>
+                      <select
+                        id="swarm-reporter-model-select"
+                        class="cap-input sidecar-model-select"
+                        disabled={$aiSwarmRunning}
+                        bind:value={reporterProfileId}
+                      >
+                        <option value="">{$t('aiSwarm.setup.reporterModelAuto')}</option>
+                        {#each enabledProfiles as profile (profile.id)}
+                          <option value={profile.id}>{profileOptionLabel(profile)}</option>
+                        {/each}
+                      </select>
+                    </div>
+                  </div>
+                {/if}
               </div>
             </div>
 
@@ -1603,6 +1826,259 @@
                 >
                   {launching ? $t('aiSwarm.setup.launching') : $t('aiSwarm.setup.launchBtn')}
                 </Button>
+              </div>
+            </div>
+          </div>
+        {/if}
+      </section>
+    {/if}
+
+    <!-- Live 3D Sidecar Progress Briefing Section -->
+    {#if showBriefingSection}
+      <section
+        class="surface-section briefing-section"
+        aria-label={$t('aiSwarm.reporter.ariaLabel')}
+      >
+        <div class="briefing-head">
+          <div class="briefing-head-left">
+            {#if activeReport}
+              <span class="tonal-pill v-accent briefing-seq-pill mono tabular-nums">
+                <Icon name="radar" size={11} />
+                <span>{$t('aiSwarm.reporter.badge', { seq: activeReport.seq })}</span>
+              </span>
+
+              <div
+                class="briefing-progress"
+                aria-label={`${activeReport.progress_pct}%`}
+                title={`${activeReport.progress_pct}%`}
+              >
+                <span class="briefing-progress-track">
+                  <span
+                    class="briefing-progress-fill"
+                    class:complete={activeReport.progress_pct >= 100}
+                    style={`width: ${activeReport.progress_pct}%`}
+                  ></span>
+                </span>
+                <span class="briefing-progress-pct mono tabular-nums">
+                  {activeReport.progress_pct}%
+                </span>
+              </div>
+
+              {#if activeReport.headline}
+                <span class="briefing-headline truncate" title={activeReport.headline}>
+                  {activeReport.headline}
+                </span>
+              {/if}
+            {:else}
+              <span class="tonal-pill v-accent briefing-seq-pill">
+                <span class="pill-dot pulse"></span>
+                <span>{$t('aiSwarm.reporter.waitingBadge')}</span>
+              </span>
+              <span class="briefing-waiting-copy truncate">
+                {$t('aiSwarm.reporter.waitingHeadline', { sec: effectiveReporterInterval })}
+              </span>
+            {/if}
+          </div>
+
+          <div class="briefing-head-right">
+            {#if activeReport}
+              <span class="tonal-pill v-{reportTriggerVariant(activeReport.trigger)}">
+                {formatReportTrigger(activeReport.trigger)}
+              </span>
+              {#if activeReport.timestamp}
+                <span class="briefing-time mono tabular-nums">
+                  {formatTime(activeReport.timestamp)}
+                </span>
+              {/if}
+            {/if}
+
+            {#if session}
+              <button
+                type="button"
+                class="briefing-trigger-btn"
+                disabled={triggeringReport}
+                on:click={handleTriggerReport}
+              >
+                {#if triggeringReport}
+                  <span class="mini-spinner" aria-hidden="true"></span>
+                {:else}
+                  <Icon name="refresh" size={11} />
+                {/if}
+                <span>
+                  {triggeringReport
+                    ? $t('aiSwarm.reporter.triggering')
+                    : $t('aiSwarm.reporter.triggerNow')}
+                </span>
+              </button>
+            {/if}
+
+            {#if activeReport}
+              <button
+                type="button"
+                class="strip-icon-btn"
+                aria-expanded={briefingExpanded}
+                title={briefingExpanded
+                  ? $t('aiSwarm.reporter.collapse')
+                  : $t('aiSwarm.reporter.expand')}
+                aria-label={briefingExpanded
+                  ? $t('aiSwarm.reporter.collapse')
+                  : $t('aiSwarm.reporter.expand')}
+                on:click={toggleBriefingExpanded}
+              >
+                <Icon name={briefingExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        {#if activeReport && briefingExpanded}
+          <div class="briefing-body">
+            <!-- History Scrubber -->
+            {#if progressReports.length > 1}
+              <div class="briefing-scrubber" aria-label={$t('aiSwarm.reporter.historyLabel')}>
+                <span class="scrubber-label">
+                  <Icon name="clock" size={11} />
+                  <span>{$t('aiSwarm.reporter.historyLabel')}</span>
+                </span>
+                <div class="scrubber-pills">
+                  {#each progressReports as rep, rIdx (rep.id)}
+                    {@const isLatest = rIdx === progressReports.length - 1}
+                    {@const isActive = activeReport.id === rep.id}
+                    <button
+                      type="button"
+                      class="scrubber-pill mono tabular-nums"
+                      class:active={isActive}
+                      on:click={() => selectBriefingReport(rep)}
+                    >
+                      <span>#{rep.seq}</span>
+                      {#if isLatest}
+                        <span class="scrubber-latest-tag">({$t('aiSwarm.reporter.latestTag')})</span>
+                      {/if}
+                    </button>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <!-- Overall Summary -->
+            {#if activeReport.overall_summary}
+              <div class="briefing-block">
+                <span class="briefing-sub-label">{$t('aiSwarm.reporter.overallSummary')}</span>
+                <p class="briefing-summary">{activeReport.overall_summary}</p>
+              </div>
+            {/if}
+
+            <!-- New Breakthroughs -->
+            {#if activeReport.new_breakthroughs.length > 0}
+              <div class="briefing-block">
+                <span class="briefing-sub-label">
+                  <Icon name="sparkles" size={11} />
+                  <span>
+                    {$t('aiSwarm.reporter.breakthroughs', {
+                      count: activeReport.new_breakthroughs.length,
+                    })}
+                  </span>
+                </span>
+                <ul class="breakthrough-list">
+                  {#each activeReport.new_breakthroughs as bt, bIdx (`bt-${activeReport.id}-${bIdx}`)}
+                    <li class="breakthrough-item">
+                      <span class="breakthrough-dot" aria-hidden="true"></span>
+                      <span>{bt}</span>
+                    </li>
+                  {/each}
+                </ul>
+              </div>
+            {/if}
+
+            <!-- 4 Specialist One-Line Digests (2x2 Tonal Mini-Grid) -->
+            {#if activeReportHasDigests}
+              <div class="briefing-block">
+                <span class="briefing-sub-label">{$t('aiSwarm.reporter.laneDigests')}</span>
+                <div class="lane-digest-grid">
+                  {#each SWARM_ROLES as roleMeta (roleMeta.id)}
+                    {@const digestText = activeReport.lane_digests?.[roleMeta.id] || ''}
+                    <div class="lane-digest-tile" class:empty={!digestText}>
+                      <div class="lane-digest-head">
+                        <span class="role-icon-inline tone-{roleMeta.tone}">
+                          <Icon name={roleMeta.icon} size={11} />
+                        </span>
+                        <span class="lane-digest-role">{$t(roleMeta.shortKey)}</span>
+                      </div>
+                      <p
+                        class="lane-digest-text"
+                        title={digestText || $t('aiSwarm.reporter.laneNoDigest')}
+                      >
+                        {digestText || $t('aiSwarm.reporter.laneNoDigest')}
+                      </p>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <!-- Blockers & Recommended Action Callout -->
+            {#if activeReportHasGuidance}
+              <div class="briefing-callout">
+                <div class="briefing-callout-head">
+                  <span class="briefing-callout-title">
+                    <Icon name="alert-triangle" size={12} />
+                    <span>{$t('aiSwarm.reporter.blockersTitle')}</span>
+                  </span>
+
+                  {#if activeReport.recommended_action}
+                    <button
+                      type="button"
+                      class="briefing-steer-btn"
+                      on:click={() => handleFillRecommendedAction(activeReport.recommended_action)}
+                    >
+                      <Icon name="send" size={11} />
+                      <span>
+                        {$aiSwarmRunning
+                          ? $t('aiSwarm.reporter.fillSteeringBtn')
+                          : $t('aiSwarm.reporter.fillFollowUpBtn')}
+                      </span>
+                    </button>
+                  {/if}
+                </div>
+
+                {#if activeReport.blockers.length > 0}
+                  <ul class="blocker-list">
+                    {#each activeReport.blockers as blocker, blIdx (`bl-${activeReport.id}-${blIdx}`)}
+                      <li>{blocker}</li>
+                    {/each}
+                  </ul>
+                {/if}
+
+                {#if activeReport.recommended_action}
+                  <div class="recommended-action-row">
+                    <span class="recommended-action-label">
+                      {$t('aiSwarm.reporter.recommendedActionLabel')}
+                    </span>
+                    <span class="recommended-action-text">{activeReport.recommended_action}</span>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            <!-- Tiny Footer Meta -->
+            <div class="briefing-footer mono tabular-nums">
+              <span class="briefing-meta-model truncate">
+                {activeReport.fallback
+                  ? $t('aiSwarm.reporter.modelDeterministic')
+                  : activeReport.model || $t('aiSwarm.reporter.modelDeterministic')}
+              </span>
+              <div class="briefing-meta-right">
+                <span>{$t('aiSwarm.reporter.metaRound', { round: activeReport.round || 1 })}</span>
+                {#if activeReport.elapsed_ms > 0}
+                  <span class="metric-sep">·</span>
+                  <span>{formatDuration(activeReport.elapsed_ms)}</span>
+                {/if}
+                {#if activeReport.prompt_tokens + activeReport.completion_tokens > 0}
+                  <span class="metric-sep">·</span>
+                  <span>
+                    {formatCount(activeReport.prompt_tokens + activeReport.completion_tokens)} tok
+                  </span>
+                {/if}
               </div>
             </div>
           </div>
@@ -2294,6 +2770,7 @@
           class="cap-input steering-input"
           placeholder={$t('aiSwarm.steering.placeholder')}
           disabled={steeringBusy}
+          bind:this={steerInputEl}
           bind:value={steerInput}
           on:keydown={handleSteeringKeydown}
         />
@@ -2339,6 +2816,7 @@
         class="cap-input followup-input"
         placeholder={$t('aiSwarm.dock.followUpPlaceholder')}
         disabled={resuming}
+        bind:this={followUpInputEl}
         bind:value={followUpInput}
         on:keydown={handleFollowUpKeydown}
       />
@@ -3200,6 +3678,12 @@
     border-color: var(--border-subtle);
   }
 
+  .setup-toggles-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
   .infinite-mode-row {
     display: flex;
     align-items: center;
@@ -3213,6 +3697,80 @@
 
   .infinite-mode-row.enabled {
     background: color-mix(in srgb, var(--accent) 7%, transparent);
+  }
+
+  .sidecar-config-row {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
+    transition: background var(--transition-fast);
+  }
+
+  .sidecar-config-row.enabled {
+    background: color-mix(in srgb, var(--accent) 5.5%, transparent);
+  }
+
+  .sidecar-config-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .sidecar-config-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .sidecar-config-options {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .sidecar-opt-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .sidecar-model-group {
+    flex: 1 1 180px;
+  }
+
+  .sidecar-opt-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .reporter-interval-pill {
+    height: 23px;
+    min-width: 36px;
+    padding: 0 7px;
+    font-size: 10.5px;
+  }
+
+  .sidecar-model-select {
+    flex: 1;
+    min-width: 132px;
+    max-width: 240px;
+    height: 24px;
+    font-size: 11px;
+    padding: 0 7px;
+    border-color: var(--border-subtle);
   }
 
   .infinite-mode-copy {
@@ -3482,6 +4040,400 @@
   }
 
   .launch-cta-wrap {
+    flex-shrink: 0;
+  }
+
+  /* ==================== Live 3D Sidecar Progress Briefing ==================== */
+  .briefing-section {
+    background: var(--bg-surface);
+  }
+
+  .briefing-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 12px;
+    min-height: 36px;
+    flex-wrap: wrap;
+  }
+
+  .briefing-head-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 240px;
+  }
+
+  .briefing-head-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .briefing-seq-pill {
+    font-weight: 600;
+    height: 20px;
+    padding: 0 7px;
+  }
+
+  .briefing-progress {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .briefing-progress-track {
+    width: 48px;
+    height: 4px;
+    border-radius: var(--radius-full);
+    background: color-mix(in srgb, var(--text-primary) 10%, transparent);
+    overflow: hidden;
+  }
+
+  .briefing-progress-fill {
+    display: block;
+    height: 100%;
+    border-radius: var(--radius-full);
+    background: var(--accent);
+    transition: width var(--transition-base);
+  }
+
+  .briefing-progress-fill.complete {
+    background: var(--status-success);
+  }
+
+  .briefing-progress-pct {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .briefing-headline {
+    font-size: 12px;
+    font-weight: 550;
+    color: var(--text-primary);
+    min-width: 0;
+    flex: 1;
+  }
+
+  .briefing-waiting-copy {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    min-width: 0;
+    flex: 1;
+  }
+
+  .briefing-time {
+    font-size: 10.5px;
+    color: var(--text-faint);
+    white-space: nowrap;
+  }
+
+  .briefing-trigger-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 5.5%, transparent);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 550;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .briefing-trigger-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 13%, transparent);
+    color: var(--accent);
+  }
+
+  .briefing-trigger-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .briefing-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px 12px 11px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .briefing-scrubber {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .scrubber-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-faint);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .scrubber-pills {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    min-width: 0;
+  }
+
+  .scrubber-pills::-webkit-scrollbar {
+    display: none;
+  }
+
+  .scrubber-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 7px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 4.5%, transparent);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 550;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .scrubber-pill:hover {
+    background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+    color: var(--text-primary);
+  }
+
+  .scrubber-pill.active {
+    background: color-mix(in srgb, var(--accent) 13%, transparent);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .scrubber-latest-tag {
+    font-family: var(--font-sans);
+    font-size: 10px;
+    opacity: 0.9;
+  }
+
+  .briefing-block {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .briefing-sub-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .briefing-summary {
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .breakthrough-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .breakthrough-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--text-secondary);
+  }
+
+  .breakthrough-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--status-success);
+    margin-top: 6px;
+    flex-shrink: 0;
+  }
+
+  .lane-digest-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  @media (max-width: 560px) {
+    .lane-digest-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .lane-digest-tile {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--text-primary) 2.6%, transparent);
+    min-width: 0;
+  }
+
+  .lane-digest-tile.empty {
+    opacity: 0.58;
+  }
+
+  .lane-digest-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .lane-digest-role {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .lane-digest-text {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+
+  .lane-digest-tile.empty .lane-digest-text {
+    color: var(--text-faint);
+  }
+
+  .briefing-callout {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--status-warning) 7.5%, transparent);
+    border: 1px solid color-mix(in srgb, var(--status-warning) 18%, transparent);
+  }
+
+  .briefing-callout-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .briefing-callout-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--status-warning);
+  }
+
+  .briefing-steer-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--status-warning) 16%, transparent);
+    color: var(--status-warning);
+    font-size: 10.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .briefing-steer-btn:hover {
+    background: color-mix(in srgb, var(--status-warning) 24%, transparent);
+  }
+
+  .blocker-list {
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .recommended-action-row {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+
+  .recommended-action-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--status-warning);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .recommended-action-text {
+    color: var(--text-primary);
+    word-break: break-word;
+  }
+
+  .briefing-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-top: 7px;
+    border-top: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+    color: var(--text-faint);
+  }
+
+  .briefing-meta-model {
+    min-width: 0;
+  }
+
+  .briefing-meta-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     flex-shrink: 0;
   }
 

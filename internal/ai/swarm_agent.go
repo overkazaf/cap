@@ -21,8 +21,9 @@ const (
 	SwarmRoleDeploy  = "service-deployer"
 
 	// Swarm execution modes.
-	SwarmExecStaged     = "staged"     // Wave 1: static + dynamic concurrently -> Wave 2: algo-restorer -> Wave 3: service-deployer
-	SwarmExecConcurrent = "concurrent" // All selected specialist roles run concurrently sharing the live Blackboard
+	SwarmExecAdaptive   = "adaptive"   // Default: evidence-driven dependency DAG & precondition gates; runs concurrent only when preconditions are satisfied
+	SwarmExecStaged     = "staged"     // Strict sequential 4-phase dependency waterfall with precondition gates (Static -> Dynamic -> Algo -> Deploy)
+	SwarmExecConcurrent = "concurrent" // Explicit opt-in override: bypass dependency gates and run all selected roles concurrently up to MaxConcurrency
 
 	// Swarm session lifecycle statuses.
 	SwarmStatusIdle         = "idle"
@@ -34,15 +35,18 @@ const (
 	SwarmStatusError        = "error"
 
 	// Per-lane lifecycle statuses.
-	SwarmLaneStatusPending   = "pending"
-	SwarmLaneStatusRunning   = "running"
-	SwarmLaneStatusCompleted = "completed"
-	SwarmLaneStatusPaused    = "paused"
-	SwarmLaneStatusError     = "error"
-	SwarmLaneStatusCancelled = "cancelled"
+	SwarmLaneStatusPending     = "pending"
+	SwarmLaneStatusWaitingDeps = "waiting_deps"
+	SwarmLaneStatusBlockedDeps = "blocked_deps"
+	SwarmLaneStatusRunning     = "running"
+	SwarmLaneStatusCompleted   = "completed"
+	SwarmLaneStatusPaused      = "paused"
+	SwarmLaneStatusError       = "error"
+	SwarmLaneStatusCancelled   = "cancelled"
 
 	// Live event phases emitted during RunSwarm.
 	SwarmEventStarted          = "started"
+	SwarmEventScheduleDecision = "schedule_decision"
 	SwarmEventAgentStarted     = "agent_started"
 	SwarmEventAgentThinking    = "agent_thinking"
 	SwarmEventAgentToolStart   = "agent_tool_start"
@@ -129,7 +133,10 @@ type SwarmAgentLane struct {
 	ProfileName      string         `json:"profile_name,omitempty"`
 	Provider         string         `json:"provider,omitempty"`
 	Model            string         `json:"model"`
-	Status           string         `json:"status"` // pending | running | completed | paused | error | cancelled
+	Status           string         `json:"status"` // pending | waiting_deps | blocked_deps | running | completed | paused | error | cancelled
+	DependsOn        []string       `json:"depends_on,omitempty"`
+	GateStatus       string         `json:"gate_status,omitempty"` // ready | waiting | satisfied | blocked
+	GateReason       string         `json:"gate_reason,omitempty"`
 	Steps            []AgentStep    `json:"steps"`
 	Conclusion       string         `json:"conclusion,omitempty"`
 	KeyFindings      []string       `json:"key_findings,omitempty"`
@@ -151,6 +158,9 @@ type SwarmAgentLane struct {
 // Clone returns a deep copy of SwarmAgentLane.
 func (l SwarmAgentLane) Clone() SwarmAgentLane {
 	cp := l
+	if l.DependsOn != nil {
+		cp.DependsOn = append([]string(nil), l.DependsOn...)
+	}
 	cp.Steps = cloneAgentSteps(l.Steps)
 	if l.KeyFindings != nil {
 		cp.KeyFindings = append([]string(nil), l.KeyFindings...)
@@ -234,7 +244,7 @@ type SwarmSession struct {
 	CaseID                string                 `json:"case_id"`
 	CaseName              string                 `json:"case_name,omitempty"`
 	Goal                  string                 `json:"goal"`
-	ExecutionMode         string                 `json:"execution_mode"`      // "staged" | "concurrent"
+	ExecutionMode         string                 `json:"execution_mode"`      // "adaptive" | "staged" | "concurrent"
 	MaxConcurrency        int                    `json:"max_concurrency"`     // 1..6 (default 4)
 	MaxStepsPerAgent      int                    `json:"max_steps_per_agent"` // 1..200 or -1 (unlimited)
 	InfiniteMode          bool                   `json:"infinite_mode,omitempty"`
@@ -301,7 +311,7 @@ type SwarmRunRequest struct {
 	Goal                string            `json:"goal"`
 	FollowUp            string            `json:"follow_up,omitempty"`
 	TargetRoles         []string          `json:"target_roles,omitempty"`
-	ExecutionMode       string            `json:"execution_mode,omitempty"`      // "staged" (default) | "concurrent"
+	ExecutionMode       string            `json:"execution_mode,omitempty"`      // "adaptive" (default) | "staged" | "concurrent"
 	MaxConcurrency      int               `json:"max_concurrency,omitempty"`     // 1..6
 	MaxStepsPerAgent    int               `json:"max_steps_per_agent,omitempty"` // 1..200 or -1
 	InfiniteMode        bool              `json:"infinite_mode,omitempty"`
@@ -1334,6 +1344,15 @@ func (r *SwarmRunner) RunSwarm(
 			}
 		}
 		execMode := active.session.ExecutionMode
+		maxConc := active.session.MaxConcurrency
+		activeRoleSet := make(map[string]bool, len(active.session.Lanes))
+		roundIndices := make([]int, 0, len(active.session.Lanes))
+		for i, ln := range active.session.Lanes {
+			activeRoleSet[ln.Role] = true
+			if runnable[i] {
+				roundIndices = append(roundIndices, i)
+			}
+		}
 		r.mu.Unlock()
 
 		if round > startRound || multiRoundEnabled {
@@ -1350,18 +1369,32 @@ func (r *SwarmRunner) RunSwarm(
 			})
 		}
 
-		waves := buildSwarmWaves(active.session.Lanes, runnable, execMode)
-		if len(waves) == 0 {
+		if len(roundIndices) == 0 {
 			break
 		}
 
-		for _, wave := range waves {
-			if runCtx.Err() != nil {
-				r.markPendingLanesCancelled(active)
-				break
+		if execMode == SwarmExecConcurrent {
+			// Explicit concurrent override: bypass dependency gates and launch all selected lanes concurrently up to MaxConcurrency.
+			bypassReason := localizedGateText(locale,
+				"全并发覆盖模式（跳过前置依赖门控）",
+				"Explicit concurrent override (dependency gates bypassed)")
+			r.mu.Lock()
+			for i := range active.session.Lanes {
+				ln := &active.session.Lanes[i]
+				ln.DependsOn = DependenciesForRole(ln.Role, activeRoleSet)
+				if runnable[i] {
+					ln.GateStatus = SwarmGateSatisfied
+					ln.GateReason = bypassReason
+				}
 			}
+			r.mu.Unlock()
+
 			var wg sync.WaitGroup
-			for _, laneIdx := range wave {
+			for _, laneIdx := range roundIndices {
+				if runCtx.Err() != nil {
+					r.markPendingLanesCancelled(active)
+					break
+				}
 				wg.Add(1)
 				go func(idx int) {
 					defer wg.Done()
@@ -1385,6 +1418,13 @@ func (r *SwarmRunner) RunSwarm(
 				}(laneIdx)
 			}
 			wg.Wait()
+		} else {
+			// Adaptive or Staged mode: event-driven dependency DAG & evidence precondition gate scheduler.
+			r.runRoundDAG(
+				runCtx, active, path, round, execMode, roundIndices, activeRoleSet, maxConc, sem,
+				roundDirectives, roleSpecMap, roleProfiles, req, followUp, updatedAPK, updatedDevice,
+				activeSkills, locale, toolProvider, emit,
+			)
 		}
 
 		if runCtx.Err() != nil {
@@ -1401,6 +1441,11 @@ func (r *SwarmRunner) RunSwarm(
 
 		// Supervisor Convergence Check after round completes.
 		snapAfterRound := r.snapshotActive(active)
+		// Do not spin useless subsequent rounds when any lane paused for human input or
+		// downstream lanes are held awaiting human-in-the-loop materials (e.g. APK/ABI swap).
+		if hasPausedOrHumanBlockedLane(snapAfterRound) {
+			break
+		}
 		converged, gapMilestones, nextDirectives := evaluateSwarmConvergence(snapAfterRound, roleSpecs)
 		if converged {
 			break
@@ -1451,7 +1496,7 @@ func (r *SwarmRunner) RunSwarm(
 		r.mu.Lock()
 		for i := range active.session.Lanes {
 			st := active.session.Lanes[i].Status
-			if st == SwarmLaneStatusPending || st == SwarmLaneStatusRunning {
+			if st == SwarmLaneStatusPending || st == SwarmLaneStatusWaitingDeps || st == SwarmLaneStatusRunning {
 				active.session.Lanes[i].Status = SwarmLaneStatusCancelled
 				active.session.Lanes[i].CompletedAt = time.Now().UTC().Format(time.RFC3339Nano)
 			}
@@ -1478,6 +1523,14 @@ func (r *SwarmRunner) RunSwarm(
 	r.mu.Lock()
 	usableCount := 0
 	pausedCount := 0
+	blockedCount := 0
+	hasAskUserQuestion := false
+	for _, pq := range active.session.PendingQuestions {
+		if pq.Kind == "ask_user" {
+			hasAskUserQuestion = true
+			break
+		}
+	}
 	var firstLaneErr string
 	for _, lane := range active.session.Lanes {
 		switch lane.Status {
@@ -1488,6 +1541,8 @@ func (r *SwarmRunner) RunSwarm(
 			if len(lane.Steps) > 0 || strings.TrimSpace(lane.Conclusion) != "" {
 				usableCount++
 			}
+		case SwarmLaneStatusBlockedDeps:
+			blockedCount++
 		case SwarmLaneStatusError:
 			if firstLaneErr == "" && strings.TrimSpace(lane.Error) != "" {
 				firstLaneErr = fmt.Sprintf("%s: %s", lane.Role, lane.Error)
@@ -1562,10 +1617,16 @@ func (r *SwarmRunner) RunSwarm(
 	finalStatus := SwarmStatusCompleted
 	finalPhase := SwarmEventCompleted
 	finalMsg := "Swarm completed."
-	if pausedCount > 0 {
+	if pausedCount > 0 || (blockedCount > 0 && hasAskUserQuestion) {
 		finalStatus = SwarmStatusPaused
 		finalPhase = SwarmEventPaused
-		finalMsg = fmt.Sprintf("Swarm paused (%d lane(s) awaiting continuation).", pausedCount)
+		if blockedCount > 0 {
+			finalMsg = fmt.Sprintf("Swarm paused (%d lane(s) awaiting continuation, %d downstream lane(s) held by dependency gates).", pausedCount, blockedCount)
+		} else {
+			finalMsg = fmt.Sprintf("Swarm paused (%d lane(s) awaiting continuation).", pausedCount)
+		}
+	} else if blockedCount > 0 {
+		finalMsg = fmt.Sprintf("Swarm completed (%d downstream lane(s) held by dependency gates).", blockedCount)
 	}
 
 	r.mu.Lock()
@@ -2058,8 +2119,10 @@ func (r *SwarmRunner) executeLane(
 			verdict := normalizeVerdict(decision.Verdict, summary)
 			confidence := normalizeConfidence(decision.Confidence, verdict)
 
-			// Automatically publish completed key_findings to the shared Blackboard.
-			if len(findings) > 0 {
+			// Automatically publish completed key_findings to the shared Blackboard
+			// only when the specialist actually finished with non-unproven evidence
+			// (avoid falsely verifying milestones from ask_user blockers or unproven summaries).
+			if decision.Action == "finish" && verdict != HarnessVerdictUnproven && len(findings) > 0 {
 				autoEntries := findingsToBlackboardDrafts(spec.Role, findings)
 				r.publishBlackboardEntries(active, path, spec, profile.Model, autoEntries, cfg.RedactSecrets, profileSecrets, emit)
 			}
@@ -2176,7 +2239,7 @@ func (r *SwarmRunner) executeLane(
 	if partialConclusion == "" {
 		verdict = HarnessVerdictUnproven
 	}
-	if len(findings) > 0 {
+	if verdict != HarnessVerdictUnproven && len(findings) > 0 {
 		autoEntries := findingsToBlackboardDrafts(spec.Role, findings)
 		r.publishBlackboardEntries(active, path, spec, profile.Model, autoEntries, cfg.RedactSecrets, profileSecrets, emit)
 	}
@@ -2207,7 +2270,7 @@ func (r *SwarmRunner) markLaneCancelled(active *activeSwarmRun, laneIdx int) {
 	r.mu.Lock()
 	if active != nil && active.session != nil && laneIdx >= 0 && laneIdx < len(active.session.Lanes) {
 		st := active.session.Lanes[laneIdx].Status
-		if st == SwarmLaneStatusPending || st == SwarmLaneStatusRunning {
+		if st == SwarmLaneStatusPending || st == SwarmLaneStatusWaitingDeps || st == SwarmLaneStatusRunning {
 			active.session.Lanes[laneIdx].Status = SwarmLaneStatusCancelled
 			active.session.Lanes[laneIdx].CompletedAt = time.Now().UTC().Format(time.RFC3339Nano)
 		}
@@ -2220,7 +2283,8 @@ func (r *SwarmRunner) markPendingLanesCancelled(active *activeSwarmRun) {
 	r.mu.Lock()
 	if active != nil && active.session != nil {
 		for i := range active.session.Lanes {
-			if active.session.Lanes[i].Status == SwarmLaneStatusPending {
+			st := active.session.Lanes[i].Status
+			if st == SwarmLaneStatusPending || st == SwarmLaneStatusWaitingDeps {
 				active.session.Lanes[i].Status = SwarmLaneStatusCancelled
 				active.session.Lanes[i].CompletedAt = now
 			}
@@ -2656,6 +2720,20 @@ func buildDeterministicSwarmSynthesis(sess *SwarmSession) *SwarmSynthesis {
 			}
 			if lane.Status == SwarmLaneStatusPaused {
 				out.RemainingGaps = append(out.RemainingGaps, fmt.Sprintf("%s paused after %d step(s); resume to complete.", lane.Role, len(lane.Steps)))
+			}
+		case SwarmLaneStatusBlockedDeps:
+			reason := strings.TrimSpace(lane.GateReason)
+			if reason == "" {
+				reason = "upstream preconditions not satisfied"
+			}
+			out.PhaseProgress[phaseKey] = fmt.Sprintf("blocked_deps: %s", reason)
+			out.RemainingGaps = append(out.RemainingGaps, fmt.Sprintf("%s held (blocked_deps): %s", lane.Role, reason))
+		case SwarmLaneStatusWaitingDeps:
+			reason := strings.TrimSpace(lane.GateReason)
+			if reason != "" {
+				out.PhaseProgress[phaseKey] = fmt.Sprintf("waiting_deps: %s", reason)
+			} else {
+				out.PhaseProgress[phaseKey] = "waiting_deps"
 			}
 		case SwarmLaneStatusError:
 			out.PhaseProgress[phaseKey] = fmt.Sprintf("error: %s", lane.Error)
@@ -3163,8 +3241,15 @@ func buildSwarmSynthesisUserPrompt(sess *SwarmSession, redact bool) string {
 
 	b.WriteString("=== Specialist Lanes ===\n")
 	for _, lane := range sess.Lanes {
-		fmt.Fprintf(&b, "\n[Phase %d | %s | model=%s | status=%s | verdict=%s | steps=%d]\n",
+		fmt.Fprintf(&b, "\n[Phase %d | %s | model=%s | status=%s | verdict=%s | steps=%d",
 			lane.Phase, lane.Role, lane.Model, lane.Status, lane.Verdict, len(lane.Steps))
+		if lane.GateStatus != "" {
+			fmt.Fprintf(&b, " | gate=%s", lane.GateStatus)
+		}
+		b.WriteString("]\n")
+		if strings.TrimSpace(lane.GateReason) != "" && (lane.Status == SwarmLaneStatusBlockedDeps || lane.Status == SwarmLaneStatusWaitingDeps) {
+			fmt.Fprintf(&b, "Gate Reason: %s\n", clean(lane.GateReason))
+		}
 		if lane.Conclusion != "" {
 			fmt.Fprintf(&b, "Conclusion: %s\n", clean(lane.Conclusion))
 		}
@@ -3372,7 +3457,7 @@ func readSwarmSessionFile(path string) (*SwarmSession, bool, error) {
 func newIdleSwarmSession(caseID string) *SwarmSession {
 	return &SwarmSession{
 		CaseID:              caseID,
-		ExecutionMode:       SwarmExecStaged,
+		ExecutionMode:       SwarmExecAdaptive,
 		MaxConcurrency:      defaultSwarmMaxConcurrency,
 		MaxStepsPerAgent:    defaultSwarmMaxSteps,
 		CurrentRound:        1,
@@ -3522,8 +3607,11 @@ func normalizeDetachedSwarmStatus(sess *SwarmSession) {
 		sess.Status = SwarmStatusPaused
 	}
 	for i := range sess.Lanes {
-		if sess.Lanes[i].Status == SwarmLaneStatusRunning || sess.Lanes[i].Status == SwarmLaneStatusPending {
+		switch sess.Lanes[i].Status {
+		case SwarmLaneStatusRunning, SwarmLaneStatusPending:
 			sess.Lanes[i].Status = SwarmLaneStatusPaused
+		case SwarmLaneStatusWaitingDeps:
+			sess.Lanes[i].Status = SwarmLaneStatusPending
 		}
 	}
 }
@@ -3577,8 +3665,12 @@ func normalizeSwarmExecMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case SwarmExecConcurrent, "parallel", "all":
 		return SwarmExecConcurrent
-	default:
+	case SwarmExecStaged, "sequential", "waterfall":
 		return SwarmExecStaged
+	case SwarmExecAdaptive, "dag", "auto", "":
+		return SwarmExecAdaptive
+	default:
+		return SwarmExecAdaptive
 	}
 }
 
@@ -3971,47 +4063,6 @@ func (r *SwarmRunner) markSteeringApplied(active *activeSwarmRun, path string, i
 	if changed {
 		_ = r.persistSession(active, path)
 	}
-}
-
-func buildSwarmWaves(lanes []SwarmAgentLane, runnable []bool, execMode string) [][]int {
-	var waves [][]int
-	if execMode == SwarmExecConcurrent {
-		all := make([]int, 0, len(lanes))
-		for i := range lanes {
-			if i < len(runnable) && runnable[i] {
-				all = append(all, i)
-			}
-		}
-		if len(all) > 0 {
-			waves = append(waves, all)
-		}
-		return waves
-	}
-
-	var wave1, wave2, wave3 []int
-	for i, lane := range lanes {
-		if i >= len(runnable) || !runnable[i] {
-			continue
-		}
-		switch {
-		case lane.Phase <= 2:
-			wave1 = append(wave1, i)
-		case lane.Phase == 3:
-			wave2 = append(wave2, i)
-		default:
-			wave3 = append(wave3, i)
-		}
-	}
-	if len(wave1) > 0 {
-		waves = append(waves, wave1)
-	}
-	if len(wave2) > 0 {
-		waves = append(waves, wave2)
-	}
-	if len(wave3) > 0 {
-		waves = append(waves, wave3)
-	}
-	return waves
 }
 
 // evaluateSwarmConvergence inspects lane statuses/verdicts and the 5-stage Milestones

@@ -283,20 +283,20 @@ func TestSwarmConcurrentTrueParallelism(t *testing.T) {
 }
 
 func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
-	var wave1InFlight atomic.Int32
-	var wave1Peak atomic.Int32
-	var wave1Arrived atomic.Int32
-	var wave1Done atomic.Int32
-	var wave2Done atomic.Int32
-	wave1Barrier := make(chan struct{})
-	var wave1ReleaseOnce sync.Once
+	var activeInFlight atomic.Int32
+	var peakInFlight atomic.Int32
+	var staticDone atomic.Bool
+	var dynamicDone atomic.Bool
+	var algoDone atomic.Bool
 
 	var mu sync.Mutex
 	roleStepCount := make(map[string]int)
+	dynamicSawPrompt := ""
 	algoSawPrompt := ""
 	deploySawPrompt := ""
-	wave2StartedAfterWave1 := false
-	wave3StartedAfterWave2 := false
+	dynamicStartedAfterStatic := false
+	algoStartedAfterDynamic := false
+	deployStartedAfterAlgo := false
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, sysPrompt, userPrompt, err := decodeOpenAIRequest(r)
@@ -326,6 +326,15 @@ func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
 			return
 		}
 
+		cur := activeInFlight.Add(1)
+		for {
+			prev := peakInFlight.Load()
+			if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		defer activeInFlight.Add(-1)
+
 		mu.Lock()
 		roleStepCount[role]++
 		stepNum := roleStepCount[role]
@@ -334,26 +343,6 @@ func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
 		switch role {
 		case SwarmRoleStatic:
 			if stepNum == 1 {
-				// Synchronize with dynamic-debugger in Wave 1 to prove concurrent Wave 1 execution.
-				cur := wave1InFlight.Add(1)
-				for {
-					prev := wave1Peak.Load()
-					if cur <= prev || wave1Peak.CompareAndSwap(prev, cur) {
-						break
-					}
-				}
-				if wave1Arrived.Add(1) >= 2 {
-					wave1ReleaseOnce.Do(func() { close(wave1Barrier) })
-				}
-				select {
-				case <-wave1Barrier:
-				case <-r.Context().Done():
-					wave1InFlight.Add(-1)
-					return
-				case <-time.After(3 * time.Second):
-				}
-				wave1InFlight.Add(-1)
-
 				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
 					"thought": "Inspect JNI exports in libsign.so",
 					"plan":    "Run jadx_search_source for sign entry",
@@ -371,7 +360,7 @@ func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
 				}), "", 100, 40)
 				return
 			}
-			wave1Done.Add(1)
+			staticDone.Store(true)
 			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
 				"thought":      "Static analysis complete",
 				"plan":         "Publish static conclusion",
@@ -384,24 +373,10 @@ func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
 
 		case SwarmRoleDynamic:
 			if stepNum == 1 {
-				cur := wave1InFlight.Add(1)
-				for {
-					prev := wave1Peak.Load()
-					if cur <= prev || wave1Peak.CompareAndSwap(prev, cur) {
-						break
-					}
-				}
-				if wave1Arrived.Add(1) >= 2 {
-					wave1ReleaseOnce.Do(func() { close(wave1Barrier) })
-				}
-				select {
-				case <-wave1Barrier:
-				case <-r.Context().Done():
-					wave1InFlight.Add(-1)
-					return
-				case <-time.After(3 * time.Second):
-				}
-				wave1InFlight.Add(-1)
+				mu.Lock()
+				dynamicSawPrompt = userPrompt
+				dynamicStartedAfterStatic = staticDone.Load()
+				mu.Unlock()
 
 				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
 					"thought": "Attach Frida hook to capture live X-Sign",
@@ -426,7 +401,7 @@ func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
 				}), "", 110, 45)
 				return
 			}
-			wave1Done.Add(1)
+			dynamicDone.Store(true)
 			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
 				"thought":      "Dynamic capture complete",
 				"plan":         "Publish dynamic conclusion",
@@ -441,7 +416,7 @@ func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
 			if stepNum == 1 {
 				mu.Lock()
 				algoSawPrompt = userPrompt
-				wave2StartedAfterWave1 = wave1Done.Load() >= 2
+				algoStartedAfterDynamic = staticDone.Load() && dynamicDone.Load()
 				mu.Unlock()
 
 				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
@@ -461,7 +436,7 @@ func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
 				}), "", 130, 50)
 				return
 			}
-			wave2Done.Add(1)
+			algoDone.Store(true)
 			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
 				"thought":      "Algorithm parity proven",
 				"plan":         "Finish algo phase",
@@ -476,7 +451,7 @@ func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
 			if stepNum == 1 {
 				mu.Lock()
 				deploySawPrompt = userPrompt
-				wave3StartedAfterWave2 = wave2Done.Load() >= 1
+				deployStartedAfterAlgo = algoDone.Load()
 				mu.Unlock()
 
 				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
@@ -567,17 +542,30 @@ func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
 		t.Fatalf("RunSwarm staged failed: %v", err)
 	}
 
-	if wave1Peak.Load() < 2 {
-		t.Fatalf("Wave 1 expected static+dynamic concurrency >= 2, got %d", wave1Peak.Load())
+	if peak := peakInFlight.Load(); peak != 1 {
+		t.Fatalf("Staged waterfall expected strict sequential execution (peakInFlight=1), got %d", peak)
 	}
-	if !wave2StartedAfterWave1 {
-		t.Fatal("Wave 2 (algo-restorer) started before Wave 1 completed")
+	if !dynamicStartedAfterStatic {
+		t.Fatal("Phase 2 (dynamic-debugger) started before Phase 1 (static-analyst) completed")
 	}
-	if !wave3StartedAfterWave2 {
-		t.Fatal("Wave 3 (service-deployer) started before Wave 2 completed")
+	if !algoStartedAfterDynamic {
+		t.Fatal("Phase 3 (algo-restorer) started before Phase 1+2 completed")
+	}
+	if !deployStartedAfterAlgo {
+		t.Fatal("Phase 4 (service-deployer) started before Phase 3 completed")
 	}
 
-	// Verify Wave 2 prompt received exact Wave 1 Blackboard entries!
+	// Verify Dynamic prompt received Static Blackboard anchors!
+	for _, want := range []string{
+		"libsign.so!JNI_OnLoad @ 0x401200",
+		"Static salt constant salt_991 found in .rodata",
+	} {
+		if !strings.Contains(dynamicSawPrompt, want) {
+			t.Errorf("dynamic-debugger prompt missing Phase 1 Static Blackboard entry %q\nprompt:\n%s", want, dynamicSawPrompt)
+		}
+	}
+
+	// Verify Algo prompt received exact Phase 1 + Phase 2 Blackboard entries!
 	for _, want := range []string{
 		"libsign.so!JNI_OnLoad @ 0x401200",
 		"POST https://api.demo.test/v2/sign",
@@ -585,11 +573,11 @@ func TestSwarmStagedWavesAndBlackboardPropagation(t *testing.T) {
 		"Static salt constant salt_991 found in .rodata",
 	} {
 		if !strings.Contains(algoSawPrompt, want) {
-			t.Errorf("algo-restorer prompt missing Wave 1 Blackboard entry %q\nprompt:\n%s", want, algoSawPrompt)
+			t.Errorf("algo-restorer prompt missing upstream Blackboard entry %q\nprompt:\n%s", want, algoSawPrompt)
 		}
 	}
 
-	// Verify Wave 3 prompt received BOTH Wave 1 AND Wave 2 Blackboard entries!
+	// Verify Deploy prompt received Phase 1 + Phase 2 + Phase 3 Blackboard entries!
 	for _, want := range []string{
 		"libsign.so!JNI_OnLoad @ 0x401200",
 		"X-Sign=deadbeef1234",

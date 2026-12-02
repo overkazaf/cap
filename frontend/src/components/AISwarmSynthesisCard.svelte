@@ -13,6 +13,7 @@
   export let onCopyText = () => {}
   export let onSaveToNote = () => {}
   export let onOpenWriteup = () => {}
+  export let onOpenCallGraph = null
 
   function verdictBadgeVariant(verdict) {
     if (verdict === 'confirmed') return 'success'
@@ -208,6 +209,18 @@
 
       <!-- Synthesis Actions Footer -->
       <div class="synthesis-actions">
+        {#if typeof onOpenCallGraph === 'function'}
+          <Button
+            variant="secondary"
+            size="xs"
+            icon="git-branch"
+            title={$t('aiSwarm.warroom.openCallGraphTitle')}
+            on:click={onOpenCallGraph}
+          >
+            {$t('aiSwarm.warroom.openCallGraph')}
+          </Button>
+        {/if}
+
         <Button
           variant="secondary"
           size="xs"

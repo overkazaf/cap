@@ -37,6 +37,7 @@
     aiSwarmActiveRoleFilter,
     aiSwarmPhase,
     aiSwarmLaneActivity,
+    aiDrawerFullscreen,
     loadAISwarmSession,
     startAISwarm,
     cancelAISwarm,
@@ -51,6 +52,7 @@
   import Button from './Button.svelte'
   import EmptyState from './EmptyState.svelte'
   import AISwarmSynthesisCard from './AISwarmSynthesisCard.svelte'
+  import AISwarmCallGraph from './AISwarmCallGraph.svelte'
 
   export let compact = false
   export let fullscreen = false
@@ -66,7 +68,7 @@
   let lastLoadedCaseId = '__init__'
 
   // War-room fullscreen layout state
-  let warroomLayout = 'grid-2x2' // 'grid-2x2' | 'grid-4col' | 'focus'
+  let warroomLayout = 'grid-2x2' // 'grid-2x2' | 'grid-4col' | 'focus' | 'graph'
   let intelDockOpen = true
   let intelTab = 'briefing' // 'briefing' | 'blackboard' | 'synthesis'
 
@@ -487,6 +489,20 @@
     if (nextLayout === 'focus' && activeFilter === 'all' && lanes.length > 0) {
       const runningLane = lanes.find((l) => l.status === 'running')
       aiSwarmActiveRoleFilter.set((runningLane || lanes[0]).role)
+    }
+  }
+
+  function handleSelectLaneFromGraph(role) {
+    if (role) {
+      aiSwarmActiveRoleFilter.set(role)
+    }
+    setWarroomLayout('focus')
+  }
+
+  function openCallGraphWarRoom() {
+    warroomLayout = 'graph'
+    if (!fullscreen) {
+      aiDrawerFullscreen.set(true)
     }
   }
 
@@ -1629,6 +1645,16 @@
             <Icon name="maximize" size={11} />
             <span>{$t('aiSwarm.warroom.layoutFocus')}</span>
           </button>
+          <button
+            type="button"
+            class="layout-switch-btn"
+            class:active={warroomLayout === 'graph'}
+            title={$t('aiSwarm.warroom.layoutGraphTitle')}
+            on:click={() => setWarroomLayout('graph')}
+          >
+            <Icon name="git-branch" size={11} />
+            <span>{$t('aiSwarm.warroom.layoutGraph')}</span>
+          </button>
         </div>
 
         {#if showSynthesisSection}
@@ -1728,6 +1754,18 @@
       </div>
 
       <div class="context-right">
+        {#if session}
+          <button
+            type="button"
+            class="strip-btn callgraph-strip-btn"
+            title={$t('aiSwarm.warroom.openCallGraphTitle')}
+            on:click={openCallGraphWarRoom}
+          >
+            <Icon name="git-branch" size={12} />
+            <span>{$t('aiSwarm.warroom.openCallGraph')}</span>
+          </button>
+        {/if}
+
         <button
           type="button"
           class="strip-btn"
@@ -1792,6 +1830,17 @@
       </div>
 
       <div class="header-actions">
+        {#if session}
+          <Button
+            variant="secondary"
+            size="xs"
+            icon="git-branch"
+            title={$t('aiSwarm.warroom.openCallGraphTitle')}
+            on:click={openCallGraphWarRoom}
+          >
+            {$t('aiSwarm.warroom.openCallGraph')}
+          </Button>
+        {/if}
         <Button
           variant="ghost"
           size="xs"
@@ -2837,6 +2886,7 @@
           onCopyText={handleCopyText}
           onSaveToNote={handleSaveSynthesisToNote}
           onOpenWriteup={handleOpenWriteup}
+          onOpenCallGraph={openCallGraphWarRoom}
         />
       {:else}
         <div class="surface-section rail-empty-card">
@@ -2954,7 +3004,15 @@
         </div>
       {/if}
 
-      {#if lanes.length === 0}
+      {#if fullscreen && warroomLayout === 'graph'}
+        <div class="warroom-graph-stage">
+          <AISwarmCallGraph
+            session={$aiSwarmSession}
+            compact={false}
+            onSelectLane={handleSelectLaneFromGraph}
+          />
+        </div>
+      {:else if lanes.length === 0}
         <div class="surface-section empty-wrap">
           <EmptyState
             icon="sparkles"
@@ -3402,6 +3460,7 @@
         onCopyText={handleCopyText}
         onSaveToNote={handleSaveSynthesisToNote}
         onOpenWriteup={handleOpenWriteup}
+        onOpenCallGraph={openCallGraphWarRoom}
       />
     {/if}
 
@@ -6933,6 +6992,35 @@
     flex: 1 1 0;
     min-height: 0;
     overflow: hidden;
+  }
+
+  .warroom-graph-stage {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+    position: relative;
+    isolation: isolate;
+  }
+
+  .warroom-graph-stage :global(.call-graph-root) {
+    flex: 1 1 0;
+    min-height: 0;
+    height: 100%;
+  }
+
+  .callgraph-strip-btn {
+    border-color: color-mix(in srgb, var(--accent) 28%, var(--border-subtle));
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    color: var(--accent);
+  }
+
+  .callgraph-strip-btn:hover {
+    border-color: color-mix(in srgb, var(--accent) 44%, var(--border-subtle));
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent);
   }
 
   .lanes-grid.warroom-2x2 {

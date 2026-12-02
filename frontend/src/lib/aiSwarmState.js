@@ -66,14 +66,19 @@ export const SWARM_STEP_OPTIONS = [12, 30, 60, 100, 200]
 export const SWARM_STEPS_UNLIMITED = -1
 export const SWARM_ROUNDS_UNLIMITED = -1
 export const SWARM_CONCURRENCY_OPTIONS = [2, 3, 4]
-export const SWARM_EXEC_MODES = ['staged', 'concurrent']
+export const SWARM_EXEC_MODES = ['adaptive', 'staged', 'concurrent']
+export const SWARM_GATE_STATUSES = ['ready', 'waiting', 'satisfied', 'blocked']
 export const SWARM_REPORTER_INTERVALS = [30, 45, 60, 120]
 
 const ROLE_META_MAP = new Map(SWARM_ROLES.map((r) => [r.id, r]))
 const MILESTONE_KEY_SET = new Set(SWARM_MILESTONES)
+const EXEC_MODE_SET = new Set(SWARM_EXEC_MODES)
+const GATE_STATUS_SET = new Set(SWARM_GATE_STATUSES)
+const LANE_PRECONDITION_STATUSES = new Set(['waiting_deps', 'blocked_deps'])
 const ACTIVE_SESSION_STATUSES = new Set(['running', 'synthesizing'])
 const ACTIVE_EVENT_PHASES = new Set([
   'started',
+  'schedule_decision',
   'agent_started',
   'agent_thinking',
   'agent_tool_start',
@@ -88,6 +93,71 @@ const ACTIVE_EVENT_PHASES = new Set([
   'steering_injected',
 ])
 const TERMINAL_EVENT_PHASES = new Set(['completed', 'paused', 'cancelled', 'error'])
+
+export function normalizeExecutionMode(raw, fallback = 'adaptive') {
+  const clean = String(raw || '').trim().toLowerCase()
+  if (EXEC_MODE_SET.has(clean)) return clean
+  return EXEC_MODE_SET.has(fallback) ? fallback : 'adaptive'
+}
+
+export function normalizeGateStatus(raw) {
+  const clean = String(raw || '').trim().toLowerCase()
+  return GATE_STATUS_SET.has(clean) ? clean : ''
+}
+
+export function isLaneWaitingDeps(lane) {
+  return Boolean(lane && lane.status === 'waiting_deps')
+}
+
+export function isLaneBlockedDeps(lane) {
+  return Boolean(lane && lane.status === 'blocked_deps')
+}
+
+export function isLaneDepHeld(lane) {
+  return Boolean(lane && LANE_PRECONDITION_STATUSES.has(lane.status))
+}
+
+export function newIdleSwarmSession(caseId = '', caseName = '') {
+  return {
+    id: '',
+    case_id: String(caseId || '').trim(),
+    case_name: String(caseName || '').trim(),
+    goal: '',
+    execution_mode: 'adaptive',
+    max_concurrency: 4,
+    max_steps_per_agent: SWARM_STEPS_UNLIMITED,
+    infinite_mode: true,
+    current_round: 1,
+    max_rounds: SWARM_ROUNDS_UNLIMITED,
+    compaction_count: 0,
+    working_memory: normalizeWorkingMemory(null, { allowNull: false }),
+    milestones: normalizeMilestones(null),
+    steering_history: [],
+    conversation: [],
+    pending_questions: [],
+    reporter_enabled: true,
+    reporter_interval_sec: 45,
+    reporter_profile_id: '',
+    progress_reports: [],
+    target_apk: '',
+    package_name: '',
+    target_so: '',
+    device_serial: '',
+    skill_ids: [],
+    synthesis_profile_id: '',
+    status: 'idle',
+    lanes: [],
+    blackboard: [],
+    synthesis: null,
+    total_prompt_tokens: 0,
+    total_completion_tokens: 0,
+    total_tokens: 0,
+    elapsed_ms: 0,
+    last_error: '',
+    created_at: '',
+    updated_at: '',
+  }
+}
 
 export function getSwarmRoleMeta(roleId) {
   const clean = String(roleId || '').trim()
@@ -227,6 +297,14 @@ export function formatSwarmLiveMessage(ev, tr = translate) {
   const steeringRole =
     typeof ev === 'object' ? String(ev.steering?.role ?? ev.role ?? '').trim() : ''
 
+  if (phase === 'schedule_decision') {
+    const cleanedDetail = rawMsg.replace(/^(?:Scheduler\s*:\s*|调度决策\s*[：:]\s*)/i, '').trim()
+    if (cleanedDetail) {
+      return tr('aiSwarm.live.scheduleDecision', { detail: cleanedDetail })
+    }
+    return tr('aiSwarm.live.scheduleDecisionFallback')
+  }
+
   if (phase === 'round_started') {
     const roundMatch = rawMsg.match(/Round\s+#?(\d+)/i)
     const r = roundNum || (roundMatch ? Number(roundMatch[1]) : 1)
@@ -339,6 +417,11 @@ export function formatSwarmLiveMessage(ev, tr = translate) {
     const retryFallback = rawMsg.match(/^(?:Transient provider retry|Retrying|Provider retry)\s*#?(\d+)?/i)
     if (retryFallback) {
       return tr('aiSwarm.live.retrying', { attempt: Number(retryFallback[1]) || 1 })
+    }
+
+    const schedFallback = rawMsg.match(/^(?:Scheduler\s*:\s*|调度决策\s*[：:]\s*)(.+)$/i)
+    if (schedFallback) {
+      return tr('aiSwarm.live.scheduleDecision', { detail: schedFallback[1].trim() })
     }
 
     if (/^Live steering injected\b/i.test(rawMsg)) return tr('aiSwarm.live.steeringInjected')
@@ -544,6 +627,9 @@ export function normalizeSwarmLane(raw, fallbackIndex = 0) {
     Number.isFinite(Number(raw.current_round)) && Number(raw.current_round) >= 1
       ? Math.round(Number(raw.current_round))
       : 1
+  const dependsOn = mergeUniqueStrings([], raw.depends_on, 12)
+  const gateStatus = normalizeGateStatus(raw.gate_status)
+  const gateReason = typeof raw.gate_reason === 'string' ? raw.gate_reason.trim() : ''
 
   return {
     role,
@@ -558,6 +644,9 @@ export function normalizeSwarmLane(raw, fallbackIndex = 0) {
     provider: typeof raw.provider === 'string' ? raw.provider : '',
     model: typeof raw.model === 'string' ? raw.model : '',
     status: typeof raw.status === 'string' && raw.status ? raw.status : 'pending',
+    depends_on: dependsOn,
+    gate_status: gateStatus,
+    gate_reason: gateReason,
     steps,
     conclusion: typeof raw.conclusion === 'string' ? raw.conclusion : '',
     key_findings: Array.isArray(raw.key_findings)
@@ -834,7 +923,7 @@ export function normalizeSwarmSession(raw) {
     case_id: typeof raw.case_id === 'string' ? raw.case_id : '',
     case_name: typeof raw.case_name === 'string' ? raw.case_name : '',
     goal: typeof raw.goal === 'string' ? raw.goal : '',
-    execution_mode: raw.execution_mode === 'concurrent' ? 'concurrent' : 'staged',
+    execution_mode: normalizeExecutionMode(raw.execution_mode, 'adaptive'),
     max_concurrency: clampSwarmConcurrency(raw.max_concurrency, 4),
     max_steps_per_agent: clampSwarmSteps(
       raw.max_steps_per_agent,
@@ -1004,7 +1093,7 @@ export async function startAISwarm(req = {}) {
     goal: String(req.goal || '').trim(),
     follow_up: String(req.follow_up || '').trim(),
     target_roles: targetRoles,
-    execution_mode: req.execution_mode === 'concurrent' ? 'concurrent' : 'staged',
+    execution_mode: normalizeExecutionMode(req.execution_mode, 'adaptive'),
     max_concurrency: clampSwarmConcurrency(req.max_concurrency, 4),
     max_steps_per_agent: clampSwarmSteps(
       req.max_steps_per_agent,
@@ -1283,7 +1372,12 @@ export function applySwarmEvent(ev) {
     aiSwarmLiveMessage.set(localizedMsg)
   }
 
-  if (role && phase !== 'steering_injected' && phase !== 'progress_report') {
+  if (
+    role &&
+    phase !== 'steering_injected' &&
+    phase !== 'progress_report' &&
+    phase !== 'schedule_decision'
+  ) {
     aiSwarmLaneActivity.update((prev) => {
       const next = { ...(prev || {}) }
       if (phase === 'agent_done' || TERMINAL_EVENT_PHASES.has(phase)) {
@@ -1357,6 +1451,21 @@ export function applySwarmEvent(ev) {
         }
       }
       aiSwarmSession.set(normalized)
+      // Prune stale live activity for lanes that are waiting on preconditions, blocked, or finished
+      if (Array.isArray(normalized.lanes) && normalized.lanes.length > 0) {
+        aiSwarmLaneActivity.update((prev) => {
+          if (!prev || Object.keys(prev).length === 0) return prev
+          let changed = false
+          const next = { ...prev }
+          for (const lane of normalized.lanes) {
+            if (lane.status !== 'running' && lane.role in next) {
+              delete next[lane.role]
+              changed = true
+            }
+          }
+          return changed ? next : prev
+        })
+      }
     }
   } else {
     if (evReport && (phase === 'progress_report' || evReport.headline || evReport.overall_summary || evReport.id)) {
@@ -1385,6 +1494,31 @@ export function applySwarmEvent(ev) {
           }
         })
       }
+    }
+
+    if (phase === 'schedule_decision' && role) {
+      aiSwarmSession.update((prev) => {
+        if (!prev) return prev
+        const nextGateStatus = normalizeGateStatus(ev.gate_status)
+        const nextGateReason = typeof ev.gate_reason === 'string' ? ev.gate_reason.trim() : ''
+        const nextStatus = typeof ev.status === 'string' ? ev.status.trim() : ''
+        const nextDeps = Array.isArray(ev.depends_on) ? mergeUniqueStrings([], ev.depends_on, 12) : null
+        const nextLanes = (Array.isArray(prev.lanes) ? prev.lanes : []).map((lane) => {
+          if (lane.role !== role) return lane
+          return {
+            ...lane,
+            status: nextStatus || lane.status,
+            gate_status: nextGateStatus || lane.gate_status,
+            gate_reason: nextGateReason || lane.gate_reason,
+            depends_on: nextDeps || lane.depends_on,
+          }
+        })
+        return {
+          ...prev,
+          lanes: nextLanes,
+          updated_at: ev.timestamp || prev.updated_at,
+        }
+      })
     }
 
     if (phase === 'round_started') {
@@ -1459,10 +1593,16 @@ export function applySwarmEvent(ev) {
             (Number(lane.retry_count) || 0) + 1,
             evRetryAttempt,
           )
+          const promoteRunning =
+            lane.status === 'pending' || LANE_PRECONDITION_STATUSES.has(lane.status)
           return {
             ...lane,
             retry_count: nextRetries,
-            status: lane.status === 'pending' ? 'running' : lane.status,
+            status: promoteRunning ? 'running' : lane.status,
+            gate_status:
+              promoteRunning && (lane.gate_status === 'waiting' || lane.gate_status === 'blocked')
+                ? 'satisfied'
+                : lane.gate_status,
           }
         })
         return {
@@ -1539,10 +1679,16 @@ export function applySwarmEvent(ev) {
             const sumOut = nextSteps.reduce((acc, s) => acc + (Number(s?.completion_tokens) || 0), 0)
             const promptTokens = Math.max(Number(lane.prompt_tokens) || 0, sumIn)
             const completionTokens = Math.max(Number(lane.completion_tokens) || 0, sumOut)
+            const promoteRunning =
+              lane.status === 'pending' || LANE_PRECONDITION_STATUSES.has(lane.status)
             return {
               ...lane,
               model: lane.model || String(ev.model || ''),
-              status: lane.status === 'pending' ? 'running' : lane.status,
+              status: promoteRunning ? 'running' : lane.status,
+              gate_status:
+                promoteRunning && (lane.gate_status === 'waiting' || lane.gate_status === 'blocked')
+                  ? 'satisfied'
+                  : lane.gate_status,
               steps: nextSteps,
               prompt_tokens: promptTokens,
               completion_tokens: completionTokens,
@@ -1593,10 +1739,16 @@ export function applySwarmEvent(ev) {
         if (!prev) return prev
         const nextLanes = (Array.isArray(prev.lanes) ? prev.lanes : []).map((lane) => {
           if (lane.role !== role) return lane
+          const promoteRunning =
+            lane.status === 'pending' || LANE_PRECONDITION_STATUSES.has(lane.status)
           return {
             ...lane,
             model: lane.model || String(ev.model || ''),
-            status: lane.status === 'pending' ? 'running' : lane.status,
+            status: promoteRunning ? 'running' : lane.status,
+            gate_status:
+              promoteRunning && (lane.gate_status === 'waiting' || lane.gate_status === 'blocked')
+                ? 'satisfied'
+                : lane.gate_status,
           }
         })
         return { ...prev, lanes: nextLanes, updated_at: ev.timestamp || prev.updated_at }

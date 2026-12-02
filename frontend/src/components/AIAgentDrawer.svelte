@@ -42,7 +42,7 @@
     clearAIAgentCache,
     applyAgentEvent,
   } from '../lib/aiAgentState.js'
-  import { aiSwarmRunning, applySwarmEvent } from '../lib/aiSwarmState.js'
+  import { aiDrawerFullscreen, aiSwarmRunning, applySwarmEvent } from '../lib/aiSwarmState.js'
   import AISwarmPanel from './AISwarmPanel.svelte'
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
@@ -630,9 +630,22 @@
   function handleKeydown(ev) {
     if (!$aiAgentDrawerOpen) return
     if (ev.key === 'Escape') {
+      const target = ev.target
+      const tag = target?.tagName
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return
+      }
       ev.preventDefault()
+      if ($aiDrawerFullscreen) {
+        aiDrawerFullscreen.set(false)
+        return
+      }
       closeAIAgentDrawer()
     }
+  }
+
+  function toggleDrawerFullscreen() {
+    aiDrawerFullscreen.update((v) => !v)
   }
 
   function handleGoalKeydown(ev) {
@@ -1019,12 +1032,14 @@
   <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
   <div
     class="agent-backdrop"
+    class:is-fullscreen={$aiDrawerFullscreen}
     transition:fade={{ duration: 130 }}
     on:click|self={closeAIAgentDrawer}
   >
     <div
       class="agent-drawer"
       class:drawer-wide={$aiDrawerMode === 'swarm'}
+      class:fullscreen={$aiDrawerFullscreen}
       role="dialog"
       aria-modal="true"
       aria-label={$t('aiAgent.header.title')}
@@ -1132,6 +1147,25 @@
               on:click={handleReloadSession}
             />
           {/if}
+          <button
+            type="button"
+            class="fullscreen-toggle-btn"
+            class:active={$aiDrawerFullscreen}
+            title={$aiDrawerFullscreen
+              ? $t('aiSwarm.drawer.sidebarTitle')
+              : $t('aiSwarm.drawer.fullscreenTitle')}
+            aria-label={$aiDrawerFullscreen
+              ? $t('aiSwarm.drawer.sidebarTitle')
+              : $t('aiSwarm.drawer.fullscreenTitle')}
+            on:click={toggleDrawerFullscreen}
+          >
+            <Icon name={$aiDrawerFullscreen ? 'minimize' : 'maximize'} size={12} />
+            <span>
+              {$aiDrawerFullscreen
+                ? $t('aiSwarm.drawer.collapseSidebar')
+                : $t('aiSwarm.drawer.expandFullscreen')}
+            </span>
+          </button>
           <Button
             variant="ghost"
             size="xs"
@@ -1146,7 +1180,11 @@
 
       {#if $aiDrawerMode === 'swarm'}
         <div class="swarm-drawer-host">
-          <AISwarmPanel compact={true} onOpenWriteup={handleOpenWriteupStudio} />
+          <AISwarmPanel
+            compact={true}
+            fullscreen={$aiDrawerFullscreen}
+            onOpenWriteup={handleOpenWriteupStudio}
+          />
         </div>
       {:else}
       <!-- Scrollable Body + Floating Jump-to-Latest Pill -->
@@ -2235,6 +2273,52 @@
 
   .agent-drawer.drawer-wide {
     width: min(920px, calc(100vw - 24px));
+  }
+
+  .agent-backdrop.is-fullscreen {
+    justify-content: center;
+    align-items: center;
+  }
+
+  .agent-drawer.fullscreen {
+    position: fixed;
+    inset: 10px;
+    width: auto;
+    max-width: none;
+    height: calc(100vh - 20px);
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.56);
+    overflow: hidden;
+  }
+
+  .fullscreen-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .fullscreen-toggle-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-default);
+  }
+
+  .fullscreen-toggle-btn.active {
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--accent) 30%, var(--border-subtle));
+    color: var(--accent);
   }
 
   .drawer-mode-switcher {

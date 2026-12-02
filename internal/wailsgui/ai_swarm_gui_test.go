@@ -850,3 +850,185 @@ func TestAISwarmTriggerReportRPC(t *testing.T) {
 		t.Fatalf("expected 2 persisted ProgressReports in session, got %d", len(got.ProgressReports))
 	}
 }
+
+func TestSwarmGUIMaterialOverrideSelectiveResumeAndPickAPKFile(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer func() {
+		if app.aiMgr != nil {
+			app.aiMgr.CancelAllSwarms()
+		}
+	}()
+
+	// PickAPKFile must fail cleanly (no panic) when headless/nil Wails context.
+	if _, err := app.PickAPKFile(); err == nil {
+		t.Fatal("expected PickAPKFile with nil ctx to return an error")
+	}
+
+	// Create case with an old 32-bit APK path.
+	createdCase, err := app.UpsertRECase(notes.UpsertCaseRequest{
+		Name:        "ABI Swap Case",
+		TargetAPK:   "/cached/old-armeabi.apk",
+		PackageName: "com.example.abiswap",
+		TargetSO:    "libsign.so",
+	})
+	if err != nil {
+		t.Fatalf("UpsertRECase: %v", err)
+	}
+
+	var staticCalls atomic.Int32
+	var dynamicCalls atomic.Int32
+	var mu sync.Mutex
+	var lastDynamicPrompt string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var sysPrompt, userPrompt string
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				sysPrompt += m.Content + "\n"
+			} else if m.Role == "user" {
+				userPrompt += m.Content + "\n"
+			}
+		}
+
+		role := detectSwarmRoleForGUITest(sysPrompt)
+		var content string
+		switch role {
+		case ai.SwarmRoleStatic:
+			staticCalls.Add(1)
+			raw, _ := json.Marshal(map[string]any{
+				"thought":      "Static confirmed",
+				"plan":         "Finish static",
+				"action":       "finish",
+				"summary":      "Static mapped libsign.so!0x1080.",
+				"key_findings": []string{"JNI entry libsign.so!0x1080"},
+				"verdict":      "confirmed",
+				"confidence":   0.95,
+			})
+			content = string(raw)
+		case ai.SwarmRoleDynamic:
+			n := dynamicCalls.Add(1)
+			if n == 1 {
+				raw, _ := json.Marshal(map[string]any{
+					"thought": "ABI mismatch on Pixel 7 Pro",
+					"plan":    "Ask user for arm64 APK",
+					"action":  "ask_user",
+					"summary": "Need 64-bit APK or 32-bit device serial.",
+					"verdict": "unproven",
+				})
+				content = string(raw)
+			} else {
+				mu.Lock()
+				lastDynamicPrompt = userPrompt
+				mu.Unlock()
+				raw, _ := json.Marshal(map[string]any{
+					"thought":    "Using newly swapped arm64 APK on emu-32",
+					"plan":       "Complete dynamic",
+					"action":     "finish",
+					"summary":    "Hooked libsign.so successfully on /swapped/arm64-v8a.apk.",
+					"verdict":    "confirmed",
+					"confidence": 0.96,
+				})
+				content = string(raw)
+			}
+		default:
+			raw, _ := json.Marshal(map[string]any{
+				"executive_summary": "Done after APK/device swap.",
+				"overall_verdict":   "confirmed",
+			})
+			content = string(raw)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-gui-swap",
+			"model": body.Model,
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": content}},
+			},
+			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 10, "total_tokens": 30},
+		})
+	}))
+	defer srv.Close()
+
+	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
+		ID:       "p-gui-swap",
+		Name:     "GUISwap",
+		Provider: ai.ProviderOpenAICompat,
+		BaseURL:  srv.URL,
+		APIKey:   "sk-gui-swap-123",
+		Model:    "gpt-4.1",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertAIProfile: %v", err)
+	}
+	if err := app.SetActiveAIProfile("p-gui-swap"); err != nil {
+		t.Fatalf("SetActiveAIProfile: %v", err)
+	}
+
+	// Run 1: hydrates old Case APK; dynamic pauses with PendingQuestion.
+	reporterOff := false
+	sess1, err := app.StartAISwarm(ai.SwarmRunRequest{
+		CaseID:           createdCase.ID,
+		Goal:             "Analyze and hook libsign.so",
+		ExecutionMode:    ai.SwarmExecConcurrent,
+		Roles:            []string{ai.SwarmRoleStatic, ai.SwarmRoleDynamic},
+		MaxStepsPerAgent: 4,
+		ReporterEnabled:  &reporterOff,
+	})
+	if err != nil {
+		t.Fatalf("StartAISwarm Run 1: %v", err)
+	}
+	if sess1.TargetAPK != "/cached/old-armeabi.apk" {
+		t.Fatalf("Run 1 TargetAPK = %q, want /cached/old-armeabi.apk", sess1.TargetAPK)
+	}
+	if len(sess1.PendingQuestions) != 1 || sess1.PendingQuestions[0].Role != ai.SwarmRoleDynamic {
+		t.Fatalf("Run 1 expected 1 PendingQuestion for dynamic-debugger, got %+v", sess1.PendingQuestions)
+	}
+
+	// Run 2: explicit TargetAPK + DeviceSerial MUST override cached Case APK, and TargetRoles must preserve static!
+	sess2, err := app.StartAISwarm(ai.SwarmRunRequest{
+		CaseID:           createdCase.ID,
+		Resume:           true,
+		TargetRoles:      []string{ai.SwarmRoleDynamic},
+		FollowUp:         "Here is the arm64 build and 32-bit emulator.",
+		TargetAPK:        "/swapped/arm64-v8a.apk",
+		DeviceSerial:     "emu-32",
+		MaxStepsPerAgent: 4,
+		ReporterEnabled:  &reporterOff,
+	})
+	if err != nil {
+		t.Fatalf("StartAISwarm Run 2: %v", err)
+	}
+	if sess2.TargetAPK != "/swapped/arm64-v8a.apk" || sess2.DeviceSerial != "emu-32" {
+		t.Fatalf("Run 2 override failed: apk=%q device=%q", sess2.TargetAPK, sess2.DeviceSerial)
+	}
+	if staticCalls.Load() != 1 || dynamicCalls.Load() != 2 {
+		t.Fatalf("expected staticCalls=1 dynamicCalls=2, got (%d, %d)", staticCalls.Load(), dynamicCalls.Load())
+	}
+	if len(sess2.PendingQuestions) != 0 {
+		t.Fatalf("expected PendingQuestions cleared, got %+v", sess2.PendingQuestions)
+	}
+	mu.Lock()
+	gotPrompt := lastDynamicPrompt
+	mu.Unlock()
+	if !strings.Contains(gotPrompt, "/swapped/arm64-v8a.apk") || !strings.Contains(gotPrompt, "emu-32") {
+		t.Fatalf("expected dynamic prompt to contain swapped APK & device, got:\n%s", gotPrompt)
+	}
+
+	// Verify hydrateSwarmRequest preserves swapped session materials on a subsequent resume even when omitted in req.
+	hydrated := app.hydrateSwarmRequest(ai.SwarmRunRequest{
+		CaseID: createdCase.ID,
+		Resume: true,
+	}, sess2)
+	if hydrated.TargetAPK != "/swapped/arm64-v8a.apk" || hydrated.DeviceSerial != "emu-32" {
+		t.Fatalf("hydrateSwarmRequest clobbered swapped session materials: apk=%q device=%q", hydrated.TargetAPK, hydrated.DeviceSerial)
+	}
+}

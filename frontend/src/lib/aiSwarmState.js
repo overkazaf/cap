@@ -131,6 +131,48 @@ export function clampReporterInterval(value, fallback = 45) {
 
 // ==================== Reactive Stores ====================
 
+const DRAWER_FULLSCREEN_STORAGE_KEY = 'cap.ui.aiDrawerFullscreen'
+
+function readStoredBool(key, fallback = false) {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return fallback
+    const raw = window.localStorage.getItem(key)
+    if (raw === 'true') return true
+    if (raw === 'false') return false
+    return fallback
+  } catch (_) {
+    return fallback
+  }
+}
+
+function createPersistentBoolStore(key, fallback = false) {
+  const store = writable(readStoredBool(key, fallback))
+  return {
+    subscribe: store.subscribe,
+    set(val) {
+      const next = Boolean(val)
+      store.set(next)
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          window.localStorage.setItem(key, next ? 'true' : 'false')
+        }
+      } catch (_) {}
+    },
+    update(fn) {
+      store.update((cur) => {
+        const next = Boolean(fn(cur))
+        try {
+          if (typeof window !== 'undefined' && window.localStorage) {
+            window.localStorage.setItem(key, next ? 'true' : 'false')
+          }
+        } catch (_) {}
+        return next
+      })
+    },
+  }
+}
+
+export const aiDrawerFullscreen = createPersistentBoolStore(DRAWER_FULLSCREEN_STORAGE_KEY, false)
 export const aiSwarmSession = writable(null)
 export const aiSwarmRunning = writable(false)
 export const aiSwarmLiveMessage = writable('')
@@ -658,6 +700,48 @@ export function normalizeProgressReport(raw, fallbackSeq = 1) {
   }
 }
 
+export function normalizeChatMessage(raw, fallbackIndex = 0) {
+  if (!raw || typeof raw !== 'object') return null
+  const content = String(raw.content || '').trim()
+  const updatedAPK = String(raw.updated_apk || '').trim()
+  const updatedDevice = String(raw.updated_device || '').trim()
+  if (!content && !updatedAPK && !updatedDevice) return null
+  const senderRaw = String(raw.sender || 'user').trim().toLowerCase()
+  const sender = senderRaw === 'agent' || senderRaw === 'system' ? senderRaw : 'user'
+  const roundVal = Number(raw.round)
+  return {
+    id:
+      String(raw.id || '').trim() ||
+      `chat-${sender}-${fallbackIndex}-${content.slice(0, 16)}`,
+    sender,
+    role: String(raw.role || '').trim(),
+    target_roles: Array.isArray(raw.target_roles)
+      ? raw.target_roles.map((r) => String(r || '').trim()).filter((r) => ROLE_META_MAP.has(r))
+      : [],
+    content,
+    updated_apk: updatedAPK,
+    updated_device: updatedDevice,
+    round: Number.isFinite(roundVal) && roundVal >= 1 ? Math.round(roundVal) : 1,
+    timestamp: typeof raw.timestamp === 'string' ? raw.timestamp : '',
+  }
+}
+
+export function normalizePendingQuestion(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const role = String(raw.role || '').trim()
+  const question = String(raw.question || '').trim()
+  if (!role || !question) return null
+  const kindRaw = String(raw.kind || 'blocker').trim().toLowerCase()
+  const kind = kindRaw === 'ask_user' || kindRaw === 'error' ? kindRaw : 'blocker'
+  return {
+    role,
+    title: typeof raw.title === 'string' ? raw.title.trim() : '',
+    question,
+    kind,
+    timestamp: typeof raw.timestamp === 'string' ? raw.timestamp : '',
+  }
+}
+
 export function normalizeSwarmSession(raw) {
   if (!raw || typeof raw !== 'object') return null
   const lanes = Array.isArray(raw.lanes)
@@ -671,6 +755,12 @@ export function normalizeSwarmSession(raw) {
   const milestones = normalizeMilestones(raw.milestones)
   const steeringHistory = Array.isArray(raw.steering_history)
     ? raw.steering_history.map((s, idx) => normalizeSteeringEntry(s, idx)).filter(Boolean)
+    : []
+  const conversation = Array.isArray(raw.conversation)
+    ? raw.conversation.map((m, idx) => normalizeChatMessage(m, idx)).filter(Boolean)
+    : []
+  const pendingQuestions = Array.isArray(raw.pending_questions)
+    ? raw.pending_questions.map((q) => normalizePendingQuestion(q)).filter(Boolean)
     : []
   const progressReports = Array.isArray(raw.progress_reports)
     ? raw.progress_reports
@@ -686,6 +776,8 @@ export function normalizeSwarmSession(raw) {
       blackboard.length > 0 ||
       synthesis ||
       steeringHistory.length > 0 ||
+      conversation.length > 0 ||
+      pendingQuestions.length > 0 ||
       progressReports.length > 0 ||
       workingMemory.summary ||
       workingMemory.confirmed_facts.length > 0 ||
@@ -755,6 +847,8 @@ export function normalizeSwarmSession(raw) {
     working_memory: workingMemory,
     milestones,
     steering_history: steeringHistory,
+    conversation,
+    pending_questions: pendingQuestions,
     reporter_enabled: raw.reporter_enabled === undefined ? true : Boolean(raw.reporter_enabled),
     reporter_interval_sec: clampReporterInterval(raw.reporter_interval_sec, 45),
     reporter_profile_id:
@@ -893,11 +987,23 @@ export async function startAISwarm(req = {}) {
     }
   }
 
+  const targetRoles = Array.isArray(req.target_roles)
+    ? req.target_roles.map((r) => String(r || '').trim()).filter((r) => ROLE_META_MAP.has(r))
+    : []
+
+  const explicitTargetAPK = String(req.target_apk || '').trim()
+  const resolvedTargetAPK = explicitTargetAPK
+    ? explicitTargetAPK
+    : req.resume
+      ? ''
+      : String(activeCase?.target_apk || '').trim()
+
   const payload = {
     case_id: caseId,
     case_name: String(req.case_name ?? activeCase?.name ?? '').trim(),
     goal: String(req.goal || '').trim(),
     follow_up: String(req.follow_up || '').trim(),
+    target_roles: targetRoles,
     execution_mode: req.execution_mode === 'concurrent' ? 'concurrent' : 'staged',
     max_concurrency: clampSwarmConcurrency(req.max_concurrency, 4),
     max_steps_per_agent: clampSwarmSteps(
@@ -915,9 +1021,9 @@ export async function startAISwarm(req = {}) {
     skill_ids: Array.isArray(req.skill_ids)
       ? req.skill_ids.map((id) => String(id || '').trim()).filter(Boolean)
       : [],
-    target_apk: String(req.target_apk ?? activeCase?.target_apk ?? '').trim(),
-    package_name: String(req.package_name ?? activeCase?.package_name ?? '').trim(),
-    target_so: String(req.target_so ?? activeCase?.target_so ?? '').trim(),
+    target_apk: resolvedTargetAPK,
+    package_name: String(req.package_name ?? (req.resume ? '' : activeCase?.package_name ?? '')).trim(),
+    target_so: String(req.target_so ?? (req.resume ? '' : activeCase?.target_so ?? '')).trim(),
     device_serial: String(req.device_serial || '').trim(),
     locale: String(req.locale || get(locale) || 'en').trim(),
     resume: Boolean(req.resume),
@@ -1013,6 +1119,30 @@ export async function triggerAISwarmReport(caseId = '') {
     })
   }
   return normalized
+}
+
+export async function pickAPKFile() {
+  const api = appApi()
+  if (!api?.PickAPKFile) {
+    throw new Error(translate('aiSwarm.toast.backendUnavailable'))
+  }
+  const selected = await api.PickAPKFile()
+  return String(selected || '').trim()
+}
+
+export async function listConnectedDevices() {
+  const api = appApi()
+  if (!api?.ListDevices) {
+    return []
+  }
+  const raw = await api.ListDevices()
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((d) => ({
+      serial: String(d?.serial || d?.Serial || '').trim(),
+      state: String(d?.state || d?.State || 'device').trim(),
+    }))
+    .filter((d) => Boolean(d.serial))
 }
 
 export async function clearAISwarmSession(caseId = '') {

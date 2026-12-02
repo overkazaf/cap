@@ -41,6 +41,8 @@
     cancelAISwarm,
     steerAISwarm,
     triggerAISwarmReport,
+    pickAPKFile,
+    listConnectedDevices,
     clearAISwarmSession,
     applySwarmEvent,
   } from '../lib/aiSwarmState.js'
@@ -49,6 +51,7 @@
   import EmptyState from './EmptyState.svelte'
 
   export let compact = false
+  export let fullscreen = false
   export let onOpenWriteup = null
 
   const THINKING_COLLAPSE_CHARS = 260
@@ -59,6 +62,20 @@
   let destroyed = false
   let unsubSwarmEvent = null
   let lastLoadedCaseId = '__init__'
+
+  // War-room fullscreen layout state
+  let warroomLayout = 'grid-2x2' // 'grid-2x2' | 'grid-4col' | 'focus'
+  let intelDockOpen = true
+
+  // Conversational unblock & mid-session material swap state
+  let replyTargetScope = 'all'
+  let overrideAPK = ''
+  let overrideDevice = ''
+  let pickingAPK = false
+  let devicePickerOpen = false
+  let loadingDevices = false
+  let availableDevices = []
+  let conversationOpen = false
 
   // Setup state
   let setupExpanded = true
@@ -138,6 +155,8 @@
   $: activeFilter = $aiSwarmActiveRoleFilter || 'all'
   $: visibleLanes =
     activeFilter === 'all' ? lanes : lanes.filter((lane) => lane.role === activeFilter)
+  $: renderedLanes =
+    fullscreen && warroomLayout !== 'focus' ? lanes : visibleLanes
 
   $: activeLaneCount = lanes.filter((lane) => lane.status === 'running').length
   $: laneByRole = new Map(lanes.map((lane) => [lane.role, lane]))
@@ -151,6 +170,23 @@
     !launching && !$aiSwarmRunning && enabledProfiles.length > 0 && selectedRoles.length > 0,
   )
   $: showStickyFollowUp = Boolean(!$aiSwarmRunning && session)
+
+  // Conversational thread, pending blockers & active materials
+  $: effectiveTargetAPK = String(
+    overrideAPK || session?.target_apk || currentCase?.target_apk || '',
+  ).trim()
+  $: effectiveTargetAPKName = baseNamePath(effectiveTargetAPK)
+  $: overrideAPKName = baseNamePath(overrideAPK)
+  $: effectiveDeviceSerial = String(overrideDevice || session?.device_serial || '').trim()
+  $: conversation = Array.isArray(session?.conversation) ? session.conversation : []
+  $: blockerItems = buildBlockerItems(session, lanes, $aiSwarmRunning)
+  $: showBlockerBanner = Boolean(!$aiSwarmRunning && blockerItems.length > 0)
+  $: hasReplyOrSwap = Boolean(
+    String(followUpInput || '').trim() || overrideAPK || overrideDevice,
+  )
+  $: showIntelColumn = Boolean(
+    !fullscreen || (intelDockOpen && (session || blackboard.length > 0)),
+  )
 
   // Infinite Session, Milestones, Working Memory & Steering reactives
   $: effectiveInfiniteMode = session ? Boolean(session.infinite_mode) : infiniteMode
@@ -182,7 +218,9 @@
   $: effectiveReporterEnabled = session ? Boolean(session.reporter_enabled) : reporterEnabled
   $: effectiveReporterInterval = Number(session?.reporter_interval_sec) || reporterIntervalSec || 45
   $: showBriefingSection = Boolean(
-    (session && effectiveReporterEnabled && $aiSwarmRunning) || progressReports.length > 0,
+    (session && effectiveReporterEnabled && $aiSwarmRunning) ||
+      progressReports.length > 0 ||
+      (fullscreen && session),
   )
   $: latestReport = progressReports.length > 0 ? progressReports[progressReports.length - 1] : null
   $: activeReport = selectedReportId
@@ -264,6 +302,11 @@
     lastReportCount = 0
     briefingUserToggled = false
     briefingExpanded = true
+    replyTargetScope = 'all'
+    overrideAPK = ''
+    overrideDevice = ''
+    devicePickerOpen = false
+    conversationOpen = false
     loadAISwarmSession(currentCaseId).then((loaded) => {
       if (destroyed) return
       if (!loaded) {
@@ -708,10 +751,181 @@
     if (lane.role in laneStepsExpanded) {
       return Boolean(laneStepsExpanded[lane.role])
     }
+    if (fullscreen && warroomLayout !== 'focus') {
+      return true
+    }
     return (
       lane.status === 'running' ||
       (Array.isArray(lane.steps) && lane.steps.length > 0 && lane.steps.length <= 4)
     )
+  }
+
+  function baseNamePath(rawPath) {
+    const clean = String(rawPath || '').trim()
+    if (!clean) return ''
+    const parts = clean.split(/[\\/]/).filter(Boolean)
+    return parts[parts.length - 1] || clean
+  }
+
+  function buildBlockerItems(sess, laneList, isRunning) {
+    if (!sess || isRunning) return []
+    const out = []
+    const seen = new Set()
+    const rawPending = Array.isArray(sess.pending_questions) ? sess.pending_questions : []
+    for (const q of rawPending) {
+      if (!q?.role || !q?.question) continue
+      seen.add(q.role)
+      out.push(q)
+    }
+    for (const ln of laneList || []) {
+      if (!ln?.role || seen.has(ln.role)) continue
+      const isPaused = ln.status === 'paused'
+      const isErr = ln.status === 'error'
+      const isUnproven = ln.verdict === 'unproven' && Boolean(ln.conclusion || ln.error)
+      if (isPaused || isErr || isUnproven) {
+        const text = String(isErr ? ln.error || ln.conclusion : ln.conclusion || ln.error || '').trim()
+        if (!text) continue
+        seen.add(ln.role)
+        out.push({
+          role: ln.role,
+          title: ln.title_en || ln.role,
+          question: text,
+          kind: isPaused ? 'ask_user' : isErr ? 'error' : 'blocker',
+          timestamp: ln.completed_at || '',
+        })
+      }
+    }
+    return out
+  }
+
+  function blockerKindLabel(kind) {
+    if (kind === 'ask_user') return $t('aiSwarm.conversation.blockerKindAskUser')
+    if (kind === 'error') return $t('aiSwarm.conversation.blockerKindError')
+    return $t('aiSwarm.conversation.blockerKindBlocker')
+  }
+
+  function blockerKindVariant(kind) {
+    if (kind === 'error') return 'danger'
+    return 'warning'
+  }
+
+  function resolveTargetRolesFromScope(scope) {
+    switch (scope) {
+      case 'dynamic_downstream':
+        return ['dynamic-debugger', 'algo-restorer', 'service-deployer']
+      case 'algo_downstream':
+        return ['algo-restorer', 'service-deployer']
+      case 'static-analyst':
+      case 'dynamic-debugger':
+      case 'algo-restorer':
+      case 'service-deployer':
+        return [scope]
+      default:
+        return []
+    }
+  }
+
+  function scopeDisplayLabel(scope) {
+    switch (scope) {
+      case 'dynamic_downstream':
+        return translate('aiSwarm.conversation.scopeDynamicDownstream')
+      case 'algo_downstream':
+        return translate('aiSwarm.conversation.scopeAlgoDownstream')
+      case 'static-analyst':
+        return translate('aiSwarm.conversation.scopeOnlyStatic')
+      case 'dynamic-debugger':
+        return translate('aiSwarm.conversation.scopeOnlyDynamic')
+      case 'algo-restorer':
+        return translate('aiSwarm.conversation.scopeOnlyAlgo')
+      case 'service-deployer':
+        return translate('aiSwarm.conversation.scopeOnlyDeploy')
+      default:
+        return translate('aiSwarm.conversation.scopeAll')
+    }
+  }
+
+  async function focusReplyForRole(roleId, includeDownstream = true) {
+    let nextScope = 'all'
+    if (roleId === 'dynamic-debugger') {
+      nextScope = includeDownstream ? 'dynamic_downstream' : 'dynamic-debugger'
+    } else if (roleId === 'algo-restorer') {
+      nextScope = includeDownstream ? 'algo_downstream' : 'algo-restorer'
+    } else if (roleId === 'static-analyst' || roleId === 'service-deployer') {
+      nextScope = roleId
+    }
+    replyTargetScope = nextScope
+    await tick()
+    if (followUpInputEl) {
+      followUpInputEl.focus()
+      followUpInputEl.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+    }
+    toast.info(
+      translate('aiSwarm.conversation.targetScopedHint', { scope: scopeDisplayLabel(nextScope) }),
+    )
+  }
+
+  async function handlePickAPK() {
+    if (pickingAPK || $aiSwarmRunning) return
+    pickingAPK = true
+    try {
+      const picked = await pickAPKFile()
+      if (destroyed) return
+      if (picked) {
+        overrideAPK = picked
+        toast.success(
+          translate('aiSwarm.conversation.apkPickedToast', { name: baseNamePath(picked) }),
+        )
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(
+          translate('aiSwarm.conversation.apkPickFailedToast', { error: err?.message || err }),
+        )
+      }
+    } finally {
+      if (!destroyed) pickingAPK = false
+    }
+  }
+
+  async function refreshAvailableDevices() {
+    if (loadingDevices) return
+    loadingDevices = true
+    try {
+      const list = await listConnectedDevices()
+      if (!destroyed) {
+        availableDevices = list
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(
+          translate('aiSwarm.conversation.devicesLoadFailedToast', { error: err?.message || err }),
+        )
+      }
+    } finally {
+      if (!destroyed) loadingDevices = false
+    }
+  }
+
+  async function handleToggleDevicePicker() {
+    if ($aiSwarmRunning) return
+    devicePickerOpen = !devicePickerOpen
+    if (devicePickerOpen) {
+      await refreshAvailableDevices()
+    }
+  }
+
+  function handleSelectDevice(serial) {
+    const clean = String(serial || '').trim()
+    if (!clean) return
+    overrideDevice = clean
+    devicePickerOpen = false
+    toast.success(translate('aiSwarm.conversation.deviceSwappedToast', { serial: clean }))
+  }
+
+  function chatSenderLabel(sender) {
+    if (sender === 'agent') return $t('aiSwarm.conversation.senderAgent')
+    if (sender === 'system') return $t('aiSwarm.conversation.senderSystem')
+    return $t('aiSwarm.conversation.senderUser')
   }
 
   function toggleLaneSteps(roleId) {
@@ -924,6 +1138,7 @@
 
     const effectiveGoal = String(goal || session?.goal || '').trim()
     const cleanFollowUp = String(followUpInput || '').trim()
+    const targetRoles = resolveTargetRolesFromScope(replyTargetScope)
     const effectiveRoles =
       selectedRoles.length > 0
         ? selectedRoles
@@ -933,12 +1148,14 @@
 
     resuming = true
     confirmClear = false
+    devicePickerOpen = false
     try {
       await startAISwarm({
         case_id: currentCaseId,
         case_name: currentCaseName,
         goal: effectiveGoal,
         follow_up: cleanFollowUp,
+        target_roles: targetRoles,
         execution_mode: executionMode,
         max_concurrency: maxConcurrency,
         max_steps_per_agent: maxStepsPerAgent,
@@ -951,15 +1168,17 @@
         reporter_interval_sec: reporterIntervalSec,
         reporter_profile_id: reporterProfileId,
         skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
-        target_apk: currentCase?.target_apk || session?.target_apk || '',
-        package_name: currentCase?.package_name || session?.package_name || '',
-        target_so: currentCase?.target_so || session?.target_so || '',
-        device_serial: session?.device_serial || '',
+        target_apk: overrideAPK || '',
+        package_name: '',
+        target_so: '',
+        device_serial: overrideDevice || '',
         locale: $locale,
         resume: true,
       })
       if (destroyed) return
       followUpInput = ''
+      overrideAPK = ''
+      overrideDevice = ''
       toast.success(translate('aiSwarm.toast.resumed'))
     } catch (err) {
       if (!destroyed) {
@@ -999,6 +1218,11 @@
       expandedOutputs = {}
       followUpInput = ''
       steerInput = ''
+      overrideAPK = ''
+      overrideDevice = ''
+      replyTargetScope = 'all'
+      devicePickerOpen = false
+      conversationOpen = false
       recentSteerFeedback = null
       workingMemoryOpen = false
       selectedReportId = ''
@@ -1173,9 +1397,182 @@
   })
 </script>
 
-<div class="swarm-panel" class:compact>
-  <!-- Top Bar: Slim Context & Config Strip in compact drawer mode, Full Header in standalone mode -->
-  {#if compact}
+<div class="swarm-panel" class:compact class:fullscreen>
+  <!-- Top Bar: Fullscreen War-Room Command Ribbon | Compact Context Strip | Standalone Header -->
+  {#if fullscreen}
+    <div class="warroom-ribbon">
+      <div class="warroom-ribbon-left">
+        <span
+          class="case-pill mono truncate"
+          title={currentCaseName || $t('aiSwarm.header.noCase')}
+        >
+          <Icon name="folder" size={11} />
+          <span class="truncate">{currentCaseName || $t('aiSwarm.header.noCase')}</span>
+        </span>
+
+        {#if effectiveTargetAPKName}
+          <span
+            class="material-chip mono truncate"
+            class:swapped={Boolean(overrideAPK)}
+            title={effectiveTargetAPK}
+          >
+            <Icon name="file-code" size={11} />
+            <span class="truncate">{effectiveTargetAPKName}</span>
+          </span>
+        {/if}
+
+        {#if effectiveDeviceSerial}
+          <span
+            class="material-chip mono truncate"
+            class:swapped={Boolean(overrideDevice)}
+            title={effectiveDeviceSerial}
+          >
+            <Icon name="smartphone" size={11} />
+            <span class="truncate">{effectiveDeviceSerial}</span>
+          </span>
+        {/if}
+
+        {#if session}
+          <span class="ribbon-sep" aria-hidden="true"></span>
+          <div class="milestone-chips ribbon-milestones" aria-label={$t('aiSwarm.milestones.ariaLabel')}>
+            {#each milestoneItems as item, mIdx (item.key)}
+              <span
+                class="milestone-chip s-{item.status}"
+                title={`${item.label} · ${$t(`aiSwarm.milestoneStatus.${item.status}`)}`}
+              >
+                {#if item.status === 'verified'}
+                  <Icon name="check" size={10} />
+                {:else if item.status === 'running'}
+                  <span class="pill-dot pulse"></span>
+                {:else if item.status === 'gap'}
+                  <Icon name="alert-triangle" size={10} />
+                {:else}
+                  <span class="pill-dot pending-dot"></span>
+                {/if}
+                <span>{item.label}</span>
+              </span>
+              {#if mIdx < milestoneItems.length - 1}
+                <span class="milestone-arrow" aria-hidden="true">
+                  <Icon name="chevron-right" size={10} />
+                </span>
+              {/if}
+            {/each}
+          </div>
+
+          <span class="tonal-pill v-neutral mono tabular-nums">
+            {$t('aiSwarm.milestones.roundBadge', { round: currentRound })}
+          </span>
+          {#if showMemoryButton}
+            <button
+              type="button"
+              class="memory-pill-btn"
+              class:active={workingMemoryOpen}
+              aria-expanded={workingMemoryOpen}
+              on:click={() => (workingMemoryOpen = !workingMemoryOpen)}
+            >
+              <Icon name="layers" size={11} />
+              <span>
+                {compactionCount > 0
+                  ? $t('aiSwarm.milestones.compactionBtn', { count: compactionCount })
+                  : $t('aiSwarm.milestones.memoryBtn')}
+              </span>
+              <Icon name={workingMemoryOpen ? 'chevron-up' : 'chevron-down'} size={10} />
+            </button>
+          {/if}
+        {:else if effectiveInfiniteMode}
+          <span class="tonal-pill v-accent infinite-strip-badge">
+            {$t('aiSwarm.setup.infiniteBadge')}
+          </span>
+        {/if}
+      </div>
+
+      <div class="warroom-ribbon-right">
+        <div
+          class="warroom-layout-switch"
+          role="group"
+          aria-label={$t('aiSwarm.warroom.layoutAria')}
+        >
+          <button
+            type="button"
+            class="layout-switch-btn"
+            class:active={warroomLayout === 'grid-2x2'}
+            on:click={() => (warroomLayout = 'grid-2x2')}
+          >
+            <Icon name="layers" size={11} />
+            <span>{$t('aiSwarm.warroom.layoutGrid2x2')}</span>
+          </button>
+          <button
+            type="button"
+            class="layout-switch-btn"
+            class:active={warroomLayout === 'grid-4col'}
+            on:click={() => (warroomLayout = 'grid-4col')}
+          >
+            <Icon name="columns" size={11} />
+            <span>{$t('aiSwarm.warroom.layoutGrid4Col')}</span>
+          </button>
+          <button
+            type="button"
+            class="layout-switch-btn"
+            class:active={warroomLayout === 'focus'}
+            on:click={() => (warroomLayout = 'focus')}
+          >
+            <Icon name="maximize" size={11} />
+            <span>{$t('aiSwarm.warroom.layoutFocus')}</span>
+          </button>
+        </div>
+
+        {#if session || blackboard.length > 0}
+          <button
+            type="button"
+            class="strip-btn intel-toggle-btn"
+            class:active={intelDockOpen}
+            title={$t('aiSwarm.warroom.intelRailTitle')}
+            on:click={() => (intelDockOpen = !intelDockOpen)}
+          >
+            <Icon name="panel-left" size={12} />
+            <span>{$t('aiSwarm.warroom.intelRailBtn')}</span>
+            {#if progressReports.length > 0 || blackboard.length > 0}
+              <span class="intel-count mono tabular-nums">
+                {progressReports.length + blackboard.length}
+              </span>
+            {/if}
+          </button>
+        {/if}
+
+        <button
+          type="button"
+          class="strip-btn"
+          class:active={setupExpanded}
+          on:click={() => (setupExpanded = !setupExpanded)}
+        >
+          <span>{setupExpanded ? $t('aiSwarm.setup.collapse') : $t('aiSwarm.setup.expand')}</span>
+          <Icon name={setupExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+        </button>
+
+        <button
+          type="button"
+          class="strip-icon-btn"
+          class:spinning={refreshing}
+          disabled={refreshing}
+          title={$t('aiSwarm.header.refresh')}
+          aria-label={$t('aiSwarm.header.refresh')}
+          on:click={handleRefresh}
+        >
+          <Icon name="refresh" size={12} />
+        </button>
+
+        <button
+          type="button"
+          class="strip-btn"
+          title={$t('aiSwarm.header.configureAI')}
+          on:click={openAISettings}
+        >
+          <Icon name="settings" size={12} />
+          <span>{$t('aiSwarm.header.aiShort')}</span>
+        </button>
+      </div>
+    </div>
+  {:else if compact}
     <div class="compact-context-strip">
       <div class="context-left">
         <span
@@ -1285,8 +1682,9 @@
   {/if}
 
   <!-- Slim 5-Stage Live Milestone Progress Strip + Expandable Working Memory Inspector -->
-  {#if session}
+  {#if session && (!fullscreen || workingMemoryOpen)}
     <div class="milestone-rail-wrap" class:compact-rail={compact}>
+      {#if !fullscreen}
       <div class="milestone-strip" aria-label={$t('aiSwarm.milestones.ariaLabel')}>
         <div class="milestone-chips">
           {#each milestoneItems as item, mIdx (item.key)}
@@ -1336,6 +1734,7 @@
           {/if}
         </div>
       </div>
+      {/if}
 
       {#if workingMemoryOpen}
         <div class="memory-inspector">
@@ -1833,6 +2232,60 @@
       </section>
     {/if}
 
+    <!-- Human-in-the-Loop Blocker / Pending Questions Banner (Works in BOTH Sidebar & Fullscreen) -->
+    {#if showBlockerBanner}
+      <section class="blocker-banner" aria-label={$t('aiSwarm.conversation.blockerBannerTitle')}>
+        <div class="blocker-banner-head">
+          <span class="blocker-banner-title">
+            <Icon name="alert-triangle" size={13} />
+            <span>{$t('aiSwarm.conversation.blockerBannerTitle')}</span>
+          </span>
+          <span class="tonal-pill v-warning mono tabular-nums">
+            {$t('aiSwarm.conversation.blockerCount', { count: blockerItems.length })}
+          </span>
+        </div>
+
+        <div class="blocker-items-list">
+          {#each blockerItems as item (`blocker-${item.role}`)}
+            {@const bMeta = getSwarmRoleMeta(item.role)}
+            <div class="blocker-item-row">
+              <div class="blocker-item-main">
+                <div class="blocker-item-meta">
+                  <span class="role-badge tone-{bMeta.tone}">
+                    <span class="mono">{bMeta.phaseLabel}</span>
+                    <Icon name={bMeta.icon} size={11} />
+                    <span>{roleShortLabel(item.role)}</span>
+                  </span>
+                  <span class="tonal-pill v-{blockerKindVariant(item.kind)}">
+                    {blockerKindLabel(item.kind)}
+                  </span>
+                </div>
+                <p class="blocker-item-question">{item.question}</p>
+              </div>
+              <button
+                type="button"
+                class="blocker-reply-btn"
+                on:click={() => focusReplyForRole(item.role, true)}
+              >
+                <Icon name="send" size={11} />
+                <span>{$t('aiSwarm.conversation.replyToSpecialistBtn')}</span>
+              </button>
+            </div>
+          {/each}
+        </div>
+      </section>
+    {/if}
+
+    <!-- Unified Workspace Split: vertical stack in sidebar mode, War-Room Multi-Agent Grid + Right Intel Dock in fullscreen -->
+    <div
+      class="workspace-split"
+      class:warroom-split={fullscreen}
+      class:intel-closed={fullscreen && !showIntelColumn}
+    >
+      <div
+        class="workspace-intel"
+        class:intel-hidden={fullscreen && !showIntelColumn}
+      >
     <!-- Live 3D Sidecar Progress Briefing Section -->
     {#if showBriefingSection}
       <section
@@ -2148,17 +2601,21 @@
         {/if}
       </section>
     {/if}
-
-    <!-- Section 3: Concurrent Agent Lanes & Structured Step Timeline -->
-    <section class="lanes-section">
-      <div class="lanes-header-bar">
-        <div class="section-bar-left">
-          <Icon name="layers" size={13} />
-          <span class="section-title">{$t('aiSwarm.lanes.sectionTitle')}</span>
-        </div>
       </div>
 
-      {#if lanes.length > 0}
+      <div class="workspace-primary">
+    <!-- Section 3: Concurrent Agent Lanes & Structured Step Timeline -->
+    <section class="lanes-section" class:warroom-lanes-section={fullscreen}>
+      {#if !fullscreen}
+        <div class="lanes-header-bar">
+          <div class="section-bar-left">
+            <Icon name="layers" size={13} />
+            <span class="section-title">{$t('aiSwarm.lanes.sectionTitle')}</span>
+          </div>
+        </div>
+      {/if}
+
+      {#if lanes.length > 0 && (!fullscreen || warroomLayout === 'focus')}
         <div class="lane-tabs" role="tablist" aria-label={$t('aiSwarm.lanes.sectionTitle')}>
           <button
             type="button"
@@ -2207,14 +2664,17 @@
       {:else}
         <div
           class="lanes-grid"
-          class:single-col={compact || activeFilter !== 'all' || visibleLanes.length === 1}
+          class:single-col={(!fullscreen && (compact || activeFilter !== 'all' || renderedLanes.length === 1)) || (fullscreen && warroomLayout === 'focus')}
+          class:warroom-2x2={fullscreen && warroomLayout === 'grid-2x2'}
+          class:warroom-4col={fullscreen && warroomLayout === 'grid-4col'}
+          class:warroom-focus={fullscreen && warroomLayout === 'focus'}
         >
-          {#each visibleLanes as lane (lane.role)}
+          {#each renderedLanes as lane (lane.role)}
             {@const meta = getSwarmRoleMeta(lane.role)}
             {@const liveStatus = laneLiveStatusInfo(lane, $aiSwarmLaneActivity)}
             {@const stepsOpen = isLaneStepsOpen(lane)}
             {@const laneStepSig = `${lane.role}:${lane.steps.length}:${liveStatus.text}:${lane.steps[lane.steps.length - 1]?.output?.length || 0}`}
-            <article class="surface-section lane-card">
+            <article class="surface-section lane-card" class:warroom-pane={fullscreen && warroomLayout !== 'focus'}>
               <!-- Lane Header -->
               <div class="lane-head">
                 <div class="lane-identity">
@@ -2245,18 +2705,32 @@
                   {/if}
                 </div>
 
-                <span
-                  class="lane-status-chip v-{liveStatus.variant}"
-                  class:mono={liveStatus.isTool}
-                  title={liveStatus.text}
-                >
-                  {#if liveStatus.pulse}
-                    <span class="mini-spinner" aria-hidden="true"></span>
-                  {:else}
-                    <span class="pill-dot"></span>
+                <div class="lane-head-right">
+                  {#if !$aiSwarmRunning && session}
+                    <button
+                      type="button"
+                      class="lane-reply-btn"
+                      title={$t('aiSwarm.warroom.replyLaneTitle', { role: roleTitle(lane) })}
+                      on:click={() => focusReplyForRole(lane.role, false)}
+                    >
+                      <Icon name="send" size={10} />
+                      <span>{$t('aiSwarm.warroom.replyLaneBtn')}</span>
+                    </button>
                   {/if}
-                  <span class="truncate">{liveStatus.chipText}</span>
-                </span>
+
+                  <span
+                    class="lane-status-chip v-{liveStatus.variant}"
+                    class:mono={liveStatus.isTool}
+                    title={liveStatus.text}
+                  >
+                    {#if liveStatus.pulse}
+                      <span class="mini-spinner" aria-hidden="true"></span>
+                    {:else}
+                      <span class="pill-dot"></span>
+                    {/if}
+                    <span class="truncate">{liveStatus.chipText}</span>
+                  </span>
+                </div>
               </div>
 
               <!-- Compact Inline Metrics Row -->
@@ -2280,6 +2754,8 @@
                       : '—'}
                 </span>
               </div>
+
+              <div class="lane-scroll-area">
 
               {#if lane.error}
                 <div class="lane-error-row">
@@ -2490,6 +2966,7 @@
                   <p class="conclusion-text">{lane.conclusion}</p>
                 </div>
               {/if}
+              </div>
             </article>
           {/each}
         </div>
@@ -2710,6 +3187,8 @@
         <span>{session.last_error}</span>
       </div>
     {/if}
+      </div>
+    </div>
   </div>
 
   <!-- Sleek Docked Footer Bar (Live Status + Mid-Flight Steering while running, Follow-up & Continue when idle) -->
@@ -2810,62 +3289,277 @@
       {/if}
     </footer>
   {:else if showStickyFollowUp}
-    <footer class="bottom-dock followup-dock" class:edge-dock={compact}>
-      <input
-        type="text"
-        class="cap-input followup-input"
-        placeholder={$t('aiSwarm.dock.followUpPlaceholder')}
-        disabled={resuming}
-        bind:this={followUpInputEl}
-        bind:value={followUpInput}
-        on:keydown={handleFollowUpKeydown}
-      />
+    <footer class="bottom-dock followup-dock convo-dock" class:edge-dock={compact}>
+      <!-- Collapsible Human-Agent Conversation History Strip -->
+      {#if conversationOpen && conversation.length > 0}
+        <div class="convo-history-drawer">
+          <div class="convo-history-head">
+            <span class="convo-history-title">
+              <Icon name="list" size={12} />
+              <span>{$t('aiSwarm.conversation.historyTitle')}</span>
+              <span class="count-pill mono tabular-nums">{conversation.length}</span>
+            </span>
+            <button
+              type="button"
+              class="strip-icon-btn"
+              title={$t('aiSwarm.memory.close')}
+              aria-label={$t('aiSwarm.memory.close')}
+              on:click={() => (conversationOpen = false)}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          </div>
+          <div class="convo-history-list" use:autoScrollLatest={conversation.length}>
+            {#each conversation as msg (msg.id)}
+              <div class="convo-msg sender-{msg.sender}">
+                <div class="convo-msg-meta">
+                  <span class="tonal-pill v-{msg.sender === 'user' ? 'accent' : msg.sender === 'agent' ? 'warning' : 'neutral'}">
+                    {chatSenderLabel(msg.sender)}
+                  </span>
+                  {#if msg.role}
+                    <span class="bb-role-tag">{roleShortLabel(msg.role)}</span>
+                  {/if}
+                  {#if Array.isArray(msg.target_roles) && msg.target_roles.length > 0}
+                    <span class="convo-targets mono">
+                      → {msg.target_roles.map((r) => roleShortLabel(r)).join(', ')}
+                    </span>
+                  {/if}
+                  {#if msg.updated_apk}
+                    <span class="material-chip swapped mono" title={msg.updated_apk}>
+                      <Icon name="file-code" size={10} />
+                      <span>{baseNamePath(msg.updated_apk)}</span>
+                    </span>
+                  {/if}
+                  {#if msg.updated_device}
+                    <span class="material-chip swapped mono" title={msg.updated_device}>
+                      <Icon name="smartphone" size={10} />
+                      <span>{msg.updated_device}</span>
+                    </span>
+                  {/if}
+                  {#if msg.timestamp}
+                    <span class="convo-time mono tabular-nums">{formatTime(msg.timestamp)}</span>
+                  {/if}
+                </div>
+                <p class="convo-msg-body">{msg.content}</p>
+              </div>
+            {/each}
+          </div>
+        </div>
+      {/if}
 
-      <div class="followup-actions">
-        <Button
-          variant="primary"
-          size="sm"
-          icon="play"
-          loading={resuming}
-          disabled={enabledProfiles.length === 0}
-          on:click={handleContinueSwarm}
-        >
-          {resuming
-            ? $t('aiSwarm.dock.continuing')
-            : compact
-              ? $t('aiSwarm.dock.continueShort')
-              : $t('aiSwarm.dock.continueBtn')}
-        </Button>
+      <!-- Conversational Scope + Material Swap + Thread Controls Row -->
+      <div class="convo-tools-row">
+        <div class="convo-tools-left">
+          <select
+            class="cap-input reply-scope-select"
+            aria-label={$t('aiSwarm.conversation.scopeAria')}
+            disabled={resuming}
+            bind:value={replyTargetScope}
+          >
+            <option value="all">{$t('aiSwarm.conversation.scopeAll')}</option>
+            <option value="dynamic_downstream">{$t('aiSwarm.conversation.scopeDynamicDownstream')}</option>
+            <option value="algo_downstream">{$t('aiSwarm.conversation.scopeAlgoDownstream')}</option>
+            <option value="static-analyst">{$t('aiSwarm.conversation.scopeOnlyStatic')}</option>
+            <option value="dynamic-debugger">{$t('aiSwarm.conversation.scopeOnlyDynamic')}</option>
+            <option value="algo-restorer">{$t('aiSwarm.conversation.scopeOnlyAlgo')}</option>
+            <option value="service-deployer">{$t('aiSwarm.conversation.scopeOnlyDeploy')}</option>
+          </select>
 
-        {#if confirmClear}
-          <Button
-            variant="danger"
-            size="sm"
-            icon="trash"
-            loading={clearing}
-            on:click={handleConfirmClear}
+          <!-- Swap APK Button & Active Chip -->
+          <button
+            type="button"
+            class="swap-pill-btn"
+            class:active={Boolean(overrideAPK)}
+            disabled={resuming || pickingAPK}
+            title={$t('aiSwarm.conversation.swapApkTitle')}
+            on:click={handlePickAPK}
           >
-            {$t('aiSwarm.dock.confirmClearBtn')}
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={clearing}
-            on:click={() => (confirmClear = false)}
+            {#if pickingAPK}
+              <span class="mini-spinner" aria-hidden="true"></span>
+            {:else}
+              <Icon name="file-code" size={11} />
+            {/if}
+            <span>{$t('aiSwarm.conversation.swapApkBtn')}</span>
+          </button>
+
+          {#if overrideAPK}
+            <span class="override-chip mono" title={overrideAPK}>
+              <span class="truncate">{overrideAPKName}</span>
+              <button
+                type="button"
+                class="override-chip-clear"
+                aria-label={$t('aiSwarm.conversation.removeOverrideAria')}
+                on:click={() => (overrideAPK = '')}
+              >
+                <Icon name="x" size={10} />
+              </button>
+            </span>
+          {/if}
+
+          <!-- Switch Device Button + Popover & Active Chip -->
+          <div class="device-picker-wrap">
+            <button
+              type="button"
+              class="swap-pill-btn"
+              class:active={Boolean(overrideDevice) || devicePickerOpen}
+              disabled={resuming}
+              title={$t('aiSwarm.conversation.swapDeviceTitle')}
+              on:click={handleToggleDevicePicker}
+            >
+              <Icon name="smartphone" size={11} />
+              <span>{$t('aiSwarm.conversation.swapDeviceBtn')}</span>
+              <Icon name={devicePickerOpen ? 'chevron-up' : 'chevron-down'} size={10} />
+            </button>
+
+            {#if devicePickerOpen}
+              <div class="device-picker-popover">
+                <div class="device-popover-head">
+                  <span class="device-popover-title">{$t('aiSwarm.conversation.swapDeviceBtn')}</span>
+                  <button
+                    type="button"
+                    class="link-btn"
+                    disabled={loadingDevices}
+                    on:click={refreshAvailableDevices}
+                  >
+                    {$t('aiSwarm.conversation.devicesRefresh')}
+                  </button>
+                </div>
+                {#if loadingDevices}
+                  <div class="device-popover-state">
+                    <span class="mini-spinner" aria-hidden="true"></span>
+                    <span>{$t('aiSwarm.conversation.devicesLoading')}</span>
+                  </div>
+                {:else if availableDevices.length === 0}
+                  <p class="device-popover-empty">{$t('aiSwarm.conversation.devicesEmpty')}</p>
+                {:else}
+                  <div class="device-popover-list">
+                    {#each availableDevices as dev (dev.serial)}
+                      <button
+                        type="button"
+                        class="device-option-btn mono"
+                        class:selected={overrideDevice === dev.serial}
+                        on:click={() => handleSelectDevice(dev.serial)}
+                      >
+                        <Icon name="smartphone" size={11} />
+                        <span class="truncate">{dev.serial}</span>
+                        <span class="tonal-pill v-{dev.state === 'device' ? 'success' : 'warning'}">
+                          {dev.state}
+                        </span>
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </div>
+
+          {#if overrideDevice}
+            <span class="override-chip mono" title={overrideDevice}>
+              <span class="truncate">{overrideDevice}</span>
+              <button
+                type="button"
+                class="override-chip-clear"
+                aria-label={$t('aiSwarm.conversation.removeOverrideAria')}
+                on:click={() => (overrideDevice = '')}
+              >
+                <Icon name="x" size={10} />
+              </button>
+            </span>
+          {/if}
+        </div>
+
+        <div class="convo-tools-right">
+          {#if conversation.length > 0}
+            <button
+              type="button"
+              class="swap-pill-btn"
+              class:active={conversationOpen}
+              aria-expanded={conversationOpen}
+              on:click={() => (conversationOpen = !conversationOpen)}
+            >
+              <Icon name="list" size={11} />
+              <span>{$t('aiSwarm.conversation.historyBtn', { count: conversation.length })}</span>
+            </button>
+          {/if}
+
+          <button
+            type="button"
+            class="swap-pill-btn"
+            title={$t('aiSwarm.synthesis.openWriteup')}
+            on:click={handleOpenWriteup}
           >
-            {$t('aiSwarm.dock.cancelClearBtn')}
-          </Button>
-        {:else}
+            <Icon name="file-text" size={11} />
+            <span>{$t('aiSwarm.conversation.openReportShort')}</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- Reply Input & Primary Continue / Clear CTA Row -->
+      <div class="convo-input-row">
+        <input
+          type="text"
+          class="cap-input followup-input"
+          placeholder={showBlockerBanner
+            ? $t('aiSwarm.conversation.replyPlaceholder')
+            : $t('aiSwarm.dock.followUpPlaceholder')}
+          disabled={resuming}
+          bind:this={followUpInputEl}
+          bind:value={followUpInput}
+          on:keydown={handleFollowUpKeydown}
+        />
+
+        <div class="followup-actions">
           <Button
-            variant="ghost"
+            variant="primary"
             size="sm"
-            icon="trash"
-            title={$t('aiSwarm.dock.clearBtn')}
-            on:click={() => (confirmClear = true)}
+            icon={hasReplyOrSwap ? 'send' : 'play'}
+            loading={resuming}
+            disabled={enabledProfiles.length === 0}
+            on:click={handleContinueSwarm}
           >
-            {#if !compact}{$t('aiSwarm.dock.clearBtn')}{:else}{$t('aiSwarm.dock.clearShort')}{/if}
+            {#if resuming}
+              {$t('aiSwarm.dock.continuing')}
+            {:else if hasReplyOrSwap}
+              {compact && !fullscreen
+                ? $t('aiSwarm.conversation.replyAndContinueShort')
+                : $t('aiSwarm.conversation.replyAndContinueBtn')}
+            {:else}
+              {compact && !fullscreen
+                ? $t('aiSwarm.dock.continueShort')
+                : $t('aiSwarm.dock.continueBtn')}
+            {/if}
           </Button>
-        {/if}
+
+          {#if confirmClear}
+            <Button
+              variant="danger"
+              size="sm"
+              icon="trash"
+              loading={clearing}
+              on:click={handleConfirmClear}
+            >
+              {$t('aiSwarm.dock.confirmClearBtn')}
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={clearing}
+              on:click={() => (confirmClear = false)}
+            >
+              {$t('aiSwarm.dock.cancelClearBtn')}
+            </Button>
+          {:else}
+            <Button
+              variant="ghost"
+              size="sm"
+              icon="trash"
+              title={$t('aiSwarm.dock.clearBtn')}
+              on:click={() => (confirmClear = true)}
+            >
+              {#if !compact || fullscreen}{$t('aiSwarm.dock.clearBtn')}{:else}{$t('aiSwarm.dock.clearShort')}{/if}
+            </Button>
+          {/if}
+        </div>
       </div>
     </footer>
   {/if}
@@ -5551,5 +6245,644 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+  }
+
+  /* ==================== Fullscreen War-Room Command Ribbon ==================== */
+  .swarm-panel.fullscreen {
+    height: 100%;
+    min-height: 0;
+    gap: 0;
+    overflow: hidden;
+    background: var(--bg-app);
+  }
+
+  .warroom-ribbon {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    min-height: 40px;
+    padding: 6px 14px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  .warroom-ribbon-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+  }
+
+  .warroom-ribbon-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  .ribbon-sep {
+    width: 1px;
+    height: 14px;
+    background: var(--border-default);
+    flex-shrink: 0;
+  }
+
+  .ribbon-milestones {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-wrap: wrap;
+  }
+
+  .material-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 180px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+  }
+
+  .material-chip.swapped {
+    background: color-mix(in srgb, var(--status-success) 10%, var(--bg-elevated));
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .warroom-layout-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .layout-switch-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: calc(var(--radius-sm) - 2px);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .layout-switch-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .layout-switch-btn.active {
+    background: var(--bg-elevated);
+    border-color: var(--border-subtle);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .intel-toggle-btn.active {
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--accent) 30%, var(--border-subtle));
+    color: var(--accent);
+  }
+
+  .intel-count {
+    font-size: var(--text-2xs);
+    padding: 0 4px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  }
+
+  /* ==================== Fullscreen Multi-Agent War-Room Stage ==================== */
+  .workspace-split {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .workspace-intel,
+  .workspace-primary {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .swarm-panel.fullscreen .swarm-body {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px 14px;
+  }
+
+  .workspace-split.warroom-split {
+    flex-direction: row;
+    align-items: stretch;
+    gap: 12px;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .workspace-split.warroom-split .workspace-primary {
+    order: 1;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .workspace-split.warroom-split .workspace-intel {
+    order: 2;
+    width: 360px;
+    min-width: 340px;
+    max-width: 380px;
+    flex-shrink: 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+    gap: 10px;
+  }
+
+  .workspace-intel.intel-hidden {
+    display: none;
+  }
+
+  .warroom-lanes-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .lanes-grid.warroom-2x2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    align-items: stretch;
+  }
+
+  .lanes-grid.warroom-4col {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    align-items: stretch;
+    flex: 1;
+    min-height: 0;
+  }
+
+  @media (max-width: 1280px) {
+    .lanes-grid.warroom-4col {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .workspace-split.warroom-split .workspace-intel {
+      width: 320px;
+      min-width: 300px;
+    }
+  }
+
+  .lanes-grid.warroom-focus {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .lane-card.warroom-pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .lanes-grid.warroom-2x2 .lane-card.warroom-pane {
+    height: clamp(320px, 41vh, 520px);
+  }
+
+  .lanes-grid.warroom-4col .lane-card.warroom-pane {
+    height: clamp(440px, calc(100vh - 260px), 760px);
+  }
+
+  .lane-scroll-area {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+  }
+
+  .lane-card.warroom-pane .lane-scroll-area {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .lane-card.warroom-pane .steps-timeline-scroll {
+    max-height: none;
+    overflow-y: visible;
+  }
+
+  .lane-head-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .lane-reply-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .lane-reply-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-default);
+  }
+
+  /* ==================== Human-in-the-Loop Blocker Strip ==================== */
+  .blocker-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--status-warning) 7%, var(--bg-surface));
+    border: 1px solid color-mix(in srgb, var(--status-warning) 26%, var(--border-subtle));
+    flex-shrink: 0;
+  }
+
+  .blocker-banner-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .blocker-banner-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--status-warning);
+  }
+
+  .blocker-items-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .blocker-item-row {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--bg-elevated) 84%, transparent);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .blocker-item-main {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .blocker-item-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .blocker-item-question {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: var(--leading-normal);
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .blocker-reply-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid color-mix(in srgb, var(--status-warning) 34%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-warning) 12%, var(--bg-surface));
+    color: var(--status-warning);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .blocker-reply-btn:hover {
+    background: color-mix(in srgb, var(--status-warning) 20%, var(--bg-surface));
+    border-color: color-mix(in srgb, var(--status-warning) 48%, transparent);
+  }
+
+  /* ==================== Conversational Reply-to-Continue Command Bar ==================== */
+  .bottom-dock.convo-dock {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 7px;
+    position: relative;
+  }
+
+  .convo-history-drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    max-height: 210px;
+  }
+
+  .convo-history-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .convo-history-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .convo-history-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow-y: auto;
+    min-height: 0;
+  }
+
+  .convo-msg {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 8px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 3%, var(--bg-surface));
+    border: 1px solid var(--border-subtle);
+  }
+
+  .convo-msg.sender-user {
+    background: color-mix(in srgb, var(--accent) 6%, var(--bg-surface));
+    border-color: color-mix(in srgb, var(--accent) 18%, var(--border-subtle));
+  }
+
+  .convo-msg-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .convo-targets {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+  }
+
+  .convo-time {
+    margin-left: auto;
+    font-size: var(--text-2xs);
+    color: var(--text-faint);
+  }
+
+  .convo-msg-body {
+    margin: 0;
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .convo-tools-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .convo-tools-left,
+  .convo-tools-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .reply-scope-select {
+    height: 26px;
+    max-width: 230px;
+    padding: 0 8px;
+    font-size: var(--text-xs);
+    border-color: var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+  }
+
+  .swap-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .swap-pill-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-default);
+  }
+
+  .swap-pill-btn.active {
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--accent) 30%, var(--border-subtle));
+    color: var(--accent);
+  }
+
+  .swap-pill-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .override-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 170px;
+    height: 24px;
+    padding: 0 4px 0 7px;
+    border-radius: var(--radius-xs);
+    background: var(--status-success-bg);
+    border: 1px solid var(--status-success-border);
+    color: var(--status-success);
+    font-size: var(--text-xs);
+  }
+
+  .override-chip-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+  }
+
+  .override-chip-clear:hover {
+    background: color-mix(in srgb, var(--status-success) 20%, transparent);
+  }
+
+  .device-picker-wrap {
+    position: relative;
+  }
+
+  .device-picker-popover {
+    position: absolute;
+    bottom: calc(100% + 6px);
+    left: 0;
+    z-index: var(--z-dropdown);
+    width: 260px;
+    padding: 8px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .device-popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .device-popover-title {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .device-popover-state,
+  .device-popover-empty {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 2px 0;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .device-popover-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 160px;
+    overflow-y: auto;
+  }
+
+  .device-option-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+    padding: 5px 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .device-option-btn:hover,
+  .device-option-btn.selected {
+    background: var(--bg-hover);
+    border-color: var(--accent-border);
+  }
+
+  .convo-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
   }
 </style>

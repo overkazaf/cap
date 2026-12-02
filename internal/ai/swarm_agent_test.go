@@ -1688,3 +1688,197 @@ func TestSwarmHTTPProbeMilestoneRequiresAssertions(t *testing.T) {
 		}
 	})
 }
+
+func TestSwarmConversationalReplySelectiveResumeAndMaterialSwap(t *testing.T) {
+	var staticCalls atomic.Int32
+	var dynamicCalls atomic.Int32
+	var mu sync.Mutex
+	var dynamicResumePrompt string
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sysPrompt, userPrompt, err := decodeOpenAIRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		role := detectSwarmPromptRole(sysPrompt)
+		switch role {
+		case "synthesis":
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"executive_summary":  "Static + Dynamic converged after arm64 APK swap.",
+				"phase_progress":     map[string]string{"static": "confirmed", "dynamic": "confirmed"},
+				"verified_endpoints": []string{"POST https://api.example.test/v2/auth"},
+				"recovered_algo":     "HMAC-SHA256",
+				"deployment_ready":   false,
+				"remaining_gaps":     []string{},
+				"recommended_next":   []string{},
+				"overall_verdict":    "confirmed",
+			}), "", 40, 20)
+			return
+
+		case SwarmRoleStatic:
+			staticCalls.Add(1)
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Mapped JNI entrypoints cleanly from APK",
+				"plan":         "Complete static analysis",
+				"action":       "finish",
+				"summary":      "Static findings confirmed: nativeSign at libsign.so!0x2040.",
+				"key_findings": []string{"JNI nativeSign at libsign.so!0x2040"},
+				"verdict":      "confirmed",
+				"confidence":   0.95,
+				"blackboard": []map[string]any{
+					{
+						"kind":     "symbol",
+						"title":    "nativeSign",
+						"value":    "libsign.so!0x2040",
+						"evidence": "static elf",
+					},
+				},
+			}), "", 50, 25)
+			return
+
+		case SwarmRoleDynamic:
+			callNum := dynamicCalls.Add(1)
+			if callNum == 1 {
+				// Run 1: hit 32-bit APK vs 64-bit Pixel 7 Pro blocker -> ask_user
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought":    "INSTALL_FAILED_NO_MATCHING_ABIS on 64-bit Pixel 7 Pro",
+					"plan":       "Ask operator for 64-bit APK or 32-bit device",
+					"action":     "ask_user",
+					"summary":    "Blocked: 32-bit APK cannot install on 64-bit Pixel 7 Pro. Provide a 64-bit arm64 APK path or a 32-bit device serial.",
+					"verdict":    "unproven",
+					"confidence": 0.2,
+				}), "", 45, 25)
+				return
+			}
+			// Run 2: record prompt and succeed after APK + device swap!
+			mu.Lock()
+			dynamicResumePrompt = userPrompt
+			mu.Unlock()
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Installed new arm64 APK on emu-32 and hooked nativeSign",
+				"plan":         "Finish dynamic capture",
+				"action":       "finish",
+				"summary":      "Dynamic capture confirmed on /new/arm64.apk via emu-32.",
+				"key_findings": []string{"Captured live token & signature vector on emu-32"},
+				"verdict":      "confirmed",
+				"confidence":   0.94,
+			}), "", 55, 30)
+			return
+		}
+		writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+			"thought": "done", "plan": "done", "action": "finish", "summary": "ok", "verdict": "confirmed",
+		}), "", 10, 10)
+	})
+
+	runner, store, _, baseURL, _ := setupSwarmTestEnv(t, handler)
+	addSwarmTestProfile(t, store, "p-convo", "ConvoModel", baseURL, "gpt-4.1", "sk-convo-secret-999", true)
+
+	provider := func(role string) ([]AgentToolSpec, AgentToolHandler) {
+		return []AgentToolSpec{{Name: "apk_inspect", Description: "Inspect APK"}}, func(ctx context.Context, call AgentToolCall) (string, error) {
+			return `{"ok":true}`, nil
+		}
+	}
+
+	// Run 1: static finishes confirmed, dynamic pauses with ask_user hardware blocker.
+	sess1, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:           "case-convo-swap",
+		Goal:             "Analyze APK and hook runtime signing",
+		ExecutionMode:    SwarmExecConcurrent,
+		Roles:            []string{SwarmRoleStatic, SwarmRoleDynamic},
+		TargetAPK:        "/old/arm32.apk",
+		DeviceSerial:     "pixel7pro-64",
+		MaxStepsPerAgent: 4,
+	}, provider, nil)
+	if err != nil {
+		t.Fatalf("Run 1 failed: %v", err)
+	}
+	if sess1.Status != SwarmStatusPaused {
+		t.Fatalf("Run 1 status = %q, want paused", sess1.Status)
+	}
+	if len(sess1.PendingQuestions) != 1 {
+		t.Fatalf("Run 1 PendingQuestions len = %d, want 1: %+v", len(sess1.PendingQuestions), sess1.PendingQuestions)
+	}
+	pq := sess1.PendingQuestions[0]
+	if pq.Role != SwarmRoleDynamic || pq.Kind != "ask_user" || !strings.Contains(pq.Question, "32-bit APK") {
+		t.Fatalf("unexpected PendingQuestion: %+v", pq)
+	}
+	if len(sess1.Conversation) != 1 || sess1.Conversation[0].Sender != "agent" || sess1.Conversation[0].Role != SwarmRoleDynamic {
+		t.Fatalf("expected 1 agent conversation message on blocker, got %+v", sess1.Conversation)
+	}
+	if staticCalls.Load() != 1 || dynamicCalls.Load() != 1 {
+		t.Fatalf("Run 1 calls = (static=%d, dynamic=%d), want (1, 1)", staticCalls.Load(), dynamicCalls.Load())
+	}
+
+	// Capture static lane snapshot before selective resume to verify 100% preservation.
+	var staticBefore SwarmAgentLane
+	for _, ln := range sess1.Lanes {
+		if ln.Role == SwarmRoleStatic {
+			staticBefore = ln.Clone()
+		}
+	}
+
+	// Run 2: Resume ONLY dynamic-debugger with reply + swapped APK + swapped device!
+	sess2, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:           "case-convo-swap",
+		Resume:           true,
+		TargetRoles:      []string{SwarmRoleDynamic},
+		FollowUp:         "Swapped to arm64 APK and switched to emu-32; please reinstall and hook.",
+		TargetAPK:        "/new/arm64.apk",
+		DeviceSerial:     "emu-32",
+		MaxStepsPerAgent: 4,
+	}, provider, nil)
+	if err != nil {
+		t.Fatalf("Run 2 (selective resume + swap) failed: %v", err)
+	}
+	if sess2.Status != SwarmStatusCompleted {
+		t.Fatalf("Run 2 status = %q, want completed", sess2.Status)
+	}
+	if sess2.TargetAPK != "/new/arm64.apk" || sess2.DeviceSerial != "emu-32" {
+		t.Fatalf("Run 2 materials not updated: apk=%q device=%q", sess2.TargetAPK, sess2.DeviceSerial)
+	}
+	if staticCalls.Load() != 1 {
+		t.Fatalf("static-analyst must NOT re-run when TargetRoles=[dynamic-debugger]; got staticCalls=%d", staticCalls.Load())
+	}
+	if dynamicCalls.Load() != 2 {
+		t.Fatalf("expected dynamic-debugger to run once more; got dynamicCalls=%d", dynamicCalls.Load())
+	}
+	// Verify static lane was preserved untouched.
+	var staticAfter SwarmAgentLane
+	for _, ln := range sess2.Lanes {
+		if ln.Role == SwarmRoleStatic {
+			staticAfter = ln
+		}
+	}
+	if staticAfter.Status != SwarmLaneStatusCompleted || staticAfter.Conclusion != staticBefore.Conclusion || len(staticAfter.Steps) != len(staticBefore.Steps) {
+		t.Fatalf("static-analyst lane was mutated during selective dynamic resume: before=%+v after=%+v", staticBefore, staticAfter)
+	}
+	// Pending question for dynamic-debugger must now be cleared.
+	if len(sess2.PendingQuestions) != 0 {
+		t.Fatalf("expected resolved PendingQuestions to be empty, got %+v", sess2.PendingQuestions)
+	}
+	// Conversation must contain both agent blocker and user reply with updated APK/device.
+	if len(sess2.Conversation) < 2 {
+		t.Fatalf("expected >= 2 Conversation messages, got %+v", sess2.Conversation)
+	}
+	userMsg := sess2.Conversation[len(sess2.Conversation)-1]
+	if userMsg.Sender != "user" || userMsg.UpdatedAPK != "/new/arm64.apk" || userMsg.UpdatedDevice != "emu-32" || len(userMsg.TargetRoles) != 1 || userMsg.TargetRoles[0] != SwarmRoleDynamic {
+		t.Fatalf("unexpected user Conversation message: %+v", userMsg)
+	}
+
+	// Verify woken dynamic lane's prompt received the user reply + swapped APK + swapped device.
+	mu.Lock()
+	gotPrompt := dynamicResumePrompt
+	mu.Unlock()
+	for _, want := range []string{
+		"Target APK: /new/arm64.apk",
+		"Device Serial: emu-32",
+		"Updated Target Materials",
+		"Swapped to arm64 APK and switched to emu-32",
+		"Recent Human-Agent Conversation",
+	} {
+		if !strings.Contains(gotPrompt, want) {
+			t.Errorf("resumed dynamic prompt missing %q\n--- PROMPT ---\n%s", want, gotPrompt)
+		}
+	}
+}

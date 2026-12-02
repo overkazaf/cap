@@ -204,6 +204,30 @@ func (s *SwarmSynthesis) Clone() *SwarmSynthesis {
 	return &cp
 }
 
+// SwarmChatMessage records one human-in-the-loop conversational turn or specialist
+// question/blocker persisted on a SwarmSession across resume cycles.
+type SwarmChatMessage struct {
+	ID            string   `json:"id"`
+	Sender        string   `json:"sender"` // "user" | "agent" | "system"
+	Role          string   `json:"role,omitempty"`
+	TargetRoles   []string `json:"target_roles,omitempty"`
+	Content       string   `json:"content"`
+	UpdatedAPK    string   `json:"updated_apk,omitempty"`
+	UpdatedDevice string   `json:"updated_device,omitempty"`
+	Round         int      `json:"round,omitempty"`
+	Timestamp     string   `json:"timestamp"`
+}
+
+// SwarmPendingQuestion records an active specialist blocker or ask_user prompt
+// awaiting operator reply / material swap before selective resume.
+type SwarmPendingQuestion struct {
+	Role      string `json:"role"`
+	Title     string `json:"title,omitempty"`
+	Question  string `json:"question"`
+	Kind      string `json:"kind"` // "ask_user" | "blocker" | "error"
+	Timestamp string `json:"timestamp"`
+}
+
 // SwarmSession holds the full persisted state of a case-scoped 4-phase RE swarm.
 type SwarmSession struct {
 	ID                    string                 `json:"id"`
@@ -220,6 +244,8 @@ type SwarmSession struct {
 	WorkingMemory         *WorkingMemory         `json:"working_memory,omitempty"`
 	Milestones            map[string]string      `json:"milestones,omitempty"`
 	SteeringHistory       []SwarmSteeringNote    `json:"steering_history,omitempty"`
+	Conversation          []SwarmChatMessage     `json:"conversation,omitempty"`
+	PendingQuestions      []SwarmPendingQuestion `json:"pending_questions,omitempty"`
 	TargetAPK             string                 `json:"target_apk,omitempty"`
 	PackageName           string                 `json:"package_name,omitempty"`
 	TargetSO              string                 `json:"target_so,omitempty"`
@@ -255,6 +281,8 @@ func (s *SwarmSession) Clone() *SwarmSession {
 	cp.WorkingMemory = s.WorkingMemory.Clone()
 	cp.Milestones = cloneMilestones(s.Milestones)
 	cp.SteeringHistory = cloneSteeringNotes(s.SteeringHistory)
+	cp.Conversation = cloneSwarmConversation(s.Conversation)
+	cp.PendingQuestions = cloneSwarmPendingQuestions(s.PendingQuestions)
 	cp.Lanes = make([]SwarmAgentLane, len(s.Lanes))
 	for i, lane := range s.Lanes {
 		cp.Lanes[i] = lane.Clone()
@@ -268,29 +296,30 @@ func (s *SwarmSession) Clone() *SwarmSession {
 
 // SwarmRunRequest specifies parameters for launching, resuming, or sending a follow-up to a RE swarm.
 type SwarmRunRequest struct {
-	CaseID             string            `json:"case_id"`
-	CaseName           string            `json:"case_name,omitempty"`
-	Goal               string            `json:"goal"`
-	FollowUp           string            `json:"follow_up,omitempty"`
-	ExecutionMode      string            `json:"execution_mode,omitempty"`      // "staged" (default) | "concurrent"
-	MaxConcurrency     int               `json:"max_concurrency,omitempty"`     // 1..6
-	MaxStepsPerAgent   int               `json:"max_steps_per_agent,omitempty"` // 1..200 or -1
-	InfiniteMode       bool              `json:"infinite_mode,omitempty"`
-	MaxRounds          int               `json:"max_rounds,omitempty"` // 0 = auto, <0 = unlimited, >0 = cap
-	Roles              []string          `json:"roles,omitempty"`      // subset of 4 roles (defaults to all 4)
-	RoleModels         map[string]string `json:"role_models,omitempty"`
+	CaseID              string            `json:"case_id"`
+	CaseName            string            `json:"case_name,omitempty"`
+	Goal                string            `json:"goal"`
+	FollowUp            string            `json:"follow_up,omitempty"`
+	TargetRoles         []string          `json:"target_roles,omitempty"`
+	ExecutionMode       string            `json:"execution_mode,omitempty"`      // "staged" (default) | "concurrent"
+	MaxConcurrency      int               `json:"max_concurrency,omitempty"`     // 1..6
+	MaxStepsPerAgent    int               `json:"max_steps_per_agent,omitempty"` // 1..200 or -1
+	InfiniteMode        bool              `json:"infinite_mode,omitempty"`
+	MaxRounds           int               `json:"max_rounds,omitempty"` // 0 = auto, <0 = unlimited, >0 = cap
+	Roles               []string          `json:"roles,omitempty"`      // subset of 4 roles (defaults to all 4)
+	RoleModels          map[string]string `json:"role_models,omitempty"`
 	SynthesisProfileID  string            `json:"synthesis_profile_id,omitempty"`
 	ReporterEnabled     *bool             `json:"reporter_enabled,omitempty"`
 	ReporterIntervalSec int               `json:"reporter_interval_sec,omitempty"`
 	ReporterProfileID   string            `json:"reporter_profile_id,omitempty"`
 	SkillIDs            []string          `json:"skill_ids,omitempty"`
-	TargetAPK          string            `json:"target_apk,omitempty"`
-	PackageName        string            `json:"package_name,omitempty"`
-	TargetSO           string            `json:"target_so,omitempty"`
-	DeviceSerial       string            `json:"device_serial,omitempty"`
-	CaseContextSummary string            `json:"case_context_summary,omitempty"`
-	Locale             string            `json:"locale,omitempty"`
-	Resume             bool              `json:"resume,omitempty"`
+	TargetAPK           string            `json:"target_apk,omitempty"`
+	PackageName         string            `json:"package_name,omitempty"`
+	TargetSO            string            `json:"target_so,omitempty"`
+	DeviceSerial        string            `json:"device_serial,omitempty"`
+	CaseContextSummary  string            `json:"case_context_summary,omitempty"`
+	Locale              string            `json:"locale,omitempty"`
+	Resume              bool              `json:"resume,omitempty"`
 }
 
 // SwarmEvent reports live progress transitions during RunSwarm.
@@ -960,6 +989,15 @@ func (r *SwarmRunner) RunSwarm(
 	runStart := time.Now()
 	priorElapsedMs := int64(0)
 
+	targetRoleList := normalizeSwarmTargetRoles(req.TargetRoles)
+	targetRoleSet := make(map[string]bool, len(targetRoleList))
+	for _, tr := range targetRoleList {
+		targetRoleSet[tr] = true
+	}
+
+	updatedAPK := ""
+	updatedDevice := ""
+
 	var session *SwarmSession
 	if existing != nil {
 		session = existing
@@ -997,8 +1035,14 @@ func (r *SwarmRunner) RunSwarm(
 			session.CurrentRound = 1
 		}
 		session.Milestones = cloneMilestones(session.Milestones)
-		if strings.TrimSpace(req.TargetAPK) != "" {
-			session.TargetAPK = strings.TrimSpace(req.TargetAPK)
+
+		prevAPK := strings.TrimSpace(session.TargetAPK)
+		prevDevice := strings.TrimSpace(session.DeviceSerial)
+		if reqAPK := strings.TrimSpace(req.TargetAPK); reqAPK != "" {
+			if reqAPK != prevAPK {
+				updatedAPK = reqAPK
+			}
+			session.TargetAPK = reqAPK
 		}
 		if strings.TrimSpace(req.PackageName) != "" {
 			session.PackageName = strings.TrimSpace(req.PackageName)
@@ -1006,8 +1050,11 @@ func (r *SwarmRunner) RunSwarm(
 		if strings.TrimSpace(req.TargetSO) != "" {
 			session.TargetSO = strings.TrimSpace(req.TargetSO)
 		}
-		if strings.TrimSpace(req.DeviceSerial) != "" {
-			session.DeviceSerial = strings.TrimSpace(req.DeviceSerial)
+		if reqDevice := strings.TrimSpace(req.DeviceSerial); reqDevice != "" {
+			if reqDevice != prevDevice {
+				updatedDevice = reqDevice
+			}
+			session.DeviceSerial = reqDevice
 		}
 		if len(req.SkillIDs) > 0 {
 			session.SkillIDs = dedupeStrings(req.SkillIDs)
@@ -1031,6 +1078,12 @@ func (r *SwarmRunner) RunSwarm(
 		}
 		if session.ProgressReports == nil {
 			session.ProgressReports = []SwarmProgressReport{}
+		}
+		if session.Conversation == nil {
+			session.Conversation = []SwarmChatMessage{}
+		}
+		if session.PendingQuestions == nil {
+			session.PendingQuestions = []SwarmPendingQuestion{}
 		}
 
 		// Reconcile existing lanes with resolved roleSpecs.
@@ -1058,6 +1111,56 @@ func (r *SwarmRunner) RunSwarm(
 			}
 		}
 		session.Lanes = reconciled
+
+		// Record conversational user reply / material swap and clear pending questions for resumed lanes.
+		if followUp != "" || updatedAPK != "" || updatedDevice != "" {
+			cfg := r.getConfigSafe()
+			msgContent := followUp
+			if msgContent == "" {
+				var parts []string
+				if updatedAPK != "" {
+					parts = append(parts, fmt.Sprintf("Updated Target APK to %s", updatedAPK))
+				}
+				if updatedDevice != "" {
+					parts = append(parts, fmt.Sprintf("Switched Device Serial to %s", updatedDevice))
+				}
+				msgContent = strings.Join(parts, "; ")
+			}
+			if cfg.RedactSecrets {
+				msgContent, _ = RedactSecrets(msgContent)
+			}
+			appendSwarmConversationLocked(session, SwarmChatMessage{
+				ID:            generateHarnessID("msg"),
+				Sender:        "user",
+				TargetRoles:   append([]string(nil), targetRoleList...),
+				Content:       msgContent,
+				UpdatedAPK:    updatedAPK,
+				UpdatedDevice: updatedDevice,
+				Round:         session.CurrentRound,
+				Timestamp:     now,
+			})
+		}
+
+		// Clear PendingQuestions for the roles that are about to be resumed.
+		rolesToClear := make(map[string]bool)
+		if len(targetRoleSet) > 0 {
+			for roleName := range targetRoleSet {
+				rolesToClear[roleName] = true
+			}
+		} else if followUp != "" || updatedAPK != "" || updatedDevice != "" {
+			for _, ln := range session.Lanes {
+				rolesToClear[ln.Role] = true
+			}
+		} else {
+			for _, ln := range session.Lanes {
+				if ln.Status != SwarmLaneStatusCompleted || ln.Verdict != HarnessVerdictConfirmed {
+					rolesToClear[ln.Role] = true
+				}
+			}
+		}
+		if len(rolesToClear) > 0 {
+			clearSwarmPendingQuestionsLocked(session, rolesToClear)
+		}
 	} else {
 		effectiveGoal := goal
 		if effectiveGoal == "" {
@@ -1086,6 +1189,8 @@ func (r *SwarmRunner) RunSwarm(
 			CurrentRound:        1,
 			MaxRounds:           normalizeSwarmMaxRounds(req.MaxRounds, req.InfiniteMode),
 			Milestones:          defaultSwarmMilestones(),
+			Conversation:        []SwarmChatMessage{},
+			PendingQuestions:    []SwarmPendingQuestion{},
 			TargetAPK:           strings.TrimSpace(req.TargetAPK),
 			PackageName:         strings.TrimSpace(req.PackageName),
 			TargetSO:            strings.TrimSpace(req.TargetSO),
@@ -1192,21 +1297,39 @@ func (r *SwarmRunner) RunSwarm(
 
 		// Decide which lane indices should execute in this round.
 		runnable := make([]bool, len(active.session.Lanes))
+		hasIncompleteOrUnconfirmed := false
+		for i := range active.session.Lanes {
+			ln := &active.session.Lanes[i]
+			if ln.Status != SwarmLaneStatusCompleted || ln.Verdict != HarnessVerdictConfirmed {
+				hasIncompleteOrUnconfirmed = true
+				break
+			}
+		}
 		for i := range active.session.Lanes {
 			lane := &active.session.Lanes[i]
 			if round == startRound {
-				if followUp != "" {
+				if len(targetRoleSet) > 0 {
+					runnable[i] = targetRoleSet[lane.Role]
+				} else if req.Resume && existing != nil && followUp == "" {
+					if hasIncompleteOrUnconfirmed {
+						runnable[i] = lane.Status != SwarmLaneStatusCompleted || lane.Verdict != HarnessVerdictConfirmed
+					} else if updatedAPK != "" || updatedDevice != "" {
+						runnable[i] = true
+					} else {
+						runnable[i] = false
+					}
+				} else if followUp != "" {
 					runnable[i] = true
-				} else if req.Resume && existing != nil && lane.Status == SwarmLaneStatusCompleted {
-					runnable[i] = false
 				} else {
 					runnable[i] = true
 				}
 			} else {
 				if _, wake := roundDirectives[lane.Role]; wake {
-					runnable[i] = true
-					lane.Status = SwarmLaneStatusPending
-					lane.Error = ""
+					if len(targetRoleSet) == 0 || targetRoleSet[lane.Role] {
+						runnable[i] = true
+						lane.Status = SwarmLaneStatusPending
+						lane.Error = ""
+					}
 				}
 			}
 		}
@@ -1258,7 +1381,7 @@ func (r *SwarmRunner) RunSwarm(
 					if roundDirectives != nil {
 						directive = roundDirectives[roleName]
 					}
-					r.executeLane(runCtx, active, path, idx, round, directive, spec, prof, req, followUp, activeSkills, locale, toolProvider, emit)
+					r.executeLane(runCtx, active, path, idx, round, directive, spec, prof, req, followUp, updatedAPK, updatedDevice, activeSkills, locale, toolProvider, emit)
 				}(laneIdx)
 			}
 			wg.Wait()
@@ -1281,6 +1404,16 @@ func (r *SwarmRunner) RunSwarm(
 		converged, gapMilestones, nextDirectives := evaluateSwarmConvergence(snapAfterRound, roleSpecs)
 		if converged {
 			break
+		}
+
+		if len(targetRoleSet) > 0 && len(nextDirectives) > 0 {
+			filtered := make(map[string]string, len(nextDirectives))
+			for roleKey, dir := range nextDirectives {
+				if targetRoleSet[roleKey] {
+					filtered[roleKey] = dir
+				}
+			}
+			nextDirectives = filtered
 		}
 
 		bbAfter := len(snapAfterRound.Blackboard)
@@ -1469,6 +1602,8 @@ func (r *SwarmRunner) executeLane(
 	profile ProviderConfig,
 	req SwarmRunRequest,
 	followUp string,
+	updatedAPK string,
+	updatedDevice string,
 	skills []RESkill,
 	locale string,
 	toolProvider SwarmToolProvider,
@@ -1576,6 +1711,51 @@ func (r *SwarmRunner) executeLane(
 		ln.ElapsedMs = elapsedMs
 		ln.Error = errMsg
 		ln.CompletedAt = completedAt
+		if status == SwarmLaneStatusCompleted && verdict == HarnessVerdictConfirmed {
+			clearSwarmPendingQuestionsLocked(active.session, map[string]bool{spec.Role: true})
+		} else if status == SwarmLaneStatusPaused ||
+			status == SwarmLaneStatusError ||
+			(status == SwarmLaneStatusCompleted && verdict == HarnessVerdictUnproven && strings.TrimSpace(conclusion) != "") {
+			qKind := "blocker"
+			qText := strings.TrimSpace(conclusion)
+			if status == SwarmLaneStatusPaused {
+				qKind = "ask_user"
+				if qText == "" {
+					qText = strings.TrimSpace(errMsg)
+				}
+			} else if status == SwarmLaneStatusError {
+				qKind = "error"
+				qText = strings.TrimSpace(errMsg)
+				if qText == "" {
+					qText = strings.TrimSpace(conclusion)
+				}
+			}
+			if qText != "" {
+				qText = sanitizeAgentOutput(qText, cfg.RedactSecrets, profileSecrets)
+				if len(qText) > 500 {
+					qText = truncatePrefixUTF8(qText, 500) + "..."
+				}
+				qTitle := spec.TitleEN
+				if NormalizeLocale(locale) == "zh-CN" && spec.TitleZH != "" {
+					qTitle = spec.TitleZH
+				}
+				upsertSwarmPendingQuestionLocked(active.session, SwarmPendingQuestion{
+					Role:      spec.Role,
+					Title:     qTitle,
+					Question:  qText,
+					Kind:      qKind,
+					Timestamp: completedAt,
+				})
+				appendSwarmConversationLocked(active.session, SwarmChatMessage{
+					ID:        generateHarnessID("msg"),
+					Sender:    "agent",
+					Role:      spec.Role,
+					Content:   qText,
+					Round:     round,
+					Timestamp: completedAt,
+				})
+			}
+		}
 		recomputeSwarmTotalsLocked(active.session)
 		r.mu.Unlock()
 
@@ -1699,7 +1879,7 @@ func (r *SwarmRunner) executeLane(
 		sessSnap := r.snapshotActive(active)
 		userPrompt := buildSwarmLaneUserPrompt(
 			sessSnap, spec, req.CaseContextSummary, laneWM, steps,
-			followUp, followUpStartIdx, round, roundDirective,
+			followUp, followUpStartIdx, updatedAPK, updatedDevice, round, roundDirective,
 			steeringMsgs, currentHint, iter+1, stepBudget, cfg.RedactSecrets,
 		)
 
@@ -2721,6 +2901,8 @@ func buildSwarmLaneUserPrompt(
 	steps []AgentStep,
 	followUp string,
 	followUpStartIdx int,
+	updatedAPK string,
+	updatedDevice string,
 	round int,
 	roundDirective string,
 	steeringMessages []string,
@@ -2871,6 +3053,45 @@ func buildSwarmLaneUserPrompt(
 
 	if followUp != "" && !followUpRendered {
 		fmt.Fprintf(&b, "\nFollow-up Instruction:\n%s\n", clean(followUp))
+	}
+
+	if updatedAPK != "" || updatedDevice != "" {
+		b.WriteString("\n## Updated Target Materials (ACTIVE NOW — use immediately):\n")
+		if updatedAPK != "" {
+			fmt.Fprintf(&b, "- New Target APK: %s\n", clean(updatedAPK))
+		}
+		if updatedDevice != "" {
+			fmt.Fprintf(&b, "- New Device Serial: %s\n", clean(updatedDevice))
+		}
+	}
+
+	if len(sess.Conversation) > 0 {
+		startConv := 0
+		if len(sess.Conversation) > 6 {
+			startConv = len(sess.Conversation) - 6
+		}
+		b.WriteString("\n## Recent Human-Agent Conversation:\n")
+		for _, msg := range sess.Conversation[startConv:] {
+			label := msg.Sender
+			if msg.Role != "" {
+				label = fmt.Sprintf("%s/%s", msg.Sender, msg.Role)
+			}
+			if len(msg.TargetRoles) > 0 {
+				label = fmt.Sprintf("%s -> [%s]", label, strings.Join(msg.TargetRoles, ", "))
+			}
+			content := clean(strings.TrimSpace(msg.Content))
+			if len(content) > 600 {
+				content = truncatePrefixUTF8(content, 600) + "..."
+			}
+			fmt.Fprintf(&b, "- [%s] %s", label, content)
+			if msg.UpdatedAPK != "" {
+				fmt.Fprintf(&b, " (updated_apk=%s)", clean(msg.UpdatedAPK))
+			}
+			if msg.UpdatedDevice != "" {
+				fmt.Fprintf(&b, " (updated_device=%s)", clean(msg.UpdatedDevice))
+			}
+			b.WriteByte('\n')
+		}
 	}
 
 	if dir := strings.TrimSpace(roundDirective); dir != "" {
@@ -3131,6 +3352,12 @@ func readSwarmSessionFile(path string) (*SwarmSession, bool, error) {
 	if sess.ProgressReports == nil {
 		sess.ProgressReports = []SwarmProgressReport{}
 	}
+	if sess.Conversation == nil {
+		sess.Conversation = []SwarmChatMessage{}
+	}
+	if sess.PendingQuestions == nil {
+		sess.PendingQuestions = []SwarmPendingQuestion{}
+	}
 	sess.Milestones = cloneMilestones(sess.Milestones)
 	if sess.CurrentRound < 1 {
 		sess.CurrentRound = 1
@@ -3151,6 +3378,8 @@ func newIdleSwarmSession(caseID string) *SwarmSession {
 		CurrentRound:        1,
 		MaxRounds:           1,
 		Milestones:          defaultSwarmMilestones(),
+		Conversation:        []SwarmChatMessage{},
+		PendingQuestions:    []SwarmPendingQuestion{},
 		ReporterEnabled:     true,
 		ReporterIntervalSec: DefaultSwarmReporterIntervalSec,
 		Status:              SwarmStatusIdle,
@@ -3158,6 +3387,104 @@ func newIdleSwarmSession(caseID string) *SwarmSession {
 		Blackboard:          []SwarmBlackboardEntry{},
 		ProgressReports:     []SwarmProgressReport{},
 	}
+}
+
+const maxSwarmConversationMessages = 120
+
+func cloneSwarmConversation(in []SwarmChatMessage) []SwarmChatMessage {
+	if len(in) == 0 {
+		return []SwarmChatMessage{}
+	}
+	out := make([]SwarmChatMessage, len(in))
+	for i, msg := range in {
+		cp := msg
+		if len(msg.TargetRoles) > 0 {
+			cp.TargetRoles = append([]string(nil), msg.TargetRoles...)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func cloneSwarmPendingQuestions(in []SwarmPendingQuestion) []SwarmPendingQuestion {
+	if len(in) == 0 {
+		return []SwarmPendingQuestion{}
+	}
+	out := make([]SwarmPendingQuestion, len(in))
+	copy(out, in)
+	return out
+}
+
+func appendSwarmConversationLocked(sess *SwarmSession, msg SwarmChatMessage) {
+	if sess == nil || strings.TrimSpace(msg.Content) == "" {
+		return
+	}
+	if msg.ID == "" {
+		msg.ID = generateHarnessID("msg")
+	}
+	if msg.Timestamp == "" {
+		msg.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	sess.Conversation = append(sess.Conversation, msg)
+	if len(sess.Conversation) > maxSwarmConversationMessages {
+		sess.Conversation = append([]SwarmChatMessage(nil), sess.Conversation[len(sess.Conversation)-maxSwarmConversationMessages:]...)
+	}
+}
+
+func upsertSwarmPendingQuestionLocked(sess *SwarmSession, q SwarmPendingQuestion) {
+	if sess == nil || strings.TrimSpace(q.Role) == "" || strings.TrimSpace(q.Question) == "" {
+		return
+	}
+	roleKey := strings.TrimSpace(q.Role)
+	q.Role = roleKey
+	for i := range sess.PendingQuestions {
+		if sess.PendingQuestions[i].Role == roleKey {
+			sess.PendingQuestions[i] = q
+			return
+		}
+	}
+	sess.PendingQuestions = append(sess.PendingQuestions, q)
+	if len(sess.PendingQuestions) > 8 {
+		sess.PendingQuestions = append([]SwarmPendingQuestion(nil), sess.PendingQuestions[len(sess.PendingQuestions)-8:]...)
+	}
+}
+
+func clearSwarmPendingQuestionsLocked(sess *SwarmSession, roles map[string]bool) {
+	if sess == nil || len(sess.PendingQuestions) == 0 {
+		return
+	}
+	if len(roles) == 0 {
+		sess.PendingQuestions = []SwarmPendingQuestion{}
+		return
+	}
+	kept := make([]SwarmPendingQuestion, 0, len(sess.PendingQuestions))
+	for _, q := range sess.PendingQuestions {
+		if !roles[q.Role] {
+			kept = append(kept, q)
+		}
+	}
+	sess.PendingQuestions = kept
+}
+
+func normalizeSwarmTargetRoles(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	valid := make(map[string]bool, 4)
+	for _, spec := range DefaultSwarmRoles() {
+		valid[spec.Role] = true
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		clean := strings.TrimSpace(item)
+		if clean == "" || !valid[clean] || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	return out
 }
 
 func newPendingSwarmLane(spec SwarmRoleSpec, profile ProviderConfig) SwarmAgentLane {

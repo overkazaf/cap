@@ -1,9 +1,11 @@
 package wailsgui
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/overkazaf/cap/internal/ai"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 // ==================== Concurrent 4-Phase Multi-Agent RE Swarm RPCs ====================
@@ -17,10 +19,35 @@ func (a *App) emitSwarmEvent(ev ai.SwarmEvent) {
 	}
 }
 
-func (a *App) hydrateSwarmRequest(req ai.SwarmRunRequest) ai.SwarmRunRequest {
+func (a *App) hydrateSwarmRequest(req ai.SwarmRunRequest, existing *ai.SwarmSession) ai.SwarmRunRequest {
 	req.CaseID = a.resolveAgentCaseID(req.CaseID)
 	if strings.TrimSpace(req.Locale) == "" {
 		req.Locale = a.GetSetting("locale")
+	}
+
+	// Preserve explicit user-supplied overrides first; on resume/follow-up fall back to
+	// previously swapped session materials BEFORE old cached Case values.
+	req.TargetAPK = strings.TrimSpace(req.TargetAPK)
+	req.PackageName = strings.TrimSpace(req.PackageName)
+	req.TargetSO = strings.TrimSpace(req.TargetSO)
+	req.DeviceSerial = strings.TrimSpace(req.DeviceSerial)
+
+	if existing != nil && (req.Resume || strings.TrimSpace(req.FollowUp) != "") {
+		if strings.TrimSpace(req.CaseName) == "" {
+			req.CaseName = strings.TrimSpace(existing.CaseName)
+		}
+		if req.TargetAPK == "" {
+			req.TargetAPK = strings.TrimSpace(existing.TargetAPK)
+		}
+		if req.PackageName == "" {
+			req.PackageName = strings.TrimSpace(existing.PackageName)
+		}
+		if req.TargetSO == "" {
+			req.TargetSO = strings.TrimSpace(existing.TargetSO)
+		}
+		if req.DeviceSerial == "" {
+			req.DeviceSerial = strings.TrimSpace(existing.DeviceSerial)
+		}
 	}
 
 	c := a.lookupCaseForHarness(req.CaseID)
@@ -28,18 +55,18 @@ func (a *App) hydrateSwarmRequest(req ai.SwarmRunRequest) ai.SwarmRunRequest {
 		if strings.TrimSpace(req.CaseName) == "" {
 			req.CaseName = c.Name
 		}
-		if strings.TrimSpace(req.TargetAPK) == "" {
-			req.TargetAPK = c.TargetAPK
+		if req.TargetAPK == "" {
+			req.TargetAPK = strings.TrimSpace(c.TargetAPK)
 		}
-		if strings.TrimSpace(req.PackageName) == "" {
-			req.PackageName = c.PackageName
+		if req.PackageName == "" {
+			req.PackageName = strings.TrimSpace(c.PackageName)
 		}
-		if strings.TrimSpace(req.TargetSO) == "" {
-			req.TargetSO = c.TargetSO
+		if req.TargetSO == "" {
+			req.TargetSO = strings.TrimSpace(c.TargetSO)
 		}
 	}
 
-	if strings.TrimSpace(req.DeviceSerial) == "" {
+	if req.DeviceSerial == "" {
 		a.deviceMu.Lock()
 		if len(a.connectedDevices) == 1 {
 			for serial := range a.connectedDevices {
@@ -95,7 +122,13 @@ func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
 	if err != nil {
 		return nil, err
 	}
-	req = a.hydrateSwarmRequest(req)
+	var existing *ai.SwarmSession
+	if req.Resume || strings.TrimSpace(req.FollowUp) != "" {
+		if prev, pErr := mgr.GetSwarmSession(a.resolveAgentCaseID(req.CaseID)); pErr == nil && prev != nil {
+			existing = prev
+		}
+	}
+	req = a.hydrateSwarmRequest(req, existing)
 	toolCtx := newAgentToolContext(ai.AgentRunRequest{
 		CaseID:       req.CaseID,
 		CaseName:     req.CaseName,
@@ -106,6 +139,34 @@ func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
 	})
 	provider := a.makeSwarmToolProvider(toolCtx)
 	return mgr.RunSwarm(a.appBaseContext(), req, provider, a.emitSwarmEvent)
+}
+
+// PickAPKFile opens a native OS file picker dialog filtered to Android APK packages
+// so operators can swap a 32-bit/64-bit APK mid-session without leaving the swarm UI.
+func (a *App) PickAPKFile() (string, error) {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx == nil {
+		return "", errors.New("desktop file picker unavailable")
+	}
+	path, err := runtime.OpenFileDialog(ctx, runtime.OpenDialogOptions{
+		Title: "Select Android APK",
+		Filters: []runtime.FileFilter{
+			{
+				DisplayName: "Android Packages (*.apk, *.xapk, *.apks)",
+				Pattern:     "*.apk;*.xapk;*.apks",
+			},
+			{
+				DisplayName: "All Files (*.*)",
+				Pattern:     "*.*",
+			},
+		},
+	})
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(path), nil
 }
 
 // CancelAISwarm cancels an active concurrent RE swarm run for caseID, reporting whether one was active.

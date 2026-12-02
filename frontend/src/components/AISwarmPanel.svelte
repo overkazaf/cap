@@ -49,6 +49,7 @@
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
   import EmptyState from './EmptyState.svelte'
+  import AISwarmSynthesisCard from './AISwarmSynthesisCard.svelte'
 
   export let compact = false
   export let fullscreen = false
@@ -66,6 +67,7 @@
   // War-room fullscreen layout state
   let warroomLayout = 'grid-2x2' // 'grid-2x2' | 'grid-4col' | 'focus'
   let intelDockOpen = true
+  let intelTab = 'briefing' // 'briefing' | 'blackboard' | 'synthesis'
 
   // Conversational unblock & mid-session material swap state
   let replyTargetScope = 'all'
@@ -184,9 +186,8 @@
   $: hasReplyOrSwap = Boolean(
     String(followUpInput || '').trim() || overrideAPK || overrideDevice,
   )
-  $: showIntelColumn = Boolean(
-    !fullscreen || (intelDockOpen && (session || blackboard.length > 0)),
-  )
+  $: hasIntelContent = Boolean(session || blackboard.length > 0 || showSynthesisSection)
+  $: showIntelColumn = Boolean(!fullscreen || (intelDockOpen && hasIntelContent))
 
   // Infinite Session, Milestones, Working Memory & Steering reactives
   $: effectiveInfiniteMode = session ? Boolean(session.infinite_mode) : infiniteMode
@@ -307,6 +308,7 @@
     overrideDevice = ''
     devicePickerOpen = false
     conversationOpen = false
+    intelTab = 'briefing'
     loadAISwarmSession(currentCaseId).then((loaded) => {
       if (destroyed) return
       if (!loaded) {
@@ -450,22 +452,40 @@
     return `${String(mins).padStart(2, '0')}:${secs}`
   }
 
-  function autoScrollLatest(node, key) {
-    let prevKey = key
+  function autoScrollLatest(node, param) {
+    const normalize = (p) =>
+      p && typeof p === 'object' ? p : { key: p, onMount: true, enabled: true }
+    let state = normalize(param)
     const scrollToBottom = () => {
       if (node && node.scrollHeight > node.clientHeight) {
         node.scrollTop = node.scrollHeight
       }
     }
-    scrollToBottom()
+    if (state.enabled && state.onMount) {
+      scrollToBottom()
+    }
     return {
-      update(nextKey) {
-        if (nextKey !== prevKey) {
-          prevKey = nextKey
+      update(nextParam) {
+        const next = normalize(nextParam)
+        if (next.key !== state.key && next.enabled) {
           scrollToBottom()
         }
+        state = next
       },
     }
+  }
+
+  function setWarroomLayout(nextLayout) {
+    warroomLayout = nextLayout
+    if (nextLayout === 'focus' && activeFilter === 'all' && lanes.length > 0) {
+      const runningLane = lanes.find((l) => l.status === 'running')
+      aiSwarmActiveRoleFilter.set((runningLane || lanes[0]).role)
+    }
+  }
+
+  function openSynthesisInIntelRail() {
+    intelDockOpen = true
+    intelTab = 'synthesis'
   }
 
   function profileOptionLabel(profile) {
@@ -1006,6 +1026,10 @@
       if (report) {
         selectedReportId = ''
         briefingExpanded = true
+        if (fullscreen) {
+          intelDockOpen = true
+          intelTab = 'briefing'
+        }
         toast.success(translate('aiSwarm.toast.reportTriggered', { seq: report.seq || 1 }))
       }
     } catch (err) {
@@ -1229,6 +1253,7 @@
       lastReportCount = 0
       briefingUserToggled = false
       briefingExpanded = true
+      intelTab = 'briefing'
       savedNoteSessionId = ''
       setupExpanded = true
       toast.success(translate('aiSwarm.toast.cleared'))
@@ -1496,7 +1521,7 @@
             type="button"
             class="layout-switch-btn"
             class:active={warroomLayout === 'grid-2x2'}
-            on:click={() => (warroomLayout = 'grid-2x2')}
+            on:click={() => setWarroomLayout('grid-2x2')}
           >
             <Icon name="layers" size={11} />
             <span>{$t('aiSwarm.warroom.layoutGrid2x2')}</span>
@@ -1505,7 +1530,7 @@
             type="button"
             class="layout-switch-btn"
             class:active={warroomLayout === 'grid-4col'}
-            on:click={() => (warroomLayout = 'grid-4col')}
+            on:click={() => setWarroomLayout('grid-4col')}
           >
             <Icon name="columns" size={11} />
             <span>{$t('aiSwarm.warroom.layoutGrid4Col')}</span>
@@ -1514,14 +1539,33 @@
             type="button"
             class="layout-switch-btn"
             class:active={warroomLayout === 'focus'}
-            on:click={() => (warroomLayout = 'focus')}
+            on:click={() => setWarroomLayout('focus')}
           >
             <Icon name="maximize" size={11} />
             <span>{$t('aiSwarm.warroom.layoutFocus')}</span>
           </button>
         </div>
 
-        {#if session || blackboard.length > 0}
+        {#if showSynthesisSection}
+          <button
+            type="button"
+            class="strip-btn synthesis-ribbon-pill"
+            class:active={intelDockOpen && intelTab === 'synthesis'}
+            class:ready={Boolean(synthesis)}
+            title={$t('aiSwarm.warroom.synthesisReadyTitle')}
+            on:click={openSynthesisInIntelRail}
+          >
+            <Icon name="shield-check" size={12} />
+            <span>{$t('aiSwarm.warroom.synthesisReadyPill')}</span>
+            {#if synthesis}
+              <span class="emerald-ready-dot" aria-hidden="true"></span>
+            {:else}
+              <span class="mini-spinner" aria-hidden="true"></span>
+            {/if}
+          </button>
+        {/if}
+
+        {#if hasIntelContent}
           <button
             type="button"
             class="strip-btn intel-toggle-btn"
@@ -1683,7 +1727,11 @@
 
   <!-- Slim 5-Stage Live Milestone Progress Strip + Expandable Working Memory Inspector -->
   {#if session && (!fullscreen || workingMemoryOpen)}
-    <div class="milestone-rail-wrap" class:compact-rail={compact}>
+    <div
+      class="milestone-rail-wrap"
+      class:compact-rail={compact}
+      class:fullscreen-drawer={fullscreen}
+    >
       {#if !fullscreen}
       <div class="milestone-strip" aria-label={$t('aiSwarm.milestones.ariaLabel')}>
         <div class="milestone-chips">
@@ -1848,10 +1896,10 @@
     </div>
   {/if}
 
-  <!-- Scrollable Content Area -->
+  <!-- Scrollable Content Area (Sidebar) / Bounded War-Room Shell (Fullscreen) -->
   <div class="swarm-body">
     {#if enabledProfiles.length === 0}
-      <div class="no-profile-banner">
+      <div class="no-profile-banner" class:fullscreen-banner={fullscreen}>
         <Icon name="alert-triangle" size={14} />
         <span class="banner-text">{$t('aiSwarm.header.noProfileBanner')}</span>
         <Button variant="primary" size="xs" icon="settings" on:click={openAISettings}>
@@ -1860,9 +1908,14 @@
       </div>
     {/if}
 
-    <!-- Section 1: Expert 4-Role Swarm Setup (In compact mode, only shown when expanded via top strip) -->
+    <!-- Section 1: Expert 4-Role Swarm Setup (In compact/fullscreen mode, only shown when expanded via top strip) -->
     {#if !compact || setupExpanded}
-      <section class="surface-section setup-section" class:collapsed={!compact && !setupExpanded}>
+      <section
+        class="surface-section setup-section"
+        class:collapsed={!compact && !setupExpanded}
+        class:fullscreen-drawer={fullscreen}
+        class:no-session={fullscreen && !session}
+      >
         {#if !compact}
           <div class="section-bar">
             <div class="section-bar-left">
@@ -2232,8 +2285,8 @@
       </section>
     {/if}
 
-    <!-- Human-in-the-Loop Blocker / Pending Questions Banner (Works in BOTH Sidebar & Fullscreen) -->
-    {#if showBlockerBanner}
+    <!-- Human-in-the-Loop Blocker / Pending Questions Banner (Sidebar Mode: sits above Intel + Lanes in flow) -->
+    {#if showBlockerBanner && !fullscreen}
       <section class="blocker-banner" aria-label={$t('aiSwarm.conversation.blockerBannerTitle')}>
         <div class="blocker-banner-head">
           <span class="blocker-banner-title">
@@ -2276,18 +2329,73 @@
       </section>
     {/if}
 
-    <!-- Unified Workspace Split: vertical stack in sidebar mode, War-Room Multi-Agent Grid + Right Intel Dock in fullscreen -->
+    <!-- Unified Workspace Split: vertical stack in sidebar mode, War-Room Multi-Agent Grid + 3-Tab Right Intel Rail in fullscreen -->
     <div
       class="workspace-split"
       class:warroom-split={fullscreen}
       class:intel-closed={fullscreen && !showIntelColumn}
     >
-      <div
+      <aside
         class="workspace-intel"
+        class:warroom-intel-rail={fullscreen}
         class:intel-hidden={fullscreen && !showIntelColumn}
       >
+        {#if fullscreen}
+          <div
+            class="intel-rail-tabs"
+            role="tablist"
+            aria-label={$t('aiSwarm.warroom.intelTabsAria')}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={intelTab === 'briefing'}
+              class="intel-rail-tab"
+              class:active={intelTab === 'briefing'}
+              on:click={() => (intelTab = 'briefing')}
+            >
+              <Icon name="radar" size={11} />
+              <span class="truncate">{$t('aiSwarm.warroom.intelTabBriefing')}</span>
+              {#if progressReports.length > 0}
+                <span class="intel-tab-count mono tabular-nums">{progressReports.length}</span>
+              {/if}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={intelTab === 'blackboard'}
+              class="intel-rail-tab"
+              class:active={intelTab === 'blackboard'}
+              on:click={() => (intelTab = 'blackboard')}
+            >
+              <Icon name="database" size={11} />
+              <span class="truncate">{$t('aiSwarm.warroom.intelTabBlackboard')}</span>
+              <span class="intel-tab-count mono tabular-nums">({blackboard.length})</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={intelTab === 'synthesis'}
+              class="intel-rail-tab"
+              class:active={intelTab === 'synthesis'}
+              on:click={() => (intelTab = 'synthesis')}
+            >
+              <Icon name="shield-check" size={11} />
+              <span class="truncate">{$t('aiSwarm.warroom.intelTabSynthesis')}</span>
+              {#if synthesis}
+                <span class="emerald-ready-dot" aria-hidden="true"></span>
+              {:else if showSynthesisSection}
+                <span class="mini-spinner" aria-hidden="true"></span>
+              {/if}
+            </button>
+          </div>
+        {/if}
+
+        <div class:intel-rail-scroll={fullscreen} class:sidebar-intel-stack={!fullscreen}>
     <!-- Live 3D Sidecar Progress Briefing Section -->
-    {#if showBriefingSection}
+    {#if showBriefingSection && (!fullscreen || intelTab === 'briefing')}
       <section
         class="surface-section briefing-section"
         aria-label={$t('aiSwarm.reporter.ariaLabel')}
@@ -2365,7 +2473,7 @@
               </button>
             {/if}
 
-            {#if activeReport}
+            {#if activeReport && !fullscreen}
               <button
                 type="button"
                 class="strip-icon-btn"
@@ -2384,7 +2492,7 @@
           </div>
         </div>
 
-        {#if activeReport && briefingExpanded}
+        {#if activeReport && (briefingExpanded || fullscreen)}
           <div class="briefing-body">
             <!-- History Scrubber -->
             {#if progressReports.length > 1}
@@ -2540,31 +2648,37 @@
     {/if}
 
     <!-- Section 2: Compact Scannable Shared Evidence Blackboard -->
-    {#if session || blackboard.length > 0}
-      <section class="surface-section blackboard-section">
+    {#if (!fullscreen && (session || blackboard.length > 0)) || (fullscreen && intelTab === 'blackboard')}
+      <section class="surface-section blackboard-section" class:in-intel-rail={fullscreen}>
         <div class="section-bar">
           <div class="section-bar-left">
             <Icon name="database" size={13} />
             <span class="section-title">{$t('aiSwarm.blackboard.title')}</span>
             <span class="count-pill mono tabular-nums">{blackboard.length}</span>
           </div>
-          <button
-            type="button"
-            class="section-toggle-btn"
-            on:click={() => (blackboardExpanded = !blackboardExpanded)}
-          >
-            <span>
-              {blackboardExpanded ? $t('aiSwarm.blackboard.collapse') : $t('aiSwarm.blackboard.expand')}
-            </span>
-            <Icon name={blackboardExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
-          </button>
+          {#if !fullscreen}
+            <button
+              type="button"
+              class="section-toggle-btn"
+              on:click={() => (blackboardExpanded = !blackboardExpanded)}
+            >
+              <span>
+                {blackboardExpanded ? $t('aiSwarm.blackboard.collapse') : $t('aiSwarm.blackboard.expand')}
+              </span>
+              <Icon name={blackboardExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+            </button>
+          {/if}
         </div>
 
-        {#if blackboardExpanded}
+        {#if blackboardExpanded || fullscreen}
           {#if blackboard.length === 0}
             <p class="blackboard-empty">{$t('aiSwarm.blackboard.empty')}</p>
           {:else}
-            <div class="blackboard-feed" use:autoScrollLatest={blackboard.length}>
+            <div
+              class="blackboard-feed"
+              class:rail-feed={fullscreen}
+              use:autoScrollLatest={{ key: blackboard.length, onMount: false, enabled: $aiSwarmRunning }}
+            >
               {#each blackboard as entry (entry.id)}
                 <div class="bb-row">
                   <div class="bb-row-top">
@@ -2601,9 +2715,89 @@
         {/if}
       </section>
     {/if}
-      </div>
 
-      <div class="workspace-primary">
+    <!-- Fullscreen Intel Rail Tab 3: 4-Phase Lead Synthesis & Deployment Delivery -->
+    {#if fullscreen && intelTab === 'synthesis'}
+      {#if showSynthesisSection}
+        <AISwarmSynthesisCard
+          {synthesis}
+          {session}
+          {synthesisPhaseItems}
+          {compact}
+          inRail={true}
+          {savingNote}
+          {savedNoteSessionId}
+          onCopyText={handleCopyText}
+          onSaveToNote={handleSaveSynthesisToNote}
+          onOpenWriteup={handleOpenWriteup}
+        />
+      {:else}
+        <div class="surface-section rail-empty-card">
+          <EmptyState
+            icon="shield-check"
+            title={$t('aiSwarm.warroom.synthesisEmptyTitle')}
+            description={$t('aiSwarm.warroom.synthesisEmptyDesc')}
+          />
+        </div>
+      {/if}
+    {/if}
+        </div>
+      </aside>
+
+      <div class="workspace-primary" class:warroom-main={fullscreen}>
+        <!-- Fullscreen Slim Blocker Banner (strictly bounded max-height: 110px above the specialist grid) -->
+        {#if showBlockerBanner && fullscreen}
+          <section
+            class="blocker-banner warroom-blocker"
+            aria-label={$t('aiSwarm.conversation.blockerBannerTitle')}
+          >
+            <div class="blocker-banner-head">
+              <span class="blocker-banner-title">
+                <Icon name="alert-triangle" size={13} />
+                <span>{$t('aiSwarm.conversation.blockerBannerTitle')}</span>
+              </span>
+              <span class="tonal-pill v-warning mono tabular-nums">
+                {$t('aiSwarm.conversation.blockerCount', { count: blockerItems.length })}
+              </span>
+            </div>
+
+            <div class="blocker-items-list">
+              {#each blockerItems as item (`warroom-blocker-${item.role}`)}
+                {@const bMeta = getSwarmRoleMeta(item.role)}
+                <div class="blocker-item-row">
+                  <div class="blocker-item-main">
+                    <div class="blocker-item-meta">
+                      <span class="role-badge tone-{bMeta.tone}">
+                        <span class="mono">{bMeta.phaseLabel}</span>
+                        <Icon name={bMeta.icon} size={11} />
+                        <span>{roleShortLabel(item.role)}</span>
+                      </span>
+                      <span class="tonal-pill v-{blockerKindVariant(item.kind)}">
+                        {blockerKindLabel(item.kind)}
+                      </span>
+                    </div>
+                    <p class="blocker-item-question">{item.question}</p>
+                  </div>
+                  <button
+                    type="button"
+                    class="blocker-reply-btn"
+                    on:click={() => focusReplyForRole(item.role, true)}
+                  >
+                    <Icon name="send" size={11} />
+                    <span>{$t('aiSwarm.conversation.replyToSpecialistBtn')}</span>
+                  </button>
+                </div>
+              {/each}
+            </div>
+          </section>
+        {/if}
+
+        {#if fullscreen && session?.last_error && !$aiSwarmRunning}
+          <div class="session-error-banner warroom-error-banner">
+            <Icon name="alert-circle" size={14} />
+            <span>{session.last_error}</span>
+          </div>
+        {/if}
     <!-- Section 3: Concurrent Agent Lanes & Structured Step Timeline -->
     <section class="lanes-section" class:warroom-lanes-section={fullscreen}>
       {#if !fullscreen}
@@ -2668,13 +2862,17 @@
           class:warroom-2x2={fullscreen && warroomLayout === 'grid-2x2'}
           class:warroom-4col={fullscreen && warroomLayout === 'grid-4col'}
           class:warroom-focus={fullscreen && warroomLayout === 'focus'}
+          class:multi-focus={fullscreen && warroomLayout === 'focus' && renderedLanes.length > 1}
         >
           {#each renderedLanes as lane (lane.role)}
             {@const meta = getSwarmRoleMeta(lane.role)}
             {@const liveStatus = laneLiveStatusInfo(lane, $aiSwarmLaneActivity)}
             {@const stepsOpen = isLaneStepsOpen(lane)}
             {@const laneStepSig = `${lane.role}:${lane.steps.length}:${liveStatus.text}:${lane.steps[lane.steps.length - 1]?.output?.length || 0}`}
-            <article class="surface-section lane-card" class:warroom-pane={fullscreen && warroomLayout !== 'focus'}>
+            <article
+              class="surface-section lane-card"
+              class:warroom-pane={fullscreen && (warroomLayout !== 'focus' || renderedLanes.length === 1)}
+            >
               <!-- Lane Header -->
               <div class="lane-head">
                 <div class="lane-identity">
@@ -2755,7 +2953,10 @@
                 </span>
               </div>
 
-              <div class="lane-scroll-area">
+              <div
+                class="lane-scroll-area"
+                use:autoScrollLatest={{ key: laneStepSig, onMount: $aiSwarmRunning, enabled: fullscreen && $aiSwarmRunning }}
+              >
 
               {#if lane.error}
                 <div class="lane-error-row">
@@ -2776,7 +2977,10 @@
                 </button>
 
                 {#if stepsOpen}
-                  <div class="steps-timeline-scroll" use:autoScrollLatest={laneStepSig}>
+                  <div
+                    class="steps-timeline-scroll"
+                    use:autoScrollLatest={{ key: laneStepSig, onMount: $aiSwarmRunning, enabled: !fullscreen && $aiSwarmRunning }}
+                  >
                     {#if lane.steps.length === 0}
                       <div class="step-placeholder">
                         <span class="status-dot v-accent" class:pulse={lane.status === 'running'}></span>
@@ -2973,215 +3177,23 @@
       {/if}
     </section>
 
-    <!-- Section 4: 4-Phase Lead Synthesis & Deployment Ready Card -->
-    {#if showSynthesisSection}
-      <section class="surface-section synthesis-section">
-        <div class="section-bar">
-          <div class="section-bar-left">
-            <span class="synth-icon" aria-hidden="true">
-              <Icon name="shield-check" size={13} />
-            </span>
-            <span class="section-title">{$t('aiSwarm.synthesis.title')}</span>
-            {#if synthesis?.overall_verdict}
-              <span class="tonal-pill v-{verdictBadgeVariant(synthesis.overall_verdict)}">
-                {formatVerdictText(synthesis.overall_verdict)}
-              </span>
-            {/if}
-            {#if synthesis}
-              <span class="tonal-pill v-{synthesis.deployment_ready ? 'success' : 'neutral'}">
-                <span class="pill-dot"></span>
-                <span>
-                  {synthesis.deployment_ready
-                    ? $t('aiSwarm.synthesis.deploymentReady')
-                    : $t('aiSwarm.synthesis.deploymentPending')}
-                </span>
-              </span>
-            {/if}
-          </div>
-
-          {#if synthesis?.synthesis_model}
-            <span class="synth-model-tag mono">
-              {$t('aiSwarm.synthesis.modelTag', { model: synthesis.synthesis_model })}
-            </span>
-          {/if}
-        </div>
-
-        {#if !synthesis}
-          <div class="synthesizing-banner">
-            <span class="mini-spinner" aria-hidden="true"></span>
-            <span>{$t('aiSwarm.synthesis.synthesizingBanner')}</span>
-          </div>
-        {:else}
-          <div class="synthesis-body">
-            {#if synthesis.executive_summary}
-              <div class="synth-block">
-                <div class="sub-label">{$t('aiSwarm.synthesis.executiveSummary')}</div>
-                <p class="exec-summary">{synthesis.executive_summary}</p>
-              </div>
-            {/if}
-
-            <!-- 4-Phase Status Chips -->
-            <div class="synth-block">
-              <div class="sub-label">{$t('aiSwarm.synthesis.phaseStatusTitle')}</div>
-              <div class="phase-status-grid" class:compact-phases={compact}>
-                {#each synthesisPhaseItems as item (item.roleMeta.id)}
-                  <div class="phase-status-chip">
-                    <div class="phase-chip-top">
-                      <span class="phase-num mono">{item.roleMeta.phaseLabel}</span>
-                      <span class="role-icon-inline tone-{item.roleMeta.tone}">
-                        <Icon name={item.roleMeta.icon} size={12} />
-                      </span>
-                      <span class="phase-chip-name">{item.label}</span>
-                    </div>
-                    <span class="phase-chip-val">{item.progressText}</span>
-                  </div>
-                {/each}
-              </div>
-            </div>
-
-            <!-- Verified Endpoints -->
-            {#if synthesis.verified_endpoints.length > 0}
-              <div class="synth-block">
-                <div class="sub-label">
-                  <Icon name="link" size={12} />
-                  <span>
-                    {$t('aiSwarm.synthesis.verifiedEndpoints', {
-                      count: synthesis.verified_endpoints.length,
-                    })}
-                  </span>
-                </div>
-                <div class="copy-list">
-                  {#each synthesis.verified_endpoints as ep, idx (`ep-${idx}`)}
-                    <div class="copy-row">
-                      <code class="mono truncate">{ep}</code>
-                      <button
-                        type="button"
-                        class="row-copy-btn always-soft"
-                        title={$t('aiSwarm.blackboard.copyValue')}
-                        aria-label={$t('aiSwarm.blackboard.copyValue')}
-                        on:click={() => handleCopyText(ep, false)}
-                      >
-                        <Icon name="copy" size={11} />
-                      </button>
-                    </div>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <!-- Recovered Algorithm -->
-            {#if synthesis.recovered_algo}
-              <div class="synth-block">
-                <div class="field-head">
-                  <span class="sub-label">
-                    <Icon name="code" size={12} />
-                    <span>{$t('aiSwarm.synthesis.recoveredAlgo')}</span>
-                  </span>
-                  <button
-                    type="button"
-                    class="subtle-action-btn"
-                    on:click={() => handleCopyText(synthesis.recovered_algo, false)}
-                  >
-                    <Icon name="copy" size={11} />
-                    <span>{$t('aiSwarm.synthesis.copyAlgo')}</span>
-                  </button>
-                </div>
-                <pre class="algo-pre mono">{synthesis.recovered_algo}</pre>
-              </div>
-            {/if}
-
-            <!-- Deployment Artifacts & Copyable File Paths -->
-            {#if synthesis.deployment_paths.length > 0}
-              <div class="synth-block">
-                <div class="sub-label">
-                  <Icon name="box" size={12} />
-                  <span>{$t('aiSwarm.synthesis.deploymentPaths')}</span>
-                </div>
-                <div class="copy-list">
-                  {#each synthesis.deployment_paths as pathItem, idx (`path-${idx}`)}
-                    <div class="copy-row deploy-row">
-                      <Icon name="file-code" size={12} />
-                      <code class="mono truncate">{pathItem}</code>
-                      <button
-                        type="button"
-                        class="row-copy-btn always-soft"
-                        title={$t('aiSwarm.synthesis.copyPath')}
-                        aria-label={$t('aiSwarm.synthesis.copyPath')}
-                        on:click={() => handleCopyText(pathItem, true)}
-                      >
-                        <Icon name="copy" size={11} />
-                      </button>
-                    </div>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <!-- Remaining Gaps & Recommended Next -->
-            {#if synthesis.remaining_gaps.length > 0 || synthesis.recommended_next.length > 0}
-              <div class="gaps-next-grid" class:single-col={compact}>
-                {#if synthesis.remaining_gaps.length > 0}
-                  <div class="synth-subcard warn-card">
-                    <div class="sub-label">
-                      <Icon name="alert-triangle" size={12} />
-                      <span>{$t('aiSwarm.synthesis.remainingGaps')}</span>
-                    </div>
-                    <ul class="findings-list">
-                      {#each synthesis.remaining_gaps as gap, idx (`gap-${idx}`)}
-                        <li>{gap}</li>
-                      {/each}
-                    </ul>
-                  </div>
-                {/if}
-                {#if synthesis.recommended_next.length > 0}
-                  <div class="synth-subcard">
-                    <div class="sub-label">
-                      <Icon name="arrow-right" size={12} />
-                      <span>{$t('aiSwarm.synthesis.recommendedNext')}</span>
-                    </div>
-                    <ul class="findings-list">
-                      {#each synthesis.recommended_next as rec, idx (`rec-${idx}`)}
-                        <li>{rec}</li>
-                      {/each}
-                    </ul>
-                  </div>
-                {/if}
-              </div>
-            {/if}
-
-            <!-- Synthesis Actions Footer -->
-            <div class="synthesis-actions">
-              <Button
-                variant="secondary"
-                size="xs"
-                icon={savedNoteSessionId && savedNoteSessionId === (session?.id || 'saved') ? 'check' : 'pin'}
-                loading={savingNote}
-                on:click={handleSaveSynthesisToNote}
-              >
-                {#if savingNote}
-                  {$t('aiSwarm.synthesis.savingNote')}
-                {:else if savedNoteSessionId && savedNoteSessionId === (session?.id || 'saved')}
-                  {$t('aiSwarm.synthesis.noteSaved')}
-                {:else}
-                  {$t('aiSwarm.synthesis.saveToNote')}
-                {/if}
-              </Button>
-
-              <Button
-                variant="primary"
-                size="xs"
-                icon="file-text"
-                on:click={handleOpenWriteup}
-              >
-                {$t('aiSwarm.synthesis.openWriteup')}
-              </Button>
-            </div>
-          </div>
-        {/if}
-      </section>
+    <!-- Section 4: 4-Phase Lead Synthesis & Deployment Ready Card (Sidebar/Standalone flow ONLY; Fullscreen displays it cleanly in Right Intel Rail Tab 3) -->
+    {#if !fullscreen && showSynthesisSection}
+      <AISwarmSynthesisCard
+        {synthesis}
+        {session}
+        {synthesisPhaseItems}
+        {compact}
+        inRail={false}
+        {savingNote}
+        {savedNoteSessionId}
+        onCopyText={handleCopyText}
+        onSaveToNote={handleSaveSynthesisToNote}
+        onOpenWriteup={handleOpenWriteup}
+      />
     {/if}
 
-    {#if session?.last_error && !$aiSwarmRunning}
+    {#if !fullscreen && session?.last_error && !$aiSwarmRunning}
       <div class="session-error-banner">
         <Icon name="alert-circle" size={14} />
         <span>{session.last_error}</span>
@@ -3575,6 +3587,8 @@
   }
 
   .swarm-panel.compact {
+    flex: 1 1 0;
+    width: 100%;
     height: 100%;
     min-height: 0;
     gap: 0;
@@ -3700,6 +3714,26 @@
     border-top: none;
     border-bottom: 1px solid var(--border-subtle);
     background: color-mix(in srgb, var(--bg-surface) 88%, var(--bg-app));
+  }
+
+  .milestone-rail-wrap.fullscreen-drawer {
+    flex-shrink: 0;
+    max-height: 40vh;
+    overflow-y: auto;
+    overflow-x: hidden;
+    border-radius: 0;
+    border: none;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    position: relative;
+    z-index: 5;
+  }
+
+  .milestone-rail-wrap.fullscreen-drawer .memory-inspector {
+    max-height: none;
+    overflow: visible;
+    border-top: none;
+    background: transparent;
   }
 
   .milestone-strip {
@@ -3980,12 +4014,14 @@
     display: flex;
     flex-direction: column;
     gap: 12px;
+    min-height: 0;
   }
 
   .compact .swarm-body {
-    flex: 1;
+    flex: 1 1 0;
     min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     padding: 12px 16px 16px;
     gap: 12px;
   }
@@ -4078,6 +4114,11 @@
     border: 1px solid color-mix(in srgb, var(--status-warning) 22%, transparent);
     color: var(--status-warning);
     font-size: var(--text-xs);
+    flex-shrink: 0;
+  }
+
+  .no-profile-banner.fullscreen-banner {
+    margin: 10px 14px 0;
   }
 
   .banner-text {
@@ -4096,16 +4137,43 @@
     color: var(--status-danger);
     font-size: var(--text-xs);
     line-height: var(--leading-normal);
+    flex-shrink: 0;
+  }
+
+  .session-error-banner.warroom-error-banner {
+    max-height: 84px;
+    overflow-y: auto;
+    overflow-x: hidden;
   }
 
   /* ==================== Surface Sections (Single Hairline Elevation) ==================== */
   .surface-section {
+    position: relative;
+    isolation: isolate;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .setup-section.fullscreen-drawer {
+    flex-shrink: 0;
+    max-height: 40vh;
+    overflow-y: auto;
+    overflow-x: hidden;
+    border-radius: 0;
+    border: none;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    position: relative;
+    z-index: 5;
+  }
+
+  .setup-section.fullscreen-drawer.no-session {
+    max-height: 62vh;
   }
 
   .section-bar {
@@ -4115,6 +4183,7 @@
     gap: var(--space-2);
     padding: 8px 12px;
     min-height: 36px;
+    flex-shrink: 0;
   }
 
   .section-bar-left {
@@ -4750,6 +4819,7 @@
     padding: 7px 12px;
     min-height: 36px;
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   .briefing-head-left {
@@ -5135,24 +5205,33 @@
   .blackboard-empty {
     font-size: 11.5px;
     color: var(--text-muted);
-    padding: 10px 12px;
+    padding: 12px;
     border-top: 1px solid var(--border-subtle);
   }
 
   .blackboard-feed {
     display: flex;
     flex-direction: column;
-    max-height: 190px;
+    max-height: 240px;
     overflow-y: auto;
+    overflow-x: hidden;
+    padding: 4px 0;
     border-top: 1px solid var(--border-subtle);
+  }
+
+  .blackboard-feed.rail-feed {
+    max-height: none;
+    overflow: visible;
+    padding: 4px 0;
   }
 
   .bb-row {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    padding: 8px 12px;
+    gap: 5px;
+    padding: 10px 12px;
     border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
     transition: background var(--transition-fast);
   }
 
@@ -5259,6 +5338,8 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    flex-shrink: 0;
+    min-width: 0;
   }
 
   .lanes-header-bar {
@@ -5266,6 +5347,7 @@
     align-items: center;
     justify-content: space-between;
     padding: 0 2px;
+    flex-shrink: 0;
   }
 
   .lane-tabs {
@@ -5275,6 +5357,7 @@
     border-bottom: 1px solid var(--border-subtle);
     overflow-x: auto;
     scrollbar-width: none;
+    flex-shrink: 0;
   }
 
   .lane-tabs::-webkit-scrollbar {
@@ -5390,6 +5473,7 @@
     gap: 8px;
     padding: 10px 12px 6px;
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   .lane-identity {
@@ -5511,6 +5595,7 @@
     padding: 0 12px 9px;
     font-size: 11.5px;
     color: var(--text-muted);
+    flex-shrink: 0;
   }
 
   .tok-breakdown {
@@ -5529,11 +5614,13 @@
     color: var(--status-danger);
     font-size: 11.5px;
     line-height: 1.45;
+    flex-shrink: 0;
   }
 
   /* ==================== Structured Step Timeline ==================== */
   .lane-steps-section {
     border-top: 1px solid var(--border-subtle);
+    flex-shrink: 0;
   }
 
   .steps-accordion-btn {
@@ -5845,6 +5932,7 @@
     gap: 6px;
     padding: 10px 12px;
     border-top: 1px solid var(--border-subtle);
+    flex-shrink: 0;
   }
 
   .sub-label {
@@ -5887,102 +5975,10 @@
     white-space: pre-wrap;
   }
 
-  /* ==================== Section 4: Lead Synthesis Card ==================== */
-  .synth-icon {
-    display: inline-flex;
-    align-items: center;
-    color: var(--status-success);
-  }
-
-  .synth-model-tag {
-    font-size: 10.5px;
-    color: var(--text-faint);
-  }
-
-  .synthesizing-banner {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 10px 12px;
-    border-top: 1px solid var(--border-subtle);
-    font-size: 12px;
-    color: var(--accent);
-  }
-
-  .synthesis-body {
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    padding: 12px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .synth-block {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .exec-summary {
-    font-size: 12.5px;
-    color: var(--text-primary);
-    line-height: 1.65;
-    white-space: pre-wrap;
-  }
-
-  .phase-status-grid {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 6px;
-  }
-
-  .phase-status-grid.compact-phases {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  @media (max-width: 720px) {
-    .phase-status-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-
-  .phase-status-chip {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    padding: 7px 9px;
-    border-radius: 6px;
-    background: color-mix(in srgb, var(--text-primary) 3%, transparent);
-  }
-
-  .phase-chip-top {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    color: var(--text-secondary);
-  }
-
+  /* ==================== Shared Inline Icon & Copy Row Utilities ==================== */
   .role-icon-inline {
     display: inline-flex;
     align-items: center;
-  }
-
-  .phase-chip-name {
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .phase-chip-val {
-    font-size: 11px;
-    color: var(--text-muted);
-    line-height: 1.35;
-  }
-
-  .copy-list {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
   }
 
   .copy-row {
@@ -5999,57 +5995,6 @@
   .copy-row code {
     flex: 1;
     min-width: 0;
-  }
-
-  .deploy-row {
-    color: var(--status-success);
-    background: color-mix(in srgb, var(--status-success) 8%, transparent);
-  }
-
-  .algo-pre {
-    padding: 9px 10px;
-    border-radius: 6px;
-    background: color-mix(in srgb, var(--text-primary) 3%, transparent);
-    font-size: 11.5px;
-    line-height: 1.5;
-    color: var(--text-primary);
-    white-space: pre-wrap;
-    word-break: break-word;
-    max-height: 220px;
-    overflow-y: auto;
-  }
-
-  .gaps-next-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-
-  .gaps-next-grid.single-col {
-    grid-template-columns: 1fr;
-  }
-
-  .synth-subcard {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    padding: 8px 10px;
-    border-radius: 6px;
-    background: color-mix(in srgb, var(--text-primary) 3%, transparent);
-  }
-
-  .synth-subcard.warn-card {
-    background: color-mix(in srgb, var(--status-warning) 8%, transparent);
-  }
-
-  .synthesis-actions {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-    flex-wrap: wrap;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
   }
 
   /* ==================== Sleek Docked Bottom Footer Bar ==================== */
@@ -6249,6 +6194,8 @@
 
   /* ==================== Fullscreen War-Room Command Ribbon ==================== */
   .swarm-panel.fullscreen {
+    flex: 1 1 0;
+    width: 100%;
     height: 100%;
     min-height: 0;
     gap: 0;
@@ -6358,6 +6305,34 @@
     font-weight: 600;
   }
 
+  .synthesis-ribbon-pill {
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+    color: var(--text-secondary);
+  }
+
+  .synthesis-ribbon-pill.ready {
+    border-color: color-mix(in srgb, var(--status-success) 28%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-success) 9%, var(--bg-elevated));
+    color: var(--status-success);
+  }
+
+  .synthesis-ribbon-pill.active {
+    border-color: color-mix(in srgb, var(--status-success) 45%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-success) 16%, var(--bg-elevated));
+    color: var(--status-success);
+    font-weight: 600;
+  }
+
+  .emerald-ready-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--status-success);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--status-success) 24%, transparent);
+    flex-shrink: 0;
+  }
+
   .intel-toggle-btn.active {
     background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated));
     border-color: color-mix(in srgb, var(--accent) 30%, var(--border-subtle));
@@ -6377,6 +6352,7 @@
     flex-direction: column;
     gap: 12px;
     min-width: 0;
+    flex-shrink: 0;
   }
 
   .workspace-intel,
@@ -6385,10 +6361,39 @@
     flex-direction: column;
     gap: 12px;
     min-width: 0;
+    flex-shrink: 0;
+  }
+
+  .sidebar-intel-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
   }
 
   .swarm-panel.fullscreen .swarm-body {
-    flex: 1;
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    padding: 0;
+  }
+
+  .workspace-split.warroom-split {
+    flex-direction: row;
+    align-items: stretch;
+    gap: 0;
+    flex: 1 1 0;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .workspace-split.warroom-split .workspace-primary.warroom-main {
+    order: 1;
+    flex: 1 1 0;
+    min-width: 0;
     min-height: 0;
     overflow: hidden;
     display: flex;
@@ -6397,112 +6402,210 @@
     padding: 10px 14px;
   }
 
-  .workspace-split.warroom-split {
-    flex-direction: row;
-    align-items: stretch;
-    gap: 12px;
-    flex: 1;
-    min-height: 0;
-    overflow: hidden;
-  }
-
-  .workspace-split.warroom-split .workspace-primary {
-    order: 1;
-    flex: 1;
-    min-width: 0;
-    min-height: 0;
-    overflow-y: auto;
-    padding-right: 2px;
-  }
-
-  .workspace-split.warroom-split .workspace-intel {
+  .workspace-split.warroom-split .workspace-intel.warroom-intel-rail {
     order: 2;
-    width: 360px;
-    min-width: 340px;
-    max-width: 380px;
+    width: 380px;
+    min-width: 360px;
+    max-width: 400px;
     flex-shrink: 0;
     min-height: 0;
-    overflow-y: auto;
-    padding-right: 2px;
-    gap: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    overflow: hidden;
+    border-left: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-surface) 42%, var(--bg-app));
+    position: relative;
+    isolation: isolate;
   }
 
   .workspace-intel.intel-hidden {
     display: none;
   }
 
+  /* 3-Tab Segmented Right Intelligence Rail */
+  .intel-rail-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    padding: 8px 10px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .intel-rail-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    min-width: 0;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .intel-rail-tab:hover {
+    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
+    color: var(--text-primary);
+  }
+
+  .intel-rail-tab.active {
+    background: var(--bg-elevated);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .intel-tab-count {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .intel-rail-tab.active .intel-tab-count {
+    color: var(--text-secondary);
+  }
+
+  .intel-rail-scroll {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .rail-empty-card {
+    padding: 20px 14px;
+  }
+
   .warroom-lanes-section {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    flex: 1;
+    flex: 1 1 0;
     min-height: 0;
+    overflow: hidden;
   }
 
   .lanes-grid.warroom-2x2 {
     display: grid;
+    flex: 1 1 0;
+    min-height: 0;
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: repeat(2, minmax(0, 1fr));
     gap: 10px;
-    align-items: stretch;
+    overflow: hidden;
   }
 
   .lanes-grid.warroom-4col {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-    align-items: stretch;
-    flex: 1;
+    flex: 1 1 0;
     min-height: 0;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-rows: minmax(0, 1fr);
+    gap: 10px;
+    overflow: hidden;
   }
 
   @media (max-width: 1280px) {
     .lanes-grid.warroom-4col {
       grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-rows: repeat(2, minmax(0, 1fr));
     }
-    .workspace-split.warroom-split .workspace-intel {
-      width: 320px;
-      min-width: 300px;
+    .workspace-split.warroom-split .workspace-intel.warroom-intel-rail {
+      width: 340px;
+      min-width: 320px;
     }
   }
 
   .lanes-grid.warroom-focus {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-height: 0;
     gap: 10px;
+    overflow: hidden;
+  }
+
+  .lanes-grid.warroom-focus.multi-focus {
+    overflow-y: auto;
+    overflow-x: hidden;
   }
 
   .lane-card.warroom-pane {
     display: flex;
     flex-direction: column;
     min-height: 0;
+    height: 100%;
     overflow: hidden;
-  }
-
-  .lanes-grid.warroom-2x2 .lane-card.warroom-pane {
-    height: clamp(320px, 41vh, 520px);
-  }
-
-  .lanes-grid.warroom-4col .lane-card.warroom-pane {
-    height: clamp(440px, calc(100vh - 260px), 760px);
+    position: relative;
+    isolation: isolate;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
   }
 
   .lane-scroll-area {
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 0;
     min-height: 0;
   }
 
   .lane-card.warroom-pane .lane-scroll-area {
-    flex: 1;
+    flex: 1 1 0;
     min-height: 0;
     overflow-y: auto;
-    padding-right: 2px;
+    overflow-x: hidden;
+    padding: 10px 12px;
+    border-top: 1px solid var(--border-subtle);
+    gap: 10px;
+  }
+
+  .lane-card.warroom-pane .lane-steps-section {
+    border-top: none;
+  }
+
+  .lane-card.warroom-pane .steps-accordion-btn {
+    padding: 4px 0 6px;
   }
 
   .lane-card.warroom-pane .steps-timeline-scroll {
     max-height: none;
     overflow-y: visible;
+    padding: 4px 0 2px;
+  }
+
+  .lane-card.warroom-pane .lane-sub-section {
+    padding: 10px 0 0;
+  }
+
+  .lane-card.warroom-pane .lane-error-row {
+    border-top: none;
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+  }
+
+  .blocker-banner.warroom-blocker {
+    flex-shrink: 0;
+    max-height: 110px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 8px 10px;
+    gap: 6px;
   }
 
   .lane-head-right {
@@ -6552,6 +6655,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    flex-shrink: 0;
   }
 
   .blocker-banner-title {

@@ -2268,6 +2268,9 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
+    overflow: hidden;
+    position: relative;
+    isolation: isolate;
     transition: width 160ms ease;
   }
 
@@ -2286,6 +2289,9 @@
     width: auto;
     max-width: none;
     height: calc(100vh - 20px);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
     border: 1px solid var(--border-strong);
     border-radius: 14px;
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.56);
@@ -2380,11 +2386,13 @@
   }
 
   .swarm-drawer-host {
-    flex: 1;
+    flex: 1 1 0;
     min-height: 0;
+    width: 100%;
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    position: relative;
     padding: 0;
     border: none;
   }
@@ -2504,16 +2512,18 @@
   /* Scrollable Body & Floating Jump Pill */
   .drawer-body-wrap {
     position: relative;
-    flex: 1;
+    flex: 1 1 0;
     min-height: 0;
     display: flex;
     flex-direction: column;
+    overflow: hidden;
   }
 
   .drawer-body {
-    flex: 1;
+    flex: 1 1 0;
     min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
     padding: 16px 18px 24px;
     display: flex;
     flex-direction: column;

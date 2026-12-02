@@ -69,6 +69,16 @@ export const SWARM_CONCURRENCY_OPTIONS = [2, 3, 4]
 export const SWARM_EXEC_MODES = ['adaptive', 'staged', 'concurrent']
 export const SWARM_GATE_STATUSES = ['ready', 'waiting', 'satisfied', 'blocked']
 export const SWARM_REPORTER_INTERVALS = [30, 45, 60, 120]
+export const SWARM_BLACKBOARD_KINDS = [
+  'symbol',
+  'endpoint',
+  'crypto',
+  'hook',
+  'parity',
+  'gateway',
+  'deploy',
+  'finding',
+]
 
 const ROLE_META_MAP = new Map(SWARM_ROLES.map((r) => [r.id, r]))
 const MILESTONE_KEY_SET = new Set(SWARM_MILESTONES)
@@ -175,6 +185,37 @@ export function getSwarmRoleMeta(roleId) {
       descKey: 'aiSwarm.roles.staticAnalyst.desc',
     }
   )
+}
+
+export function getDefaultRerunRolesForPhase(phase, availableRoleIds = SWARM_ROLE_IDS) {
+  const p = Number.isFinite(Number(phase)) ? Math.round(Number(phase)) : 1
+  let defaults
+  let fallback
+  if (p <= 1) {
+    defaults = ['dynamic-debugger', 'algo-restorer', 'service-deployer']
+    fallback = ['static-analyst']
+  } else if (p === 2) {
+    defaults = ['algo-restorer', 'service-deployer']
+    fallback = ['dynamic-debugger']
+  } else if (p === 3) {
+    defaults = ['algo-restorer', 'service-deployer']
+    fallback = ['algo-restorer']
+  } else {
+    defaults = ['service-deployer']
+    fallback = ['service-deployer']
+  }
+
+  const validAvailable = Array.isArray(availableRoleIds)
+    ? availableRoleIds.map((r) => String(r || '').trim()).filter((r) => ROLE_META_MAP.has(r))
+    : []
+  if (validAvailable.length === 0) {
+    return [...defaults]
+  }
+  const availSet = new Set(validAvailable)
+  const matched = defaults.filter((r) => availSet.has(r))
+  if (matched.length > 0) return matched
+  const fallbackMatched = fallback.filter((r) => availSet.has(r))
+  return fallbackMatched.length > 0 ? fallbackMatched : [...defaults]
 }
 
 export function clampSwarmSteps(value, fallback = 30) {
@@ -382,6 +423,13 @@ export function formatSwarmLiveMessage(ev, tr = translate) {
     return tr('aiSwarm.live.blackboardAdded', { title: entryTitle })
   }
 
+  if (phase === 'blackboard_updated') {
+    if (entryTitle) {
+      return tr('aiSwarm.live.blackboardUpdated', { title: entryTitle })
+    }
+    return tr('aiSwarm.live.blackboardUpdatedFallback')
+  }
+
   if (phase === 'synthesizing') {
     return tr('aiSwarm.live.synthesizing')
   }
@@ -422,6 +470,13 @@ export function formatSwarmLiveMessage(ev, tr = translate) {
     const schedFallback = rawMsg.match(/^(?:Scheduler\s*:\s*|调度决策\s*[：:]\s*)(.+)$/i)
     if (schedFallback) {
       return tr('aiSwarm.live.scheduleDecision', { detail: schedFallback[1].trim() })
+    }
+
+    const bbUpdatedFallback = rawMsg.match(
+      /^(?:Blackboard evidence (?:validated\s*&\s*)?updated\s*:\s*|黑板证据已校验更新\s*[：:]\s*)(.+)$/i,
+    )
+    if (bbUpdatedFallback) {
+      return tr('aiSwarm.live.blackboardUpdated', { title: bbUpdatedFallback[1].trim() })
     }
 
     if (/^Live steering injected\b/i.test(rawMsg)) return tr('aiSwarm.live.steeringInjected')
@@ -577,6 +632,26 @@ export function normalizeSwarmStep(raw, fallbackIndex = 1) {
   }
 }
 
+export function normalizeBlackboardRevision(raw, fallbackRev = 0) {
+  if (!raw || typeof raw !== 'object') return null
+  const revNum = Number(raw.revision)
+  const scoreNum = Number(raw.validation_score)
+  return {
+    revision: Number.isFinite(revNum) && revNum >= 0 ? Math.round(revNum) : Math.max(0, fallbackRev),
+    title: typeof raw.title === 'string' ? raw.title : '',
+    kind: String(raw.kind || 'finding').trim().toLowerCase() || 'finding',
+    value: typeof raw.value === 'string' ? raw.value : '',
+    evidence: typeof raw.evidence === 'string' ? raw.evidence : '',
+    reason: typeof raw.reason === 'string' ? raw.reason : '',
+    validation_summary: typeof raw.validation_summary === 'string' ? raw.validation_summary : '',
+    validation_score: Number.isFinite(scoreNum)
+      ? Math.min(100, Math.max(0, Math.round(scoreNum)))
+      : 0,
+    updated_by: typeof raw.updated_by === 'string' ? raw.updated_by.trim() : '',
+    timestamp: typeof raw.timestamp === 'string' ? raw.timestamp : '',
+  }
+}
+
 export function normalizeBlackboardEntry(raw, fallbackIndex = 0) {
   if (!raw || typeof raw !== 'object') return null
   const role = String(raw.role || '').trim()
@@ -584,6 +659,11 @@ export function normalizeBlackboardEntry(raw, fallbackIndex = 0) {
   const value = String(raw.value || '').trim()
   if (!title && !value) return null
   const meta = getSwarmRoleMeta(role)
+  const revNum = Number(raw.revision)
+  const revision = Number.isFinite(revNum) && revNum > 0 ? Math.round(revNum) : 0
+  const history = Array.isArray(raw.history)
+    ? raw.history.map((h, idx) => normalizeBlackboardRevision(h, idx)).filter(Boolean)
+    : []
   return {
     id: String(raw.id || '').trim() || `bb-${role || 'agent'}-${fallbackIndex}-${title.slice(0, 20)}`,
     role: role || meta.id,
@@ -594,6 +674,47 @@ export function normalizeBlackboardEntry(raw, fallbackIndex = 0) {
     value: value || title,
     evidence: typeof raw.evidence === 'string' ? raw.evidence : '',
     timestamp: typeof raw.timestamp === 'string' ? raw.timestamp : '',
+    revision,
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
+    updated_by: typeof raw.updated_by === 'string' ? raw.updated_by.trim() : '',
+    update_reason: typeof raw.update_reason === 'string' ? raw.update_reason : '',
+    validation_summary: typeof raw.validation_summary === 'string' ? raw.validation_summary : '',
+    previous_value: typeof raw.previous_value === 'string' ? raw.previous_value : '',
+    history,
+  }
+}
+
+export function normalizeBlackboardValidation(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {}
+  const scoreVal = Number(src.score)
+  const score = Number.isFinite(scoreVal) ? Math.min(100, Math.max(0, Math.round(scoreVal))) : 0
+  const approved = Boolean(src.approved)
+  const verdictRaw = String(src.verdict || '').trim().toLowerCase()
+  const verdict =
+    verdictRaw === 'approved' || verdictRaw === 'rejected'
+      ? verdictRaw
+      : approved
+        ? 'approved'
+        : 'rejected'
+  return {
+    approved,
+    score,
+    verdict,
+    summary: typeof src.summary === 'string' ? src.summary.trim() : '',
+    issues: toCleanStringList(src.issues),
+    impacted_roles: Array.isArray(src.impacted_roles)
+      ? src.impacted_roles.map((r) => String(r || '').trim()).filter((r) => ROLE_META_MAP.has(r))
+      : [],
+    validator_model: typeof src.validator_model === 'string' ? src.validator_model.trim() : '',
+    fallback: Boolean(src.fallback),
+    prompt_tokens:
+      Number.isFinite(Number(src.prompt_tokens)) && Number(src.prompt_tokens) >= 0
+        ? Math.round(Number(src.prompt_tokens))
+        : 0,
+    completion_tokens:
+      Number.isFinite(Number(src.completion_tokens)) && Number(src.completion_tokens) >= 0
+        ? Math.round(Number(src.completion_tokens))
+        : 0,
   }
 }
 
@@ -1210,6 +1331,81 @@ export async function triggerAISwarmReport(caseId = '') {
   return normalized
 }
 
+export async function updateAISwarmBlackboard(req = {}) {
+  const api = appApi()
+  if (!api?.UpdateAISwarmBlackboard) {
+    throw new Error(translate('aiSwarm.toast.blackboardUpdateUnavailable'))
+  }
+
+  const caseId = resolveCaseId(req.case_id)
+  const rerunRoles = Array.isArray(req.rerun_roles)
+    ? req.rerun_roles.map((r) => String(r || '').trim()).filter((r) => ROLE_META_MAP.has(r))
+    : []
+
+  const payload = {
+    case_id: caseId,
+    entry_id: String(req.entry_id || '').trim(),
+    kind: String(req.kind || '').trim().toLowerCase(),
+    title: String(req.title || '').trim(),
+    value: String(req.value || '').trim(),
+    evidence: String(req.evidence || '').trim(),
+    reason: String(req.reason || '').trim(),
+    auto_rerun: Boolean(req.auto_rerun),
+    rerun_roles: rerunRoles,
+    locale: String(req.locale || get(locale) || 'en').trim(),
+  }
+  const cleanProfileId = String(req.profile_id || '').trim()
+  if (cleanProfileId) {
+    payload.profile_id = cleanProfileId
+  }
+
+  const raw = await api.UpdateAISwarmBlackboard(payload)
+  const validation = normalizeBlackboardValidation(raw?.validation)
+  const entry = raw?.entry ? normalizeBlackboardEntry(raw.entry) : null
+  const session = raw?.session ? normalizeSwarmSession(raw.session) : null
+  const resultRerunRoles = Array.isArray(raw?.rerun_roles)
+    ? raw.rerun_roles.map((r) => String(r || '').trim()).filter((r) => ROLE_META_MAP.has(r))
+    : []
+  const rerunPrompt = typeof raw?.rerun_prompt === 'string' ? raw.rerun_prompt.trim() : ''
+  const updated = Boolean(raw?.updated)
+  const cancelled = Boolean(raw?.cancelled)
+
+  if (session) {
+    if (entry) {
+      session.blackboard = mergeBlackboardEntry(session.blackboard, entry)
+    }
+    aiSwarmSession.set(session)
+    syncSessionState(session)
+    if (cancelled) {
+      aiSwarmRunning.set(false)
+      aiSwarmLaneActivity.set({})
+    }
+  } else if (updated && entry) {
+    aiSwarmSession.update((prev) => {
+      if (!prev) return prev
+      return {
+        ...prev,
+        blackboard: mergeBlackboardEntry(prev.blackboard, entry),
+        updated_at: entry.updated_at || prev.updated_at,
+      }
+    })
+    if (cancelled) {
+      aiSwarmRunning.set(false)
+      aiSwarmLaneActivity.set({})
+    }
+  }
+
+  return {
+    updated,
+    cancelled,
+    entry,
+    validation,
+    session,
+    rerun_roles: resultRerunRoles,
+    rerun_prompt: rerunPrompt,
+  }
+}
+
 export async function pickAPKFile() {
   const api = appApi()
   if (!api?.PickAPKFile) {
@@ -1376,7 +1572,8 @@ export function applySwarmEvent(ev) {
     role &&
     phase !== 'steering_injected' &&
     phase !== 'progress_report' &&
-    phase !== 'schedule_decision'
+    phase !== 'schedule_decision' &&
+    phase !== 'blackboard_updated'
   ) {
     aiSwarmLaneActivity.update((prev) => {
       const next = { ...(prev || {}) }

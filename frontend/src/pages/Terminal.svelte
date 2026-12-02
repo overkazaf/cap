@@ -9,18 +9,27 @@
   import Kbd from '../components/Kbd.svelte'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatDuration, formatTime } from '../lib/format.js'
-
-  const api = () => window?.go?.wailsgui?.App
-
-  let tabs = []
-  let activeTabId = null
-  let tabCounter = 0
-  let blockCounter = 0
-  let showPresets = true
-  let wordWrap = true
+  import {
+    terminalState,
+    activeTerminalTab,
+    ensureDefaultTerminalTab,
+    addTerminalTab,
+    closeTerminalTab,
+    selectTerminalTab,
+    updateTerminalTabInput,
+    clearActiveTerminalSession,
+    executeTerminalCommand,
+    toggleTerminalPresets,
+    toggleTerminalWordWrap,
+    stepTerminalHistory,
+    flushTerminalPersistence,
+  } from '../lib/terminalState.js'
 
   let promptEl
   let viewportEl
+  let mounted = false
+  let lastAutoScrollKey = ''
+  let lastRunningTabKey = ''
 
   const presetSpecs = [
     { key: 'adbDevices', cmd: 'adb devices -l', icon: 'smartphone' },
@@ -31,130 +40,73 @@
     { key: 'workingDir', cmd: 'pwd', icon: 'terminal' },
   ]
 
-  $: activeTab = tabs.find((tItem) => tItem.id === activeTabId) || null
+  $: tabs = $terminalState.tabs
+  $: activeTabId = $terminalState.activeTabId
+  $: showPresets = $terminalState.showPresets
+  $: wordWrap = $terminalState.wordWrap
+  $: activeTab = $activeTerminalTab
   $: presets = presetSpecs.map((p) => ({ ...p, label: $t(`tools.terminal.presets.${p.key}`) }))
 
+  $: activeLastBlock = activeTab?.blocks?.length ? activeTab.blocks[activeTab.blocks.length - 1] : null
+  $: activeScrollKey = activeTab
+    ? `${activeTab.id}:${activeTab.blocks.length}:${activeLastBlock?.id ?? ''}:${activeLastBlock?.status ?? ''}`
+    : ''
+
+  $: if (mounted && activeScrollKey && activeScrollKey !== lastAutoScrollKey) {
+    lastAutoScrollKey = activeScrollKey
+    scrollToBottom()
+  }
+
+  $: {
+    const runningKey = activeTab ? `${activeTab.id}:${activeTab.running ? '1' : '0'}` : ''
+    if (mounted && activeTab && lastRunningTabKey === `${activeTab.id}:1` && !activeTab.running) {
+      focusPrompt()
+    }
+    lastRunningTabKey = runningKey
+  }
+
   function addTab() {
-    tabCounter++
-    const id = `term-${tabCounter}`
-    tabs = [
-      ...tabs,
-      {
-        id,
-        label: `sh-${tabCounter}`,
-        input: '',
-        running: false,
-        blocks: [],
-        history: [],
-        histIdx: -1,
-        draftInput: '',
-      },
-    ]
-    activeTabId = id
+    addTerminalTab()
     focusPrompt()
   }
 
   function closeTab(id) {
-    if (tabs.length <= 1) {
-      clearActiveSession()
-      return
-    }
-    const idx = tabs.findIndex((tItem) => tItem.id === id)
-    tabs = tabs.filter((tItem) => tItem.id !== id)
-    if (activeTabId === id) {
-      const nextIdx = Math.max(0, Math.min(idx, tabs.length - 1))
-      activeTabId = tabs[nextIdx]?.id || null
-    }
+    closeTerminalTab(id)
+    focusPrompt()
+  }
+
+  function selectTab(id) {
+    selectTerminalTab(id)
     focusPrompt()
   }
 
   async function focusPrompt() {
     await tick()
+    if (!mounted) return
     promptEl?.focus()
   }
 
   async function scrollToBottom() {
     await tick()
+    if (!mounted) return
     if (viewportEl) {
       viewportEl.scrollTop = viewportEl.scrollHeight
     }
   }
 
-  function looksLikeError(output) {
-    if (!output) return false
-    const lower = output.toLowerCase()
-    return (
-      lower.startsWith('error:') ||
-      lower.includes('command not found') ||
-      lower.includes('exit status ') ||
-      lower.includes('permission denied') ||
-      lower.includes('no such file or directory')
-    )
-  }
-
   function clearActiveSession() {
     if (!activeTab) return
-    activeTab.blocks = []
-    tabs = tabs
+    clearActiveTerminalSession(activeTab.id)
     focusPrompt()
   }
 
-  async function executeCommand(rawCmd, targetTabId = activeTabId) {
-    const tab = tabs.find((tItem) => tItem.id === targetTabId)
-    if (!tab) return
-    const cmd = String(rawCmd || '').trim()
-    if (!cmd) return
-
-    if (tab.history[tab.history.length - 1] !== cmd) {
-      tab.history = [...tab.history, cmd]
-    }
-    tab.histIdx = -1
-    tab.draftInput = ''
-    tab.input = ''
-
-    if (cmd === 'clear' || cmd === 'cls') {
-      tab.blocks = []
-      tabs = tabs
-      focusPrompt()
-      return
-    }
-
-    const blockId = ++blockCounter
-    const block = {
-      id: blockId,
-      cmd,
-      timestamp: Date.now(),
-      durationMs: null,
-      status: 'running',
-      output: '',
-    }
-    tab.blocks = [...tab.blocks, block]
-    tab.running = true
-    tabs = tabs
-    await scrollToBottom()
-
-    const app = api()
-    const t0 = performance.now()
-
-    try {
-      if (!app?.ExecCommand) {
-        throw new Error(translate('tools.terminal.backendUnavailable'))
+  function executeCommand(rawCmd, targetTabId = activeTabId) {
+    return executeTerminalCommand(rawCmd, targetTabId).then((res) => {
+      if (mounted && res?.cleared) {
+        focusPrompt()
       }
-      const res = await app.ExecCommand(cmd)
-      const out = String(res ?? '').replace(/\n+$/, '')
-      block.output = out
-      block.durationMs = Math.round(performance.now() - t0)
-      block.status = looksLikeError(out) ? 'error' : 'ok'
-    } catch (e) {
-      block.output = `error: ${e?.message || e}`
-      block.durationMs = Math.round(performance.now() - t0)
-      block.status = 'error'
-    } finally {
-      tab.running = false
-      tabs = tabs
-      await scrollToBottom()
-      focusPrompt()
-    }
+      return res
+    })
   }
 
   function handlePromptKeydown(e) {
@@ -176,29 +128,13 @@
 
     if (e.key === 'ArrowUp') {
       e.preventDefault()
-      if (activeTab.history.length === 0) return
-      if (activeTab.histIdx === -1) {
-        activeTab.draftInput = activeTab.input
-        activeTab.histIdx = activeTab.history.length - 1
-      } else {
-        activeTab.histIdx = Math.max(0, activeTab.histIdx - 1)
-      }
-      activeTab.input = activeTab.history[activeTab.histIdx]
-      tabs = tabs
+      stepTerminalHistory('up', activeTab.id)
       return
     }
 
     if (e.key === 'ArrowDown') {
       e.preventDefault()
-      if (activeTab.histIdx === -1) return
-      activeTab.histIdx++
-      if (activeTab.histIdx >= activeTab.history.length) {
-        activeTab.histIdx = -1
-        activeTab.input = activeTab.draftInput || ''
-      } else {
-        activeTab.input = activeTab.history[activeTab.histIdx]
-      }
-      tabs = tabs
+      stepTerminalHistory('down', activeTab.id)
       return
     }
   }
@@ -206,8 +142,7 @@
   function runPreset(preset, event) {
     if (!activeTab) return
     if (event.shiftKey) {
-      activeTab.input = preset.cmd
-      tabs = tabs
+      updateTerminalTabInput(activeTab.id, preset.cmd)
       focusPrompt()
       return
     }
@@ -249,19 +184,23 @@
       const idx = tabs.findIndex((tItem) => tItem.id === activeTabId)
       if (idx >= 0 && tabs.length > 1) {
         const next = (idx + (e.shiftKey ? tabs.length - 1 : 1)) % tabs.length
-        activeTabId = tabs[next].id
-        focusPrompt()
+        selectTab(tabs[next].id)
       }
     }
   }
 
   onMount(() => {
-    addTab()
+    mounted = true
+    ensureDefaultTerminalTab()
     window.addEventListener('keydown', handleGlobalKey)
+    scrollToBottom()
+    focusPrompt()
   })
 
   onDestroy(() => {
+    mounted = false
     window.removeEventListener('keydown', handleGlobalKey)
+    flushTerminalPersistence({ onlyIfPending: true })
   })
 </script>
 
@@ -276,10 +215,7 @@
             role="tab"
             aria-selected={tab.id === activeTabId}
             class="tab-select"
-            on:click={() => {
-              activeTabId = tab.id
-              focusPrompt()
-            }}
+            on:click={() => selectTab(tab.id)}
           >
             <Icon name="terminal" size={12} />
             <span class="mono">{tab.label}</span>
@@ -311,7 +247,7 @@
         icon="sparkles"
         active={showPresets}
         title={$t('tools.terminal.presetsToggleTitle')}
-        on:click={() => (showPresets = !showPresets)}
+        on:click={() => toggleTerminalPresets()}
       >
         {$t('tools.terminal.presetsBtn')}
       </Button>
@@ -321,7 +257,7 @@
         icon="rows"
         active={wordWrap}
         title={$t('tools.terminal.wrapToggleTitle')}
-        on:click={() => (wordWrap = !wordWrap)}
+        on:click={() => toggleTerminalWordWrap()}
       >
         {$t('tools.terminal.wrapBtn')}
       </Button>
@@ -405,9 +341,9 @@
                 {#if block.status === 'running'}
                   <Badge variant="accent" size="xs" dot pulse>{$t('tools.terminal.runningBadge')}</Badge>
                 {:else if block.status === 'error'}
-                  <Badge variant="danger" size="xs" mono>{$t('tools.terminal.statusErr')} · {formatDuration(block.durationMs)}</Badge>
+                  <Badge variant="danger" size="xs" mono>{$t('tools.terminal.statusErr')}{#if block.durationMs !== null && block.durationMs !== undefined} · {formatDuration(block.durationMs)}{/if}</Badge>
                 {:else}
-                  <Badge variant="success" size="xs" mono>{$t('tools.terminal.statusOk')} · {formatDuration(block.durationMs)}</Badge>
+                  <Badge variant="success" size="xs" mono>{$t('tools.terminal.statusOk')}{#if block.durationMs !== null && block.durationMs !== undefined} · {formatDuration(block.durationMs)}{/if}</Badge>
                 {/if}
                 <div class="block-actions">
                   <button
@@ -459,8 +395,9 @@
         bind:this={promptEl}
         type="text"
         class="prompt-input mono"
-        bind:value={activeTab.input}
+        value={activeTab.input}
         disabled={activeTab.running}
+        on:input={(e) => updateTerminalTabInput(activeTab.id, e.currentTarget.value)}
         on:keydown={handlePromptKeydown}
         placeholder={$t('tools.terminal.promptPlaceholder')}
         spellcheck="false"

@@ -124,6 +124,7 @@ type JadxInfo struct {
 	Available bool   `json:"available"`
 	Path      string `json:"path,omitempty"`
 	Version   string `json:"version,omitempty"`
+	JavaHome  string `json:"java_home,omitempty"`
 	Issue     string `json:"issue,omitempty"`
 }
 

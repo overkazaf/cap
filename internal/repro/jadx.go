@@ -87,27 +87,12 @@ func DetectJadx(preferred string) JadxInfo {
 		if firstFoundPath == "" {
 			firstFoundPath = cand
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), jadxProbeTimeout)
-		cmd := exec.CommandContext(ctx, cand, "--version")
-		out, runErr := cmd.CombinedOutput()
-		cancel()
-		if runErr == nil {
-			ver := firstNonEmptyLine(string(out))
-			if ver == "" {
-				ver = "unknown"
-			}
-			return JadxInfo{
-				Available: true,
-				Path:      cand,
-				Version:   ver,
-			}
+		info := probeJadxBinary(cand)
+		if info.Available {
+			return info
 		}
-		if firstIssue == "" {
-			msg := firstNonEmptyLine(string(out))
-			if msg == "" {
-				msg = runErr.Error()
-			}
-			firstIssue = fmt.Sprintf("%s --version failed: %s", cand, msg)
+		if firstIssue == "" && info.Issue != "" {
+			firstIssue = info.Issue
 		}
 	}
 
@@ -205,6 +190,7 @@ func DecompileAPK(ctx context.Context, apkPath, jadxPath, cacheDir string, maxCl
 			defer cancel()
 		}
 		cmd := exec.CommandContext(runCtx, jInfo.Path, "--no-res", "--deobf", "-d", workspaceDir, absAPK)
+		cmd.Env = buildJadxRunEnv(os.Environ(), jInfo.JavaHome, absCacheDir)
 		out, runErr := cmd.CombinedOutput()
 		if runErr == nil || hasJavaFiles(workspaceDir) {
 			usedJadx = true
@@ -267,6 +253,8 @@ func DecompileAPK(ctx context.Context, apkPath, jadxPath, cacheDir string, maxCl
 	}, nil
 }
 
+var jadxWrapperJavaHomeRe = regexp.MustCompile(`JAVA_HOME=["']?\$\{JAVA_HOME:-([^}"']+)\}["']?`)
+
 func probeSingleJadx(binPath string) JadxInfo {
 	cand := strings.TrimSpace(binPath)
 	if cand == "" {
@@ -279,21 +267,173 @@ func probeSingleJadx(binPath string) JadxInfo {
 	if err != nil || st.IsDir() {
 		return JadxInfo{Available: false, Path: cand, Issue: fmt.Sprintf("jadx binary not found at %q", cand)}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), jadxProbeTimeout)
-	defer cancel()
-	out, runErr := exec.CommandContext(ctx, cand, "--version").CombinedOutput()
-	if runErr != nil {
-		return JadxInfo{
-			Available: false,
-			Path:      cand,
-			Issue:     fmt.Sprintf("%s --version failed: %s", cand, firstNonEmptyLine(string(out))),
+	return probeJadxBinary(cand)
+}
+
+func probeJadxBinary(cand string) JadxInfo {
+	runProbe := func(javaHome string) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), jadxProbeTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, cand, "--version")
+		if javaHome != "" {
+			cmd.Env = withJavaHomeEnv(os.Environ(), javaHome)
+		}
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	out, runErr := runProbe("")
+	if runErr == nil {
+		ver := firstNonEmptyLine(out)
+		if ver == "" {
+			ver = "unknown"
+		}
+		return JadxInfo{Available: true, Path: cand, Version: ver}
+	}
+
+	// Retry with modern JDK candidates when inherited JAVA_HOME is missing or too old
+	// (e.g. macOS legacy Java 8 plugin in JAVA_HOME shadowing Homebrew OpenJDK 11+).
+	for _, jh := range discoverModernJavaHomes(cand) {
+		retryOut, retryErr := runProbe(jh)
+		if retryErr == nil {
+			ver := firstNonEmptyLine(retryOut)
+			if ver == "" {
+				ver = "unknown"
+			}
+			return JadxInfo{Available: true, Path: cand, Version: ver, JavaHome: jh}
 		}
 	}
-	ver := firstNonEmptyLine(string(out))
-	if ver == "" {
-		ver = "unknown"
+
+	msg := firstNonEmptyLine(out)
+	if msg == "" {
+		msg = runErr.Error()
 	}
-	return JadxInfo{Available: true, Path: cand, Version: ver}
+	return JadxInfo{
+		Available: false,
+		Path:      cand,
+		Issue:     fmt.Sprintf("%s --version failed: %s", cand, msg),
+	}
+}
+
+func discoverModernJavaHomes(jadxBinPath string) []string {
+	var candidates []string
+	seen := make(map[string]bool)
+	add := func(dir string) {
+		clean := filepath.Clean(strings.TrimSpace(dir))
+		if clean == "" || clean == "." || seen[clean] {
+			return
+		}
+		javaBin := filepath.Join(clean, "bin", "java")
+		fi, err := os.Stat(javaBin)
+		if err != nil || fi.IsDir() {
+			return
+		}
+		seen[clean] = true
+		candidates = append(candidates, clean)
+	}
+
+	// 1. Parse wrapper script fallback JAVA_HOME (e.g. Homebrew jadx wrapper).
+	if fi, err := os.Stat(jadxBinPath); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 && fi.Size() <= 8192 {
+		if raw, rErr := os.ReadFile(jadxBinPath); rErr == nil {
+			if m := jadxWrapperJavaHomeRe.FindStringSubmatch(string(raw)); len(m) == 2 {
+				add(m[1])
+			}
+		}
+	}
+
+	// 2. Standard macOS / Homebrew / Linux modern OpenJDK locations.
+	staticDirs := []string{
+		"/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home",
+		"/usr/local/opt/openjdk/libexec/openjdk.jdk/Contents/Home",
+		"/usr/lib/jvm/default-java",
+	}
+	for _, d := range staticDirs {
+		add(d)
+	}
+
+	globPatterns := []string{
+		"/opt/homebrew/opt/openjdk@*/libexec/openjdk.jdk/Contents/Home",
+		"/usr/local/opt/openjdk@*/libexec/openjdk.jdk/Contents/Home",
+		"/Library/Java/JavaVirtualMachines/*/Contents/Home",
+		"/usr/lib/jvm/java-*-openjdk*",
+	}
+	for _, pat := range globPatterns {
+		matches, _ := filepath.Glob(pat)
+		// Reverse sort so newer JDK versions (e.g. 25, 21, 17) are probed before older ones.
+		sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+		for _, m := range matches {
+			add(m)
+		}
+	}
+
+	return candidates
+}
+
+func withJavaHomeEnv(baseEnv []string, javaHome string) []string {
+	cleanHome := strings.TrimSpace(javaHome)
+	if cleanHome == "" {
+		return append([]string(nil), baseEnv...)
+	}
+	binDir := filepath.Join(cleanHome, "bin")
+	out := make([]string, 0, len(baseEnv)+2)
+	pathUpdated := false
+	for _, kv := range baseEnv {
+		switch {
+		case strings.HasPrefix(kv, "JAVA_HOME="):
+			continue
+		case strings.HasPrefix(kv, "PATH="):
+			cur := strings.TrimPrefix(kv, "PATH=")
+			if cur != "" {
+				out = append(out, "PATH="+binDir+string(os.PathListSeparator)+cur)
+			} else {
+				out = append(out, "PATH="+binDir)
+			}
+			pathUpdated = true
+		default:
+			out = append(out, kv)
+		}
+	}
+	out = append(out, "JAVA_HOME="+cleanHome)
+	if !pathUpdated {
+		out = append(out, "PATH="+binDir)
+	}
+	return out
+}
+
+func buildJadxRunEnv(baseEnv []string, javaHome, absCacheDir string) []string {
+	env := withJavaHomeEnv(baseEnv, javaHome)
+	if strings.TrimSpace(absCacheDir) == "" {
+		return env
+	}
+	hasEnvKey := func(key string) bool {
+		prefix := key + "="
+		for _, kv := range env {
+			if strings.HasPrefix(kv, prefix) && strings.TrimSpace(strings.TrimPrefix(kv, prefix)) != "" {
+				return true
+			}
+		}
+		return false
+	}
+
+	runtimeBase := filepath.Join(absCacheDir, ".jadx-runtime")
+	dirSpecs := []struct {
+		key string
+		sub string
+	}{
+		{"JADX_CONFIG_DIR", "config"},
+		{"JADX_CACHE_DIR", "cache"},
+		{"JADX_TMP_DIR", "tmp"},
+	}
+	for _, spec := range dirSpecs {
+		if hasEnvKey(spec.key) {
+			continue
+		}
+		dir := filepath.Join(runtimeBase, spec.sub)
+		if err := os.MkdirAll(dir, 0o700); err == nil {
+			env = append(env, spec.key+"="+dir)
+		}
+	}
+	return env
 }
 
 func computeJadxCacheKey(absPath string, mtimeNano, size int64) string {

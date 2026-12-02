@@ -22,6 +22,7 @@ import (
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/redaction"
+	"github.com/overkazaf/cap/internal/store/sqlite"
 	"github.com/overkazaf/cap/internal/types"
 )
 
@@ -909,3 +910,124 @@ EOF
 	}
 }
 
+
+func TestPromoteGatewayWorkspacePathAndFlowsInspectHostPort(t *testing.T) {
+	flow := &types.Flow{
+		ID:        "flow-local-port-1",
+		Timestamp: time.Now().UTC(),
+		Method:    "POST",
+		URL:       "http://127.0.0.1:54321/api/v1/order/sign-check",
+		Host:      "127.0.0.1:54321",
+		Path:      "/api/v1/order/sign-check",
+		ReqHeaders: map[string]string{
+			"Content-Type": "application/json",
+			"X-App-Id":     "cap-minisign-v1",
+			"X-Signature":  "9462c7b3c6b4ddc089eae9039882efee",
+		},
+		ReqBody:      []byte(`{"order_id":"ORD-1","amount":100}`),
+		ReqBodyType:  "json",
+		Status:       200,
+		RespBody:     []byte(`{"code":0,"status":"ok"}`),
+		RespBodyType: "json",
+	}
+
+	app := newTestExpertToolsApp(t)
+	sqlStore, err := sqlite.New(filepath.Join(app.certDir, "flows.db"))
+	if err != nil {
+		t.Fatalf("sqlite.New: %v", err)
+	}
+	defer sqlStore.Close()
+	if err := sqlStore.SaveFlow(flow); err != nil {
+		t.Fatalf("SaveFlow: %v", err)
+	}
+	app.store = sqlStore
+	reCase, err := app.UpsertRECase(notes.UpsertCaseRequest{
+		Name:        "Workspace Promote Regression",
+		PackageName: "com.caplab.minisign",
+	})
+	if err != nil {
+		t.Fatalf("UpsertRECase: %v", err)
+	}
+
+	toolCtx := newAgentToolContext(ai.AgentRunRequest{CaseID: reCase.ID})
+	handler := app.makeAllExpertToolHandler(toolCtx)
+
+	// 1. flows_inspect(host="127.0.0.1") must match stored flow Host="127.0.0.1:54321".
+	rawFlows, err := handler(context.Background(), ai.AgentToolCall{
+		Tool: "flows_inspect",
+		Args: map[string]any{
+			"host":   "127.0.0.1",
+			"search": "sign-check",
+		},
+	})
+	if err != nil {
+		t.Fatalf("flows_inspect error: %v", err)
+	}
+	var flowsOut struct {
+		TotalReturned int `json:"total_returned"`
+		Flows         []struct {
+			ID string `json:"id"`
+		} `json:"flows"`
+	}
+	if err := json.Unmarshal([]byte(rawFlows), &flowsOut); err != nil {
+		t.Fatalf("unmarshal flows_inspect: %v (%s)", err, rawFlows)
+	}
+	if flowsOut.TotalReturned != 1 || len(flowsOut.Flows) != 1 || flowsOut.Flows[0].ID != flow.ID {
+		t.Fatalf("expected flows_inspect host=127.0.0.1 to match %q, got %s", flow.ID, rawFlows)
+	}
+
+	// 2. Write a verified Python signer into the case workspace and promote via workspace_path.
+	signerPy := "import json, sys\nprint(json.dumps({'sign': '9462c7b3c6b4ddc089eae9039882efee'}))\n"
+	if _, err := handler(context.Background(), ai.AgentToolCall{
+		Tool: "workspace_file",
+		Args: map[string]any{
+			"action":  "write",
+			"path":    "minisign_signer.py",
+			"content": signerPy,
+		},
+	}); err != nil {
+		t.Fatalf("workspace_file write: %v", err)
+	}
+
+	// Traversal must be rejected cleanly.
+	if _, err := handler(context.Background(), ai.AgentToolCall{
+		Tool: "promote_gateway",
+		Args: map[string]any{
+			"signer_name":    "evil-signer",
+			"workspace_path": "../escape.py",
+		},
+	}); err == nil {
+		t.Fatalf("expected path traversal in workspace_path to fail")
+	}
+
+	// Promote using displayed ~/.cap/workspaces/<caseID>/minisign_signer.py hint with engine auto-detection.
+	rawPromote, err := handler(context.Background(), ai.AgentToolCall{
+		Tool: "promote_gateway",
+		Args: map[string]any{
+			"signer_name":    "minisign-ws-signer",
+			"workspace_path": "~/.cap/workspaces/" + reCase.ID + "/minisign_signer.py",
+			"flow_id":        flow.ID,
+			"route_slug":     "minisign-ws-check",
+			"target_header":  "X-Signature",
+		},
+	})
+	if err != nil {
+		t.Fatalf("promote_gateway(workspace_path) failed: %v", err)
+	}
+	var promoteOut map[string]any
+	if err := json.Unmarshal([]byte(rawPromote), &promoteOut); err != nil {
+		t.Fatalf("unmarshal promote_gateway: %v", err)
+	}
+	if promoteOut["workspace_path"] != "minisign_signer.py" {
+		t.Errorf("expected workspace_path=minisign_signer.py, got %v", promoteOut["workspace_path"])
+	}
+	if promoteOut["bound"] != true || promoteOut["endpoint_path"] != "/gw/minisign-ws-check" {
+		t.Errorf("unexpected promote_gateway output: %s", rawPromote)
+	}
+	if promoteOut["gateway_running"] != false {
+		t.Errorf("expected gateway_running=false when server stopped, got %v", promoteOut["gateway_running"])
+	}
+	if hint, _ := promoteOut["next_step_hint"].(string); hint == "" {
+		t.Errorf("expected next_step_hint when gateway server is stopped")
+	}
+}

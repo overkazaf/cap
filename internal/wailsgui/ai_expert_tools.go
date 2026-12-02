@@ -134,8 +134,8 @@ func extraExpertToolSpecs() []ai.AgentToolSpec {
 		},
 		{
 			Name:        "promote_gateway",
-			Description: "Promote a verified signer script/endpoint into CAP's Open API Gateway and optionally publish a captured flow as a /gw/<slug> route.",
-			ArgsHint:    `{"case_id": "optional", "signer_name": "name", "engine": "python|node|shell|unidbg|qiling|http", "script_code": "verified signer script", "flow_id": "optional flow ID to publish as /gw/<slug>", "route_slug": "optional slug", "target_header": "optional header name (e.g. X-Sign)", "require_proxy": false, "require_device": false}`,
+			Description: "Promote a verified signer script/endpoint into CAP's Open API Gateway and optionally publish a captured flow as a /gw/<slug> route. Prefer passing workspace_path (relative path inside the case workspace, e.g. \"minisign_signer.py\") instead of inlining large script_code. For python/node/shell engines, the script receives Gateway SignerInput JSON on stdin ({\"method\",\"url\",\"path\",\"query\",\"headers\",\"body\",\"timestamp\",\"nonce\"}) and prints JSON ({\"sign\":\"...\",\"headers\":{...}}) to stdout.",
+			ArgsHint:    `{"case_id": "optional", "signer_name": "name", "engine": "python|node|shell|unidbg|qiling|http", "workspace_path": "preferred: relative script path in case workspace (e.g. signer.py)", "script_code": "optional inline script if workspace_path is omitted", "flow_id": "optional flow ID to publish as /gw/<slug>", "route_slug": "optional slug", "target_header": "optional header name (e.g. X-Sign)", "require_proxy": false, "require_device": false}`,
 		},
 		{
 			Name:        "export_deployment",
@@ -971,11 +971,54 @@ func (a *App) toolPromoteGateway(ctx context.Context, toolCtx *agentToolContext,
 		caseID = ""
 	}
 
+	engine := argString(args, "engine")
+	scriptCode := argRawString(args, "script_code")
+	rawWorkspacePath := firstNonEmpty(argRawString(args, "workspace_path"), argRawString(args, "script_path"))
+	loadedWorkspaceRel := ""
+	if strings.TrimSpace(scriptCode) == "" && strings.TrimSpace(rawWorkspacePath) != "" {
+		wsCaseID := firstNonEmpty(argRawString(args, "case_id"), ctxCaseID, defaultScratchpadCaseID)
+		wsDir, wsErr := a.workspaceDirForCase(wsCaseID)
+		if wsErr != nil {
+			return "", fmt.Errorf("resolve case workspace for promote_gateway: %w", wsErr)
+		}
+		relCandidate := normalizeWorkspaceRelHint(rawWorkspacePath, wsDir, wsCaseID)
+		absPath, relSlash, resErr := resolveWorkspacePath(wsDir, relCandidate, false)
+		if resErr != nil {
+			return "", fmt.Errorf("resolve workspace_path %q: %w", rawWorkspacePath, resErr)
+		}
+		fi, statErr := os.Stat(absPath)
+		if statErr != nil {
+			return "", fmt.Errorf("stat workspace_path %q: %w", relSlash, statErr)
+		}
+		if fi.IsDir() || !fi.Mode().IsRegular() {
+			return "", fmt.Errorf("workspace_path %q is not a regular file", relSlash)
+		}
+		rawBytes, truncated, readErr := readBoundedFile(absPath, maxWorkspaceWriteBytes)
+		if readErr != nil {
+			return "", fmt.Errorf("read workspace_path %q: %w", relSlash, readErr)
+		}
+		if truncated {
+			return "", fmt.Errorf("workspace_path %q exceeds %d-byte script cap", relSlash, maxWorkspaceWriteBytes)
+		}
+		scriptCode = string(rawBytes)
+		loadedWorkspaceRel = relSlash
+		if strings.TrimSpace(engine) == "" {
+			switch strings.ToLower(filepath.Ext(absPath)) {
+			case ".py":
+				engine = pipeline.EnginePython
+			case ".js", ".mjs", ".cjs":
+				engine = pipeline.EngineNode
+			case ".sh":
+				engine = pipeline.EngineShell
+			}
+		}
+	}
+
 	req := pipeline.PromoteSignerRequest{
 		CaseID:        caseID,
 		SignerName:    argString(args, "signer_name"),
-		Engine:        argString(args, "engine"),
-		ScriptCode:    argRawString(args, "script_code"),
+		Engine:        engine,
+		ScriptCode:    scriptCode,
 		Command:       argString(args, "command"),
 		EndpointURL:   argString(args, "endpoint_url"),
 		TimeoutSec:    argInt(args, "timeout_sec", 0),
@@ -994,13 +1037,16 @@ func (a *App) toolPromoteGateway(ctx context.Context, toolCtx *agentToolContext,
 	}
 
 	routeURL := ""
-	if res.EndpointPath != "" {
-		listenAddr := gateway.DefaultListenAddr
-		if gwMgr, gwErr := a.ensureGatewayManager(); gwErr == nil && gwMgr != nil {
-			if cfgAddr := strings.TrimSpace(gwMgr.GetConfig().ListenAddr); cfgAddr != "" {
-				listenAddr = cfgAddr
-			}
+	gatewayRunning := false
+	gatewayListenAddr := gateway.DefaultListenAddr
+	if gwMgr, gwErr := a.ensureGatewayManager(); gwErr == nil && gwMgr != nil {
+		gatewayRunning = gwMgr.IsRunning()
+		if addr := strings.TrimSpace(gwMgr.ListenAddr()); addr != "" {
+			gatewayListenAddr = addr
 		}
+	}
+	if res.EndpointPath != "" {
+		listenAddr := gatewayListenAddr
 		if strings.HasPrefix(listenAddr, "0.0.0.0:") {
 			listenAddr = "127.0.0.1:" + strings.TrimPrefix(listenAddr, "0.0.0.0:")
 		} else if strings.HasPrefix(listenAddr, ":") {
@@ -1009,17 +1055,51 @@ func (a *App) toolPromoteGateway(ctx context.Context, toolCtx *agentToolContext,
 		routeURL = "http://" + listenAddr + res.EndpointPath
 	}
 
-	return compactJSON(map[string]any{
-		"signer_id":     res.SignerID,
-		"signer_name":   res.SignerName,
-		"script_path":   res.ScriptPath,
-		"route_id":      res.RouteID,
-		"route_slug":    res.RouteSlug,
-		"endpoint_path": res.EndpointPath,
-		"route_url":     routeURL,
-		"bound":         res.Bound,
-		"message":       res.Message,
-	}), nil
+	out := map[string]any{
+		"signer_id":           res.SignerID,
+		"signer_name":         res.SignerName,
+		"script_path":         res.ScriptPath,
+		"route_id":            res.RouteID,
+		"route_slug":          res.RouteSlug,
+		"endpoint_path":       res.EndpointPath,
+		"route_url":           routeURL,
+		"gateway_running":     gatewayRunning,
+		"gateway_listen_addr": gatewayListenAddr,
+		"bound":               res.Bound,
+		"message":             res.Message,
+	}
+	if loadedWorkspaceRel != "" {
+		out["workspace_path"] = loadedWorkspaceRel
+	}
+	if !gatewayRunning && routeURL != "" {
+		out["next_step_hint"] = "CAP Gateway HTTP server is currently stopped so route_url is not listening yet. Verify the promoted signer directly with verify_parity(signer_id, flow_id) and run export_deployment to generate the production OpenAPI/Dockerfile/docker-compose bundle."
+	}
+	return compactJSON(out), nil
+}
+
+// normalizeWorkspaceRelHint trims an optional case workspace prefix (such as
+// "<wsDir>/file.py" or "~/.cap/workspaces/<caseID>/file.py") so callers that
+// echo a displayed workspace path still resolve safely through resolveWorkspacePath.
+func normalizeWorkspaceRelHint(rawPath, wsDir, caseID string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return ""
+	}
+	slashPath := filepath.ToSlash(trimmed)
+	slashWS := strings.TrimRight(filepath.ToSlash(filepath.Clean(wsDir)), "/")
+	if slashWS != "" && strings.HasPrefix(slashPath, slashWS+"/") {
+		return strings.TrimPrefix(slashPath, slashWS+"/")
+	}
+	if safeID, err := validateSafeWorkspaceCaseID(caseID); err == nil {
+		marker := "/workspaces/" + safeID + "/"
+		if idx := strings.Index(slashPath, marker); idx >= 0 {
+			prefix := slashPath[:idx]
+			if prefix == "~" || prefix == "~/.cap" || strings.HasSuffix(prefix, "/.cap") {
+				return slashPath[idx+len(marker):]
+			}
+		}
+	}
+	return trimmed
 }
 
 // --- Expert Tool 8: export_deployment ---

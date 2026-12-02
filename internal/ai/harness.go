@@ -3697,12 +3697,18 @@ func sanitizeFindings(raw []string, fallbackSummary string, redact bool, profile
 		add(item)
 	}
 	if len(out) == 0 && strings.TrimSpace(fallbackSummary) != "" {
-		for _, line := range strings.Split(strings.ReplaceAll(fallbackSummary, "\r\n", "\n"), "\n") {
-			lt := strings.TrimSpace(strings.TrimLeft(line, "-*• "))
-			if lt != "" {
-				add(lt)
-				if len(out) >= 5 {
-					break
+		trimmedFallback := strings.TrimSpace(fallbackSummary)
+		// Never split an unparsed/truncated JSON decision object line-by-line into bogus findings.
+		isBrokenJSON := (strings.HasPrefix(trimmedFallback, "{") || strings.HasPrefix(trimmedFallback, "```json")) &&
+			(strings.Contains(trimmedFallback, `"thought"`) || strings.Contains(trimmedFallback, `"action"`) || strings.Contains(trimmedFallback, `"tool"`))
+		if !isBrokenJSON {
+			for _, line := range strings.Split(strings.ReplaceAll(fallbackSummary, "\r\n", "\n"), "\n") {
+				lt := strings.TrimSpace(strings.TrimLeft(line, "-*• "))
+				if lt != "" {
+					add(lt)
+					if len(out) >= 5 {
+						break
+					}
 				}
 			}
 		}

@@ -1870,3 +1870,109 @@ func TestSwarmConversationalReplySelectiveResumeAndMaterialSwap(t *testing.T) {
 		}
 	}
 }
+
+func TestSwarmMilestonesRoleScopedMalformedJSONAndReasoningTokens(t *testing.T) {
+	// 1. Role-scoped milestone gating + negative/pending Blackboard filter.
+	runner := &SwarmRunner{}
+	sess := &SwarmSession{
+		ID:         "swm-role-scope",
+		CaseID:     "case-role-scope",
+		Milestones: defaultSwarmMilestones(),
+	}
+	active := &activeSwarmRun{session: sess}
+
+	// Phase 1 (static-analyst) publishing crypto/parity/hook/gateway must NEVER falsely verify downstream milestones.
+	for _, entry := range []SwarmBlackboardEntry{
+		{Role: SwarmRoleStatic, Kind: "crypto", Title: "Static XOR key", Value: "cap_mini_secret_2026"},
+		{Role: SwarmRoleStatic, Kind: "parity", Title: "Known-answer vector", Value: "ORD-BOOT"},
+		{Role: SwarmRoleStatic, Kind: "hook", Title: "Suggested hook target", Value: "ApiSigner.signRequest"},
+		{Role: SwarmRoleStatic, Kind: "gateway", Title: "Deploy hint", Value: "/api/v1/order/sign-check"},
+	} {
+		runner.updateMilestonesFromBlackboardEntry(active, "", entry, nil)
+	}
+	if sess.Milestones[SwarmMilestoneStaticMapped] != MilestoneStatusVerified {
+		t.Fatalf("expected static_mapped=verified, got %+v", sess.Milestones)
+	}
+	for _, mKey := range []string{
+		SwarmMilestoneDynamicCaptured,
+		SwarmMilestoneAlgoReproduced,
+		SwarmMilestoneParityVerified,
+		SwarmMilestoneServiceDeployed,
+	} {
+		if sess.Milestones[mKey] != MilestoneStatusPending {
+			t.Errorf("static-analyst falsely updated downstream milestone %q to %q", mKey, sess.Milestones[mKey])
+		}
+	}
+
+	// Negative / pending parity & deploy Blackboard entries must NOT verify parity_verified / service_deployed.
+	runner.updateMilestonesFromBlackboardEntry(active, "", SwarmBlackboardEntry{
+		Role:  SwarmRoleAlgo,
+		Kind:  "parity",
+		Title: "Signer selftest currently RED (golden mismatch)",
+		Value: "AssertionError mismatch",
+	}, nil)
+	if sess.Milestones[SwarmMilestoneParityVerified] != MilestoneStatusPending {
+		t.Fatalf("negative parity entry falsely verified parity_verified: %+v", sess.Milestones)
+	}
+	runner.updateMilestonesFromBlackboardEntry(active, "", SwarmBlackboardEntry{
+		Role:  SwarmRoleDeploy,
+		Kind:  "gateway",
+		Title: "Phase 4 promotion initiated",
+		Value: "pending promote_gateway call",
+	}, nil)
+	if sess.Milestones[SwarmMilestoneServiceDeployed] != MilestoneStatusPending {
+		t.Fatalf("pending deploy entry falsely verified service_deployed: %+v", sess.Milestones)
+	}
+
+	// Positive entries from owning roles DO verify their milestones.
+	runner.updateMilestonesFromBlackboardEntry(active, "", SwarmBlackboardEntry{
+		Role:  SwarmRoleAlgo,
+		Kind:  "parity",
+		Title: "flow-minisign-001 exact match",
+		Value: "32-byte exact match",
+	}, nil)
+	if sess.Milestones[SwarmMilestoneParityVerified] != MilestoneStatusVerified || sess.Milestones[SwarmMilestoneAlgoReproduced] != MilestoneStatusVerified {
+		t.Fatalf("positive algo parity entry did not verify algo/parity milestones: %+v", sess.Milestones)
+	}
+	runner.updateMilestonesFromBlackboardEntry(active, "", SwarmBlackboardEntry{
+		Role:  SwarmRoleDeploy,
+		Kind:  "deploy",
+		Title: "Production bundle exported",
+		Value: "openapi.json + Dockerfile + docker-compose.yml",
+	}, nil)
+	if sess.Milestones[SwarmMilestoneServiceDeployed] != MilestoneStatusVerified {
+		t.Fatalf("positive deploy entry did not verify service_deployed: %+v", sess.Milestones)
+	}
+
+	// 2. Malformed/truncated JSON fallback must NEVER be split into bogus findings or Blackboard entries.
+	brokenJSON := "{\n  \"thought\": \"Step 2 succeeded\",\n  \"plan\": \"Pin sample\",\n  \"action\": \"tool\",\n  \"tool\": \"record_finding\"\n"
+	sanitized := sanitizeFindings(nil, brokenJSON, true, nil)
+	if len(sanitized) != 0 {
+		t.Fatalf("expected sanitizeFindings to ignore broken JSON blob, got %+v", sanitized)
+	}
+	drafts := findingsToBlackboardDrafts(SwarmRoleDynamic, []string{
+		"{",
+		`"thought": "truncated"`,
+		`"action": "tool",`,
+		"Captured flow-minisign-001 HTTP 200",
+	})
+	if len(drafts) != 1 || drafts[0].Value != "Captured flow-minisign-001 HTTP 200" {
+		t.Fatalf("expected only real finding in drafts, got %+v", drafts)
+	}
+
+	// 3. Reasoning models and JSON repair turns get adequate MaxTokens floors.
+	glmProf := ProviderConfig{ID: "glm-5.3", Model: "glm-5.3", MaxTokens: 4096}
+	if eff := effectiveSwarmTurnProfile(glmProf, 0); eff.MaxTokens != 8192 {
+		t.Fatalf("expected reasoning model floor 8192, got %d", eff.MaxTokens)
+	}
+	if eff := effectiveSwarmTurnProfile(glmProf, 2); eff.MaxTokens != 16384 {
+		t.Fatalf("expected repairTurn=2 floor 16384, got %d", eff.MaxTokens)
+	}
+	plainProf := ProviderConfig{ID: "gpt", Model: "gpt-4.1", MaxTokens: 4096}
+	if eff := effectiveSwarmTurnProfile(plainProf, 0); eff.MaxTokens != 4096 {
+		t.Fatalf("expected non-reasoning primary turn to preserve 4096, got %d", eff.MaxTokens)
+	}
+	if eff := effectiveSwarmTurnProfile(plainProf, 1); eff.MaxTokens != 8192 {
+		t.Fatalf("expected repairTurn=1 floor 8192, got %d", eff.MaxTokens)
+	}
+}

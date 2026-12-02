@@ -93,7 +93,7 @@ const (
 	maxSwarmBlackboardEntries        = 200
 	maxSwarmBlackboardInPrompt       = 48
 	maxSwarmContextBytes             = 24 * 1024
-	maxSwarmPromptStepBytes          = 4096
+	maxSwarmPromptStepBytes          = 8192
 	maxSwarmWorkingMemoryPromptBytes = 10000
 	maxSwarmJSONRepairTurns          = 2
 	maxSwarmZeroProgressRounds       = 2
@@ -1989,8 +1989,9 @@ func (r *SwarmRunner) executeLane(
 			},
 		}
 
+		turnProfile := effectiveSwarmTurnProfile(profile, 0)
 		llmStart := time.Now()
-		comp, err := r.client.CompleteResilient(ctx, profile, systemPrompt, userPrompt, retryPolicy)
+		comp, err := r.client.CompleteResilient(ctx, turnProfile, systemPrompt, userPrompt, retryPolicy)
 		llmLatencyMs := time.Since(llmStart).Milliseconds()
 
 		if ctx.Err() != nil {
@@ -2025,9 +2026,23 @@ func (r *SwarmRunner) executeLane(
 				if ctx.Err() != nil {
 					break
 				}
-				repairPrompt := userPrompt + "\n\n" + BuildJSONRepairPrompt(lastRawContent, locale)
+				active.emit(emit, SwarmEvent{
+					SessionID: sessionID,
+					CaseID:    caseID,
+					Phase:     SwarmEventRetrying,
+					Role:      spec.Role,
+					Model:     profile.Model,
+					StepIndex: stepIdx,
+					Round:     round,
+					Attempt:   repairTurn,
+					Message:   fmt.Sprintf("Repairing malformed/truncated JSON decision (attempt #%d/%d)", repairTurn, maxSwarmJSONRepairTurns),
+					Timestamp: time.Now().UTC().Format(time.RFC3339),
+				})
+				repairProfile := effectiveSwarmTurnProfile(profile, repairTurn)
+				repairPrompt := userPrompt + "\n\n" + BuildJSONRepairPrompt(lastRawContent, locale) +
+					"\nKeep reasoning ultra-brief (<=3 sentences) so the JSON object is never truncated, and output ONLY the complete valid JSON object."
 				repairStart := time.Now()
-				repairComp, repairErr := r.client.CompleteResilient(ctx, profile, systemPrompt, repairPrompt, retryPolicy)
+				repairComp, repairErr := r.client.CompleteResilient(ctx, repairProfile, systemPrompt, repairPrompt, retryPolicy)
 				llmLatencyMs += time.Since(repairStart).Milliseconds()
 				if ctx.Err() != nil {
 					finishLane(SwarmLaneStatusCancelled, "", nil, "", 0, "", nil)
@@ -2120,9 +2135,10 @@ func (r *SwarmRunner) executeLane(
 			confidence := normalizeConfidence(decision.Confidence, verdict)
 
 			// Automatically publish completed key_findings to the shared Blackboard
-			// only when the specialist actually finished with non-unproven evidence
-			// (avoid falsely verifying milestones from ask_user blockers or unproven summaries).
-			if decision.Action == "finish" && verdict != HarnessVerdictUnproven && len(findings) > 0 {
+			// only when the specialist decision parsed cleanly as structured JSON
+			// and finished with non-unproven evidence (avoid polluting Blackboard
+			// or falsely verifying milestones from truncated raw JSON or ask_user blockers).
+			if parsedOK && decision.Action == "finish" && verdict != HarnessVerdictUnproven && len(findings) > 0 {
 				autoEntries := findingsToBlackboardDrafts(spec.Role, findings)
 				r.publishBlackboardEntries(active, path, spec, profile.Model, autoEntries, cfg.RedactSecrets, profileSecrets, emit)
 			}
@@ -2469,11 +2485,67 @@ func normalizeBlackboardKind(rawKind, role, text string) string {
 	}
 }
 
+func isReasoningModelName(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	for _, marker := range []string{"reasoner", "thinking", "glm-5", "deepseek-r1", "qwq", "o1-", "o3-", "o4-"} {
+		if strings.Contains(m, marker) {
+			return true
+		}
+	}
+	return m == "o1" || m == "o3" || m == "o4"
+}
+
+// effectiveSwarmTurnProfile raises low MaxTokens ceilings for reasoning models
+// (whose reasoning_content shares max_tokens with JSON content) and for JSON
+// repair turns after truncated output. CompleteResilient automatically steps
+// down max_tokens if a provider rejects a larger ceiling with HTTP 400.
+func effectiveSwarmTurnProfile(profile ProviderConfig, repairTurn int) ProviderConfig {
+	cp := profile.Clone()
+	minFloor := 0
+	if isReasoningModelName(cp.Model) {
+		minFloor = 8192
+	}
+	if repairTurn == 1 && minFloor < 8192 {
+		minFloor = 8192
+	} else if repairTurn >= 2 && minFloor < 16384 {
+		minFloor = 16384
+	}
+	if minFloor > 0 && cp.MaxTokens < minFloor {
+		cp.MaxTokens = minFloor
+	}
+	return cp
+}
+
+func looksLikeRawJSONFragment(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return true
+	}
+	switch t {
+	case "{", "}", "[", "]", "},", "],", "```", "```json":
+		return true
+	}
+	if strings.HasPrefix(t, `"`) {
+		for _, field := range []string{`"thought"`, `"plan"`, `"action"`, `"tool"`, `"args"`, `"summary"`, `"key_findings"`, `"verdict"`, `"confidence"`, `"blackboard"`} {
+			if strings.HasPrefix(t, field) {
+				rest := strings.TrimSpace(strings.TrimPrefix(t, field))
+				if rest == "" || strings.HasPrefix(rest, ":") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func findingsToBlackboardDrafts(role string, findings []string) []swarmBlackboardDraft {
 	drafts := make([]swarmBlackboardDraft, 0, len(findings))
 	for _, f := range findings {
 		t := strings.TrimSpace(f)
-		if t == "" {
+		if t == "" || looksLikeRawJSONFragment(t) {
 			continue
 		}
 		title := t
@@ -2481,6 +2553,9 @@ func findingsToBlackboardDrafts(role string, findings []string) []swarmBlackboar
 			title = strings.TrimSpace(t[:idx])
 		} else if len(title) > 80 {
 			title = truncatePrefixUTF8(title, 80)
+		}
+		if looksLikeRawJSONFragment(title) {
+			continue
 		}
 		drafts = append(drafts, swarmBlackboardDraft{
 			Kind:  normalizeBlackboardKind("", role, t),
@@ -2509,7 +2584,7 @@ func (r *SwarmRunner) synthesizeSwarm(
 	userPrompt := buildSwarmSynthesisUserPrompt(sessSnap, cfg.RedactSecrets)
 
 	start := time.Now()
-	comp, err := r.client.CompleteResilient(ctx, synthProfile, systemPrompt, userPrompt, RetryPolicy{
+	comp, err := r.client.CompleteResilient(ctx, effectiveSwarmTurnProfile(synthProfile, 0), systemPrompt, userPrompt, RetryPolicy{
 		MaxRetries:    2,
 		BaseDelay:     r.retryBaseDelay,
 		MaxDelay:      r.retryMaxDelay,
@@ -2959,6 +3034,7 @@ Respond with ONLY a single valid JSON object (no extra prose outside JSON):
 
 Swarm Coordination Rules:
 - Always check the Shared Live Blackboard first so you build directly on peer specialists' discoveries without duplicating work.
+- Stay strictly within your assigned phase scope: do NOT perform downstream phases' work (e.g. Phase 1 maps static symbols/constants without deploying; Phase 2 captures/inspects runtime traces and flows without writing algorithm reproduction scripts).
 - Emit concrete discoveries into "blackboard" as soon as you find them (even on "tool" steps) so concurrent and downstream lanes can consume them immediately.
 - Only invoke tools listed in Available tools with valid arguments, and never repeat an identical failing tool call.
 - Once your phase objective is satisfied with evidence, set action to "finish" with concise summary, key_findings, verdict, and confidence.`)
@@ -3933,7 +4009,9 @@ func (r *SwarmRunner) updateMilestonesFromToolSuccess(
 		}
 
 	case "crypto_analyze":
-		r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, role, "Verified cryptographic primitive via crypto_analyze.", emit)
+		if role == SwarmRoleAlgo || role == SwarmRoleDeploy || role == "" {
+			r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, role, "Verified cryptographic primitive via crypto_analyze.", emit)
+		}
 
 	case "verify_parity":
 		if jsonBoolFieldTrue(output, "matched", false) {
@@ -3951,6 +4029,20 @@ func (r *SwarmRunner) updateMilestonesFromToolSuccess(
 	}
 }
 
+func looksNegativeOrPendingBlackboard(entry SwarmBlackboardEntry) bool {
+	combined := strings.ToLower(strings.TrimSpace(entry.Title + " " + entry.Value))
+	for _, marker := range []string{
+		"mismatch", "failed", "failure", "assertionerror", "currently red", "selftest red",
+		"pending", "in progress", "initiated", "underway", "not yet", "remaining",
+		"invalid", "wrong key", "unverified", "blocked",
+	} {
+		if strings.Contains(combined, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *SwarmRunner) updateMilestonesFromBlackboardEntry(
 	active *activeSwarmRun,
 	path string,
@@ -3959,20 +4051,34 @@ func (r *SwarmRunner) updateMilestonesFromBlackboardEntry(
 ) {
 	switch strings.ToLower(strings.TrimSpace(entry.Kind)) {
 	case "symbol":
-		r.updateMilestone(active, path, SwarmMilestoneStaticMapped, MilestoneStatusVerified, entry.Role, "Blackboard symbol mapped: "+entry.Title, emit)
+		if entry.Role == SwarmRoleStatic || entry.Role == "" {
+			r.updateMilestone(active, path, SwarmMilestoneStaticMapped, MilestoneStatusVerified, entry.Role, "Blackboard symbol mapped: "+entry.Title, emit)
+		}
 	case "hook":
-		r.updateMilestone(active, path, SwarmMilestoneDynamicCaptured, MilestoneStatusVerified, entry.Role, "Blackboard runtime hook captured: "+entry.Title, emit)
+		if entry.Role == SwarmRoleDynamic || entry.Role == "" {
+			r.updateMilestone(active, path, SwarmMilestoneDynamicCaptured, MilestoneStatusVerified, entry.Role, "Blackboard runtime hook captured: "+entry.Title, emit)
+		}
 	case "endpoint":
 		if entry.Role == SwarmRoleDynamic {
 			r.updateMilestone(active, path, SwarmMilestoneDynamicCaptured, MilestoneStatusVerified, entry.Role, "Blackboard endpoint captured: "+entry.Title, emit)
 		}
 	case "crypto":
-		r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, entry.Role, "Blackboard crypto primitive recorded: "+entry.Title, emit)
+		if entry.Role == SwarmRoleAlgo || entry.Role == SwarmRoleDeploy || entry.Role == "" {
+			if !looksNegativeOrPendingBlackboard(entry) {
+				r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, entry.Role, "Blackboard crypto primitive recorded: "+entry.Title, emit)
+			}
+		} else if entry.Role == SwarmRoleStatic {
+			r.updateMilestone(active, path, SwarmMilestoneStaticMapped, MilestoneStatusVerified, entry.Role, "Blackboard static crypto anchor recorded: "+entry.Title, emit)
+		}
 	case "parity":
-		r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, entry.Role, "Blackboard parity evidence recorded: "+entry.Title, emit)
-		r.updateMilestone(active, path, SwarmMilestoneParityVerified, MilestoneStatusVerified, entry.Role, "Blackboard parity verified: "+entry.Title, emit)
+		if (entry.Role == SwarmRoleAlgo || entry.Role == SwarmRoleDeploy || entry.Role == "") && !looksNegativeOrPendingBlackboard(entry) {
+			r.updateMilestone(active, path, SwarmMilestoneAlgoReproduced, MilestoneStatusVerified, entry.Role, "Blackboard parity evidence recorded: "+entry.Title, emit)
+			r.updateMilestone(active, path, SwarmMilestoneParityVerified, MilestoneStatusVerified, entry.Role, "Blackboard parity verified: "+entry.Title, emit)
+		}
 	case "gateway", "deploy":
-		r.updateMilestone(active, path, SwarmMilestoneServiceDeployed, MilestoneStatusVerified, entry.Role, "Blackboard deployment published: "+entry.Title, emit)
+		if (entry.Role == SwarmRoleDeploy || entry.Role == "") && !looksNegativeOrPendingBlackboard(entry) {
+			r.updateMilestone(active, path, SwarmMilestoneServiceDeployed, MilestoneStatusVerified, entry.Role, "Blackboard deployment published: "+entry.Title, emit)
+		}
 	}
 }
 

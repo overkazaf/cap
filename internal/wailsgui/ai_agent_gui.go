@@ -866,6 +866,21 @@ func (a *App) toolFlowsInspect(_ context.Context, args map[string]any) (string, 
 	}
 
 	flows := a.GetFlows(host, method, search, limit)
+	if len(flows) == 0 && host != "" && !strings.Contains(host, ":") {
+		// Match host:port flows (e.g. host="127.0.0.1" matching "127.0.0.1:58720") when exact host query is empty.
+		candidates := a.GetFlows("", method, search, 200)
+		hostLower := strings.ToLower(strings.TrimSpace(host))
+		hostPrefix := hostLower + ":"
+		for _, f := range candidates {
+			fh := strings.ToLower(strings.TrimSpace(f.Host))
+			if fh == hostLower || strings.HasPrefix(fh, hostPrefix) {
+				flows = append(flows, f)
+				if len(flows) >= limit {
+					break
+				}
+			}
+		}
+	}
 	hostCounts := make(map[string]int)
 	summaries := make([]map[string]any, 0, len(flows))
 	for i, f := range flows {

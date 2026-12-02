@@ -8,9 +8,11 @@ import (
 	"debug/macho"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -1525,4 +1527,112 @@ func buildSyntheticMachO64(t *testing.T, opts synthMachOOpts) []byte {
 	copy(out[strOff:], strtab)
 
 	return out
+}
+
+func TestDetectJadxModernJavaHomeFallbackAndIsolatedEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell wrapper test skipped on Windows")
+	}
+
+	tmp := t.TempDir()
+	// Create a fake modern JDK directory with executable bin/java.
+	modernJDK := filepath.Join(tmp, "modern-openjdk")
+	if err := os.MkdirAll(filepath.Join(modernJDK, "bin"), 0o755); err != nil {
+		t.Fatalf("mkdir modernJDK/bin: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(modernJDK, "bin", "java"), []byte("#!/bin/sh\necho 'openjdk 25'\n"), 0o755); err != nil {
+		t.Fatalf("write fake java: %v", err)
+	}
+
+	// Simulate macOS legacy Java 8 in inherited JAVA_HOME while Homebrew's jadx wrapper
+	// embeds JAVA_HOME="${JAVA_HOME:-<modernJDK>}".
+	legacyJDK := filepath.Join(tmp, "legacy-jdk8")
+	t.Setenv("JAVA_HOME", legacyJDK)
+	t.Setenv("JADX_CONFIG_DIR", "")
+	t.Setenv("JADX_CACHE_DIR", "")
+	t.Setenv("JADX_TMP_DIR", "")
+
+	envDumpPath := filepath.Join(tmp, "jadx-env.txt")
+	mockJadx := filepath.Join(tmp, "jadx")
+	wrapper := fmt.Sprintf(`#!/bin/sh
+JAVA_HOME="${JAVA_HOME:-%s}"
+if [ "$JAVA_HOME" != "%s" ]; then
+  echo "java.lang.UnsupportedClassVersionError: class file version 55.0" >&2
+  exit 1
+fi
+if [ "$1" = "--version" ]; then
+  echo "1.5.3"
+  exit 0
+fi
+printf "JAVA_HOME=%%s\nJADX_CONFIG_DIR=%%s\nJADX_CACHE_DIR=%%s\nJADX_TMP_DIR=%%s\n" \
+  "$JAVA_HOME" "$JADX_CONFIG_DIR" "$JADX_CACHE_DIR" "$JADX_TMP_DIR" > %q
+out_dir=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-d" ]; then
+    shift
+    out_dir="$1"
+  fi
+  shift
+done
+mkdir -p "$out_dir/sources/com/caplab/minisign"
+cat > "$out_dir/sources/com/caplab/minisign/ApiSigner.java" <<'EOF'
+package com.caplab.minisign;
+public final class ApiSigner {
+    public static String deriveKey() { return "cap_mini_secret_2026"; }
+}
+EOF
+`, modernJDK, modernJDK, envDumpPath)
+
+	if err := os.WriteFile(mockJadx, []byte(wrapper), 0o755); err != nil {
+		t.Fatalf("write mock jadx wrapper: %v", err)
+	}
+
+	info := DetectJadx(mockJadx)
+	if !info.Available {
+		t.Fatalf("expected DetectJadx to recover via modern JDK fallback, got %+v", info)
+	}
+	if info.JavaHome != modernJDK {
+		t.Fatalf("expected JavaHome=%q, got %q", modernJDK, info.JavaHome)
+	}
+	if info.Version != "1.5.3" {
+		t.Fatalf("expected Version=1.5.3, got %q", info.Version)
+	}
+
+	// Build a minimal valid ZIP APK and run DecompileAPK using the discovered modern JDK + isolated dirs.
+	apkPath := filepath.Join(tmp, "sample.apk")
+	var apkBuf bytes.Buffer
+	zw := zip.NewWriter(&apkBuf)
+	w, err := zw.Create("classes.dex")
+	if err != nil {
+		t.Fatalf("zip create: %v", err)
+	}
+	_, _ = w.Write([]byte("dex\n035\x00"))
+	_ = zw.Close()
+	if err := os.WriteFile(apkPath, apkBuf.Bytes(), 0o600); err != nil {
+		t.Fatalf("write apk: %v", err)
+	}
+
+	cacheDir := filepath.Join(tmp, "jadx-cache")
+	ws, err := DecompileAPK(context.Background(), apkPath, mockJadx, cacheDir, 0)
+	if err != nil {
+		t.Fatalf("DecompileAPK: %v", err)
+	}
+	if ws.Mode != WorkspaceModeJadx {
+		t.Fatalf("expected Mode=%q, got %q (warnings=%v)", WorkspaceModeJadx, ws.Mode, ws.Warnings)
+	}
+	dumped, err := os.ReadFile(envDumpPath)
+	if err != nil {
+		t.Fatalf("read env dump: %v", err)
+	}
+	dumpedStr := string(dumped)
+	for _, want := range []string{
+		"JAVA_HOME=" + modernJDK,
+		"JADX_CONFIG_DIR=" + filepath.Join(cacheDir, ".jadx-runtime", "config"),
+		"JADX_CACHE_DIR=" + filepath.Join(cacheDir, ".jadx-runtime", "cache"),
+		"JADX_TMP_DIR=" + filepath.Join(cacheDir, ".jadx-runtime", "tmp"),
+	} {
+		if !strings.Contains(dumpedStr, want) {
+			t.Errorf("expected jadx runtime env to contain %q, got:\n%s", want, dumpedStr)
+		}
+	}
 }

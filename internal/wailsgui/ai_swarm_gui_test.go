@@ -672,3 +672,181 @@ func TestWails22ToolsSteeringAndDeployScriptBundling(t *testing.T) {
 		t.Fatal("expected SteerAIAgent message to reach agent on next turn")
 	}
 }
+
+func TestAISwarmTriggerReportRPC(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer func() {
+		if app.aiMgr != nil {
+			app.aiMgr.CancelAllSwarms()
+			app.aiMgr.CancelAllAgents()
+			app.aiMgr.CancelAllHarnesses()
+		}
+	}()
+
+	var evMu sync.Mutex
+	var progressEvents []ai.SwarmEvent
+	app.events.SetEmitter(func(event string, data ...interface{}) {
+		if event != EventAISwarm || len(data) == 0 {
+			return
+		}
+		if ev, ok := data[0].(ai.SwarmEvent); ok && ev.Phase == ai.SwarmEventProgressReport {
+			evMu.Lock()
+			progressEvents = append(progressEvents, ev)
+			evMu.Unlock()
+		}
+	})
+
+	inFlightCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var closeInFlight sync.Once
+	var reporterCalls atomic.Int32
+	var staticCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var sysPrompt string
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				sysPrompt += m.Content + "\n"
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		var content string
+		switch {
+		case strings.Contains(sysPrompt, "Sidecar Progress Reporter Agent"):
+			n := reporterCalls.Add(1)
+			raw, _ := json.Marshal(map[string]any{
+				"progress_pct":       30 * int(n),
+				"headline":           "Wails RPC Briefing #" + string(rune('0'+n)),
+				"overall_summary":    "Live Wails sidecar progress briefing.",
+				"lane_digests":       map[string]string{ai.SwarmRoleStatic: "Static analysis tracked"},
+				"new_breakthroughs":  []string{"Mapped target symbol"},
+				"recommended_action": "Continue verification",
+			})
+			content = string(raw)
+		case strings.Contains(sysPrompt, "Swarm Lead Synthesizer"):
+			raw, _ := json.Marshal(map[string]any{
+				"executive_summary": "Swarm finished with sidecar briefings.",
+				"overall_verdict":   "confirmed",
+			})
+			content = string(raw)
+		default:
+			if staticCalls.Add(1) == 1 {
+				closeInFlight.Do(func() { close(inFlightCh) })
+				select {
+				case <-releaseCh:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"thought":      "Static complete",
+				"plan":         "Finish",
+				"action":       "finish",
+				"summary":      "Located JNI signing entry.",
+				"key_findings": []string{"JNI_OnLoad @ 0x4120"},
+				"verdict":      "confirmed",
+				"confidence":   0.95,
+			})
+			content = string(raw)
+		}
+
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-wails-reporter",
+			"model": body.Model,
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": content}},
+			},
+			"usage": map[string]any{"prompt_tokens": 25, "completion_tokens": 15, "total_tokens": 40},
+		})
+	}))
+	defer srv.Close()
+
+	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
+		ID:       "p-wails-reporter",
+		Name:     "Wails Reporter Flash",
+		Provider: ai.ProviderOpenAICompat,
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-wails-reporter-123456",
+		Model:    "gemini-2.5-flash",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertAIProfile: %v", err)
+	}
+	if err := app.SetActiveAIProfile("p-wails-reporter"); err != nil {
+		t.Fatalf("SetActiveAIProfile: %v", err)
+	}
+
+	const caseID = "case-wails-trigger-report"
+	doneCh := make(chan *ai.SwarmSession, 1)
+	go func() {
+		sess, err := app.StartAISwarm(ai.SwarmRunRequest{
+			CaseID:           caseID,
+			Goal:             "Test Wails TriggerAISwarmReport RPC",
+			Roles:            []string{ai.SwarmRoleStatic},
+			MaxStepsPerAgent: 2,
+		})
+		if err != nil {
+			t.Errorf("StartAISwarm: %v", err)
+		}
+		doneCh <- sess
+	}()
+
+	select {
+	case <-inFlightCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for active swarm")
+	}
+
+	// 1. Mid-flight manual RPC trigger.
+	midRep, err := app.TriggerAISwarmReport(caseID)
+	if err != nil {
+		t.Fatalf("TriggerAISwarmReport(mid-flight): %v", err)
+	}
+	if midRep == nil || midRep.Seq != 1 || midRep.Trigger != ai.SwarmReportTriggerManual || midRep.Fallback {
+		t.Fatalf("unexpected mid-flight TriggerAISwarmReport result: %+v", midRep)
+	}
+
+	close(releaseCh)
+	select {
+	case sess := <-doneCh:
+		if sess == nil || sess.Status != ai.SwarmStatusCompleted {
+			t.Fatalf("expected completed swarm, got %+v", sess)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for swarm completion")
+	}
+
+	// 2. Post-completion manual RPC trigger on persisted session.
+	postRep, err := app.TriggerAISwarmReport(caseID)
+	if err != nil {
+		t.Fatalf("TriggerAISwarmReport(persisted): %v", err)
+	}
+	if postRep == nil || postRep.Seq != 2 || postRep.Trigger != ai.SwarmReportTriggerManual || postRep.Fallback {
+		t.Fatalf("unexpected persisted TriggerAISwarmReport result: %+v", postRep)
+	}
+
+	// 3. Verify both triggers broadcast live EventAISwarm progress_report events to frontend!
+	evMu.Lock()
+	evCount := len(progressEvents)
+	evMu.Unlock()
+	if evCount != 2 {
+		t.Fatalf("expected 2 live progress_report events via EventAISwarm, got %d", evCount)
+	}
+
+	got, err := app.GetAISwarmSession(caseID)
+	if err != nil {
+		t.Fatalf("GetAISwarmSession: %v", err)
+	}
+	if len(got.ProgressReports) != 2 {
+		t.Fatalf("expected 2 persisted ProgressReports in session, got %d", len(got.ProgressReports))
+	}
+}

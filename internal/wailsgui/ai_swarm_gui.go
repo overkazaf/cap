@@ -127,6 +127,17 @@ func (a *App) SteerAISwarm(caseID, role, message string) (bool, error) {
 	return mgr.SteerSwarm(a.resolveAgentCaseID(caseID), role, message), nil
 }
 
+// TriggerAISwarmReport triggers an immediate on-demand sidecar progress briefing
+// for caseID (live mid-flight or persisted session) and broadcasts the resulting
+// progress_report event to the frontend.
+func (a *App) TriggerAISwarmReport(caseID string) (*ai.SwarmProgressReport, error) {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.TriggerSwarmReportStream(a.appBaseContext(), a.resolveAgentCaseID(caseID), a.emitSwarmEvent)
+}
+
 // ClearAISwarmSession cancels any active swarm run and deletes its persisted cache file for caseID.
 func (a *App) ClearAISwarmSession(caseID string) error {
 	mgr, err := a.ensureAIManager()

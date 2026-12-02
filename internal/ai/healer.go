@@ -175,6 +175,24 @@ func (m *Manager) SteerSwarm(caseID, role, message string) bool {
 	return m.swarm.SteerSwarm(caseID, role, message)
 }
 
+// TriggerSwarmReport generates an immediate on-demand sidecar progress briefing
+// for caseID (active mid-flight swarm or persisted paused/completed session).
+func (m *Manager) TriggerSwarmReport(ctx context.Context, caseID string) (*SwarmProgressReport, error) {
+	if m == nil || m.swarm == nil {
+		return nil, errors.New("swarm runner is not initialized")
+	}
+	return m.swarm.TriggerSwarmReport(ctx, caseID)
+}
+
+// TriggerSwarmReportStream is like TriggerSwarmReport and emits the resulting
+// SwarmEventProgressReport through emit for live UI broadcast.
+func (m *Manager) TriggerSwarmReportStream(ctx context.Context, caseID string, emit func(SwarmEvent)) (*SwarmProgressReport, error) {
+	if m == nil || m.swarm == nil {
+		return nil, errors.New("swarm runner is not initialized")
+	}
+	return m.swarm.TriggerSwarmReportWithEmit(ctx, caseID, emit)
+}
+
 // SteerAgent injects a live mid-flight operator guidance note into an active
 // (or paused) single-agent ReAct session for caseID.
 func (m *Manager) SteerAgent(caseID, message string) bool {

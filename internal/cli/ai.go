@@ -1575,10 +1575,13 @@ func newAISwarmCmd() *cobra.Command {
 		deviceSerial  string
 		caseID        string
 		skillsCSV     string
-		resume        bool
-		followUp      string
-		locale        string
-		jsonOut       bool
+		resume           bool
+		followUp         string
+		locale           string
+		reporterEnabled  bool
+		reporterInterval int
+		reporterProfile  string
+		jsonOut          bool
 	)
 
 	cmd := &cobra.Command{
@@ -1681,6 +1684,13 @@ func newAISwarmCmd() *cobra.Command {
 							fmt.Fprintf(errOut, "[swarm:milestone] %s\n", ev.Message)
 						}
 						return
+					case ai.SwarmEventProgressReport:
+						if ev.Report != nil {
+							fmt.Fprintf(errOut, "[Briefing #%d · %d%%] %s\n", ev.Report.Seq, ev.Report.ProgressPct, ev.Report.Headline)
+						} else if ev.Message != "" {
+							fmt.Fprintf(errOut, "[Briefing] %s\n", ev.Message)
+						}
+						return
 					}
 					if ev.Message == "" && ev.Role == "" {
 						return
@@ -1713,8 +1723,11 @@ func newAISwarmCmd() *cobra.Command {
 				MaxRounds:          maxRounds,
 				Roles:              roles,
 				RoleModels:         roleModels,
-				SynthesisProfileID: cleanProfile,
-				SkillIDs:           splitCommaListCLI(skillsCSV),
+				SynthesisProfileID:  cleanProfile,
+				ReporterEnabled:     &reporterEnabled,
+				ReporterIntervalSec: reporterInterval,
+				ReporterProfileID:   strings.TrimSpace(reporterProfile),
+				SkillIDs:            splitCommaListCLI(skillsCSV),
 				TargetAPK:          effAPK,
 				PackageName:        effPkg,
 				TargetSO:           caseSO,
@@ -1825,6 +1838,9 @@ func newAISwarmCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&resume, "resume", false, "resume an existing persisted swarm session for --case")
 	cmd.Flags().StringVar(&followUp, "follow-up", "", "optional follow-up guidance for the swarm")
 	cmd.Flags().StringVar(&locale, "locale", "", "response language (en, zh-CN)")
+	cmd.Flags().BoolVar(&reporterEnabled, "reporter", true, "enable sidecar progress reporter agent for periodic 3D briefings")
+	cmd.Flags().IntVar(&reporterInterval, "reporter-interval", ai.DefaultSwarmReporterIntervalSec, "sidecar progress reporter interval in seconds (15..600)")
+	cmd.Flags().StringVar(&reporterProfile, "reporter-profile", "", "optional dedicated fast AI profile ID for the sidecar progress reporter")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
 	return cmd
 }

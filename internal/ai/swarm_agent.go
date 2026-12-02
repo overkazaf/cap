@@ -226,9 +226,13 @@ type SwarmSession struct {
 	DeviceSerial          string                 `json:"device_serial,omitempty"`
 	SkillIDs              []string               `json:"skill_ids,omitempty"`
 	SynthesisProfileID    string                 `json:"synthesis_profile_id,omitempty"`
+	ReporterEnabled       bool                   `json:"reporter_enabled,omitempty"`
+	ReporterIntervalSec   int                    `json:"reporter_interval_sec,omitempty"`
+	ReporterProfileID     string                 `json:"reporter_profile_id,omitempty"`
 	Status                string                 `json:"status"`
 	Lanes                 []SwarmAgentLane       `json:"lanes"`
 	Blackboard            []SwarmBlackboardEntry `json:"blackboard"`
+	ProgressReports       []SwarmProgressReport  `json:"progress_reports,omitempty"`
 	Synthesis             *SwarmSynthesis        `json:"synthesis,omitempty"`
 	TotalPromptTokens     int                    `json:"total_prompt_tokens"`
 	TotalCompletionTokens int                    `json:"total_completion_tokens"`
@@ -257,6 +261,7 @@ func (s *SwarmSession) Clone() *SwarmSession {
 	}
 	cp.Blackboard = make([]SwarmBlackboardEntry, len(s.Blackboard))
 	copy(cp.Blackboard, s.Blackboard)
+	cp.ProgressReports = cloneProgressReports(s.ProgressReports)
 	cp.Synthesis = s.Synthesis.Clone()
 	return &cp
 }
@@ -274,8 +279,11 @@ type SwarmRunRequest struct {
 	MaxRounds          int               `json:"max_rounds,omitempty"` // 0 = auto, <0 = unlimited, >0 = cap
 	Roles              []string          `json:"roles,omitempty"`      // subset of 4 roles (defaults to all 4)
 	RoleModels         map[string]string `json:"role_models,omitempty"`
-	SynthesisProfileID string            `json:"synthesis_profile_id,omitempty"`
-	SkillIDs           []string          `json:"skill_ids,omitempty"`
+	SynthesisProfileID  string            `json:"synthesis_profile_id,omitempty"`
+	ReporterEnabled     *bool             `json:"reporter_enabled,omitempty"`
+	ReporterIntervalSec int               `json:"reporter_interval_sec,omitempty"`
+	ReporterProfileID   string            `json:"reporter_profile_id,omitempty"`
+	SkillIDs            []string          `json:"skill_ids,omitempty"`
 	TargetAPK          string            `json:"target_apk,omitempty"`
 	PackageName        string            `json:"package_name,omitempty"`
 	TargetSO           string            `json:"target_so,omitempty"`
@@ -304,6 +312,7 @@ type SwarmEvent struct {
 	Message         string                `json:"message,omitempty"`
 	Step            *AgentStep            `json:"step,omitempty"`
 	Entry           *SwarmBlackboardEntry `json:"entry,omitempty"`
+	Report          *SwarmProgressReport  `json:"report,omitempty"`
 	Session         *SwarmSession         `json:"session,omitempty"`
 	Timestamp       string                `json:"timestamp"`
 }
@@ -351,15 +360,23 @@ func DefaultSwarmRoles() []SwarmRoleSpec {
 }
 
 type activeSwarmRun struct {
-	cancel           context.CancelFunc
-	session          *SwarmSession
-	discard          bool
-	emitMu           sync.Mutex
-	emitFn           func(SwarmEvent)
-	path             string
-	steeringMu       sync.Mutex
-	steering         []SwarmSteeringNote
-	steeringConsumed map[string]map[string]bool // noteID -> role -> consumed
+	cancel                 context.CancelFunc
+	session                *SwarmSession
+	discard                bool
+	finished               bool
+	emitMu                 sync.Mutex
+	emitFn                 func(SwarmEvent)
+	path                   string
+	steeringMu             sync.Mutex
+	steering               []SwarmSteeringNote
+	steeringConsumed       map[string]map[string]bool // noteID -> role -> consumed
+	reporterMu             sync.Mutex                 // serializes sidecar briefings; never acquired under fileMu or mu
+	reporterState          *swarmReporterState
+	reporterLocale         string
+	reporterProfile        ProviderConfig
+	reporterHasProfile     bool
+	reporterRunStart       time.Time
+	reporterPriorElapsedMs int64
 }
 
 func (a *activeSwarmRun) enqueueSteering(note SwarmSteeringNote) {
@@ -437,6 +454,7 @@ type SwarmRunner struct {
 	retryMaxDelay           time.Duration
 	compactionCharThreshold int
 	compactionKeepRecent    int
+	reporterTickOverride    time.Duration
 
 	fileMu     sync.Mutex // lock order: always acquire fileMu before mu
 	mu         sync.Mutex
@@ -924,6 +942,19 @@ func (r *SwarmRunner) RunSwarm(
 		return nil, fmt.Errorf("resolve synthesis model: %w", err)
 	}
 
+	reporterEnabled := resolveReporterEnabled(req.ReporterEnabled, existing)
+	reporterIntervalSec := normalizeSwarmReporterIntervalSec(req.ReporterIntervalSec)
+	if req.ReporterIntervalSec <= 0 && existing != nil && existing.ReporterIntervalSec > 0 {
+		reporterIntervalSec = normalizeSwarmReporterIntervalSec(existing.ReporterIntervalSec)
+	}
+	reporterOverride := strings.TrimSpace(req.ReporterProfileID)
+	if reporterOverride == "" && existing != nil && strings.TrimSpace(existing.ReporterProfileID) != "" {
+		if _, pErr := r.resolveSingleProfile(existing.ReporterProfileID); pErr == nil {
+			reporterOverride = strings.TrimSpace(existing.ReporterProfileID)
+		}
+	}
+	reporterProfile, hasReporterProfile := r.resolveReporterProfile(reporterOverride, synthProfile)
+
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	locale := NormalizeLocale(req.Locale)
 	runStart := time.Now()
@@ -982,6 +1013,13 @@ func (r *SwarmRunner) RunSwarm(
 			session.SkillIDs = dedupeStrings(req.SkillIDs)
 		}
 		session.SynthesisProfileID = synthProfile.ID
+		session.ReporterEnabled = reporterEnabled
+		session.ReporterIntervalSec = reporterIntervalSec
+		if hasReporterProfile {
+			session.ReporterProfileID = reporterProfile.ID
+		} else {
+			session.ReporterProfileID = reporterOverride
+		}
 		if session.ID == "" {
 			session.ID = generateHarnessID("swm")
 		}
@@ -990,6 +1028,9 @@ func (r *SwarmRunner) RunSwarm(
 		}
 		if session.Blackboard == nil {
 			session.Blackboard = []SwarmBlackboardEntry{}
+		}
+		if session.ProgressReports == nil {
+			session.ProgressReports = []SwarmProgressReport{}
 		}
 
 		// Reconcile existing lanes with resolved roleSpecs.
@@ -1029,29 +1070,37 @@ func (r *SwarmRunner) RunSwarm(
 		for _, spec := range roleSpecs {
 			lanes = append(lanes, newPendingSwarmLane(spec, roleProfiles[spec.Role]))
 		}
+		resolvedReporterProfileID := reporterOverride
+		if hasReporterProfile {
+			resolvedReporterProfileID = reporterProfile.ID
+		}
 		session = &SwarmSession{
-			ID:                 generateHarnessID("swm"),
-			CaseID:             caseID,
-			CaseName:           strings.TrimSpace(req.CaseName),
-			Goal:               effectiveGoal,
-			ExecutionMode:      normalizeSwarmExecMode(req.ExecutionMode),
-			MaxConcurrency:     normalizeSwarmConcurrency(req.MaxConcurrency),
-			MaxStepsPerAgent:   normalizeSwarmMaxSteps(req.MaxStepsPerAgent),
-			InfiniteMode:       req.InfiniteMode,
-			CurrentRound:       1,
-			MaxRounds:          normalizeSwarmMaxRounds(req.MaxRounds, req.InfiniteMode),
-			Milestones:         defaultSwarmMilestones(),
-			TargetAPK:          strings.TrimSpace(req.TargetAPK),
-			PackageName:        strings.TrimSpace(req.PackageName),
-			TargetSO:           strings.TrimSpace(req.TargetSO),
-			DeviceSerial:       strings.TrimSpace(req.DeviceSerial),
-			SkillIDs:           dedupeStrings(req.SkillIDs),
-			SynthesisProfileID: synthProfile.ID,
-			Status:             SwarmStatusRunning,
-			Lanes:              lanes,
-			Blackboard:         []SwarmBlackboardEntry{},
-			CreatedAt:          now,
-			UpdatedAt:          now,
+			ID:                  generateHarnessID("swm"),
+			CaseID:              caseID,
+			CaseName:            strings.TrimSpace(req.CaseName),
+			Goal:                effectiveGoal,
+			ExecutionMode:       normalizeSwarmExecMode(req.ExecutionMode),
+			MaxConcurrency:      normalizeSwarmConcurrency(req.MaxConcurrency),
+			MaxStepsPerAgent:    normalizeSwarmMaxSteps(req.MaxStepsPerAgent),
+			InfiniteMode:        req.InfiniteMode,
+			CurrentRound:        1,
+			MaxRounds:           normalizeSwarmMaxRounds(req.MaxRounds, req.InfiniteMode),
+			Milestones:          defaultSwarmMilestones(),
+			TargetAPK:           strings.TrimSpace(req.TargetAPK),
+			PackageName:         strings.TrimSpace(req.PackageName),
+			TargetSO:            strings.TrimSpace(req.TargetSO),
+			DeviceSerial:        strings.TrimSpace(req.DeviceSerial),
+			SkillIDs:            dedupeStrings(req.SkillIDs),
+			SynthesisProfileID:  synthProfile.ID,
+			ReporterEnabled:     reporterEnabled,
+			ReporterIntervalSec: reporterIntervalSec,
+			ReporterProfileID:   resolvedReporterProfileID,
+			Status:              SwarmStatusRunning,
+			Lanes:               lanes,
+			Blackboard:          []SwarmBlackboardEntry{},
+			ProgressReports:     []SwarmProgressReport{},
+			CreatedAt:           now,
+			UpdatedAt:           now,
 		}
 	}
 
@@ -1068,6 +1117,12 @@ func (r *SwarmRunner) RunSwarm(
 
 	r.mu.Lock()
 	active.session = session
+	active.reporterState = newSwarmReporterState(session)
+	active.reporterLocale = locale
+	active.reporterProfile = reporterProfile
+	active.reporterHasProfile = hasReporterProfile
+	active.reporterRunStart = runStart
+	active.reporterPriorElapsedMs = priorElapsedMs
 	r.mu.Unlock()
 
 	if err := r.persistSession(active, path); err != nil {
@@ -1100,6 +1155,27 @@ func (r *SwarmRunner) RunSwarm(
 	multiRoundEnabled := session.InfiniteMode || session.MaxRounds > 1 || session.MaxRounds < 0
 	consecutiveZeroProgress := 0
 	var roundDirectives map[string]string
+
+	// Launch non-blocking sidecar progress reporter goroutine when enabled.
+	reporterCtx, reporterCancel := context.WithCancel(runCtx)
+	var reporterWG sync.WaitGroup
+	var stopReporterOnce sync.Once
+	stopReporter := func() {
+		stopReporterOnce.Do(func() {
+			reporterCancel()
+			reporterWG.Wait()
+		})
+	}
+	defer stopReporter()
+
+	if session.ReporterEnabled {
+		tickInterval := r.reporterTickInterval(session.ReporterIntervalSec)
+		reporterWG.Add(1)
+		go func() {
+			defer reporterWG.Done()
+			r.runSidecarReporterLoop(reporterCtx, active, path, tickInterval, emit)
+		}()
+	}
 
 	sem := make(chan struct{}, session.MaxConcurrency)
 	for round := startRound; ; round++ {
@@ -1228,7 +1304,14 @@ func (r *SwarmRunner) RunSwarm(
 			break
 		}
 		roundDirectives = nextDirectives
+		if session.ReporterEnabled && runCtx.Err() == nil {
+			_, _ = r.generateActiveSwarmReport(reporterCtx, active, path, SwarmReportTriggerRoundEnd, emit)
+		}
 	}
+
+	// Stop the sidecar progress reporter cleanly BEFORE final synthesis or return
+	// so no goroutine or progress_report event can leak after RunSwarm exits.
+	stopReporter()
 
 	// Handle cancellation cleanly.
 	if runCtx.Err() != nil {
@@ -2950,6 +3033,9 @@ func (r *SwarmRunner) unregisterActiveRun(caseID string, act *activeSwarmRun, ca
 		cancel()
 	}
 	r.mu.Lock()
+	if act != nil {
+		act.finished = true
+	}
 	if cur, ok := r.active[caseID]; ok && cur == act {
 		delete(r.active, caseID)
 	}
@@ -3042,6 +3128,9 @@ func readSwarmSessionFile(path string) (*SwarmSession, bool, error) {
 	if sess.Blackboard == nil {
 		sess.Blackboard = []SwarmBlackboardEntry{}
 	}
+	if sess.ProgressReports == nil {
+		sess.ProgressReports = []SwarmProgressReport{}
+	}
 	sess.Milestones = cloneMilestones(sess.Milestones)
 	if sess.CurrentRound < 1 {
 		sess.CurrentRound = 1
@@ -3055,16 +3144,19 @@ func readSwarmSessionFile(path string) (*SwarmSession, bool, error) {
 
 func newIdleSwarmSession(caseID string) *SwarmSession {
 	return &SwarmSession{
-		CaseID:           caseID,
-		ExecutionMode:    SwarmExecStaged,
-		MaxConcurrency:   defaultSwarmMaxConcurrency,
-		MaxStepsPerAgent: defaultSwarmMaxSteps,
-		CurrentRound:     1,
-		MaxRounds:        1,
-		Milestones:       defaultSwarmMilestones(),
-		Status:           SwarmStatusIdle,
-		Lanes:            []SwarmAgentLane{},
-		Blackboard:       []SwarmBlackboardEntry{},
+		CaseID:              caseID,
+		ExecutionMode:       SwarmExecStaged,
+		MaxConcurrency:      defaultSwarmMaxConcurrency,
+		MaxStepsPerAgent:    defaultSwarmMaxSteps,
+		CurrentRound:        1,
+		MaxRounds:           1,
+		Milestones:          defaultSwarmMilestones(),
+		ReporterEnabled:     true,
+		ReporterIntervalSec: DefaultSwarmReporterIntervalSec,
+		Status:              SwarmStatusIdle,
+		Lanes:               []SwarmAgentLane{},
+		Blackboard:          []SwarmBlackboardEntry{},
+		ProgressReports:     []SwarmProgressReport{},
 	}
 }
 

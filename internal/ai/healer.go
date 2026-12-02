@@ -193,6 +193,22 @@ func (m *Manager) TriggerSwarmReportStream(ctx context.Context, caseID string, e
 	return m.swarm.TriggerSwarmReportWithEmit(ctx, caseID, emit)
 }
 
+// UpdateSwarmBlackboard validates the operator's rationale for modifying a
+// Blackboard entry (Layer 1 structural pre-checks + Layer 2 AI semantic
+// verifier with deterministic fallback) and, only when approved, persists the
+// revision atomically, invalidates stale downstream milestones, emits
+// SwarmEventBlackboardUpdated, and returns targeted rerun roles and prompt.
+func (m *Manager) UpdateSwarmBlackboard(
+	ctx context.Context,
+	req BlackboardUpdateRequest,
+	emit func(SwarmEvent),
+) (*BlackboardUpdateResult, error) {
+	if m == nil || m.swarm == nil {
+		return nil, errors.New("swarm runner is not initialized")
+	}
+	return m.swarm.UpdateSwarmBlackboard(ctx, req, emit)
+}
+
 // SteerAgent injects a live mid-flight operator guidance note into an active
 // (or paused) single-agent ReAct session for caseID.
 func (m *Manager) SteerAgent(caseID, message string) bool {

@@ -199,6 +199,22 @@ func (a *App) TriggerAISwarmReport(caseID string) (*ai.SwarmProgressReport, erro
 	return mgr.TriggerSwarmReportStream(a.appBaseContext(), a.resolveAgentCaseID(caseID), a.emitSwarmEvent)
 }
 
+// UpdateAISwarmBlackboard validates the operator's rationale for modifying a
+// Blackboard evidence entry and, only when approved, persists the revised entry
+// with revision history, emits a live blackboard_updated event, and returns
+// targeted downstream rerun metadata.
+func (a *App) UpdateAISwarmBlackboard(req ai.BlackboardUpdateRequest) (*ai.BlackboardUpdateResult, error) {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return nil, err
+	}
+	req.CaseID = a.resolveAgentCaseID(req.CaseID)
+	if strings.TrimSpace(req.Locale) == "" {
+		req.Locale = a.GetSetting("locale")
+	}
+	return mgr.UpdateSwarmBlackboard(a.appBaseContext(), req, a.emitSwarmEvent)
+}
+
 // ClearAISwarmSession cancels any active swarm run and deletes its persisted cache file for caseID.
 func (a *App) ClearAISwarmSession(caseID string) error {
 	mgr, err := a.ensureAIManager()

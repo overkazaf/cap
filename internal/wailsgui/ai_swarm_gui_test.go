@@ -1032,3 +1032,279 @@ func TestSwarmGUIMaterialOverrideSelectiveResumeAndPickAPKFile(t *testing.T) {
 		t.Fatalf("hydrateSwarmRequest clobbered swapped session materials: apk=%q device=%q", hydrated.TargetAPK, hydrated.DeviceSerial)
 	}
 }
+
+func TestAISwarmUpdateBlackboardRPC(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer func() {
+		if app.aiMgr != nil {
+			app.aiMgr.CancelAllSwarms()
+			app.aiMgr.CancelAllAgents()
+			app.aiMgr.CancelAllHarnesses()
+		}
+	}()
+
+	var evMu sync.Mutex
+	var bbUpdatedEvents []ai.SwarmEvent
+	app.events.SetEmitter(func(event string, data ...interface{}) {
+		if event != EventAISwarm || len(data) == 0 {
+			return
+		}
+		if ev, ok := data[0].(ai.SwarmEvent); ok && ev.Phase == ai.SwarmEventBlackboardUpdated {
+			evMu.Lock()
+			bbUpdatedEvents = append(bbUpdatedEvents, ev)
+			evMu.Unlock()
+		}
+	})
+
+	var staticCalls atomic.Int32
+	var algoCalls atomic.Int32
+	var validatorCalls atomic.Int32
+	var promptMu sync.Mutex
+	var lastAlgoPrompt string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var sysPrompt, userPrompt string
+		for _, m := range body.Messages {
+			switch m.Role {
+			case "system":
+				sysPrompt += m.Content + "\n"
+			case "user":
+				userPrompt += m.Content + "\n"
+			}
+		}
+
+		var content string
+		switch {
+		case strings.Contains(sysPrompt, "Blackboard Evidence Reason Validator"):
+			validatorCalls.Add(1)
+			if strings.Contains(userPrompt, "ungrounded") {
+				raw, _ := json.Marshal(map[string]any{
+					"approved":       false,
+					"score":          22,
+					"summary":        "Rejected: reason lacks verifiable Frida/IDA or packet evidence.",
+					"issues":         []string{"No concrete reverse-engineering proof provided"},
+					"impacted_roles": []string{ai.SwarmRoleAlgo},
+				})
+				content = string(raw)
+			} else {
+				raw, _ := json.Marshal(map[string]any{
+					"approved":       true,
+					"score":          94,
+					"summary":        "Approved: IDA + Frida trace confirms true nativeSign offset is 0x4180.",
+					"issues":         []string{},
+					"impacted_roles": []string{ai.SwarmRoleAlgo},
+				})
+				content = string(raw)
+			}
+
+		case detectSwarmRoleForGUITest(sysPrompt) == ai.SwarmRoleStatic:
+			staticCalls.Add(1)
+			raw, _ := json.Marshal(map[string]any{
+				"thought": "Mapped initial JNI export",
+				"plan":    "Finish static",
+				"action":  "finish",
+				"summary": "Located nativeSign at libsign.so!0x4120.",
+				"verdict": "confirmed",
+				"blackboard": []map[string]any{
+					{
+						"kind":     "symbol",
+						"title":    "nativeSign JNI entry",
+						"value":    "libsign.so!0x4120",
+						"evidence": "ELF export table",
+					},
+				},
+			})
+			content = string(raw)
+
+		case detectSwarmRoleForGUITest(sysPrompt) == ai.SwarmRoleAlgo:
+			algoCalls.Add(1)
+			promptMu.Lock()
+			lastAlgoPrompt = userPrompt
+			promptMu.Unlock()
+			raw, _ := json.Marshal(map[string]any{
+				"thought": "Verify signing algorithm",
+				"plan":    "Finish algo",
+				"action":  "finish",
+				"summary": "Reproduced signing algorithm and verified parity.",
+				"verdict": "confirmed",
+				"blackboard": []map[string]any{
+					{
+						"kind":     "parity",
+						"title":    "X-Sign parity verified",
+						"value":    "HMAC-SHA256 matched",
+						"evidence": "verify_parity exact match",
+					},
+				},
+			})
+			content = string(raw)
+
+		default:
+			raw, _ := json.Marshal(map[string]any{
+				"executive_summary": "Swarm completed cleanly.",
+				"overall_verdict":   "confirmed",
+			})
+			content = string(raw)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-wails-bb",
+			"model": body.Model,
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": content}},
+			},
+			"usage": map[string]any{"prompt_tokens": 55, "completion_tokens": 25, "total_tokens": 80},
+		})
+	}))
+	defer srv.Close()
+
+	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
+		ID:       "p-wails-bb",
+		Name:     "Wails BB Flash",
+		Provider: ai.ProviderOpenAICompat,
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-wails-bb-123456",
+		Model:    "gemini-2.5-flash",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertAIProfile: %v", err)
+	}
+	if err := app.SetActiveAIProfile("p-wails-bb"); err != nil {
+		t.Fatalf("SetActiveAIProfile: %v", err)
+	}
+
+	const caseID = "case-wails-bb-rpc"
+	reporterOff := false
+	sess1, err := app.StartAISwarm(ai.SwarmRunRequest{
+		CaseID:           caseID,
+		Goal:             "Recover X-Sign from libsign.so",
+		ExecutionMode:    ai.SwarmExecStaged,
+		Roles:            []string{ai.SwarmRoleStatic, ai.SwarmRoleAlgo},
+		MaxStepsPerAgent: 2,
+		ReporterEnabled:  &reporterOff,
+	})
+	if err != nil {
+		t.Fatalf("StartAISwarm initial: %v", err)
+	}
+	if sess1.Status != ai.SwarmStatusCompleted || len(sess1.Blackboard) < 1 {
+		t.Fatalf("expected completed session with blackboard entries, got status=%q bb=%d", sess1.Status, len(sess1.Blackboard))
+	}
+
+	var symEntryID string
+	for _, e := range sess1.Blackboard {
+		if e.Title == "nativeSign JNI entry" {
+			symEntryID = e.ID
+			break
+		}
+	}
+	if symEntryID == "" {
+		t.Fatalf("missing static symbol entry in blackboard: %+v", sess1.Blackboard)
+	}
+
+	// 1. Layer 1 deterministic rejection (must NOT call LLM validator or mutate session).
+	rejPre, err := app.UpdateAISwarmBlackboard(ai.BlackboardUpdateRequest{
+		CaseID:  caseID,
+		EntryID: symEntryID,
+		Title:   "nativeSign JNI entry",
+		Value:   "libsign.so!0x4180",
+		Reason:  "更新一下",
+		Locale:  "zh-CN",
+	})
+	if err != nil {
+		t.Fatalf("UpdateAISwarmBlackboard(precheck reject): %v", err)
+	}
+	if rejPre.Updated || rejPre.Validation.Approved || validatorCalls.Load() != 0 {
+		t.Fatalf("expected Layer 1 rejection with 0 validator calls, got res=%+v calls=%d", rejPre, validatorCalls.Load())
+	}
+
+	// 2. Layer 2 AI semantic rejection (must NOT mutate session or emit blackboard_updated).
+	rejAI, err := app.UpdateAISwarmBlackboard(ai.BlackboardUpdateRequest{
+		CaseID:    caseID,
+		EntryID:   symEntryID,
+		Title:     "nativeSign JNI entry",
+		Value:     "libsign.so!0x9999",
+		Reason:    "This is an ungrounded hunch without any technical proof at all",
+		AutoRerun: true,
+		Locale:    "en",
+	})
+	if err != nil {
+		t.Fatalf("UpdateAISwarmBlackboard(AI reject): %v", err)
+	}
+	if rejAI.Updated || rejAI.Validation.Approved || rejAI.Validation.Score != 22 || validatorCalls.Load() != 1 {
+		t.Fatalf("expected AI semantic rejection, got res=%+v calls=%d", rejAI, validatorCalls.Load())
+	}
+	evMu.Lock()
+	evAfterReject := len(bbUpdatedEvents)
+	evMu.Unlock()
+	if evAfterReject != 0 {
+		t.Fatalf("expected 0 blackboard_updated events after rejection, got %d", evAfterReject)
+	}
+
+	// 3. Layer 2 AI approval -> mutates entry, invalidates parity_verified, emits blackboard_updated, returns RerunRoles & RerunPrompt.
+	okRes, err := app.UpdateAISwarmBlackboard(ai.BlackboardUpdateRequest{
+		CaseID:    caseID,
+		EntryID:   symEntryID,
+		Kind:      "symbol",
+		Title:     "nativeSign JNI entry",
+		Value:     "libsign.so!0x4180",
+		Evidence:  "IDA + Frida backtrace confirmed 0x4180",
+		Reason:    "IDA decompilation and Frida backtrace verified real nativeSign entrypoint is 0x4180",
+		AutoRerun: true,
+		Locale:    "en",
+	})
+	if err != nil {
+		t.Fatalf("UpdateAISwarmBlackboard(approve): %v", err)
+	}
+	if !okRes.Updated || !okRes.Validation.Approved || okRes.Validation.Score != 94 {
+		t.Fatalf("expected approved blackboard update, got %+v", okRes)
+	}
+	if okRes.Entry == nil || okRes.Entry.Revision != 1 || okRes.Entry.PreviousValue != "libsign.so!0x4120" || okRes.Entry.Value != "libsign.so!0x4180" {
+		t.Fatalf("unexpected revised entry: %+v", okRes.Entry)
+	}
+	if len(okRes.RerunRoles) != 1 || okRes.RerunRoles[0] != ai.SwarmRoleAlgo {
+		t.Fatalf("expected RerunRoles=[algo-restorer], got %v", okRes.RerunRoles)
+	}
+	if !strings.Contains(okRes.RerunPrompt, "libsign.so!0x4180") {
+		t.Fatalf("expected RerunPrompt to include revised value, got %q", okRes.RerunPrompt)
+	}
+
+	evMu.Lock()
+	evAfterApprove := len(bbUpdatedEvents)
+	evMu.Unlock()
+	if evAfterApprove != 1 {
+		t.Fatalf("expected 1 blackboard_updated event after approval, got %d", evAfterApprove)
+	}
+
+	// 4. Trigger targeted downstream rerun using returned RerunRoles & RerunPrompt.
+	sess2, err := app.StartAISwarm(ai.SwarmRunRequest{
+		CaseID:           caseID,
+		Resume:           true,
+		TargetRoles:      okRes.RerunRoles,
+		FollowUp:         okRes.RerunPrompt,
+		MaxStepsPerAgent: 2,
+		ReporterEnabled:  &reporterOff,
+	})
+	if err != nil {
+		t.Fatalf("StartAISwarm(targeted rerun): %v", err)
+	}
+	if sess2.Status != ai.SwarmStatusCompleted {
+		t.Fatalf("expected completed targeted rerun, got %q", sess2.Status)
+	}
+	if staticCalls.Load() != 1 || algoCalls.Load() != 2 {
+		t.Fatalf("expected staticCalls=1 algoCalls=2 on targeted rerun, got (%d, %d)", staticCalls.Load(), algoCalls.Load())
+	}
+	promptMu.Lock()
+	gotAlgoPrompt := lastAlgoPrompt
+	promptMu.Unlock()
+	if !strings.Contains(gotAlgoPrompt, "[USER-VERIFIED v1") || !strings.Contains(gotAlgoPrompt, "libsign.so!0x4180") {
+		t.Fatalf("expected downstream algo rerun prompt to carry [USER-VERIFIED v1] and revised value, got:\n%s", gotAlgoPrompt)
+	}
+}

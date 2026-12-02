@@ -1,7 +1,8 @@
 import { writable, get } from 'svelte/store'
 import './locales/onboarding.js'
 import { navigate, setStageSubTab, pipelineHubTab } from './navigation.js'
-import { refreshRECases } from './notebookState.js'
+import { activeRECase, refreshRECases } from './notebookState.js'
+import { openAISwarmDrawer } from './aiAgentState.js'
 import {
   pipelineSnapshot,
   refreshPipelineSnapshot,
@@ -13,7 +14,8 @@ import { toast } from './toast.js'
 
 export const ONBOARDING_STORAGE_KEY = 'cap.ui.onboarding.v1'
 
-export const VALID_SCENARIOS = ['apk-only', 'live-device', 'demo']
+export const VALID_SCENARIOS = ['ai-swarm', 'apk-only', 'live-device', 'demo']
+const DEFAULT_SCENARIO = 'ai-swarm'
 
 const DEFAULT_ONBOARDING_STATE = {
   seenWelcome: false,
@@ -73,7 +75,7 @@ export const onboardingState = writable(initialState)
 export const welcomeModalOpen = writable(false)
 export const tourActive = writable(false)
 export const tourStepIndex = writable(0)
-export const tourScenario = writable(normalizeScenario(initialState.scenario, 'apk-only'))
+export const tourScenario = writable(normalizeScenario(initialState.scenario, DEFAULT_SCENARIO))
 export const demoLoading = writable(false)
 
 onboardingState.subscribe((val) => {
@@ -96,6 +98,38 @@ function makeTourStep(id, stagePage, opts = {}) {
 }
 
 const TOUR_TRACKS = {
+  'ai-swarm': [
+    makeTourStep('swarm-intake', 'pipeline', {
+      hubTab: 'overview',
+      selector: '[data-tour="pipeline-intake"]',
+      i18nKey: 'swarmIntake',
+    }),
+    makeTourStep('swarm-proxy-device', 'capture-hub', {
+      subTab: 'capture',
+      selector: '[data-tour="topbar-proxy"]',
+      i18nKey: 'swarmProxyDevice',
+    }),
+    makeTourStep('swarm-launch', 'pipeline', {
+      hubTab: 'overview',
+      selector: '[data-tour="topbar-ai"]',
+      i18nKey: 'swarmLaunch',
+    }),
+    makeTourStep('swarm-steer', 'pipeline', {
+      hubTab: 'overview',
+      selector: '[data-tour="topbar-ai"]',
+      i18nKey: 'swarmSteer',
+    }),
+    makeTourStep('swarm-deploy', 'publish-hub', {
+      subTab: 'gateway',
+      selector: '[data-tour="stage-bar"]',
+      i18nKey: 'swarmDeploy',
+    }),
+    makeTourStep('swarm-writeup', 'pipeline', {
+      hubTab: 'harness',
+      selector: '[data-tour="pipeline-tabs"]',
+      i18nKey: 'swarmWriteup',
+    }),
+  ],
   'apk-only': [
     makeTourStep('welcome-hub', 'pipeline', {
       hubTab: 'overview',
@@ -195,8 +229,8 @@ const TOUR_TRACKS = {
 }
 
 export function getTourSteps(scenario) {
-  const key = normalizeScenario(scenario, 'apk-only')
-  return TOUR_TRACKS[key] || TOUR_TRACKS['apk-only']
+  const key = normalizeScenario(scenario, DEFAULT_SCENARIO)
+  return TOUR_TRACKS[key] || TOUR_TRACKS[DEFAULT_SCENARIO]
 }
 
 export const STAGE_GUIDES = {
@@ -266,8 +300,92 @@ const CHECKLIST_CATALOG = {
     hubTab: 'overview',
     detect: (ctx) => {
       const intake = ctx?.snapshot?.last_intake
-      return Boolean(intake && !intake.error && (intake.run_id || intake.completed_at || intake.success))
+      if (intake && !intake.error && (intake.run_id || intake.completed_at || intake.success)) {
+        return true
+      }
+      return Boolean(ctx?.activeCase?.id && ctx?.activeCase?.target_apk)
     },
+  },
+  'ai-swarm-launch': {
+    id: 'ai-swarm-launch',
+    titleKey: 'onboarding.checklist.items.ai-swarm-launch.title',
+    descKey: 'onboarding.checklist.items.ai-swarm-launch.desc',
+    targetPage: 'pipeline',
+    targetSubTab: '',
+    hubTab: 'overview',
+    detect: (ctx) => {
+      const sess = ctx?.swarmSession
+      if (!sess) return false
+      return Boolean(
+        (Array.isArray(sess.lanes) && sess.lanes.length > 0) ||
+          (sess.status && sess.status !== 'idle'),
+      )
+    },
+    runAction: (ctx) => {
+      openAISwarmDrawer({ caseId: ctx?.activeCase?.id || get(activeRECase)?.id || '' })
+    },
+  },
+  'ai-swarm-milestones': {
+    id: 'ai-swarm-milestones',
+    titleKey: 'onboarding.checklist.items.ai-swarm-milestones.title',
+    descKey: 'onboarding.checklist.items.ai-swarm-milestones.desc',
+    targetPage: 'pipeline',
+    targetSubTab: '',
+    hubTab: 'overview',
+    detect: (ctx) => {
+      const sess = ctx?.swarmSession
+      if (!sess) return false
+      const milestoneVals =
+        sess.milestones && typeof sess.milestones === 'object'
+          ? Object.values(sess.milestones)
+          : []
+      return Boolean(
+        milestoneVals.some((status) => status === 'verified') ||
+          (Array.isArray(sess.blackboard) && sess.blackboard.length > 0) ||
+          (Array.isArray(sess.steering_history) && sess.steering_history.length > 0),
+      )
+    },
+    runAction: (ctx) => {
+      openAISwarmDrawer({ caseId: ctx?.activeCase?.id || get(activeRECase)?.id || '' })
+    },
+  },
+  'gateway-deploy': {
+    id: 'gateway-deploy',
+    titleKey: 'onboarding.checklist.items.gateway-deploy.title',
+    descKey: 'onboarding.checklist.items.gateway-deploy.desc',
+    targetPage: 'publish-hub',
+    targetSubTab: 'gateway',
+    hubTab: '',
+    detect: (ctx) => {
+      const ms = ctx?.swarmSession?.milestones
+      if (ms?.parity_verified === 'verified' || ms?.service_deployed === 'verified') {
+        return true
+      }
+      const snap = ctx?.snapshot
+      if (snap?.promoted_signer_id || snap?.promoted_route_slug) {
+        return true
+      }
+      const stages = Array.isArray(snap?.stages) ? snap.stages : []
+      const stage5 = stages.find(
+        (st) => st?.id === 'stage-5-gateway' || Number(st?.order) === 5,
+      )
+      return Boolean(
+        stage5 &&
+          (stage5.status === 'done' ||
+            stage5.status === 'completed' ||
+            stage5.status === 'verified'),
+      )
+    },
+  },
+  'writeup-report': {
+    id: 'writeup-report',
+    titleKey: 'onboarding.checklist.items.writeup-report.title',
+    descKey: 'onboarding.checklist.items.writeup-report.desc',
+    targetPage: 'pipeline',
+    targetSubTab: '',
+    hubTab: 'harness',
+    detect: (ctx) =>
+      Boolean(Array.isArray(ctx?.harnessRun?.writeups) && ctx.harnessRun.writeups.length > 0),
   },
   'proxy-running': {
     id: 'proxy-running',
@@ -326,6 +444,13 @@ const CHECKLIST_CATALOG = {
 }
 
 const SCENARIO_CHECKLIST_IDS = {
+  'ai-swarm': [
+    'apk-intake',
+    'ai-swarm-launch',
+    'ai-swarm-milestones',
+    'gateway-deploy',
+    'writeup-report',
+  ],
   'apk-only': [
     'case-created',
     'apk-intake',
@@ -352,9 +477,11 @@ const SCENARIO_CHECKLIST_IDS = {
   ],
 }
 
+export const SCENARIO_CHECKLISTS = SCENARIO_CHECKLIST_IDS
+
 export function buildOnboardingChecklist(scenario, ctx = {}) {
-  const key = normalizeScenario(scenario, 'apk-only')
-  const ids = SCENARIO_CHECKLIST_IDS[key] || SCENARIO_CHECKLIST_IDS['apk-only']
+  const key = normalizeScenario(scenario, DEFAULT_SCENARIO)
+  const ids = SCENARIO_CHECKLIST_IDS[key] || SCENARIO_CHECKLIST_IDS[DEFAULT_SCENARIO]
   const manualMap = ctx?.manualDone && typeof ctx.manualDone === 'object' ? ctx.manualDone : {}
 
   return ids.map((id) => {
@@ -378,9 +505,12 @@ export function buildOnboardingChecklist(scenario, ctx = {}) {
       targetPage: resolvedPage,
       targetSubTab: resolvedSubTab,
       hubTab: resolvedHubTab,
+      runAction: typeof def.runAction === 'function' ? def.runAction : null,
     }
   })
 }
+
+export const getChecklistItems = buildOnboardingChecklist
 
 export function maybeAutoOpenWelcome(hasExistingCases) {
   const state = get(onboardingState)
@@ -407,7 +537,7 @@ export function closeWelcomeModal(markSeen = true) {
 }
 
 export function selectScenario(scenario, { startTourNow = true } = {}) {
-  const resolved = normalizeScenario(scenario, 'apk-only')
+  const resolved = normalizeScenario(scenario, DEFAULT_SCENARIO)
   onboardingState.update((prev) => ({
     ...prev,
     seenWelcome: true,
@@ -425,7 +555,7 @@ export function selectScenario(scenario, { startTourNow = true } = {}) {
 
 export function startTour(scenario) {
   const state = get(onboardingState)
-  const resolved = normalizeScenario(scenario || state.scenario || get(tourScenario), 'apk-only')
+  const resolved = normalizeScenario(scenario || state.scenario || get(tourScenario), DEFAULT_SCENARIO)
   tourScenario.set(resolved)
   tourStepIndex.set(0)
   welcomeModalOpen.set(false)
@@ -490,7 +620,7 @@ export function dismissChecklist() {
 export function reopenChecklist() {
   onboardingState.update((prev) => ({
     ...prev,
-    scenario: prev.scenario || normalizeScenario(get(tourScenario), 'apk-only'),
+    scenario: prev.scenario || normalizeScenario(get(tourScenario), DEFAULT_SCENARIO),
     checklistDismissed: false,
     checklistOpen: true,
   }))
@@ -532,7 +662,7 @@ export function toggleManualChecklistItem(id, currentAuto = false) {
 export function resetOnboarding() {
   tourActive.set(false)
   tourStepIndex.set(0)
-  tourScenario.set('apk-only')
+  tourScenario.set(DEFAULT_SCENARIO)
   welcomeModalOpen.set(false)
   onboardingState.set({
     ...DEFAULT_ONBOARDING_STATE,
@@ -547,7 +677,11 @@ export function resetOnboarding() {
   toast.info(translate('onboarding.toast.onboardingReset'))
 }
 
-export function navigateToChecklistTarget(item) {
+export function navigateToChecklistTarget(item, ctx = {}) {
+  if (typeof item?.runAction === 'function') {
+    item.runAction(ctx)
+    return
+  }
   if (!item?.targetPage) return
   const opts = {}
   if (item.targetSubTab) {

@@ -4,6 +4,8 @@
   import { t } from '../lib/i18n.js'
   import { activeRECase } from '../lib/notebookState.js'
   import { pipelineSnapshot } from '../lib/pipelineState.js'
+  import { aiSwarmSession } from '../lib/aiSwarmState.js'
+  import { reHarnessRun } from '../lib/reHarnessState.js'
   import {
     onboardingState,
     tourActive,
@@ -29,6 +31,8 @@
   $: items = buildOnboardingChecklist(state.scenario, {
     activeCase: $activeRECase,
     snapshot: $pipelineSnapshot,
+    swarmSession: $aiSwarmSession,
+    harnessRun: $reHarnessRun,
     proxyRunning,
     flowCount,
     manualDone: state.manualDone,
@@ -107,7 +111,16 @@
           </div>
 
           <div class="progress-meta">
-            <Badge variant={state.scenario === 'demo' ? 'success' : state.scenario === 'live-device' ? 'purple' : 'info'} size="xs">
+            <Badge
+              variant={state.scenario === 'ai-swarm'
+                ? 'accent'
+                : state.scenario === 'demo'
+                  ? 'success'
+                  : state.scenario === 'live-device'
+                    ? 'purple'
+                    : 'info'}
+              size="xs"
+            >
               {$t(`onboarding.scenarios.${state.scenario}.shortLabel`)}
             </Badge>
             <span class="progress-label tabular-nums">
@@ -140,7 +153,7 @@
                 type="button"
                 class="step-jump"
                 title={$t('onboarding.checklist.jumpTooltip')}
-                on:click={() => navigateToChecklistTarget(item)}
+                on:click={() => navigateToChecklistTarget(item, { activeCase: $activeRECase })}
               >
                 <div class="step-head">
                   <span class="step-title">{$t(item.titleKey)}</span>

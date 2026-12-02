@@ -15,6 +15,19 @@ registerMessages('onboarding', {
       resetOnboarding: 'Guide: Reset Onboarding Progress',
     },
     scenarios: {
+      'ai-swarm': {
+        label: 'AI Multi-Agent Full-Auto APK RE',
+        shortLabel: 'AI Swarm RE',
+        badge: '∞ Infinite Session',
+        title: 'AI Multi-Agent Full-Auto APK RE',
+        subtitle: 'Drag in an APK and let Concurrent AI Swarm drive static, dynamic, algo restoration, parity & deployment.',
+        steps: {
+          s1: 'Drop APK to auto-create Case & detect package / DEX / security .so',
+          s2: 'Launch ⚡ Concurrent Swarm + ∞ Infinite Session with live steering',
+          s3: 'Verify scripts, publish Open API Gateway & generate Markdown / arXiv report',
+        },
+        cta: 'Start AI Swarm Guide',
+      },
       'apk-only': {
         label: 'APK-Only Static',
         shortLabel: 'APK-Only',
@@ -61,10 +74,59 @@ registerMessages('onboarding', {
       title: 'Choose how you want to start',
       subtitle: 'Pick the workflow that matches your target today. CAP will tailor the interactive spotlight tour and live progress checklist to your path.',
       recommendedTag: 'Popular',
+      recommendedBadge: 'Recommended',
+      tabQuickStart: 'Quick Start',
+      tabPlaybook: 'APK Playbook',
+      tabsAria: 'Onboarding view tabs',
       skipBtn: 'Skip for now (reopen anytime via ? Guide or ⌘K)',
       langHint: 'Language:',
       switchLangBtn: 'Switch to 简体中文',
       closeAria: 'Close onboarding wizard',
+    },
+    playbook: {
+      introTitle: 'Zero-to-Deploy Autonomous APK Reverse-Engineering Playbook',
+      introDesc: 'Go from raw APK to verified signing microservice and publication-grade writeup across 5 clean stages.',
+      steps: {
+        s00: {
+          num: '00',
+          tag: 'Setup · Proxy',
+          title: 'Prepare Device & Models',
+          desc: 'Verify configured LLM profiles via `./dist/cap ai list`, check USB devices via `adb devices`, and click topbar ● Proxy for 1-click MITM capture.',
+        },
+        s01: {
+          num: '01',
+          tag: 'Overview · ⌘1',
+          title: 'Import APK & Auto-Create Case',
+          desc: 'Drag and drop an APK into Overview (⌘1) to automatically create a Case and identify package name, DEX layout, and core security .so targets.',
+        },
+        s02: {
+          num: '02',
+          tag: 'Swarm · ⌘I',
+          title: 'Launch ⚡ Concurrent Swarm + ∞ Infinite Session',
+          desc: 'Open AI Drawer (⌘I) -> switch to Concurrent Swarm, enable ∞ Infinite Session (auto context compaction, 429 retry, multi-round convergence), and bind models per role (glm-5.3 / deepseek / glm-5.3-flash).',
+        },
+        s03: {
+          num: '03',
+          tag: 'Live Control',
+          title: 'Track 5-Stage Milestones + Live Steering',
+          desc: 'Follow Static → Dynamic → Algo → Parity → Deploy milestones, Shared Blackboard & Working Memory, and type live hints into the bottom Mid-Flight Steering bar without stopping.',
+        },
+        s04: {
+          num: '04',
+          tag: 'Publish · ⌘4',
+          title: 'Verify, Deploy & Generate Professional Reports',
+          desc: 'Inspect verified scripts in ~/.cap/workspaces/<case>/, launch Publish (⌘4) Open API Gateway or ~/.cap/deployments/<case>/ Docker bundle, then 1-click generate reverse-writeup / arxiv-writeup reports.',
+        },
+      },
+      cliLabel: 'Headless CLI One-Liner',
+      cliBadge: '∞ Infinite Mode',
+      cliCommand: './dist/cap ai swarm --apk /path/to/app.apk --mode staged --infinite --goal "Reverse sign algorithm, verify 100% parity & deploy Gateway"',
+      cliCopyBtn: 'Copy',
+      cliCopiedBtn: 'Copied',
+      cliCopiedToast: 'CLI command copied to clipboard',
+      ctaImportApk: 'Import APK Now',
+      ctaOpenSwarm: 'Open ⚡ Concurrent Swarm',
+      ctaStartTour: 'Start Interactive Tour',
     },
     tour: {
       stepCounter: 'Step {current} / {total}',
@@ -79,6 +141,42 @@ registerMessages('onboarding', {
       kbdHint: '← / → navigate · Esc close',
       fallbackHint: 'Showing overview card for this step',
       steps: {
+        swarmIntake: {
+          title: '1/6 · Drag & Import APK to Auto-Create Case',
+          what: 'Drag or pick your target APK here in Overview (⌘1) to auto-create a Case and run 1-click intake scanning.',
+          why: 'Automatically detects package metadata, DEX structure, packers, TLS pinning, and the real security .so before agents start.',
+          output: 'Active Case populated with APK path, primary arm64-v8a .so target, JNI bindings, and baseline evidence.',
+        },
+        swarmProxyDevice: {
+          title: '2/6 · Optional 1-Click MITM Proxy & Device Prep',
+          what: 'Click the topbar Proxy pill to start MITM capture and verify USB/Frida readiness in Capture when live dynamic analysis is needed.',
+          why: 'Gives the dynamic-debugger agent real HTTPS signatures and runtime Frida hooks instead of static-only guesses.',
+          output: 'Live MITM proxy listening and connected Android device ready for dynamic verification.',
+        },
+        swarmLaunch: {
+          title: '3/6 · Launch ⚡ Concurrent Swarm + ∞ Infinite Session',
+          what: 'Click the AI Agent pill (or press ⌘I), switch to ⚡ Concurrent Swarm, enable ∞ Infinite Session, bind models per role (glm-5.3 / deepseek / glm-5.3-flash), and launch.',
+          why: 'Infinite Session enables automatic context compaction, 429 retry resilience, and multi-round convergence across 4 specialist lanes.',
+          output: 'Static, Dynamic, Algo, and Deploy agents collaborating asynchronously on one shared Case.',
+        },
+        swarmSteer: {
+          title: '4/6 · Monitor 5-Stage Milestones & Mid-Flight Steering',
+          what: 'Inside the Swarm drawer, track the 5 live milestones (Static → Dynamic → Algo → Parity → Deploy), Shared Blackboard, and Working Memory—type hints into the bottom Mid-Flight Steering bar anytime.',
+          why: 'Lets you inject key observations (offsets, headers, device hints) directly into running lanes without stopping or restarting the session.',
+          output: 'Verified milestone progression, shared blackboard facts, and zero wasted agent turns.',
+        },
+        swarmDeploy: {
+          title: '5/6 · Verify Scripts & Deploy API Gateway',
+          what: 'Review verified signing scripts under ~/.cap/workspaces/<case>/, operate the Open API Gateway in Publish (⌘4), or deploy the exported Docker/OpenAPI bundle from ~/.cap/deployments/<case>/.',
+          why: 'Promotes byte-exact reversed algorithms straight into a reliable local or containerized signing service.',
+          output: 'Running HTTP Gateway route (/gw/<slug>) and reproducible Docker/OpenAPI deployment package.',
+        },
+        swarmWriteup: {
+          title: '6/6 · Generate Markdown or arXiv Technical Reports',
+          what: 'Switch to the Multi-Model Harness tab to 1-click generate a structured reverse-writeup (Markdown) or arxiv-writeup (HTML + inline SVGs), with 2-step safe deletion for unwanted drafts.',
+          why: 'Turns all swarm findings, parity proofs, and artifacts into publication-ready documentation automatically.',
+          output: 'Exportable Markdown or self-contained arXiv-style HTML report archived on your Case.',
+        },
         apkWelcomeHub: {
           title: 'Your 5-Stage Visual Pipeline Hub',
           what: 'Review the 5-stage DAG cards here. In APK-Only mode, Stage 02 (Traffic) is automatically marked optional so you can move straight from Intake to Static RE & Emulation.',
@@ -204,8 +302,24 @@ registerMessages('onboarding', {
           desc: 'Import an APK or activate a case in Pipeline Hub.',
         },
         'apk-intake': {
-          title: 'Complete APK Auto-Intake',
-          desc: 'Run 1-click TLS, Deobf, JADX JNI & r2 intake scan.',
+          title: 'Import APK & create active Case',
+          desc: 'Drop an APK in Overview (⌘1) to detect package, DEX & security .so.',
+        },
+        'ai-swarm-launch': {
+          title: 'Start Concurrent AI Swarm (∞ Infinite)',
+          desc: 'Open AI Drawer (⌘I) in Swarm mode, enable ∞ Infinite Session & launch.',
+        },
+        'ai-swarm-milestones': {
+          title: 'Track 5 milestones & inject live steering',
+          desc: 'Watch blackboard findings & send mid-flight hints without stopping.',
+        },
+        'gateway-deploy': {
+          title: 'Verify parity & publish Gateway',
+          desc: 'Check ~/.cap/workspaces scripts & run Gateway or Docker bundle.',
+        },
+        'writeup-report': {
+          title: 'Generate Markdown / arXiv report',
+          desc: '1-click create reverse-writeup or arxiv-writeup in Harness tab.',
         },
         'proxy-running': {
           title: 'Start MITM Capture Proxy',
@@ -299,6 +413,19 @@ registerMessages('onboarding', {
       resetOnboarding: '引导：重置新手引导与清单状态',
     },
     scenarios: {
+      'ai-swarm': {
+        label: 'AI 多智能体全自动逆向',
+        shortLabel: 'AI 蜂群逆向',
+        badge: '∞ 无限会话',
+        title: 'AI 多智能体全自动逆向',
+        subtitle: '拖入 APK，由并发蜂群自动串联静态、动态、算法还原、校验与服务部署。',
+        steps: {
+          s1: '拖入 APK 自动建案并解析包名、DEX 与核心安全 .so',
+          s2: '开启 ⚡ 并发蜂群 + ∞ 无限会话，按角色绑模型并支持实时指引',
+          s3: '实测校验脚本、发布开放 API 网关并生成 Markdown / arXiv 报告',
+        },
+        cta: '开始 AI 蜂群引导',
+      },
       'apk-only': {
         label: '纯 APK 静态起手',
         shortLabel: '纯 APK 模式',
@@ -345,10 +472,59 @@ registerMessages('onboarding', {
       title: '选择你今天的起手方式',
       subtitle: '根据手头条件选择对应路径，CAP 将为你定制交互式聚光灯导览与实时进度清单。',
       recommendedTag: '推荐体验',
+      recommendedBadge: '推荐',
+      tabQuickStart: '快速场景',
+      tabPlaybook: '从 0 逆向 APK 指南',
+      tabsAria: '引导视图切换',
       skipBtn: '暂不需要（随时可点击顶部「新手引导」或按 ⌘K 重开）',
       langHint: '界面语言：',
       switchLangBtn: 'Switch to English',
       closeAria: '关闭新手引导向导',
+    },
+    playbook: {
+      introTitle: '从 0 到服务部署：AI 全自动 APK 逆向指南',
+      introDesc: '按 5 个步骤串起环境准备、自动建案、无限会话并发蜂群与校验发布，将 APK 转化为可调用网关与专业报告。',
+      steps: {
+        s00: {
+          num: '00',
+          tag: '环境 · 代理',
+          title: '准备真机与模型',
+          desc: '执行 `./dist/cap ai list` 检查已配模型，用 `adb devices` 确认 USB 真机，点击顶栏 ● 代理 一键开启 MITM 抓包。',
+        },
+        s01: {
+          num: '01',
+          tag: '总览 · ⌘1',
+          title: '导入 APK 自动建案',
+          desc: '在总览（⌘1）拖入 APK 文件，自动创建案例并解析包名、DEX 结构与核心安全 .so 目标。',
+        },
+        s02: {
+          num: '02',
+          tag: '蜂群 · ⌘I',
+          title: '启动 ⚡ 并发蜂群 + ∞ 无限会话',
+          desc: '按 ⌘I 打开 AI 抽屉切至「并发蜂群」，开启 ∞ 无限会话（自动压缩记忆、429 自动重试、多轮收敛），按角色绑定 glm-5.3 / deepseek / glm-5.3-flash。',
+        },
+        s03: {
+          num: '03',
+          tag: '实时管控',
+          title: '盯 5 阶段里程碑 + 实时指引',
+          desc: '紧盯「静态 → 动态 → 算法 → 校验 → 部署」里程碑与共享黑板/工作记忆，无需停机即可在底部输入框随时注入新线索。',
+        },
+        s04: {
+          num: '04',
+          tag: '发布 · ⌘4',
+          title: '校验部署 & 生成专业报告',
+          desc: '检查 ~/.cap/workspaces/<case>/ 实测脚本，在发布（⌘4）启动 API 网关或部署 ~/.cap/deployments/<case>/ Docker 包，并一键生成可管理的 reverse-writeup / arxiv-writeup 报告。',
+        },
+      },
+      cliLabel: '命令行一键无头启动',
+      cliBadge: '∞ 无限会话',
+      cliCommand: './dist/cap ai swarm --apk /path/to/app.apk --mode staged --infinite --goal "还原签名算法、完成 100% 一致性校验并部署服务网关"',
+      cliCopyBtn: '复制命令',
+      cliCopiedBtn: '已复制',
+      cliCopiedToast: 'CLI 启动命令已复制到剪贴板',
+      ctaImportApk: '立即导入 APK',
+      ctaOpenSwarm: '打开 ⚡ 并发蜂群',
+      ctaStartTour: '开始交互导览',
     },
     tour: {
       stepCounter: '第 {current} / {total} 步',
@@ -363,6 +539,42 @@ registerMessages('onboarding', {
       kbdHint: '← / → 切换步骤 · Esc 退出',
       fallbackHint: '当前以居中总览卡片展示本步骤',
       steps: {
+        swarmIntake: {
+          title: '1/6 · 拖入 APK 自动建案并初筛',
+          what: '在总览（⌘1）拖入或选择目标 APK，系统将自动创建案例并运行一键初筛扫描。',
+          why: '在 AI 智能体启动前，先自动识别包名、DEX 结构、加固壳、TLS Pinning 与真正的安全核心 .so。',
+          output: '自动激活的案例，已附带 APK 路径、主 arm64-v8a .so 目标、JNI 映射与基线证据。',
+        },
+        swarmProxyDevice: {
+          title: '2/6 · 可选：一键开启 MITM 代理与真机就绪',
+          what: '需要动态取证时，点击顶栏「代理」胶囊开启 MITM 抓包，并在抓包页确认 USB 设备与 Frida 状态。',
+          why: '让动态调试智能体直接拿到真实 HTTPS 签名样本与运行时 Hook 证据，而非仅凭静态推测。',
+          output: '运行中的 MITM 抓包代理与可用于动态校验的在线 Android 设备。',
+        },
+        swarmLaunch: {
+          title: '3/6 · 启动 ⚡ 并发蜂群 + ∞ 无限会话',
+          what: '点击顶栏 AI 智能体按钮（或按 ⌘I），切到 ⚡ 并发蜂群，开启 ∞ 无限会话并按角色绑定模型（glm-5.3 / deepseek / glm-5.3-flash）后启动。',
+          why: '无限会话支持自动上下文压缩、429 限流重试与多轮收敛，4 条专职泳道协同推进复杂逆向任务。',
+          output: '静态、动态、算法与部署四个智能体在同一案例下自动并发协作。',
+        },
+        swarmSteer: {
+          title: '4/6 · 紧盯 5 阶段里程碑与实时指引',
+          what: '在蜂群抽屉内查看「静态 → 动态 → 算法 → 校验 → 部署」实时里程碑、共享黑板与工作记忆，并可随时在底部「实时指引」输入框注入新线索。',
+          why: '无需中断或重启任务，即可把人工发现的函数偏移、关键 Header 或设备特征直接喂给正在运行的泳道。',
+          output: '里程碑逐步点亮为已验证，共享黑板持续沉淀关键事实，大幅减少无效轮次。',
+        },
+        swarmDeploy: {
+          title: '5/6 · 实测校验脚本并部署 API 网关',
+          what: '在 ~/.cap/workspaces/<case>/ 查看实测验证过的签名脚本，前往发布（⌘4）启动开放 API 网关，或直接部署 ~/.cap/deployments/<case>/ 导出的 Docker / OpenAPI 包。',
+          why: '将字节级一致的还原算法无缝沉淀为高可用本地或容器化签名服务。',
+          output: '可直接调用的 /gw/<slug> 网关接口与完整 Docker / OpenAPI 部署产物。',
+        },
+        swarmWriteup: {
+          title: '6/6 · 一键生成 Markdown 或 arXiv 专业报告',
+          what: '切到「多模型对比与报告」标签页，一键生成结构化 reverse-writeup（Markdown）或 arxiv-writeup（HTML + 内联 SVG 图表），不需要的草稿支持两步安全删除。',
+          why: '把蜂群沉淀的证据、算法推导与一致性校验结果自动转化为可归档交付的专业文档。',
+          output: '归档至当前案例、可随时导出分享的 Markdown 或 arXiv 风格 HTML 报告。',
+        },
         apkWelcomeHub: {
           title: '5 阶段可视化流水线总控台',
           what: '在这里总览 5 个阶段卡片。纯 APK 模式下，阶段 02（流量抓包）会自动标记为可选，你可以直奔静态逆向与仿真还原。',
@@ -488,8 +700,24 @@ registerMessages('onboarding', {
           desc: '在流水线总控台导入 APK 或选中活跃案例。',
         },
         'apk-intake': {
-          title: '完成 APK 自动初筛',
-          desc: '一键完成 TLS、加固、JADX JNI 与 r2 导出扫描。',
+          title: '导入 APK 并自动建案',
+          desc: '在总览（⌘1）拖入 APK，自动识别包名、DEX 与安全 .so。',
+        },
+        'ai-swarm-launch': {
+          title: '启动并发 AI 蜂群（∞ 无限会话）',
+          desc: '按 ⌘I 切并发蜂群模式，开启 ∞ 无限会话并启动。',
+        },
+        'ai-swarm-milestones': {
+          title: '跟踪 5 阶段里程碑与实时指引',
+          desc: '查看黑板共享发现，无需停机实时注入分析线索。',
+        },
+        'gateway-deploy': {
+          title: '校验一致性并发布服务网关',
+          desc: '实测工作区脚本并启动开放 API 网关或导出 Docker 包。',
+        },
+        'writeup-report': {
+          title: '生成专业 Markdown / arXiv 报告',
+          desc: '在多模型对比页一键生成 reverse-writeup 或 arxiv-writeup。',
         },
         'proxy-running': {
           title: '启动 MITM 抓包代理',

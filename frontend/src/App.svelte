@@ -847,6 +847,7 @@
         <!-- 1. Autonomous AI Agent Trigger Pill (Single / Swarm) -->
         <button
           class="ai-agent-pill"
+          data-tour="topbar-ai"
           class:active={$aiAgentDrawerOpen}
           class:running={$aiAgentRunning || $aiSwarmRunning}
           title={$t('aiAgent.topbar.tooltip')}

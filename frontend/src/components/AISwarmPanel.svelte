@@ -39,6 +39,7 @@
     aiSwarmActiveRoleFilter,
     aiSwarmPhase,
     aiSwarmLaneActivity,
+    aiSwarmArchive,
     aiDrawerFullscreen,
     loadAISwarmSession,
     startAISwarm,
@@ -56,6 +57,7 @@
   import EmptyState from './EmptyState.svelte'
   import AISwarmSynthesisCard from './AISwarmSynthesisCard.svelte'
   import AISwarmCallGraph from './AISwarmCallGraph.svelte'
+  import AISwarmAuditArchive from './AISwarmAuditArchive.svelte'
 
   export let compact = false
   export let fullscreen = false
@@ -73,7 +75,9 @@
   // War-room fullscreen layout state
   let warroomLayout = 'grid-2x2' // 'grid-2x2' | 'grid-4col' | 'focus' | 'graph'
   let intelDockOpen = true
-  let intelTab = 'briefing' // 'briefing' | 'blackboard' | 'synthesis'
+  let intelTab = 'briefing' // 'briefing' | 'blackboard' | 'synthesis' | 'audit'
+  let sidebarAuditExpanded = false
+  let sidebarAuditUserToggled = false
 
   // Conversational unblock & mid-session material swap state
   let replyTargetScope = 'all'
@@ -241,7 +245,20 @@
   $: hasReplyOrSwap = Boolean(
     String(followUpInput || '').trim() || overrideAPK || overrideDevice,
   )
-  $: hasIntelContent = Boolean(session || blackboard.length > 0 || showSynthesisSection)
+  $: activeArchiveAudit =
+    $aiSwarmArchive?.audit &&
+    (!currentCaseId ||
+      !$aiSwarmArchive.audit.case_id ||
+      $aiSwarmArchive.audit.case_id === currentCaseId)
+      ? $aiSwarmArchive.audit
+      : null
+  $: latestAudit = session?.last_audit || activeArchiveAudit || null
+  $: if (latestAudit?.fixation_risk_level === 'high' && !sidebarAuditUserToggled) {
+    sidebarAuditExpanded = true
+  }
+  $: hasIntelContent = Boolean(
+    session || blackboard.length > 0 || showSynthesisSection || latestAudit,
+  )
   $: showIntelColumn = Boolean(!fullscreen || (intelDockOpen && hasIntelContent))
 
   // Infinite Session, Milestones, Working Memory & Steering reactives
@@ -364,6 +381,8 @@
     devicePickerOpen = false
     conversationOpen = false
     intelTab = 'briefing'
+    sidebarAuditExpanded = false
+    sidebarAuditUserToggled = false
     bbPhaseFilter = 'all'
     bbCollapsedPhases = {}
     bbExpandedRevisions = {}
@@ -569,6 +588,123 @@
   function openSynthesisInIntelRail() {
     intelDockOpen = true
     intelTab = 'synthesis'
+  }
+
+  function openAuditInIntelRail() {
+    intelDockOpen = true
+    intelTab = 'audit'
+  }
+
+  function toggleSidebarAudit() {
+    sidebarAuditUserToggled = true
+    sidebarAuditExpanded = !sidebarAuditExpanded
+  }
+
+  function auditRibbonTone(auditObj) {
+    if (!auditObj) return 'neutral'
+    if (auditObj.fixation_risk_level === 'high') return 'danger'
+    if (auditObj.fixation_risk_level === 'moderate') return 'warning'
+    if (auditObj.overall_verdict === 'verified') return 'success'
+    return 'neutral'
+  }
+
+  async function launchFalsificationPayload(payload) {
+    try {
+      await startAISwarm(payload)
+    } catch (firstErr) {
+      const msg = String(firstErr?.message || firstErr || '').toLowerCase()
+      if (
+        !destroyed &&
+        (msg.includes('already running') ||
+          msg.includes('in progress') ||
+          msg.includes('正在运行'))
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 450))
+        if (destroyed) return
+        try {
+          await startAISwarm(payload)
+          return
+        } catch (retryErr) {
+          if (!destroyed) {
+            toast.error(
+              translate('aiSwarm.toast.startFailed', {
+                error: retryErr?.message || retryErr,
+              }),
+            )
+          }
+          return
+        }
+      }
+      if (!destroyed) {
+        toast.error(
+          translate('aiSwarm.toast.startFailed', {
+            error: firstErr?.message || firstErr,
+          }),
+        )
+      }
+    }
+  }
+
+  async function handleFalsificationRerun(prompt, targetRoles = []) {
+    const cleanPrompt = String(prompt || '').trim()
+    if (!cleanPrompt) return false
+    if (enabledProfiles.length === 0) {
+      toast.error(translate('aiSwarm.validation.noEnabledProfile'))
+      return false
+    }
+    if (!api()?.StartAISwarm) {
+      throw new Error(translate('aiSwarm.toast.backendUnavailable'))
+    }
+
+    if ($aiSwarmRunning) {
+      try {
+        await cancelAISwarm(currentCaseId)
+      } catch (_) {}
+      await new Promise((resolve) => setTimeout(resolve, 450))
+      if (destroyed) return false
+    }
+
+    const effectiveGoal = String(goal || session?.goal || '').trim()
+    const effectiveRoles =
+      selectedRoles.length > 0
+        ? selectedRoles
+        : lanes.length > 0
+          ? lanes.map((l) => l.role)
+          : [...SWARM_ROLE_IDS]
+    const validTargets = Array.isArray(targetRoles)
+      ? targetRoles.map((r) => String(r || '').trim()).filter((r) => SWARM_ROLE_IDS.includes(r))
+      : []
+
+    const payload = {
+      case_id: currentCaseId,
+      case_name: currentCaseName,
+      goal: effectiveGoal,
+      follow_up: cleanPrompt,
+      target_roles: validTargets,
+      execution_mode: executionMode,
+      max_concurrency: maxConcurrency,
+      max_steps_per_agent: maxStepsPerAgent,
+      infinite_mode: infiniteMode,
+      max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
+      roles: effectiveRoles,
+      role_models: buildRoleModelsPayload(),
+      synthesis_profile_id: synthesisProfileId,
+      reporter_enabled: reporterEnabled,
+      reporter_interval_sec: reporterIntervalSec,
+      reporter_profile_id: reporterProfileId,
+      skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+      target_apk: overrideAPK || '',
+      package_name: '',
+      target_so: '',
+      device_serial: overrideDevice || '',
+      locale: $locale,
+      resume: true,
+    }
+
+    confirmClear = false
+    devicePickerOpen = false
+    void launchFalsificationPayload(payload)
+    return true
   }
 
   function profileOptionLabel(profile) {
@@ -1678,6 +1814,8 @@
       briefingUserToggled = false
       briefingExpanded = true
       intelTab = 'briefing'
+      sidebarAuditExpanded = false
+      sidebarAuditUserToggled = false
       bbPhaseFilter = 'all'
       bbCollapsedPhases = {}
       bbExpandedRevisions = {}
@@ -1995,6 +2133,36 @@
             <span>{$t('aiSwarm.warroom.layoutGraph')}</span>
           </button>
         </div>
+
+        {#if latestAudit}
+          {@const auditTone = auditRibbonTone(latestAudit)}
+          <button
+            type="button"
+            class="strip-btn audit-ribbon-pill tone-{auditTone}"
+            class:active={intelDockOpen && intelTab === 'audit'}
+            title={$t('aiSwarm.warroom.auditRibbonTitle', {
+              score: latestAudit.overall_score,
+            })}
+            on:click={openAuditInIntelRail}
+          >
+            <Icon
+              name={latestAudit.fixation_risk_level === 'high' ? 'alert-triangle' : 'shield-check'}
+              size={11}
+            />
+            <span class="tabular-nums">
+              {latestAudit.fixation_risk_level === 'high'
+                ? $t('aiSwarm.warroom.auditRiskPill')
+                : $t('aiSwarm.warroom.auditScorePill', { score: latestAudit.overall_score })}
+            </span>
+            {#if latestAudit.fixation_risk_level === 'high'}
+              <span class="audit-status-dot tone-danger" aria-hidden="true"></span>
+            {:else if latestAudit.fixation_risk_level === 'moderate'}
+              <span class="audit-status-dot tone-warning" aria-hidden="true"></span>
+            {:else if latestAudit.overall_verdict === 'verified'}
+              <span class="emerald-ready-dot" aria-hidden="true"></span>
+            {/if}
+          </button>
+        {/if}
 
         {#if showSynthesisSection}
           <button
@@ -2824,7 +2992,7 @@
       </section>
     {/if}
 
-    <!-- Unified Workspace Split: vertical stack in sidebar mode, War-Room Multi-Agent Grid + 3-Tab Right Intel Rail in fullscreen -->
+    <!-- Unified Workspace Split: vertical stack in sidebar mode, War-Room Multi-Agent Grid + 4-Tab Right Intel Rail in fullscreen -->
     <div
       class="workspace-split"
       class:warroom-split={fullscreen}
@@ -2847,6 +3015,7 @@
               aria-selected={intelTab === 'briefing'}
               class="intel-rail-tab"
               class:active={intelTab === 'briefing'}
+              title={$t('aiSwarm.warroom.intelTabBriefing')}
               on:click={() => (intelTab = 'briefing')}
             >
               <Icon name="radar" size={11} />
@@ -2862,6 +3031,7 @@
               aria-selected={intelTab === 'blackboard'}
               class="intel-rail-tab"
               class:active={intelTab === 'blackboard'}
+              title={$t('aiSwarm.warroom.intelTabBlackboard')}
               on:click={() => (intelTab = 'blackboard')}
             >
               <Icon name="database" size={11} />
@@ -2875,14 +3045,38 @@
               aria-selected={intelTab === 'synthesis'}
               class="intel-rail-tab"
               class:active={intelTab === 'synthesis'}
+              title={$t('aiSwarm.warroom.intelTabSynthesis')}
               on:click={() => (intelTab = 'synthesis')}
             >
-              <Icon name="shield-check" size={11} />
+              <Icon name="file-text" size={11} />
               <span class="truncate">{$t('aiSwarm.warroom.intelTabSynthesis')}</span>
               {#if synthesis}
                 <span class="emerald-ready-dot" aria-hidden="true"></span>
               {:else if showSynthesisSection}
                 <span class="mini-spinner" aria-hidden="true"></span>
+              {/if}
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={intelTab === 'audit'}
+              class="intel-rail-tab"
+              class:active={intelTab === 'audit'}
+              title={$t('aiSwarm.warroom.intelTabAudit')}
+              on:click={() => (intelTab = 'audit')}
+            >
+              <Icon
+                name={latestAudit?.fixation_risk_level === 'high' ? 'alert-triangle' : 'shield-check'}
+                size={11}
+              />
+              <span class="truncate">{$t('aiSwarm.warroom.intelTabAudit')}</span>
+              {#if latestAudit?.fixation_risk_level === 'high'}
+                <span class="audit-status-dot tone-danger" aria-hidden="true"></span>
+              {:else if latestAudit?.fixation_risk_level === 'moderate'}
+                <span class="audit-status-dot tone-warning" aria-hidden="true"></span>
+              {:else if latestAudit?.overall_verdict === 'verified'}
+                <span class="emerald-ready-dot" aria-hidden="true"></span>
               {/if}
             </button>
           </div>
@@ -3656,6 +3850,16 @@
         </div>
       {/if}
     {/if}
+
+    <!-- Fullscreen Intel Rail Tab 4: 4D Anti-Narrative-Fixation Audit & SHA-256 Case Archive Vault -->
+    {#if fullscreen && intelTab === 'audit'}
+      <AISwarmAuditArchive
+        {session}
+        caseId={currentCaseId}
+        compact={true}
+        onFalsificationRerun={handleFalsificationRerun}
+      />
+    {/if}
         </div>
       </aside>
 
@@ -4220,6 +4424,54 @@
         onOpenWriteup={handleOpenWriteup}
         onOpenCallGraph={openCallGraphWarRoom}
       />
+    {/if}
+
+    <!-- Section 5: Collapsible 4D Artifact Verification & Case Archive Vault (Sidebar/Standalone flow ONLY; Fullscreen displays it in Right Intel Rail Tab 4) -->
+    {#if !fullscreen && (session || latestAudit)}
+      {@const sidebarAuditTone = auditRibbonTone(latestAudit)}
+      <section class="surface-section sidebar-audit-section">
+        <button
+          type="button"
+          class="sidebar-audit-trigger"
+          aria-expanded={sidebarAuditExpanded}
+          title={sidebarAuditExpanded
+            ? $t('aiSwarm.auditArchive.sidebarCollapse')
+            : $t('aiSwarm.auditArchive.sidebarExpand')}
+          on:click={toggleSidebarAudit}
+        >
+          <span class="sidebar-audit-title-group">
+            <span class="sidebar-audit-icon tone-{sidebarAuditTone}" aria-hidden="true">
+              <Icon
+                name={latestAudit?.fixation_risk_level === 'high' ? 'alert-triangle' : 'shield-check'}
+                size={13}
+              />
+            </span>
+            <span class="sidebar-audit-title truncate">{$t('aiSwarm.auditArchive.sidebarTitle')}</span>
+          </span>
+
+          <span class="sidebar-audit-meta">
+            {#if latestAudit}
+              <span class="tonal-pill v-{sidebarAuditTone} mono tabular-nums">
+                {latestAudit.fixation_risk_level === 'high'
+                  ? $t('aiSwarm.warroom.auditRiskPill')
+                  : $t('aiSwarm.warroom.auditScorePill', { score: latestAudit.overall_score })}
+              </span>
+            {/if}
+            <Icon name={sidebarAuditExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+          </span>
+        </button>
+
+        {#if sidebarAuditExpanded}
+          <div class="sidebar-audit-body">
+            <AISwarmAuditArchive
+              {session}
+              caseId={currentCaseId}
+              compact={true}
+              onFalsificationRerun={handleFalsificationRerun}
+            />
+          </div>
+        {/if}
+      </section>
     {/if}
 
     {#if !fullscreen && session?.last_error && !$aiSwarmRunning}
@@ -8217,6 +8469,145 @@
     flex-shrink: 0;
   }
 
+  .audit-status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .audit-status-dot.tone-warning {
+    background: var(--status-warning);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--status-warning) 24%, transparent);
+  }
+
+  .audit-status-dot.tone-danger {
+    background: var(--status-danger);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--status-danger) 28%, transparent);
+  }
+
+  .audit-ribbon-pill {
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+    color: var(--text-secondary);
+  }
+
+  .audit-ribbon-pill.tone-success {
+    border-color: color-mix(in srgb, var(--status-success) 28%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-success) 9%, var(--bg-elevated));
+    color: var(--status-success);
+  }
+
+  .audit-ribbon-pill.tone-warning {
+    border-color: color-mix(in srgb, var(--status-warning) 30%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-warning) 10%, var(--bg-elevated));
+    color: var(--status-warning);
+  }
+
+  .audit-ribbon-pill.tone-danger {
+    border-color: color-mix(in srgb, var(--status-danger) 36%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-danger) 12%, var(--bg-elevated));
+    color: var(--status-danger);
+    font-weight: 600;
+  }
+
+  .audit-ribbon-pill.active {
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .audit-ribbon-pill.tone-success.active {
+    border-color: color-mix(in srgb, var(--status-success) 45%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-success) 16%, var(--bg-elevated));
+  }
+
+  .audit-ribbon-pill.tone-warning.active {
+    border-color: color-mix(in srgb, var(--status-warning) 48%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-warning) 18%, var(--bg-elevated));
+  }
+
+  .audit-ribbon-pill.tone-danger.active {
+    border-color: color-mix(in srgb, var(--status-danger) 55%, var(--border-subtle));
+    background: color-mix(in srgb, var(--status-danger) 20%, var(--bg-elevated));
+  }
+
+  .audit-ribbon-pill.tone-neutral.active {
+    border-color: var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  .sidebar-audit-section {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .sidebar-audit-trigger {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 12px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    cursor: pointer;
+    text-align: left;
+    transition: background var(--transition-fast);
+  }
+
+  .sidebar-audit-trigger:hover {
+    background: color-mix(in srgb, var(--text-primary) 4%, transparent);
+  }
+
+  .sidebar-audit-title-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .sidebar-audit-icon {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+
+  .sidebar-audit-icon.tone-success {
+    color: var(--status-success);
+  }
+
+  .sidebar-audit-icon.tone-warning {
+    color: var(--status-warning);
+  }
+
+  .sidebar-audit-icon.tone-danger {
+    color: var(--status-danger);
+  }
+
+  .sidebar-audit-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .sidebar-audit-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+
+  .sidebar-audit-body {
+    padding: 0 10px 10px;
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 10px;
+  }
+
   .intel-toggle-btn.active {
     background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated));
     border-color: color-mix(in srgb, var(--accent) 30%, var(--border-subtle));
@@ -8307,12 +8698,12 @@
     display: none;
   }
 
-  /* 3-Tab Segmented Right Intelligence Rail */
+  /* 4-Tab Segmented Right Intelligence Rail */
   .intel-rail-tabs {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 4px;
-    padding: 8px 10px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 3px;
+    padding: 7px 8px;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
@@ -8322,14 +8713,14 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 5px;
+    gap: 4px;
     height: 28px;
-    padding: 0 8px;
+    padding: 0 5px;
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-muted);
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 500;
     cursor: pointer;
     min-width: 0;

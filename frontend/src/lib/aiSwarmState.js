@@ -422,7 +422,8 @@ export function formatSwarmLiveMessage(ev, tr = translate) {
   }
 
   if (phase === 'fixation_alert') {
-    const cleanedDetail = rawMsg
+    const rawDetail = rawMsg || (typeof ev === 'object' ? String(ev.fixation_signal?.detail || '').trim() : '')
+    const cleanedDetail = rawDetail
       .replace(
         /^(?:(?:Anti-)?Fixation\s+alert(?:\s*\([^)]*\))?\s*:\s*|Narrative\s+fixation(?:\s+alert)?(?:\s*\([^)]*\))?\s*:\s*|反叙事固着预警(?:[（(][^）)]*[）)])?\s*[：:]\s*)/i,
         '',
@@ -2009,6 +2010,10 @@ export function applySwarmEvent(ev) {
     milestoneStatus: evMilestoneStatus,
     steering: ev.steering && typeof ev.steering === 'object' ? ev.steering : null,
     report: evReport,
+    fixation_signal:
+      ev.fixation_signal && typeof ev.fixation_signal === 'object'
+        ? normalizeFixationSignal(ev.fixation_signal)
+        : null,
     message: typeof ev.message === 'string' ? ev.message : '',
   }
   const localizedMsg = formatSwarmLiveMessage(liveEventPayload, translate)

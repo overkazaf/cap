@@ -54,9 +54,10 @@
 
   $: resolvedCaseId = String(caseId || session?.case_id || '').trim()
   $: sessionArchivePath = String(session?.archive_path || '').trim()
+  $: sessionAuditAt = String(session?.last_audit?.audited_at || '').trim()
 
   $: {
-    const loadKey = `${resolvedCaseId}::${sessionArchivePath}`
+    const loadKey = `${resolvedCaseId}::${sessionArchivePath}::${sessionAuditAt}`
     if (resolvedCaseId && loadKey !== lastLoadedKey) {
       lastLoadedKey = loadKey
       void fetchArchiveQuiet(resolvedCaseId)
@@ -329,6 +330,13 @@
     lastError = ''
     try {
       const res = await archiveAndVerifyAISwarm(resolvedCaseId, runLLMCritic)
+      const nextDir = String(
+        res?.manifest?.archive_dir || res?.session?.archive_path || sessionArchivePath || '',
+      ).trim()
+      const nextAt = String(
+        res?.audit?.audited_at || res?.session?.last_audit?.audited_at || sessionAuditAt || '',
+      ).trim()
+      lastLoadedKey = `${resolvedCaseId}::${nextDir}::${nextAt}`
       const files = res?.manifest?.total_files ?? 0
       const score = res?.audit?.overall_score ?? res?.manifest?.overall_score ?? 0
       toast.success($t('aiSwarm.toast.archiveCompleted', { files, score }))
@@ -367,12 +375,17 @@
     }
     rerunning = true
     try {
-      await onFalsificationRerun(effectiveFalsificationPrompt, falsificationTargetRoles)
-      toast.success(
-        $t('aiSwarm.toast.falsificationTriggered', {
-          roles: formatRoleList(falsificationTargetRoles),
-        }),
+      const triggered = await onFalsificationRerun(
+        effectiveFalsificationPrompt,
+        falsificationTargetRoles,
       )
+      if (triggered !== false) {
+        toast.success(
+          $t('aiSwarm.toast.falsificationTriggered', {
+            roles: formatRoleList(falsificationTargetRoles),
+          }),
+        )
+      }
     } catch (err) {
       toast.error($t('aiSwarm.toast.startFailed', { error: err?.message || String(err) }))
     } finally {

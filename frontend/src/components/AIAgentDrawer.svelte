@@ -42,7 +42,13 @@
     clearAIAgentCache,
     applyAgentEvent,
   } from '../lib/aiAgentState.js'
-  import { aiDrawerFullscreen, aiSwarmRunning, applySwarmEvent } from '../lib/aiSwarmState.js'
+  import {
+    aiDrawerFullscreen,
+    aiSwarmExpandedPane,
+    aiSwarmRunning,
+    applySwarmEvent,
+    closeSwarmExpandedPane,
+  } from '../lib/aiSwarmState.js'
   import AISwarmPanel from './AISwarmPanel.svelte'
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
@@ -251,6 +257,9 @@
       const caseChanged = lastLoadedCaseId !== '__init__' && activeId !== lastLoadedCaseId
       wasOpen = true
       lastLoadedCaseId = activeId
+      if (caseChanged) {
+        closeSwarmExpandedPane()
+      }
       resetTransientUI(caseChanged)
       refreshAIConfig()
       refreshRESkills()
@@ -259,7 +268,13 @@
     } else if (!open && wasOpen) {
       wasOpen = false
       confirmingClear = false
+      closeSwarmExpandedPane()
     }
+  }
+
+  // Clear sub-block fullscreen zoom when switching away from swarm mode
+  $: if ($aiDrawerMode !== 'swarm' && $aiSwarmExpandedPane) {
+    closeSwarmExpandedPane()
   }
 
   // Apply external prefill goal if provided
@@ -636,6 +651,10 @@
         return
       }
       ev.preventDefault()
+      if ($aiSwarmExpandedPane) {
+        closeSwarmExpandedPane()
+        return
+      }
       if ($aiDrawerFullscreen) {
         aiDrawerFullscreen.set(false)
         return

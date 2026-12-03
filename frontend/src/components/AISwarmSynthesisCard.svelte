@@ -14,6 +14,8 @@
   export let onSaveToNote = () => {}
   export let onOpenWriteup = () => {}
   export let onOpenCallGraph = null
+  export let isZoomed = false
+  export let onToggleZoom = null
 
   function verdictBadgeVariant(verdict) {
     if (verdict === 'confirmed') return 'success'
@@ -30,10 +32,10 @@
   }
 
   $: isNoteSaved = Boolean(savedNoteSessionId && savedNoteSessionId === (session?.id || 'saved'))
-  $: useCompactGrid = Boolean(compact || inRail)
+  $: useCompactGrid = Boolean(!isZoomed && (compact || inRail))
 </script>
 
-<section class="synthesis-card" class:in-rail={inRail}>
+<section class="synthesis-card" class:in-rail={inRail} class:is-zoomed={isZoomed}>
   <div class="section-bar">
     <div class="section-bar-left">
       <span class="synth-icon" aria-hidden="true">
@@ -57,11 +59,27 @@
       {/if}
     </div>
 
-    {#if synthesis?.synthesis_model}
-      <span class="synth-model-tag mono">
-        {$t('aiSwarm.synthesis.modelTag', { model: synthesis.synthesis_model })}
-      </span>
-    {/if}
+    <div class="section-bar-right">
+      {#if synthesis?.synthesis_model}
+        <span class="synth-model-tag mono">
+          {$t('aiSwarm.synthesis.modelTag', { model: synthesis.synthesis_model })}
+        </span>
+      {/if}
+      {#if typeof onToggleZoom === 'function'}
+        <button
+          type="button"
+          class="pane-zoom-btn"
+          class:is-zoomed={isZoomed}
+          title={isZoomed ? $t('aiSwarm.zoom.restoreTooltip') : $t('aiSwarm.zoom.expandTooltip')}
+          aria-label={isZoomed
+            ? $t('aiSwarm.zoom.restoreTooltip')
+            : $t('aiSwarm.zoom.expandPaneAria', { pane: $t('aiSwarm.zoom.switcher.synthesis') })}
+          on:click={onToggleZoom}
+        >
+          <Icon name={isZoomed ? 'minimize' : 'maximize'} size={11} />
+        </button>
+      {/if}
+    </div>
   </div>
 
   {#if !synthesis}
@@ -299,6 +317,56 @@
   .synth-model-tag {
     font-size: 10.5px;
     color: var(--text-faint);
+  }
+
+  .section-bar-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .pane-zoom-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: color-mix(in srgb, var(--text-primary) 4.5%, transparent);
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .pane-zoom-btn:hover {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+    color: var(--accent);
+  }
+
+  .pane-zoom-btn.is-zoomed {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    color: var(--accent);
+  }
+
+  .synthesis-card.is-zoomed .synthesis-body {
+    gap: 16px;
+    padding: 16px 18px;
+  }
+
+  .synthesis-card.is-zoomed .exec-summary {
+    font-size: 13px;
+    line-height: 1.7;
+  }
+
+  .synthesis-card.is-zoomed .algo-pre {
+    max-height: 460px;
+    font-size: 12px;
   }
 
   .tonal-pill {

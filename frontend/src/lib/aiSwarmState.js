@@ -321,6 +321,7 @@ function createPersistentBoolStore(key, fallback = false) {
 }
 
 export const aiDrawerFullscreen = createPersistentBoolStore(DRAWER_FULLSCREEN_STORAGE_KEY, false)
+export const aiSwarmExpandedPane = writable(null)
 export const aiSwarmSession = writable(null)
 export const aiSwarmRunning = writable(false)
 export const aiSwarmLiveMessage = writable('')
@@ -331,6 +332,55 @@ export const aiSwarmActiveCaseId = writable('')
 export const aiSwarmSessionsList = writable([])
 export const aiSwarmLaneActivity = writable({})
 export const aiSwarmArchive = writable(null)
+
+const VALID_EXPANDED_PANE_TYPES = new Set([
+  'lane',
+  'briefing',
+  'blackboard',
+  'synthesis',
+  'audit',
+  'graph',
+  'memory',
+])
+
+export function openSwarmExpandedPane(pane) {
+  if (!pane || typeof pane !== 'object') {
+    aiSwarmExpandedPane.set(null)
+    return
+  }
+  const type = String(pane.type || '').trim()
+  if (!VALID_EXPANDED_PANE_TYPES.has(type)) {
+    aiSwarmExpandedPane.set(null)
+    return
+  }
+  if (type === 'lane') {
+    const role = String(pane.role || '').trim()
+    if (!role || !ROLE_META_MAP.has(role)) return
+    aiSwarmExpandedPane.set({ type: 'lane', role })
+    return
+  }
+  aiSwarmExpandedPane.set({ type })
+}
+
+export function closeSwarmExpandedPane() {
+  aiSwarmExpandedPane.set(null)
+}
+
+export function isSwarmPaneExpanded(current, target) {
+  if (!current || !target || current.type !== target.type) return false
+  if (current.type === 'lane') {
+    return current.role === target.role
+  }
+  return true
+}
+
+export function toggleSwarmExpandedPane(pane) {
+  if (isSwarmPaneExpanded(get(aiSwarmExpandedPane), pane)) {
+    closeSwarmExpandedPane()
+  } else {
+    openSwarmExpandedPane(pane)
+  }
+}
 
 /**
  * Format a swarm live event (or raw backend status string) into a localized human-readable message.
@@ -1515,6 +1565,7 @@ export async function loadAISwarmSession(caseId = '') {
     aiSwarmSession.set(null)
     aiSwarmArchive.set(null)
     aiSwarmActiveRoleFilter.set('all')
+    aiSwarmExpandedPane.set(null)
     syncSessionState(null)
   }
 
@@ -1890,6 +1941,7 @@ export async function clearAISwarmSession(caseId = '') {
   aiSwarmSession.set(null)
   aiSwarmArchive.set(null)
   aiSwarmActiveRoleFilter.set('all')
+  aiSwarmExpandedPane.set(null)
   syncSessionState(null)
 }
 

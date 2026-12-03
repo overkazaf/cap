@@ -5,6 +5,7 @@
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/callGraph.js'
+  import '../lib/locales/aiSwarm.js'
   import { t, locale, translate } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard } from '../lib/format.js'
@@ -25,6 +26,8 @@
   export let onSelectLane = null
   /** @type {((payload: { html: string, filename: string, graph: object, session: object | null }) => void) | null} */
   export let onExportHTML = null
+  export let isZoomed = false
+  export let onToggleZoom = null
 
   const uid = `cg${++nextInstanceId}`
 
@@ -491,14 +494,14 @@
 
   // Auto-fit when graph dimensions or data availability change
   let lastFitSig = ''
-  $: fitSig = `${hasData}:${graph.width}x${graph.height}:${graph.nodes.length}:${compact}`
+  $: fitSig = `${hasData}:${graph.width}x${graph.height}:${graph.nodes.length}:${compact}:${isZoomed}`
   $: if (viewportEl && hasData && fitSig !== lastFitSig) {
     lastFitSig = fitSig
-    tick().then(fitToView)
+    tick().then(() => requestAnimationFrame(fitToView))
   }
 
   onMount(() => {
-    tick().then(fitToView)
+    tick().then(() => requestAnimationFrame(fitToView))
   })
 
   onDestroy(() => {
@@ -506,7 +509,7 @@
   })
 </script>
 
-<div class="call-graph-root" class:compact>
+<div class="call-graph-root" class:compact class:is-zoomed={isZoomed}>
   <!-- Top Commercial KPI & Control Bar -->
   <div class="cg-topbar">
     <div class="cg-kpi-cluster">
@@ -644,6 +647,21 @@
       >
         {compact ? $t('callGraph.controls.exportHtmlShort') : $t('callGraph.controls.exportHtml')}
       </Button>
+
+      {#if typeof onToggleZoom === 'function'}
+        <button
+          type="button"
+          class="pane-zoom-btn"
+          class:is-zoomed={isZoomed}
+          title={isZoomed ? $t('aiSwarm.zoom.restoreTooltip') : $t('aiSwarm.zoom.expandTooltip')}
+          aria-label={isZoomed
+            ? $t('aiSwarm.zoom.restoreTooltip')
+            : $t('aiSwarm.zoom.expandPaneAria', { pane: $t('aiSwarm.zoom.switcher.graph') })}
+          on:click={onToggleZoom}
+        >
+          <Icon name={isZoomed ? 'minimize' : 'maximize'} size={12} />
+        </button>
+      {/if}
     </div>
   </div>
 
@@ -1479,6 +1497,40 @@
 
   .call-graph-root.compact {
     min-height: 380px;
+  }
+
+  .call-graph-root.is-zoomed {
+    min-height: 0;
+    border: none;
+    border-radius: 0;
+  }
+
+  .pane-zoom-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--text-primary) 4.5%, transparent);
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .pane-zoom-btn:hover {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+    color: var(--accent);
+  }
+
+  .pane-zoom-btn.is-zoomed {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+    color: var(--accent);
   }
 
   /* ==================== Top Commercial KPI & Control Bar ==================== */

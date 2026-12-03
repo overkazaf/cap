@@ -41,6 +41,11 @@
     aiSwarmLaneActivity,
     aiSwarmArchive,
     aiDrawerFullscreen,
+    aiSwarmExpandedPane,
+    openSwarmExpandedPane,
+    closeSwarmExpandedPane,
+    toggleSwarmExpandedPane,
+    isSwarmPaneExpanded,
     loadAISwarmSession,
     startAISwarm,
     cancelAISwarm,
@@ -367,6 +372,7 @@
   // Reload swarm session whenever active case switches
   $: if (lastLoadedCaseId !== currentCaseId) {
     lastLoadedCaseId = currentCaseId
+    closeSwarmExpandedPane()
     confirmClear = false
     savedNoteSessionId = ''
     workingMemoryOpen = false
@@ -483,6 +489,172 @@
       variant,
     }
   })
+
+  $: expandedPane = $aiSwarmExpandedPane
+  $: expandedLane =
+    expandedPane?.type === 'lane' ? laneByRole.get(expandedPane.role) || null : null
+  $: expandedLaneMeta = expandedPane?.type === 'lane' ? getSwarmRoleMeta(expandedPane.role) : null
+  $: expandedLaneLiveStatus = expandedLane
+    ? laneLiveStatusInfo(expandedLane, $aiSwarmLaneActivity)
+    : null
+  $: expandedLaneGateKind = expandedLane ? laneGateKind(expandedLane) : ''
+  $: expandedLaneShowGateEmptyCard = Boolean(
+    expandedLane && expandedLaneGateKind && expandedLane.steps.length === 0,
+  )
+  $: expandedLaneShowGateInlineBanner = Boolean(
+    expandedLane &&
+      expandedLaneGateKind &&
+      expandedLane.steps.length > 0 &&
+      (expandedLane.gate_reason ||
+        (Array.isArray(expandedLane.depends_on) && expandedLane.depends_on.length > 0)),
+  )
+  $: expandedLaneDeps =
+    expandedLane && Array.isArray(expandedLane.depends_on)
+      ? expandedLane.depends_on.map((depRole) => laneDepInfo(depRole, laneByRole))
+      : []
+  $: expandedPaneHeader = buildExpandedPaneHeader(
+    expandedPane,
+    expandedLane,
+    blackboard.length,
+    activeReport,
+    latestAudit,
+    workingMemory,
+    synthesis,
+    $t,
+    $locale,
+  )
+
+  function portalToBody(node) {
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.appendChild(node)
+    }
+    return {
+      destroy() {
+        if (node && node.parentNode) {
+          node.parentNode.removeChild(node)
+        }
+      },
+    }
+  }
+
+  function buildExpandedPaneHeader(
+    pane,
+    laneObj,
+    bbCount,
+    reportObj,
+    auditObj,
+    wmObj,
+    synthObj,
+    tr,
+    currentLoc,
+  ) {
+    if (!pane) {
+      return { icon: 'sparkles', tone: 'accent', title: '', subtitle: '' }
+    }
+    if (pane.type === 'lane') {
+      const meta = getSwarmRoleMeta(pane.role)
+      const phaseNum = String(laneObj?.phase || meta.phase).padStart(2, '0')
+      const titleText =
+        laneObj && currentLoc === 'zh-CN' && laneObj.title_zh
+          ? laneObj.title_zh
+          : laneObj && currentLoc !== 'zh-CN' && laneObj.title_en
+            ? laneObj.title_en
+            : tr(meta.titleKey)
+      return {
+        icon: meta.icon,
+        tone: meta.tone,
+        title: `${phaseNum} ${titleText}`,
+        subtitle: laneObj?.model || '',
+      }
+    }
+    if (pane.type === 'briefing') {
+      return {
+        icon: 'radar',
+        tone: 'accent',
+        title: tr('aiSwarm.zoom.titles.briefing'),
+        subtitle: reportObj
+          ? `${tr('aiSwarm.reporter.badge', { seq: reportObj.seq })} · ${reportObj.progress_pct}%`
+          : '',
+      }
+    }
+    if (pane.type === 'blackboard') {
+      return {
+        icon: 'database',
+        tone: 'info',
+        title: tr('aiSwarm.zoom.titles.blackboard', { count: bbCount }),
+        subtitle: '',
+      }
+    }
+    if (pane.type === 'synthesis') {
+      return {
+        icon: 'shield-check',
+        tone: 'success',
+        title: tr('aiSwarm.zoom.titles.synthesis'),
+        subtitle: synthObj?.synthesis_model || '',
+      }
+    }
+    if (pane.type === 'audit') {
+      return {
+        icon: auditObj?.fixation_risk_level === 'high' ? 'alert-triangle' : 'shield-check',
+        tone: auditObj ? auditRibbonTone(auditObj) : 'success',
+        title: tr('aiSwarm.zoom.titles.audit'),
+        subtitle: auditObj ? `${auditObj.overall_score}/100` : '',
+      }
+    }
+    if (pane.type === 'graph') {
+      return {
+        icon: 'git-branch',
+        tone: 'accent',
+        title: tr('aiSwarm.zoom.titles.graph'),
+        subtitle: '',
+      }
+    }
+    if (pane.type === 'memory') {
+      return {
+        icon: 'layers',
+        tone: 'purple',
+        title: tr('aiSwarm.zoom.titles.memory'),
+        subtitle:
+          wmObj?.compacted_up_to_step > 0
+            ? tr('aiSwarm.memory.compactedUpTo', { step: wmObj.compacted_up_to_step })
+            : '',
+      }
+    }
+    return { icon: 'sparkles', tone: 'accent', title: '', subtitle: '' }
+  }
+
+  function handleSelectLaneFromZoomedGraph(role) {
+    if (role && laneByRole.has(role)) {
+      openSwarmExpandedPane({ type: 'lane', role })
+      return
+    }
+    closeSwarmExpandedPane()
+    handleSelectLaneFromGraph(role)
+  }
+
+  function handleOpenCallGraphFromZoom() {
+    openSwarmExpandedPane({ type: 'graph' })
+  }
+
+  async function handleFalsificationRerunFromZoom(prompt, targetRoles = []) {
+    const triggered = await handleFalsificationRerun(prompt, targetRoles)
+    if (triggered !== false) {
+      closeSwarmExpandedPane()
+    }
+    return triggered
+  }
+
+  async function handleFillRecommendedActionFromZoom(actionText) {
+    closeSwarmExpandedPane()
+    await tick()
+    await handleFillRecommendedAction(actionText)
+  }
+
+  async function handleReplyLaneFromZoom(roleId) {
+    closeSwarmExpandedPane()
+    await tick()
+    await focusReplyForRole(roleId, false)
+  }
 
   function resolveLiveDockMessage(liveEv, liveMsg, activityMap, laneList, tr) {
     if (liveEv) {
@@ -1959,6 +2131,7 @@
   }
 
   function handleOpenWriteup() {
+    closeSwarmExpandedPane()
     if (typeof onOpenWriteup === 'function') {
       onOpenWriteup(session)
       return
@@ -1985,6 +2158,7 @@
   onDestroy(() => {
     destroyed = true
     stopElapsedTimer()
+    closeSwarmExpandedPane()
     if (typeof unsubSwarmEvent === 'function') {
       unsubSwarmEvent()
       unsubSwarmEvent = null
@@ -2441,15 +2615,28 @@
                 </span>
               {/if}
             </div>
-            <button
-              type="button"
-              class="strip-icon-btn"
-              title={$t('aiSwarm.memory.close')}
-              aria-label={$t('aiSwarm.memory.close')}
-              on:click={() => (workingMemoryOpen = false)}
-            >
-              <Icon name="x" size={12} />
-            </button>
+            <div class="memory-head-actions">
+              <button
+                type="button"
+                class="pane-zoom-btn"
+                title={$t('aiSwarm.zoom.expandTooltip')}
+                aria-label={$t('aiSwarm.zoom.expandPaneAria', {
+                  pane: $t('aiSwarm.zoom.switcher.memory'),
+                })}
+                on:click={() => openSwarmExpandedPane({ type: 'memory' })}
+              >
+                <Icon name="maximize" size={11} />
+              </button>
+              <button
+                type="button"
+                class="strip-icon-btn"
+                title={$t('aiSwarm.memory.close')}
+                aria-label={$t('aiSwarm.memory.close')}
+                on:click={() => (workingMemoryOpen = false)}
+              >
+                <Icon name="x" size={12} />
+              </button>
+            </div>
           </div>
 
           {#if !hasWorkingMemoryData}
@@ -3178,6 +3365,18 @@
                 <Icon name={briefingExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
               </button>
             {/if}
+
+            <button
+              type="button"
+              class="pane-zoom-btn"
+              title={$t('aiSwarm.zoom.expandTooltip')}
+              aria-label={$t('aiSwarm.zoom.expandPaneAria', {
+                pane: $t('aiSwarm.zoom.switcher.briefing'),
+              })}
+              on:click={() => openSwarmExpandedPane({ type: 'briefing' })}
+            >
+              <Icon name="maximize" size={11} />
+            </button>
           </div>
         </div>
 
@@ -3345,18 +3544,31 @@
             <span class="section-title">{$t('aiSwarm.blackboard.title')}</span>
             <span class="count-pill mono tabular-nums">{blackboard.length}</span>
           </div>
-          {#if !fullscreen}
+          <div class="section-bar-right">
+            {#if !fullscreen}
+              <button
+                type="button"
+                class="section-toggle-btn"
+                on:click={() => (blackboardExpanded = !blackboardExpanded)}
+              >
+                <span>
+                  {blackboardExpanded ? $t('aiSwarm.blackboard.collapse') : $t('aiSwarm.blackboard.expand')}
+                </span>
+                <Icon name={blackboardExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+              </button>
+            {/if}
             <button
               type="button"
-              class="section-toggle-btn"
-              on:click={() => (blackboardExpanded = !blackboardExpanded)}
+              class="pane-zoom-btn"
+              title={$t('aiSwarm.zoom.expandTooltip')}
+              aria-label={$t('aiSwarm.zoom.expandPaneAria', {
+                pane: $t('aiSwarm.zoom.switcher.blackboard'),
+              })}
+              on:click={() => openSwarmExpandedPane({ type: 'blackboard' })}
             >
-              <span>
-                {blackboardExpanded ? $t('aiSwarm.blackboard.collapse') : $t('aiSwarm.blackboard.expand')}
-              </span>
-              <Icon name={blackboardExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+              <Icon name="maximize" size={11} />
             </button>
-          {/if}
+          </div>
         </div>
 
         {#if blackboardExpanded || fullscreen}
@@ -3833,6 +4045,8 @@
           {synthesisPhaseItems}
           {compact}
           inRail={true}
+          isZoomed={false}
+          onToggleZoom={() => openSwarmExpandedPane({ type: 'synthesis' })}
           {savingNote}
           {savedNoteSessionId}
           onCopyText={handleCopyText}
@@ -3857,6 +4071,8 @@
         {session}
         caseId={currentCaseId}
         compact={true}
+        isZoomed={false}
+        onToggleZoom={() => openSwarmExpandedPane({ type: 'audit' })}
         onFalsificationRerun={handleFalsificationRerun}
       />
     {/if}
@@ -3971,6 +4187,8 @@
           <AISwarmCallGraph
             session={$aiSwarmSession}
             compact={false}
+            isZoomed={false}
+            onToggleZoom={() => openSwarmExpandedPane({ type: 'graph' })}
             onSelectLane={handleSelectLaneFromGraph}
           />
         </div>
@@ -4012,11 +4230,16 @@
               <!-- Lane Header -->
               <div class="lane-head">
                 <div class="lane-identity">
-                  <span class="role-badge tone-{meta.tone}">
+                  <button
+                    type="button"
+                    class="role-badge role-badge-trigger tone-{meta.tone}"
+                    title={$t('aiSwarm.zoom.dblClickHint')}
+                    on:dblclick={() => toggleSwarmExpandedPane({ type: 'lane', role: lane.role })}
+                  >
                     <span class="mono">{String(lane.phase || meta.phase).padStart(2, '0')}</span>
                     <Icon name={meta.icon} size={12} />
                     <span>{roleTitle(lane)}</span>
-                  </span>
+                  </button>
                   {#if lane.model}
                     <span class="model-tag mono" title={lane.model}>{lane.model}</span>
                   {/if}
@@ -4066,6 +4289,16 @@
                     {/if}
                     <span class="truncate">{liveStatus.chipText}</span>
                   </span>
+
+                  <button
+                    type="button"
+                    class="pane-zoom-btn"
+                    title={$t('aiSwarm.zoom.expandTooltip')}
+                    aria-label={$t('aiSwarm.zoom.expandRoleAria', { role: roleTitle(lane) })}
+                    on:click={() => openSwarmExpandedPane({ type: 'lane', role: lane.role })}
+                  >
+                    <Icon name="maximize" size={11} />
+                  </button>
                 </div>
               </div>
 
@@ -4417,6 +4650,8 @@
         {synthesisPhaseItems}
         {compact}
         inRail={false}
+        isZoomed={false}
+        onToggleZoom={() => openSwarmExpandedPane({ type: 'synthesis' })}
         {savingNote}
         {savedNoteSessionId}
         onCopyText={handleCopyText}
@@ -4430,36 +4665,50 @@
     {#if !fullscreen && (session || latestAudit)}
       {@const sidebarAuditTone = auditRibbonTone(latestAudit)}
       <section class="surface-section sidebar-audit-section">
-        <button
-          type="button"
-          class="sidebar-audit-trigger"
-          aria-expanded={sidebarAuditExpanded}
-          title={sidebarAuditExpanded
-            ? $t('aiSwarm.auditArchive.sidebarCollapse')
-            : $t('aiSwarm.auditArchive.sidebarExpand')}
-          on:click={toggleSidebarAudit}
-        >
-          <span class="sidebar-audit-title-group">
-            <span class="sidebar-audit-icon tone-{sidebarAuditTone}" aria-hidden="true">
-              <Icon
-                name={latestAudit?.fixation_risk_level === 'high' ? 'alert-triangle' : 'shield-check'}
-                size={13}
-              />
-            </span>
-            <span class="sidebar-audit-title truncate">{$t('aiSwarm.auditArchive.sidebarTitle')}</span>
-          </span>
-
-          <span class="sidebar-audit-meta">
-            {#if latestAudit}
-              <span class="tonal-pill v-{sidebarAuditTone} mono tabular-nums">
-                {latestAudit.fixation_risk_level === 'high'
-                  ? $t('aiSwarm.warroom.auditRiskPill')
-                  : $t('aiSwarm.warroom.auditScorePill', { score: latestAudit.overall_score })}
+        <div class="sidebar-audit-bar">
+          <button
+            type="button"
+            class="sidebar-audit-trigger"
+            aria-expanded={sidebarAuditExpanded}
+            title={sidebarAuditExpanded
+              ? $t('aiSwarm.auditArchive.sidebarCollapse')
+              : $t('aiSwarm.auditArchive.sidebarExpand')}
+            on:click={toggleSidebarAudit}
+          >
+            <span class="sidebar-audit-title-group">
+              <span class="sidebar-audit-icon tone-{sidebarAuditTone}" aria-hidden="true">
+                <Icon
+                  name={latestAudit?.fixation_risk_level === 'high' ? 'alert-triangle' : 'shield-check'}
+                  size={13}
+                />
               </span>
-            {/if}
-            <Icon name={sidebarAuditExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
-          </span>
-        </button>
+              <span class="sidebar-audit-title truncate">{$t('aiSwarm.auditArchive.sidebarTitle')}</span>
+            </span>
+
+            <span class="sidebar-audit-meta">
+              {#if latestAudit}
+                <span class="tonal-pill v-{sidebarAuditTone} mono tabular-nums">
+                  {latestAudit.fixation_risk_level === 'high'
+                    ? $t('aiSwarm.warroom.auditRiskPill')
+                    : $t('aiSwarm.warroom.auditScorePill', { score: latestAudit.overall_score })}
+                </span>
+              {/if}
+              <Icon name={sidebarAuditExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+            </span>
+          </button>
+
+          <button
+            type="button"
+            class="pane-zoom-btn sidebar-audit-zoom-btn"
+            title={$t('aiSwarm.zoom.expandTooltip')}
+            aria-label={$t('aiSwarm.zoom.expandPaneAria', {
+              pane: $t('aiSwarm.zoom.switcher.audit'),
+            })}
+            on:click={() => openSwarmExpandedPane({ type: 'audit' })}
+          >
+            <Icon name="maximize" size={11} />
+          </button>
+        </div>
 
         {#if sidebarAuditExpanded}
           <div class="sidebar-audit-body">
@@ -4467,6 +4716,8 @@
               {session}
               caseId={currentCaseId}
               compact={true}
+              isZoomed={false}
+              onToggleZoom={() => openSwarmExpandedPane({ type: 'audit' })}
               onFalsificationRerun={handleFalsificationRerun}
             />
           </div>
@@ -4857,6 +5108,1576 @@
     </footer>
   {/if}
 </div>
+
+<!-- Full-Viewport Sub-Block Focus Overlay (works from BOTH Sidebar AND Fullscreen War-Room) -->
+{#if expandedPane}
+  <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
+  <div
+    class="subpane-focus-backdrop"
+    use:portalToBody
+    on:click|self={closeSwarmExpandedPane}
+  >
+    <div
+      class="subpane-focus-shell"
+      role="dialog"
+      aria-modal="true"
+      aria-label={expandedPaneHeader.title}
+    >
+      <!-- Slim 46px Focus Header -->
+      <header class="focus-header">
+        <div class="focus-header-left">
+          <span class="focus-icon-badge tone-{expandedPaneHeader.tone}" aria-hidden="true">
+            <Icon name={expandedPaneHeader.icon} size={13} />
+          </span>
+          <span class="focus-title truncate" title={expandedPaneHeader.title}>
+            {expandedPaneHeader.title}
+          </span>
+          {#if expandedPaneHeader.subtitle}
+            <span class="focus-title-sep" aria-hidden="true">·</span>
+            <span class="focus-subtitle mono truncate" title={expandedPaneHeader.subtitle}>
+              {expandedPaneHeader.subtitle}
+            </span>
+          {/if}
+        </div>
+
+        <!-- Center Compact Scrollable 1-Click Sub-Block Switcher Pills -->
+        <div
+          class="focus-switcher-rail"
+          role="tablist"
+          aria-label={$t('aiSwarm.zoom.switcherAria')}
+        >
+          {#each SWARM_ROLES as roleMeta (roleMeta.id)}
+            {@const swLane = laneByRole.get(roleMeta.id)}
+            {#if swLane}
+              {@const swActive = isSwarmPaneExpanded(expandedPane, { type: 'lane', role: roleMeta.id })}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={swActive}
+                class="focus-switch-pill"
+                class:active={swActive}
+                on:click={() => openSwarmExpandedPane({ type: 'lane', role: roleMeta.id })}
+              >
+                <span
+                  class="status-dot v-{statusBadgeVariant(swLane.status)}"
+                  class:pulse={swLane.status === 'running'}
+                ></span>
+                <span>{$t(roleMeta.shortKey)}</span>
+              </button>
+            {/if}
+          {/each}
+
+          {#if lanes.length > 0}
+            <span class="focus-switcher-sep" aria-hidden="true"></span>
+          {/if}
+
+          {#if showBriefingSection || session || expandedPane.type === 'briefing'}
+            {@const swBriefActive = expandedPane.type === 'briefing'}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={swBriefActive}
+              class="focus-switch-pill"
+              class:active={swBriefActive}
+              on:click={() => openSwarmExpandedPane({ type: 'briefing' })}
+            >
+              <Icon name="radar" size={11} />
+              <span>{$t('aiSwarm.zoom.switcher.briefing')}</span>
+              {#if progressReports.length > 0}
+                <span class="focus-pill-count mono tabular-nums">{progressReports.length}</span>
+              {/if}
+            </button>
+          {/if}
+
+          {#if session || blackboard.length > 0 || expandedPane.type === 'blackboard'}
+            {@const swBbActive = expandedPane.type === 'blackboard'}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={swBbActive}
+              class="focus-switch-pill"
+              class:active={swBbActive}
+              on:click={() => openSwarmExpandedPane({ type: 'blackboard' })}
+            >
+              <Icon name="database" size={11} />
+              <span>{$t('aiSwarm.zoom.switcher.blackboard')}</span>
+              <span class="focus-pill-count mono tabular-nums">{blackboard.length}</span>
+            </button>
+          {/if}
+
+          {#if showSynthesisSection || session || expandedPane.type === 'synthesis'}
+            {@const swSynthActive = expandedPane.type === 'synthesis'}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={swSynthActive}
+              class="focus-switch-pill"
+              class:active={swSynthActive}
+              on:click={() => openSwarmExpandedPane({ type: 'synthesis' })}
+            >
+              <Icon name="file-text" size={11} />
+              <span>{$t('aiSwarm.zoom.switcher.synthesis')}</span>
+              {#if synthesis}
+                <span class="emerald-ready-dot" aria-hidden="true"></span>
+              {:else if showSynthesisSection}
+                <span class="mini-spinner" aria-hidden="true"></span>
+              {/if}
+            </button>
+          {/if}
+
+          {#if session || latestAudit || expandedPane.type === 'audit'}
+            {@const swAuditActive = expandedPane.type === 'audit'}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={swAuditActive}
+              class="focus-switch-pill"
+              class:active={swAuditActive}
+              on:click={() => openSwarmExpandedPane({ type: 'audit' })}
+            >
+              <Icon
+                name={latestAudit?.fixation_risk_level === 'high' ? 'alert-triangle' : 'shield-check'}
+                size={11}
+              />
+              <span>{$t('aiSwarm.zoom.switcher.audit')}</span>
+              {#if latestAudit?.fixation_risk_level === 'high'}
+                <span class="audit-status-dot tone-danger" aria-hidden="true"></span>
+              {:else if latestAudit?.fixation_risk_level === 'moderate'}
+                <span class="audit-status-dot tone-warning" aria-hidden="true"></span>
+              {:else if latestAudit?.overall_verdict === 'verified'}
+                <span class="emerald-ready-dot" aria-hidden="true"></span>
+              {/if}
+            </button>
+          {/if}
+
+          {#if session || expandedPane.type === 'graph'}
+            {@const swGraphActive = expandedPane.type === 'graph'}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={swGraphActive}
+              class="focus-switch-pill"
+              class:active={swGraphActive}
+              on:click={() => openSwarmExpandedPane({ type: 'graph' })}
+            >
+              <Icon name="git-branch" size={11} />
+              <span>{$t('aiSwarm.zoom.switcher.graph')}</span>
+            </button>
+          {/if}
+
+          {#if showMemoryButton || workingMemoryOpen || expandedPane.type === 'memory'}
+            {@const swMemActive = expandedPane.type === 'memory'}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={swMemActive}
+              class="focus-switch-pill"
+              class:active={swMemActive}
+              on:click={() => openSwarmExpandedPane({ type: 'memory' })}
+            >
+              <Icon name="layers" size={11} />
+              <span>{$t('aiSwarm.zoom.switcher.memory')}</span>
+            </button>
+          {/if}
+        </div>
+
+        <!-- Right Esc Badge + Restore Button -->
+        <div class="focus-header-right">
+          <kbd class="focus-esc-kbd mono">{$t('aiSwarm.zoom.escHint')}</kbd>
+          <button
+            type="button"
+            class="focus-restore-btn"
+            title={$t('aiSwarm.zoom.restoreTooltip')}
+            on:click={closeSwarmExpandedPane}
+          >
+            <Icon name="minimize" size={12} />
+            <span>{$t('aiSwarm.zoom.restoreBtn')}</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Full-Space Focus Body -->
+      <div class="focus-body">
+        {#if expandedPane.type === 'graph'}
+          <div class="focus-graph-stage">
+            <AISwarmCallGraph
+              session={$aiSwarmSession}
+              compact={false}
+              isZoomed={true}
+              onToggleZoom={closeSwarmExpandedPane}
+              onSelectLane={handleSelectLaneFromZoomedGraph}
+            />
+          </div>
+        {:else}
+          <div class="focus-scroll-stage">
+            <div class="focus-content-container">
+              <!-- 1. Zoomed Specialist Lane View -->
+              {#if expandedPane.type === 'lane'}
+                {#if expandedLane && expandedLaneMeta && expandedLaneLiveStatus}
+                  <article class="surface-section lane-card focus-lane-card">
+                    <div class="lane-head">
+                      <div class="lane-identity">
+                        <span class="role-badge tone-{expandedLaneMeta.tone}">
+                          <span class="mono">
+                            {String(expandedLane.phase || expandedLaneMeta.phase).padStart(2, '0')}
+                          </span>
+                          <Icon name={expandedLaneMeta.icon} size={12} />
+                          <span>{roleTitle(expandedLane)}</span>
+                        </span>
+                        {#if expandedLane.model}
+                          <span class="model-tag mono" title={expandedLane.model}>
+                            {expandedLane.model}
+                          </span>
+                        {/if}
+                        {#if expandedLane.current_round > 1}
+                          <span class="tonal-pill v-neutral mono tabular-nums lane-micro-pill">
+                            {$t('aiSwarm.lanes.roundMicro', { round: expandedLane.current_round })}
+                          </span>
+                        {/if}
+                        {#if expandedLane.compaction_count > 0}
+                          <span class="tonal-pill v-purple mono tabular-nums lane-micro-pill">
+                            <Icon name="layers" size={10} />
+                            <span>
+                              {$t('aiSwarm.lanes.compactedMicro', {
+                                count: expandedLane.compaction_count,
+                              })}
+                            </span>
+                          </span>
+                        {/if}
+                        {#if expandedLane.retry_count > 0}
+                          <span class="tonal-pill v-warning mono tabular-nums lane-micro-pill">
+                            <Icon name="repeat" size={10} />
+                            <span>
+                              {$t('aiSwarm.lanes.retriedMicro', { count: expandedLane.retry_count })}
+                            </span>
+                          </span>
+                        {/if}
+                      </div>
+
+                      <div class="lane-head-right">
+                        {#if !$aiSwarmRunning && session}
+                          <button
+                            type="button"
+                            class="lane-reply-btn"
+                            title={$t('aiSwarm.warroom.replyLaneTitle', {
+                              role: roleTitle(expandedLane),
+                            })}
+                            on:click={() => handleReplyLaneFromZoom(expandedLane.role)}
+                          >
+                            <Icon name="send" size={10} />
+                            <span>{$t('aiSwarm.warroom.replyLaneBtn')}</span>
+                          </button>
+                        {/if}
+
+                        <span
+                          class="lane-status-chip v-{expandedLaneLiveStatus.variant}"
+                          class:mono={expandedLaneLiveStatus.isTool}
+                          title={expandedLaneLiveStatus.text}
+                        >
+                          {#if expandedLaneLiveStatus.pulse}
+                            <span class="mini-spinner" aria-hidden="true"></span>
+                          {:else if expandedLaneLiveStatus.icon}
+                            <Icon name={expandedLaneLiveStatus.icon} size={11} />
+                          {:else}
+                            <span class="pill-dot"></span>
+                          {/if}
+                          <span class="truncate">{expandedLaneLiveStatus.chipText}</span>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div class="lane-metrics-inline tabular-nums">
+                      <span>{laneStepProgressText(expandedLane)}</span>
+                      <span class="metric-sep">·</span>
+                      <span>
+                        {$t('aiSwarm.lanes.tokensShort', {
+                          total: formatCount(expandedLane.total_tokens),
+                        })}
+                        {#if expandedLane.total_tokens > 0}
+                          <span class="tok-breakdown mono">
+                            (↑{formatCount(expandedLane.prompt_tokens)} ↓{formatCount(
+                              expandedLane.completion_tokens,
+                            )})
+                          </span>
+                        {/if}
+                      </span>
+                      <span class="metric-sep">·</span>
+                      <span class="mono">
+                        {expandedLane.elapsed_ms > 0
+                          ? formatDuration(expandedLane.elapsed_ms)
+                          : expandedLane.status === 'running'
+                            ? displayElapsedText
+                            : '—'}
+                      </span>
+                    </div>
+
+                    <div class="focus-lane-content">
+                      {#if expandedLane.error}
+                        <div class="lane-error-row">
+                          <Icon name="alert-circle" size={13} />
+                          <span>{expandedLane.error}</span>
+                        </div>
+                      {/if}
+
+                      {#if expandedLaneShowGateEmptyCard}
+                        <div
+                          class="lane-gate-card"
+                          class:is-waiting={expandedLaneGateKind === 'waiting'}
+                          class:is-blocked={expandedLaneGateKind === 'blocked'}
+                        >
+                          <div class="lane-gate-head">
+                            <span class="lane-gate-icon">
+                              <Icon
+                                name={expandedLaneGateKind === 'blocked' ? 'alert-triangle' : 'clock'}
+                                size={13}
+                              />
+                            </span>
+                            <span class="lane-gate-title">
+                              {expandedLaneGateKind === 'blocked'
+                                ? $t('aiSwarm.lanes.gateBlockedTitle')
+                                : $t('aiSwarm.lanes.gateWaitingTitle')}
+                            </span>
+                          </div>
+
+                          {#if expandedLaneDeps.length > 0}
+                            <div class="gate-dep-row">
+                              <span class="gate-dep-label">{$t('aiSwarm.lanes.dependsOn')}</span>
+                              <div class="gate-dep-chips">
+                                {#each expandedLaneDeps as dep (`focus-${expandedLane.role}-dep-${dep.role}`)}
+                                  <span
+                                    class="gate-dep-chip v-{dep.variant}"
+                                    title={`${dep.label} · ${formatStatusText(dep.status)}`}
+                                  >
+                                    {#if dep.completed}
+                                      <Icon name="check" size={10} />
+                                    {:else}
+                                      <span
+                                        class="status-dot v-{dep.variant}"
+                                        class:pulse={dep.status === 'running'}
+                                      ></span>
+                                    {/if}
+                                    <span>{dep.label}</span>
+                                  </span>
+                                {/each}
+                              </div>
+                            </div>
+                          {/if}
+
+                          <p class="lane-gate-reason">
+                            {expandedLane.gate_reason ||
+                              (expandedLaneGateKind === 'blocked'
+                                ? $t('aiSwarm.lanes.gateBlockedFallback')
+                                : $t('aiSwarm.lanes.gateWaitingFallback'))}
+                          </p>
+                        </div>
+                      {:else if expandedLaneShowGateInlineBanner}
+                        <div
+                          class="lane-gate-banner"
+                          class:is-waiting={expandedLaneGateKind === 'waiting'}
+                          class:is-blocked={expandedLaneGateKind === 'blocked'}
+                        >
+                          <div class="lane-gate-banner-top">
+                            <span class="lane-gate-banner-tag">
+                              <Icon
+                                name={expandedLaneGateKind === 'blocked' ? 'alert-triangle' : 'clock'}
+                                size={11}
+                              />
+                              <span>
+                                {expandedLaneGateKind === 'blocked'
+                                  ? $t('aiSwarm.lanes.gateBlockedShort')
+                                  : $t('aiSwarm.lanes.gateWaitingShort')}
+                              </span>
+                            </span>
+                            {#if expandedLaneDeps.length > 0}
+                              <div class="gate-dep-chips compact-deps">
+                                {#each expandedLaneDeps as dep (`focus-${expandedLane.role}-ib-dep-${dep.role}`)}
+                                  <span
+                                    class="gate-dep-chip v-{dep.variant}"
+                                    title={`${dep.label} · ${formatStatusText(dep.status)}`}
+                                  >
+                                    {#if dep.completed}
+                                      <Icon name="check" size={9} />
+                                    {:else}
+                                      <span
+                                        class="status-dot v-{dep.variant}"
+                                        class:pulse={dep.status === 'running'}
+                                      ></span>
+                                    {/if}
+                                    <span>{dep.label}</span>
+                                  </span>
+                                {/each}
+                              </div>
+                            {/if}
+                          </div>
+                          {#if expandedLane.gate_reason}
+                            <p class="lane-gate-banner-reason">{expandedLane.gate_reason}</p>
+                          {/if}
+                        </div>
+                      {/if}
+
+                      <!-- Full Unclipped Step Timeline -->
+                      {#if !expandedLaneShowGateEmptyCard}
+                        <div class="lane-steps-section focus-steps-section">
+                          <div class="focus-steps-heading">
+                            <Icon name="layers" size={12} />
+                            <span>
+                              {$t('aiSwarm.lanes.thinkingSteps', {
+                                count: expandedLane.steps.length,
+                              })}
+                            </span>
+                          </div>
+
+                          <div class="focus-steps-timeline">
+                            {#if expandedLane.steps.length === 0}
+                              <div class="step-placeholder">
+                                <span
+                                  class="status-dot v-accent"
+                                  class:pulse={expandedLane.status === 'running'}
+                                ></span>
+                                <span>{$t('aiSwarm.lanes.noStepsYet')}</span>
+                              </div>
+                            {:else}
+                              <div class="timeline-rail">
+                                {#each expandedLane.steps as step, idx (`focus-${expandedLane.role}-${step.index}-${idx}`)}
+                                  {@const stepKey = `${expandedLane.role}:${step.index}:${idx}`}
+                                  {@const argEntries = formatToolArgEntries(step.tool_args)}
+                                  {@const obsOpen = isOutputOpen(stepKey, step)}
+                                  {@const isStepActive =
+                                    step.status === 'running' || step.status === 'thinking'}
+                                  <div class="timeline-item" class:active={isStepActive}>
+                                    <span
+                                      class="timeline-node"
+                                      class:active={isStepActive}
+                                      class:error={Boolean(step.error)}
+                                      aria-hidden="true"
+                                    ></span>
+
+                                    <div class="step-head">
+                                      <span class="step-num mono">#{step.index}</span>
+                                      {#if step.cached}
+                                        <span class="tonal-pill v-neutral">
+                                          {$t('aiSwarm.lanes.cachedBadge')}
+                                        </span>
+                                      {/if}
+                                      <span class="step-meta mono tabular-nums">
+                                        {#if step.duration_ms > 0}{formatDuration(step.duration_ms)}{/if}
+                                        {#if step.prompt_tokens + step.completion_tokens > 0}
+                                          {#if step.duration_ms > 0} · {/if}{formatCount(
+                                            step.prompt_tokens + step.completion_tokens,
+                                          )} tok
+                                        {/if}
+                                      </span>
+                                    </div>
+
+                                    {#if step.thinking}
+                                      <div class="thinking-block">
+                                        <p class="thinking-prose focus-thinking-prose">
+                                          {step.thinking}
+                                        </p>
+                                      </div>
+                                    {/if}
+
+                                    {#if step.plan}
+                                      <p class="step-plan">
+                                        <span class="plan-label">{$t('aiSwarm.lanes.planLabel')}</span>
+                                        <span class="plan-text">{step.plan}</span>
+                                      </p>
+                                    {/if}
+
+                                    {#if step.tool}
+                                      <div class="tool-call-bar">
+                                        <span class="tool-name-group">
+                                          <Icon name={toolIcon(step.tool)} size={12} />
+                                          <code class="tool-name mono">{step.tool}</code>
+                                        </span>
+                                        {#if argEntries.length > 0}
+                                          <div class="arg-chips">
+                                            {#each argEntries as arg (`focus-${stepKey}-arg-${arg.key}`)}
+                                              <span
+                                                class="arg-chip mono"
+                                                title={`${arg.key}=${arg.full}`}
+                                              >
+                                                <span class="arg-key">{arg.key}</span><span
+                                                  class="arg-eq">=</span
+                                                ><span class="arg-val">{arg.display}</span>
+                                              </span>
+                                            {/each}
+                                          </div>
+                                        {/if}
+                                      </div>
+                                    {/if}
+
+                                    {#if step.output || step.error}
+                                      <div class="step-obs" class:is-error={Boolean(step.error)}>
+                                        <div class="obs-head-row">
+                                          <button
+                                            type="button"
+                                            class="obs-toggle-btn"
+                                            on:click={() => toggleOutputExpand(stepKey, step)}
+                                          >
+                                            <span
+                                              class="obs-status-icon"
+                                              class:err={Boolean(step.error)}
+                                            >
+                                              <Icon
+                                                name={step.error ? 'alert-circle' : 'check'}
+                                                size={11}
+                                              />
+                                            </span>
+                                            <span class="obs-label">
+                                              {step.error
+                                                ? $t('aiSwarm.lanes.outputFailed')
+                                                : $t('aiSwarm.lanes.outputSuccess')}
+                                            </span>
+                                            {#if step.output}
+                                              <span class="obs-meta mono tabular-nums">
+                                                {formatOutputMeta(step.output)}
+                                              </span>
+                                            {/if}
+                                            <Icon
+                                              name={obsOpen ? 'chevron-up' : 'chevron-down'}
+                                              size={11}
+                                            />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            class="row-copy-btn always-soft"
+                                            title={$t('aiSwarm.blackboard.copyValue')}
+                                            aria-label={$t('aiSwarm.blackboard.copyValue')}
+                                            on:click={() =>
+                                              handleCopyText(step.error || step.output, false)}
+                                          >
+                                            <Icon name="copy" size={11} />
+                                          </button>
+                                        </div>
+
+                                        {#if obsOpen}
+                                          {#if step.error}
+                                            <pre class="obs-pre focus-obs-pre error-pre mono">{step.error}</pre>
+                                          {/if}
+                                          {#if step.output}
+                                            <pre class="obs-pre focus-obs-pre mono">{step.output}</pre>
+                                          {/if}
+                                        {/if}
+                                      </div>
+                                    {/if}
+                                  </div>
+                                {/each}
+
+                                {#if expandedLane.status === 'running'}
+                                  <div class="timeline-live-row">
+                                    <span class="mini-spinner" aria-hidden="true"></span>
+                                    <span>{expandedLaneLiveStatus.text}</span>
+                                  </div>
+                                {/if}
+                              </div>
+                            {/if}
+                          </div>
+                        </div>
+                      {/if}
+
+                      <!-- Full Key Findings -->
+                      {#if expandedLane.key_findings.length > 0}
+                        <div class="lane-sub-section focus-sub-section">
+                          <div class="sub-label">
+                            <Icon name="target" size={12} />
+                            <span>
+                              {$t('aiSwarm.lanes.keyFindings', {
+                                count: expandedLane.key_findings.length,
+                              })}
+                            </span>
+                          </div>
+                          <ul class="findings-list">
+                            {#each expandedLane.key_findings as finding, fIdx (`focus-${expandedLane.role}-f-${fIdx}`)}
+                              <li>{finding}</li>
+                            {/each}
+                          </ul>
+                        </div>
+                      {/if}
+
+                      <!-- Full Conclusion -->
+                      {#if expandedLane.conclusion}
+                        <div class="lane-sub-section focus-sub-section">
+                          <div class="conclusion-head">
+                            <span class="sub-label">
+                              <Icon name="check-circle" size={12} />
+                              <span>{$t('aiSwarm.lanes.conclusion')}</span>
+                            </span>
+                            <div class="conclusion-badges">
+                              {#if expandedLane.verdict}
+                                <span
+                                  class="tonal-pill v-{verdictBadgeVariant(expandedLane.verdict)}"
+                                >
+                                  {formatVerdictText(expandedLane.verdict)}
+                                </span>
+                              {/if}
+                              {#if expandedLane.confidence > 0}
+                                <span class="tonal-pill v-neutral mono tabular-nums">
+                                  {$t('aiSwarm.lanes.confidence', {
+                                    pct: Math.round(
+                                      expandedLane.confidence > 1
+                                        ? expandedLane.confidence
+                                        : expandedLane.confidence * 100,
+                                    ),
+                                  })}
+                                </span>
+                              {/if}
+                            </div>
+                          </div>
+                          <p class="conclusion-text focus-conclusion-text">
+                            {expandedLane.conclusion}
+                          </p>
+                        </div>
+                      {/if}
+                    </div>
+                  </article>
+                {:else}
+                  <div class="surface-section focus-empty-card">
+                    <EmptyState
+                      icon="layers"
+                      title={$t('aiSwarm.zoom.laneUnavailableTitle')}
+                      description={$t('aiSwarm.zoom.laneUnavailableDesc')}
+                    />
+                  </div>
+                {/if}
+
+              <!-- 2. Zoomed 3D Sidecar Progress Briefing View -->
+              {:else if expandedPane.type === 'briefing'}
+                <section
+                  class="surface-section briefing-section focus-briefing-card"
+                  aria-label={$t('aiSwarm.reporter.ariaLabel')}
+                >
+                  <div class="briefing-head focus-briefing-head">
+                    <div class="briefing-head-left">
+                      {#if activeReport}
+                        <span class="tonal-pill v-accent briefing-seq-pill mono tabular-nums">
+                          <Icon name="radar" size={11} />
+                          <span>{$t('aiSwarm.reporter.badge', { seq: activeReport.seq })}</span>
+                        </span>
+
+                        <div
+                          class="briefing-progress focus-briefing-progress"
+                          aria-label={`${activeReport.progress_pct}%`}
+                          title={`${activeReport.progress_pct}%`}
+                        >
+                          <span class="briefing-progress-track">
+                            <span
+                              class="briefing-progress-fill"
+                              class:complete={activeReport.progress_pct >= 100}
+                              style={`width: ${activeReport.progress_pct}%`}
+                            ></span>
+                          </span>
+                          <span class="briefing-progress-pct mono tabular-nums">
+                            {activeReport.progress_pct}%
+                          </span>
+                        </div>
+
+                        {#if activeReport.headline}
+                          <span class="briefing-headline focus-briefing-headline">
+                            {activeReport.headline}
+                          </span>
+                        {/if}
+                      {:else}
+                        <span class="tonal-pill v-accent briefing-seq-pill">
+                          <span class="pill-dot pulse"></span>
+                          <span>{$t('aiSwarm.reporter.waitingBadge')}</span>
+                        </span>
+                        <span class="briefing-waiting-copy">
+                          {$t('aiSwarm.reporter.waitingHeadline', {
+                            sec: effectiveReporterInterval,
+                          })}
+                        </span>
+                      {/if}
+                    </div>
+
+                    <div class="briefing-head-right">
+                      {#if activeReport}
+                        <span class="tonal-pill v-{reportTriggerVariant(activeReport.trigger)}">
+                          {formatReportTrigger(activeReport.trigger)}
+                        </span>
+                        {#if activeReport.timestamp}
+                          <span class="briefing-time mono tabular-nums">
+                            {formatTime(activeReport.timestamp)}
+                          </span>
+                        {/if}
+                      {/if}
+
+                      {#if session}
+                        <button
+                          type="button"
+                          class="briefing-trigger-btn"
+                          disabled={triggeringReport}
+                          on:click={handleTriggerReport}
+                        >
+                          {#if triggeringReport}
+                            <span class="mini-spinner" aria-hidden="true"></span>
+                          {:else}
+                            <Icon name="refresh" size={11} />
+                          {/if}
+                          <span>
+                            {triggeringReport
+                              ? $t('aiSwarm.reporter.triggering')
+                              : $t('aiSwarm.reporter.triggerNow')}
+                          </span>
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+
+                  {#if activeReport}
+                    <div class="briefing-body focus-briefing-body">
+                      {#if progressReports.length > 1}
+                        <div class="briefing-scrubber" aria-label={$t('aiSwarm.reporter.historyLabel')}>
+                          <span class="scrubber-label">
+                            <Icon name="clock" size={11} />
+                            <span>{$t('aiSwarm.reporter.historyLabel')}</span>
+                          </span>
+                          <div class="scrubber-pills">
+                            {#each progressReports as rep, rIdx (rep.id)}
+                              {@const isLatest = rIdx === progressReports.length - 1}
+                              {@const isActive = activeReport.id === rep.id}
+                              <button
+                                type="button"
+                                class="scrubber-pill mono tabular-nums"
+                                class:active={isActive}
+                                on:click={() => selectBriefingReport(rep)}
+                              >
+                                <span>#{rep.seq}</span>
+                                {#if isLatest}
+                                  <span class="scrubber-latest-tag">
+                                    ({$t('aiSwarm.reporter.latestTag')})
+                                  </span>
+                                {/if}
+                              </button>
+                            {/each}
+                          </div>
+                        </div>
+                      {/if}
+
+                      {#if activeReport.overall_summary}
+                        <div class="briefing-block">
+                          <span class="briefing-sub-label">
+                            {$t('aiSwarm.reporter.overallSummary')}
+                          </span>
+                          <p class="briefing-summary focus-briefing-summary">
+                            {activeReport.overall_summary}
+                          </p>
+                        </div>
+                      {/if}
+
+                      {#if activeReport.new_breakthroughs.length > 0}
+                        <div class="briefing-block">
+                          <span class="briefing-sub-label">
+                            <Icon name="sparkles" size={11} />
+                            <span>
+                              {$t('aiSwarm.reporter.breakthroughs', {
+                                count: activeReport.new_breakthroughs.length,
+                              })}
+                            </span>
+                          </span>
+                          <ul class="breakthrough-list">
+                            {#each activeReport.new_breakthroughs as bt, bIdx (`focus-bt-${activeReport.id}-${bIdx}`)}
+                              <li class="breakthrough-item">
+                                <span class="breakthrough-dot" aria-hidden="true"></span>
+                                <span>{bt}</span>
+                              </li>
+                            {/each}
+                          </ul>
+                        </div>
+                      {/if}
+
+                      {#if activeReportHasDigests}
+                        <div class="briefing-block">
+                          <span class="briefing-sub-label">
+                            {$t('aiSwarm.reporter.laneDigests')}
+                          </span>
+                          <div class="lane-digest-grid focus-digest-grid">
+                            {#each SWARM_ROLES as roleMeta (roleMeta.id)}
+                              {@const digestText = activeReport.lane_digests?.[roleMeta.id] || ''}
+                              <div class="lane-digest-tile" class:empty={!digestText}>
+                                <div class="lane-digest-head">
+                                  <span class="role-icon-inline tone-{roleMeta.tone}">
+                                    <Icon name={roleMeta.icon} size={11} />
+                                  </span>
+                                  <span class="lane-digest-role">{$t(roleMeta.shortKey)}</span>
+                                </div>
+                                <p class="lane-digest-text focus-digest-text">
+                                  {digestText || $t('aiSwarm.reporter.laneNoDigest')}
+                                </p>
+                              </div>
+                            {/each}
+                          </div>
+                        </div>
+                      {/if}
+
+                      {#if activeReportHasGuidance}
+                        <div class="briefing-callout">
+                          <div class="briefing-callout-head">
+                            <span class="briefing-callout-title">
+                              <Icon name="alert-triangle" size={12} />
+                              <span>{$t('aiSwarm.reporter.blockersTitle')}</span>
+                            </span>
+
+                            {#if activeReport.recommended_action}
+                              <button
+                                type="button"
+                                class="briefing-steer-btn"
+                                on:click={() =>
+                                  handleFillRecommendedActionFromZoom(
+                                    activeReport.recommended_action,
+                                  )}
+                              >
+                                <Icon name="send" size={11} />
+                                <span>
+                                  {$aiSwarmRunning
+                                    ? $t('aiSwarm.reporter.fillSteeringBtn')
+                                    : $t('aiSwarm.reporter.fillFollowUpBtn')}
+                                </span>
+                              </button>
+                            {/if}
+                          </div>
+
+                          {#if activeReport.blockers.length > 0}
+                            <ul class="blocker-list">
+                              {#each activeReport.blockers as blocker, blIdx (`focus-bl-${activeReport.id}-${blIdx}`)}
+                                <li>{blocker}</li>
+                              {/each}
+                            </ul>
+                          {/if}
+
+                          {#if activeReport.recommended_action}
+                            <div class="recommended-action-row">
+                              <span class="recommended-action-label">
+                                {$t('aiSwarm.reporter.recommendedActionLabel')}
+                              </span>
+                              <span class="recommended-action-text">
+                                {activeReport.recommended_action}
+                              </span>
+                            </div>
+                          {/if}
+                        </div>
+                      {/if}
+
+                      <div class="briefing-footer mono tabular-nums">
+                        <span class="briefing-meta-model truncate">
+                          {activeReport.fallback
+                            ? $t('aiSwarm.reporter.modelDeterministic')
+                            : activeReport.model || $t('aiSwarm.reporter.modelDeterministic')}
+                        </span>
+                        <div class="briefing-meta-right">
+                          <span>
+                            {$t('aiSwarm.reporter.metaRound', { round: activeReport.round || 1 })}
+                          </span>
+                          {#if activeReport.elapsed_ms > 0}
+                            <span class="metric-sep">·</span>
+                            <span>{formatDuration(activeReport.elapsed_ms)}</span>
+                          {/if}
+                          {#if activeReport.prompt_tokens + activeReport.completion_tokens > 0}
+                            <span class="metric-sep">·</span>
+                            <span>
+                              {formatCount(
+                                activeReport.prompt_tokens + activeReport.completion_tokens,
+                              )} tok
+                            </span>
+                          {/if}
+                        </div>
+                      </div>
+                    </div>
+                  {:else}
+                    <div class="focus-empty-card">
+                      <EmptyState
+                        icon="radar"
+                        title={$t('aiSwarm.zoom.briefingEmptyTitle')}
+                        description={$t('aiSwarm.zoom.briefingEmptyDesc')}
+                      />
+                    </div>
+                  {/if}
+                </section>
+
+              <!-- 3. Zoomed Shared Evidence Blackboard View -->
+              {:else if expandedPane.type === 'blackboard'}
+                <section class="surface-section blackboard-section focus-blackboard-card">
+                  {#if blackboard.length === 0}
+                    <p class="blackboard-empty">{$t('aiSwarm.blackboard.empty')}</p>
+                  {:else}
+                    <div class="bb-controls-bar focus-bb-controls">
+                      <div
+                        class="bb-phase-strip"
+                        role="tablist"
+                        aria-label={$t('aiSwarm.blackboard.phaseFilterAria')}
+                      >
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={bbPhaseFilter === 'all'}
+                          class="bb-phase-chip"
+                          class:active={bbPhaseFilter === 'all'}
+                          on:click={() => selectBlackboardPhaseFilter('all')}
+                        >
+                          <span>{$t('aiSwarm.blackboard.filterAll')}</span>
+                          <span class="bb-phase-count mono tabular-nums">
+                            ({blackboard.length})
+                          </span>
+                        </button>
+
+                        {#each SWARM_ROLES as roleMeta (roleMeta.id)}
+                          {@const phaseCount = bbPhaseCounts[roleMeta.phase] || 0}
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={bbPhaseFilter === roleMeta.phase}
+                            class="bb-phase-chip"
+                            class:active={bbPhaseFilter === roleMeta.phase}
+                            class:is-empty={phaseCount === 0}
+                            on:click={() => selectBlackboardPhaseFilter(roleMeta.phase)}
+                          >
+                            <span class="bb-phase-dot tone-{roleMeta.tone}" aria-hidden="true"></span>
+                            <span>{$t(roleMeta.shortKey)}</span>
+                            <span class="bb-phase-count mono tabular-nums">({phaseCount})</span>
+                          </button>
+                        {/each}
+                      </div>
+
+                      {#if bbPhaseFilter === 'all'}
+                        <div class="bb-view-row">
+                          <div
+                            class="bb-view-toggle"
+                            role="group"
+                            aria-label={$t('aiSwarm.blackboard.viewModeAria')}
+                          >
+                            <button
+                              type="button"
+                              class="bb-view-btn"
+                              class:active={bbViewMode === 'grouped'}
+                              aria-pressed={bbViewMode === 'grouped'}
+                              on:click={() => (bbViewMode = 'grouped')}
+                            >
+                              <Icon name="layers" size={10} />
+                              <span>{$t('aiSwarm.blackboard.viewGrouped')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="bb-view-btn"
+                              class:active={bbViewMode === 'timeline'}
+                              aria-pressed={bbViewMode === 'timeline'}
+                              on:click={() => (bbViewMode = 'timeline')}
+                            >
+                              <Icon name="clock" size={10} />
+                              <span>{$t('aiSwarm.blackboard.viewTimeline')}</span>
+                            </button>
+                          </div>
+                        </div>
+                      {/if}
+                    </div>
+
+                    {#if bbDisplayGroups.length === 0}
+                      <p class="blackboard-empty">{$t('aiSwarm.blackboard.phaseEmpty')}</p>
+                    {:else}
+                      <div class="blackboard-feed focus-bb-feed">
+                        {#each bbDisplayGroups as group (`focus-${group.key}`)}
+                          {@const isGroupCollapsed =
+                            group.showHeader && Boolean(bbCollapsedPhases[group.phase])}
+                          <div class="bb-group-block" class:has-header={group.showHeader}>
+                            {#if group.showHeader}
+                              <button
+                                type="button"
+                                class="bb-phase-group-head"
+                                aria-expanded={!isGroupCollapsed}
+                                on:click={() => toggleBlackboardPhaseGroup(group.phase)}
+                              >
+                                <Icon
+                                  name={isGroupCollapsed ? 'chevron-right' : 'chevron-down'}
+                                  size={12}
+                                />
+                                <span class="role-icon-inline tone-{group.roleMeta.tone}">
+                                  <Icon name={group.roleMeta.icon} size={11} />
+                                </span>
+                                <span class="bb-phase-group-title truncate">
+                                  {$t('aiSwarm.blackboard.phaseGroupHeader', {
+                                    num: group.phaseLabel,
+                                    title: $t(
+                                      `aiSwarm.blackboard.phaseTitles.${group.roleMeta.phaseKey}`,
+                                    ),
+                                  })}
+                                </span>
+                                <span class="count-pill mono tabular-nums">
+                                  {group.entries.length}
+                                </span>
+                              </button>
+                            {/if}
+
+                            {#if !isGroupCollapsed}
+                              {#each group.entries as entry (`focus-${entry.id}`)}
+                                {@const isEditing = editingEntryId === entry.id}
+                                {@const hasRevision = Number(entry.revision) > 0}
+                                {@const revOpen = Boolean(bbExpandedRevisions[entry.id])}
+                                <div
+                                  class="bb-row"
+                                  class:is-editing={isEditing}
+                                  class:is-revised={hasRevision}
+                                >
+                                  <div class="bb-row-top">
+                                    <span class="tonal-pill v-{blackboardKindVariant(entry.kind)}">
+                                      {formatKindLabel(entry.kind)}
+                                    </span>
+                                    {#if !group.showHeader}
+                                      <span class="bb-role-tag">{roleShortLabel(entry.role)}</span>
+                                    {/if}
+                                    <span class="bb-title" title={entry.title}>{entry.title}</span>
+                                    <div class="bb-row-right">
+                                      {#if entry.timestamp}
+                                        <span class="bb-time mono tabular-nums">
+                                          {formatTime(entry.timestamp)}
+                                        </span>
+                                      {/if}
+                                      <button
+                                        type="button"
+                                        class="bb-edit-btn"
+                                        class:active={isEditing}
+                                        disabled={bbSubmitting && !isEditing}
+                                        title={$t('aiSwarm.blackboard.editBtnTitle')}
+                                        aria-label={$t('aiSwarm.blackboard.editBtnTitle')}
+                                        aria-expanded={isEditing}
+                                        on:click={() => openBlackboardEditor(entry)}
+                                      >
+                                        <Icon name="edit" size={11} />
+                                        <span>{$t('aiSwarm.blackboard.editBtn')}</span>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="row-copy-btn always-soft"
+                                        title={$t('aiSwarm.blackboard.copyValue')}
+                                        aria-label={$t('aiSwarm.blackboard.copyValue')}
+                                        on:click={() => handleCopyText(entry.value, false)}
+                                      >
+                                        <Icon name="copy" size={11} />
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  {#if hasRevision}
+                                    <div class="bb-rev-strip">
+                                      <button
+                                        type="button"
+                                        class="bb-rev-pill"
+                                        class:open={revOpen}
+                                        aria-expanded={revOpen}
+                                        title={$t('aiSwarm.blackboard.revisionBadgeTitle')}
+                                        on:click={() => toggleRevisionDetails(entry.id)}
+                                      >
+                                        <Icon name="shield-check" size={10} />
+                                        <span class="tabular-nums">
+                                          {$t('aiSwarm.blackboard.revisionBadge', {
+                                            rev: entry.revision,
+                                          })}
+                                        </span>
+                                        <Icon name={revOpen ? 'chevron-up' : 'chevron-down'} size={10} />
+                                      </button>
+                                      {#if entry.updated_by === 'user'}
+                                        <span class="bb-rev-author">
+                                          {$t('aiSwarm.blackboard.updatedByUser')}
+                                        </span>
+                                      {/if}
+                                      {#if entry.updated_at}
+                                        <span class="bb-rev-time mono tabular-nums">
+                                          {formatTime(entry.updated_at)}
+                                        </span>
+                                      {/if}
+                                    </div>
+
+                                    {#if revOpen}
+                                      <div class="bb-rev-drawer">
+                                        {#if entry.previous_value}
+                                          <div class="bb-rev-field">
+                                            <span class="bb-rev-label">
+                                              {$t('aiSwarm.blackboard.previousValueLabel')}
+                                            </span>
+                                            <code class="bb-rev-prev mono">
+                                              {entry.previous_value}
+                                            </code>
+                                          </div>
+                                        {/if}
+                                        {#if entry.update_reason}
+                                          <div class="bb-rev-field">
+                                            <span class="bb-rev-label">
+                                              {$t('aiSwarm.blackboard.reasonLabel')}
+                                            </span>
+                                            <p class="bb-rev-copy">{entry.update_reason}</p>
+                                          </div>
+                                        {/if}
+                                        {#if entry.validation_summary}
+                                          <div class="bb-rev-field">
+                                            <span class="bb-rev-label">
+                                              {$t('aiSwarm.blackboard.validatorSummaryLabel')}
+                                            </span>
+                                            <p class="bb-rev-summary">{entry.validation_summary}</p>
+                                          </div>
+                                        {/if}
+                                        {#if Array.isArray(entry.history) && entry.history.length > 0}
+                                          <div class="bb-rev-history">
+                                            <span class="bb-rev-label">
+                                              {$t('aiSwarm.blackboard.historyTitle', {
+                                                count: entry.history.length,
+                                              })}
+                                            </span>
+                                            <div class="bb-rev-history-list">
+                                              {#each entry.history as hist, hIdx (`focus-${entry.id}-h-${hist.revision}-${hIdx}`)}
+                                                <div class="bb-rev-history-item">
+                                                  <div class="bb-rev-history-meta mono tabular-nums">
+                                                    <span class="bb-rev-hist-ver">
+                                                      v{hist.revision}
+                                                    </span>
+                                                    {#if hist.validation_score > 0}
+                                                      <span class="bb-rev-hist-score">
+                                                        {$t('aiSwarm.blackboard.historyScore', {
+                                                          score: hist.validation_score,
+                                                        })}
+                                                      </span>
+                                                    {/if}
+                                                    {#if hist.timestamp}
+                                                      <span class="bb-rev-hist-time">
+                                                        {formatTime(hist.timestamp)}
+                                                      </span>
+                                                    {/if}
+                                                  </div>
+                                                  {#if hist.value}
+                                                    <code class="bb-rev-hist-val mono">
+                                                      {hist.value}
+                                                    </code>
+                                                  {/if}
+                                                  {#if hist.reason}
+                                                    <p class="bb-rev-hist-reason">{hist.reason}</p>
+                                                  {/if}
+                                                </div>
+                                              {/each}
+                                            </div>
+                                          </div>
+                                        {/if}
+                                      </div>
+                                    {/if}
+                                  {/if}
+
+                                  {#if !isEditing}
+                                    <code class="bb-code mono">{entry.value}</code>
+                                    {#if entry.evidence}
+                                      <p class="bb-detail">{entry.evidence}</p>
+                                    {/if}
+                                  {:else}
+                                    <div
+                                      class="bb-editor focus-bb-editor"
+                                      role="region"
+                                      aria-label={$t('aiSwarm.blackboard.editorTitle')}
+                                    >
+                                      <div class="bb-editor-head">
+                                        <span class="bb-editor-title">
+                                          <Icon name="shield-check" size={12} />
+                                          <span>{$t('aiSwarm.blackboard.editorTitle')}</span>
+                                        </span>
+                                        <button
+                                          type="button"
+                                          class="strip-icon-btn"
+                                          disabled={bbSubmitting}
+                                          title={$t('aiSwarm.blackboard.cancelBtn')}
+                                          aria-label={$t('aiSwarm.blackboard.cancelBtn')}
+                                          on:click={closeBlackboardEditor}
+                                        >
+                                          <Icon name="x" size={12} />
+                                        </button>
+                                      </div>
+
+                                      <div class="bb-editor-grid">
+                                        <label class="bb-editor-field">
+                                          <span class="bb-editor-label">
+                                            {$t('aiSwarm.blackboard.fieldKind')}
+                                          </span>
+                                          <select
+                                            class="cap-input bb-edit-select"
+                                            disabled={bbSubmitting}
+                                            bind:value={bbEditKind}
+                                          >
+                                            {#each SWARM_BLACKBOARD_KINDS as kindOpt (kindOpt)}
+                                              <option value={kindOpt}>
+                                                {formatKindLabel(kindOpt)}
+                                              </option>
+                                            {/each}
+                                          </select>
+                                        </label>
+
+                                        <label class="bb-editor-field">
+                                          <span class="bb-editor-label">
+                                            {$t('aiSwarm.blackboard.fieldTitle')}
+                                          </span>
+                                          <input
+                                            type="text"
+                                            class="cap-input bb-edit-input"
+                                            placeholder={$t(
+                                              'aiSwarm.blackboard.fieldTitlePlaceholder',
+                                            )}
+                                            disabled={bbSubmitting}
+                                            bind:value={bbEditTitle}
+                                            on:keydown={(e) => handleBlackboardEditorKeydown(e, entry)}
+                                          />
+                                        </label>
+                                      </div>
+
+                                      <div class="focus-bb-two-col">
+                                        <label class="bb-editor-field">
+                                          <span class="bb-editor-label">
+                                            {$t('aiSwarm.blackboard.fieldValue')}
+                                          </span>
+                                          <textarea
+                                            rows="3"
+                                            class="cap-input bb-edit-textarea mono"
+                                            placeholder={$t(
+                                              'aiSwarm.blackboard.fieldValuePlaceholder',
+                                            )}
+                                            disabled={bbSubmitting}
+                                            bind:value={bbEditValue}
+                                            on:keydown={(e) => handleBlackboardEditorKeydown(e, entry)}
+                                          ></textarea>
+                                        </label>
+
+                                        <label class="bb-editor-field">
+                                          <span class="bb-editor-label">
+                                            {$t('aiSwarm.blackboard.fieldEvidence')}
+                                          </span>
+                                          <textarea
+                                            rows="3"
+                                            class="cap-input bb-edit-textarea"
+                                            placeholder={$t(
+                                              'aiSwarm.blackboard.fieldEvidencePlaceholder',
+                                            )}
+                                            disabled={bbSubmitting}
+                                            bind:value={bbEditEvidence}
+                                            on:keydown={(e) => handleBlackboardEditorKeydown(e, entry)}
+                                          ></textarea>
+                                        </label>
+                                      </div>
+
+                                      <label class="bb-editor-field">
+                                        <span class="bb-editor-label-row">
+                                          <span class="bb-editor-label">
+                                            {$t('aiSwarm.blackboard.fieldReason')}
+                                          </span>
+                                          <span class="bb-required-pill">
+                                            {$t('aiSwarm.blackboard.requiredTag')}
+                                          </span>
+                                        </span>
+                                        <textarea
+                                          rows="3"
+                                          class="cap-input bb-edit-textarea bb-reason-textarea"
+                                          required
+                                          placeholder={$t(
+                                            'aiSwarm.blackboard.fieldReasonPlaceholder',
+                                          )}
+                                          disabled={bbSubmitting}
+                                          bind:value={bbEditReason}
+                                          on:keydown={(e) => handleBlackboardEditorKeydown(e, entry)}
+                                        ></textarea>
+                                      </label>
+
+                                      <div class="bb-rerun-box">
+                                        <label class="bb-rerun-toggle">
+                                          <input
+                                            type="checkbox"
+                                            class="role-checkbox"
+                                            disabled={bbSubmitting}
+                                            bind:checked={bbEditAutoRerun}
+                                          />
+                                          <span class="bb-rerun-toggle-text">
+                                            {$t('aiSwarm.blackboard.autoRerunLabel')}
+                                          </span>
+                                        </label>
+
+                                        {#if bbEditAutoRerun}
+                                          <div class="bb-rerun-roles-wrap">
+                                            <span class="bb-rerun-roles-label">
+                                              {$t('aiSwarm.blackboard.rerunRolesLabel')}
+                                            </span>
+                                            <div class="bb-rerun-role-chips">
+                                              {#each SWARM_ROLES as roleMeta (roleMeta.id)}
+                                                {@const roleActive = bbEditRerunRoles.includes(
+                                                  roleMeta.id,
+                                                )}
+                                                <button
+                                                  type="button"
+                                                  class="bb-rerun-role-chip"
+                                                  class:active={roleActive}
+                                                  disabled={bbSubmitting}
+                                                  aria-pressed={roleActive}
+                                                  on:click={() =>
+                                                    toggleBlackboardRerunRole(roleMeta.id)}
+                                                >
+                                                  {#if roleActive}
+                                                    <Icon name="check" size={10} />
+                                                  {:else}
+                                                    <span
+                                                      class="bb-phase-dot tone-{roleMeta.tone}"
+                                                      aria-hidden="true"
+                                                    ></span>
+                                                  {/if}
+                                                  <span>{$t(roleMeta.shortKey)}</span>
+                                                </button>
+                                              {/each}
+                                            </div>
+                                          </div>
+                                        {/if}
+                                      </div>
+
+                                      {#if bbEditLocalHint}
+                                        <div class="bb-local-hint" role="alert">
+                                          <Icon name="alert-triangle" size={12} />
+                                          <span>{bbEditLocalHint}</span>
+                                        </div>
+                                      {/if}
+
+                                      {#if bbEditValidationError}
+                                        <div
+                                          class="bb-validation-card"
+                                          class:is-severe={(bbEditValidationError.score || 0) < 40}
+                                          role="alert"
+                                        >
+                                          <div class="bb-validation-head">
+                                            <span class="bb-validation-title">
+                                              <Icon name="alert-triangle" size={13} />
+                                              <span class="tabular-nums">
+                                                {$t('aiSwarm.blackboard.rejectedTitle', {
+                                                  score: bbEditValidationError.score ?? 0,
+                                                })}
+                                              </span>
+                                            </span>
+                                            {#if bbEditValidationError.validator_model || bbEditValidationError.fallback}
+                                              <span class="tonal-pill v-neutral mono bb-validator-tag">
+                                                {bbEditValidationError.fallback
+                                                  ? $t('aiSwarm.blackboard.validatorFallbackTag')
+                                                  : bbEditValidationError.validator_model}
+                                              </span>
+                                            {/if}
+                                          </div>
+
+                                          {#if bbEditValidationError.summary}
+                                            <p class="bb-validation-summary">
+                                              {bbEditValidationError.summary}
+                                            </p>
+                                          {/if}
+
+                                          {#if Array.isArray(bbEditValidationError.issues) && bbEditValidationError.issues.length > 0}
+                                            <div class="bb-validation-issues-wrap">
+                                              <span class="bb-validation-issues-heading">
+                                                {$t('aiSwarm.blackboard.issuesHeading')}
+                                              </span>
+                                              <ul class="bb-validation-issues">
+                                                {#each bbEditValidationError.issues as issue, iIdx (`focus-bb-issue-${entry.id}-${iIdx}`)}
+                                                  <li>{issue}</li>
+                                                {/each}
+                                              </ul>
+                                            </div>
+                                          {/if}
+                                        </div>
+                                      {/if}
+
+                                      <div class="bb-editor-actions">
+                                        <Button
+                                          variant="ghost"
+                                          size="xs"
+                                          disabled={bbSubmitting}
+                                          on:click={closeBlackboardEditor}
+                                        >
+                                          {$t('aiSwarm.blackboard.cancelBtn')}
+                                        </Button>
+                                        <Button
+                                          variant="primary"
+                                          size="xs"
+                                          icon="shield-check"
+                                          loading={bbSubmitting}
+                                          disabled={bbSubmitting}
+                                          on:click={() => handleSubmitBlackboardUpdate(entry)}
+                                        >
+                                          {#if bbSubmitting && bbSubmittingPhase === 'rerunning'}
+                                            {$t('aiSwarm.blackboard.rerunningBtn')}
+                                          {:else if bbSubmitting}
+                                            {$t('aiSwarm.blackboard.validatingBtn')}
+                                          {:else if bbEditAutoRerun}
+                                            {$t('aiSwarm.blackboard.submitUpdateAndRerun')}
+                                          {:else}
+                                            {$t('aiSwarm.blackboard.submitUpdateOnly')}
+                                          {/if}
+                                        </Button>
+                                      </div>
+                                    </div>
+                                  {/if}
+                                </div>
+                              {/each}
+                            {/if}
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+                  {/if}
+                </section>
+
+              <!-- 4. Zoomed 4-Phase Synthesis View -->
+              {:else if expandedPane.type === 'synthesis'}
+                {#if showSynthesisSection}
+                  <AISwarmSynthesisCard
+                    {synthesis}
+                    {session}
+                    {synthesisPhaseItems}
+                    compact={false}
+                    inRail={false}
+                    isZoomed={true}
+                    onToggleZoom={closeSwarmExpandedPane}
+                    {savingNote}
+                    {savedNoteSessionId}
+                    onCopyText={handleCopyText}
+                    onSaveToNote={handleSaveSynthesisToNote}
+                    onOpenWriteup={handleOpenWriteup}
+                    onOpenCallGraph={handleOpenCallGraphFromZoom}
+                  />
+                {:else}
+                  <div class="surface-section focus-empty-card">
+                    <EmptyState
+                      icon="shield-check"
+                      title={$t('aiSwarm.warroom.synthesisEmptyTitle')}
+                      description={$t('aiSwarm.warroom.synthesisEmptyDesc')}
+                    />
+                  </div>
+                {/if}
+
+              <!-- 5. Zoomed 4D Anti-Fixation Audit & Archive Vault View -->
+              {:else if expandedPane.type === 'audit'}
+                <AISwarmAuditArchive
+                  {session}
+                  caseId={currentCaseId}
+                  compact={false}
+                  isZoomed={true}
+                  onToggleZoom={closeSwarmExpandedPane}
+                  onFalsificationRerun={handleFalsificationRerunFromZoom}
+                />
+
+              <!-- 6. Zoomed Working Memory Inspector View -->
+              {:else if expandedPane.type === 'memory'}
+                <section class="surface-section focus-memory-card">
+                  <div class="memory-inspector focus-memory-body">
+                    <div class="memory-inspector-head">
+                      <div class="memory-head-left">
+                        <Icon name="layers" size={13} />
+                        <span class="memory-title">{$t('aiSwarm.memory.title')}</span>
+                        {#if workingMemory?.compacted_up_to_step > 0}
+                          <span class="memory-caption mono tabular-nums">
+                            {$t('aiSwarm.memory.compactedUpTo', {
+                              step: workingMemory.compacted_up_to_step,
+                            })}
+                          </span>
+                        {/if}
+                      </div>
+                      {#if compactionCount > 0}
+                        <span class="tonal-pill v-purple mono tabular-nums">
+                          {$t('aiSwarm.milestones.compactionBtn', { count: compactionCount })}
+                        </span>
+                      {/if}
+                    </div>
+
+                    {#if !hasWorkingMemoryData}
+                      <p class="memory-empty">{$t('aiSwarm.memory.empty')}</p>
+                    {:else}
+                      <div class="memory-sections focus-memory-sections">
+                        {#if workingMemory.summary}
+                          <div class="memory-block">
+                            <span class="memory-sub-label">{$t('aiSwarm.memory.summary')}</span>
+                            <p class="memory-summary-text focus-memory-summary">
+                              {workingMemory.summary}
+                            </p>
+                          </div>
+                        {/if}
+
+                        {#if workingMemory.confirmed_facts.length > 0}
+                          <div class="memory-block">
+                            <span class="memory-sub-label">
+                              {$t('aiSwarm.memory.confirmedFacts', {
+                                count: workingMemory.confirmed_facts.length,
+                              })}
+                            </span>
+                            <ul class="memory-list">
+                              {#each workingMemory.confirmed_facts as fact, fIdx (`focus-wm-fact-${fIdx}`)}
+                                <li>{fact}</li>
+                              {/each}
+                            </ul>
+                          </div>
+                        {/if}
+
+                        {#if workingMemory.artifact_paths.length > 0}
+                          <div class="memory-block">
+                            <span class="memory-sub-label">
+                              {$t('aiSwarm.memory.artifactPaths', {
+                                count: workingMemory.artifact_paths.length,
+                              })}
+                            </span>
+                            <div class="memory-paths">
+                              {#each workingMemory.artifact_paths as artPath, aIdx (`focus-wm-art-${aIdx}`)}
+                                <div class="copy-row">
+                                  <Icon name="file-code" size={11} />
+                                  <code class="mono truncate">{artPath}</code>
+                                  <button
+                                    type="button"
+                                    class="row-copy-btn always-soft"
+                                    title={$t('aiSwarm.synthesis.copyPath')}
+                                    aria-label={$t('aiSwarm.synthesis.copyPath')}
+                                    on:click={() => handleCopyText(artPath, true)}
+                                  >
+                                    <Icon name="copy" size={11} />
+                                  </button>
+                                </div>
+                              {/each}
+                            </div>
+                          </div>
+                        {/if}
+
+                        {#if workingMemory.rejected_hypotheses.length > 0 || workingMemory.open_questions.length > 0}
+                          <div class="memory-two-col">
+                            {#if workingMemory.rejected_hypotheses.length > 0}
+                              <div class="memory-block muted-block">
+                                <span class="memory-sub-label">
+                                  {$t('aiSwarm.memory.rejectedHypotheses', {
+                                    count: workingMemory.rejected_hypotheses.length,
+                                  })}
+                                </span>
+                                <ul class="memory-list muted">
+                                  {#each workingMemory.rejected_hypotheses as rej, rIdx (`focus-wm-rej-${rIdx}`)}
+                                    <li>{rej}</li>
+                                  {/each}
+                                </ul>
+                              </div>
+                            {/if}
+
+                            {#if workingMemory.open_questions.length > 0}
+                              <div class="memory-block warn-block">
+                                <span class="memory-sub-label">
+                                  {$t('aiSwarm.memory.openQuestions', {
+                                    count: workingMemory.open_questions.length,
+                                  })}
+                                </span>
+                                <ul class="memory-list">
+                                  {#each workingMemory.open_questions as q, qIdx (`focus-wm-q-${qIdx}`)}
+                                    <li>{q}</li>
+                                  {/each}
+                                </ul>
+                              </div>
+                            {/if}
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                </section>
+              {/if}
+            </div>
+          </div>
+        {/if}
+      </div>
+    </div>
+  </div>
+{/if}
 
 <style>
   .swarm-panel {
@@ -9297,5 +11118,510 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
+  }
+
+  /* ==================== Uniform Sub-Block 1-Click Zoom Controls ==================== */
+  .pane-zoom-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: color-mix(in srgb, var(--text-primary) 4.5%, transparent);
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .pane-zoom-btn:hover {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+    color: var(--accent);
+  }
+
+  .role-badge-trigger {
+    border: 1px solid transparent;
+    cursor: pointer;
+    user-select: none;
+    transition: filter var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .role-badge-trigger:hover {
+    border-color: color-mix(in srgb, currentColor 28%, transparent);
+    filter: brightness(1.06);
+  }
+
+  .memory-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .sidebar-audit-bar {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    padding-right: 8px;
+  }
+
+  .sidebar-audit-bar .sidebar-audit-trigger {
+    flex: 1 1 0;
+    min-width: 0;
+    padding-right: 8px;
+  }
+
+  .sidebar-audit-zoom-btn {
+    margin-left: 2px;
+  }
+
+  /* ==================== Full-Viewport Sub-Block Focus Overlay ==================== */
+  .subpane-focus-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    padding: 10px;
+    background: rgba(6, 10, 18, 0.72);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    display: flex;
+    align-items: stretch;
+    justify-content: stretch;
+    animation: subpaneFadeIn 130ms ease-out;
+  }
+
+  @keyframes subpaneFadeIn {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  .subpane-focus-shell {
+    flex: 1 1 0;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    position: relative;
+    isolation: isolate;
+    background: var(--bg-app);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.56);
+    animation: subpaneScaleIn 150ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  @keyframes subpaneScaleIn {
+    from {
+      opacity: 0.92;
+      transform: scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  /* Slim 46px Focus Header */
+  .focus-header {
+    height: 46px;
+    min-height: 46px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .focus-header-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 0 1 auto;
+    max-width: 34%;
+  }
+
+  .focus-icon-badge {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    background: color-mix(in srgb, var(--accent) 13%, transparent);
+    color: var(--accent);
+  }
+
+  .focus-icon-badge.tone-info {
+    background: color-mix(in srgb, var(--status-info) 13%, transparent);
+    color: var(--status-info);
+  }
+
+  .focus-icon-badge.tone-warning {
+    background: color-mix(in srgb, var(--status-warning) 13%, transparent);
+    color: var(--status-warning);
+  }
+
+  .focus-icon-badge.tone-purple {
+    background: color-mix(in srgb, var(--status-purple) 13%, transparent);
+    color: var(--status-purple);
+  }
+
+  .focus-icon-badge.tone-success {
+    background: color-mix(in srgb, var(--status-success) 13%, transparent);
+    color: var(--status-success);
+  }
+
+  .focus-icon-badge.tone-danger {
+    background: color-mix(in srgb, var(--status-danger) 13%, transparent);
+    color: var(--status-danger);
+  }
+
+  .focus-icon-badge.tone-neutral {
+    background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+    color: var(--text-secondary);
+  }
+
+  .focus-title {
+    font-size: var(--text-base);
+    font-weight: 600;
+    color: var(--text-primary);
+    letter-spacing: -0.01em;
+    min-width: 0;
+  }
+
+  .focus-title-sep {
+    color: var(--text-faint);
+    flex-shrink: 0;
+  }
+
+  .focus-subtitle {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    min-width: 0;
+  }
+
+  /* Center Compact Scrollable Switcher Pills */
+  .focus-switcher-rail {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--text-primary) 4.5%, var(--bg-surface));
+    border: 1px solid var(--border-subtle);
+    min-width: 0;
+    flex: 1 1 auto;
+    max-width: fit-content;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .focus-switcher-rail::-webkit-scrollbar {
+    display: none;
+  }
+
+  .focus-switch-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: calc(var(--radius-md) - 3px);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .focus-switch-pill:hover {
+    background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+    color: var(--text-primary);
+  }
+
+  .focus-switch-pill.active {
+    background: var(--bg-elevated);
+    border-color: color-mix(in srgb, var(--accent) 34%, var(--border-default));
+    color: var(--text-primary);
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .focus-pill-count {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    padding: 0 4px;
+    border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  }
+
+  .focus-switch-pill.active .focus-pill-count {
+    color: var(--text-secondary);
+  }
+
+  .focus-switcher-sep {
+    width: 1px;
+    height: 14px;
+    background: var(--border-default);
+    margin: 0 2px;
+    flex-shrink: 0;
+  }
+
+  /* Right Esc + Restore */
+  .focus-header-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .focus-esc-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    line-height: 1;
+  }
+
+  .focus-restore-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border-default));
+    background: color-mix(in srgb, var(--accent) 11%, var(--bg-elevated));
+    color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .focus-restore-btn:hover {
+    background: color-mix(in srgb, var(--accent) 18%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--accent) 46%, var(--border-default));
+  }
+
+  /* Full-Space Focus Body (Strict Layout Isolation) */
+  .focus-body {
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-app);
+  }
+
+  .focus-graph-stage {
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .focus-graph-stage :global(.call-graph-root) {
+    flex: 1 1 0;
+    min-height: 0;
+    height: 100%;
+  }
+
+  .focus-scroll-stage {
+    flex: 1 1 0;
+    min-height: 0;
+    min-width: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 18px 24px 32px;
+  }
+
+  .focus-content-container {
+    max-width: 1180px;
+    width: 100%;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+  }
+
+  .focus-empty-card {
+    padding: 36px 20px;
+  }
+
+  /* Zoomed Lane Ergonomics */
+  .focus-lane-content {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 14px 16px 18px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .focus-steps-section {
+    border-top: none;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .focus-steps-heading {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .focus-steps-timeline {
+    padding: 4px 0 2px;
+  }
+
+  .focus-thinking-prose {
+    font-size: 12.5px;
+    line-height: 1.65;
+  }
+
+  .focus-obs-pre {
+    max-height: 460px;
+    font-size: 11.5px;
+  }
+
+  .focus-sub-section {
+    padding: 12px 0 0;
+  }
+
+  .focus-conclusion-text {
+    font-size: 13px;
+    line-height: 1.7;
+  }
+
+  /* Zoomed Briefing Ergonomics */
+  .focus-briefing-head {
+    padding: 12px 16px;
+  }
+
+  .focus-briefing-progress {
+    width: 124px;
+  }
+
+  .focus-briefing-headline {
+    white-space: normal;
+    line-height: 1.4;
+  }
+
+  .focus-briefing-body {
+    padding: 14px 16px 16px;
+    gap: 14px;
+  }
+
+  .focus-briefing-summary {
+    font-size: 13px;
+    line-height: 1.7;
+  }
+
+  .focus-digest-grid {
+    gap: 10px;
+  }
+
+  .focus-digest-text {
+    display: block;
+    -webkit-line-clamp: unset;
+    overflow: visible;
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+
+  /* Zoomed Blackboard Ergonomics */
+  .focus-bb-controls {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-top: none;
+  }
+
+  .focus-bb-feed {
+    max-height: none;
+    overflow: visible;
+    padding: 4px 0;
+  }
+
+  .focus-bb-editor {
+    padding: 12px 14px;
+    gap: 10px;
+  }
+
+  .focus-bb-two-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  @media (max-width: 780px) {
+    .focus-bb-two-col {
+      grid-template-columns: 1fr;
+    }
+    .focus-header-left {
+      max-width: 28%;
+    }
+    .focus-esc-kbd {
+      display: none;
+    }
+  }
+
+  /* Zoomed Working Memory Ergonomics */
+  .focus-memory-body {
+    max-height: none;
+    overflow: visible;
+    border-top: none;
+    padding: 16px 18px 20px;
+    gap: 12px;
+  }
+
+  .focus-memory-sections {
+    gap: 12px;
+  }
+
+  .focus-memory-summary {
+    font-size: 13px;
+    line-height: 1.7;
   }
 </style>

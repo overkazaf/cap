@@ -18,6 +18,8 @@
   export let caseId = ''
   export let compact = false
   export let onFalsificationRerun = null
+  export let isZoomed = false
+  export let onToggleZoom = null
 
   const DIMENSION_ICON_MAP = {
     reasoning_depth: 'cpu',
@@ -411,7 +413,7 @@
   }
 </script>
 
-<section class="audit-archive-root" class:is-compact={compact}>
+<section class="audit-archive-root" class:is-compact={compact} class:is-zoomed={isZoomed}>
   <!-- Action Header -->
   <header class="action-header">
     <div class="header-top-row">
@@ -422,15 +424,32 @@
         <h3 class="header-title">{$t('aiSwarm.auditArchive.title')}</h3>
       </div>
 
-      <button
-        type="button"
-        class="framework-chip"
-        title={$t('aiSwarm.auditArchive.frameworkTooltip', { url: referenceUrl })}
-        on:click={openPaperReference}
-      >
-        <span class="truncate">{$t('aiSwarm.auditArchive.frameworkAttribution')}</span>
-        <Icon name="external-link" size={10} />
-      </button>
+      <div class="header-top-right">
+        <button
+          type="button"
+          class="framework-chip"
+          title={$t('aiSwarm.auditArchive.frameworkTooltip', { url: referenceUrl })}
+          on:click={openPaperReference}
+        >
+          <span class="truncate">{$t('aiSwarm.auditArchive.frameworkAttribution')}</span>
+          <Icon name="external-link" size={10} />
+        </button>
+
+        {#if typeof onToggleZoom === 'function'}
+          <button
+            type="button"
+            class="pane-zoom-btn"
+            class:is-zoomed={isZoomed}
+            title={isZoomed ? $t('aiSwarm.zoom.restoreTooltip') : $t('aiSwarm.zoom.expandTooltip')}
+            aria-label={isZoomed
+              ? $t('aiSwarm.zoom.restoreTooltip')
+              : $t('aiSwarm.zoom.expandPaneAria', { pane: $t('aiSwarm.zoom.switcher.audit') })}
+            on:click={onToggleZoom}
+          >
+            <Icon name={isZoomed ? 'minimize' : 'maximize'} size={11} />
+          </button>
+        {/if}
+      </div>
     </div>
 
     <div class="header-controls-row">
@@ -1413,6 +1432,51 @@
   .framework-chip:hover {
     background: color-mix(in srgb, var(--text-primary) 9%, transparent);
     color: var(--text-primary);
+  }
+
+  .header-top-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-shrink: 0;
+  }
+
+  .pane-zoom-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: color-mix(in srgb, var(--text-primary) 4.5%, transparent);
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .pane-zoom-btn:hover {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+    color: var(--accent);
+  }
+
+  .pane-zoom-btn.is-zoomed {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    color: var(--accent);
+  }
+
+  @media (min-width: 860px) {
+    .audit-archive-root.is-zoomed .dim-list {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      align-items: start;
+      gap: 8px;
+    }
   }
 
   .header-controls-row {

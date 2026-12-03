@@ -8,7 +8,7 @@
   import '../lib/locales/aiSwarm.js'
   import { t, locale, translate } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard } from '../lib/format.js'
+  import { copyToClipboard, formatTime } from '../lib/format.js'
   import {
     buildSwarmCallGraph,
     exportCallGraphHTML,
@@ -73,7 +73,27 @@
   let selectedNodeId = ''
   let selectedEdgeId = ''
   let inspectorOpen = false
+  let inspectorWide = false
+
+  // Expandable accordion, search, filter & pagination state
+  const PAGE_SIZE = 25
+  let filterQuery = ''
+  let kindFilter = 'all'
+  let evidenceVisibleLimit = PAGE_SIZE
+  let toolVisibleLimit = PAGE_SIZE
+  let sectionsOpen = {
+    endpoints: true,
+    evidence: true,
+    tools: true,
+    artifacts: true,
+    edges: false,
+    edgeSrc: true,
+    edgeDst: false,
+  }
+  let expandedEvidenceKeys = {}
   let expandedToolKeys = {}
+  let expandedThinkingKeys = {}
+  let expandedArtifactKeys = {}
 
   // Walkthrough playback state
   let walkthroughActive = false
@@ -97,6 +117,7 @@
     }
     if (!selectedNodeId && !selectedEdgeId && inspectorOpen) {
       inspectorOpen = false
+      inspectorWide = false
     }
   }
   $: reconcileSelection(nodeById, edgeById)
@@ -105,6 +126,141 @@
   $: selectedEdge = selectedEdgeId ? edgeById.get(selectedEdgeId) || null : null
   $: selectedEdgeSrc = selectedEdge ? nodeById.get(selectedEdge.from) || null : null
   $: selectedEdgeDst = selectedEdge ? nodeById.get(selectedEdge.to) || null : null
+
+  // Connected incoming & outgoing edges for selected node
+  $: incomingEdges = selectedNode ? graph.edges.filter((e) => e.to === selectedNode.id) : []
+  $: outgoingEdges = selectedNode ? graph.edges.filter((e) => e.from === selectedNode.id) : []
+  $: connectedEdgeCount = incomingEdges.length + outgoingEdges.length
+
+  // Smart Filter Bar eligibility & distinct kind chips
+  $: nodeEvidence = selectedNode?.evidence || []
+  $: nodeToolCalls = selectedNode?.toolCalls || []
+  $: nodeArtifacts = selectedNode?.artifacts || []
+  $: nodeEndpoints = selectedNode?.endpoints || []
+  $: totalFilterableItems = nodeEvidence.length + nodeToolCalls.length
+  $: showFilterBar = Boolean(selectedNode && totalFilterableItems >= 4)
+
+  $: distinctKindChips = (() => {
+    if (!selectedNode) return []
+    const counts = new Map()
+    for (const ev of nodeEvidence) {
+      const k = String(ev.kind || 'finding').toLowerCase()
+      counts.set(k, (counts.get(k) || 0) + 1)
+    }
+    const chips = [{ id: 'all', count: totalFilterableItems }]
+    for (const [k, count] of counts.entries()) {
+      chips.push({ id: k, count })
+    }
+    if (nodeToolCalls.length > 0) {
+      chips.push({ id: 'tool', count: nodeToolCalls.length })
+    }
+    return chips
+  })()
+
+  $: normalizedQuery = filterQuery.trim().toLowerCase()
+  $: hasActiveFilter = Boolean(normalizedQuery || kindFilter !== 'all')
+
+  $: filteredEvidence = (() => {
+    if (!selectedNode || kindFilter === 'tool') return []
+    return nodeEvidence.filter((ev) => {
+      const k = String(ev.kind || 'finding').toLowerCase()
+      if (kindFilter !== 'all' && k !== kindFilter) return false
+      if (!normalizedQuery) return true
+      const hay = [
+        ev.title,
+        ev.value,
+        ev.evidence,
+        ev.kind,
+        ev.role,
+        ev.model,
+        ev.update_reason,
+        ev.previous_value,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      return hay.includes(normalizedQuery)
+    })
+  })()
+
+  $: filteredToolCalls = (() => {
+    if (!selectedNode) return []
+    if (kindFilter !== 'all' && kindFilter !== 'tool') return []
+    return nodeToolCalls.filter((tc) => {
+      if (!normalizedQuery) return true
+      const hay = [
+        tc.tool,
+        tc.plan,
+        tc.thinking,
+        tc.args,
+        tc.output,
+        tc.error,
+        tc.role,
+        tc.status,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      return hay.includes(normalizedQuery)
+    })
+  })()
+
+  $: filteredArtifacts = (() => {
+    if (!selectedNode) return []
+    if (!normalizedQuery) return nodeArtifacts
+    return nodeArtifacts.filter((art) => {
+      const hay = [art.path, art.label, art.category, art.detail]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase()
+      return hay.includes(normalizedQuery)
+    })
+  })()
+
+  $: visibleEvidence = filteredEvidence.slice(0, evidenceVisibleLimit)
+  $: remainingEvidence = Math.max(0, filteredEvidence.length - visibleEvidence.length)
+  $: visibleToolCalls = filteredToolCalls.slice(0, toolVisibleLimit)
+  $: remainingToolCalls = Math.max(0, filteredToolCalls.length - visibleToolCalls.length)
+
+  $: edgeSrcEvidence = selectedEdgeSrc?.evidence || []
+  $: edgeDstEvidence = selectedEdgeDst?.evidence || []
+
+  function evItemKey(scopeId, ev, idx) {
+    return `${scopeId}:ev:${ev?.id || idx}:${idx}`
+  }
+
+  function tcItemKey(scopeId, tc, idx) {
+    return `${scopeId}:tc:${tc?.id || tc?.stepIndex || idx}:${idx}`
+  }
+
+  function artItemKey(scopeId, art, idx) {
+    return `${scopeId}:art:${art?.id || idx}:${idx}`
+  }
+
+  // Compute whether all currently visible expandable items & sections are expanded
+  $: allVisibleExpanded = (() => {
+    if (selectedEdge) {
+      const srcItems = edgeSrcEvidence.slice(0, 10)
+      const dstItems = edgeDstEvidence.slice(0, 10)
+      if (srcItems.length === 0 && dstItems.length === 0) return false
+      if (srcItems.length > 0 && !sectionsOpen.edgeSrc) return false
+      if (dstItems.length > 0 && !sectionsOpen.edgeDst) return false
+      const srcAll = srcItems.every((ev, idx) => Boolean(expandedEvidenceKeys[evItemKey(`edge-src-${selectedEdge.id}`, ev, idx)]))
+      const dstAll = dstItems.every((ev, idx) => Boolean(expandedEvidenceKeys[evItemKey(`edge-dst-${selectedEdge.id}`, ev, idx)]))
+      return srcAll && dstAll
+    }
+    if (!selectedNode) return false
+    const totalVisible = visibleEvidence.length + visibleToolCalls.length + filteredArtifacts.length
+    if (totalVisible === 0 && connectedEdgeCount === 0) return false
+    if (visibleEvidence.length > 0 && !sectionsOpen.evidence) return false
+    if (visibleToolCalls.length > 0 && !sectionsOpen.tools) return false
+    if (filteredArtifacts.length > 0 && !sectionsOpen.artifacts) return false
+    if (connectedEdgeCount > 0 && !sectionsOpen.edges) return false
+    const evOk = visibleEvidence.every((ev, idx) => Boolean(expandedEvidenceKeys[evItemKey(selectedNode.id, ev, idx)]))
+    const tcOk = visibleToolCalls.every((tc, idx) => Boolean(expandedToolKeys[tcItemKey(selectedNode.id, tc, idx)]))
+    const artOk = filteredArtifacts.every((art, idx) => Boolean(expandedArtifactKeys[artItemKey(selectedNode.id, art, idx)]))
+    return evOk && tcOk && artOk
+  })()
 
   $: walkthroughIds = graph.walkthrough || []
   $: activeWalkthroughNodeId =
@@ -157,7 +313,92 @@
   $: focusNodeId = hoveredNodeId || (walkthroughActive ? activeWalkthroughNodeId : '') || selectedNodeId
   $: causalHL = computeCausalSubgraph(graph.edges, focusNodeId)
 
-  // Styling helpers (100% valid CSS tokens from tokens.css)
+  // Styling helpers (100% valid CSS tokens from tokens.css & valid Icon.svelte names)
+  function categoryIcon(category) {
+    switch (category) {
+      case 'apk_target':
+        return 'box'
+      case 'static_symbol':
+        return 'file-code'
+      case 'static_crypto':
+        return 'lock'
+      case 'dynamic_traffic':
+        return 'activity'
+      case 'dynamic_hook':
+        return 'smartphone'
+      case 'algo_engine':
+        return 'cpu'
+      case 'verification_gate':
+        return 'shield-check'
+      case 'gateway_route':
+        return 'globe'
+      case 'deploy_bundle':
+        return 'layers'
+      default:
+        return 'layers'
+    }
+  }
+
+  function kindColor(kind) {
+    switch (String(kind || '').toLowerCase()) {
+      case 'symbol':
+        return 'var(--status-info)'
+      case 'endpoint':
+        return 'var(--accent)'
+      case 'crypto':
+        return 'var(--status-purple)'
+      case 'hook':
+        return 'var(--status-warning)'
+      case 'parity':
+      case 'gateway':
+      case 'deploy':
+        return 'var(--status-success)'
+      default:
+        return 'var(--accent)'
+    }
+  }
+
+  function kindBg(kind) {
+    switch (String(kind || '').toLowerCase()) {
+      case 'symbol':
+        return 'var(--status-info-bg)'
+      case 'endpoint':
+        return 'var(--accent-soft)'
+      case 'crypto':
+        return 'var(--status-purple-bg)'
+      case 'hook':
+        return 'var(--status-warning-bg)'
+      case 'parity':
+      case 'gateway':
+      case 'deploy':
+        return 'var(--status-success-bg)'
+      default:
+        return 'var(--accent-soft)'
+    }
+  }
+
+  function kindLabel(kind, trFn) {
+    const k = String(kind || 'finding').toLowerCase()
+    if (k === 'all') return trFn('callGraph.inspector.filterAll')
+    if (k === 'tool') return trFn('callGraph.inspector.filterTool')
+    const key = `callGraph.evidenceKinds.${k}`
+    const translated = trFn(key)
+    return translated === key ? k : translated
+  }
+
+  function artifactCatLabel(cat, trFn) {
+    const c = String(cat || 'artifact').toLowerCase()
+    const key = `callGraph.artifactCategories.${c}`
+    const translated = trFn(key)
+    return translated === key ? c : translated
+  }
+
+  function oneLinePreview(text, max = 96) {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim()
+    if (clean.length <= max) return clean
+    return `${clean.slice(0, Math.max(1, max - 1))}…`
+  }
+
   function toneColor(tone) {
     if (tone === 'info') return 'var(--status-info)'
     if (tone === 'warning') return 'var(--status-warning)'
@@ -345,16 +586,82 @@
     viewportEl?.releasePointerCapture?.(e.pointerId)
   }
 
-  // ==================== Selection & Inspector ====================
-  function selectNode(node) {
-    if (panMoved || !node) return
+  // ==================== Selection, Accordion & Inspector ====================
+  function initNodeAccordionState(node, expandAll = false) {
+    filterQuery = ''
+    kindFilter = 'all'
+    evidenceVisibleLimit = PAGE_SIZE
+    toolVisibleLimit = PAGE_SIZE
+    expandedThinkingKeys = {}
+
+    const evs = node?.evidence || []
+    const tcs = node?.toolCalls || []
+    const arts = node?.artifacts || []
+
+    sectionsOpen = {
+      endpoints: true,
+      evidence: true,
+      tools: true,
+      artifacts: true,
+      edges: expandAll,
+      edgeSrc: true,
+      edgeDst: false,
+    }
+
+    const nextEv = {}
+    const nextTc = {}
+    const nextArt = {}
+
+    if (expandAll) {
+      evs.slice(0, PAGE_SIZE).forEach((ev, idx) => {
+        nextEv[evItemKey(node.id, ev, idx)] = true
+      })
+      tcs.slice(0, PAGE_SIZE).forEach((tc, idx) => {
+        nextTc[tcItemKey(node.id, tc, idx)] = true
+      })
+      arts.forEach((art, idx) => {
+        nextArt[artItemKey(node.id, art, idx)] = true
+      })
+    } else {
+      // Auto-expand the first item so detail is visible immediately on click
+      if (evs.length > 0) {
+        nextEv[evItemKey(node.id, evs[0], 0)] = true
+      } else if (tcs.length > 0) {
+        nextTc[tcItemKey(node.id, tcs[0], 0)] = true
+      } else if (arts.length > 0) {
+        nextArt[artItemKey(node.id, arts[0], 0)] = true
+      }
+    }
+
+    expandedEvidenceKeys = nextEv
+    expandedToolKeys = nextTc
+    expandedArtifactKeys = nextArt
+  }
+
+  function selectNode(node, opts = {}) {
+    if (!opts.ignorePan && panMoved) return
+    if (!node) return
+    const changed = selectedNodeId !== node.id || Boolean(selectedEdgeId)
     selectedEdgeId = ''
     selectedNodeId = node.id
     inspectorOpen = true
+    if (opts.widen) {
+      inspectorWide = true
+    }
+    if (changed || opts.expandAll) {
+      initNodeAccordionState(node, Boolean(opts.expandAll))
+    }
+    if (opts.focusViewport) {
+      focusNodeInViewport(node)
+    }
     if (walkthroughActive) {
       const idx = walkthroughIds.indexOf(node.id)
       if (idx >= 0) walkthroughIndex = idx
     }
+  }
+
+  function openNodeExpanded(node) {
+    selectNode(node, { ignorePan: true, widen: true, expandAll: true })
   }
 
   function selectEdge(edge) {
@@ -362,10 +669,22 @@
     selectedNodeId = ''
     selectedEdgeId = edge.id
     inspectorOpen = true
+    sectionsOpen = {
+      ...sectionsOpen,
+      edgeSrc: true,
+      edgeDst: false,
+    }
+    const srcNode = nodeById.get(edge.from)
+    const nextEv = {}
+    if (srcNode?.evidence?.length) {
+      nextEv[evItemKey(`edge-src-${edge.id}`, srcNode.evidence[0], 0)] = true
+    }
+    expandedEvidenceKeys = nextEv
   }
 
   function closeInspector() {
     inspectorOpen = false
+    inspectorWide = false
     selectedNodeId = ''
     selectedEdgeId = ''
   }
@@ -376,11 +695,89 @@
       selectedNodeId = ''
       selectedEdgeId = ''
       inspectorOpen = false
+      inspectorWide = false
     }
   }
 
-  function toggleToolOutput(key) {
+  function toggleSection(sectionKey) {
+    sectionsOpen = { ...sectionsOpen, [sectionKey]: !sectionsOpen[sectionKey] }
+  }
+
+  function toggleEvidenceItem(key) {
+    expandedEvidenceKeys = { ...expandedEvidenceKeys, [key]: !expandedEvidenceKeys[key] }
+  }
+
+  function toggleToolItem(key) {
     expandedToolKeys = { ...expandedToolKeys, [key]: !expandedToolKeys[key] }
+  }
+
+  function toggleThinkingItem(key) {
+    expandedThinkingKeys = { ...expandedThinkingKeys, [key]: !expandedThinkingKeys[key] }
+  }
+
+  function toggleArtifactItem(key) {
+    expandedArtifactKeys = { ...expandedArtifactKeys, [key]: !expandedArtifactKeys[key] }
+  }
+
+  function toggleExpandAllVisible() {
+    const expand = !allVisibleExpanded
+    if (selectedEdge) {
+      sectionsOpen = { ...sectionsOpen, edgeSrc: expand, edgeDst: expand }
+      const nextEv = { ...expandedEvidenceKeys }
+      edgeSrcEvidence.slice(0, 10).forEach((ev, idx) => {
+        nextEv[evItemKey(`edge-src-${selectedEdge.id}`, ev, idx)] = expand
+      })
+      edgeDstEvidence.slice(0, 10).forEach((ev, idx) => {
+        nextEv[evItemKey(`edge-dst-${selectedEdge.id}`, ev, idx)] = expand
+      })
+      expandedEvidenceKeys = nextEv
+      return
+    }
+    if (!selectedNode) return
+    sectionsOpen = {
+      ...sectionsOpen,
+      endpoints: expand,
+      evidence: expand,
+      tools: expand,
+      artifacts: expand,
+      edges: expand,
+    }
+    const nextEv = { ...expandedEvidenceKeys }
+    visibleEvidence.forEach((ev, idx) => {
+      nextEv[evItemKey(selectedNode.id, ev, idx)] = expand
+    })
+    const nextTc = { ...expandedToolKeys }
+    visibleToolCalls.forEach((tc, idx) => {
+      nextTc[tcItemKey(selectedNode.id, tc, idx)] = expand
+    })
+    const nextArt = { ...expandedArtifactKeys }
+    filteredArtifacts.forEach((art, idx) => {
+      nextArt[artItemKey(selectedNode.id, art, idx)] = expand
+    })
+    expandedEvidenceKeys = nextEv
+    expandedToolKeys = nextTc
+    expandedArtifactKeys = nextArt
+    if (!expand) {
+      expandedThinkingKeys = {}
+    }
+  }
+
+  function resetNodeFilter() {
+    filterQuery = ''
+    kindFilter = 'all'
+    evidenceVisibleLimit = PAGE_SIZE
+    toolVisibleLimit = PAGE_SIZE
+  }
+
+  function selectKindChip(chipId) {
+    kindFilter = chipId
+    evidenceVisibleLimit = PAGE_SIZE
+    toolVisibleLimit = PAGE_SIZE
+    if (chipId === 'tool') {
+      sectionsOpen = { ...sectionsOpen, tools: true }
+    } else {
+      sectionsOpen = { ...sectionsOpen, evidence: true }
+    }
   }
 
   // ==================== Walkthrough Playback ====================
@@ -400,6 +797,9 @@
     selectedEdgeId = ''
     selectedNodeId = id
     inspectorOpen = true
+    if (node) {
+      initNodeAccordionState(node, false)
+    }
     if (shouldPan && node) {
       focusNodeInViewport(node)
     }
@@ -932,6 +1332,7 @@
                 on:mouseenter={() => (hoveredNodeId = node.id)}
                 on:mouseleave={() => { if (hoveredNodeId === node.id) hoveredNodeId = '' }}
                 on:click|stopPropagation={() => selectNode(node)}
+                on:dblclick|stopPropagation={() => openNodeExpanded(node)}
                 on:keydown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
@@ -1175,12 +1576,19 @@
         {/if}
       </div>
 
-      <!-- Slide-In Right Evidence Inspector Panel -->
+      <!-- Slide-In Right Evidence Inspector Panel (Standard Drawer or Wide Reading Overlay) -->
       {#if inspectorOpen && (selectedNode || selectedEdge)}
-        <aside class="cg-inspector" aria-label={$t(selectedEdge ? 'callGraph.inspector.edgeTitle' : 'callGraph.inspector.nodeTitle')}>
+        <aside
+          class="cg-inspector"
+          class:is-wide={inspectorWide}
+          aria-label={$t(selectedEdge ? 'callGraph.inspector.edgeTitle' : 'callGraph.inspector.nodeTitle')}
+        >
           <div class="ins-header">
             <div class="ins-header-meta">
               <div class="ins-badges">
+                <span class="ins-cat-icon" style="color: {statusColor((selectedEdge || selectedNode).status)};">
+                  <Icon name={selectedEdge ? 'git-branch' : categoryIcon(selectedNode.category)} size={13} />
+                </span>
                 <span class="ins-phase mono">
                   {$t('callGraph.inspector.phaseBadge', { phase: selectedEdge ? selectedEdge.phase : selectedNode.phase })}
                 </span>
@@ -1203,16 +1611,125 @@
               {/if}
             </div>
 
-            <button
-              type="button"
-              class="ins-close-btn"
-              title={$t('callGraph.inspector.closeAria')}
-              aria-label={$t('callGraph.inspector.closeAria')}
-              on:click={closeInspector}
-            >
-              <Icon name="x" size={14} />
-            </button>
+            <div class="ins-header-actions">
+              <button
+                type="button"
+                class="ins-ctrl-btn"
+                class:active={inspectorWide}
+                title={inspectorWide ? $t('callGraph.inspector.narrowTooltip') : $t('callGraph.inspector.widenTooltip')}
+                aria-label={inspectorWide ? $t('callGraph.inspector.narrowInspector') : $t('callGraph.inspector.widenInspector')}
+                on:click={() => (inspectorWide = !inspectorWide)}
+              >
+                <Icon name={inspectorWide ? 'minimize' : 'maximize'} size={12} />
+                <span>{inspectorWide ? $t('callGraph.inspector.narrowInspector') : $t('callGraph.inspector.widenInspector')}</span>
+              </button>
+
+              <button
+                type="button"
+                class="ins-close-btn"
+                title={$t('callGraph.inspector.closeAria')}
+                aria-label={$t('callGraph.inspector.closeAria')}
+                on:click={closeInspector}
+              >
+                <Icon name="x" size={14} />
+              </button>
+            </div>
           </div>
+
+          <!-- Compact Inspector Action Bar: Item Counts + 1-Click Expand All / Collapse All -->
+          {#if (selectedNode && (nodeEvidence.length > 0 || nodeToolCalls.length > 0 || nodeArtifacts.length > 0 || connectedEdgeCount > 0)) || (selectedEdge && (edgeSrcEvidence.length > 0 || edgeDstEvidence.length > 0))}
+            <div class="ins-action-bar">
+              <div class="ins-count-strip mono tabular-nums">
+                {#if selectedNode}
+                  {#if hasActiveFilter}
+                    <span>
+                      {$t('callGraph.inspector.filterCount', {
+                        matched: filteredEvidence.length + filteredToolCalls.length,
+                        total: totalFilterableItems,
+                      })}
+                    </span>
+                  {:else}
+                    {#if nodeEvidence.length > 0}
+                      <span>{$t('callGraph.nodeMeta.evidenceCount', { count: nodeEvidence.length })}</span>
+                    {/if}
+                    {#if nodeToolCalls.length > 0}
+                      <span>{$t('callGraph.nodeMeta.toolCount', { count: nodeToolCalls.length })}</span>
+                    {/if}
+                    {#if nodeArtifacts.length > 0}
+                      <span>{$t('callGraph.nodeMeta.artifactCount', { count: nodeArtifacts.length })}</span>
+                    {/if}
+                  {/if}
+                {:else if selectedEdge}
+                  <span>
+                    {$t('callGraph.nodeMeta.evidenceCount', { count: edgeSrcEvidence.length + edgeDstEvidence.length })}
+                  </span>
+                {/if}
+              </div>
+
+              <button
+                type="button"
+                class="ins-expand-all-btn"
+                on:click={toggleExpandAllVisible}
+              >
+                <Icon name={allVisibleExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+                <span>{allVisibleExpanded ? $t('callGraph.inspector.collapseAll') : $t('callGraph.inspector.expandAll')}</span>
+              </button>
+            </div>
+          {/if}
+
+          <!-- Smart Filter Bar (shown when selected node has >= 4 total items across evidence + tool calls) -->
+          {#if showFilterBar}
+            <div class="ins-filter-bar">
+              <div class="ins-search-wrap">
+                <span class="ins-search-icon" aria-hidden="true">
+                  <Icon name="search" size={12} />
+                </span>
+                <input
+                  type="search"
+                  class="ins-search-input"
+                  placeholder={$t('callGraph.inspector.searchPlaceholder')}
+                  bind:value={filterQuery}
+                  on:input={() => {
+                    evidenceVisibleLimit = PAGE_SIZE
+                    toolVisibleLimit = PAGE_SIZE
+                  }}
+                />
+                {#if filterQuery}
+                  <button
+                    type="button"
+                    class="ins-search-clear"
+                    title={$t('callGraph.inspector.clearSearch')}
+                    aria-label={$t('callGraph.inspector.clearSearch')}
+                    on:click={() => {
+                      filterQuery = ''
+                      evidenceVisibleLimit = PAGE_SIZE
+                      toolVisibleLimit = PAGE_SIZE
+                    }}
+                  >
+                    <Icon name="x" size={11} />
+                  </button>
+                {/if}
+              </div>
+
+              {#if distinctKindChips.length > 2}
+                <div class="ins-kind-chips" role="tablist" aria-label={$t('callGraph.inspector.evidenceAccordion')}>
+                  {#each distinctKindChips as chip (chip.id)}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={kindFilter === chip.id}
+                      class="kind-chip"
+                      class:active={kindFilter === chip.id}
+                      on:click={() => selectKindChip(chip.id)}
+                    >
+                      <span>{kindLabel(chip.id, $t)}</span>
+                      <span class="kind-chip-cnt mono tabular-nums">{chip.count}</span>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
 
           <div class="ins-scroll">
             {#if selectedEdge}
@@ -1226,7 +1743,7 @@
                   <button
                     type="button"
                     class="handoff-node-btn"
-                    on:click={() => selectedEdgeSrc && selectNode(selectedEdgeSrc)}
+                    on:click={() => selectedEdgeSrc && selectNode(selectedEdgeSrc, { ignorePan: true, focusViewport: true })}
                   >
                     <span class="handoff-dir">{$t('callGraph.inspector.upstreamLabel')}</span>
                     <span class="handoff-name">{selectedEdgeSrc?.title || selectedEdge.from}</span>
@@ -1237,7 +1754,7 @@
                   <button
                     type="button"
                     class="handoff-node-btn"
-                    on:click={() => selectedEdgeDst && selectNode(selectedEdgeDst)}
+                    on:click={() => selectedEdgeDst && selectNode(selectedEdgeDst, { ignorePan: true, focusViewport: true })}
                   >
                     <span class="handoff-dir">{$t('callGraph.inspector.downstreamLabel')}</span>
                     <span class="handoff-name">{selectedEdgeDst?.title || selectedEdge.to}</span>
@@ -1263,9 +1780,177 @@
                   <p class="ins-summary">{selectedEdge.detail}</p>
                 </div>
               {/if}
+
+              <!-- Expandable Source Node Linked Evidence -->
+              {#if selectedEdgeSrc}
+                <div class="sec-accordion">
+                  <div class="sec-acc-head-bar">
+                    <button
+                      type="button"
+                      class="sec-acc-trigger"
+                      aria-expanded={sectionsOpen.edgeSrc}
+                      on:click={() => toggleSection('edgeSrc')}
+                    >
+                      <Icon name={sectionsOpen.edgeSrc ? 'chevron-down' : 'chevron-right'} size={12} />
+                      <Icon name="layers" size={12} />
+                      <span class="sec-acc-title truncate">
+                        {$t('callGraph.inspector.edgeSourceEvidence', { count: edgeSrcEvidence.length })}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-action-btn"
+                      on:click={() => selectNode(selectedEdgeSrc, { ignorePan: true, focusViewport: true })}
+                    >
+                      <span>{$t('callGraph.inspector.jumpToNode')}</span>
+                      <Icon name="arrow-right" size={11} />
+                    </button>
+                  </div>
+                  {#if sectionsOpen.edgeSrc}
+                    <div class="sec-acc-body">
+                      {#if edgeSrcEvidence.length === 0}
+                        <p class="ins-muted-note">{$t('callGraph.inspector.edgeNoLinkedEvidence')}</p>
+                      {:else}
+                        <div class="evidence-list">
+                          {#each edgeSrcEvidence.slice(0, 10) as ev, idx (`es-${ev.id}-${idx}`)}
+                            {@const key = evItemKey(`edge-src-${selectedEdge.id}`, ev, idx)}
+                            {@const isOpen = Boolean(expandedEvidenceKeys[key])}
+                            <div class="acc-card" class:is-open={isOpen}>
+                              <div class="acc-head-bar">
+                                <button
+                                  type="button"
+                                  class="acc-trigger"
+                                  aria-expanded={isOpen}
+                                  on:click={() => toggleEvidenceItem(key)}
+                                >
+                                  <span class="acc-chevron">
+                                    <Icon name={isOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+                                  </span>
+                                  <span class="acc-head-content">
+                                    <span class="acc-head-top">
+                                      <span class="ev-kind mono" style="color: {kindColor(ev.kind)}; background: {kindBg(ev.kind)};">
+                                        {kindLabel(ev.kind, $t)}
+                                      </span>
+                                      <span class="ev-title">{ev.title}</span>
+                                    </span>
+                                    {#if !isOpen}
+                                      <span class="acc-preview mono">{oneLinePreview(ev.value, 84)}</span>
+                                    {/if}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  class="row-copy-btn"
+                                  title={$t('callGraph.inspector.copyBtn')}
+                                  aria-label={$t('callGraph.inspector.copyBtn')}
+                                  on:click={() => copyToClipboard(ev.value, $t('callGraph.toast.copied'))}
+                                >
+                                  <Icon name="copy" size={11} />
+                                </button>
+                              </div>
+                              {#if isOpen}
+                                <div class="acc-body">
+                                  <pre class="ins-code mono">{ev.value}</pre>
+                                  {#if ev.evidence}
+                                    <div class="ev-note">{ev.evidence}</div>
+                                  {/if}
+                                </div>
+                              {/if}
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+
+              <!-- Expandable Target Node Linked Evidence -->
+              {#if selectedEdgeDst}
+                <div class="sec-accordion">
+                  <div class="sec-acc-head-bar">
+                    <button
+                      type="button"
+                      class="sec-acc-trigger"
+                      aria-expanded={sectionsOpen.edgeDst}
+                      on:click={() => toggleSection('edgeDst')}
+                    >
+                      <Icon name={sectionsOpen.edgeDst ? 'chevron-down' : 'chevron-right'} size={12} />
+                      <Icon name="layers" size={12} />
+                      <span class="sec-acc-title truncate">
+                        {$t('callGraph.inspector.edgeTargetEvidence', { count: edgeDstEvidence.length })}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      class="mini-action-btn"
+                      on:click={() => selectNode(selectedEdgeDst, { ignorePan: true, focusViewport: true })}
+                    >
+                      <span>{$t('callGraph.inspector.jumpToNode')}</span>
+                      <Icon name="arrow-right" size={11} />
+                    </button>
+                  </div>
+                  {#if sectionsOpen.edgeDst}
+                    <div class="sec-acc-body">
+                      {#if edgeDstEvidence.length === 0}
+                        <p class="ins-muted-note">{$t('callGraph.inspector.edgeNoLinkedEvidence')}</p>
+                      {:else}
+                        <div class="evidence-list">
+                          {#each edgeDstEvidence.slice(0, 10) as ev, idx (`ed-${ev.id}-${idx}`)}
+                            {@const key = evItemKey(`edge-dst-${selectedEdge.id}`, ev, idx)}
+                            {@const isOpen = Boolean(expandedEvidenceKeys[key])}
+                            <div class="acc-card" class:is-open={isOpen}>
+                              <div class="acc-head-bar">
+                                <button
+                                  type="button"
+                                  class="acc-trigger"
+                                  aria-expanded={isOpen}
+                                  on:click={() => toggleEvidenceItem(key)}
+                                >
+                                  <span class="acc-chevron">
+                                    <Icon name={isOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+                                  </span>
+                                  <span class="acc-head-content">
+                                    <span class="acc-head-top">
+                                      <span class="ev-kind mono" style="color: {kindColor(ev.kind)}; background: {kindBg(ev.kind)};">
+                                        {kindLabel(ev.kind, $t)}
+                                      </span>
+                                      <span class="ev-title">{ev.title}</span>
+                                    </span>
+                                    {#if !isOpen}
+                                      <span class="acc-preview mono">{oneLinePreview(ev.value, 84)}</span>
+                                    {/if}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  class="row-copy-btn"
+                                  title={$t('callGraph.inspector.copyBtn')}
+                                  aria-label={$t('callGraph.inspector.copyBtn')}
+                                  on:click={() => copyToClipboard(ev.value, $t('callGraph.toast.copied'))}
+                                >
+                                  <Icon name="copy" size={11} />
+                                </button>
+                              </div>
+                              {#if isOpen}
+                                <div class="acc-body">
+                                  <pre class="ins-code mono">{ev.value}</pre>
+                                  {#if ev.evidence}
+                                    <div class="ev-note">{ev.evidence}</div>
+                                  {/if}
+                                </div>
+                              {/if}
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
             {:else if selectedNode}
               <!-- Node Telemetry Strip -->
-              <div class="ins-metrics-grid">
+              <div class="ins-metrics-grid" class:wide-grid={inspectorWide}>
                 <div class="metric-box">
                   <span class="metric-label">{$t('callGraph.inspector.roleLabel')}</span>
                   <span class="metric-val mono truncate">{selectedNode.role}</span>
@@ -1329,133 +2014,562 @@
                 </div>
               {/if}
 
-              <!-- Verified Endpoints -->
-              {#if selectedNode.endpoints.length > 0}
-                <div class="ins-section">
-                  <div class="ins-sec-label">
-                    <Icon name="globe" size={12} />
-                    <span>{$t('callGraph.inspector.endpointsSection', { count: selectedNode.endpoints.length })}</span>
+              <!-- Collapsible Verified Endpoints -->
+              {#if nodeEndpoints.length > 0 && !normalizedQuery}
+                <div class="sec-accordion">
+                  <div class="sec-acc-head-bar">
+                    <button
+                      type="button"
+                      class="sec-acc-trigger"
+                      aria-expanded={sectionsOpen.endpoints}
+                      on:click={() => toggleSection('endpoints')}
+                    >
+                      <Icon name={sectionsOpen.endpoints ? 'chevron-down' : 'chevron-right'} size={12} />
+                      <Icon name="globe" size={12} />
+                      <span class="sec-acc-title">{$t('callGraph.inspector.endpointsSection', { count: nodeEndpoints.length })}</span>
+                    </button>
                   </div>
-                  <div class="copy-list">
-                    {#each selectedNode.endpoints as ep, idx (`ep-${idx}`)}
-                      <div class="copy-row">
-                        <code class="mono truncate" title={ep}>{ep}</code>
-                        <button
-                          type="button"
-                          class="row-copy-btn"
-                          title={$t('callGraph.inspector.copyBtn')}
-                          aria-label={$t('callGraph.inspector.copyBtn')}
-                          on:click={() => copyToClipboard(ep, $t('callGraph.toast.copied'))}
-                        >
-                          <Icon name="copy" size={11} />
-                        </button>
-                      </div>
-                    {/each}
-                  </div>
-                </div>
-              {/if}
-
-              <!-- Artifacts & Script Paths -->
-              {#if selectedNode.artifacts.length > 0}
-                <div class="ins-section">
-                  <div class="ins-sec-label">
-                    <Icon name="box" size={12} />
-                    <span>{$t('callGraph.inspector.artifactsSection', { count: selectedNode.artifacts.length })}</span>
-                  </div>
-                  <div class="copy-list">
-                    {#each selectedNode.artifacts as art, idx (`art-${idx}`)}
-                      <div class="copy-row artifact-row">
-                        <Icon name="file-code" size={12} />
-                        <code class="mono truncate" title={art}>{art}</code>
-                        <button
-                          type="button"
-                          class="row-copy-btn"
-                          title={$t('callGraph.inspector.copyPath')}
-                          aria-label={$t('callGraph.inspector.copyPath')}
-                          on:click={() => copyToClipboard(art, $t('callGraph.toast.copied'))}
-                        >
-                          <Icon name="copy" size={11} />
-                        </button>
-                      </div>
-                    {/each}
-                  </div>
-                </div>
-              {/if}
-
-              <!-- Structured Evidence Items -->
-              <div class="ins-section">
-                <div class="ins-sec-label">
-                  <Icon name="layers" size={12} />
-                  <span>{$t('callGraph.inspector.evidenceSection', { count: selectedNode.evidence.length })}</span>
-                </div>
-                {#if selectedNode.evidence.length === 0}
-                  <p class="ins-muted-note">{$t('callGraph.inspector.noEvidence')}</p>
-                {:else}
-                  <div class="evidence-list">
-                    {#each selectedNode.evidence as ev, idx (`${ev.id}-${idx}`)}
-                      <div class="ev-card">
-                        <div class="ev-card-head">
-                          <span class="ev-kind mono">{ev.kind}</span>
-                          <span class="ev-title truncate">{ev.title}</span>
-                          <button
-                            type="button"
-                            class="row-copy-btn"
-                            title={$t('callGraph.inspector.copyBtn')}
-                            aria-label={$t('callGraph.inspector.copyBtn')}
-                            on:click={() => copyToClipboard(ev.value, $t('callGraph.toast.copied'))}
-                          >
-                            <Icon name="copy" size={11} />
-                          </button>
-                        </div>
-                        <code class="ev-value mono">{ev.value}</code>
-                        {#if ev.evidence}
-                          <div class="ev-note">{ev.evidence}</div>
-                        {/if}
-                      </div>
-                    {/each}
-                  </div>
-                {/if}
-              </div>
-
-              <!-- Tool Invocations & Outputs -->
-              {#if selectedNode.toolCalls.length > 0}
-                <div class="ins-section">
-                  <div class="ins-sec-label">
-                    <Icon name="terminal" size={12} />
-                    <span>{$t('callGraph.inspector.toolCallsSection', { count: selectedNode.toolCalls.length })}</span>
-                  </div>
-                  <div class="tool-list">
-                    {#each selectedNode.toolCalls as tc, idx (`${tc.tool}-${tc.index}-${idx}`)}
-                      {@const tcKey = `${selectedNode.id}-${idx}`}
-                      {@const isExp = Boolean(expandedToolKeys[tcKey])}
-                      <div class="tool-card">
-                        <div class="tool-head">
-                          <span class="tool-name mono">{tc.tool || 'step'}</span>
-                          <span class="tool-status" class:ok={tc.ok} class:err={!tc.ok}>
-                            {tc.ok ? $t('callGraph.inspector.toolOk') : $t('callGraph.inspector.toolErr')}
-                          </span>
-                          {#if tc.durationMs > 0}
-                            <span class="tool-dur mono tabular-nums">{formatDurationMs(tc.durationMs)}</span>
-                          {/if}
-                          {#if tc.outputPreview || tc.error}
+                  {#if sectionsOpen.endpoints}
+                    <div class="sec-acc-body">
+                      <div class="copy-list">
+                        {#each nodeEndpoints as ep, idx (`ep-${idx}`)}
+                          <div class="copy-row">
+                            <code class="mono truncate" title={ep}>{ep}</code>
                             <button
                               type="button"
-                              class="mini-action-btn"
-                              on:click={() => toggleToolOutput(tcKey)}
+                              class="row-copy-btn"
+                              title={$t('callGraph.inspector.copyBtn')}
+                              aria-label={$t('callGraph.inspector.copyBtn')}
+                              on:click={() => copyToClipboard(ep, $t('callGraph.toast.copied'))}
                             >
-                              {isExp ? $t('callGraph.inspector.collapseOutput') : $t('callGraph.inspector.expandOutput')}
+                              <Icon name="copy" size={11} />
                             </button>
-                          {/if}
-                        </div>
-                        {#if tc.plan}
-                          <div class="tool-plan">{tc.plan}</div>
-                        {/if}
-                        {#if isExp && (tc.error || tc.outputPreview)}
-                          <pre class="ins-code mono tool-pre">{tc.error || tc.outputPreview}</pre>
-                        {/if}
+                          </div>
+                        {/each}
                       </div>
-                    {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+
+              <!-- 1. Collapsible Section Accordion: Evidence Details (N) -->
+              {#if kindFilter !== 'tool'}
+                <div class="sec-accordion">
+                  <div class="sec-acc-head-bar">
+                    <button
+                      type="button"
+                      class="sec-acc-trigger"
+                      aria-expanded={sectionsOpen.evidence}
+                      on:click={() => toggleSection('evidence')}
+                    >
+                      <Icon name={sectionsOpen.evidence ? 'chevron-down' : 'chevron-right'} size={12} />
+                      <Icon name="layers" size={12} />
+                      <span class="sec-acc-title">{$t('callGraph.inspector.evidenceAccordion')}</span>
+                      <span class="sec-count-badge mono tabular-nums">
+                        {hasActiveFilter ? `${filteredEvidence.length}/${nodeEvidence.length}` : nodeEvidence.length}
+                      </span>
+                    </button>
                   </div>
+
+                  {#if sectionsOpen.evidence}
+                    <div class="sec-acc-body">
+                      {#if nodeEvidence.length === 0}
+                        <p class="ins-muted-note">{$t('callGraph.inspector.noEvidence')}</p>
+                      {:else if filteredEvidence.length === 0}
+                        <div class="ins-empty-filter">
+                          <p class="ins-muted-note">{$t('callGraph.inspector.noFilterMatches')}</p>
+                          <button type="button" class="mini-action-btn" on:click={resetNodeFilter}>
+                            {$t('callGraph.inspector.resetFilter')}
+                          </button>
+                        </div>
+                      {:else}
+                        <div class="evidence-list">
+                          {#each visibleEvidence as ev, idx (`${ev.id}-${idx}`)}
+                            {@const evKey = evItemKey(selectedNode.id, ev, idx)}
+                            {@const isEvOpen = Boolean(expandedEvidenceKeys[evKey])}
+                            <div class="acc-card" class:is-open={isEvOpen}>
+                              <div class="acc-head-bar">
+                                <button
+                                  type="button"
+                                  class="acc-trigger"
+                                  aria-expanded={isEvOpen}
+                                  on:click={() => toggleEvidenceItem(evKey)}
+                                >
+                                  <span class="acc-chevron">
+                                    <Icon name={isEvOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+                                  </span>
+                                  <span class="acc-head-content">
+                                    <span class="acc-head-top">
+                                      <span
+                                        class="ev-kind mono"
+                                        style="color: {kindColor(ev.kind)}; background: {kindBg(ev.kind)};"
+                                      >
+                                        {kindLabel(ev.kind, $t)}
+                                      </span>
+                                      <span class="ev-title">{ev.title}</span>
+                                      {#if ev.revision > 0}
+                                        <span class="ev-rev-pill mono">
+                                          {$t('callGraph.inspector.revisionLabel', { rev: ev.revision })}
+                                        </span>
+                                      {/if}
+                                    </span>
+                                    {#if !isEvOpen}
+                                      <span class="acc-preview mono">{oneLinePreview(ev.value, inspectorWide ? 140 : 78)}</span>
+                                    {/if}
+                                  </span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  class="row-copy-btn"
+                                  title={$t('callGraph.inspector.copyBtn')}
+                                  aria-label={$t('callGraph.inspector.copyBtn')}
+                                  on:click={() => copyToClipboard(ev.value, $t('callGraph.toast.copied'))}
+                                >
+                                  <Icon name="copy" size={11} />
+                                </button>
+                              </div>
+
+                              {#if isEvOpen}
+                                <div class="acc-body">
+                                  <div class="acc-sub-block">
+                                    <div class="acc-sub-head">
+                                      <span>{$t('callGraph.inspector.valueLabel')}</span>
+                                      <button
+                                        type="button"
+                                        class="mini-action-btn"
+                                        on:click={() => copyToClipboard(ev.value, $t('callGraph.toast.copied'))}
+                                      >
+                                        <Icon name="copy" size={10} />
+                                        <span>{$t('callGraph.inspector.copyBtn')}</span>
+                                      </button>
+                                    </div>
+                                    <pre class="ins-code mono acc-code">{ev.value}</pre>
+                                  </div>
+
+                                  {#if ev.evidence}
+                                    <div class="acc-sub-block">
+                                      <div class="acc-sub-head">
+                                        <span>{$t('callGraph.inspector.provenance')}</span>
+                                      </div>
+                                      <p class="ev-provenance">{ev.evidence}</p>
+                                    </div>
+                                  {/if}
+
+                                  {#if ev.phase > 0 || ev.role || ev.model || ev.timestamp}
+                                    <div class="acc-meta-strip mono">
+                                      {#if ev.phase > 0}
+                                        <span>{$t('callGraph.inspector.phaseBadge', { phase: ev.phase })}</span>
+                                      {/if}
+                                      {#if ev.role}
+                                        <span>{ev.role}</span>
+                                      {/if}
+                                      {#if ev.model}
+                                        <span>{ev.model}</span>
+                                      {/if}
+                                      {#if ev.timestamp}
+                                        <span class="tabular-nums">{formatTime(ev.timestamp)}</span>
+                                      {/if}
+                                    </div>
+                                  {/if}
+
+                                  {#if ev.revision > 0 || ev.update_reason || ev.previous_value}
+                                    <div class="ev-revision-box">
+                                      <div class="ev-rev-head">
+                                        <Icon name="alert-triangle" size={11} />
+                                        <span>
+                                          {ev.revision > 0
+                                            ? $t('callGraph.inspector.revisionLabel', { rev: ev.revision })
+                                            : $t('callGraph.inspector.revisionReason')}
+                                        </span>
+                                      </div>
+                                      {#if ev.update_reason}
+                                        <p class="ev-rev-reason">{ev.update_reason}</p>
+                                      {/if}
+                                      {#if ev.previous_value}
+                                        <div class="acc-sub-block">
+                                          <div class="acc-sub-head">
+                                            <span>{$t('callGraph.inspector.previousValue')}</span>
+                                          </div>
+                                          <pre class="ins-code mono ev-prev-code">{ev.previous_value}</pre>
+                                        </div>
+                                      {/if}
+                                    </div>
+                                  {/if}
+                                </div>
+                              {/if}
+                            </div>
+                          {/each}
+                        </div>
+
+                        {#if remainingEvidence > 0}
+                          <div class="load-more-row">
+                            <button
+                              type="button"
+                              class="load-more-btn"
+                              on:click={() => (evidenceVisibleLimit += PAGE_SIZE)}
+                            >
+                              <Icon name="chevron-down" size={12} />
+                              <span>{$t('callGraph.inspector.loadMore', { remaining: remainingEvidence })}</span>
+                            </button>
+                            <button
+                              type="button"
+                              class="load-all-btn"
+                              on:click={() => (evidenceVisibleLimit = filteredEvidence.length)}
+                            >
+                              {$t('callGraph.inspector.showAllRemaining')}
+                            </button>
+                          </div>
+                        {/if}
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+
+              <!-- 2. Collapsible Section Accordion: Tool Call Records (M) -->
+              {#if nodeToolCalls.length > 0 && (kindFilter === 'all' || kindFilter === 'tool')}
+                <div class="sec-accordion">
+                  <div class="sec-acc-head-bar">
+                    <button
+                      type="button"
+                      class="sec-acc-trigger"
+                      aria-expanded={sectionsOpen.tools}
+                      on:click={() => toggleSection('tools')}
+                    >
+                      <Icon name={sectionsOpen.tools ? 'chevron-down' : 'chevron-right'} size={12} />
+                      <Icon name="terminal" size={12} />
+                      <span class="sec-acc-title">{$t('callGraph.inspector.toolsAccordion')}</span>
+                      <span class="sec-count-badge mono tabular-nums">
+                        {normalizedQuery ? `${filteredToolCalls.length}/${nodeToolCalls.length}` : nodeToolCalls.length}
+                      </span>
+                    </button>
+                  </div>
+
+                  {#if sectionsOpen.tools}
+                    <div class="sec-acc-body">
+                      {#if filteredToolCalls.length === 0}
+                        <div class="ins-empty-filter">
+                          <p class="ins-muted-note">{$t('callGraph.inspector.noFilterMatches')}</p>
+                          <button type="button" class="mini-action-btn" on:click={resetNodeFilter}>
+                            {$t('callGraph.inspector.resetFilter')}
+                          </button>
+                        </div>
+                      {:else}
+                        <div class="tool-list">
+                          {#each visibleToolCalls as tc, idx (`${tc.id}-${idx}`)}
+                            {@const tcKey = tcItemKey(selectedNode.id, tc, idx)}
+                            {@const isTcOpen = Boolean(expandedToolKeys[tcKey])}
+                            {@const isThinkOpen = Boolean(expandedThinkingKeys[tcKey])}
+                            <div class="acc-card" class:is-open={isTcOpen}>
+                              <div class="acc-head-bar">
+                                <button
+                                  type="button"
+                                  class="acc-trigger"
+                                  aria-expanded={isTcOpen}
+                                  on:click={() => toggleToolItem(tcKey)}
+                                >
+                                  <span class="acc-chevron">
+                                    <Icon name={isTcOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+                                  </span>
+                                  <span class="acc-head-content">
+                                    <span class="acc-head-top">
+                                      <span class="tool-step-pill mono tabular-nums">
+                                        {$t('callGraph.inspector.toolStepBadge', { step: tc.stepIndex || tc.index || idx + 1 })}
+                                      </span>
+                                      <span class="tool-name mono">{tc.tool || 'step'}</span>
+                                      <span class="tool-status" class:ok={tc.ok} class:err={!tc.ok}>
+                                        <span class="tool-status-dot"></span>
+                                        <span>{tc.ok ? $t('callGraph.inspector.toolOk') : $t('callGraph.inspector.toolErr')}</span>
+                                      </span>
+                                      {#if tc.durationMs > 0}
+                                        <span class="tool-dur mono tabular-nums">{formatDurationMs(tc.durationMs)}</span>
+                                      {/if}
+                                    </span>
+                                    {#if !isTcOpen && tc.plan}
+                                      <span class="acc-preview">{oneLinePreview(tc.plan, inspectorWide ? 140 : 78)}</span>
+                                    {/if}
+                                  </span>
+                                </button>
+                              </div>
+
+                              {#if isTcOpen}
+                                <div class="acc-body">
+                                  {#if tc.plan}
+                                    <div class="acc-sub-block">
+                                      <div class="acc-sub-head">
+                                        <span>{$t('callGraph.inspector.toolPlan')}</span>
+                                      </div>
+                                      <div class="tool-plan">{tc.plan}</div>
+                                    </div>
+                                  {/if}
+
+                                  {#if tc.thinking}
+                                    <div class="thinking-sub-acc">
+                                      <button
+                                        type="button"
+                                        class="thinking-trigger"
+                                        aria-expanded={isThinkOpen}
+                                        on:click={() => toggleThinkingItem(tcKey)}
+                                      >
+                                        <Icon name={isThinkOpen ? 'chevron-down' : 'chevron-right'} size={11} />
+                                        <span>{$t('callGraph.inspector.toolThinking')}</span>
+                                      </button>
+                                      {#if isThinkOpen}
+                                        <pre class="ins-code mono thinking-pre">{tc.thinking}</pre>
+                                      {/if}
+                                    </div>
+                                  {/if}
+
+                                  {#if tc.args}
+                                    <div class="acc-sub-block">
+                                      <div class="acc-sub-head">
+                                        <span>{$t('callGraph.inspector.toolArgs')}</span>
+                                        <button
+                                          type="button"
+                                          class="mini-action-btn"
+                                          on:click={() => copyToClipboard(tc.args, $t('callGraph.toast.copied'))}
+                                        >
+                                          <Icon name="copy" size={10} />
+                                          <span>{$t('callGraph.inspector.copyBtn')}</span>
+                                        </button>
+                                      </div>
+                                      <pre class="ins-code mono acc-code">{tc.args}</pre>
+                                    </div>
+                                  {/if}
+
+                                  {#if tc.output}
+                                    <div class="acc-sub-block">
+                                      <div class="acc-sub-head">
+                                        <span>{$t('callGraph.inspector.toolOutput')}</span>
+                                        <button
+                                          type="button"
+                                          class="mini-action-btn"
+                                          on:click={() => copyToClipboard(tc.output, $t('callGraph.toast.copied'))}
+                                        >
+                                          <Icon name="copy" size={10} />
+                                          <span>{$t('callGraph.inspector.copyBtn')}</span>
+                                        </button>
+                                      </div>
+                                      <pre class="ins-code mono acc-code">{tc.output}</pre>
+                                    </div>
+                                  {/if}
+
+                                  {#if tc.error}
+                                    <div class="acc-sub-block">
+                                      <div class="acc-sub-head error-head">
+                                        <span>{$t('callGraph.inspector.toolError')}</span>
+                                        <button
+                                          type="button"
+                                          class="mini-action-btn"
+                                          on:click={() => copyToClipboard(tc.error, $t('callGraph.toast.copied'))}
+                                        >
+                                          <Icon name="copy" size={10} />
+                                          <span>{$t('callGraph.inspector.copyBtn')}</span>
+                                        </button>
+                                      </div>
+                                      <pre class="ins-code mono error-code">{tc.error}</pre>
+                                    </div>
+                                  {/if}
+
+                                  {#if !tc.plan && !tc.thinking && !tc.args && !tc.output && !tc.error}
+                                    <p class="ins-muted-note">{$t('callGraph.inspector.toolNoDetail')}</p>
+                                  {/if}
+                                </div>
+                              {/if}
+                            </div>
+                          {/each}
+                        </div>
+
+                        {#if remainingToolCalls > 0}
+                          <div class="load-more-row">
+                            <button
+                              type="button"
+                              class="load-more-btn"
+                              on:click={() => (toolVisibleLimit += PAGE_SIZE)}
+                            >
+                              <Icon name="chevron-down" size={12} />
+                              <span>{$t('callGraph.inspector.loadMore', { remaining: remainingToolCalls })}</span>
+                            </button>
+                          </div>
+                        {/if}
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+
+              <!-- 3. Collapsible Section Accordion: Artifacts & Script Paths (K) -->
+              {#if filteredArtifacts.length > 0}
+                <div class="sec-accordion">
+                  <div class="sec-acc-head-bar">
+                    <button
+                      type="button"
+                      class="sec-acc-trigger"
+                      aria-expanded={sectionsOpen.artifacts}
+                      on:click={() => toggleSection('artifacts')}
+                    >
+                      <Icon name={sectionsOpen.artifacts ? 'chevron-down' : 'chevron-right'} size={12} />
+                      <Icon name="box" size={12} />
+                      <span class="sec-acc-title">{$t('callGraph.inspector.artifactsAccordion')}</span>
+                      <span class="sec-count-badge mono tabular-nums">{filteredArtifacts.length}</span>
+                    </button>
+                  </div>
+
+                  {#if sectionsOpen.artifacts}
+                    <div class="sec-acc-body">
+                      <div class="copy-list">
+                        {#each filteredArtifacts as art, idx (`${art.id}-${idx}`)}
+                          {@const artKey = artItemKey(selectedNode.id, art, idx)}
+                          {@const isArtOpen = Boolean(expandedArtifactKeys[artKey])}
+                          <div class="acc-card artifact-acc" class:is-open={isArtOpen}>
+                            <div class="acc-head-bar">
+                              <button
+                                type="button"
+                                class="acc-trigger"
+                                aria-expanded={isArtOpen}
+                                on:click={() => toggleArtifactItem(artKey)}
+                              >
+                                <span class="acc-chevron">
+                                  <Icon name={isArtOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+                                </span>
+                                <span class="acc-head-content">
+                                  <span class="acc-head-top">
+                                    <span class="art-cat-pill mono">{artifactCatLabel(art.category, $t)}</span>
+                                    <span class="ev-title mono">{art.label}</span>
+                                  </span>
+                                  {#if !isArtOpen}
+                                    <span class="acc-preview mono">{art.path}</span>
+                                  {/if}
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                class="row-copy-btn"
+                                title={$t('callGraph.inspector.copyPath')}
+                                aria-label={$t('callGraph.inspector.copyPath')}
+                                on:click={() => copyToClipboard(art.path, $t('callGraph.toast.copied'))}
+                              >
+                                <Icon name="copy" size={11} />
+                              </button>
+                            </div>
+
+                            {#if isArtOpen}
+                              <div class="acc-body">
+                                <div class="acc-sub-block">
+                                  <div class="acc-sub-head">
+                                    <span>{$t('callGraph.inspector.artifactPath')}</span>
+                                    <button
+                                      type="button"
+                                      class="mini-action-btn"
+                                      on:click={() => copyToClipboard(art.path, $t('callGraph.toast.copied'))}
+                                    >
+                                      <Icon name="copy" size={10} />
+                                      <span>{$t('callGraph.inspector.copyPath')}</span>
+                                    </button>
+                                  </div>
+                                  <pre class="ins-code mono">{art.path}</pre>
+                                </div>
+                                {#if art.detail}
+                                  <div class="acc-sub-block">
+                                    <div class="acc-sub-head">
+                                      <span>{$t('callGraph.inspector.artifactDetail')}</span>
+                                    </div>
+                                    <p class="ev-provenance">{art.detail}</p>
+                                  </div>
+                                {/if}
+                              </div>
+                            {/if}
+                          </div>
+                        {/each}
+                      </div>
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+
+              <!-- 4. Collapsible Section Accordion: Connected Call-Chain Edges (In / Out) -->
+              {#if connectedEdgeCount > 0}
+                <div class="sec-accordion">
+                  <div class="sec-acc-head-bar">
+                    <button
+                      type="button"
+                      class="sec-acc-trigger"
+                      aria-expanded={sectionsOpen.edges}
+                      on:click={() => toggleSection('edges')}
+                    >
+                      <Icon name={sectionsOpen.edges ? 'chevron-down' : 'chevron-right'} size={12} />
+                      <Icon name="git-branch" size={12} />
+                      <span class="sec-acc-title">{$t('callGraph.inspector.connectedEdges')}</span>
+                      <span class="sec-count-badge mono tabular-nums">
+                        {$t('callGraph.inspector.inOutBadge', {
+                          incoming: incomingEdges.length,
+                          outgoing: outgoingEdges.length,
+                        })}
+                      </span>
+                    </button>
+                  </div>
+
+                  {#if sectionsOpen.edges}
+                    <div class="sec-acc-body">
+                      {#if incomingEdges.length > 0}
+                        <div class="edge-group">
+                          <div class="acc-sub-head">
+                            <span>{$t('callGraph.inspector.incoming')} ({incomingEdges.length})</span>
+                          </div>
+                          {#each incomingEdges as edge (edge.id)}
+                            {@const srcNode = nodeById.get(edge.from)}
+                            <button
+                              type="button"
+                              class="conn-edge-row"
+                              on:click={() => srcNode && selectNode(srcNode, { ignorePan: true, focusViewport: true })}
+                            >
+                              <span class="conn-dot" style="background: {statusColor(edge.status)};"></span>
+                              <span class="conn-main">
+                                <span class="conn-node-title truncate">{srcNode?.title || edge.from}</span>
+                                <span class="conn-edge-meta mono">
+                                  {edgeDisplayLabel(edge, $t)}
+                                  {#if edge.latencyMs > 0}
+                                    {' · '}{formatDurationMs(edge.latencyMs)}
+                                  {/if}
+                                </span>
+                              </span>
+                              <Icon name="arrow-right" size={12} />
+                            </button>
+                          {/each}
+                        </div>
+                      {/if}
+
+                      {#if outgoingEdges.length > 0}
+                        <div class="edge-group">
+                          <div class="acc-sub-head">
+                            <span>{$t('callGraph.inspector.outgoing')} ({outgoingEdges.length})</span>
+                          </div>
+                          {#each outgoingEdges as edge (edge.id)}
+                            {@const dstNode = nodeById.get(edge.to)}
+                            <button
+                              type="button"
+                              class="conn-edge-row"
+                              on:click={() => dstNode && selectNode(dstNode, { ignorePan: true, focusViewport: true })}
+                            >
+                              <span class="conn-dot" style="background: {statusColor(edge.status)};"></span>
+                              <span class="conn-main">
+                                <span class="conn-node-title truncate">{dstNode?.title || edge.to}</span>
+                                <span class="conn-edge-meta mono">
+                                  {edgeDisplayLabel(edge, $t)}
+                                  {#if edge.latencyMs > 0}
+                                    {' · '}{formatDurationMs(edge.latencyMs)}
+                                  {/if}
+                                </span>
+                              </span>
+                              <Icon name="arrow-right" size={12} />
+                            </button>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
                 </div>
               {/if}
             {/if}
@@ -1971,11 +3085,11 @@
     color: var(--text-primary);
   }
 
-  /* ==================== Slide-In Right Evidence Inspector ==================== */
+  /* ==================== Slide-In Right Evidence Inspector & Wide Reading Mode ==================== */
   .cg-inspector {
-    width: 344px;
-    max-width: 44%;
-    min-width: 268px;
+    width: 360px;
+    max-width: 46%;
+    min-width: 280px;
     display: flex;
     flex-direction: column;
     background: var(--bg-surface);
@@ -1983,10 +3097,34 @@
     box-shadow: var(--shadow-md);
     flex-shrink: 0;
     min-height: 0;
+    transition: width var(--transition-base), box-shadow var(--transition-base);
   }
 
   .call-graph-root.compact .cg-inspector {
-    width: 296px;
+    width: 308px;
+  }
+
+  .cg-inspector.is-wide {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(760px, 70%);
+    max-width: 100%;
+    z-index: 10;
+    border-left: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+  }
+
+  .call-graph-root.compact .cg-inspector.is-wide {
+    width: min(760px, 88%);
+  }
+
+  @media (max-width: 780px) {
+    .cg-inspector.is-wide {
+      width: 100%;
+      max-width: 100%;
+    }
   }
 
   .ins-header {
@@ -2013,6 +3151,13 @@
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
+  }
+
+  .ins-cat-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
   }
 
   .ins-phase {
@@ -2047,6 +3192,42 @@
     word-break: break-word;
   }
 
+  .ins-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .ins-ctrl-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .ins-ctrl-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .ins-ctrl-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
   .ins-close-btn {
     display: inline-flex;
     align-items: center;
@@ -2066,13 +3247,164 @@
     color: var(--text-primary);
   }
 
+  /* Inspector Action Bar & Smart Filter Bar */
+  .ins-action-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+    flex-shrink: 0;
+  }
+
+  .ins-count-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    min-width: 0;
+  }
+
+  .ins-expand-all-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .ins-expand-all-btn:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .ins-filter-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    flex-shrink: 0;
+  }
+
+  .ins-search-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .ins-search-icon {
+    position: absolute;
+    left: 9px;
+    display: inline-flex;
+    color: var(--text-muted);
+    pointer-events: none;
+  }
+
+  .ins-search-input {
+    width: 100%;
+    height: 28px;
+    padding: 0 26px 0 28px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    outline: none;
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  }
+
+  .ins-search-input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .ins-search-input:focus {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .ins-search-clear {
+    position: absolute;
+    right: 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .ins-search-clear:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .ins-kind-chips {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .kind-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 21px;
+    padding: 0 7px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .kind-chip:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .kind-chip.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .kind-chip-cnt {
+    opacity: 0.78;
+    font-size: 9.5px;
+  }
+
   .ins-scroll {
     flex: 1;
     overflow-y: auto;
     padding: 12px 14px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
     min-height: 0;
   }
 
@@ -2080,6 +3412,10 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
+  }
+
+  .ins-metrics-grid.wide-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 
   .metric-box {
@@ -2155,6 +3491,17 @@
     line-height: 1.5;
   }
 
+  .ins-empty-filter {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    border: 1px dashed var(--border-default);
+  }
+
   .ins-code {
     padding: 8px 10px;
     border-radius: var(--radius-sm);
@@ -2165,8 +3512,85 @@
     line-height: 1.48;
     white-space: pre-wrap;
     word-break: break-word;
-    max-height: 180px;
+    max-height: 260px;
     overflow-y: auto;
+  }
+
+  .cg-inspector.is-wide .ins-code {
+    max-height: 360px;
+  }
+
+  .acc-code {
+    margin: 0;
+  }
+
+  .error-code {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+  }
+
+  /* ==================== Collapsible Section & Item Accordions ==================== */
+  .sec-accordion {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sec-acc-head-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 6px 2px 2px;
+    background: var(--bg-subtle);
+  }
+
+  .sec-acc-trigger {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+    transition: color var(--transition-fast);
+  }
+
+  .sec-acc-trigger:hover {
+    color: var(--accent);
+  }
+
+  .sec-acc-title {
+    min-width: 0;
+  }
+
+  .sec-count-badge {
+    margin-left: auto;
+    padding: 1px 7px;
+    border-radius: var(--radius-full);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .sec-acc-body {
+    padding: 8px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
   }
 
   .copy-list,
@@ -2174,7 +3598,7 @@
   .tool-list {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
   }
 
   .copy-row {
@@ -2183,7 +3607,7 @@
     gap: 7px;
     padding: 5px 8px;
     border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
+    background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     font-size: var(--text-xs);
     color: var(--text-secondary);
@@ -2195,18 +3619,132 @@
     min-width: 0;
   }
 
-  .artifact-row {
-    background: var(--status-success-bg);
+  .acc-card {
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+    transition: border-color var(--transition-fast);
+  }
+
+  .acc-card.is-open {
+    border-color: var(--border-default);
+  }
+
+  .acc-card.artifact-acc {
     border-color: var(--status-success-border);
-    color: var(--status-success);
+  }
+
+  .acc-head-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding-right: 6px;
+    min-width: 0;
+  }
+
+  .acc-trigger {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 7px 6px 7px 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    cursor: pointer;
+    text-align: left;
+    transition: background var(--transition-fast);
+  }
+
+  .acc-trigger:hover {
+    background: var(--bg-hover);
+  }
+
+  .acc-chevron {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 2px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .acc-card.is-open .acc-chevron {
+    color: var(--accent);
+  }
+
+  .acc-head-content {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .acc-head-top {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .acc-preview {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .acc-body {
+    padding: 9px 10px 10px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .acc-sub-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .acc-sub-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .acc-sub-head.error-head {
+    color: var(--status-danger);
+  }
+
+  .acc-meta-strip {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    padding-top: 2px;
   }
 
   .row-copy-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 20px;
-    height: 20px;
+    width: 22px;
+    height: 22px;
     border-radius: var(--radius-xs);
     border: none;
     background: transparent;
@@ -2228,58 +3766,52 @@
     padding: 0 6px;
     border-radius: var(--radius-xs);
     border: 1px solid var(--border-subtle);
-    background: var(--bg-subtle);
+    background: var(--bg-surface);
     color: var(--text-secondary);
     font-size: var(--text-2xs);
     font-weight: 500;
     cursor: pointer;
+    flex-shrink: 0;
   }
 
   .mini-action-btn:hover {
     background: var(--bg-hover);
+    border-color: var(--border-default);
     color: var(--text-primary);
-  }
-
-  .ev-card {
-    padding: 8px 9px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
-  }
-
-  .ev-card-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
   }
 
   .ev-kind {
     padding: 1px 6px;
     border-radius: var(--radius-xs);
-    background: var(--accent-soft);
-    color: var(--accent);
     font-size: var(--text-2xs);
     font-weight: 600;
     flex-shrink: 0;
   }
 
   .ev-title {
-    flex: 1;
-    min-width: 0;
     font-size: var(--text-xs);
     font-weight: 600;
     color: var(--text-primary);
+    word-break: break-word;
   }
 
-  .ev-value {
+  .ev-rev-pill {
+    padding: 1px 6px;
+    border-radius: var(--radius-full);
+    background: var(--status-warning-bg);
+    border: 1px solid var(--status-warning-border);
+    color: var(--status-warning);
+    font-size: 9.5px;
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .ev-provenance {
     font-size: var(--text-xs);
-    color: var(--accent);
-    word-break: break-all;
+    color: var(--text-secondary);
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
   }
 
   .ev-note {
@@ -2289,38 +3821,72 @@
     word-break: break-word;
   }
 
-  .tool-card {
+  .ev-revision-box {
     padding: 8px 9px;
     border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-subtle);
+    background: var(--status-warning-bg);
+    border: 1px solid var(--status-warning-border);
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
   }
 
-  .tool-head {
-    display: flex;
+  .ev-rev-head {
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
+    gap: 5px;
+    font-size: var(--text-2xs);
+    font-weight: 700;
+    color: var(--status-warning);
+  }
+
+  .ev-rev-reason {
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .ev-prev-code {
+    max-height: 130px;
+    opacity: 0.9;
+  }
+
+  .tool-step-pill {
+    padding: 1px 5px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    flex-shrink: 0;
   }
 
   .tool-name {
     font-size: var(--text-xs);
-    font-weight: 600;
+    font-weight: 650;
     color: var(--text-primary);
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    word-break: break-word;
   }
 
   .tool-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     padding: 1px 6px;
-    border-radius: var(--radius-xs);
+    border-radius: var(--radius-full);
     font-size: var(--text-2xs);
     font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .tool-status-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: currentColor;
   }
 
   .tool-status.ok {
@@ -2336,16 +3902,162 @@
   .tool-dur {
     font-size: var(--text-2xs);
     color: var(--text-muted);
+    margin-left: auto;
   }
 
   .tool-plan {
     font-size: var(--text-xs);
     color: var(--text-secondary);
-    line-height: 1.4;
+    line-height: 1.48;
+    white-space: pre-wrap;
+    word-break: break-word;
   }
 
-  .tool-pre {
-    max-height: 140px;
+  .thinking-sub-acc {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface);
+    overflow: hidden;
+  }
+
+  .thinking-trigger {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .thinking-trigger:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+
+  .thinking-pre {
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+    border-radius: 0;
+    max-height: 180px;
+    color: var(--text-secondary);
+  }
+
+  .art-cat-pill {
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--status-success-bg);
+    color: var(--status-success);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .load-more-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-top: 2px;
+  }
+
+  .load-more-btn {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--border-default);
+    background: var(--bg-subtle);
+    color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .load-more-btn:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .load-all-btn {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .load-all-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  /* Connected Call-Chain Edges */
+  .edge-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .conn-edge-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    cursor: pointer;
+    text-align: left;
+    transition: border-color var(--transition-fast), background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .conn-edge-row:hover {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--text-primary);
+  }
+
+  .conn-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .conn-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .conn-node-title {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .conn-edge-meta {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
   }
 
   .edge-handoff-card {

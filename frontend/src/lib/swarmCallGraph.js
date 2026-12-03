@@ -76,18 +76,34 @@ const LAYOUT = {
 const STATIC_INSPECT_TOOLS = new Set(['apk_intake', 'apk_inspect'])
 const STATIC_SYMBOL_TOOLS = new Set(['jadx_search_source', 'deobf_scan'])
 const STATIC_NATIVE_TOOLS = new Set(['static_analyze_so', 'disasm_function'])
-const DYNAMIC_TRAFFIC_TOOLS = new Set(['flows_inspect', 'flow_detail', 'device_install_launch'])
-const DYNAMIC_HOOK_TOOLS = new Set(['frida_run_hook'])
+const DYNAMIC_TRAFFIC_TOOLS = new Set([
+  'flows_inspect',
+  'flow_detail',
+  'device_install_launch',
+  'device_status',
+  'device_connect',
+])
+const DYNAMIC_HOOK_TOOLS = new Set(['frida_run_hook', 'frida_status'])
 const ALGO_TOOLS = new Set(['workspace_file', 'workspace_run', 'emulate_run', 'crypto_analyze'])
 const PARITY_TOOLS = new Set(['verify_parity'])
 const PROBE_TOOLS = new Set(['http_probe'])
 const GATEWAY_TOOLS = new Set(['promote_gateway'])
 const DEPLOY_TOOLS = new Set(['export_deployment'])
 
+const MAX_DETAIL_CHARS = 4096
+
 // ==================== Pure Helpers ====================
 
 function cleanStr(val) {
   return typeof val === 'string' ? val.trim() : val == null ? '' : String(val).trim()
+}
+
+function boundDetailText(val, max = MAX_DETAIL_CHARS) {
+  if (val == null) return ''
+  const s = typeof val === 'string' ? val.trim() : String(val).trim()
+  if (!s) return ''
+  if (s.length <= max) return s
+  return `${s.slice(0, Math.max(1, max - 2))}\n…`
 }
 
 function baseName(filePath) {
@@ -113,7 +129,103 @@ function parseJsonSafe(raw) {
   }
 }
 
-function dedupeStrings(items, limit = 30) {
+function formatToolArgs(rawArgs, max = MAX_DETAIL_CHARS) {
+  if (rawArgs == null) return ''
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim()
+    if (!trimmed) return ''
+    const parsed = parseJsonSafe(trimmed)
+    if (parsed && typeof parsed === 'object') {
+      if (!Array.isArray(parsed) && Object.keys(parsed).length === 0) return ''
+      return boundDetailText(JSON.stringify(parsed, null, 2), max)
+    }
+    return boundDetailText(trimmed, max)
+  }
+  if (typeof rawArgs === 'object') {
+    if (!Array.isArray(rawArgs) && Object.keys(rawArgs).length === 0) return ''
+    try {
+      return boundDetailText(JSON.stringify(rawArgs, null, 2), max)
+    } catch (_) {
+      return boundDetailText(String(rawArgs), max)
+    }
+  }
+  return boundDetailText(String(rawArgs), max)
+}
+
+function inferArtifactCategory(filePath) {
+  const lower = cleanStr(filePath).toLowerCase()
+  if (!lower) return 'artifact'
+  if (/\.(apk|xapk|apks|ipa)$/.test(lower)) return 'apk'
+  if (/\.(so|elf|dylib|a|o)$/.test(lower)) return 'native'
+  if (/(openapi|swagger)/.test(lower)) return 'openapi'
+  if (/(dockerfile|docker-compose|compose\.ya?ml)/.test(lower)) return 'docker'
+  if (/\.(py|js|mjs|ts|go|java|kt|c|cpp|h|sh|frida)$/.test(lower) || /scripts\//.test(lower)) return 'script'
+  if (/\.(json|ya?ml|toml|env|ini|xml)$/.test(lower)) return 'config'
+  return 'artifact'
+}
+
+function normalizeArtifactRecord(raw, idx = 0, fallbackCategory = '', fallbackDetail = '') {
+  if (!raw) return null
+  if (typeof raw === 'string') {
+    const path = cleanStr(raw)
+    if (!path) return null
+    const label = baseName(path) || path
+    const category = cleanStr(fallbackCategory).toLowerCase() || inferArtifactCategory(path)
+    return {
+      id: `art-${idx}-${label.slice(0, 20).replace(/[^a-zA-Z0-9._-]+/g, '_')}`,
+      path,
+      label,
+      category,
+      detail: boundDetailText(fallbackDetail, 1024),
+    }
+  }
+  if (typeof raw === 'object') {
+    const path = cleanStr(raw.path || raw.file || raw.uri || raw.target || raw.location)
+    const label = cleanStr(raw.label || raw.name || raw.title) || baseName(path)
+    if (!path && !label) return null
+    const finalPath = path || label
+    const category =
+      cleanStr(raw.category || raw.type || raw.kind || fallbackCategory).toLowerCase() ||
+      inferArtifactCategory(finalPath)
+    const detail = boundDetailText(
+      raw.detail || raw.description || raw.source || raw.summary || fallbackDetail,
+      1024,
+    )
+    return {
+      id:
+        cleanStr(raw.id) ||
+        `art-${idx}-${(label || baseName(finalPath)).slice(0, 20).replace(/[^a-zA-Z0-9._-]+/g, '_')}`,
+      path: finalPath,
+      label: label || baseName(finalPath) || finalPath,
+      category,
+      detail,
+    }
+  }
+  return null
+}
+
+function dedupeArtifactRecords(items, limit = 120) {
+  const out = []
+  const byKey = new Map()
+  for (let i = 0; i < (items || []).length; i += 1) {
+    const rec = normalizeArtifactRecord(items[i], i)
+    if (!rec) continue
+    const k = rec.path.toLowerCase()
+    const existing = byKey.get(k)
+    if (existing) {
+      if (!existing.detail && rec.detail) existing.detail = rec.detail
+      if (existing.category === 'artifact' && rec.category !== 'artifact') existing.category = rec.category
+      if ((!existing.label || existing.label === existing.path) && rec.label) existing.label = rec.label
+      continue
+    }
+    if (out.length >= limit) break
+    byKey.set(k, rec)
+    out.push(rec)
+  }
+  return out
+}
+
+function dedupeStrings(items, limit = 120) {
   const out = []
   const seen = new Set()
   for (const item of items || []) {
@@ -171,26 +283,41 @@ function safeJsonForScript(obj) {
     .replace(/\u2029/g, '\\u2029')
 }
 
-function normalizeStep(step, laneRole) {
+function normalizeStep(step, laneRole, fallbackIdx = 1) {
   if (!step || typeof step !== 'object') return null
-  const tool = cleanStr(step.tool)
-  const output = typeof step.output === 'string' ? step.output : ''
-  const error = cleanStr(step.error)
-  const parsed = parseJsonSafe(output)
-  const args =
-    step.tool_args && typeof step.tool_args === 'object'
+  const tool = cleanStr(step.tool) || 'step'
+  const rawOutput = typeof step.output === 'string' ? step.output : step.output != null ? String(step.output) : ''
+  const output = boundDetailText(rawOutput, MAX_DETAIL_CHARS)
+  const error = boundDetailText(step.error, MAX_DETAIL_CHARS)
+  const parsed = parseJsonSafe(rawOutput)
+  const rawArgs =
+    step.tool_args !== undefined && step.tool_args !== null
       ? step.tool_args
-      : step.args && typeof step.args === 'object'
+      : step.args !== undefined && step.args !== null
         ? step.args
         : null
+  const argsObj =
+    rawArgs && typeof rawArgs === 'object'
+      ? rawArgs
+      : typeof rawArgs === 'string'
+        ? parseJsonSafe(rawArgs)
+        : null
+  const argsFormatted = formatToolArgs(rawArgs, MAX_DETAIL_CHARS)
   const ok = !error && cleanStr(step.status).toLowerCase() !== 'error'
+  const stepIndex = Number.isFinite(Number(step.index)) && Number(step.index) > 0 ? Math.round(Number(step.index)) : fallbackIdx
+  const id =
+    cleanStr(step.id) ||
+    `${laneRole || 'lane'}-step-${stepIndex}-${tool.replace(/[^a-zA-Z0-9._-]+/g, '_')}`
   return {
-    index: Number.isFinite(Number(step.index)) ? Number(step.index) : 0,
+    id,
+    stepIndex,
+    index: stepIndex,
     role: laneRole,
     tool,
-    args,
-    plan: cleanStr(step.plan),
-    thinking: cleanStr(step.thinking),
+    argsObj,
+    args: argsFormatted,
+    plan: boundDetailText(step.plan, MAX_DETAIL_CHARS),
+    thinking: boundDetailText(step.thinking, MAX_DETAIL_CHARS),
     output,
     outputPreview: output.length > 680 ? `${output.slice(0, 680)}…` : output,
     error,
@@ -202,21 +329,70 @@ function normalizeStep(step, laneRole) {
   }
 }
 
-function toEvidenceItem(entry) {
+function toToolCallRecord(step, idx = 0) {
+  if (!step || typeof step !== 'object') return null
+  const stepIndex =
+    Number.isFinite(Number(step.stepIndex)) && Number(step.stepIndex) > 0
+      ? Math.round(Number(step.stepIndex))
+      : Number.isFinite(Number(step.index)) && Number(step.index) > 0
+        ? Math.round(Number(step.index))
+        : idx + 1
+  const tool = cleanStr(step.tool) || 'step'
+  const error = boundDetailText(step.error, MAX_DETAIL_CHARS)
+  const status = cleanStr(step.status) || (!error ? 'completed' : 'error')
+  const ok = step.ok !== undefined ? Boolean(step.ok) : !error && status.toLowerCase() !== 'error'
+  const output = boundDetailText(step.output, MAX_DETAIL_CHARS)
+  const args =
+    typeof step.args === 'string'
+      ? boundDetailText(step.args, MAX_DETAIL_CHARS)
+      : formatToolArgs(step.argsObj || step.args || step.tool_args, MAX_DETAIL_CHARS)
+  return {
+    id: cleanStr(step.id) || `${cleanStr(step.role) || 'lane'}-step-${stepIndex}-${idx}`,
+    stepIndex,
+    index: stepIndex,
+    tool,
+    status,
+    ok,
+    durationMs: Number.isFinite(Number(step.durationMs))
+      ? Math.max(0, Number(step.durationMs))
+      : Number.isFinite(Number(step.duration_ms))
+        ? Math.max(0, Number(step.duration_ms))
+        : 0,
+    plan: boundDetailText(step.plan, MAX_DETAIL_CHARS),
+    thinking: boundDetailText(step.thinking, MAX_DETAIL_CHARS),
+    args,
+    output,
+    outputPreview: output.length > 680 ? `${output.slice(0, 680)}…` : output,
+    error,
+    role: cleanStr(step.role),
+    timestamp: cleanStr(step.timestamp),
+  }
+}
+
+function toEvidenceItem(entry, fallbackIdx = 0) {
   if (!entry || typeof entry !== 'object') return null
   const title = cleanStr(entry.title)
-  const value = cleanStr(entry.value)
-  if (!title && !value) return null
+  const rawValue = typeof entry.value === 'string' ? entry.value.trim() : cleanStr(entry.value)
+  if (!title && !rawValue) return null
+  const value = boundDetailText(rawValue || title, MAX_DETAIL_CHARS)
+  const revNum = Number(entry.revision)
+  const revision = Number.isFinite(revNum) && revNum > 0 ? Math.round(revNum) : 0
   return {
-    id: cleanStr(entry.id) || `ev-${title.slice(0, 16)}`,
+    id: cleanStr(entry.id) || `ev-${fallbackIdx}-${(title || rawValue).slice(0, 16)}`,
     kind: cleanStr(entry.kind).toLowerCase() || 'finding',
-    role: cleanStr(entry.role),
     phase: Number(entry.phase) || 0,
-    title: title || truncateText(value, 36),
-    value: value || title,
-    evidence: cleanStr(entry.evidence),
+    role: cleanStr(entry.role),
+    title: title || truncateText(rawValue, 48),
+    value,
+    evidence: boundDetailText(entry.evidence, MAX_DETAIL_CHARS),
     model: cleanStr(entry.model),
     timestamp: cleanStr(entry.timestamp),
+    revision,
+    update_reason: boundDetailText(entry.update_reason, 1024),
+    previous_value: boundDetailText(entry.previous_value, MAX_DETAIL_CHARS),
+    updated_at: cleanStr(entry.updated_at),
+    updated_by: cleanStr(entry.updated_by),
+    validation_summary: boundDetailText(entry.validation_summary, 1024),
   }
 }
 
@@ -268,8 +444,8 @@ function extractHttpProbeMeta(steps) {
     const hasAssertions =
       p?.has_assertions === true || (Array.isArray(p?.assertions) && p.assertions.length > 0)
     const passed = Boolean(step.ok && expectPassed && (hasAssertions || (statusCode >= 200 && statusCode < 300)))
-    const url = cleanStr(p?.url || step.args?.url || '')
-    const method = cleanStr(p?.method || step.args?.method || '').toUpperCase()
+    const url = cleanStr(p?.url || step.argsObj?.url || '')
+    const method = cleanStr(p?.method || step.argsObj?.method || '').toUpperCase()
     const item = {
       step,
       statusCode,
@@ -287,31 +463,52 @@ function extractHttpProbeMeta(steps) {
   return best
 }
 
-function extractScriptArtifactsFromSteps(steps) {
-  const paths = []
+function extractArtifactRecordsFromSteps(steps) {
+  const records = []
   for (const step of steps || []) {
     const tool = step.tool.toLowerCase()
+    const stepOrigin = [
+      step.stepIndex > 0 ? `Step #${step.stepIndex}` : '',
+      step.tool || '',
+      step.plan ? truncateText(step.plan, 96) : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+
     if (tool === 'workspace_file' || tool === 'workspace_run' || tool === 'emulate_run') {
       const candidate = cleanStr(
-        step.args?.path ||
-          step.args?.file ||
-          step.args?.script ||
+        step.argsObj?.path ||
+          step.argsObj?.file ||
+          step.argsObj?.script ||
           step.parsed?.path ||
           step.parsed?.file,
       )
-      if (candidate) paths.push(candidate)
+      if (candidate) {
+        records.push(
+          normalizeArtifactRecord(candidate, records.length, '', stepOrigin),
+        )
+      }
     }
     if (tool === 'export_deployment' && step.parsed && typeof step.parsed === 'object') {
-      if (cleanStr(step.parsed.bundle_dir || step.parsed.output_dir || step.parsed.dir)) {
-        paths.push(cleanStr(step.parsed.bundle_dir || step.parsed.output_dir || step.parsed.dir))
+      const bundleDir = cleanStr(step.parsed.bundle_dir || step.parsed.output_dir || step.parsed.dir)
+      if (bundleDir) {
+        records.push(
+          normalizeArtifactRecord(
+            { path: bundleDir, category: 'docker', detail: stepOrigin || 'Deployment bundle directory' },
+            records.length,
+          ),
+        )
       }
       const list = step.parsed.files || step.parsed.paths || step.parsed.artifacts
       if (Array.isArray(list)) {
-        for (const f of list) paths.push(cleanStr(f))
+        for (const f of list) {
+          const rec = normalizeArtifactRecord(f, records.length, '', stepOrigin)
+          if (rec) records.push(rec)
+        }
       }
     }
   }
-  return dedupeStrings(paths, 24)
+  return dedupeArtifactRecords(records, 120)
 }
 
 function extractEndpointsFromTextOrSteps(bbEndpoints, synthesisEndpoints, dynamicSteps, gatewaySteps) {
@@ -339,20 +536,20 @@ function extractEndpointsFromTextOrSteps(bbEndpoints, synthesisEndpoints, dynami
         }
       }
       if (Array.isArray(p.flows)) {
-        for (const fl of p.flows.slice(0, 6)) {
+        for (const fl of p.flows.slice(0, 12)) {
           const m = cleanStr(fl?.method).toUpperCase()
           const u = cleanStr(fl?.path || fl?.url)
           if (u) found.push(m ? `${m} ${u}` : u)
         }
       }
     }
-    if (cleanStr(s.args?.route || s.args?.path || s.args?.url)) {
-      const m = cleanStr(s.args?.method).toUpperCase()
-      const u = cleanStr(s.args?.route || s.args?.path || s.args?.url)
+    if (cleanStr(s.argsObj?.route || s.argsObj?.path || s.argsObj?.url)) {
+      const m = cleanStr(s.argsObj?.method).toUpperCase()
+      const u = cleanStr(s.argsObj?.route || s.argsObj?.path || s.argsObj?.url)
       found.push(m && !u.toUpperCase().startsWith(m) ? `${m} ${u}` : u)
     }
   }
-  return dedupeStrings(found, 20)
+  return dedupeStrings(found, 80)
 }
 
 function shortenEndpoint(ep) {
@@ -593,14 +790,22 @@ export function buildSwarmCallGraph(session) {
   const algoLane = laneByRole.get('algo-restorer') || null
   const deployLane = laneByRole.get('service-deployer') || null
 
-  const staticSteps = (staticLane?.steps || []).map((s) => normalizeStep(s, 'static-analyst')).filter(Boolean)
-  const dynamicSteps = (dynamicLane?.steps || []).map((s) => normalizeStep(s, 'dynamic-debugger')).filter(Boolean)
-  const algoSteps = (algoLane?.steps || []).map((s) => normalizeStep(s, 'algo-restorer')).filter(Boolean)
-  const deploySteps = (deployLane?.steps || []).map((s) => normalizeStep(s, 'service-deployer')).filter(Boolean)
+  const staticSteps = (staticLane?.steps || [])
+    .map((s, idx) => normalizeStep(s, 'static-analyst', idx + 1))
+    .filter(Boolean)
+  const dynamicSteps = (dynamicLane?.steps || [])
+    .map((s, idx) => normalizeStep(s, 'dynamic-debugger', idx + 1))
+    .filter(Boolean)
+  const algoSteps = (algoLane?.steps || [])
+    .map((s, idx) => normalizeStep(s, 'algo-restorer', idx + 1))
+    .filter(Boolean)
+  const deploySteps = (deployLane?.steps || [])
+    .map((s, idx) => normalizeStep(s, 'service-deployer', idx + 1))
+    .filter(Boolean)
   const allSteps = [...staticSteps, ...dynamicSteps, ...algoSteps, ...deploySteps]
 
   const rawBlackboard = Array.isArray(session.blackboard) ? session.blackboard : []
-  const blackboard = rawBlackboard.map(toEvidenceItem).filter(Boolean)
+  const blackboard = rawBlackboard.map((entry, idx) => toEvidenceItem(entry, idx)).filter(Boolean)
   const synthesis = session.synthesis && typeof session.synthesis === 'object' ? session.synthesis : null
   const progressReports = Array.isArray(session.progress_reports) ? session.progress_reports.filter(Boolean) : []
   const latestReport = progressReports.length > 0 ? progressReports[progressReports.length - 1] : null
@@ -628,34 +833,84 @@ export function buildSwarmCallGraph(session) {
   const caseName = cleanStr(session.case_name)
   const goal = cleanStr(session.goal)
 
-  // Bucket blackboard entries
-  const bbStaticSymbols = blackboard.filter(
-    (b) => b.kind === 'symbol' || (b.phase === 1 && b.kind === 'finding'),
+  // Bucket ALL blackboard entries without dropping or artificially slicing any matched entry
+  const bbStaticCrypto = blackboard.filter(
+    (b) => b.kind === 'crypto' && (b.phase === 1 || b.role === 'static-analyst'),
   )
-  const bbStaticCrypto = blackboard.filter((b) => b.kind === 'crypto' && (b.phase === 1 || b.role === 'static-analyst'))
+  const bbStaticCryptoSet = new Set(bbStaticCrypto)
+  const bbStaticSymbols = blackboard.filter(
+    (b) =>
+      !bbStaticCryptoSet.has(b) &&
+      (b.kind === 'symbol' ||
+        ((b.phase === 1 || b.role === 'static-analyst') &&
+          b.kind !== 'endpoint' &&
+          b.kind !== 'hook' &&
+          b.kind !== 'parity' &&
+          b.kind !== 'gateway' &&
+          b.kind !== 'deploy')),
+  )
   const bbEndpoints = blackboard.filter((b) => b.kind === 'endpoint')
-  const bbHooks = blackboard.filter((b) => b.kind === 'hook' || (b.phase === 2 && b.kind === 'finding'))
-  const bbAlgoCrypto = blackboard.filter(
-    (b) => (b.kind === 'crypto' && b.phase !== 1 && b.role !== 'static-analyst') || (b.phase === 3 && b.kind === 'finding'),
+  const bbHooks = blackboard.filter(
+    (b) =>
+      b.kind === 'hook' ||
+      ((b.phase === 2 || b.role === 'dynamic-debugger') &&
+        b.kind !== 'endpoint' &&
+        b.kind !== 'symbol' &&
+        b.kind !== 'parity' &&
+        b.kind !== 'gateway' &&
+        b.kind !== 'deploy'),
   )
   const bbParity = blackboard.filter((b) => b.kind === 'parity')
+  const bbAlgoCrypto = blackboard.filter(
+    (b) =>
+      (b.kind === 'crypto' && b.phase !== 1 && b.role !== 'static-analyst') ||
+      ((b.phase === 3 || b.role === 'algo-restorer') &&
+        b.kind !== 'parity' &&
+        b.kind !== 'symbol' &&
+        b.kind !== 'endpoint' &&
+        b.kind !== 'hook' &&
+        b.kind !== 'gateway' &&
+        b.kind !== 'deploy'),
+  )
   const bbGateway = blackboard.filter((b) => b.kind === 'gateway')
-  const bbDeploy = blackboard.filter((b) => b.kind === 'deploy' || (b.phase === 4 && b.kind === 'finding'))
+  const bbDeploy = blackboard.filter(
+    (b) =>
+      b.kind === 'deploy' ||
+      ((b.phase === 4 || b.role === 'service-deployer') &&
+        b.kind !== 'gateway' &&
+        b.kind !== 'symbol' &&
+        b.kind !== 'endpoint' &&
+        b.kind !== 'hook' &&
+        b.kind !== 'parity'),
+  )
 
-  // Bucket tool steps
-  const staticSymbolSteps = staticSteps.filter((s) => STATIC_SYMBOL_TOOLS.has(s.tool.toLowerCase()))
+  // Bucket tool steps (retaining leftover lane steps on the primary phase node so nothing is dropped)
   const staticNativeSteps = staticSteps.filter((s) => STATIC_NATIVE_TOOLS.has(s.tool.toLowerCase()))
-  const dynamicTrafficSteps = dynamicSteps.filter((s) => DYNAMIC_TRAFFIC_TOOLS.has(s.tool.toLowerCase()))
+  const staticSymbolSteps = staticSteps.filter(
+    (s) => !STATIC_INSPECT_TOOLS.has(s.tool.toLowerCase()) && !STATIC_NATIVE_TOOLS.has(s.tool.toLowerCase()),
+  )
   const dynamicHookSteps = dynamicSteps.filter((s) => DYNAMIC_HOOK_TOOLS.has(s.tool.toLowerCase()))
-  const algoBuildSteps = algoSteps.filter((s) => ALGO_TOOLS.has(s.tool.toLowerCase()))
+  const dynamicTrafficSteps = dynamicSteps.filter((s) => !DYNAMIC_HOOK_TOOLS.has(s.tool.toLowerCase()))
   const paritySteps = allSteps.filter((s) => PARITY_TOOLS.has(s.tool.toLowerCase()))
   const probeSteps = allSteps.filter((s) => PROBE_TOOLS.has(s.tool.toLowerCase()))
-  const gatewaySteps = allSteps.filter((s) => GATEWAY_TOOLS.has(s.tool.toLowerCase()))
+  const algoBuildSteps = algoSteps.filter(
+    (s) => !PARITY_TOOLS.has(s.tool.toLowerCase()) && !PROBE_TOOLS.has(s.tool.toLowerCase()),
+  )
+  const gatewaySteps = [
+    ...allSteps.filter((s) => GATEWAY_TOOLS.has(s.tool.toLowerCase())),
+    ...deploySteps.filter(
+      (s) =>
+        !GATEWAY_TOOLS.has(s.tool.toLowerCase()) &&
+        !DEPLOY_TOOLS.has(s.tool.toLowerCase()) &&
+        !PARITY_TOOLS.has(s.tool.toLowerCase()) &&
+        !PROBE_TOOLS.has(s.tool.toLowerCase()),
+    ),
+  ]
   const deployExportSteps = allSteps.filter((s) => DEPLOY_TOOLS.has(s.tool.toLowerCase()))
 
-  // Extract aggregated endpoints & artifacts
+  // Extract aggregated endpoints & structured artifacts (supporting both string and object records)
   const synthesisEndpoints = Array.isArray(synthesis?.verified_endpoints)
-    ? dedupeStrings(synthesis.verified_endpoints, 24)
+    ? dedupeStrings(synthesis.verified_endpoints, 80)
     : []
   const allEndpoints = extractEndpointsFromTextOrSteps(
     bbEndpoints,
@@ -664,29 +919,41 @@ export function buildSwarmCallGraph(session) {
     gatewaySteps,
   )
 
-  const stepArtifacts = extractScriptArtifactsFromSteps(allSteps)
+  const stepArtifacts = extractArtifactRecordsFromSteps(allSteps)
   const synthesisArtifacts = Array.isArray(synthesis?.deployment_paths)
-    ? dedupeStrings(synthesis.deployment_paths, 24)
+    ? dedupeArtifactRecords(
+        synthesis.deployment_paths.map((item, i) =>
+          normalizeArtifactRecord(item, i, '', 'Synthesis deployment bundle'),
+        ),
+        120,
+      )
     : []
   const wmArtifacts = Array.isArray(workingMemory?.artifact_paths)
-    ? dedupeStrings(workingMemory.artifact_paths, 24)
+    ? dedupeArtifactRecords(
+        workingMemory.artifact_paths.map((item, i) =>
+          normalizeArtifactRecord(item, i, '', 'Working memory artifact'),
+        ),
+        120,
+      )
     : []
-  const allArtifacts = dedupeStrings([...synthesisArtifacts, ...stepArtifacts, ...wmArtifacts], 32)
-  const algoArtifacts = dedupeStrings(
+  const allArtifacts = dedupeArtifactRecords([...synthesisArtifacts, ...stepArtifacts, ...wmArtifacts], 160)
+  const algoArtifacts = dedupeArtifactRecords(
     [
-      ...extractScriptArtifactsFromSteps(algoBuildSteps),
-      ...allArtifacts.filter((p) => /\.(py|js|ts|go|java|c|cpp)$/i.test(p)),
+      ...extractArtifactRecordsFromSteps(algoBuildSteps),
+      ...allArtifacts.filter((a) => /\.(py|js|mjs|ts|go|java|kt|c|cpp|sh)$/i.test(a.path)),
     ],
-    16,
+    80,
   )
-  const deployArtifacts = dedupeStrings(
+  const deployArtifacts = dedupeArtifactRecords(
     [
       ...synthesisArtifacts,
-      ...extractScriptArtifactsFromSteps(deployExportSteps),
-      ...bbDeploy.map((b) => b.value).filter((v) => /[/.]/.test(v)),
-      ...wmArtifacts.filter((p) => /(openapi|docker|compose|deploy|gateway|scripts\/)/i.test(p)),
+      ...extractArtifactRecordsFromSteps(deployExportSteps),
+      ...bbDeploy
+        .filter((b) => /[/.]/.test(b.value))
+        .map((b, i) => normalizeArtifactRecord({ path: b.value, label: baseName(b.value), detail: b.evidence || b.title }, i)),
+      ...wmArtifacts.filter((a) => /(openapi|docker|compose|deploy|gateway|scripts\/)/i.test(a.path)),
     ],
-    24,
+    120,
   )
 
   // Parity & Live HTTP Probe telemetry
@@ -698,9 +965,18 @@ export function buildSwarmCallGraph(session) {
   const probePassed = Boolean(probeMeta?.passed)
   const hasSeparateProbeNode = probeSteps.length > 0
 
-  // Helper to construct a clean node record
+  // Helper to construct a clean node record with normalized untruncated (4 KiB bounded) details
   const rawNodes = []
   const addNode = (spec) => {
+    const normalizedEvidence = (spec.evidence || [])
+      .map((ev, idx) => toEvidenceItem(ev, idx))
+      .filter(Boolean)
+    const normalizedTools = (spec.toolCalls || [])
+      .map((tc, idx) => toToolCallRecord(tc, idx))
+      .filter(Boolean)
+    const normalizedArtifacts = dedupeArtifactRecords(spec.artifacts || [], 120)
+    const normalizedEndpoints = dedupeStrings(spec.endpoints || [], 80)
+
     rawNodes.push({
       id: spec.id,
       col: spec.col,
@@ -711,22 +987,22 @@ export function buildSwarmCallGraph(session) {
       subtitle: cleanStr(spec.subtitle),
       metricTag: cleanStr(spec.metricTag),
       status: spec.status || 'pending',
-      summary: cleanStr(spec.summary),
-      blockerReason: cleanStr(spec.blockerReason),
-      formula: cleanStr(spec.formula),
-      evidence: (spec.evidence || []).filter(Boolean),
-      toolCalls: (spec.toolCalls || []).filter(Boolean),
-      artifacts: dedupeStrings(spec.artifacts || [], 24),
-      endpoints: dedupeStrings(spec.endpoints || [], 20),
+      summary: boundDetailText(spec.summary, MAX_DETAIL_CHARS),
+      blockerReason: boundDetailText(spec.blockerReason, MAX_DETAIL_CHARS),
+      formula: boundDetailText(spec.formula, MAX_DETAIL_CHARS),
+      evidence: normalizedEvidence,
+      toolCalls: normalizedTools,
+      artifacts: normalizedArtifacts,
+      endpoints: normalizedEndpoints,
       metrics: {
         model: cleanStr(spec.model),
         confidence: Number.isFinite(Number(spec.confidence)) ? Math.round(Number(spec.confidence)) : 0,
         durationMs: Number.isFinite(Number(spec.durationMs)) ? Math.max(0, Number(spec.durationMs)) : 0,
         tokens: Number.isFinite(Number(spec.tokens)) ? Math.max(0, Number(spec.tokens)) : 0,
-        evidenceCount: (spec.evidence || []).length,
-        toolCount: (spec.toolCalls || []).length,
-        artifactCount: dedupeStrings(spec.artifacts || [], 24).length,
-        endpointCount: dedupeStrings(spec.endpoints || [], 20).length,
+        evidenceCount: normalizedEvidence.length,
+        toolCount: normalizedTools.length,
+        artifactCount: normalizedArtifacts.length,
+        endpointCount: normalizedEndpoints.length,
         httpStatus: Number(spec.httpStatus) || 0,
         parityMatched: Boolean(spec.parityMatched),
       },
@@ -802,7 +1078,7 @@ export function buildSwarmCallGraph(session) {
       (targetApk ? `Analyzing ${targetApkName} (${packageName || 'Android APK'}).` : 'Target binary intake and triage.'),
     evidence: targetEvidence,
     toolCalls: apkInspectSteps,
-    artifacts: targetApk ? [targetApk] : [],
+    artifacts: targetApk ? [{ path: targetApk, category: 'apk', detail: packageName ? `Package: ${packageName}` : 'Target Android binary' }] : [],
     model: staticLane?.model,
     confidence: targetStatus === 'verified' ? Math.max(90, Math.round((staticLane?.confidence || 0) * 100)) : 0,
     durationMs: sumStepDuration(apkInspectSteps) || Math.round((staticLane?.elapsed_ms || 0) * 0.25),
@@ -826,7 +1102,7 @@ export function buildSwarmCallGraph(session) {
 
   const staticSymbolEvidence = [
     ...bbStaticSymbols,
-    ...(staticLane?.key_findings || []).slice(0, 4).map((f, i) => ({
+    ...(staticLane?.key_findings || []).map((f, i) => ({
       id: `kf-static-${i}`,
       kind: 'symbol',
       role: 'static-analyst',
@@ -857,7 +1133,7 @@ export function buildSwarmCallGraph(session) {
       'Maps APK/DEX entrypoints, request builders, and JNI bridges via JADX and deobfuscation scanning.',
     blockerReason: laneIsBlocked(staticLane) ? staticLane?.gate_reason || staticLane?.error : '',
     evidence: staticSymbolEvidence,
-    toolCalls: staticSymbolSteps.length > 0 ? staticSymbolSteps : staticSteps.filter((s) => !STATIC_INSPECT_TOOLS.has(s.tool.toLowerCase()) && !STATIC_NATIVE_TOOLS.has(s.tool.toLowerCase())),
+    toolCalls: staticSymbolSteps,
     model: staticLane?.model,
     confidence: Math.round((staticLane?.confidence || 0) * 100),
     durationMs: sumStepDuration(staticSymbolSteps) || staticLane?.elapsed_ms || 0,
@@ -897,6 +1173,7 @@ export function buildSwarmCallGraph(session) {
         `Localized native cryptographic/signing routine inside ${targetSo || 'target ELF binary'}.`,
       evidence: bbStaticCrypto.length > 0 ? bbStaticCrypto : targetSo ? [{ id: 'ev-so-native', kind: 'crypto', role: 'static-analyst', phase: 1, title: 'Native Target', value: targetSo, evidence: 'ELF analysis & disassembly' }] : [],
       toolCalls: staticNativeSteps,
+      artifacts: targetSo ? [{ path: targetSo, category: 'native', detail: 'Target native ELF shared object' }] : [],
       model: staticLane?.model,
       confidence: Math.round((staticLane?.confidence || 0) * 100),
       durationMs: sumStepDuration(staticNativeSteps),
@@ -964,7 +1241,7 @@ export function buildSwarmCallGraph(session) {
 
   const dynamicHookEvidence = [
     ...bbHooks,
-    ...(dynamicLane?.key_findings || []).slice(0, 4).map((f, i) => ({
+    ...(dynamicLane?.key_findings || []).map((f, i) => ({
       id: `kf-dyn-${i}`,
       kind: 'hook',
       role: 'dynamic-debugger',
@@ -1005,7 +1282,7 @@ export function buildSwarmCallGraph(session) {
   })
 
   // ==================== COL 2 · Phase 3: Algorithm Restoration & Verification Gate ====================
-  const primaryScript = algoArtifacts[0] ? baseName(algoArtifacts[0]) : ''
+  const primaryScript = algoArtifacts[0] ? algoArtifacts[0].label || baseName(algoArtifacts[0].path) : ''
   const topAlgoEvidence = bbAlgoCrypto[0]
   const algoVerified =
     milestones.algo_reproduced === 'verified' ||
@@ -1022,7 +1299,7 @@ export function buildSwarmCallGraph(session) {
 
   const algoEvidence = [
     ...bbAlgoCrypto,
-    ...(algoLane?.key_findings || []).slice(0, 4).map((f, i) => ({
+    ...(algoLane?.key_findings || []).map((f, i) => ({
       id: `kf-algo-${i}`,
       kind: 'crypto',
       role: 'algo-restorer',
@@ -1241,14 +1518,14 @@ export function buildSwarmCallGraph(session) {
         : 'pending'
 
   const bundleHighlights = []
-  if (deployArtifacts.some((p) => /openapi/i.test(p))) bundleHighlights.push('OpenAPI')
-  if (deployArtifacts.some((p) => /dockerfile/i.test(p))) bundleHighlights.push('Dockerfile')
-  if (deployArtifacts.some((p) => /compose/i.test(p))) bundleHighlights.push('Compose')
-  if (deployArtifacts.some((p) => /(scripts\/|\.py$|\.js$)/i.test(p))) bundleHighlights.push('scripts/')
+  if (deployArtifacts.some((a) => /openapi/i.test(a.path))) bundleHighlights.push('OpenAPI')
+  if (deployArtifacts.some((a) => /dockerfile/i.test(a.path))) bundleHighlights.push('Dockerfile')
+  if (deployArtifacts.some((a) => /compose/i.test(a.path))) bundleHighlights.push('Compose')
+  if (deployArtifacts.some((a) => /(scripts\/|\.py$|\.js$)/i.test(a.path))) bundleHighlights.push('scripts/')
 
   const deployEvidence = [
     ...bbDeploy,
-    ...(deployLane?.key_findings || []).slice(0, 4).map((f, i) => ({
+    ...(deployLane?.key_findings || []).map((f, i) => ({
       id: `kf-deploy-${i}`,
       kind: 'deploy',
       role: 'service-deployer',
@@ -1626,10 +1903,11 @@ export function buildSwarmCallGraph(session) {
       executiveSummary: cleanStr(synthesis?.executive_summary),
       recoveredAlgo: cleanStr(synthesis?.recovered_algo),
       synthesisModel: cleanStr(synthesis?.synthesis_model),
-      remainingGaps: Array.isArray(synthesis?.remaining_gaps) ? dedupeStrings(synthesis.remaining_gaps, 12) : [],
-      recommendedNext: Array.isArray(synthesis?.recommended_next) ? dedupeStrings(synthesis.recommended_next, 12) : [],
+      remainingGaps: Array.isArray(synthesis?.remaining_gaps) ? dedupeStrings(synthesis.remaining_gaps, 24) : [],
+      recommendedNext: Array.isArray(synthesis?.recommended_next) ? dedupeStrings(synthesis.recommended_next, 24) : [],
       verifiedEndpoints: allEndpoints,
-      deploymentPaths: allArtifacts,
+      deploymentPaths: allArtifacts.map((a) => a.path),
+      artifacts: allArtifacts,
       blackboard,
       lanes: lanes.map((l) => ({
         role: cleanStr(l.role),
@@ -1677,10 +1955,21 @@ function getExportCopy(locale) {
       nextBtn: '下一步',
       closeBtn: '关闭',
       fitBtn: '自适应',
-      panHint: '拖拽画布平移 · 滚轮缩放 · 点击任意节点或连线打开右侧证据检视面板',
+      panHint: '拖拽平移 · 滚轮缩放 · 单击检视 · 双击节点自动加宽展开详情',
       inspectorNode: '节点证据检视',
       inspectorEdge: '因果连线检视',
-      inspectorEmpty: '点击图谱中的任意节点或连线，查看该环节的结构化证据、工具调用输出与产物路径。',
+      inspectorEmpty: '点击图谱中的任意节点或连线，查看该环节的可展开结构化证据、工具调用参数与输出、产物路径及上下游链路。',
+      widenBtn: '加宽',
+      narrowBtn: '收窄',
+      expandAll: '全部展开',
+      collapseAll: '全部收起',
+      searchPlaceholder: '搜索证据、符号、工具输出...',
+      filterAll: '全部',
+      filterTool: '工具',
+      noMatches: '当前搜索或筛选条件下无匹配项。',
+      resetFilter: '重置筛选',
+      loadMorePrefix: '展开更多（剩余 ',
+      loadMoreSuffix: ' 条）',
       summarySec: '执行摘要与还原结论',
       algoSec: '已还原算法与协议契约',
       endpointsSec: '已验证接口与交付产物清单',
@@ -1711,13 +2000,53 @@ function getExportCopy(locale) {
         gateway_route: 'OpenAPI 网关',
         deploy_bundle: '生产交付包',
       },
+      kindMap: {
+        symbol: '符号',
+        endpoint: '接口',
+        crypto: '加密',
+        hook: 'Hook',
+        parity: '校验',
+        gateway: '网关',
+        deploy: '交付',
+        finding: '发现',
+        tool: '工具',
+      },
+      artCatMap: {
+        apk: 'APK',
+        native: 'Native SO',
+        script: '脚本',
+        openapi: 'OpenAPI',
+        docker: 'Docker',
+        config: '配置',
+        artifact: '产物',
+      },
       stepPrefix: '步骤',
-      evidenceTitle: '结构化证据',
-      toolsTitle: '工具调用与输出',
+      evidenceTitle: '证据明细',
+      toolsTitle: '工具调用记录',
       artifactsTitle: '产物与脚本路径',
       endpointsTitle: '已验证接口',
+      connectedEdgesTitle: '上下游关联链路',
+      incomingTitle: '上游输入',
+      outgoingTitle: '下游输出',
       formulaTitle: '还原算法 / 契约',
       blockerTitle: '阻塞 / 缺口说明',
+      provenanceLabel: '佐证来源',
+      revisionPrefix: '已校正 v',
+      revisionReason: '修订理由',
+      previousValue: '修订前旧值',
+      planLabel: '执行计划',
+      thinkingLabel: '推理过程',
+      argsLabel: '调用参数 (JSON)',
+      outputLabel: '返回输出',
+      errorLabel: '错误详情',
+      artifactPath: '完整路径',
+      artifactDetail: '来源与说明',
+      upstreamLabel: '上游节点',
+      downstreamLabel: '下游节点',
+      sourceEvidenceTitle: '上游节点证据',
+      targetEvidenceTitle: '下游节点证据',
+      toolOk: '成功',
+      toolErr: '失败',
       noRows: '暂无记录',
       generatedAt: '生成时间',
     }
@@ -1746,10 +2075,21 @@ function getExportCopy(locale) {
     nextBtn: 'Next',
     closeBtn: 'Close',
     fitBtn: 'Fit View',
-    panHint: 'Drag to pan · Scroll to zoom · Click any node or edge to inspect evidence',
+    panHint: 'Drag to pan · Scroll to zoom · Click to inspect · Double-click node for wide expanded view',
     inspectorNode: 'Node Evidence Inspector',
     inspectorEdge: 'Causal Link Inspector',
-    inspectorEmpty: 'Click any node or edge on the architecture canvas to inspect structured evidence, tool invocations, and artifact paths.',
+    inspectorEmpty: 'Click any node or edge on the architecture canvas to inspect expandable evidence, tool call args/outputs, artifacts, and connected links.',
+    widenBtn: 'Widen',
+    narrowBtn: 'Narrow',
+    expandAll: 'Expand All',
+    collapseAll: 'Collapse All',
+    searchPlaceholder: 'Search evidence, symbols, tool outputs...',
+    filterAll: 'All',
+    filterTool: 'Tools',
+    noMatches: 'No items match the current search or filter.',
+    resetFilter: 'Reset filter',
+    loadMorePrefix: 'Show more (',
+    loadMoreSuffix: ' remaining)',
     summarySec: 'Executive Synthesis & Verdict',
     algoSec: 'Recovered Algorithm & Contract',
     endpointsSec: 'Verified Endpoints & Delivery Artifacts',
@@ -1780,13 +2120,53 @@ function getExportCopy(locale) {
       gateway_route: 'OpenAPI Gateway',
       deploy_bundle: 'Delivery Bundle',
     },
+    kindMap: {
+      symbol: 'Symbol',
+      endpoint: 'API',
+      crypto: 'Crypto',
+      hook: 'Hook',
+      parity: 'Parity',
+      gateway: 'Gateway',
+      deploy: 'Deploy',
+      finding: 'Finding',
+      tool: 'Tool',
+    },
+    artCatMap: {
+      apk: 'APK',
+      native: 'Native SO',
+      script: 'Script',
+      openapi: 'OpenAPI',
+      docker: 'Docker',
+      config: 'Config',
+      artifact: 'Artifact',
+    },
     stepPrefix: 'Step',
-    evidenceTitle: 'Structured Evidence',
-    toolsTitle: 'Tool Calls & Outputs',
+    evidenceTitle: 'Evidence Details',
+    toolsTitle: 'Tool Call Records',
     artifactsTitle: 'Artifacts & Script Paths',
     endpointsTitle: 'Verified Endpoints',
+    connectedEdgesTitle: 'Connected Call Chain',
+    incomingTitle: 'Incoming',
+    outgoingTitle: 'Outgoing',
     formulaTitle: 'Recovered Algorithm',
     blockerTitle: 'Blocker / Gap Detail',
+    provenanceLabel: 'Evidence Provenance',
+    revisionPrefix: 'Revised v',
+    revisionReason: 'Revision Reason',
+    previousValue: 'Previous Value',
+    planLabel: 'Plan',
+    thinkingLabel: 'Reasoning / Thinking',
+    argsLabel: 'Arguments (JSON)',
+    outputLabel: 'Output',
+    errorLabel: 'Error',
+    artifactPath: 'Full Path',
+    artifactDetail: 'Source / Detail',
+    upstreamLabel: 'Upstream Source',
+    downstreamLabel: 'Downstream Target',
+    sourceEvidenceTitle: 'Source Node Evidence',
+    targetEvidenceTitle: 'Target Node Evidence',
+    toolOk: 'OK',
+    toolErr: 'Error',
     noRows: 'No entries recorded',
     generatedAt: 'Generated',
   }
@@ -1794,8 +2174,10 @@ function getExportCopy(locale) {
 
 /**
  * Generate a single-file, zero-external-CDN, XSS-safe, self-contained Commercial
- * Interactive HTML Executive Brief with pan/zoom SVG, clickable node/edge inspector,
- * Replay Call Chain animation, phase filters, KPI cards, evidence tables, and theme toggle.
+ * Interactive HTML Executive Brief with pan/zoom SVG, clickable node/edge inspector
+ * with expandable <details> accordions, search/kind filtering, expand/collapse all,
+ * inspector widen mode, Replay Call Chain animation, phase filters, KPI cards,
+ * evidence tables, and theme toggle.
  *
  * @param {object|null} session
  * @param {object|null} graph
@@ -1821,22 +2203,32 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
     .join('')
 
   const artifactRows = (g.meta?.deploymentPaths || [])
-    .map(
-      (p) =>
-        `<div class="copy-item artifact"><code class="mono">${escapeHtml(p)}</code><button type="button" class="mini-copy" data-copy="${escapeHtml(p)}">${escapeHtml(copy.copyBtn)}</button></div>`,
-    )
+    .map((item) => {
+      const p = typeof item === 'string' ? item : cleanStr(item?.path || item?.label)
+      if (!p) return ''
+      return `<div class="copy-item artifact"><code class="mono">${escapeHtml(p)}</code><button type="button" class="mini-copy" data-copy="${escapeHtml(p)}">${escapeHtml(copy.copyBtn)}</button></div>`
+    })
+    .filter(Boolean)
     .join('')
 
   const blackboardRows = (g.meta?.blackboard || [])
-    .slice(0, 40)
-    .map(
-      (b) => `<tr>
+    .map((b) => {
+      const val = String(b.value || '')
+      const isLongVal = val.length > 96 || val.includes('\n')
+      const valCell = isLongVal
+        ? `<details class="tbl-details"><summary class="mono">${escapeHtml(truncateText(val, 84))}</summary><pre class="ins-pre mono" style="margin-top:6px;">${escapeHtml(val)}</pre></details>`
+        : `<code class="mono">${escapeHtml(val)}</code>`
+      const revPill =
+        Number(b.revision) > 0
+          ? ` <span class="rev-pill">${escapeHtml(copy.revisionPrefix + b.revision)}</span>`
+          : ''
+      return `<tr>
         <td><span class="tag">${escapeHtml(b.kind)}</span></td>
-        <td class="strong">${escapeHtml(b.title)}</td>
-        <td><code class="mono">${escapeHtml(b.value)}</code></td>
+        <td class="strong">${escapeHtml(b.title)}${revPill}</td>
+        <td>${valCell}</td>
         <td class="muted">${escapeHtml(b.evidence || '—')}</td>
-      </tr>`,
-    )
+      </tr>`
+    })
     .join('')
 
   const laneRows = (g.meta?.lanes || [])
@@ -1886,7 +2278,7 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
       --bg-subtle: rgba(255, 255, 255, 0.04);
       --border-subtle: rgba(255, 255, 255, 0.07);
       --border-default: rgba(255, 255, 255, 0.12);
-      --border-strong: rgba(255, 255, 255, 0.20);
+      --border-strong: rgba(255, 255, 255, 0.22);
       --text-primary: #eceef4;
       --text-secondary: #a8b0c0;
       --text-muted: #767f92;
@@ -1902,7 +2294,9 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
       --purple: #c084fc;
       --purple-soft: rgba(192, 132, 252, 0.14);
       --danger: #f87171;
+      --danger-soft: rgba(248, 113, 113, 0.14);
       --shadow: 0 12px 32px rgba(0, 0, 0, 0.42);
+      --shadow-lg: 0 20px 54px rgba(0, 0, 0, 0.65);
     }
     html[data-theme="light"] {
       --bg-app: #f6f7f9;
@@ -1927,7 +2321,9 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
       --purple: #7c3aed;
       --purple-soft: rgba(124, 58, 237, 0.11);
       --danger: #dc2626;
+      --danger-soft: rgba(220, 38, 38, 0.10);
       --shadow: 0 10px 28px rgba(15, 23, 42, 0.10);
+      --shadow-lg: 0 18px 46px rgba(15, 23, 42, 0.18);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -1953,11 +2349,12 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
     }
     .chip.ready { background: var(--success-soft); border-color: var(--success); color: var(--success); font-weight: 600; }
     .btn {
-      display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
+      display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 11px;
       border-radius: 8px; border: 1px solid var(--border-default); background: var(--bg-elevated);
       color: var(--text-primary); font-size: 12px; font-weight: 500; cursor: pointer;
     }
     .btn:hover { border-color: var(--border-strong); }
+    .btn.sm { height: 26px; padding: 0 9px; font-size: 11px; border-radius: 6px; }
     .btn.primary { background: var(--accent); border-color: var(--accent); color: #0b0c10; font-weight: 600; }
     html[data-theme="light"] .btn.primary { color: #ffffff; }
     .btn.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
@@ -1985,7 +2382,7 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
     }
     .filter-pill:hover { background: var(--bg-subtle); color: var(--text-primary); }
     .filter-pill.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
-    .canvas-split { display: flex; position: relative; min-height: 560px; height: 62vh; max-height: 760px; }
+    .canvas-split { display: flex; position: relative; min-height: 580px; height: 66vh; max-height: 820px; overflow: hidden; }
     .viewport {
       flex: 1; position: relative; overflow: hidden; cursor: grab; user-select: none;
       background: radial-gradient(circle at 50% 0%, var(--accent-soft), transparent 55%), var(--bg-app);
@@ -2007,25 +2404,107 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
     .walkthrough-bar.open { display: flex; }
     .wt-label { font-size: 12px; font-weight: 600; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .inspector {
-      width: 370px; max-width: 44vw; border-left: 1px solid var(--border-default);
-      background: var(--bg-surface); overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px;
+      width: 380px; max-width: 46vw; border-left: 1px solid var(--border-default);
+      background: var(--bg-surface); overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;
+      transition: width 180ms ease, box-shadow 180ms ease;
     }
-    .ins-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--border-subtle); padding-bottom: 10px; }
+    .inspector.wide {
+      position: absolute; top: 0; right: 0; bottom: 0; width: min(760px, 70%); max-width: 100%;
+      z-index: 10; box-shadow: var(--shadow-lg); border-left-color: var(--border-strong);
+    }
+    .ins-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--border-subtle); padding-bottom: 10px; }
+    .ins-head-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
     .ins-kicker { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--accent); }
     .ins-title { font-size: 15px; font-weight: 700; margin-top: 2px; word-break: break-word; }
+    .ins-sub { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; word-break: break-word; }
+    .ins-toolbar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      padding: 6px 8px; border-radius: 8px; background: var(--bg-subtle); border: 1px solid var(--border-subtle);
+    }
+    .ins-counts { font-size: 11px; color: var(--text-muted); }
+    .ins-filter-box { display: flex; flex-direction: column; gap: 6px; }
+    .ins-search {
+      width: 100%; height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border-default);
+      background: var(--bg-app); color: var(--text-primary); font-size: 12px; outline: none;
+    }
+    .ins-search:focus { border-color: var(--accent); }
+    .chip-bar { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .kind-chip {
+      height: 22px; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border-subtle);
+      background: var(--bg-subtle); color: var(--text-secondary); font-size: 11px; cursor: pointer;
+    }
+    .kind-chip.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 600; }
     .ins-sec { display: flex; flex-direction: column; gap: 6px; }
     .ins-sec-title { font-size: 11.5px; font-weight: 600; color: var(--text-secondary); }
     .ins-text { font-size: 12.5px; color: var(--text-secondary); white-space: pre-wrap; word-break: break-word; }
     .ins-pre {
       padding: 10px; border-radius: 8px; background: var(--bg-app); border: 1px solid var(--border-subtle);
-      font-size: 11.5px; color: var(--text-primary); white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: auto;
+      font-size: 11.5px; color: var(--text-primary); white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto;
     }
+    .ins-pre.err { border-color: var(--danger); background: var(--danger-soft); color: var(--danger); }
+    details.sec-details {
+      border: 1px solid var(--border-subtle); border-radius: 10px; background: var(--bg-elevated); overflow: hidden;
+    }
+    details.sec-details > summary {
+      list-style: none; cursor: pointer; padding: 8px 11px; display: flex; align-items: center; justify-content: space-between;
+      gap: 8px; font-size: 12px; font-weight: 600; color: var(--text-primary); user-select: none;
+      background: var(--bg-subtle);
+    }
+    details.sec-details > summary::-webkit-details-marker { display: none; }
+    details.sec-details > summary::before { content: '▸'; color: var(--text-muted); margin-right: 4px; display: inline-block; transition: transform 140ms ease; }
+    details.sec-details[open] > summary::before { transform: rotate(90deg); color: var(--accent); }
+    .sec-body { padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+    details.item-details {
+      border: 1px solid var(--border-subtle); border-radius: 8px; background: var(--bg-surface); overflow: hidden;
+    }
+    details.item-details[open] { border-color: var(--border-default); }
+    details.item-details > summary {
+      list-style: none; cursor: pointer; padding: 7px 9px; display: flex; align-items: center; gap: 6px;
+      font-size: 12px; user-select: none; min-width: 0;
+    }
+    details.item-details > summary::-webkit-details-marker { display: none; }
+    details.item-details > summary::before { content: '▸'; font-size: 10px; color: var(--text-muted); flex-shrink: 0; transition: transform 140ms ease; }
+    details.item-details[open] > summary::before { transform: rotate(90deg); color: var(--accent); }
+    .item-summary-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+    .item-summary-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .item-title { font-size: 12px; font-weight: 600; color: var(--text-primary); word-break: break-word; }
+    .item-preview { font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    details.item-details[open] .item-preview { display: none; }
+    .item-body {
+      padding: 8px 10px 10px; border-top: 1px solid var(--border-subtle); background: var(--bg-subtle);
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .sub-block { display: flex; flex-direction: column; gap: 4px; }
+    .sub-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; font-weight: 600; color: var(--text-muted); }
+    .meta-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 10.5px; color: var(--text-muted); }
+    .rev-box {
+      padding: 8px 10px; border-radius: 7px; background: var(--warning-soft); border: 1px solid var(--warning);
+      display: flex; flex-direction: column; gap: 4px; font-size: 11.5px;
+    }
+    .rev-pill {
+      display: inline-flex; padding: 1px 6px; border-radius: 999px; background: var(--warning-soft);
+      color: var(--warning); font-size: 10px; font-weight: 600;
+    }
+    .edge-link-btn {
+      width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 7px 9px; border-radius: 7px; border: 1px solid var(--border-subtle); background: var(--bg-surface);
+      color: var(--text-primary); font-size: 11.5px; cursor: pointer; text-align: left;
+    }
+    .edge-link-btn:hover { border-color: var(--accent-border); background: var(--accent-soft); }
+    .load-more-btn {
+      width: 100%; height: 28px; border-radius: 7px; border: 1px dashed var(--border-default);
+      background: var(--bg-subtle); color: var(--accent); font-size: 11.5px; font-weight: 600; cursor: pointer;
+    }
+    .load-more-btn:hover { border-color: var(--accent); background: var(--accent-soft); }
     .ev-item { padding: 8px 10px; border-radius: 8px; background: var(--bg-subtle); border: 1px solid var(--border-subtle); display: flex; flex-direction: column; gap: 3px; }
     .ev-item-title { font-size: 12px; font-weight: 600; color: var(--text-primary); }
-    .ev-item-val { font-size: 11.5px; color: var(--accent); word-break: break-all; }
     .ev-item-note { font-size: 11px; color: var(--text-muted); }
     .section-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
-    @media (max-width: 960px) { .section-grid { grid-template-columns: 1fr; } .canvas-split { flex-direction: column; height: auto; } .inspector { width: 100%; max-width: 100%; border-left: none; border-top: 1px solid var(--border-default); } }
+    @media (max-width: 960px) {
+      .section-grid { grid-template-columns: 1fr; }
+      .canvas-split { flex-direction: column; height: auto; }
+      .inspector, .inspector.wide { position: static; width: 100%; max-width: 100%; border-left: none; border-top: 1px solid var(--border-default); }
+    }
     .panel { padding: 16px 18px; border-radius: 14px; background: var(--bg-surface); border: 1px solid var(--border-default); display: flex; flex-direction: column; gap: 12px; }
     .panel h2 { font-size: 14px; font-weight: 700; }
     .copy-list { display: flex; flex-direction: column; gap: 6px; }
@@ -2036,8 +2515,8 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
     .copy-item.artifact { background: var(--success-soft); color: var(--success); }
     .copy-item code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .mini-copy {
-      flex-shrink: 0; padding: 3px 8px; border-radius: 6px; border: 1px solid var(--border-default);
-      background: var(--bg-surface); color: var(--text-secondary); font-size: 11px; cursor: pointer;
+      flex-shrink: 0; padding: 2px 7px; border-radius: 6px; border: 1px solid var(--border-default);
+      background: var(--bg-surface); color: var(--text-secondary); font-size: 10.5px; cursor: pointer;
     }
     .mini-copy:hover { color: var(--text-primary); border-color: var(--border-strong); }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
@@ -2045,12 +2524,14 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
     th { font-size: 11px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
     td.strong { font-weight: 600; color: var(--text-primary); }
     td.muted { color: var(--text-secondary); }
-    .tag { display: inline-block; padding: 2px 7px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 600; }
-    .pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+    .tbl-details summary { cursor: pointer; color: var(--accent); font-size: 11.5px; }
+    .tag { display: inline-block; padding: 1px 6px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); font-size: 10.5px; font-weight: 600; }
+    .pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600; }
     .st-verified { background: var(--success-soft); color: var(--success); }
     .st-active { background: var(--accent-soft); color: var(--accent); }
     .st-blocked { background: var(--warning-soft); color: var(--warning); }
     .st-pending { background: var(--bg-subtle); color: var(--text-muted); }
+    .st-err { background: var(--danger-soft); color: var(--danger); }
     .footer-note { font-size: 11.5px; color: var(--text-muted); text-align: right; }
   </style>
 </head>
@@ -2164,6 +2645,7 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
       var copy = payload.copy || {};
       var isZh = Boolean(payload.isZh);
       var SVG_NS = 'http://www.w3.org/2000/svg';
+      var PAGE_SIZE = 25;
 
       var svg = document.getElementById('graphSvg');
       var viewport = document.getElementById('viewport');
@@ -2177,6 +2659,12 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
         zoom: 1, panX: 20, panY: 20, phaseFilter: 0,
         selectedNodeId: graph.nodes[0] ? graph.nodes[0].id : '',
         selectedEdgeId: '', hoveredNodeId: '',
+        inspectorWide: false,
+        allExpanded: false,
+        searchQuery: '',
+        kindFilter: 'all',
+        evidenceLimit: PAGE_SIZE,
+        toolLimit: PAGE_SIZE,
         wtActive: false, wtPlaying: false, wtIndex: 0, wtTimer: null,
         panning: false, panMoved: false, startX: 0, startY: 0, origX: 0, origY: 0
       };
@@ -2206,6 +2694,29 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
       function trunc(s, max) {
         var str = String(s || '');
         return str.length <= max ? str : str.slice(0, max - 1) + '…';
+      }
+
+      function fmtDur(ms) {
+        var n = Number(ms);
+        if (!isFinite(n) || n <= 0) return '';
+        if (n < 1000) return Math.round(n) + 'ms';
+        return (n / 1000).toFixed(1) + 's';
+      }
+
+      function makeCopyBtn(text, parent) {
+        var btn = dom('button', 'mini-copy', copy.copyBtn || 'Copy', parent);
+        btn.type = 'button';
+        btn.addEventListener('click', function (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(String(text || '')).then(function () {
+              btn.textContent = copy.copiedBtn || 'Copied';
+              setTimeout(function () { btn.textContent = copy.copyBtn || 'Copy'; }, 1200);
+            });
+          }
+        });
+        return btn;
       }
 
       function toneColor(tone) {
@@ -2251,8 +2762,174 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
         return { nodes: ns, edges: es };
       }
 
+      function selectNodeById(nodeId, widenAndExpand) {
+        state.selectedEdgeId = '';
+        state.selectedNodeId = nodeId;
+        state.searchQuery = '';
+        state.kindFilter = 'all';
+        state.evidenceLimit = PAGE_SIZE;
+        state.toolLimit = PAGE_SIZE;
+        state.allExpanded = Boolean(widenAndExpand);
+        if (widenAndExpand) {
+          state.inspectorWide = true;
+        }
+        renderGraph();
+        renderInspector();
+      }
+
+      function renderEvidenceItem(ev, parent, openByDefault) {
+        var det = dom('details', 'item-details', null, parent);
+        if (openByDefault) det.open = true;
+        var sum = dom('summary', null, null, det);
+        var main = dom('div', 'item-summary-main', null, sum);
+        var top = dom('div', 'item-summary-top', null, main);
+        dom('span', 'tag mono', (copy.kindMap || {})[ev.kind] || ev.kind || 'finding', top);
+        dom('span', 'item-title', ev.title || '', top);
+        if (Number(ev.revision) > 0) {
+          dom('span', 'rev-pill', (copy.revisionPrefix || 'v') + ev.revision, top);
+        }
+        dom('div', 'item-preview mono', trunc(String(ev.value || '').split('\\n').join(' '), 90), main);
+        makeCopyBtn(ev.value || '', sum);
+
+        var body = dom('div', 'item-body', null, det);
+        var valBlock = dom('div', 'sub-block', null, body);
+        var valHead = dom('div', 'sub-head', null, valBlock);
+        dom('span', null, copy.colValue || 'Value', valHead);
+        makeCopyBtn(ev.value || '', valHead);
+        dom('pre', 'ins-pre mono', ev.value || '', valBlock);
+
+        if (ev.evidence) {
+          var provBlock = dom('div', 'sub-block', null, body);
+          dom('div', 'sub-head', copy.provenanceLabel || 'Provenance', provBlock);
+          dom('div', 'ins-text', ev.evidence, provBlock);
+        }
+
+        var metaParts = [];
+        if (ev.phase) metaParts.push('P0' + ev.phase);
+        if (ev.role) metaParts.push(ev.role);
+        if (ev.model) metaParts.push(ev.model);
+        if (ev.timestamp) metaParts.push(ev.timestamp);
+        if (metaParts.length) {
+          dom('div', 'meta-row mono', metaParts.join(' · '), body);
+        }
+
+        if (Number(ev.revision) > 0 || ev.previous_value || ev.update_reason) {
+          var revBox = dom('div', 'rev-box', null, body);
+          if (ev.update_reason) {
+            dom('div', 'ev-item-title', (copy.revisionReason || 'Reason') + ': ' + ev.update_reason, revBox);
+          }
+          if (ev.previous_value) {
+            dom('div', 'sub-head', copy.previousValue || 'Previous Value', revBox);
+            dom('pre', 'ins-pre mono', ev.previous_value, revBox);
+          }
+        }
+      }
+
+      function renderToolItem(tc, parent, openByDefault) {
+        var det = dom('details', 'item-details', null, parent);
+        if (openByDefault) det.open = true;
+        var sum = dom('summary', null, null, det);
+        var main = dom('div', 'item-summary-main', null, sum);
+        var top = dom('div', 'item-summary-top', null, main);
+        dom('span', 'tag mono', '#' + (tc.stepIndex || tc.index || 1), top);
+        dom('span', 'item-title mono', tc.tool || 'step', top);
+        dom('span', 'pill ' + (tc.ok ? 'st-verified' : 'st-err'), tc.ok ? (copy.toolOk || 'OK') : (copy.toolErr || 'ERR'), top);
+        var dur = fmtDur(tc.durationMs);
+        if (dur) dom('span', 'meta-row mono num', dur, top);
+        if (tc.plan) {
+          dom('div', 'item-preview', trunc(tc.plan, 90), main);
+        }
+
+        var body = dom('div', 'item-body', null, det);
+        if (tc.plan) {
+          var pBlk = dom('div', 'sub-block', null, body);
+          dom('div', 'sub-head', copy.planLabel || 'Plan', pBlk);
+          dom('div', 'ins-text', tc.plan, pBlk);
+        }
+        if (tc.thinking) {
+          var thDet = dom('details', 'item-details', null, body);
+          if (state.allExpanded) thDet.open = true;
+          dom('summary', null, copy.thinkingLabel || 'Thinking', thDet);
+          var thBody = dom('div', 'item-body', null, thDet);
+          dom('pre', 'ins-pre mono', tc.thinking, thBody);
+        }
+        if (tc.args) {
+          var aBlk = dom('div', 'sub-block', null, body);
+          var aHead = dom('div', 'sub-head', null, aBlk);
+          dom('span', null, copy.argsLabel || 'Args', aHead);
+          makeCopyBtn(tc.args, aHead);
+          dom('pre', 'ins-pre mono', tc.args, aBlk);
+        }
+        if (tc.output) {
+          var oBlk = dom('div', 'sub-block', null, body);
+          var oHead = dom('div', 'sub-head', null, oBlk);
+          dom('span', null, copy.outputLabel || 'Output', oHead);
+          makeCopyBtn(tc.output, oHead);
+          dom('pre', 'ins-pre mono', tc.output, oBlk);
+        }
+        if (tc.error) {
+          var eBlk = dom('div', 'sub-block', null, body);
+          var eHead = dom('div', 'sub-head', null, eBlk);
+          dom('span', null, copy.errorLabel || 'Error', eHead);
+          makeCopyBtn(tc.error, eHead);
+          dom('pre', 'ins-pre mono err', tc.error, eBlk);
+        }
+      }
+
+      function renderArtifactItem(art, parent, openByDefault) {
+        var rec = typeof art === 'string'
+          ? { path: art, label: art.split('/').pop() || art, category: 'artifact', detail: '' }
+          : art;
+        var det = dom('details', 'item-details', null, parent);
+        if (openByDefault) det.open = true;
+        var sum = dom('summary', null, null, det);
+        var main = dom('div', 'item-summary-main', null, sum);
+        var top = dom('div', 'item-summary-top', null, main);
+        dom('span', 'tag mono', (copy.artCatMap || {})[rec.category] || rec.category || 'artifact', top);
+        dom('span', 'item-title mono', rec.label || rec.path || '', top);
+        dom('div', 'item-preview mono', rec.path || '', main);
+        makeCopyBtn(rec.path || '', sum);
+
+        var body = dom('div', 'item-body', null, det);
+        var pBlk = dom('div', 'sub-block', null, body);
+        var pHead = dom('div', 'sub-head', null, pBlk);
+        dom('span', null, copy.artifactPath || 'Path', pHead);
+        makeCopyBtn(rec.path || '', pHead);
+        dom('pre', 'ins-pre mono', rec.path || '', pBlk);
+        if (rec.detail) {
+          var dBlk = dom('div', 'sub-block', null, body);
+          dom('div', 'sub-head', copy.artifactDetail || 'Detail', dBlk);
+          dom('div', 'ins-text', rec.detail, dBlk);
+        }
+      }
+
+      function appendHeaderControls(parent, hasExpandables) {
+        var actions = dom('div', 'ins-head-actions', null, parent);
+        if (hasExpandables) {
+          var expBtn = dom('button', 'btn sm', state.allExpanded ? copy.collapseAll : copy.expandAll, actions);
+          expBtn.type = 'button';
+          expBtn.addEventListener('click', function () {
+            state.allExpanded = !state.allExpanded;
+            inspector.querySelectorAll('details').forEach(function (d) {
+              d.open = state.allExpanded;
+            });
+            expBtn.textContent = state.allExpanded ? copy.collapseAll : copy.expandAll;
+          });
+        }
+        var wideBtn = dom('button', 'btn sm' + (state.inspectorWide ? ' active' : ''), state.inspectorWide ? copy.narrowBtn : copy.widenBtn, actions);
+        wideBtn.type = 'button';
+        wideBtn.addEventListener('click', function () {
+          state.inspectorWide = !state.inspectorWide;
+          inspector.classList.toggle('wide', state.inspectorWide);
+          wideBtn.classList.toggle('active', state.inspectorWide);
+          wideBtn.textContent = state.inspectorWide ? copy.narrowBtn : copy.widenBtn;
+        });
+      }
+
       function renderInspector() {
+        inspector.classList.toggle('wide', state.inspectorWide);
         while (inspector.firstChild) inspector.removeChild(inspector.firstChild);
+
         if (state.selectedEdgeId && edgeMap[state.selectedEdgeId]) {
           var edge = edgeMap[state.selectedEdgeId];
           var src = nodeMap[edge.from];
@@ -2261,72 +2938,260 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
           var left = dom('div', null, null, head);
           dom('div', 'ins-kicker', copy.inspectorEdge, left);
           dom('div', 'ins-title', isZh ? edge.labelZh : edge.labelEn, left);
-          dom('span', 'pill st-' + edge.status, (copy.statusMap || {})[edge.status] || edge.status, head);
-          var sec = dom('div', 'ins-sec', null, inspector);
-          dom('div', 'ins-text', (src ? src.title : edge.from) + ' → ' + (dst ? dst.title : edge.to), sec);
-          if (edge.detail) dom('p', 'ins-text', edge.detail, sec);
+          dom('span', 'pill st-' + edge.status, (copy.statusMap || {})[edge.status] || edge.status, left);
+          appendHeaderControls(head, true);
+
+          var jumpSec = dom('div', 'ins-sec', null, inspector);
+          if (src) {
+            var bSrc = dom('button', 'edge-link-btn', null, jumpSec);
+            bSrc.type = 'button';
+            dom('span', 'ins-text', (copy.upstreamLabel || 'Source') + ': ' + src.title, bSrc);
+            dom('span', 'tag mono', '→', bSrc);
+            bSrc.addEventListener('click', function () { selectNodeById(src.id, false); });
+          }
+          if (dst) {
+            var bDst = dom('button', 'edge-link-btn', null, jumpSec);
+            bDst.type = 'button';
+            dom('span', 'ins-text', (copy.downstreamLabel || 'Target') + ': ' + dst.title, bDst);
+            dom('span', 'tag mono', '→', bDst);
+            bDst.addEventListener('click', function () { selectNodeById(dst.id, false); });
+          }
+          if (edge.detail) {
+            var dSec = dom('details', 'sec-details', null, inspector);
+            dSec.open = true;
+            dom('summary', null, copy.summarySec || 'Detail', dSec);
+            var dBody = dom('div', 'sec-body', null, dSec);
+            dom('p', 'ins-text', edge.detail, dBody);
+          }
+          if (src && src.evidence && src.evidence.length) {
+            var srcSec = dom('details', 'sec-details', null, inspector);
+            srcSec.open = true;
+            dom('summary', null, (copy.sourceEvidenceTitle || 'Source Evidence') + ' (' + src.evidence.length + ')', srcSec);
+            var srcBody = dom('div', 'sec-body', null, srcSec);
+            src.evidence.slice(0, 10).forEach(function (ev, i) { renderEvidenceItem(ev, srcBody, state.allExpanded || i === 0); });
+          }
+          if (dst && dst.evidence && dst.evidence.length) {
+            var dstSec = dom('details', 'sec-details', null, inspector);
+            dstSec.open = state.allExpanded;
+            dom('summary', null, (copy.targetEvidenceTitle || 'Target Evidence') + ' (' + dst.evidence.length + ')', dstSec);
+            var dstBody = dom('div', 'sec-body', null, dstSec);
+            dst.evidence.slice(0, 10).forEach(function (ev) { renderEvidenceItem(ev, dstBody, state.allExpanded); });
+          }
           return;
         }
+
         var node = nodeMap[state.selectedNodeId];
         if (!node) {
           dom('div', 'ins-kicker', copy.inspectorNode, inspector);
           dom('p', 'ins-text', copy.inspectorEmpty, inspector);
           return;
         }
+
+        var evList = Array.isArray(node.evidence) ? node.evidence : [];
+        var tcList = Array.isArray(node.toolCalls) ? node.toolCalls : [];
+        var artList = Array.isArray(node.artifacts) ? node.artifacts : [];
+        var epList = Array.isArray(node.endpoints) ? node.endpoints : [];
+        var inEdges = graph.edges.filter(function (e) { return e.to === node.id; });
+        var outEdges = graph.edges.filter(function (e) { return e.from === node.id; });
+
         var head2 = dom('div', 'ins-head', null, inspector);
         var l2 = dom('div', null, null, head2);
         dom('div', 'ins-kicker', ((copy.catMap || {})[node.category] || node.category) + ' · P0' + node.phase, l2);
         dom('div', 'ins-title', node.title, l2);
-        dom('span', 'pill st-' + node.status, (copy.statusMap || {})[node.status] || node.status, head2);
+        if (node.subtitle) dom('div', 'ins-sub mono', node.subtitle, l2);
+        dom('span', 'pill st-' + node.status, (copy.statusMap || {})[node.status] || node.status, l2);
+        appendHeaderControls(head2, evList.length + tcList.length + artList.length + inEdges.length + outEdges.length > 0);
 
+        if (node.blockerReason) {
+          var sb = dom('div', 'rev-box', null, inspector);
+          dom('div', 'ev-item-title', copy.blockerTitle, sb);
+          dom('div', 'ins-text', node.blockerReason, sb);
+        }
         if (node.summary) {
           var s1 = dom('div', 'ins-sec', null, inspector);
           dom('p', 'ins-text', node.summary, s1);
         }
-        if (node.blockerReason) {
-          var sb = dom('div', 'ev-item', null, inspector);
-          dom('div', 'ev-item-title', copy.blockerTitle, sb);
-          dom('div', 'ev-item-note', node.blockerReason, sb);
-        }
         if (node.formula) {
           var sf = dom('div', 'ins-sec', null, inspector);
-          dom('div', 'ins-sec-title', copy.formulaTitle, sf);
+          var sfHead = dom('div', 'sub-head', null, sf);
+          dom('span', null, copy.formulaTitle, sfHead);
+          makeCopyBtn(node.formula, sfHead);
           dom('pre', 'ins-pre mono', node.formula, sf);
         }
-        if (node.endpoints && node.endpoints.length) {
-          var se = dom('div', 'ins-sec', null, inspector);
-          dom('div', 'ins-sec-title', copy.endpointsTitle + ' (' + node.endpoints.length + ')', se);
-          node.endpoints.forEach(function (ep) {
-            var row = dom('div', 'copy-item', null, se);
+
+        var totalFilterable = evList.length + tcList.length;
+        if (totalFilterable >= 4) {
+          var fBox = dom('div', 'ins-filter-box', null, inspector);
+          var searchInput = dom('input', 'ins-search', null, fBox);
+          searchInput.type = 'search';
+          searchInput.placeholder = copy.searchPlaceholder || 'Search...';
+          searchInput.value = state.searchQuery;
+          searchInput.addEventListener('input', function () {
+            state.searchQuery = searchInput.value;
+            state.evidenceLimit = PAGE_SIZE;
+            state.toolLimit = PAGE_SIZE;
+            renderNodeAccordions(node, accContainer);
+          });
+
+          var chipBar = dom('div', 'chip-bar', null, fBox);
+          var distinctKinds = [];
+          evList.forEach(function (ev) {
+            var k = ev.kind || 'finding';
+            if (distinctKinds.indexOf(k) === -1) distinctKinds.push(k);
+          });
+          var chips = [{ id: 'all', label: (copy.filterAll || 'All') + ' (' + totalFilterable + ')' }];
+          distinctKinds.forEach(function (k) {
+            var cnt = evList.filter(function (e) { return (e.kind || 'finding') === k; }).length;
+            chips.push({ id: k, label: ((copy.kindMap || {})[k] || k) + ' (' + cnt + ')' });
+          });
+          if (tcList.length > 0) {
+            chips.push({ id: 'tool', label: (copy.filterTool || 'Tools') + ' (' + tcList.length + ')' });
+          }
+          chips.forEach(function (ch) {
+            var cBtn = dom('button', 'kind-chip' + (state.kindFilter === ch.id ? ' active' : ''), ch.label, chipBar);
+            cBtn.type = 'button';
+            cBtn.addEventListener('click', function () {
+              state.kindFilter = ch.id;
+              state.evidenceLimit = PAGE_SIZE;
+              state.toolLimit = PAGE_SIZE;
+              chipBar.querySelectorAll('.kind-chip').forEach(function (b) { b.classList.remove('active'); });
+              cBtn.classList.add('active');
+              renderNodeAccordions(node, accContainer);
+            });
+          });
+        }
+
+        var accContainer = dom('div', 'ins-sec', null, inspector);
+        renderNodeAccordions(node, accContainer);
+      }
+
+      function renderNodeAccordions(node, container) {
+        while (container.firstChild) container.removeChild(container.firstChild);
+        var q = String(state.searchQuery || '').trim().toLowerCase();
+        var kf = state.kindFilter || 'all';
+        var evList = Array.isArray(node.evidence) ? node.evidence : [];
+        var tcList = Array.isArray(node.toolCalls) ? node.toolCalls : [];
+        var artList = Array.isArray(node.artifacts) ? node.artifacts : [];
+        var epList = Array.isArray(node.endpoints) ? node.endpoints : [];
+        var inEdges = graph.edges.filter(function (e) { return e.to === node.id; });
+        var outEdges = graph.edges.filter(function (e) { return e.from === node.id; });
+
+        var matchedEv = kf === 'tool' ? [] : evList.filter(function (ev) {
+          if (kf !== 'all' && (ev.kind || 'finding') !== kf) return false;
+          if (!q) return true;
+          var hay = [ev.title, ev.value, ev.evidence, ev.kind, ev.role, ev.update_reason, ev.previous_value].join(' ').toLowerCase();
+          return hay.indexOf(q) !== -1;
+        });
+
+        var matchedTc = (kf !== 'all' && kf !== 'tool') ? [] : tcList.filter(function (tc) {
+          if (!q) return true;
+          var hay = [tc.tool, tc.plan, tc.thinking, tc.args, tc.output, tc.error, tc.role, tc.status].join(' ').toLowerCase();
+          return hay.indexOf(q) !== -1;
+        });
+
+        var matchedArt = artList.filter(function (art) {
+          if (!q) return true;
+          var hay = typeof art === 'string' ? art.toLowerCase() : [art.path, art.label, art.category, art.detail].join(' ').toLowerCase();
+          return hay.indexOf(q) !== -1;
+        });
+
+        if (epList.length > 0 && !q) {
+          var epDet = dom('details', 'sec-details', null, container);
+          epDet.open = state.allExpanded || epList.length <= 4;
+          dom('summary', null, (copy.endpointsTitle || 'Endpoints') + ' (' + epList.length + ')', epDet);
+          var epBody = dom('div', 'sec-body', null, epDet);
+          epList.forEach(function (ep) {
+            var row = dom('div', 'copy-item', null, epBody);
             dom('code', 'mono', ep, row);
+            makeCopyBtn(ep, row);
           });
         }
-        if (node.artifacts && node.artifacts.length) {
-          var sa = dom('div', 'ins-sec', null, inspector);
-          dom('div', 'ins-sec-title', copy.artifactsTitle + ' (' + node.artifacts.length + ')', sa);
-          node.artifacts.forEach(function (art) {
-            var row = dom('div', 'copy-item artifact', null, sa);
-            dom('code', 'mono', art, row);
+
+        if (kf !== 'tool' && (evList.length > 0 || matchedEv.length > 0)) {
+          var evDet = dom('details', 'sec-details', null, container);
+          evDet.open = true;
+          var evCountText = (q || kf !== 'all') ? (matchedEv.length + ' / ' + evList.length) : String(evList.length);
+          dom('summary', null, (copy.evidenceTitle || 'Evidence') + ' (' + evCountText + ')', evDet);
+          var evBody = dom('div', 'sec-body', null, evDet);
+          if (matchedEv.length === 0) {
+            dom('p', 'ins-text', copy.noMatches || 'No matches', evBody);
+          } else {
+            matchedEv.slice(0, state.evidenceLimit).forEach(function (ev, idx) {
+              renderEvidenceItem(ev, evBody, state.allExpanded || idx === 0);
+            });
+            if (matchedEv.length > state.evidenceLimit) {
+              var rem = matchedEv.length - state.evidenceLimit;
+              var moreBtn = dom('button', 'load-more-btn', (copy.loadMorePrefix || 'Show more (') + rem + (copy.loadMoreSuffix || ')'), evBody);
+              moreBtn.type = 'button';
+              moreBtn.addEventListener('click', function () {
+                state.evidenceLimit += PAGE_SIZE;
+                renderNodeAccordions(node, container);
+              });
+            }
+          }
+        }
+
+        if ((kf === 'all' || kf === 'tool') && tcList.length > 0) {
+          var tcDet = dom('details', 'sec-details', null, container);
+          tcDet.open = state.allExpanded || kf === 'tool' || evList.length === 0 || tcList.length <= 6;
+          var tcCountText = q ? (matchedTc.length + ' / ' + tcList.length) : String(tcList.length);
+          dom('summary', null, (copy.toolsTitle || 'Tool Calls') + ' (' + tcCountText + ')', tcDet);
+          var tcBody = dom('div', 'sec-body', null, tcDet);
+          if (matchedTc.length === 0) {
+            dom('p', 'ins-text', copy.noMatches || 'No matches', tcBody);
+          } else {
+            matchedTc.slice(0, state.toolLimit).forEach(function (tc, idx) {
+              renderToolItem(tc, tcBody, state.allExpanded || (evList.length === 0 && idx === 0));
+            });
+            if (matchedTc.length > state.toolLimit) {
+              var remT = matchedTc.length - state.toolLimit;
+              var moreT = dom('button', 'load-more-btn', (copy.loadMorePrefix || 'Show more (') + remT + (copy.loadMoreSuffix || ')'), tcBody);
+              moreT.type = 'button';
+              moreT.addEventListener('click', function () {
+                state.toolLimit += PAGE_SIZE;
+                renderNodeAccordions(node, container);
+              });
+            }
+          }
+        }
+
+        if (matchedArt.length > 0) {
+          var artDet = dom('details', 'sec-details', null, container);
+          artDet.open = state.allExpanded || matchedArt.length <= 5;
+          dom('summary', null, (copy.artifactsTitle || 'Artifacts') + ' (' + matchedArt.length + ')', artDet);
+          var artBody = dom('div', 'sec-body', null, artDet);
+          matchedArt.forEach(function (art) {
+            renderArtifactItem(art, artBody, state.allExpanded);
           });
         }
-        if (node.evidence && node.evidence.length) {
-          var sv = dom('div', 'ins-sec', null, inspector);
-          dom('div', 'ins-sec-title', copy.evidenceTitle + ' (' + node.evidence.length + ')', sv);
-          node.evidence.slice(0, 8).forEach(function (ev) {
-            var item = dom('div', 'ev-item', null, sv);
-            dom('div', 'ev-item-title', ev.title, item);
-            dom('div', 'ev-item-val mono', ev.value, item);
-            if (ev.evidence) dom('div', 'ev-item-note', ev.evidence, item);
-          });
-        }
-        if (node.toolCalls && node.toolCalls.length) {
-          var st = dom('div', 'ins-sec', null, inspector);
-          dom('div', 'ins-sec-title', copy.toolsTitle + ' (' + node.toolCalls.length + ')', st);
-          node.toolCalls.slice(0, 6).forEach(function (tc) {
-            var item = dom('div', 'ev-item', null, st);
-            dom('div', 'ev-item-title mono', tc.tool + ' (' + (tc.ok ? 'OK' : 'ERR') + ')', item);
-            if (tc.outputPreview) dom('pre', 'ins-pre mono', tc.outputPreview, item);
-          });
+
+        if (inEdges.length + outEdges.length > 0) {
+          var edgeDet = dom('details', 'sec-details', null, container);
+          edgeDet.open = state.allExpanded;
+          dom('summary', null, (copy.connectedEdgesTitle || 'Connected Edges') + ' (' + inEdges.length + ' / ' + outEdges.length + ')', edgeDet);
+          var edgeBody = dom('div', 'sec-body', null, edgeDet);
+          if (inEdges.length > 0) {
+            dom('div', 'sub-head', copy.incomingTitle || 'Incoming', edgeBody);
+            inEdges.forEach(function (e) {
+              var sNode = nodeMap[e.from];
+              var btn = dom('button', 'edge-link-btn', null, edgeBody);
+              btn.type = 'button';
+              dom('span', null, (sNode ? sNode.title : e.from) + ' · ' + (isZh ? e.labelZh : e.labelEn), btn);
+              dom('span', 'pill st-' + e.status, (copy.statusMap || {})[e.status] || e.status, btn);
+              btn.addEventListener('click', function () { if (sNode) selectNodeById(sNode.id, false); });
+            });
+          }
+          if (outEdges.length > 0) {
+            dom('div', 'sub-head', copy.outgoingTitle || 'Outgoing', edgeBody);
+            outEdges.forEach(function (e) {
+              var dNode = nodeMap[e.to];
+              var btn = dom('button', 'edge-link-btn', null, edgeBody);
+              btn.type = 'button';
+              dom('span', null, (isZh ? e.labelZh : e.labelEn) + ' → ' + (dNode ? dNode.title : e.to), btn);
+              dom('span', 'pill st-' + e.status, (copy.statusMap || {})[e.status] || e.status, btn);
+              btn.addEventListener('click', function () { if (dNode) selectNodeById(dNode.id, false); });
+            });
+          }
         }
       }
 
@@ -2390,6 +3255,7 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
             if (state.panMoved) return;
             state.selectedEdgeId = edge.id;
             state.selectedNodeId = '';
+            state.allExpanded = false;
             renderGraph();
             renderInspector();
           });
@@ -2424,10 +3290,11 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
           ng.addEventListener('click', function (ev) {
             ev.stopPropagation();
             if (state.panMoved) return;
-            state.selectedEdgeId = '';
-            state.selectedNodeId = node.id;
-            renderGraph();
-            renderInspector();
+            selectNodeById(node.id, false);
+          });
+          ng.addEventListener('dblclick', function (ev) {
+            ev.stopPropagation();
+            selectNodeById(node.id, true);
           });
         });
 
@@ -2453,12 +3320,9 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
         if (!graph.walkthrough.length) return;
         state.wtIndex = ((idx % graph.walkthrough.length) + graph.walkthrough.length) % graph.walkthrough.length;
         var id = graph.walkthrough[state.wtIndex];
-        state.selectedEdgeId = '';
-        state.selectedNodeId = id;
         var n = nodeMap[id];
         wtLabel.textContent = copy.stepPrefix + ' ' + (state.wtIndex + 1) + '/' + graph.walkthrough.length + ' · ' + (n ? n.title : id);
-        renderGraph();
-        renderInspector();
+        selectNodeById(id, false);
       }
 
       function stopWalkthroughTimer() {

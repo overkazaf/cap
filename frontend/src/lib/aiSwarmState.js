@@ -79,11 +79,44 @@ export const SWARM_BLACKBOARD_KINDS = [
   'deploy',
   'finding',
 ]
+export const SWARM_4D_PAPER_URL =
+  'https://overkazaf.github.io/blogs/posts/llm-deobfuscation-quarkslab-four-dimensional-framework/'
+export const SWARM_AUDIT_DIMENSIONS = [
+  'reasoning_depth',
+  'pattern_recognition',
+  'noise_filtering',
+  'context_integration',
+]
+export const SWARM_FIXATION_SIGNAL_CODES = [
+  'confidence_inflation',
+  'contradiction_blindness',
+  'echo_chamber',
+  'premature_lockin',
+  'artifact_claim_drift',
+]
+export const SWARM_HYPOTHESIS_STATUSES = [
+  'proposed',
+  'testing',
+  'verified',
+  'falsified',
+  'superseded',
+]
+export const SWARM_ARCHIVE_CATEGORIES = [
+  'static',
+  'dynamic',
+  'algorithm',
+  'deployment',
+  'verification',
+  'report',
+]
 
 const ROLE_META_MAP = new Map(SWARM_ROLES.map((r) => [r.id, r]))
 const MILESTONE_KEY_SET = new Set(SWARM_MILESTONES)
 const EXEC_MODE_SET = new Set(SWARM_EXEC_MODES)
 const GATE_STATUS_SET = new Set(SWARM_GATE_STATUSES)
+const AUDIT_DIM_SET = new Set(SWARM_AUDIT_DIMENSIONS)
+const HYPOTHESIS_STATUS_SET = new Set(SWARM_HYPOTHESIS_STATUSES)
+const ARCHIVE_CATEGORY_SET = new Set(SWARM_ARCHIVE_CATEGORIES)
 const LANE_PRECONDITION_STATUSES = new Set(['waiting_deps', 'blocked_deps'])
 const ACTIVE_SESSION_STATUSES = new Set(['running', 'synthesizing'])
 const ACTIVE_EVENT_PHASES = new Set([
@@ -101,6 +134,7 @@ const ACTIVE_EVENT_PHASES = new Set([
   'retrying',
   'milestone_updated',
   'steering_injected',
+  'fixation_alert',
 ])
 const TERMINAL_EVENT_PHASES = new Set(['completed', 'paused', 'cancelled', 'error'])
 
@@ -158,6 +192,9 @@ export function newIdleSwarmSession(caseId = '', caseName = '') {
     status: 'idle',
     lanes: [],
     blackboard: [],
+    hypotheses: [],
+    last_audit: null,
+    archive_path: '',
     synthesis: null,
     total_prompt_tokens: 0,
     total_completion_tokens: 0,
@@ -293,6 +330,7 @@ export const aiSwarmPhase = writable('')
 export const aiSwarmActiveCaseId = writable('')
 export const aiSwarmSessionsList = writable([])
 export const aiSwarmLaneActivity = writable({})
+export const aiSwarmArchive = writable(null)
 
 /**
  * Format a swarm live event (or raw backend status string) into a localized human-readable message.
@@ -381,6 +419,27 @@ export function formatSwarmLiveMessage(ev, tr = translate) {
       return tr('aiSwarm.live.steeringInjectedRole', { role: tr(meta.shortKey) })
     }
     return tr('aiSwarm.live.steeringInjected')
+  }
+
+  if (phase === 'fixation_alert') {
+    const cleanedDetail = rawMsg
+      .replace(
+        /^(?:(?:Anti-)?Fixation\s+alert(?:\s*\([^)]*\))?\s*:\s*|Narrative\s+fixation(?:\s+alert)?(?:\s*\([^)]*\))?\s*:\s*|反叙事固着预警(?:[（(][^）)]*[）)])?\s*[：:]\s*)/i,
+        '',
+      )
+      .trim()
+    if (role && ROLE_META_MAP.has(role)) {
+      const meta = getSwarmRoleMeta(role)
+      const roleLabel = tr(meta.shortKey)
+      if (cleanedDetail) {
+        return tr('aiSwarm.live.fixationAlertRoleDetail', { role: roleLabel, detail: cleanedDetail })
+      }
+      return tr('aiSwarm.live.fixationAlertRole', { role: roleLabel })
+    }
+    if (cleanedDetail) {
+      return tr('aiSwarm.live.fixationAlertDetail', { detail: cleanedDetail })
+    }
+    return tr('aiSwarm.live.fixationAlertFallback')
   }
 
   if (phase === 'progress_report') {
@@ -477,6 +536,18 @@ export function formatSwarmLiveMessage(ev, tr = translate) {
     )
     if (bbUpdatedFallback) {
       return tr('aiSwarm.live.blackboardUpdated', { title: bbUpdatedFallback[1].trim() })
+    }
+
+    const fixationFallback = rawMsg.match(
+      /^(?:(?:Anti-)?Fixation\s+alert|Narrative\s+fixation(?:\s+alert)?|反叙事固着预警)\s*[：:]\s*(.+)$/i,
+    )
+    if (fixationFallback) {
+      const detail = fixationFallback[1].trim()
+      if (role && ROLE_META_MAP.has(role)) {
+        const meta = getSwarmRoleMeta(role)
+        return tr('aiSwarm.live.fixationAlertRoleDetail', { role: tr(meta.shortKey), detail })
+      }
+      return tr('aiSwarm.live.fixationAlertDetail', { detail })
     }
 
     if (/^Live steering injected\b/i.test(rawMsg)) return tr('aiSwarm.live.steeringInjected')
@@ -952,6 +1023,316 @@ export function normalizePendingQuestion(raw) {
   }
 }
 
+function clampScore100(value, fallback = 0) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(100, Math.max(0, Math.round(n)))
+}
+
+function clampNonNegInt(value, fallback = 0) {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) return fallback
+  return Math.round(n)
+}
+
+function inferArchiveCategory(rawCategory, relPath = '') {
+  const clean = String(rawCategory || '').trim().toLowerCase()
+  if (ARCHIVE_CATEGORY_SET.has(clean)) return clean
+  if (clean === 'algo' || clean === 'workspace') return 'algorithm'
+  if (clean === 'deploy' || clean === 'bundle') return 'deployment'
+  if (clean === 'reports' || clean === 'writeup' || clean === 'writeups') return 'report'
+  const rel = String(relPath || '').trim().toLowerCase()
+  if (rel.startsWith('01-static/')) return 'static'
+  if (rel.startsWith('02-dynamic/')) return 'dynamic'
+  if (rel.startsWith('03-algorithm/')) return 'algorithm'
+  if (rel.startsWith('04-deployment/')) return 'deployment'
+  if (rel.startsWith('verification/')) return 'verification'
+  return 'report'
+}
+
+export function normalizeSwarmHypothesis(raw, fallbackIndex = 0) {
+  if (!raw || typeof raw !== 'object') return null
+  const claim = String(raw.claim || '').trim()
+  if (!claim) return null
+  const role = String(raw.role || '').trim()
+  const roleMeta = ROLE_META_MAP.get(role)
+  const rawPhase = Number(raw.phase)
+  const phase =
+    Number.isFinite(rawPhase) && rawPhase > 0
+      ? Math.round(rawPhase)
+      : roleMeta?.phase || 0
+
+  const rawStatus = String(raw.status || 'proposed').trim().toLowerCase()
+  let status = 'proposed'
+  if (HYPOTHESIS_STATUS_SET.has(rawStatus)) {
+    status = rawStatus
+  } else if (rawStatus === 'confirmed' || rawStatus === 'proven') {
+    status = 'verified'
+  } else if (rawStatus === 'rejected' || rawStatus === 'refuted' || rawStatus === 'disproved') {
+    status = 'falsified'
+  }
+
+  let confidence = 0
+  const rawConf = Number(raw.confidence)
+  if (Number.isFinite(rawConf) && rawConf > 0) {
+    const scaled = rawConf > 1 && rawConf <= 100 ? rawConf / 100 : rawConf
+    confidence = Math.round(Math.min(1, Math.max(0, scaled)) * 10000) / 10000
+  }
+
+  return {
+    id:
+      String(raw.id || '').trim() ||
+      `hyp-${phase || 0}-${role || 'swarm'}-${fallbackIndex}-${claim.slice(0, 16)}`,
+    phase,
+    role,
+    claim,
+    status,
+    confidence,
+    supporting_evidence: toCleanStringList(raw.supporting_evidence),
+    counter_evidence: toCleanStringList(raw.counter_evidence),
+    falsification_test:
+      typeof raw.falsification_test === 'string' ? raw.falsification_test.trim() : '',
+    backtrack_from_id:
+      typeof raw.backtrack_from_id === 'string' ? raw.backtrack_from_id.trim() : '',
+    created_at: typeof raw.created_at === 'string' ? raw.created_at : '',
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
+  }
+}
+
+function normalizeFourDimScore(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const dimension = String(raw.dimension || '').trim().toLowerCase()
+  if (!AUDIT_DIM_SET.has(dimension)) return null
+  const score = clampScore100(raw.score, 0)
+  const rawStatus = String(raw.status || '').trim().toLowerCase()
+  const status =
+    rawStatus === 'pass' || rawStatus === 'warn' || rawStatus === 'fail'
+      ? rawStatus
+      : score >= 75
+        ? 'pass'
+        : score >= 50
+          ? 'warn'
+          : 'fail'
+  return {
+    dimension,
+    score,
+    status,
+    evidence: toCleanStringList(raw.evidence),
+    deficits: toCleanStringList(raw.deficits),
+  }
+}
+
+function normalizeFixationSignal(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const code = String(raw.code || '').trim().toLowerCase()
+  const detail = String(raw.detail || '').trim()
+  if (!code && !detail) return null
+  const sevRaw = String(raw.severity || 'medium').trim().toLowerCase()
+  const severity = sevRaw === 'high' || sevRaw === 'low' ? sevRaw : 'medium'
+  const role = String(raw.role || '').trim()
+  const roleMeta = ROLE_META_MAP.get(role)
+  const rawPhase = Number(raw.phase)
+  const phase =
+    Number.isFinite(rawPhase) && rawPhase > 0
+      ? Math.round(rawPhase)
+      : roleMeta?.phase || 0
+  return {
+    code: code || 'fixation_signal',
+    severity,
+    phase,
+    role,
+    detail,
+    remedy: typeof raw.remedy === 'string' ? raw.remedy.trim() : '',
+  }
+}
+
+function normalizeArtifactCheck(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const path = String(raw.path || '').trim()
+  if (!path) return null
+  const passed = Boolean(raw.passed)
+  const syntaxOK = raw.syntax_ok === undefined ? passed : Boolean(raw.syntax_ok)
+  return {
+    path,
+    category: String(raw.category || 'workspace').trim().toLowerCase() || 'workspace',
+    passed,
+    syntax_ok: syntaxOK,
+    placeholders: toCleanStringList(raw.placeholders),
+    issues: toCleanStringList(raw.issues),
+    sha256: typeof raw.sha256 === 'string' ? raw.sha256.trim() : '',
+    size_bytes: clampNonNegInt(raw.size_bytes, 0),
+  }
+}
+
+export function normalizeFourDimAudit(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const dimensions = Array.isArray(raw.dimensions)
+    ? raw.dimensions.map(normalizeFourDimScore).filter(Boolean)
+    : []
+  const obfuscationProfile = toCleanStringList(raw.obfuscation_profile)
+  const fixationSignals = Array.isArray(raw.fixation_signals)
+    ? raw.fixation_signals.map(normalizeFixationSignal).filter(Boolean)
+    : []
+  const hypotheses = Array.isArray(raw.hypotheses)
+    ? raw.hypotheses.map((h, idx) => normalizeSwarmHypothesis(h, idx)).filter(Boolean)
+    : []
+  const artifactChecks = Array.isArray(raw.artifact_checks)
+    ? raw.artifact_checks.map(normalizeArtifactCheck).filter(Boolean)
+    : []
+  const falsificationActions = toCleanStringList(raw.falsification_actions)
+  const falsificationPrompt =
+    typeof raw.falsification_prompt === 'string' ? raw.falsification_prompt.trim() : ''
+
+  const hasContent = Boolean(
+    raw.case_id ||
+      raw.audited_at ||
+      raw.overall_verdict ||
+      dimensions.length > 0 ||
+      fixationSignals.length > 0 ||
+      hypotheses.length > 0 ||
+      artifactChecks.length > 0 ||
+      falsificationActions.length > 0 ||
+      falsificationPrompt ||
+      Number(raw.overall_score) > 0 ||
+      Number(raw.fixation_risk_score) > 0,
+  )
+  if (!hasContent) return null
+
+  const verdictRaw = String(raw.overall_verdict || '').trim().toLowerCase()
+  const overallVerdict =
+    verdictRaw === 'verified' ||
+    verdictRaw === 'needs_falsification' ||
+    verdictRaw === 'fixation_risk' ||
+    verdictRaw === 'incomplete'
+      ? verdictRaw
+      : 'incomplete'
+
+  const overallScore = clampScore100(raw.overall_score, 0)
+  const fixationRiskScore = clampScore100(raw.fixation_risk_score, 0)
+  const riskRaw = String(raw.fixation_risk_level || '').trim().toLowerCase()
+  const fixationRiskLevel =
+    riskRaw === 'low' || riskRaw === 'moderate' || riskRaw === 'high'
+      ? riskRaw
+      : fixationRiskScore >= 60
+        ? 'high'
+        : fixationRiskScore >= 30
+          ? 'moderate'
+          : 'low'
+
+  return {
+    case_id: typeof raw.case_id === 'string' ? raw.case_id.trim() : '',
+    audited_at: typeof raw.audited_at === 'string' ? raw.audited_at : '',
+    overall_verdict: overallVerdict,
+    overall_score: overallScore,
+    fixation_risk_score: fixationRiskScore,
+    fixation_risk_level: fixationRiskLevel,
+    dimensions,
+    obfuscation_profile: obfuscationProfile,
+    fixation_signals: fixationSignals,
+    hypotheses,
+    artifact_checks: artifactChecks,
+    falsification_actions: falsificationActions,
+    falsification_prompt: falsificationPrompt,
+    auditor_model: typeof raw.auditor_model === 'string' ? raw.auditor_model.trim() : '',
+    fallback: Boolean(raw.fallback),
+    prompt_tokens: clampNonNegInt(raw.prompt_tokens, 0),
+    completion_tokens: clampNonNegInt(raw.completion_tokens, 0),
+    reference_url:
+      typeof raw.reference_url === 'string' && raw.reference_url.trim()
+        ? raw.reference_url.trim()
+        : SWARM_4D_PAPER_URL,
+  }
+}
+
+function normalizeArchivedArtifact(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const relPath = String(raw.rel_path || '').trim()
+  if (!relPath) return null
+  return {
+    rel_path: relPath,
+    category: inferArchiveCategory(raw.category, relPath),
+    size_bytes: clampNonNegInt(raw.size_bytes, 0),
+    sha256: typeof raw.sha256 === 'string' ? raw.sha256.trim() : '',
+    verified: Boolean(raw.verified),
+    source_path: typeof raw.source_path === 'string' ? raw.source_path.trim() : '',
+    archived_at: typeof raw.archived_at === 'string' ? raw.archived_at : '',
+  }
+}
+
+export function normalizeCaseArchiveManifest(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const artifacts = Array.isArray(raw.artifacts)
+    ? raw.artifacts.map(normalizeArchivedArtifact).filter(Boolean)
+    : []
+
+  const hasContent = Boolean(
+    raw.case_id ||
+      raw.archive_dir ||
+      raw.archived_at ||
+      artifacts.length > 0 ||
+      Number(raw.total_files) > 0,
+  )
+  if (!hasContent) return null
+
+  const artifactBytesSum = artifacts.reduce((acc, item) => acc + (Number(item.size_bytes) || 0), 0)
+  const totalFiles = Math.max(clampNonNegInt(raw.total_files, 0), artifacts.length)
+  const totalBytes = Math.max(clampNonNegInt(raw.total_bytes, 0), artifactBytesSum)
+  const riskRaw = String(raw.fixation_risk_level || '').trim().toLowerCase()
+  const fixationRiskLevel =
+    riskRaw === 'low' || riskRaw === 'moderate' || riskRaw === 'high' ? riskRaw : ''
+
+  return {
+    schema_version:
+      typeof raw.schema_version === 'string' && raw.schema_version.trim()
+        ? raw.schema_version.trim()
+        : 'cap.archive.v1',
+    case_id: typeof raw.case_id === 'string' ? raw.case_id.trim() : '',
+    case_name: typeof raw.case_name === 'string' ? raw.case_name.trim() : '',
+    target_apk: typeof raw.target_apk === 'string' ? raw.target_apk.trim() : '',
+    package_name: typeof raw.package_name === 'string' ? raw.package_name.trim() : '',
+    archive_dir: typeof raw.archive_dir === 'string' ? raw.archive_dir.trim() : '',
+    archived_at: typeof raw.archived_at === 'string' ? raw.archived_at : '',
+    overall_verdict: typeof raw.overall_verdict === 'string' ? raw.overall_verdict.trim().toLowerCase() : '',
+    overall_score: clampScore100(raw.overall_score, 0),
+    fixation_risk_level: fixationRiskLevel,
+    total_files: totalFiles,
+    total_bytes: totalBytes,
+    artifacts,
+  }
+}
+
+export function normalizeArchiveCaseResult(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const manifest = raw.manifest ? normalizeCaseArchiveManifest(raw.manifest) : null
+  const audit = raw.audit ? normalizeFourDimAudit(raw.audit) : null
+  const session = raw.session ? normalizeSwarmSession(raw.session) : null
+  if (!manifest && !audit && !session) return null
+  return {
+    manifest,
+    audit,
+    session,
+  }
+}
+
+function mergeHypothesesList(base, incoming) {
+  const arr = Array.isArray(base) ? [...base] : []
+  if (!Array.isArray(incoming) || incoming.length === 0) return arr
+  for (const item of incoming) {
+    if (!item) continue
+    const idx = arr.findIndex(
+      (existing) =>
+        (item.id && existing.id === item.id) ||
+        (existing.role === item.role && existing.claim === item.claim),
+    )
+    if (idx >= 0) {
+      arr[idx] = item
+    } else {
+      arr.push(item)
+    }
+  }
+  return arr
+}
+
 export function normalizeSwarmSession(raw) {
   if (!raw || typeof raw !== 'object') return null
   const lanes = Array.isArray(raw.lanes)
@@ -960,6 +1341,11 @@ export function normalizeSwarmSession(raw) {
   const blackboard = Array.isArray(raw.blackboard)
     ? raw.blackboard.map((entry, idx) => normalizeBlackboardEntry(entry, idx)).filter(Boolean)
     : []
+  const hypotheses = Array.isArray(raw.hypotheses)
+    ? raw.hypotheses.map((h, idx) => normalizeSwarmHypothesis(h, idx)).filter(Boolean)
+    : []
+  const lastAudit = raw.last_audit ? normalizeFourDimAudit(raw.last_audit) : null
+  const archivePath = typeof raw.archive_path === 'string' ? raw.archive_path.trim() : ''
   const synthesis = raw.synthesis ? normalizeSwarmSynthesis(raw.synthesis) : null
   const workingMemory = normalizeWorkingMemory(raw.working_memory, { allowNull: false })
   const milestones = normalizeMilestones(raw.milestones)
@@ -984,6 +1370,9 @@ export function normalizeSwarmSession(raw) {
       raw.goal ||
       lanes.length > 0 ||
       blackboard.length > 0 ||
+      hypotheses.length > 0 ||
+      lastAudit ||
+      archivePath ||
       synthesis ||
       steeringHistory.length > 0 ||
       conversation.length > 0 ||
@@ -1076,6 +1465,9 @@ export function normalizeSwarmSession(raw) {
     status: typeof raw.status === 'string' && raw.status ? raw.status : 'idle',
     lanes,
     blackboard,
+    hypotheses,
+    last_audit: lastAudit,
+    archive_path: archivePath,
     synthesis,
     total_prompt_tokens: promptTokens,
     total_completion_tokens: completionTokens,
@@ -1110,6 +1502,7 @@ function syncSessionState(session) {
 
 let loadSessionGen = 0
 let listSessionsGen = 0
+let loadArchiveGen = 0
 
 export async function loadAISwarmSession(caseId = '') {
   const gen = ++loadSessionGen
@@ -1119,6 +1512,7 @@ export async function loadAISwarmSession(caseId = '') {
 
   if (prevId !== targetId) {
     aiSwarmSession.set(null)
+    aiSwarmArchive.set(null)
     aiSwarmActiveRoleFilter.set('all')
     syncSessionState(null)
   }
@@ -1430,15 +1824,70 @@ export async function listConnectedDevices() {
     .filter((d) => Boolean(d.serial))
 }
 
+export async function archiveAndVerifyAISwarm(caseId = '', runLLMCritic = true) {
+  const api = appApi()
+  if (!api?.ArchiveAndVerifyAISwarm) {
+    throw new Error(translate('aiSwarm.toast.archiveUnavailable'))
+  }
+  const gen = ++loadArchiveGen
+  const targetId = resolveCaseId(caseId)
+  const raw = await api.ArchiveAndVerifyAISwarm(targetId, Boolean(runLLMCritic))
+  const normalized = normalizeArchiveCaseResult(raw)
+  if (gen !== loadArchiveGen) return normalized
+  aiSwarmArchive.set(normalized)
+  if (normalized?.session) {
+    aiSwarmSession.set(normalized.session)
+    syncSessionState(normalized.session)
+  } else if (normalized?.audit || normalized?.manifest?.archive_dir) {
+    aiSwarmSession.update((prev) => {
+      if (!prev) return prev
+      if (targetId && prev.case_id && prev.case_id !== targetId) return prev
+      return {
+        ...prev,
+        last_audit: normalized.audit || prev.last_audit,
+        archive_path: normalized.manifest?.archive_dir || prev.archive_path,
+        hypotheses:
+          normalized.audit?.hypotheses?.length > 0
+            ? mergeHypothesesList(prev.hypotheses, normalized.audit.hypotheses)
+            : prev.hypotheses,
+      }
+    })
+  }
+  return normalized
+}
+
+export async function loadAISwarmArchive(caseId = '') {
+  const gen = ++loadArchiveGen
+  const targetId = resolveCaseId(caseId)
+  const api = appApi()
+  if (!api?.GetAISwarmArchive) {
+    return get(aiSwarmArchive)
+  }
+  try {
+    const raw = await api.GetAISwarmArchive(targetId)
+    if (gen !== loadArchiveGen) return get(aiSwarmArchive)
+    const normalized = normalizeArchiveCaseResult(raw)
+    aiSwarmArchive.set(normalized)
+    return normalized
+  } catch (err) {
+    if (gen === loadArchiveGen) {
+      aiSwarmArchive.set(null)
+    }
+    return null
+  }
+}
+
 export async function clearAISwarmSession(caseId = '') {
   const api = appApi()
   if (!api?.ClearAISwarmSession) {
     throw new Error(translate('aiSwarm.toast.backendUnavailable'))
   }
   ++loadSessionGen
+  ++loadArchiveGen
   const targetId = resolveCaseId(caseId)
   await api.ClearAISwarmSession(targetId)
   aiSwarmSession.set(null)
+  aiSwarmArchive.set(null)
   aiSwarmActiveRoleFilter.set('all')
   syncSessionState(null)
 }
@@ -1631,15 +2080,41 @@ export function applySwarmEvent(ev) {
       if (
         normalized.id &&
         currentSession?.id &&
-        normalized.id === currentSession.id &&
-        Array.isArray(currentSession.progress_reports) &&
-        currentSession.progress_reports.length > 0
+        normalized.id === currentSession.id
       ) {
-        let mergedReports = [...currentSession.progress_reports]
-        for (const incomingRep of normalized.progress_reports) {
-          mergedReports = mergeProgressReport(mergedReports, incomingRep)
+        if (
+          Array.isArray(currentSession.progress_reports) &&
+          currentSession.progress_reports.length > 0
+        ) {
+          let mergedReports = [...currentSession.progress_reports]
+          for (const incomingRep of normalized.progress_reports) {
+            mergedReports = mergeProgressReport(mergedReports, incomingRep)
+          }
+          normalized.progress_reports = mergedReports
         }
-        normalized.progress_reports = mergedReports
+        if (
+          Array.isArray(currentSession.hypotheses) &&
+          currentSession.hypotheses.length > 0
+        ) {
+          normalized.hypotheses =
+            normalized.hypotheses.length > 0
+              ? mergeHypothesesList(currentSession.hypotheses, normalized.hypotheses)
+              : [...currentSession.hypotheses]
+        }
+        if (!normalized.last_audit && currentSession.last_audit) {
+          normalized.last_audit = currentSession.last_audit
+        }
+        if (!normalized.archive_path && currentSession.archive_path) {
+          normalized.archive_path = currentSession.archive_path
+        }
+      }
+      if (Array.isArray(ev.hypotheses) && ev.hypotheses.length > 0) {
+        const normHyps = ev.hypotheses
+          .map((h, idx) => normalizeSwarmHypothesis(h, normalized.hypotheses.length + idx))
+          .filter(Boolean)
+        if (normHyps.length > 0) {
+          normalized.hypotheses = mergeHypothesesList(normalized.hypotheses, normHyps)
+        }
       }
       if (evReport) {
         const normReport = normalizeProgressReport(evReport, normalized.progress_reports.length + 1)
@@ -1648,6 +2123,20 @@ export function applySwarmEvent(ev) {
         }
       }
       aiSwarmSession.set(normalized)
+      if (normalized.last_audit) {
+        aiSwarmArchive.update((prev) => {
+          if (!prev) return prev
+          const prevCaseId = String(prev.manifest?.case_id || prev.audit?.case_id || '').trim()
+          if (prevCaseId && normalized.case_id && prevCaseId !== normalized.case_id) {
+            return prev
+          }
+          return {
+            ...prev,
+            audit: normalized.last_audit,
+            session: normalized,
+          }
+        })
+      }
       // Prune stale live activity for lanes that are waiting on preconditions, blocked, or finished
       if (Array.isArray(normalized.lanes) && normalized.lanes.length > 0) {
         aiSwarmLaneActivity.update((prev) => {
@@ -1687,6 +2176,22 @@ export function applySwarmEvent(ev) {
           return {
             ...prev,
             blackboard: mergeBlackboardEntry(prev.blackboard, normEntry),
+            updated_at: ev.timestamp || prev.updated_at,
+          }
+        })
+      }
+    }
+
+    if (Array.isArray(ev.hypotheses) && ev.hypotheses.length > 0) {
+      const normHyps = ev.hypotheses
+        .map((h, idx) => normalizeSwarmHypothesis(h, (currentSession?.hypotheses?.length || 0) + idx))
+        .filter(Boolean)
+      if (normHyps.length > 0) {
+        aiSwarmSession.update((prev) => {
+          if (!prev) return prev
+          return {
+            ...prev,
+            hypotheses: mergeHypothesesList(prev.hypotheses, normHyps),
             updated_at: ev.timestamp || prev.updated_at,
           }
         })

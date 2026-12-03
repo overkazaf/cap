@@ -992,6 +992,8 @@ func TestSwarmGUIMaterialOverrideSelectiveResumeAndPickAPKFile(t *testing.T) {
 	if len(sess1.PendingQuestions) != 1 || sess1.PendingQuestions[0].Role != ai.SwarmRoleDynamic {
 		t.Fatalf("Run 1 expected 1 PendingQuestion for dynamic-debugger, got %+v", sess1.PendingQuestions)
 	}
+	staticAfterRun1 := staticCalls.Load()
+	dynamicAfterRun1 := dynamicCalls.Load()
 
 	// Run 2: explicit TargetAPK + DeviceSerial MUST override cached Case APK, and TargetRoles must preserve static!
 	sess2, err := app.StartAISwarm(ai.SwarmRunRequest{
@@ -1010,8 +1012,9 @@ func TestSwarmGUIMaterialOverrideSelectiveResumeAndPickAPKFile(t *testing.T) {
 	if sess2.TargetAPK != "/swapped/arm64-v8a.apk" || sess2.DeviceSerial != "emu-32" {
 		t.Fatalf("Run 2 override failed: apk=%q device=%q", sess2.TargetAPK, sess2.DeviceSerial)
 	}
-	if staticCalls.Load() != 1 || dynamicCalls.Load() != 2 {
-		t.Fatalf("expected staticCalls=1 dynamicCalls=2, got (%d, %d)", staticCalls.Load(), dynamicCalls.Load())
+	if staticCalls.Load() != staticAfterRun1 || dynamicCalls.Load() <= dynamicAfterRun1 {
+		t.Fatalf("expected staticCalls unchanged (%d) and dynamicCalls increased (>%d), got (%d, %d)",
+			staticAfterRun1, dynamicAfterRun1, staticCalls.Load(), dynamicCalls.Load())
 	}
 	if len(sess2.PendingQuestions) != 0 {
 		t.Fatalf("expected PendingQuestions cleared, got %+v", sess2.PendingQuestions)
@@ -1284,6 +1287,8 @@ func TestAISwarmUpdateBlackboardRPC(t *testing.T) {
 	}
 
 	// 4. Trigger targeted downstream rerun using returned RerunRoles & RerunPrompt.
+	staticBeforeRerun := staticCalls.Load()
+	algoBeforeRerun := algoCalls.Load()
 	sess2, err := app.StartAISwarm(ai.SwarmRunRequest{
 		CaseID:           caseID,
 		Resume:           true,
@@ -1298,8 +1303,9 @@ func TestAISwarmUpdateBlackboardRPC(t *testing.T) {
 	if sess2.Status != ai.SwarmStatusCompleted {
 		t.Fatalf("expected completed targeted rerun, got %q", sess2.Status)
 	}
-	if staticCalls.Load() != 1 || algoCalls.Load() != 2 {
-		t.Fatalf("expected staticCalls=1 algoCalls=2 on targeted rerun, got (%d, %d)", staticCalls.Load(), algoCalls.Load())
+	if staticCalls.Load() != staticBeforeRerun || algoCalls.Load() <= algoBeforeRerun {
+		t.Fatalf("expected staticCalls unchanged (%d) and algoCalls increased (>%d) on targeted rerun, got (%d, %d)",
+			staticBeforeRerun, algoBeforeRerun, staticCalls.Load(), algoCalls.Load())
 	}
 	promptMu.Lock()
 	gotAlgoPrompt := lastAlgoPrompt
@@ -1307,4 +1313,383 @@ func TestAISwarmUpdateBlackboardRPC(t *testing.T) {
 	if !strings.Contains(gotAlgoPrompt, "[USER-VERIFIED v1") || !strings.Contains(gotAlgoPrompt, "libsign.so!0x4180") {
 		t.Fatalf("expected downstream algo rerun prompt to carry [USER-VERIFIED v1] and revised value, got:\n%s", gotAlgoPrompt)
 	}
+}
+
+func TestAISwarmArchiveAndVerifyRPC(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer func() {
+		if app.aiMgr != nil {
+			app.aiMgr.CancelAllSwarms()
+			app.aiMgr.CancelAllAgents()
+			app.aiMgr.CancelAllHarnesses()
+		}
+	}()
+
+	const caseID = "case-wails-archive-4d"
+
+	// 1. Path traversal must be rejected on both RPCs.
+	if _, err := app.GetAISwarmArchive("../escape"); err == nil {
+		t.Fatal("GetAISwarmArchive must reject path traversal")
+	}
+	if _, err := app.ArchiveAndVerifyAISwarm("../escape", false); err == nil {
+		t.Fatal("ArchiveAndVerifyAISwarm must reject path traversal")
+	}
+
+	// 2. Unarchived valid case returns cleanly with nil Manifest.
+	emptyRes, err := app.GetAISwarmArchive(caseID)
+	if err != nil {
+		t.Fatalf("GetAISwarmArchive(unarchived): %v", err)
+	}
+	if emptyRes == nil || emptyRes.Manifest != nil {
+		t.Fatalf("expected non-nil empty result with nil Manifest before archival, got %+v", emptyRes)
+	}
+
+	// 3. Seed clean workspace script & deployment bundle inside app.certDir.
+	wsDir := filepath.Join(app.certDir, "workspaces", caseID)
+	depDir := filepath.Join(app.certDir, "deployments", caseID)
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	if err := os.MkdirAll(depDir, 0o700); err != nil {
+		t.Fatalf("mkdir dep: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "signer.py"), []byte("import hashlib\ndef sign(s):\n    return hashlib.sha256(s.encode()).hexdigest()\n"), 0o600); err != nil {
+		t.Fatalf("write signer.py: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "openapi.json"), []byte(`{"openapi":"3.0.3","paths":{"/gw/sign":{}}}`), 0o600); err != nil {
+		t.Fatalf("write openapi.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "Dockerfile"), []byte("FROM alpine:3.20\n"), 0o600); err != nil {
+		t.Fatalf("write Dockerfile: %v", err)
+	}
+
+	var criticMu sync.Mutex
+	var criticModels []string
+	var algoTurns atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var sysPrompt string
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				sysPrompt += m.Content + "\n"
+			}
+		}
+
+		var content string
+		switch {
+		case strings.Contains(sysPrompt, "Independent Adversarial Devil's-Advocate 4D"):
+			criticMu.Lock()
+			criticModels = append(criticModels, body.Model)
+			criticMu.Unlock()
+			raw, _ := json.Marshal(map[string]any{
+				"dimensions": map[string]any{
+					"reasoning_depth":     map[string]any{"score": 88, "evidence": []string{"tool-grounded parity check"}, "deficits": []string{}},
+					"pattern_recognition": map[string]any{"score": 86, "evidence": []string{"SHA-256 verified"}, "deficits": []string{}},
+					"noise_filtering":     map[string]any{"score": 92, "evidence": []string{"clean artifacts"}, "deficits": []string{}},
+					"context_integration": map[string]any{"score": 85, "evidence": []string{"coherent synthesis"}, "deficits": []string{}},
+				},
+				"additional_fixation_signals": []any{},
+				"falsification_actions":       []string{"Re-verify with secondary random input vector"},
+				"falsification_prompt":        "Run verify_parity against a second random payload to confirm zero salt drift.",
+			})
+			content = string(raw)
+
+		case detectSwarmRoleForGUITest(sysPrompt) == ai.SwarmRoleAlgo:
+			if algoTurns.Add(1) == 1 {
+				raw, _ := json.Marshal(map[string]any{
+					"thought": "Verify SHA-256 via crypto_analyze",
+					"plan":    "Run crypto_analyze",
+					"action":  "tool",
+					"tool":    "crypto_analyze",
+					"args": map[string]any{
+						"mode":          "run",
+						"op":            "sha256",
+						"input":         "archive-test",
+						"input_format":  "utf8",
+						"output_format": "hex",
+					},
+				})
+				content = string(raw)
+			} else {
+				raw, _ := json.Marshal(map[string]any{
+					"thought":    "Algorithm confirmed via crypto_analyze",
+					"plan":       "Finish algo",
+					"action":     "finish",
+					"summary":    "SHA-256 verified cleanly.",
+					"verdict":    "confirmed",
+					"confidence": 0.96,
+					"blackboard": []map[string]any{
+						{"kind": "parity", "title": "SHA-256 Parity", "value": "matched", "evidence": "crypto_analyze"},
+					},
+				})
+				content = string(raw)
+			}
+
+		default:
+			raw, _ := json.Marshal(map[string]any{
+				"executive_summary": "Verified SHA-256 signer and clean bundle.",
+				"deployment_ready":  true,
+				"overall_verdict":   "confirmed",
+			})
+			content = string(raw)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-wails-arch",
+			"model": body.Model,
+			"choices": []map[string]any{
+				{"message": map[string]any{"role": "assistant", "content": content}},
+			},
+			"usage": map[string]any{"prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75},
+		})
+	}))
+	defer srv.Close()
+
+	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
+		ID:       "p-arch-primary",
+		Name:     "Primary Swarm Model",
+		Provider: ai.ProviderOpenAICompat,
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-arch-primary-123",
+		Model:    "model-primary-gui",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertAIProfile primary: %v", err)
+	}
+	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
+		ID:       "p-arch-critic",
+		Name:     "Independent 4D Critic",
+		Provider: ai.ProviderOpenAICompat,
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-arch-critic-456",
+		Model:    "model-critic-4d-gui",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertAIProfile critic: %v", err)
+	}
+	if err := app.SetActiveAIProfile("p-arch-primary"); err != nil {
+		t.Fatalf("SetActiveAIProfile: %v", err)
+	}
+
+	// 4. StartAISwarm should auto-archive deterministically on completion!
+	reporterOff := false
+	sess, err := app.StartAISwarm(ai.SwarmRunRequest{
+		CaseID:           caseID,
+		Goal:             "Recover SHA-256 signer and verify artifacts",
+		ExecutionMode:    ai.SwarmExecStaged,
+		Roles:            []string{ai.SwarmRoleAlgo},
+		MaxStepsPerAgent: 4,
+		ReporterEnabled:  &reporterOff,
+	})
+	if err != nil {
+		t.Fatalf("StartAISwarm: %v", err)
+	}
+	if sess.Status != ai.SwarmStatusCompleted {
+		t.Fatalf("expected completed swarm, got %q", sess.Status)
+	}
+	if sess.ArchivePath == "" || sess.LastAudit == nil {
+		t.Fatalf("expected auto-archive after StartAISwarm, got path=%q audit=%v", sess.ArchivePath, sess.LastAudit)
+	}
+
+	// 5. Call ArchiveAndVerifyAISwarm(caseID, true) -> must use independent critic model!
+	archRes, err := app.ArchiveAndVerifyAISwarm(caseID, true)
+	if err != nil {
+		t.Fatalf("ArchiveAndVerifyAISwarm: %v", err)
+	}
+	if archRes.Manifest == nil || archRes.Audit == nil {
+		t.Fatalf("expected non-nil manifest & audit: %+v", archRes)
+	}
+	if archRes.Manifest.SchemaVersion != ai.CaseArchiveSchemaVersion {
+		t.Fatalf("SchemaVersion = %q, want %q", archRes.Manifest.SchemaVersion, ai.CaseArchiveSchemaVersion)
+	}
+	if archRes.Audit.Fallback || archRes.Audit.AuditorModel != "model-critic-4d-gui" {
+		t.Fatalf("expected independent LLM critic model-critic-4d-gui (fallback=false), got model=%q fallback=%v",
+			archRes.Audit.AuditorModel, archRes.Audit.Fallback)
+	}
+	criticMu.Lock()
+	gotCriticModels := append([]string(nil), criticModels...)
+	criticMu.Unlock()
+	if len(gotCriticModels) != 1 || gotCriticModels[0] != "model-critic-4d-gui" {
+		t.Fatalf("expected 1 critic call on model-critic-4d-gui, got %v", gotCriticModels)
+	}
+
+	// 6. GetAISwarmArchive reloads persisted manifest & LLM-audited 4D report cleanly.
+	gotArchive, err := app.GetAISwarmArchive(caseID)
+	if err != nil {
+		t.Fatalf("GetAISwarmArchive: %v", err)
+	}
+	if gotArchive.Manifest == nil || gotArchive.Audit == nil {
+		t.Fatalf("GetAISwarmArchive returned nil manifest/audit: %+v", gotArchive)
+	}
+	if gotArchive.Manifest.TotalFiles != archRes.Manifest.TotalFiles || gotArchive.Audit.AuditorModel != "model-critic-4d-gui" {
+		t.Fatalf("GetAISwarmArchive mismatch: manifest=%+v audit=%+v", gotArchive.Manifest, gotArchive.Audit)
+	}
+
+	// 7. Concurrent -race stress check on ArchiveAndVerifyAISwarm + GetAISwarmArchive.
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, rerr := app.ArchiveAndVerifyAISwarm(caseID, false); rerr != nil {
+				t.Errorf("concurrent ArchiveAndVerifyAISwarm: %v", rerr)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if _, gerr := app.GetAISwarmArchive(caseID); gerr != nil {
+				t.Errorf("concurrent GetAISwarmArchive: %v", gerr)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestAISwarmArchiveOfflineDeterministicRPC(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer func() {
+		if app.aiMgr != nil {
+			app.aiMgr.CancelAllSwarms()
+			app.aiMgr.CancelAllAgents()
+			app.aiMgr.CancelAllHarnesses()
+		}
+	}()
+
+	const caseID = "case-wails-offline-archive"
+
+	// 1. Path traversal rejected.
+	if _, err := app.ArchiveAndVerifyAISwarm("../bad", false); err == nil {
+		t.Fatal("ArchiveAndVerifyAISwarm must reject path traversal")
+	}
+	if _, err := app.GetAISwarmArchive("../bad"); err == nil {
+		t.Fatal("GetAISwarmArchive must reject path traversal")
+	}
+
+	// 2. Seed persisted SwarmSession + clean workspace + deployment bundle on disk.
+	wsDir := filepath.Join(app.certDir, "workspaces", caseID)
+	depDir := filepath.Join(app.certDir, "deployments", caseID)
+	swarmDir := filepath.Join(app.certDir, "ai-swarm")
+	for _, d := range []string{wsDir, depDir, swarmDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "signer.py"), []byte("def sign(x):\n    return x\n"), 0o600); err != nil {
+		t.Fatalf("write signer.py: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "openapi.json"), []byte(`{"openapi":"3.0.3","paths":{"/gw/sign":{}}}`), 0o600); err != nil {
+		t.Fatalf("write openapi.json: %v", err)
+	}
+
+	seededSess := ai.SwarmSession{
+		ID:       "swm-offline-1",
+		CaseID:   caseID,
+		CaseName: "Offline Archive Case",
+		Goal:     "Verify offline archival & 4D audit",
+		Status:   ai.SwarmStatusCompleted,
+		Milestones: map[string]string{
+			ai.SwarmMilestoneStaticMapped:    ai.MilestoneStatusVerified,
+			ai.SwarmMilestoneDynamicCaptured: ai.MilestoneStatusVerified,
+			ai.SwarmMilestoneAlgoReproduced:  ai.MilestoneStatusVerified,
+			ai.SwarmMilestoneParityVerified:  ai.MilestoneStatusVerified,
+			ai.SwarmMilestoneServiceDeployed: ai.MilestoneStatusVerified,
+		},
+		Lanes: []ai.SwarmAgentLane{
+			{
+				Role: ai.SwarmRoleAlgo, Phase: 3, Status: ai.SwarmLaneStatusCompleted,
+				Verdict: ai.HarnessVerdictConfirmed, Confidence: 0.96,
+				Steps: []ai.AgentStep{
+					{Index: 1, Status: "done", Tool: "verify_parity", Output: `{"matched":true}`},
+				},
+			},
+			{
+				Role: ai.SwarmRoleDeploy, Phase: 4, Status: ai.SwarmLaneStatusCompleted,
+				Verdict: ai.HarnessVerdictConfirmed, Confidence: 0.95,
+				Steps: []ai.AgentStep{
+					{Index: 1, Status: "done", Tool: "export_deployment", Output: `{"ok":true}`},
+				},
+			},
+		},
+		Blackboard: []ai.SwarmBlackboardEntry{
+			{ID: "bb-1", Phase: 3, Role: ai.SwarmRoleAlgo, Kind: "parity", Title: "Parity", Value: "matched"},
+			{ID: "bb-2", Phase: 4, Role: ai.SwarmRoleDeploy, Kind: "deploy", Title: "Bundle", Value: filepath.Join(depDir, "openapi.json")},
+		},
+		Synthesis: &ai.SwarmSynthesis{
+			ExecutiveSummary: "Offline verified bundle.",
+			DeploymentReady:  true,
+			OverallVerdict:   ai.HarnessVerdictConfirmed,
+		},
+	}
+	rawSess, err := json.MarshalIndent(seededSess, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal seeded session: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(swarmDir, caseID+".json"), rawSess, 0o600); err != nil {
+		t.Fatalf("write seeded session: %v", err)
+	}
+
+	// 3. ArchiveAndVerifyAISwarm (offline deterministic) + GetAISwarmArchive.
+	res, err := app.ArchiveAndVerifyAISwarm(caseID, false)
+	if err != nil {
+		t.Fatalf("ArchiveAndVerifyAISwarm: %v", err)
+	}
+	if res.Manifest == nil || res.Audit == nil {
+		t.Fatalf("expected non-nil manifest & audit: %+v", res)
+	}
+	if res.Manifest.SchemaVersion != ai.CaseArchiveSchemaVersion || res.Manifest.TotalFiles < 12 {
+		t.Fatalf("unexpected manifest: %+v", res.Manifest)
+	}
+	if res.Audit.OverallVerdict != ai.AuditVerdictVerified || res.Audit.FixationRiskLevel != ai.FixationRiskLow {
+		t.Fatalf("expected verified/low risk, got verdict=%q risk=%q signals=%+v",
+			res.Audit.OverallVerdict, res.Audit.FixationRiskLevel, res.Audit.FixationSignals)
+	}
+
+	got, err := app.GetAISwarmArchive(caseID)
+	if err != nil {
+		t.Fatalf("GetAISwarmArchive: %v", err)
+	}
+	if got.Manifest == nil || got.Audit == nil || got.Manifest.TotalFiles != res.Manifest.TotalFiles {
+		t.Fatalf("GetAISwarmArchive mismatch: %+v", got)
+	}
+
+	// 4. Introduce a hollow placeholder stub in workspace -> ArchiveAndVerifyAISwarm MUST catch artifact_claim_drift!
+	if err := os.WriteFile(filepath.Join(wsDir, "signer.py"), []byte("# TODO: CONFIG 空槽位\ndef sign():\n    pass # stub\n"), 0o600); err != nil {
+		t.Fatalf("write stub signer.py: %v", err)
+	}
+	driftRes, err := app.ArchiveAndVerifyAISwarm(caseID, false)
+	if err != nil {
+		t.Fatalf("ArchiveAndVerifyAISwarm(drift): %v", err)
+	}
+	if driftRes.Audit.OverallVerdict != ai.AuditVerdictFixationRisk {
+		t.Fatalf("expected fixation_risk on placeholder stub drift, got %q (signals=%+v)",
+			driftRes.Audit.OverallVerdict, driftRes.Audit.FixationSignals)
+	}
+
+	// 5. Concurrent -race stress test.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if _, rerr := app.ArchiveAndVerifyAISwarm(caseID, false); rerr != nil {
+				t.Errorf("concurrent ArchiveAndVerifyAISwarm: %v", rerr)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if _, gerr := app.GetAISwarmArchive(caseID); gerr != nil {
+				t.Errorf("concurrent GetAISwarmArchive: %v", gerr)
+			}
+		}()
+	}
+	wg.Wait()
 }

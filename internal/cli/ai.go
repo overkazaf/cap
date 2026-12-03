@@ -48,6 +48,7 @@ failure diagnosis and validated code patching:
   skills    — List, inspect, discover, and import configurable RE skills (SKILL.md)
   harness   — Run a multi-model RE harness campaign with cross-model consensus
   swarm     — Run a concurrent 4-phase multi-agent RE swarm (Static → Dynamic → Algo → Deploy)
+  archive   — Archive case evidence with SHA-256 manifest and run 4D Anti-Narrative-Fixation audit
   writeup   — Generate, list, or delete Markdown technical writeups and arXiv HTML reports
 
 Examples:
@@ -63,6 +64,7 @@ Examples:
   cap ai skills --discover
   cap ai harness --goal "Audit APK hardening and locate JNI signing entrypoints" --models prof1,prof2 --skills android-re-methodology
   cap ai swarm --goal "Recover X-Sign, verify parity, and export OpenAPI gateway" --mode adaptive --apk ./target.apk
+  cap ai archive --case <case-id> --verify
   cap ai writeup --skill arxiv-writeup --case <case-id> --author 0xAF --out ./report.html
   cap ai writeup --case <case-id> --list
   cap ai writeup --case <case-id> --delete <writeup-id>`,
@@ -79,6 +81,7 @@ Examples:
 		newAISkillsCmd(),
 		newAIHarnessCmd(),
 		newAISwarmCmd(),
+		newAIArchiveCmd(),
 		newAIWriteupCmd(),
 	)
 	return cmd
@@ -1698,6 +1701,13 @@ func newAISwarmCmd() *cobra.Command {
 							fmt.Fprintf(errOut, "[Briefing] %s\n", ev.Message)
 						}
 						return
+					case ai.SwarmEventFixationAlert:
+						code := "fixation"
+						if ev.FixationSignal != nil && ev.FixationSignal.Code != "" {
+							code = ev.FixationSignal.Code
+						}
+						fmt.Fprintf(errOut, "[Fixation Alert · %s · %s] %s\n", ev.Role, code, ev.Message)
+						return
 					}
 					if ev.Message == "" && ev.Role == "" {
 						return
@@ -1825,6 +1835,16 @@ func newAISwarmCmd() *cobra.Command {
 					for _, n := range syn.RecommendedNext {
 						fmt.Fprintf(out, "  - %s\n", n)
 					}
+				}
+			}
+			if sess.ArchivePath != "" || sess.LastAudit != nil {
+				fmt.Fprintln(out)
+				if sess.ArchivePath != "" {
+					fmt.Fprintf(out, "Case Archive: %s\n", sess.ArchivePath)
+				}
+				if aud := sess.LastAudit; aud != nil {
+					fmt.Fprintf(out, "4D Audit:     verdict=%s · score=%d/100 · fixation_risk=%s (%d/100)\n",
+						aud.OverallVerdict, aud.OverallScore, aud.FixationRiskLevel, aud.FixationRiskScore)
 				}
 			}
 			return nil
@@ -2195,4 +2215,146 @@ func buildCLISwarmToolProvider(defaultCaseID, defaultAPK string) ai.SwarmToolPro
 		}
 		return out, handler
 	}
+}
+
+func newAIArchiveCmd() *cobra.Command {
+	var (
+		caseID  string
+		verify  bool
+		noLLM   bool
+		locale  string
+		jsonOut bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "archive",
+		Short: "Archive case artifacts with SHA-256 manifest and run 4D Anti-Narrative-Fixation verification",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			mgr, err := openAIManager()
+			if err != nil {
+				return err
+			}
+
+			resolvedCaseID := strings.TrimSpace(caseID)
+			if resolvedCaseID == "" {
+				resolvedCaseID, _, _, _, _, _ = resolveCLICaseContext("", mgr, false)
+			}
+			effLocale := strings.TrimSpace(locale)
+			if effLocale == "" {
+				effLocale = string(i18n.Lang())
+			}
+
+			runLLMCritic := verify && !noLLM
+			res, err := mgr.ArchiveAndVerifyCase(cmdBaseContext(cmd), resolvedCaseID, runLLMCritic, effLocale)
+			if err != nil {
+				return err
+			}
+
+			if jsonOut {
+				enc := json.NewEncoder(out)
+				enc.SetIndent("", "  ")
+				return enc.Encode(res)
+			}
+
+			styled := isStyledWriter(out)
+			th := cliTheme(styled)
+			if styled {
+				badge := resolvedCaseID
+				if res.Audit != nil {
+					badge = fmt.Sprintf("%s · %s", resolvedCaseID, res.Audit.OverallVerdict)
+				}
+				printSectionHeader(out, th, "4D Case Archive & Anti-Narrative-Fixation Audit", badge)
+			}
+
+			if m := res.Manifest; m != nil {
+				shaCount := 0
+				for _, art := range m.Artifacts {
+					if art.SHA256 != "" {
+						shaCount++
+					}
+				}
+				fmt.Fprintf(out, "Case ID:        %s\n", m.CaseID)
+				fmt.Fprintf(out, "Archive Path:   %s\n", m.ArchiveDir)
+				fmt.Fprintf(out, "Manifest:       %s (%s · %d files · %d SHA-256 hashes · %d bytes)\n",
+					filepath.Join(m.ArchiveDir, "manifest.json"), m.SchemaVersion, m.TotalFiles, shaCount, m.TotalBytes)
+			}
+
+			if aud := res.Audit; aud != nil {
+				fmt.Fprintf(out, "4D Verdict:     %s (score=%d/100)\n", aud.OverallVerdict, aud.OverallScore)
+				fmt.Fprintf(out, "Fixation Risk:  %s (%d/100, lower is better)\n", aud.FixationRiskLevel, aud.FixationRiskScore)
+				fmt.Fprintf(out, "Auditor Model:  %s (fallback=%v)\n", aud.AuditorModel, aud.Fallback)
+				fmt.Fprintf(out, "Paper Ref:      %s\n", aud.ReferenceURL)
+
+				if len(aud.Dimensions) > 0 {
+					fmt.Fprintf(out, "\n%-22s %-7s %-8s %s\n", "DIMENSION", "SCORE", "STATUS", "SUMMARY")
+					for _, d := range aud.Dimensions {
+						note := ""
+						if len(d.Deficits) > 0 {
+							note = "deficit: " + d.Deficits[0]
+						} else if len(d.Evidence) > 0 {
+							note = d.Evidence[0]
+						}
+						fmt.Fprintf(out, "%-22s %3d/100 %-8s %s\n", d.Dimension, d.Score, d.Status, tui.Truncate(note, 72))
+					}
+				}
+
+				if len(aud.ObfuscationProfile) > 0 {
+					fmt.Fprintf(out, "\nObfuscation Profile: %s\n", strings.Join(aud.ObfuscationProfile, ", "))
+				}
+
+				if len(aud.FixationSignals) > 0 {
+					fmt.Fprintf(out, "\nNarrative Fixation Signals (%d):\n", len(aud.FixationSignals))
+					for _, sig := range aud.FixationSignals {
+						roleTag := sig.Role
+						if roleTag == "" {
+							roleTag = "session"
+						}
+						fmt.Fprintf(out, "  - [%s] %s (%s): %s\n", strings.ToUpper(sig.Severity), sig.Code, roleTag, sig.Detail)
+						if sig.Remedy != "" {
+							fmt.Fprintf(out, "      remedy: %s\n", sig.Remedy)
+						}
+					}
+				} else {
+					fmt.Fprintln(out, "\nNarrative Fixation Signals: none detected")
+				}
+
+				if len(aud.ArtifactChecks) > 0 {
+					fmt.Fprintf(out, "\nExecutable Artifact Checks (%d):\n", len(aud.ArtifactChecks))
+					for _, chk := range aud.ArtifactChecks {
+						state := "PASS"
+						if !chk.Passed {
+							state = "FAIL"
+						}
+						shaShort := chk.SHA256
+						if len(shaShort) > 12 {
+							shaShort = shaShort[:12]
+						}
+						fmt.Fprintf(out, "  - [%s] %-10s %s (syntax=%v · sha256=%s)\n", state, chk.Category, chk.Path, chk.SyntaxOK, shaShort)
+						if len(chk.Placeholders) > 0 {
+							fmt.Fprintf(out, "      placeholders: %s\n", strings.Join(chk.Placeholders, ", "))
+						}
+						for _, iss := range chk.Issues {
+							fmt.Fprintf(out, "      issue: %s\n", iss)
+						}
+					}
+				}
+
+				if len(aud.FalsificationActions) > 0 {
+					fmt.Fprintln(out, "\nFalsification Actions:")
+					for i, act := range aud.FalsificationActions {
+						fmt.Fprintf(out, "  %d. %s\n", i+1, act)
+					}
+				}
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&caseID, "case", "", "RE Case ID to archive and verify (defaults to active case or scratchpad)")
+	cmd.Flags().BoolVar(&verify, "verify", true, "run 4D Anti-Narrative-Fixation verification with independent Devil's-Advocate LLM critic when configured")
+	cmd.Flags().BoolVar(&noLLM, "no-llm", false, "disable LLM critic and run fast offline deterministic 4D verification only")
+	cmd.Flags().StringVar(&locale, "locale", "", "report language (en, zh-CN)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
+	return cmd
 }

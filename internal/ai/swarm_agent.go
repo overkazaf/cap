@@ -300,6 +300,9 @@ type SwarmSession struct {
 	Status                string                 `json:"status"`
 	Lanes                 []SwarmAgentLane       `json:"lanes"`
 	Blackboard            []SwarmBlackboardEntry `json:"blackboard"`
+	Hypotheses            []SwarmHypothesis      `json:"hypotheses,omitempty"`
+	LastAudit             *FourDimAuditReport    `json:"last_audit,omitempty"`
+	ArchivePath           string                 `json:"archive_path,omitempty"`
 	ProgressReports       []SwarmProgressReport  `json:"progress_reports,omitempty"`
 	Synthesis             *SwarmSynthesis        `json:"synthesis,omitempty"`
 	TotalPromptTokens     int                    `json:"total_prompt_tokens"`
@@ -333,6 +336,8 @@ func (s *SwarmSession) Clone() *SwarmSession {
 	for i, entry := range s.Blackboard {
 		cp.Blackboard[i] = entry.Clone()
 	}
+	cp.Hypotheses = cloneSwarmHypotheses(s.Hypotheses)
+	cp.LastAudit = s.LastAudit.Clone()
 	cp.ProgressReports = cloneProgressReports(s.ProgressReports)
 	cp.Synthesis = s.Synthesis.Clone()
 	return &cp
@@ -386,6 +391,7 @@ type SwarmEvent struct {
 	Step            *AgentStep            `json:"step,omitempty"`
 	Entry           *SwarmBlackboardEntry `json:"entry,omitempty"`
 	Report          *SwarmProgressReport  `json:"report,omitempty"`
+	FixationSignal  *FixationSignal       `json:"fixation_signal,omitempty"`
 	Session         *SwarmSession         `json:"session,omitempty"`
 	Timestamp       string                `json:"timestamp"`
 }
@@ -1673,6 +1679,14 @@ func (r *SwarmRunner) RunSwarm(
 	if err := r.persistSession(active, path); err != nil {
 		return nil, err
 	}
+
+	// Automatically archive & run fast deterministic 4D Anti-Narrative-Fixation audit
+	// (non-fatal, zero LLM calls) so every completed/paused run is organized under
+	// <capDir>/cases/<safeCaseID>/ with manifest.json and 4d_audit_report.json.
+	if runCtx.Err() == nil {
+		_, _ = r.ArchiveAndVerifyCase(runCtx, caseID, false, locale)
+	}
+
 	finalSnap := r.snapshotActive(active)
 	active.emit(emit, SwarmEvent{
 		SessionID: finalSnap.ID,
@@ -1745,6 +1759,8 @@ func (r *SwarmRunner) executeLane(
 	followUpStartIdx := len(steps)
 	loopGuard := NewToolLoopGuard()
 	var loopGuardHint string
+	fixationChallenged := false
+	var fixationChallengeHint string
 
 	keepRecent := r.compactionKeepRecent
 	if keepRecent <= 0 {
@@ -1969,13 +1985,15 @@ func (r *SwarmRunner) executeLane(
 		stepStart := time.Now()
 		currentHint := loopGuardHint
 		loopGuardHint = ""
+		currentFixationHint := fixationChallengeHint
+		fixationChallengeHint = ""
 
 		// Capture live Blackboard + peer lane summaries before each LLM turn.
 		sessSnap := r.snapshotActive(active)
-		userPrompt := buildSwarmLaneUserPrompt(
+		userPrompt := buildSwarmLaneUserPromptWithChallenge(
 			sessSnap, spec, req.CaseContextSummary, laneWM, steps,
 			followUp, followUpStartIdx, updatedAPK, updatedDevice, round, roundDirective,
-			steeringMsgs, currentHint, iter+1, stepBudget, cfg.RedactSecrets,
+			steeringMsgs, currentHint, currentFixationHint, iter+1, stepBudget, cfg.RedactSecrets,
 		)
 
 		// Emit agent_thinking BEFORE the LLM call so the UI immediately reflects live reasoning.
@@ -2144,9 +2162,9 @@ func (r *SwarmRunner) executeLane(
 			CompletionTokens: stepCompTok,
 		}
 
-		// Publish any explicit Blackboard entries immediately so peer lanes can observe them live!
-		if len(decision.Blackboard) > 0 {
-			r.publishBlackboardEntries(active, path, spec, profile.Model, decision.Blackboard, cfg.RedactSecrets, profileSecrets, emit)
+		// Merge any explicit falsifiable hypotheses from this turn into the session ledger.
+		if len(decision.Hypotheses) > 0 {
+			r.mergeLaneHypotheses(active, path, spec, decision.Hypotheses, cfg.RedactSecrets, profileSecrets)
 		}
 
 		if decision.Action == "finish" || decision.Action == "ask_user" {
@@ -2159,14 +2177,50 @@ func (r *SwarmRunner) executeLane(
 			}
 			summary = sanitizeAgentOutput(summary, cfg.RedactSecrets, profileSecrets)
 
+			verdict := normalizeVerdict(decision.Verdict, summary)
+			confidence := normalizeConfidence(decision.Confidence, verdict)
+
+			// Runtime Narrative Fixation Watchdog (max 1 metacognitive backtrack challenge per lane):
+			// Intercept premature high-confidence "confirmed" finishes right after unaddressed
+			// tool/parity errors OR without running any required verification tool for this phase.
+			if decision.Action == "finish" && parsedOK && !fixationChallenged && (stepBudget < 0 || iter+1 < stepBudget) {
+				if sig, challenge := evaluateRuntimeFixationChallenge(
+					spec, toolMap, steps, r.snapshotActive(active), laneWM, verdict, confidence, locale,
+				); sig != nil {
+					fixationChallenged = true
+					fixationChallengeHint = challenge
+					r.syncLaneStepsLocked(active, laneIdx, steps, promptTokens, completionTokens)
+					_ = r.persistSession(active, path)
+					sigCopy := *sig
+					active.emit(emit, SwarmEvent{
+						SessionID:      sessionID,
+						CaseID:         caseID,
+						Phase:          SwarmEventFixationAlert,
+						Role:           spec.Role,
+						Model:          profile.Model,
+						StepIndex:      stepIdx,
+						Round:          round,
+						Message:        sig.Detail,
+						FixationSignal: &sigCopy,
+						Session:        r.snapshotActive(active),
+						Timestamp:      time.Now().UTC().Format(time.RFC3339),
+					})
+					continue
+				}
+			}
+
+			// Publish any explicit Blackboard entries after watchdog approval so
+			// challenged premature finishes never prematurely flip milestones.
+			if len(decision.Blackboard) > 0 {
+				r.publishBlackboardEntries(active, path, spec, profile.Model, decision.Blackboard, cfg.RedactSecrets, profileSecrets, emit)
+			}
+
 			step.Status = "done"
 			step.Output = summary
 			step.DurationMs = time.Since(stepStart).Milliseconds()
 			steps = append(steps, step)
 
 			findings := sanitizeFindings(decision.KeyFindings, summary, cfg.RedactSecrets, profileSecrets)
-			verdict := normalizeVerdict(decision.Verdict, summary)
-			confidence := normalizeConfidence(decision.Confidence, verdict)
 
 			// Automatically publish completed key_findings to the shared Blackboard
 			// only when the specialist decision parsed cleanly as structured JSON
@@ -2183,6 +2237,11 @@ func (r *SwarmRunner) executeLane(
 			}
 			finishLane(laneStatus, summary, findings, verdict, confidence, "", &step)
 			return
+		}
+
+		// Publish any explicit Blackboard entries immediately on tool steps so peer lanes observe them live!
+		if len(decision.Blackboard) > 0 {
+			r.publishBlackboardEntries(active, path, spec, profile.Model, decision.Blackboard, cfg.RedactSecrets, profileSecrets, emit)
 		}
 
 		// Tool invocation step.
@@ -2575,7 +2634,7 @@ func looksLikeRawJSONFragment(s string) bool {
 		return true
 	}
 	if strings.HasPrefix(t, `"`) {
-		for _, field := range []string{`"thought"`, `"plan"`, `"action"`, `"tool"`, `"args"`, `"summary"`, `"key_findings"`, `"verdict"`, `"confidence"`, `"blackboard"`} {
+		for _, field := range []string{`"thought"`, `"plan"`, `"action"`, `"tool"`, `"args"`, `"summary"`, `"key_findings"`, `"verdict"`, `"confidence"`, `"blackboard"`, `"hypotheses"`} {
 			if strings.HasPrefix(t, field) {
 				rest := strings.TrimSpace(strings.TrimPrefix(t, field))
 				if rest == "" || strings.HasPrefix(rest, ":") {
@@ -2930,6 +2989,133 @@ func phaseShortKey(role string) string {
 
 // --- Prompt Builders & Decision Parsing ---
 
+type swarmHypothesisDraft struct {
+	ID                 string   `json:"id,omitempty"`
+	Claim              string   `json:"claim"`
+	Status             string   `json:"status,omitempty"`
+	Confidence         float64  `json:"confidence,omitempty"`
+	SupportingEvidence []string `json:"supporting_evidence,omitempty"`
+	CounterEvidence    []string `json:"counter_evidence,omitempty"`
+	FalsificationTest  string   `json:"falsification_test,omitempty"`
+	BacktrackFromID    string   `json:"backtrack_from_id,omitempty"`
+}
+
+func (r *SwarmRunner) mergeLaneHypotheses(
+	active *activeSwarmRun,
+	path string,
+	spec SwarmRoleSpec,
+	drafts []swarmHypothesisDraft,
+	redact bool,
+	profileSecrets []string,
+) {
+	if active == nil || len(drafts) == 0 {
+		return
+	}
+	cleanField := func(s string, maxBytes int) string {
+		t := strings.TrimSpace(s)
+		if t == "" {
+			return ""
+		}
+		if redact {
+			t = RedactLiteralSecrets(t, profileSecrets...)
+			t, _ = RedactSecrets(t)
+		} else {
+			t = RedactLiteralSecrets(t, profileSecrets...)
+		}
+		if maxBytes > 0 && len(t) > maxBytes {
+			t = truncatePrefixUTF8(t, maxBytes) + "..."
+		}
+		return t
+	}
+	cleanList := func(in []string) []string {
+		var out []string
+		for _, item := range in {
+			if c := cleanField(item, 240); c != "" {
+				out = append(out, c)
+			}
+		}
+		return mergeUniqueStrings(nil, out)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	changed := false
+
+	r.mu.Lock()
+	if active.session == nil {
+		r.mu.Unlock()
+		return
+	}
+	idxByKey := make(map[string]int, len(active.session.Hypotheses))
+	for i, h := range active.session.Hypotheses {
+		idxByKey[strings.ToLower(h.Role)+"|"+strings.ToLower(strings.TrimSpace(h.Claim))] = i
+	}
+	for _, d := range drafts {
+		claim := cleanField(d.Claim, 260)
+		if claim == "" {
+			continue
+		}
+		status := normalizeHypothesisStatus(d.Status)
+		conf := d.Confidence
+		if conf < 0 {
+			conf = 0
+		} else if conf > 1 {
+			conf = 1
+		}
+		sup := cleanList(d.SupportingEvidence)
+		cnt := cleanList(d.CounterEvidence)
+		ftest := cleanField(d.FalsificationTest, 220)
+		btID := cleanField(d.BacktrackFromID, 64)
+
+		key := strings.ToLower(spec.Role) + "|" + strings.ToLower(claim)
+		if idx, exists := idxByKey[key]; exists {
+			cur := &active.session.Hypotheses[idx]
+			cur.Status = status
+			if conf > 0 || status == HypothesisStatusFalsified {
+				cur.Confidence = conf
+			}
+			cur.SupportingEvidence = mergeUniqueStrings(cur.SupportingEvidence, sup)
+			cur.CounterEvidence = mergeUniqueStrings(cur.CounterEvidence, cnt)
+			if ftest != "" {
+				cur.FalsificationTest = ftest
+			}
+			if btID != "" {
+				cur.BacktrackFromID = btID
+			}
+			cur.UpdatedAt = now
+			changed = true
+			continue
+		}
+		if len(active.session.Hypotheses) >= maxPersistedHypotheses {
+			break
+		}
+		id := cleanField(d.ID, 64)
+		if id == "" {
+			id = generateHarnessID("hyp")
+		}
+		active.session.Hypotheses = append(active.session.Hypotheses, SwarmHypothesis{
+			ID:                 id,
+			Phase:              spec.Phase,
+			Role:               spec.Role,
+			Claim:              claim,
+			Status:             status,
+			Confidence:         conf,
+			SupportingEvidence: sup,
+			CounterEvidence:    cnt,
+			FalsificationTest:  ftest,
+			BacktrackFromID:    btID,
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		})
+		idxByKey[key] = len(active.session.Hypotheses) - 1
+		changed = true
+	}
+	r.mu.Unlock()
+
+	if changed {
+		_ = r.persistSession(active, path)
+	}
+}
+
 type swarmAgentDecision struct {
 	Thought     string                 `json:"thought"`
 	Plan        string                 `json:"plan"`
@@ -2941,6 +3127,7 @@ type swarmAgentDecision struct {
 	Verdict     string                 `json:"verdict"`
 	Confidence  float64                `json:"confidence"`
 	Blackboard  []swarmBlackboardDraft `json:"blackboard"`
+	Hypotheses  []swarmHypothesisDraft `json:"hypotheses,omitempty"`
 }
 
 func parseSwarmAgentDecisionFromJSON(cand string) (swarmAgentDecision, bool) {
@@ -2949,7 +3136,7 @@ func parseSwarmAgentDecisionFromJSON(cand string) (swarmAgentDecision, bool) {
 		return swarmAgentDecision{}, false
 	}
 	recognized := false
-	for _, k := range []string{"action", "tool", "thought", "plan", "summary", "key_findings", "verdict", "blackboard"} {
+	for _, k := range []string{"action", "tool", "thought", "plan", "summary", "key_findings", "verdict", "blackboard", "hypotheses"} {
 		if _, ok := probe[k]; ok {
 			recognized = true
 			break
@@ -3075,6 +3262,16 @@ Respond with ONLY a single valid JSON object (no extra prose outside JSON):
       "value": "exact symbol, RVA, endpoint URL, algorithm spec, verified signature, or exported deployment path",
       "evidence": "tool output or offset supporting this entry"
     }
+  ],
+  "hypotheses": [
+    {
+      "claim": "explicit falsifiable technical hypothesis (optional array)",
+      "status": "proposed | testing | verified | falsified | superseded",
+      "confidence": 0.65,
+      "supporting_evidence": ["tool observation"],
+      "counter_evidence": ["contradiction if falsified"],
+      "falsification_test": "concrete tool check that would disprove this claim"
+    }
   ]
 }
 
@@ -3083,6 +3280,7 @@ Swarm Coordination Rules:
 - Stay strictly within your assigned phase scope: do NOT perform downstream phases' work (e.g. Phase 1 maps static symbols/constants without deploying; Phase 2 captures/inspects runtime traces and flows without writing algorithm reproduction scripts).
 - Emit concrete discoveries into "blackboard" as soon as you find them (even on "tool" steps) so concurrent and downstream lanes can consume them immediately.
 - Only invoke tools listed in Available tools with valid arguments, and never repeat an identical failing tool call.
+- Anti-Narrative-Fixation & Hypothesis Discipline: treat every unverified interpretation as a falsifiable hypothesis, NEVER a proven fact. When a tool fails, mismatches parity, returns HTTP 401/403, or hits an obfuscation decoy, record the refuted assumption in "hypotheses" with "status": "falsified" and "counter_evidence" and pivot rather than forcing evidence onto an early guess. Never declare "verdict": "confirmed" without hard tool proof for your phase.
 - Once your phase objective is satisfied with evidence, set action to "finish" with concise summary, key_findings, verdict, and confidence.`)
 
 	if skillSection := strings.TrimSpace(FormatSkillsForAgentPrompt(skills)); skillSection != "" {
@@ -3107,6 +3305,32 @@ func buildSwarmLaneUserPrompt(
 	roundDirective string,
 	steeringMessages []string,
 	loopGuardHint string,
+	currentIter int,
+	stepBudget int,
+	redact bool,
+) string {
+	return buildSwarmLaneUserPromptWithChallenge(
+		sess, spec, caseContextSummary, laneWM, steps,
+		followUp, followUpStartIdx, updatedAPK, updatedDevice, round, roundDirective,
+		steeringMessages, loopGuardHint, "", currentIter, stepBudget, redact,
+	)
+}
+
+func buildSwarmLaneUserPromptWithChallenge(
+	sess *SwarmSession,
+	spec SwarmRoleSpec,
+	caseContextSummary string,
+	laneWM *WorkingMemory,
+	steps []AgentStep,
+	followUp string,
+	followUpStartIdx int,
+	updatedAPK string,
+	updatedDevice string,
+	round int,
+	roundDirective string,
+	steeringMessages []string,
+	loopGuardHint string,
+	fixationChallengeHint string,
 	currentIter int,
 	stepBudget int,
 	redact bool,
@@ -3342,8 +3566,27 @@ func buildSwarmLaneUserPrompt(
 		}
 	}
 
+	if len(sess.Hypotheses) > 0 {
+		startHyp := 0
+		if len(sess.Hypotheses) > 12 {
+			startHyp = len(sess.Hypotheses) - 12
+		}
+		b.WriteString("\n## Shared Hypothesis Ledger (do NOT repeat falsified/superseded dead ends):\n")
+		for _, h := range sess.Hypotheses[startHyp:] {
+			fmt.Fprintf(&b, "- [%s | P%d %s | %s | conf=%.2f] %s", h.ID, h.Phase, h.Role, h.Status, h.Confidence, clean(h.Claim))
+			if len(h.CounterEvidence) > 0 {
+				fmt.Fprintf(&b, " (counter: %s)", clean(strings.Join(h.CounterEvidence, "; ")))
+			}
+			b.WriteByte('\n')
+		}
+	}
+
 	if hint := strings.TrimSpace(loopGuardHint); hint != "" {
 		fmt.Fprintf(&b, "\n## Loop Guard Warning (MANDATORY PIVOT):\n%s\n", clean(hint))
+	}
+
+	if challenge := strings.TrimSpace(fixationChallengeHint); challenge != "" {
+		fmt.Fprintf(&b, "\n## Runtime Narrative Fixation Watchdog (MANDATORY METACOGNITIVE BACKTRACK):\n%s\n", clean(challenge))
 	}
 
 	b.WriteString("\nDecide your next specialist action and return ONLY the strict JSON object.")

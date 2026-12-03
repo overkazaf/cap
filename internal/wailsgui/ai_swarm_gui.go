@@ -215,6 +215,29 @@ func (a *App) UpdateAISwarmBlackboard(req ai.BlackboardUpdateRequest) (*ai.Black
 	return mgr.UpdateSwarmBlackboard(a.appBaseContext(), req, a.emitSwarmEvent)
 }
 
+// ArchiveAndVerifyAISwarm runs the 4-Dimensional Anti-Narrative-Fixation audit
+// (with optional independent Devil's-Advocate LLM critique) and archives all
+// swarm evidence, workspace scripts, deployment bundles, writeups, and SHA-256
+// manifest into ~/.cap/cases/<safeCaseID>/.
+func (a *App) ArchiveAndVerifyAISwarm(caseID string, runLLMCritic bool) (*ai.ArchiveCaseResult, error) {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return nil, err
+	}
+	locale := a.GetSetting("locale")
+	return mgr.ArchiveAndVerifyCase(a.appBaseContext(), a.resolveAgentCaseID(caseID), runLLMCritic, locale)
+}
+
+// GetAISwarmArchive loads the persisted case archive manifest and 4D audit report
+// for caseID from ~/.cap/cases/<safeCaseID>/.
+func (a *App) GetAISwarmArchive(caseID string) (*ai.ArchiveCaseResult, error) {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.GetCaseArchive(a.resolveAgentCaseID(caseID))
+}
+
 // ClearAISwarmSession cancels any active swarm run and deletes its persisted cache file for caseID.
 func (a *App) ClearAISwarmSession(caseID string) error {
 	mgr, err := a.ensureAIManager()

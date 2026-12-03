@@ -209,6 +209,31 @@ func (m *Manager) UpdateSwarmBlackboard(
 	return m.swarm.UpdateSwarmBlackboard(ctx, req, emit)
 }
 
+// ArchiveAndVerifyCase runs the 4D Anti-Narrative-Fixation audit (with optional
+// independent Devil's-Advocate LLM critique) and archives all phase evidence,
+// workspace scripts, deployment bundles, writeups, and SHA-256 manifest into
+// <capDir>/cases/<safeCaseID>/.
+func (m *Manager) ArchiveAndVerifyCase(
+	ctx context.Context,
+	caseID string,
+	runLLMCritic bool,
+	locale string,
+) (*ArchiveCaseResult, error) {
+	if m == nil || m.swarm == nil {
+		return nil, errors.New("swarm runner is not initialized")
+	}
+	return m.swarm.ArchiveAndVerifyCase(ctx, caseID, runLLMCritic, locale)
+}
+
+// GetCaseArchive loads the persisted structured archive manifest and 4D audit
+// report for caseID from <capDir>/cases/<safeCaseID>/.
+func (m *Manager) GetCaseArchive(caseID string) (*ArchiveCaseResult, error) {
+	if m == nil || m.swarm == nil {
+		return nil, errors.New("swarm runner is not initialized")
+	}
+	return m.swarm.GetCaseArchive(caseID)
+}
+
 // SteerAgent injects a live mid-flight operator guidance note into an active
 // (or paused) single-agent ReAct session for caseID.
 func (m *Manager) SteerAgent(caseID, message string) bool {

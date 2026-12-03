@@ -2384,12 +2384,20 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
     .filter-pill.active { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
     .canvas-split { display: flex; position: relative; min-height: 580px; height: 66vh; max-height: 820px; overflow: hidden; }
     .viewport {
-      flex: 1; position: relative; overflow: hidden; cursor: grab; user-select: none;
+      flex: 1; min-width: 0; position: relative; overflow: hidden; cursor: grab;
+      touch-action: none; user-select: none; -webkit-user-select: none;
       background: radial-gradient(circle at 50% 0%, var(--accent-soft), transparent 55%), var(--bg-app);
     }
     .viewport.panning { cursor: grabbing; }
     .viewport svg { width: 100%; height: 100%; display: block; }
-    .flow-pulse { stroke-dasharray: 7 10; animation: flowDash 1.4s linear infinite; }
+    .viewport svg text { pointer-events: none; user-select: none; -webkit-user-select: none; }
+    .cg-swimlane { pointer-events: none; }
+    .cg-node, .cg-edge { cursor: pointer; outline: none; }
+    .cg-node { pointer-events: all; }
+    .cg-node > *:not(.cg-node-surface) { pointer-events: none; }
+    .cg-node-surface { pointer-events: all; }
+    .cg-node-aura { pointer-events: none; }
+    .flow-pulse { pointer-events: none; stroke-dasharray: 7 10; animation: flowDash 1.4s linear infinite; }
     @keyframes flowDash { from { stroke-dashoffset: 34; } to { stroke-dashoffset: 0; } }
     .pan-hint {
       position: absolute; left: 14px; bottom: 12px; padding: 4px 10px; border-radius: 999px;
@@ -2404,10 +2412,12 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
     .walkthrough-bar.open { display: flex; }
     .wt-label { font-size: 12px; font-weight: 600; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .inspector {
-      width: 380px; max-width: 46vw; border-left: 1px solid var(--border-default);
+      width: 380px; max-width: 46vw; flex-shrink: 0; position: relative; z-index: 6;
+      border-left: 1px solid var(--border-default);
       background: var(--bg-surface); overflow-y: auto; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;
       transition: width 180ms ease, box-shadow 180ms ease;
     }
+    .inspector > *, .ins-sec > *, .sec-body > *, .item-body > * { flex-shrink: 0; }
     .inspector.wide {
       position: absolute; top: 0; right: 0; bottom: 0; width: min(760px, 70%); max-width: 100%;
       z-index: 10; box-shadow: var(--shadow-lg); border-left-color: var(--border-strong);
@@ -2666,7 +2676,8 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
         evidenceLimit: PAGE_SIZE,
         toolLimit: PAGE_SIZE,
         wtActive: false, wtPlaying: false, wtIndex: 0, wtTimer: null,
-        panning: false, panMoved: false, startX: 0, startY: 0, origX: 0, origY: 0
+        panning: false, panMoved: false, panPointerId: null, panCaptured: false, panResetTimer: null,
+        startX: 0, startY: 0, origX: 0, origY: 0
       };
 
       var nodeMap = {};
@@ -2763,18 +2774,23 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
       }
 
       function selectNodeById(nodeId, widenAndExpand) {
+        var changed = state.selectedNodeId !== nodeId || Boolean(state.selectedEdgeId);
         state.selectedEdgeId = '';
         state.selectedNodeId = nodeId;
-        state.searchQuery = '';
-        state.kindFilter = 'all';
-        state.evidenceLimit = PAGE_SIZE;
-        state.toolLimit = PAGE_SIZE;
-        state.allExpanded = Boolean(widenAndExpand);
+        if (changed || widenAndExpand) {
+          state.searchQuery = '';
+          state.kindFilter = 'all';
+          state.evidenceLimit = PAGE_SIZE;
+          state.toolLimit = PAGE_SIZE;
+          state.allExpanded = Boolean(widenAndExpand);
+        }
         if (widenAndExpand) {
           state.inspectorWide = true;
         }
         renderGraph();
-        renderInspector();
+        if (changed || widenAndExpand) {
+          renderInspector();
+        }
       }
 
       function renderEvidenceItem(ev, parent, openByDefault) {
@@ -3195,7 +3211,9 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
         }
       }
 
-      function renderGraph() {
+      var graphDom = null;
+
+      function buildGraphDom() {
         while (svg.firstChild) svg.removeChild(svg.firstChild);
         var defs = el('defs', null, svg);
         var pat = el('pattern', { id: 'dotGrid', width: 22, height: 22, patternUnits: 'userSpaceOnUse' }, defs);
@@ -3206,15 +3224,12 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
           el('path', { d: 'M 0 1.5 L 10 5 L 0 8.5 z', fill: pair[1] }, mk);
         });
 
-        el('rect', { width: '100%', height: '100%', fill: 'url(#dotGrid)' }, svg);
+        el('rect', { class: 'cg-bg-hit', width: '100%', height: '100%', fill: 'url(#dotGrid)' }, svg);
         var rootG = el('g', { id: 'vpGroup', transform: 'translate(' + state.panX + ',' + state.panY + ') scale(' + state.zoom + ')' }, svg);
 
-        var focusId = state.hoveredNodeId || state.selectedNodeId;
-        var hl = computeConnected(focusId);
-
+        var colRefs = {};
         graph.columns.forEach(function (col) {
-          var dimCol = state.phaseFilter > 0 && col.phase !== state.phaseFilter;
-          var cg = el('g', { opacity: dimCol ? '0.28' : '1' }, rootG);
+          var cg = el('g', { class: 'cg-swimlane', opacity: '1' }, rootG);
           el('rect', { x: col.x, y: col.y, width: col.w, height: col.h, rx: 14, fill: 'var(--bg-surface)', 'fill-opacity': '0.68', stroke: 'var(--border-subtle)', 'stroke-width': 1 }, cg);
           el('rect', { x: col.x, y: col.y, width: col.w, height: 52, rx: 14, fill: 'var(--bg-subtle)' }, cg);
           el('circle', { cx: col.x + 18, cy: col.y + 20, r: 4.5, fill: statusColor(col.status) }, cg);
@@ -3222,57 +3237,63 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
           tTag.textContent = col.tag;
           var tTitle = el('text', { x: col.x + 16, y: col.y + 42, fill: 'var(--text-primary)', 'font-size': 12.5, 'font-weight': 600 }, cg);
           tTitle.textContent = isZh ? col.titleZh : col.titleEn;
+          colRefs[col.phase] = cg;
         });
 
+        var edgeRefs = {};
         graph.edges.forEach(function (edge) {
-          var src = nodeMap[edge.from];
-          var dst = nodeMap[edge.to];
-          var phaseDim = state.phaseFilter > 0 && src && dst && src.phase !== state.phaseFilter && dst.phase !== state.phaseFilter;
-          var isSel = state.selectedEdgeId === edge.id;
-          var isHl = isSel || (hl && hl.edges[edge.id]);
-          var dim = phaseDim || (hl && !isHl && !state.selectedEdgeId);
-          var eg = el('g', { opacity: dim ? '0.18' : '1', style: 'cursor:pointer;' }, rootG);
-          var stroke = isSel || isHl ? (edge.status === 'verified' ? 'var(--success)' : 'var(--accent)') : statusColor(edge.status);
-          el('path', { d: edge.pathD, fill: 'none', stroke: 'transparent', 'stroke-width': 14 }, eg);
-          el('path', {
-            d: edge.pathD, fill: 'none', stroke: stroke,
-            'stroke-width': isSel || isHl ? 2.2 : 1.5,
+          var eg = el('g', { class: 'cg-edge', 'data-edge-id': edge.id, role: 'button', tabindex: '0', opacity: '1' }, rootG);
+          el('path', { d: edge.pathD, fill: 'none', stroke: 'transparent', 'stroke-width': 16, 'pointer-events': 'stroke' }, eg);
+          var mainPath = el('path', {
+            d: edge.pathD, fill: 'none', stroke: statusColor(edge.status),
+            'stroke-width': 1.5,
             'stroke-dasharray': edge.status === 'blocked' ? '6 5' : 'none',
-            'marker-end': 'url(#arr-' + (isSel ? 'hl' : edge.status) + ')'
+            'marker-end': 'url(#arr-' + edge.status + ')',
+            'pointer-events': 'stroke'
           }, eg);
           if (edge.status === 'verified' || edge.status === 'active') {
             el('path', { d: edge.pathD, fill: 'none', stroke: edge.status === 'verified' ? 'var(--success)' : 'var(--accent)', 'stroke-width': 2, class: 'flow-pulse', opacity: '0.85' }, eg);
           }
+          var pillRect = null;
+          var pillText = null;
           var lbl = isZh ? edge.labelZh : edge.labelEn;
           if (lbl) {
             var pw = Math.min(136, Math.max(54, lbl.length * (isZh ? 10 : 6.4) + 16));
-            el('rect', { x: edge.labelX - pw / 2, y: edge.labelY - 10, width: pw, height: 20, rx: 10, fill: 'var(--bg-elevated)', stroke: isSel || isHl ? stroke : 'var(--border-default)' }, eg);
-            var lt = el('text', { x: edge.labelX, y: edge.labelY + 3.5, 'text-anchor': 'middle', fill: isSel || isHl ? stroke : 'var(--text-secondary)', 'font-size': 10, 'font-family': 'var(--font-mono)' }, eg);
-            lt.textContent = trunc(lbl, 18);
+            pillRect = el('rect', { x: edge.labelX - pw / 2, y: edge.labelY - 10, width: pw, height: 20, rx: 10, fill: 'var(--bg-elevated)', stroke: 'var(--border-default)', 'pointer-events': 'all' }, eg);
+            pillText = el('text', { x: edge.labelX, y: edge.labelY + 3.5, 'text-anchor': 'middle', fill: 'var(--text-secondary)', 'font-size': 10, 'font-family': 'var(--font-mono)' }, eg);
+            pillText.textContent = trunc(lbl, 18);
           }
-          eg.addEventListener('click', function (ev) {
-            ev.stopPropagation();
-            if (state.panMoved) return;
+          function activateEdge(ignorePan) {
+            if (!ignorePan && state.panMoved) return;
             state.selectedEdgeId = edge.id;
             state.selectedNodeId = '';
             state.allExpanded = false;
-            renderGraph();
+            updateGraphVisuals();
             renderInspector();
+          }
+          eg.addEventListener('click', function (ev) {
+            ev.stopPropagation();
+            activateEdge(false);
           });
+          eg.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              activateEdge(true);
+            }
+          });
+          edgeRefs[edge.id] = { group: eg, mainPath: mainPath, pillRect: pillRect, pillText: pillText };
         });
 
+        var nodeRefs = {};
         graph.nodes.forEach(function (node) {
-          var isSel = state.selectedNodeId === node.id;
-          var phaseDim = state.phaseFilter > 0 && node.phase !== state.phaseFilter;
-          var isHl = hl && hl.nodes[node.id];
-          var dim = phaseDim || (hl && !isHl && !state.selectedEdgeId);
-          var ng = el('g', { opacity: dim ? '0.24' : '1', style: 'cursor:pointer;' }, rootG);
-          if (isSel) {
-            el('rect', { x: node.x - 4, y: node.y - 4, width: node.w + 8, height: node.h + 8, rx: 15, fill: 'none', stroke: 'var(--accent)', 'stroke-width': 2, opacity: '0.45' }, ng);
-          }
-          el('rect', {
-            x: node.x, y: node.y, width: node.w, height: node.h, rx: 12,
-            fill: 'var(--bg-elevated)', stroke: isSel ? 'var(--accent)' : statusColor(node.status), 'stroke-width': isSel ? 2 : 1.15
+          var ng = el('g', { class: 'cg-node', 'data-node-id': node.id, role: 'button', tabindex: '0', opacity: '1' }, rootG);
+          var auraRect = el('rect', {
+            class: 'cg-node-aura', x: node.x - 4, y: node.y - 4, width: node.w + 8, height: node.h + 8, rx: 15,
+            fill: 'none', stroke: 'var(--accent)', 'stroke-width': 2, opacity: '0', 'pointer-events': 'none'
+          }, ng);
+          var cardRect = el('rect', {
+            class: 'cg-node-surface', x: node.x, y: node.y, width: node.w, height: node.h, rx: 12,
+            fill: 'var(--bg-elevated)', stroke: statusColor(node.status), 'stroke-width': 1.15, 'pointer-events': 'all'
           }, ng);
           el('rect', { x: node.x + 1, y: node.y + 10, width: 4, height: node.h - 20, rx: 2, fill: statusColor(node.status) }, ng);
           var catText = (copy.catMap || {})[node.category] || node.category;
@@ -3285,8 +3306,17 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
           st.textContent = trunc(node.subtitle, 28);
           var ft = el('text', { x: node.x + 14, y: node.y + 84, fill: 'var(--text-muted)', 'font-size': 10, 'font-family': 'var(--font-mono)' }, ng);
           ft.textContent = ((copy.statusMap || {})[node.status] || node.status) + (node.metricTag ? ' · ' + node.metricTag : '');
-          ng.addEventListener('mouseenter', function () { state.hoveredNodeId = node.id; renderGraph(); });
-          ng.addEventListener('mouseleave', function () { if (state.hoveredNodeId === node.id) { state.hoveredNodeId = ''; renderGraph(); } });
+
+          ng.addEventListener('mouseenter', function () {
+            state.hoveredNodeId = node.id;
+            updateGraphVisuals();
+          });
+          ng.addEventListener('mouseleave', function () {
+            if (state.hoveredNodeId === node.id) {
+              state.hoveredNodeId = '';
+              updateGraphVisuals();
+            }
+          });
           ng.addEventListener('click', function (ev) {
             ev.stopPropagation();
             if (state.panMoved) return;
@@ -3296,9 +3326,68 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
             ev.stopPropagation();
             selectNodeById(node.id, true);
           });
+          ng.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              selectNodeById(node.id, false);
+            }
+          });
+          nodeRefs[node.id] = { group: ng, auraRect: auraRect, cardRect: cardRect };
+        });
+
+        graphDom = { rootG: rootG, colRefs: colRefs, edgeRefs: edgeRefs, nodeRefs: nodeRefs };
+      }
+
+      function updateGraphVisuals() {
+        if (!graphDom) buildGraphDom();
+        graphDom.rootG.setAttribute('transform', 'translate(' + state.panX + ',' + state.panY + ') scale(' + state.zoom + ')');
+
+        var focusId = state.hoveredNodeId || state.selectedNodeId;
+        var hl = computeConnected(focusId);
+
+        graph.columns.forEach(function (col) {
+          var cg = graphDom.colRefs[col.phase];
+          if (!cg) return;
+          var dimCol = state.phaseFilter > 0 && col.phase !== state.phaseFilter;
+          cg.setAttribute('opacity', dimCol ? '0.28' : '1');
+        });
+
+        graph.edges.forEach(function (edge) {
+          var ref = graphDom.edgeRefs[edge.id];
+          if (!ref) return;
+          var src = nodeMap[edge.from];
+          var dst = nodeMap[edge.to];
+          var phaseDim = state.phaseFilter > 0 && src && dst && src.phase !== state.phaseFilter && dst.phase !== state.phaseFilter;
+          var isSel = state.selectedEdgeId === edge.id;
+          var isHl = isSel || (hl && hl.edges[edge.id]);
+          var dim = phaseDim || (hl && !isHl && !state.selectedEdgeId);
+          var stroke = isSel || isHl ? (edge.status === 'verified' ? 'var(--success)' : 'var(--accent)') : statusColor(edge.status);
+          ref.group.setAttribute('opacity', dim ? '0.18' : '1');
+          ref.mainPath.setAttribute('stroke', stroke);
+          ref.mainPath.setAttribute('stroke-width', String(isSel || isHl ? 2.2 : 1.5));
+          ref.mainPath.setAttribute('marker-end', 'url(#arr-' + (isSel ? 'hl' : edge.status) + ')');
+          if (ref.pillRect) ref.pillRect.setAttribute('stroke', isSel || isHl ? stroke : 'var(--border-default)');
+          if (ref.pillText) ref.pillText.setAttribute('fill', isSel || isHl ? stroke : 'var(--text-secondary)');
+        });
+
+        graph.nodes.forEach(function (node) {
+          var ref = graphDom.nodeRefs[node.id];
+          if (!ref) return;
+          var isSel = state.selectedNodeId === node.id;
+          var phaseDim = state.phaseFilter > 0 && node.phase !== state.phaseFilter;
+          var isHl = hl && hl.nodes[node.id];
+          var dim = phaseDim || (hl && !isHl && !state.selectedEdgeId);
+          ref.group.setAttribute('opacity', dim ? '0.24' : '1');
+          ref.auraRect.setAttribute('opacity', isSel ? '0.45' : '0');
+          ref.cardRect.setAttribute('stroke', isSel ? 'var(--accent)' : statusColor(node.status));
+          ref.cardRect.setAttribute('stroke-width', String(isSel ? 2 : 1.15));
         });
 
         zoomResetBtn.textContent = Math.round(state.zoom * 100) + '%';
+      }
+
+      function renderGraph() {
+        updateGraphVisuals();
       }
 
       function fitView() {
@@ -3382,24 +3471,83 @@ export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
         state.zoom = Math.max(0.55, Math.min(1.85, Math.round(state.zoom * factor * 100) / 100));
         renderGraph();
       }, { passive: false });
+      function clearPanResetTimer() {
+        if (state.panResetTimer) {
+          clearTimeout(state.panResetTimer);
+          state.panResetTimer = null;
+        }
+      }
+
+      function finishPan(ev) {
+        if (state.panPointerId === null) return;
+        if (ev && ev.pointerId !== undefined && ev.pointerId !== state.panPointerId) return;
+        var pid = state.panPointerId;
+        var wasCaptured = state.panCaptured;
+        var didMove = state.panMoved;
+        state.panPointerId = null;
+        state.panCaptured = false;
+        state.panning = false;
+        viewport.classList.remove('panning');
+        if (wasCaptured && viewport.releasePointerCapture) {
+          try {
+            if (!viewport.hasPointerCapture || viewport.hasPointerCapture(pid)) {
+              viewport.releasePointerCapture(pid);
+            }
+          } catch (_) {}
+        }
+        if (didMove) {
+          clearPanResetTimer();
+          state.panResetTimer = setTimeout(function () {
+            state.panMoved = false;
+            state.panResetTimer = null;
+          }, 0);
+        } else {
+          state.panMoved = false;
+        }
+      }
+
       viewport.addEventListener('pointerdown', function (ev) {
-        if (ev.button !== 0) return;
-        state.panning = true; state.panMoved = false;
-        state.startX = ev.clientX; state.startY = ev.clientY;
-        state.origX = state.panX; state.origY = state.panY;
-        viewport.classList.add('panning');
+        if (ev.button !== 0 || ev.isPrimary === false) return;
+        if (ev.target && ev.target.closest && ev.target.closest('button, input, textarea, select, a, .walkthrough-bar, .inspector')) return;
+        clearPanResetTimer();
+        state.panPointerId = ev.pointerId;
+        state.panCaptured = false;
+        state.panning = false;
+        state.panMoved = false;
+        state.startX = ev.clientX;
+        state.startY = ev.clientY;
+        state.origX = state.panX;
+        state.origY = state.panY;
       });
       window.addEventListener('pointermove', function (ev) {
-        if (!state.panning) return;
-        var dx = ev.clientX - state.startX; var dy = ev.clientY - state.startY;
-        if (Math.abs(dx) > 4 || Math.abs(dy) > 4) state.panMoved = true;
-        state.panX = state.origX + dx; state.panY = state.origY + dy;
-        var gEl = document.getElementById('vpGroup');
-        if (gEl) gEl.setAttribute('transform', 'translate(' + state.panX + ',' + state.panY + ') scale(' + state.zoom + ')');
+        if (state.panPointerId === null || ev.pointerId !== state.panPointerId) return;
+        if (ev.pointerType === 'mouse' && (ev.buttons & 1) === 0) {
+          finishPan(ev);
+          return;
+        }
+        var dx = ev.clientX - state.startX;
+        var dy = ev.clientY - state.startY;
+        if (!state.panning) {
+          if (Math.abs(dx) <= 5 && Math.abs(dy) <= 5) return;
+          state.panning = true;
+          state.panMoved = true;
+          viewport.classList.add('panning');
+          if (!state.panCaptured && viewport.setPointerCapture) {
+            try {
+              viewport.setPointerCapture(ev.pointerId);
+              state.panCaptured = true;
+            } catch (_) {}
+          }
+        }
+        state.panX = state.origX + dx;
+        state.panY = state.origY + dy;
+        if (graphDom && graphDom.rootG) {
+          graphDom.rootG.setAttribute('transform', 'translate(' + state.panX + ',' + state.panY + ') scale(' + state.zoom + ')');
+        }
       });
-      window.addEventListener('pointerup', function () {
-        state.panning = false; viewport.classList.remove('panning');
-      });
+      window.addEventListener('pointerup', finishPan);
+      window.addEventListener('pointercancel', finishPan);
+      viewport.addEventListener('lostpointercapture', finishPan);
 
       document.querySelectorAll('.mini-copy').forEach(function (btn) {
         btn.addEventListener('click', function () {

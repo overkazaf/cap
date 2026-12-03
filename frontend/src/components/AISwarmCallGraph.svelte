@@ -62,6 +62,9 @@
   let panY = 20
   let isPanning = false
   let panMoved = false
+  let panPointerId = null
+  let panCaptured = false
+  let panResetTimer = null
   let panStartX = 0
   let panStartY = 0
   let panOriginX = 0
@@ -560,30 +563,84 @@
     zoom = next
   }
 
+  function clearPanResetTimer() {
+    if (panResetTimer) {
+      clearTimeout(panResetTimer)
+      panResetTimer = null
+    }
+  }
+
   function onPointerDown(e) {
-    if (e.button !== 0) return
-    isPanning = true
+    if (e.button !== 0 || e.isPrimary === false) return
+    if (
+      e.target instanceof Element &&
+      e.target.closest('button, input, textarea, select, a, .cg-walkthrough-bar, .cg-inspector')
+    ) {
+      return
+    }
+    clearPanResetTimer()
+    panPointerId = e.pointerId
+    panCaptured = false
+    isPanning = false
     panMoved = false
     panStartX = e.clientX
     panStartY = e.clientY
     panOriginX = panX
     panOriginY = panY
-    viewportEl?.setPointerCapture?.(e.pointerId)
   }
 
   function onPointerMove(e) {
-    if (!isPanning) return
+    if (panPointerId === null || e.pointerId !== panPointerId) return
+    if (e.pointerType === 'mouse' && (e.buttons & 1) === 0) {
+      onPointerUp(e)
+      return
+    }
     const dx = e.clientX - panStartX
     const dy = e.clientY - panStartY
-    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) panMoved = true
+    if (!isPanning) {
+      if (Math.abs(dx) <= 5 && Math.abs(dy) <= 5) return
+      isPanning = true
+      panMoved = true
+      if (!panCaptured && viewportEl?.setPointerCapture) {
+        try {
+          viewportEl.setPointerCapture(e.pointerId)
+          panCaptured = true
+        } catch (_) {
+          // Ignore non-capturable or synthetic pointers
+        }
+      }
+    }
     panX = panOriginX + dx
     panY = panOriginY + dy
   }
 
   function onPointerUp(e) {
-    if (!isPanning) return
+    if (panPointerId === null) return
+    if (e && e.pointerId !== undefined && e.pointerId !== panPointerId) return
+    const pid = panPointerId
+    const wasCaptured = panCaptured
+    const didMove = panMoved
+    panPointerId = null
+    panCaptured = false
     isPanning = false
-    viewportEl?.releasePointerCapture?.(e.pointerId)
+    if (wasCaptured && viewportEl?.releasePointerCapture) {
+      try {
+        if (!viewportEl.hasPointerCapture || viewportEl.hasPointerCapture(pid)) {
+          viewportEl.releasePointerCapture(pid)
+        }
+      } catch (_) {
+        // Ignore if capture was already implicitly released
+      }
+    }
+    if (didMove) {
+      clearPanResetTimer()
+      panResetTimer = setTimeout(() => {
+        panMoved = false
+        panResetTimer = null
+      }, 0)
+    } else {
+      panMoved = false
+    }
   }
 
   // ==================== Selection, Accordion & Inspector ====================
@@ -664,8 +721,9 @@
     selectNode(node, { ignorePan: true, widen: true, expandAll: true })
   }
 
-  function selectEdge(edge) {
-    if (panMoved || !edge) return
+  function selectEdge(edge, opts = {}) {
+    if (!opts.ignorePan && panMoved) return
+    if (!edge) return
     selectedNodeId = ''
     selectedEdgeId = edge.id
     inspectorOpen = true
@@ -689,8 +747,14 @@
     selectedEdgeId = ''
   }
 
-  function handleCanvasBackgroundClick() {
+  function handleCanvasBackgroundClick(e) {
     if (panMoved) return
+    if (
+      e?.target instanceof Element &&
+      e.target.closest('.cg-node, .cg-edge, .cg-walkthrough-bar, .cg-inspector')
+    ) {
+      return
+    }
     if (!walkthroughActive) {
       selectedNodeId = ''
       selectedEdgeId = ''
@@ -906,8 +970,11 @@
 
   onDestroy(() => {
     clearWalkthroughTimer()
+    clearPanResetTimer()
   })
 </script>
+
+<svelte:window on:pointerup={onPointerUp} on:pointercancel={onPointerUp} />
 
 <div class="call-graph-root" class:compact class:is-zoomed={isZoomed}>
   <!-- Top Commercial KPI & Control Bar -->
@@ -1087,6 +1154,7 @@
         on:pointermove={onPointerMove}
         on:pointerup={onPointerUp}
         on:pointercancel={onPointerUp}
+        on:lostpointercapture={onPointerUp}
       >
         <svg class="cg-svg" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg">
           <defs>
@@ -1245,6 +1313,7 @@
                       : 'var(--border-strong)'}
               <g
                 class="cg-edge"
+                data-edge-id={edge.id}
                 role="button"
                 tabindex="0"
                 aria-label={edgeLabel}
@@ -1255,12 +1324,12 @@
                 on:keydown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
-                    selectEdge(edge)
+                    selectEdge(edge, { ignorePan: true })
                   }
                 }}
               >
                 <!-- Wide Hit Target -->
-                <path d={edge.pathD} fill="none" stroke="transparent" stroke-width="14" />
+                <path d={edge.pathD} fill="none" stroke="transparent" stroke-width="16" pointer-events="stroke" />
 
                 <!-- Base Curve -->
                 <path
@@ -1270,6 +1339,7 @@
                   stroke-width={isFocused ? 2.25 : 1.5}
                   stroke-dasharray={edge.status === 'blocked' ? '6 5' : 'none'}
                   marker-end={edgeMarkerUrl(edge, isSel || isHov)}
+                  pointer-events="stroke"
                 />
 
                 <!-- Animated Flowing Pulse for Verified & Active Paths -->
@@ -1296,6 +1366,7 @@
                     fill="var(--bg-elevated)"
                     stroke={isFocused ? baseStroke : 'var(--border-default)'}
                     stroke-width={isFocused ? 1.3 : 1}
+                    pointer-events="all"
                   />
                   <text
                     x={edge.labelX}
@@ -1325,6 +1396,7 @@
               {@const catLabel = $t(`callGraph.categories.${node.category}`)}
               <g
                 class="cg-node"
+                data-node-id={node.id}
                 role="button"
                 tabindex="0"
                 aria-label={`${catLabel}: ${node.title}`}
@@ -1336,27 +1408,28 @@
                 on:keydown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault()
-                    selectNode(node)
+                    selectNode(node, { ignorePan: true })
                   }
                 }}
               >
-                <!-- Selection / Walkthrough Aura Ring -->
-                {#if isSel || isWt}
-                  <rect
-                    x={node.x - 4.5}
-                    y={node.y - 4.5}
-                    width={node.w + 9}
-                    height={node.h + 9}
-                    rx="15.5"
-                    fill="none"
-                    stroke="var(--accent)"
-                    stroke-width="2"
-                    opacity={isWt ? 0.72 : 0.44}
-                  />
-                {/if}
-
-                <!-- Card Surface -->
+                <!-- Selection / Walkthrough Aura Ring (always mounted for stable dblclick target) -->
                 <rect
+                  class="cg-node-aura"
+                  x={node.x - 4.5}
+                  y={node.y - 4.5}
+                  width={node.w + 9}
+                  height={node.h + 9}
+                  rx="15.5"
+                  fill="none"
+                  stroke="var(--accent)"
+                  stroke-width="2"
+                  opacity={isSel || isWt ? (isWt ? 0.72 : 0.44) : 0}
+                  pointer-events="none"
+                />
+
+                <!-- Card Surface (solid full-card hit target) -->
+                <rect
+                  class="cg-node-surface"
                   x={node.x}
                   y={node.y}
                   width={node.w}
@@ -1366,6 +1439,7 @@
                   stroke={isSel || isWt ? 'var(--accent)' : isHov || isCausalHl ? stColor : 'var(--border-default)'}
                   stroke-width={isSel || isWt ? 2 : isHov ? 1.5 : 1.1}
                   filter="url(#{uid}-card-shadow)"
+                  pointer-events="all"
                 />
 
                 <!-- Left Status Accent Stripe -->
@@ -2844,6 +2918,7 @@
     flex: 1;
     display: flex;
     min-height: 0;
+    min-width: 0;
     position: relative;
     overflow: hidden;
   }
@@ -2854,7 +2929,9 @@
     position: relative;
     overflow: hidden;
     cursor: grab;
+    touch-action: none;
     user-select: none;
+    -webkit-user-select: none;
     background:
       radial-gradient(ellipse 68% 45% at 50% 0%, var(--accent-soft), transparent 72%),
       var(--bg-app);
@@ -2870,6 +2947,12 @@
     height: 100%;
   }
 
+  .cg-svg text {
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
   .cg-world.smooth-transform {
     transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
   }
@@ -2880,10 +2963,31 @@
     transition: opacity var(--transition-base);
   }
 
+  .cg-swimlane {
+    pointer-events: none;
+  }
+
   .cg-edge,
   .cg-node {
     cursor: pointer;
     outline: none;
+  }
+
+  .cg-node {
+    pointer-events: all;
+  }
+
+  .cg-node > *:not(.cg-node-surface) {
+    pointer-events: none;
+  }
+
+  .cg-node-surface {
+    pointer-events: all;
+  }
+
+  .cg-node-aura {
+    pointer-events: none;
+    transition: opacity var(--transition-fast);
   }
 
   .edge-flow-pulse {
@@ -3089,7 +3193,7 @@
   .cg-inspector {
     width: 360px;
     max-width: 46%;
-    min-width: 280px;
+    min-width: min(280px, 100%);
     display: flex;
     flex-direction: column;
     background: var(--bg-surface);
@@ -3097,6 +3201,8 @@
     box-shadow: var(--shadow-md);
     flex-shrink: 0;
     min-height: 0;
+    position: relative;
+    z-index: 6;
     transition: width var(--transition-base), box-shadow var(--transition-base);
   }
 
@@ -3408,6 +3514,10 @@
     min-height: 0;
   }
 
+  .ins-scroll > * {
+    flex-shrink: 0;
+  }
+
   .ins-metrics-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3538,6 +3648,7 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
+    flex-shrink: 0;
   }
 
   .sec-acc-head-bar {
@@ -3624,6 +3735,7 @@
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     overflow: hidden;
+    flex-shrink: 0;
     transition: border-color var(--transition-fast);
   }
 

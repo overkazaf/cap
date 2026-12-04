@@ -229,23 +229,12 @@
 
 ### 数据与验证闭环
 
-```mermaid
-sequenceDiagram
-    participant Target as APK / Android 真机
-    participant Intake as 抓包与自动初筛 (⌘1–⌘2)
-    participant Swarm as 4 专家 AI 逆向蜂群 (22 工具 · 自适应 DAG)
-    participant Audit as 四维防固着审计 & SHA-256 保险库
-    participant Publish as 服务网关 Pro & 论文工坊 (⌘4)
-
-    Target->>Intake: 原始 APK（ELF + PT_DYNAMIC）或实时 HTTPS（Guard v1.3.2）
-    Intake->>Swarm: 案例上下文、SQLite 流量与阶段 01–04 共享黑板
-    Swarm->>Swarm: 01 静态 → 02 动态 → 03 算法/Parity → 04 部署（无限会话 + 3D 简报）
-    Swarm->>Audit: 落盘代码产物 + 显式假设账本 + 工具实证记录
-    Audit->>Audit: 四维评分卡 + 5 类固着检测 + 硬性语法检查 + 魔鬼代言人审查员
-    Audit-->>Swarm: 发现风险时触发证伪重跑或双层校验黑板修正
-    Audit-->>Publish: 封存 ~/.cap/cases/<id>/ manifest.json + 交互式调用链图谱
-    Publish-->>Publish: /gw/<slug> Open API（池化 · Worker · Docker）+ Markdown / arXiv HTML 报告
-```
+<p align="center">
+  <img src="docs/screenshots/data-verification-flow-zh.png" alt="cap 数据与验证闭环 — 靶标采集、自适应门控 4 专家逆向蜂群、四维防叙事固着验证、SHA-256 保险库与 P ↺ C 递归宏观闭环" width="100%">
+  <br>
+  <strong>数据、实证与四维防叙事固着验证闭环</strong><br>
+  <em>全链路实证流转：原始 APK（<code>AXML</code> / ELF 校验主 <code>.so</code> / 无节头 <code>PT_DYNAMIC</code>）与实时 HTTPS（<code>flows.db</code> + <code>Guard APK v1.3.2</code>）→ 自适应依赖门控 4 专家蜂群（<code>01 静态 → 02 动态 → 03 算法与 Parity → 04 部署</code>，<code>∞ 无限会话</code>、3D 旁路汇报员与双层理由校验黑板）→ Quarkslab / overkazaf 四维防固着审计（显式假设账本、5 类叙事固着检测、落盘硬校验与独立魔鬼代言人审查，发现风险即触发证伪回溯重跑）→ SHA-256 案例归档保险库（<code>~/.cap/cases/&lt;id&gt;/</code>）、交互式调用链图谱、服务网关 Pro 与论文工坊，并在出现 <code>401/403</code> 或版本漂移时自动回流至 <code>P ↺ C</code> 递归宏观闭环。</em>
+</p>
 
 ---
 

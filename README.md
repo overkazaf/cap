@@ -229,23 +229,12 @@ The comparison table uses `⧗ experimental` where `cap`'s support exists but is
 
 ### Data & Verification Flow
 
-```mermaid
-sequenceDiagram
-    participant Target as APK / Android Device
-    participant Intake as Capture & Auto-Intake (⌘1–⌘2)
-    participant Swarm as 4-Specialist AI Swarm (22 Tools · Adaptive DAG)
-    participant Audit as 4D Anti-Fixation Audit & SHA-256 Vault
-    participant Publish as Gateway Pro & Writeup Studio (⌘4)
-
-    Target->>Intake: Raw APK (ELF + PT_DYNAMIC) or live HTTPS (Guard v1.3.2)
-    Intake->>Swarm: Case context, SQLite flows & Phase 01–04 Shared Blackboard
-    Swarm->>Swarm: 01 Static → 02 Dynamic → 03 Algo/Parity → 04 Deploy (Infinite Session + 3D Reporter)
-    Swarm->>Audit: Disk artifacts + Explicit Hypothesis Ledger + Tool Evidence
-    Audit->>Audit: 4D Scorecard + 5 Fixation Detectors + Syntax Checks + Devil's-Advocate Critic
-    Audit-->>Swarm: Falsification Rerun / Reason-Validated Blackboard Correction (if risk found)
-    Audit-->>Publish: Verified ~/.cap/cases/<id>/ manifest.json + Interactive Call-Chain Graph
-    Publish-->>Publish: /gw/<slug> Open API (Pools · Workers · Docker) + Markdown / arXiv HTML Writeup
-```
+<p align="center">
+  <img src="docs/screenshots/data-verification-flow-en.png" alt="cap Data &amp; Verification Flow — Target Ingestion, Dependency-Gated 4-Specialist Swarm, 4D Anti-Fixation Audit, SHA-256 Vault &amp; Recursive P ↺ C Macro-Loop" width="100%">
+  <br>
+  <strong>Closed-Loop Data, Evidence &amp; 4D Anti-Narrative-Fixation Verification Flow</strong><br>
+  <em>End-to-end evidence lifecycle: raw APK (<code>AXML</code> / ELF-verified <code>.so</code> / stripped <code>PT_DYNAMIC</code>) &amp; live HTTPS (<code>flows.db</code> + <code>Guard APK v1.3.2</code>) → dependency-gated 4-specialist swarm (<code>01 Static → 02 Dynamic → 03 Algo &amp; Parity → 04 Deploy</code>, <code>∞ Infinite Session</code>, 3D Sidecar Reporter &amp; 2-layer reason-validated Blackboard) → Quarkslab / overkazaf 4D Audit (Explicit Hypothesis Ledger, 5 Fixation Detectors, disk syntax checks &amp; Devil's-Advocate Critic with falsification backtrack) → SHA-256 Case Archive Vault (<code>~/.cap/cases/&lt;id&gt;/</code>), Call-Chain Graph, Service Gateway Pro, and Writeup Studio feeding the recursive <code>P ↺ C</code> macro-loop.</em>
+</p>
 
 ---
 

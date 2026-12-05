@@ -261,6 +261,38 @@ func TestListWithTagAndSearchFilter(t *testing.T) {
 			t.Fatalf("got = %v, want [f2]", ids(got))
 		}
 	})
+
+	t.Run("search matches id, underscore path, status, and multi-token", func(t *testing.T) {
+		extra := []*types.Flow{
+			{ID: "f179", Method: "GET", URL: "https://gateway.kugou.com/v5/url?audio_info=1", Host: "gateway.kugou.com", Path: "/v5/url", Status: 200, Timestamp: time.Now().Add(time.Second)},
+			{ID: "f250", Method: "POST", URL: "https://api.shop.com/v1/order_create", Host: "api.shop.com", Path: "/v1/order_create", Status: 403, Timestamp: time.Now().Add(2 * time.Second)},
+		}
+		for _, f := range extra {
+			if err := s.SaveFlow(f); err != nil {
+				t.Fatalf("SaveFlow(%s): %v", f.ID, err)
+			}
+		}
+
+		for _, q := range []string{"f179", "#f179", "179", "audio_info", "kugou v5/url"} {
+			got, err := s.ListFlows(types.FlowFilter{Search: q})
+			if err != nil {
+				t.Fatalf("ListFlows(%q): %v", q, err)
+			}
+			if len(got) != 1 || got[0].ID != "f179" {
+				t.Fatalf("Search(%q) = %v, want [f179]", q, ids(got))
+			}
+		}
+
+		for _, q := range []string{"POST order_create", "403 shop"} {
+			got, err := s.ListFlows(types.FlowFilter{Search: q})
+			if err != nil {
+				t.Fatalf("ListFlows(%q): %v", q, err)
+			}
+			if len(got) != 1 || got[0].ID != "f250" {
+				t.Fatalf("Search(%q) = %v, want [f250]", q, ids(got))
+			}
+		}
+	})
 }
 
 func TestUpdateTags(t *testing.T) {

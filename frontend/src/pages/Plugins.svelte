@@ -8,6 +8,7 @@
   import Button from '../components/Button.svelte'
   import CodeEditor from '../components/CodeEditor.svelte'
   import EmptyState from '../components/EmptyState.svelte'
+  import FlowSearchPicker from '../components/FlowSearchPicker.svelte'
   import SplitPane from '../components/SplitPane.svelte'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatDuration, formatTime } from '../lib/format.js'
@@ -25,6 +26,10 @@
   let plugins = []
   let examples = []
   let recentFlows = []
+  let totalRecentFlowCount = 0
+  let loadingRecentFlows = false
+  let recentFlowSearchSeq = 0
+  let selectedTestFlowObj = null
   let selectedPlugin = null
 
   // Editor fields (including extended runtime & auto-run fields)
@@ -54,7 +59,6 @@
   let runError = false
   let runDurationMs = null
   let runFlowId = ''
-  let flowFilterQuery = ''
   let editorRef = null
 
   // Flow Variables & stdin JSON Inspector
@@ -220,15 +224,37 @@
     }
   }
 
-  async function loadRecentFlows() {
+  async function loadRecentFlows(searchQuery = '', methodFilter = '') {
     const app = api()
     if (!app?.GetFlows) return
+    const seq = ++recentFlowSearchSeq
+    const q = typeof searchQuery === 'string' ? searchQuery.trim() : ''
+    const m = typeof methodFilter === 'string' ? methodFilter.trim().toUpperCase() : ''
+    const limit = q || m ? 300 : 500
+    loadingRecentFlows = true
     try {
-      recentFlows = (await app.GetFlows('', '', '', 50)) || []
-      if (!runFlowId && recentFlows.length > 0) {
-        runFlowId = recentFlows[0].id
+      const list = (await app.GetFlows('', m, q, limit)) || []
+      if (seq !== recentFlowSearchSeq) return
+      recentFlows = list
+      if (!q && !m) {
+        totalRecentFlowCount = list.length
+      } else if (list.length > totalRecentFlowCount) {
+        totalRecentFlowCount = list.length
       }
-    } catch (_) {}
+      if (!runFlowId && list.length > 0 && !q && !m) {
+        runFlowId = list[0].id
+        selectedTestFlowObj = list[0]
+      }
+    } catch (_) {
+    } finally {
+      if (seq === recentFlowSearchSeq) {
+        loadingRecentFlows = false
+      }
+    }
+  }
+
+  async function handleRecentFlowSearch(query, method) {
+    await loadRecentFlows(query, method)
   }
 
   async function loadLogs() {
@@ -822,18 +848,22 @@
       : execLogs
 
   $: enabledCount = plugins.filter((p) => p.enabled).length
-  $: selectedTestFlow = recentFlows.find((f) => f.id === runFlowId.trim()) || null
-  $: filteredTestFlows = recentFlows.filter((f) => {
-    const q = flowFilterQuery.trim().toLowerCase()
-    if (!q) return true
-    return (
-      (f.id || '').toLowerCase().includes(q) ||
-      (f.method || '').toLowerCase().includes(q) ||
-      (f.host || '').toLowerCase().includes(q) ||
-      (f.path || '').toLowerCase().includes(q) ||
-      (f.url || '').toLowerCase().includes(q)
-    )
-  })
+  $: {
+    const fid = runFlowId.trim()
+    if (!fid) {
+      selectedTestFlowObj = null
+    } else {
+      const hit = recentFlows.find((f) => f.id === fid)
+      if (hit) {
+        selectedTestFlowObj = hit
+      } else if (selectedTestFlowObj && selectedTestFlowObj.id !== fid) {
+        selectedTestFlowObj = null
+      }
+    }
+  }
+  $: selectedTestFlow =
+    recentFlows.find((f) => f.id === runFlowId.trim()) ||
+    (selectedTestFlowObj && selectedTestFlowObj.id === runFlowId.trim() ? selectedTestFlowObj : null)
   $: queryParamEntries = Object.entries(flowPayloadObj?.query_params || {})
   $: if (editCode || isNew) {
     scheduleMatchCheck(runFlowId, editMethod, editHostPattern, editPathPattern, recentFlows)
@@ -1356,20 +1386,23 @@
                         {runError ? $t('tools.plugins.statusError') : $t('tools.plugins.statusOk')} · {formatDuration(runDurationMs)}
                       </Badge>
                     {/if}
-                    {#if recentFlows.length > 0}
-                      <input
-                        type="text"
-                        class="cap-input flow-filter-input"
-                        bind:value={flowFilterQuery}
-                        placeholder={$t('tools.plugins.flowFilterPlaceholder')}
-                      />
-                      <select class="cap-input flow-select mono" bind:value={runFlowId} title={$t('tools.plugins.pickFlowTitle')}>
-                        {#each filteredTestFlows as f (f.id)}
-                          <option value={f.id}>
-                            {f.id} — {f.method} {f.url || `${f.host}${f.path}`}
-                          </option>
-                        {/each}
-                      </select>
+                    {#if recentFlows.length > 0 || totalRecentFlowCount > 0}
+                      <div class="plugin-flow-picker">
+                        <FlowSearchPicker
+                          id="plugin-run-flow-picker"
+                          flows={recentFlows}
+                          bind:selectedFlowId={runFlowId}
+                          selectedFlow={selectedTestFlow}
+                          totalCount={totalRecentFlowCount || recentFlows.length}
+                          loading={loadingRecentFlows}
+                          compact={true}
+                          placeholder={$t('tools.plugins.pickFlowTitle')}
+                          onSearch={handleRecentFlowSearch}
+                          on:select={(e) => {
+                            if (e.detail?.flow) selectedTestFlowObj = e.detail.flow
+                          }}
+                        />
+                      </div>
                     {/if}
                     <Button
                       variant="ghost"
@@ -1377,7 +1410,7 @@
                       icon="refresh"
                       iconOnly
                       title={$t('tools.plugins.refreshFlowsTitle')}
-                      on:click={loadRecentFlows}
+                      on:click={() => loadRecentFlows()}
                     />
                     <input
                       type="text"
@@ -2140,10 +2173,10 @@
     flex-wrap: wrap;
   }
 
-  .flow-select {
-    height: 25px;
-    max-width: 220px;
-    font-size: var(--text-xs);
+  .plugin-flow-picker {
+    width: 250px;
+    min-width: 180px;
+    max-width: 300px;
   }
 
   .flow-id-input {
@@ -2433,11 +2466,5 @@
     color: var(--text-secondary);
     white-space: pre-wrap;
     word-break: break-word;
-  }
-
-  .flow-filter-input {
-    height: 25px;
-    width: 110px;
-    font-size: var(--text-xs);
   }
 </style>

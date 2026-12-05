@@ -6,6 +6,7 @@
   import Badge from '../components/Badge.svelte'
   import Button from '../components/Button.svelte'
   import EmptyState from '../components/EmptyState.svelte'
+  import FlowSearchPicker from '../components/FlowSearchPicker.svelte'
   import TraceGraph from '../components/TraceGraph.svelte'
   import { toast } from '../lib/toast.js'
   import { openFridaStudio } from '../lib/fridaState.js'
@@ -39,8 +40,13 @@
   }
 
   let flows = []
+  let totalFlowCount = 0
   let loadingFlows = false
   let selectedFlowId = ''
+  let selectedFlowObj = null
+  let flowSearchSeq = 0
+  let selectedFlowDetailSeq = 0
+  let lastHydratedFlowId = ''
   let packageName = ''
   let apkPath = ''
   let showLocalApk = false
@@ -92,7 +98,24 @@
   let consoleEl
   let unsubs = []
 
-  $: selectedFlow = flows.find((f) => f.id === selectedFlowId) || null
+  $: {
+    const fid = String(selectedFlowId || '').trim()
+    if (!fid) {
+      selectedFlowObj = null
+      lastHydratedFlowId = ''
+    } else {
+      const hit = flows.find((f) => f.id === fid)
+      if (hit) {
+        selectedFlowObj = hit
+      } else if (!selectedFlowObj || selectedFlowObj.id !== fid) {
+        hydrateSelectedFlow(fid)
+      }
+    }
+  }
+
+  $: selectedFlow =
+    flows.find((f) => f.id === selectedFlowId) ||
+    (selectedFlowObj && selectedFlowObj.id === selectedFlowId ? selectedFlowObj : null)
   $: canRun = !tracing && Boolean(selectedFlowId) && Boolean(packageName.trim() || apkPath.trim())
 
   $: if (selectedFlowId) {
@@ -207,18 +230,62 @@
     return st.duration_ms > 0 ? formatDuration(st.duration_ms) : null
   }
 
-  async function loadFlows(notify = false) {
+  async function hydrateSelectedFlow(flowId) {
+    const fid = String(flowId || '').trim()
+    if (!fid || fid === lastHydratedFlowId) return
+    lastHydratedFlowId = fid
+    const app = api()
+    if (!app?.GetFlowDetail) return
+    const seq = ++selectedFlowDetailSeq
+    try {
+      const detail = await app.GetFlowDetail(fid)
+      if (seq === selectedFlowDetailSeq && detail && selectedFlowId === fid) {
+        selectedFlowObj = {
+          id: detail.id || fid,
+          method: detail.method || '',
+          url: detail.url || '',
+          host: detail.host || '',
+          path: detail.path || '',
+          status: detail.status || 0,
+          latency_ms: detail.latency_ms || 0,
+          body_type: detail.body_type || '',
+          time: detail.time || '',
+        }
+      }
+    } catch (_) {}
+  }
+
+  async function loadFlows(notify = false, searchQuery = '', methodFilter = '') {
     const app = api()
     if (!app?.GetFlows) return
+    const seq = ++flowSearchSeq
+    const q = String(searchQuery || '').trim()
+    const m = String(methodFilter || '').trim().toUpperCase()
+    const limit = q || m ? 300 : 500
     loadingFlows = true
     try {
-      flows = (await app.GetFlows('', '', '', 100)) || []
-      if (notify) toast.info(translate('tools.deepTrace.toast.loadedFlows', { count: flows.length }))
+      const list = (await app.GetFlows('', m, q, limit)) || []
+      if (seq !== flowSearchSeq) return
+      flows = list
+      if (!q && !m) {
+        totalFlowCount = list.length
+      } else if (list.length > totalFlowCount) {
+        totalFlowCount = list.length
+      }
+      if (notify) toast.info(translate('tools.deepTrace.toast.loadedFlows', { count: list.length }))
     } catch (e) {
-      if (notify) toast.error(translate('tools.deepTrace.toast.loadFlowsFailed', { error: e?.message || e }))
+      if (seq === flowSearchSeq && notify) {
+        toast.error(translate('tools.deepTrace.toast.loadFlowsFailed', { error: e?.message || e }))
+      }
     } finally {
-      loadingFlows = false
+      if (seq === flowSearchSeq) {
+        loadingFlows = false
+      }
     }
+  }
+
+  async function handleFlowSearch(query, method) {
+    await loadFlows(false, query, method)
   }
 
   async function loadToolsStatus(notify = false) {
@@ -1124,17 +1191,23 @@
             title={$t('tools.deepTrace.refreshFlowsTitle')}
           >
             <Icon name="refresh" size={11} />
-            <span>{loadingFlows ? $t('tools.deepTrace.refreshing') : $t('tools.deepTrace.availableCount', { count: flows.length })}</span>
+            <span>{loadingFlows ? $t('tools.deepTrace.refreshing') : $t('tools.deepTrace.availableCount', { count: totalFlowCount || flows.length })}</span>
           </button>
         </div>
-        <select id="trace-flow-select" bind:value={selectedFlowId} disabled={tracing} class="cap-input select-input mono">
-          <option value="">{$t('tools.deepTrace.selectFlowPlaceholder')}</option>
-          {#each flows as f (f.id)}
-            <option value={f.id}>
-              [{f.id}] {f.method} {clipText(`${f.host}${f.path}`, 96)} ({f.status || '—'})
-            </option>
-          {/each}
-        </select>
+        <FlowSearchPicker
+          id="trace-flow-select"
+          {flows}
+          bind:selectedFlowId
+          {selectedFlow}
+          totalCount={totalFlowCount || flows.length}
+          disabled={tracing}
+          loading={loadingFlows}
+          placeholder={$t('tools.deepTrace.selectFlowPlaceholder')}
+          onSearch={handleFlowSearch}
+          on:select={(e) => {
+            if (e.detail?.flow) selectedFlowObj = e.detail.flow
+          }}
+        />
       </div>
 
       <div class="field pkg-field">
@@ -2715,7 +2788,6 @@
     cursor: not-allowed;
   }
 
-  .select-input,
   .pkg-input {
     width: 100%;
     height: 34px;

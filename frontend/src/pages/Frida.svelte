@@ -1,10 +1,10 @@
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/frida.js'
-  import { t, translate } from '../lib/i18n.js'
+  import { t, translate, locale } from '../lib/i18n.js'
   import { fridaState as S, fridaHandoff } from '../lib/fridaState.js'
   import { openAIHealModal } from '../lib/aiState.js'
-  import { openNoteDrawer } from '../lib/notebookState.js'
+  import { activeRECase, notebookTab, refreshRECases } from '../lib/notebookState.js'
   import { navigate } from '../lib/navigation.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard } from '../lib/format.js'
@@ -22,18 +22,278 @@
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
 
-  function pinFridaScriptToNotes() {
-    const code = String(scriptCode || '').trim()
-    const title = String(scriptName || '').trim() || 'Frida Hook Script'
-    openNoteDrawer({
-      tab: 'artifact',
-      kind: 'hook',
-      label: title,
-      value: code.length > 600 ? `${code.slice(0, 600)}\n// …` : (code || title),
-      module: 'frida',
-      note: [target ? `Target: ${target}` : '', scriptCategory ? `Category: ${scriptCategory}` : ''].filter(Boolean).join(' · '),
-      pinned: true,
+  // Fullscreen Studio mode
+  let studioFullscreen = false
+
+  // Dynamic Evidence Capture Modal state
+  const EVIDENCE_KINDS = [
+    'hook_finding',
+    'crypto_key',
+    'signature_algo',
+    'endpoint',
+    'symbol',
+    'script_artifact',
+    'note',
+  ]
+  let showEvidenceModal = false
+  let evidenceSaving = false
+  let evidenceTitle = ''
+  let evidenceSummary = ''
+  let evidenceKind = 'hook_finding'
+  let evidenceIncludeScript = true
+  let evidenceIncludeLogs = true
+  let evidenceLogScope = 'all' // 'all' | 'filtered'
+  let evidenceAddToBlackboard = true
+  let lastSavedEvidence = null
+
+  // Inline AI Frida Script Co-Writer state
+  const AI_COWRITER_MODES = ['generate', 'modify', 'fix_errors', 'add_stealth', 'explain']
+  const AI_COWRITER_PRESETS = [
+    {
+      key: 'signCrypto',
+      actionMode: 'generate',
+      promptEN:
+        'Use the active Case and Swarm Blackboard findings (classes, .so offsets, endpoints) to hook the signing/crypto entry point, capture plaintext inputs, keys, and return signatures, and emit structured send() events.',
+      promptZH:
+        '结合当前 Case 与黑板证据中的类名、SO 偏移与接口线索，编写签名/加密核心入口 Hook 脚本，捕获明文入参、密钥与返回值，并通过 send() 输出结构化事件。',
+    },
+    {
+      key: 'okhttpStack',
+      actionMode: 'generate',
+      promptEN:
+        'Hook OkHttp3 RealCall / Interceptor to log request URL, headers, body, response status, and full Java call stack to locate where signature headers are computed.',
+      promptZH:
+        'Hook OkHttp3 请求拦截点，打印请求 URL、关键签名 Header、请求体与完整 Java 调用栈，用于定位签名生成位置。',
+    },
+    {
+      key: 'nativeHexdump',
+      actionMode: 'generate',
+      promptEN:
+        'Hook the target Native .so function (waiting on android_dlopen_ext if not yet loaded), safely hexdump args[0]/args[1] buffers and return value, and report via structured send().',
+      promptZH:
+        'Hook 目标 Native .so 导出函数或偏移（若尚未加载则监听 android_dlopen_ext 延迟挂载），安全打印入参与返回缓冲区 hexdump，并通过 send() 上报。',
+    },
+    {
+      key: 'addStealth',
+      actionMode: 'add_stealth',
+      promptEN:
+        'Harden the current script with defensive try/catch guards, classloader fallback, null-pointer checks, and stealthy structured send() logging without crashing the app.',
+      promptZH:
+        '为当前脚本补充防御性 try/catch、ClassLoader 兜底、空指针保护与隐蔽结构化 send() 日志上报，避免注入崩溃或触发反检测。',
+    },
+    {
+      key: 'fixErrors',
+      actionMode: 'fix_errors',
+      promptEN:
+        'Analyze the recent Frida runtime/syntax errors in the logs and fix the current script so it attaches and hooks cleanly.',
+      promptZH:
+        '根据最近动态日志中的 Frida 运行时或语法报错，诊断根因并修复当前脚本，确保稳定挂载并输出命中事件。',
+    },
+  ]
+  let showAICowriter = false
+  let aiCowriterActionMode = 'generate'
+  let aiCowriterInstruction = ''
+  let aiCowriterIncludeCode = true
+  let aiCowriterIncludeLogs = true
+  let aiCowriterIncludeCase = true
+  let aiCowriterLoading = false
+  let aiCowriterResult = null
+  let aiCowriterError = ''
+  let prevCodeBeforeAI = null
+
+  function formatFridaEventLogLines(list) {
+    return (Array.isArray(list) ? list : []).map((ev) => {
+      const ts = formatEventTime(ev.timestamp_ms)
+      const lvl = String(ev.level || 'info').toUpperCase()
+      const cat = ev.category ? `[${ev.category}] ` : ''
+      let line = `[${ts}] [${lvl}] ${cat}${ev.message || ''}`
+      if (ev.payload && typeof ev.payload === 'object') {
+        try {
+          const compact = JSON.stringify(ev.payload)
+          if (compact && compact !== '{}' && !line.includes(compact)) {
+            line += ` | ${compact.length > 600 ? compact.slice(0, 600) + '…' : compact}`
+          }
+        } catch (_) {}
+      }
+      if (ev.data_hex) {
+        const hexPreview = ev.data_hex.length > 256 ? ev.data_hex.slice(0, 256) + '…' : ev.data_hex
+        line += ` | hex=${hexPreview}`
+      }
+      return line
     })
+  }
+
+  function pinFridaScriptToNotes() {
+    openEvidenceCaptureModal()
+  }
+
+  function openEvidenceCaptureModal() {
+    refreshRECases()
+    const cleanScript = String(scriptCode || '').trim()
+    const defaultTitle =
+      String(scriptName || '').trim() ||
+      (target.trim() ? `${target.trim()} Dynamic Finding` : 'Frida Dynamic Finding')
+    evidenceTitle = defaultTitle
+    evidenceIncludeScript = Boolean(cleanScript)
+    evidenceIncludeLogs = events.length > 0
+    evidenceLogScope =
+      (consoleFilter !== 'all' || consoleSearch.trim() !== '') && filteredEvents.length > 0
+        ? 'filtered'
+        : 'all'
+    evidenceAddToBlackboard = true
+    showEvidenceModal = true
+  }
+
+  async function submitDynamicEvidence(openBlackboardAfter = false) {
+    const app = api()
+    if (!app?.SaveFridaDynamicEvidence || evidenceSaving) return
+
+    const chosenEvents = evidenceLogScope === 'filtered' ? filteredEvents : events
+    const logLines = evidenceIncludeLogs ? formatFridaEventLogLines(chosenEvents) : []
+    const hasScript = evidenceIncludeScript && String(scriptCode || '').trim().length > 0
+    const hasSummary = evidenceSummary.trim().length > 0
+
+    if (!hasSummary && !hasScript && logLines.length === 0) {
+      toast.warning(translate('frida.toast.evidenceEmpty'))
+      return
+    }
+
+    evidenceSaving = true
+    try {
+      const res = await app.SaveFridaDynamicEvidence({
+        case_id: $activeRECase?.id || '',
+        title: evidenceTitle.trim(),
+        target: target.trim(),
+        mode,
+        summary: evidenceSummary.trim(),
+        script_name: scriptName.trim(),
+        script_code: evidenceIncludeScript ? scriptCode : '',
+        include_script: evidenceIncludeScript,
+        logs: logLines,
+        include_logs: evidenceIncludeLogs,
+        add_to_blackboard: evidenceAddToBlackboard,
+        blackboard_kind: evidenceKind,
+      })
+
+      lastSavedEvidence = res || null
+      await refreshRECases()
+
+      const detailParts = []
+      if (res?.script_rel_path) {
+        detailParts.push(maskLocalPath(res.script_rel_path, $privacyConfig, { isDir: false }))
+      }
+      if (res?.log_rel_path) {
+        detailParts.push(maskLocalPath(res.log_rel_path, $privacyConfig, { isDir: false }))
+      }
+      if (res?.blackboard_entry) {
+        detailParts.push(translate('frida.evidence.savedBlackboard'))
+      }
+      const details = detailParts.length > 0 ? detailParts.join(' · ') : res?.case_id || 'Case'
+      toast.success(translate('frida.toast.evidenceSaved', { details: maskPathsInText(details, $privacyConfig) }))
+
+      evidenceSummary = ''
+      showEvidenceModal = false
+
+      if (openBlackboardAfter) {
+        studioFullscreen = false
+        notebookTab.set('blackboard')
+        navigate('notebook')
+      }
+    } catch (e) {
+      toast.error(
+        translate('frida.toast.evidenceSaveFailed', {
+          err: maskPathsInText(e?.message || String(e), $privacyConfig),
+        })
+      )
+    } finally {
+      evidenceSaving = false
+    }
+  }
+
+  function applyAICowriterPreset(preset) {
+    if (!preset) return
+    aiCowriterActionMode = preset.actionMode || 'generate'
+    aiCowriterInstruction = $locale === 'zh-CN' ? preset.promptZH : preset.promptEN
+    if (preset.actionMode === 'fix_errors') {
+      aiCowriterIncludeCode = true
+      aiCowriterIncludeLogs = true
+    } else if (preset.actionMode === 'add_stealth') {
+      aiCowriterIncludeCode = true
+    }
+  }
+
+  async function runAICowriter() {
+    const app = api()
+    if (!app?.AssistFridaScript || aiCowriterLoading) return
+
+    const instr = aiCowriterInstruction.trim()
+    const hasCode = Boolean(String(scriptCode || '').trim())
+    if (
+      !instr &&
+      aiCowriterActionMode !== 'fix_errors' &&
+      aiCowriterActionMode !== 'add_stealth' &&
+      aiCowriterActionMode !== 'explain'
+    ) {
+      toast.warning(translate('frida.toast.aiCowriterNeedPrompt'))
+      return
+    }
+    if (!instr && !hasCode && events.length === 0) {
+      toast.warning(translate('frida.toast.aiCowriterNeedPrompt'))
+      return
+    }
+
+    aiCowriterLoading = true
+    aiCowriterError = ''
+    try {
+      const recentLogLines = aiCowriterIncludeLogs ? formatFridaEventLogLines(events.slice(-120)) : []
+      const res = await app.AssistFridaScript({
+        case_id: $activeRECase?.id || '',
+        target: target.trim(),
+        mode,
+        instruction: instr,
+        action_mode: aiCowriterActionMode,
+        current_code: aiCowriterIncludeCode ? scriptCode : '',
+        recent_logs: recentLogLines,
+        include_case_context: aiCowriterIncludeCase,
+        locale: $locale || 'en',
+      })
+      aiCowriterResult = res || null
+    } catch (e) {
+      aiCowriterError = maskPathsInText(e?.message || String(e), $privacyConfig)
+      toast.error(translate('frida.toast.aiCowriterFailed', { err: aiCowriterError }))
+    } finally {
+      aiCowriterLoading = false
+    }
+  }
+
+  async function applyAICowriterScript(applyKind = 'replace') {
+    const draft = String(aiCowriterResult?.script || '').trim()
+    if (!draft) return
+
+    prevCodeBeforeAI = scriptCode
+    if (applyKind === 'append') {
+      const base = String(scriptCode || '').trimEnd()
+      const merged = base ? `${base}\n\n${draft}\n` : `${draft}\n`
+      applyPatchedFridaCode(merged)
+      toast.success(translate('frida.toast.aiCowriterAppended'))
+      return
+    }
+
+    applyPatchedFridaCode(draft)
+    if (applyKind === 'hot_reload' && isSessionRunning && canHotReload) {
+      await tick()
+      await hotReloadScript()
+    } else {
+      toast.success(translate('frida.toast.aiCowriterApplied'))
+    }
+  }
+
+  function undoLastAIReplace() {
+    if (prevCodeBeforeAI === null) return
+    const restored = prevCodeBeforeAI
+    prevCodeBeforeAI = null
+    applyPatchedFridaCode(restored)
+    toast.info(translate('frida.toast.aiCowriterUndone'))
   }
 
   // Device & Server state
@@ -1084,13 +1344,44 @@
     })
   }
 
+  $: scriptLineCount = scriptCode ? scriptCode.split('\n').length : 0
+  $: scriptCharCount = scriptCode ? scriptCode.length : 0
+
   function handleKeydown(e) {
+    if (e.key === 'Escape') {
+      if (showEvidenceModal) {
+        showEvidenceModal = false
+        e.preventDefault()
+        return
+      }
+      if (showProcPicker) {
+        showProcPicker = false
+        e.preventDefault()
+        return
+      }
+      if (showDeployPanel || showRuntimePanel) {
+        showDeployPanel = false
+        showRuntimePanel = false
+        e.preventDefault()
+        return
+      }
+      if (studioFullscreen) {
+        studioFullscreen = false
+        e.preventDefault()
+        return
+      }
+    }
     if (!hasPrimaryMod(e)) return
     const k = e.key.toLowerCase()
     if (k === 's') {
       e.preventDefault()
       saveCurrentScript()
     } else if (k === 'enter') {
+      if (showAICowriter && document.activeElement?.closest?.('.ai-cowriter-pane')) {
+        e.preventDefault()
+        runAICowriter()
+        return
+      }
       e.preventDefault()
       if (isSessionRunning && canHotReload) {
         hotReloadScript()
@@ -1131,7 +1422,7 @@
 
 <svelte:window on:keydown={handleKeydown} />
 
-<div class="frida-page">
+<div class="frida-page" class:studio-fullscreen={studioFullscreen}>
   <!-- 1. Top Control Strip: Device + frida-server Lifecycle + Host Toolchain -->
   <section class="env-strip">
     <div class="env-group">
@@ -1280,6 +1571,16 @@
       </Badge>
       <Icon name="settings" size={12} />
     </button>
+
+    <Button
+      variant={studioFullscreen ? 'primary' : 'secondary'}
+      size="xs"
+      icon={studioFullscreen ? 'minimize' : 'maximize'}
+      title={$t('frida.topbar.fullscreenTitle')}
+      on:click={() => (studioFullscreen = !studioFullscreen)}
+    >
+      {studioFullscreen ? $t('frida.topbar.exitFullscreen') : $t('frida.topbar.fullscreen')}
+    </Button>
   </section>
 
   <!-- Device Compatibility & Anti-Reboot Advisor Card -->
@@ -2086,8 +2387,34 @@
                 <Badge variant="warning" size="xs">●</Badge>
               {/if}
               <div class="env-spacer"></div>
-              <Button variant="subtle" size="xs" icon="bookmark" on:click={pinFridaScriptToNotes}>
-                {$t('frida.editor.pinToNotes')}
+              <Button
+                variant={showAICowriter ? 'primary' : 'secondary'}
+                size="xs"
+                icon="sparkles"
+                title={$t('frida.editor.aiCowriterTitle')}
+                on:click={() => (showAICowriter = !showAICowriter)}
+              >
+                {$t('frida.editor.aiCowriterBtn')}
+              </Button>
+              {#if prevCodeBeforeAI !== null}
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  icon="undo"
+                  title={$t('frida.editor.undoAiReplaceTitle')}
+                  on:click={undoLastAIReplace}
+                >
+                  {$t('frida.editor.undoAiReplace')}
+                </Button>
+              {/if}
+              <Button
+                variant="subtle"
+                size="xs"
+                icon="bookmark"
+                title={$t('frida.editor.captureEvidenceTitle')}
+                on:click={pinFridaScriptToNotes}
+              >
+                {$t('frida.editor.captureEvidence')}
               </Button>
               <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(scriptCode, translate('frida.toast.copiedJs'))}>
                 {$t('frida.editor.copyJs')}
@@ -2106,18 +2433,194 @@
               {/each}
             </div>
 
-            <div class="editor-host">
-              <CodeEditor
-                bind:this={editorRef}
-                bind:value={scriptCode}
-                runtime="node"
-                minHeight="140px"
-                placeholder={$t('frida.editor.placeholder')}
-                shortcutHint={$t('frida.editor.shortcutHint', { mod: MOD_LABEL })}
-                on:input={() => (dirty = true)}
-                on:save={saveCurrentScript}
-                on:run={() => (isSessionRunning && canHotReload ? hotReloadScript() : startSession())}
-              />
+            <div class="editor-workspace">
+              <div class="editor-host">
+                <CodeEditor
+                  bind:this={editorRef}
+                  bind:value={scriptCode}
+                  runtime="node"
+                  minHeight="140px"
+                  placeholder={$t('frida.editor.placeholder')}
+                  shortcutHint={$t('frida.editor.shortcutHint', { mod: MOD_LABEL })}
+                  on:input={() => (dirty = true)}
+                  on:save={saveCurrentScript}
+                  on:run={() => (isSessionRunning && canHotReload ? hotReloadScript() : startSession())}
+                />
+              </div>
+
+              {#if showAICowriter}
+                <aside class="ai-cowriter-pane">
+                  <div class="ai-cw-head">
+                    <div class="ai-cw-title-wrap">
+                      <span class="ai-cw-title">
+                        <Icon name="sparkles" size={13} />
+                        <span>{$t('frida.aiCowriter.title')}</span>
+                      </span>
+                      <span class="ai-cw-sub">{$t('frida.aiCowriter.subtitle')}</span>
+                    </div>
+                    <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showAICowriter = false)} />
+                  </div>
+
+                  <div class="ai-cw-body">
+                    <div class="ai-cw-modes" role="group">
+                      {#each AI_COWRITER_MODES as m}
+                        <button
+                          type="button"
+                          class="ai-mode-pill"
+                          class:active={aiCowriterActionMode === m}
+                          on:click={() => (aiCowriterActionMode = m)}
+                        >
+                          {$t(`frida.aiCowriter.modes.${m}`)}
+                        </button>
+                      {/each}
+                    </div>
+
+                    <div class="ai-cw-presets">
+                      <span class="ai-cw-label">{$t('frida.aiCowriter.presetsLabel')}</span>
+                      <div class="ai-cw-preset-list">
+                        {#each AI_COWRITER_PRESETS as preset (preset.key)}
+                          <button
+                            type="button"
+                            class="ai-preset-chip"
+                            on:click={() => applyAICowriterPreset(preset)}
+                          >
+                            {$t(`frida.aiCowriter.presets.${preset.key}`)}
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+
+                    <label class="ai-cw-field">
+                      <span class="ai-cw-label">{$t('frida.aiCowriter.instructionLabel')}</span>
+                      <textarea
+                        class="cap-input ai-cw-textarea"
+                        rows="3"
+                        bind:value={aiCowriterInstruction}
+                        placeholder={$t('frida.aiCowriter.instructionPlaceholder')}
+                      ></textarea>
+                    </label>
+
+                    <div class="ai-cw-checks">
+                      <label class="check-opt compact">
+                        <input type="checkbox" bind:checked={aiCowriterIncludeCode} />
+                        <span>{$t('frida.aiCowriter.includeCurrentCode')}</span>
+                      </label>
+                      <label class="check-opt compact">
+                        <input type="checkbox" bind:checked={aiCowriterIncludeLogs} />
+                        <span>{$t('frida.aiCowriter.includeRecentLogs', { count: Math.min(events.length, 120) })}</span>
+                      </label>
+                      <label class="check-opt compact">
+                        <input type="checkbox" bind:checked={aiCowriterIncludeCase} />
+                        <span>{$t('frida.aiCowriter.includeCaseContext')}</span>
+                      </label>
+                    </div>
+
+                    <div class="ai-cw-run-row">
+                      <span class="ai-cw-hint mono">{$t('frida.aiCowriter.shortcutHint', { mod: MOD_LABEL })}</span>
+                      <div class="env-spacer"></div>
+                      {#if prevCodeBeforeAI !== null}
+                        <Button variant="ghost" size="xs" icon="undo" on:click={undoLastAIReplace}>
+                          {$t('frida.aiCowriter.undoLastReplace')}
+                        </Button>
+                      {/if}
+                      <Button
+                        variant="primary"
+                        size="xs"
+                        icon="sparkles"
+                        loading={aiCowriterLoading}
+                        on:click={runAICowriter}
+                      >
+                        {aiCowriterLoading ? $t('frida.aiCowriter.generating') : $t('frida.aiCowriter.generateBtn')}
+                      </Button>
+                    </div>
+
+                    {#if aiCowriterError}
+                      <div class="ai-cw-err mono">
+                        <Icon name="alert-circle" size={12} />
+                        <span>{aiCowriterError}</span>
+                      </div>
+                    {/if}
+
+                    {#if aiCowriterResult}
+                      <div class="ai-cw-result">
+                        <div class="ai-cw-res-head">
+                          <span class="ai-cw-res-title">{$t('frida.aiCowriter.resultTitle')}</span>
+                          <div class="ai-cw-res-meta">
+                            {#if aiCowriterResult.model}
+                              <Badge variant="info" size="xs" mono>{aiCowriterResult.model}</Badge>
+                            {/if}
+                            {#if aiCowriterResult.latency_ms}
+                              <Badge variant="neutral" size="xs" mono>{aiCowriterResult.latency_ms}ms</Badge>
+                            {/if}
+                            {#if aiCowriterResult.suggested_mode}
+                              <Badge variant="success" size="xs" mono>
+                                {$t('frida.aiCowriter.suggestedMode', { mode: aiCowriterResult.suggested_mode })}
+                              </Badge>
+                            {/if}
+                          </div>
+                        </div>
+
+                        {#if aiCowriterResult.explanation}
+                          <p class="ai-cw-expl">{aiCowriterResult.explanation}</p>
+                        {/if}
+
+                        {#if aiCowriterResult.highlights?.length > 0}
+                          <ul class="ai-cw-highlights">
+                            {#each aiCowriterResult.highlights as hl}
+                              <li>{hl}</li>
+                            {/each}
+                          </ul>
+                        {/if}
+
+                        {#if aiCowriterResult.script}
+                          <div class="ai-cw-code-wrap">
+                            <pre class="ai-cw-code mono">{aiCowriterResult.script}</pre>
+                          </div>
+
+                          <div class="ai-cw-apply-bar">
+                            <Button
+                              variant="primary"
+                              size="xs"
+                              icon="check"
+                              on:click={() => applyAICowriterScript('replace')}
+                            >
+                              {$t('frida.aiCowriter.applyReplace')}
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              icon="plus"
+                              on:click={() => applyAICowriterScript('append')}
+                            >
+                              {$t('frida.aiCowriter.applyAppend')}
+                            </Button>
+                            {#if isSessionRunning && canHotReload}
+                              <Button
+                                variant="success"
+                                size="xs"
+                                icon="zap"
+                                loading={reloadingScript}
+                                on:click={() => applyAICowriterScript('hot_reload')}
+                              >
+                                {$t('frida.aiCowriter.applyHotReload')}
+                              </Button>
+                            {/if}
+                            <div class="env-spacer"></div>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon="copy"
+                              on:click={() => copyToClipboard(aiCowriterResult.script, translate('frida.toast.copiedJs'))}
+                            >
+                              {$t('frida.aiCowriter.copyDraft')}
+                            </Button>
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                </aside>
+              {/if}
             </div>
           </div>
 
@@ -2156,6 +2659,15 @@
                   <input type="checkbox" bind:checked={autoScroll} />
                   <span>{$t('frida.console.autoScroll')}</span>
                 </label>
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="bookmark"
+                  title={$t('frida.console.captureEvidenceTitle')}
+                  on:click={openEvidenceCaptureModal}
+                >
+                  {$t('frida.console.captureEvidenceBtn')}
+                </Button>
                 {#if hasFridaErrors}
                   <Button
                     variant="secondary"
@@ -2178,6 +2690,37 @@
                 </Button>
               </div>
             </div>
+
+            {#if lastSavedEvidence}
+              <div class="saved-ev-banner mono">
+                <Icon name="check-circle" size={13} />
+                <span class="saved-ev-text">
+                  {$t('frida.evidence.savedSummary', { caseId: lastSavedEvidence.case_id })}
+                  {#if lastSavedEvidence.script_rel_path}
+                    · {$t('frida.evidence.savedScriptPath', { path: maskLocalPath(lastSavedEvidence.script_rel_path, $privacyConfig, { isDir: false }) })}
+                  {/if}
+                  {#if lastSavedEvidence.log_rel_path}
+                    · {$t('frida.evidence.savedLogPath', { path: maskLocalPath(lastSavedEvidence.log_rel_path, $privacyConfig, { isDir: false }) })}
+                  {/if}
+                  {#if lastSavedEvidence.blackboard_entry}
+                    · {$t('frida.evidence.savedBlackboard')}
+                  {/if}
+                </span>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  icon="layers"
+                  on:click={() => {
+                    studioFullscreen = false
+                    notebookTab.set('blackboard')
+                    navigate('notebook')
+                  }}
+                >
+                  {$t('frida.evidence.openBlackboardBtn')}
+                </Button>
+                <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (lastSavedEvidence = null)} />
+              </div>
+            {/if}
 
             {#if lastSessionError || session?.error}
               <div class="ai-err-banner mono">
@@ -2260,6 +2803,168 @@
       </div>
     </SplitPane>
   </div>
+
+  <!-- Dynamic Evidence Capture Modal (Script + Live Logs -> Notes, Workspace & 3D Blackboard) -->
+  {#if showEvidenceModal}
+    <div
+      class="ev-modal-backdrop"
+      role="presentation"
+      on:click|self={() => {
+        if (!evidenceSaving) showEvidenceModal = false
+      }}
+    >
+      <div class="ev-modal cap-card" role="dialog" aria-modal="true" aria-label={$t('frida.evidence.title')}>
+        <div class="ev-modal-head">
+          <div class="ev-modal-title-group">
+            <div class="ev-modal-title">
+              <Icon name="bookmark" size={15} />
+              <span>{$t('frida.evidence.title')}</span>
+            </div>
+            <div class="ev-modal-sub">{$t('frida.evidence.subtitle')}</div>
+          </div>
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="x"
+            iconOnly
+            disabled={evidenceSaving}
+            on:click={() => (showEvidenceModal = false)}
+          />
+        </div>
+
+        <div class="ev-modal-body">
+          <div class="ev-modal-meta-row">
+            <span class="ev-meta-pill">
+              <Icon name="folder" size={12} />
+              <span>{$t('frida.evidence.targetCase')}:</span>
+              <strong class="mono">{$activeRECase?.name || $t('frida.evidence.autoCaseFallback')}</strong>
+            </span>
+            {#if target.trim()}
+              <Badge variant="info" size="xs" mono>{target.trim()}</Badge>
+            {/if}
+            <Badge variant="neutral" size="xs" mono>{mode}</Badge>
+          </div>
+
+          <div class="ev-modal-grid">
+            <label class="ev-field">
+              <span class="ev-label">{$t('frida.evidence.titleLabel')}</span>
+              <input
+                type="text"
+                class="cap-input"
+                bind:value={evidenceTitle}
+                placeholder={$t('frida.evidence.titlePlaceholder')}
+              />
+            </label>
+
+            <label class="ev-field">
+              <span class="ev-label">{$t('frida.evidence.kindLabel')}</span>
+              <select class="cap-input" bind:value={evidenceKind}>
+                {#each EVIDENCE_KINDS as kind}
+                  <option value={kind}>{$t(`frida.evidence.kinds.${kind}`)}</option>
+                {/each}
+              </select>
+            </label>
+          </div>
+
+          <label class="ev-field">
+            <span class="ev-label">{$t('frida.evidence.summaryLabel')}</span>
+            <textarea
+              class="cap-input ev-textarea"
+              rows="3"
+              bind:value={evidenceSummary}
+              placeholder={$t('frida.evidence.summaryPlaceholder')}
+            ></textarea>
+          </label>
+
+          <div class="ev-check-card">
+            <label class="ev-check-row">
+              <input
+                type="checkbox"
+                bind:checked={evidenceIncludeScript}
+                disabled={!scriptCode || !scriptCode.trim()}
+              />
+              <span class="ev-check-label">{$t('frida.evidence.includeScript')}</span>
+              <span class="ev-check-meta mono">
+                {$t('frida.evidence.scriptMeta', { lines: scriptLineCount, chars: scriptCharCount })}
+              </span>
+            </label>
+
+            <div class="ev-check-row">
+              <label class="ev-check-inline">
+                <input
+                  type="checkbox"
+                  bind:checked={evidenceIncludeLogs}
+                  disabled={events.length === 0}
+                />
+                <span class="ev-check-label">{$t('frida.evidence.includeLogs')}</span>
+              </label>
+
+              {#if events.length > 0}
+                <div class="ev-scope-pills" role="group">
+                  <button
+                    type="button"
+                    class="ev-scope-btn"
+                    class:active={evidenceLogScope === 'all'}
+                    disabled={!evidenceIncludeLogs}
+                    on:click={() => (evidenceLogScope = 'all')}
+                  >
+                    {$t('frida.evidence.logScopeAll', { count: events.length })}
+                  </button>
+                  <button
+                    type="button"
+                    class="ev-scope-btn"
+                    class:active={evidenceLogScope === 'filtered'}
+                    disabled={!evidenceIncludeLogs || filteredEvents.length === 0}
+                    on:click={() => (evidenceLogScope = 'filtered')}
+                  >
+                    {$t('frida.evidence.logScopeFiltered', { count: filteredEvents.length })}
+                  </button>
+                </div>
+              {:else}
+                <span class="ev-check-meta">{$t('frida.evidence.noLogsHint')}</span>
+              {/if}
+            </div>
+
+            <label class="ev-check-row">
+              <input type="checkbox" bind:checked={evidenceAddToBlackboard} />
+              <span class="ev-check-label">{$t('frida.evidence.addToBlackboard')}</span>
+              <Badge variant="purple" size="xs">Phase 2 · Dynamic</Badge>
+            </label>
+          </div>
+        </div>
+
+        <div class="ev-modal-foot">
+          <Button
+            variant="ghost"
+            size="sm"
+            disabled={evidenceSaving}
+            on:click={() => (showEvidenceModal = false)}
+          >
+            {$t('frida.evidence.cancel')}
+          </Button>
+          <div class="env-spacer"></div>
+          <Button
+            variant="secondary"
+            size="sm"
+            icon="save"
+            loading={evidenceSaving}
+            on:click={() => submitDynamicEvidence(false)}
+          >
+            {evidenceSaving ? $t('frida.evidence.saving') : $t('frida.evidence.saveBtn')}
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            icon="layers"
+            loading={evidenceSaving}
+            on:click={() => submitDynamicEvidence(true)}
+          >
+            {evidenceSaving ? $t('frida.evidence.saving') : $t('frida.evidence.saveAndOpenBtn')}
+          </Button>
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -3534,5 +4239,464 @@
     background: var(--status-success-bg);
     color: var(--status-success);
     font-weight: 600;
+  }
+
+  /* ==================== Fullscreen Studio Mode ==================== */
+  .frida-page.studio-fullscreen {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    background: var(--bg-app);
+    padding: 12px 16px;
+    width: 100vw;
+    height: 100vh;
+  }
+
+  /* ==================== Editor + Inline AI Co-Writer ==================== */
+  .editor-workspace {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
+  .ai-cowriter-pane {
+    width: 390px;
+    max-width: 48%;
+    min-width: 300px;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-surface);
+    border-left: 1px solid var(--border-default);
+    min-height: 0;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+
+  .ai-cw-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-default);
+    flex-shrink: 0;
+  }
+
+  .ai-cw-title-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .ai-cw-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .ai-cw-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.35;
+  }
+
+  .ai-cw-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .ai-cw-modes {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .ai-mode-pill {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .ai-mode-pill:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .ai-mode-pill.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .ai-cw-presets {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .ai-cw-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .ai-cw-preset-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .ai-preset-chip {
+    padding: 3px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color var(--transition-fast), background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .ai-preset-chip:hover {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .ai-cw-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .ai-cw-textarea {
+    height: auto;
+    min-height: 68px;
+    padding: 7px 9px;
+    resize: vertical;
+    line-height: 1.45;
+  }
+
+  .ai-cw-checks {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .ai-cw-run-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .ai-cw-hint {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .ai-cw-err {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--status-danger-border);
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+    font-size: 11px;
+    line-height: 1.4;
+    word-break: break-word;
+  }
+
+  .ai-cw-result {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--accent-border);
+    background: var(--bg-elevated);
+  }
+
+  .ai-cw-res-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .ai-cw-res-title {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .ai-cw-res-meta {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .ai-cw-expl {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+
+  .ai-cw-highlights {
+    margin: 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .ai-cw-code-wrap {
+    max-height: 220px;
+    overflow: auto;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    padding: 8px;
+  }
+
+  .ai-cw-code {
+    margin: 0;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    white-space: pre;
+  }
+
+  .ai-cw-apply-bar {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  /* ==================== Saved Evidence Banner & Modal ==================== */
+  .saved-ev-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    background: var(--status-success-bg);
+    border-bottom: 1px solid var(--status-success-border);
+    color: var(--status-success);
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+
+  .saved-ev-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ev-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--z-modal) + 20);
+    background: rgba(0, 0, 0, 0.58);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .ev-modal {
+    width: 580px;
+    max-width: 100%;
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: var(--shadow-lg);
+    border-color: var(--border-strong);
+  }
+
+  .ev-modal-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-default);
+  }
+
+  .ev-modal-title-group {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .ev-modal-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: var(--text-md);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .ev-modal-sub {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
+  .ev-modal-body {
+    padding: 14px 16px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .ev-modal-meta-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .ev-meta-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+  }
+
+  .ev-modal-grid {
+    display: grid;
+    grid-template-columns: 1.5fr 1fr;
+    gap: 10px;
+  }
+
+  .ev-field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .ev-label {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .ev-textarea {
+    height: auto;
+    min-height: 76px;
+    padding: 8px 10px;
+    resize: vertical;
+    line-height: 1.45;
+  }
+
+  .ev-check-card {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+  }
+
+  .ev-check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: var(--text-sm);
+    color: var(--text-primary);
+  }
+
+  .ev-check-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+  }
+
+  .ev-check-label {
+    font-size: var(--text-sm);
+    color: var(--text-primary);
+  }
+
+  .ev-check-meta {
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .ev-scope-pills {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .ev-scope-btn {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .ev-scope-btn.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .ev-scope-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .ev-modal-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 16px;
+    background: var(--bg-elevated);
+    border-top: 1px solid var(--border-default);
+    flex-wrap: wrap;
   }
 </style>

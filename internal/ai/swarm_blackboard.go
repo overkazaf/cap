@@ -72,6 +72,28 @@ type BlackboardUpdateResult struct {
 	RerunPrompt string                     `json:"rerun_prompt,omitempty"`
 }
 
+// BlackboardAddRequest describes an operator-submitted human-verified evidence
+// card to be pinned directly onto a Case's Shared Evidence Blackboard (from
+// Frida Studio or the 3D Evidence Blackboard), even before an AI Swarm has run.
+type BlackboardAddRequest struct {
+	CaseID       string `json:"case_id"`
+	Phase        string `json:"phase"`                   // "traffic" | "static" | "dynamic" | "emulate" | "synthesis"
+	Kind         string `json:"kind"`                    // e.g. "hook_finding", "crypto_key", "signature_algo", "endpoint", "symbol", "script_artifact", "note"
+	Title        string `json:"title"`
+	Value        string `json:"value"`
+	Detail       string `json:"detail,omitempty"`
+	Source       string `json:"source,omitempty"`        // e.g. "operator_frida" | "operator_blackboard"
+	ArtifactPath string `json:"artifact_path,omitempty"`
+}
+
+// BlackboardAddResult is returned by AddSwarmBlackboardEntry and the Wails
+// AddAISwarmBlackboardEntry RPC.
+type BlackboardAddResult struct {
+	Entry                 SwarmBlackboardEntry `json:"entry"`
+	RecommendedRerunRoles []string             `json:"recommended_rerun_roles,omitempty"`
+	Session               *SwarmSession        `json:"session,omitempty"`
+}
+
 type normalizedBlackboardProposal struct {
 	Kind     string
 	Title    string
@@ -1416,5 +1438,262 @@ func (r *SwarmRunner) UpdateSwarmBlackboard(
 		Session:     persistedSnap,
 		RerunRoles:  rerunRoles,
 		RerunPrompt: rerunPrompt,
+	}, nil
+}
+
+func resolveBlackboardAddPhase(rawPhase, rawKind, source string) (phase int, role string, isTraffic bool) {
+	p := strings.ToLower(strings.TrimSpace(rawPhase))
+	switch p {
+	case "traffic", "capture", "recon", "flows", "0":
+		return 1, SwarmRoleStatic, true
+	case "static", "1", SwarmRoleStatic:
+		return 1, SwarmRoleStatic, false
+	case "dynamic", "frida", "hook", "2", SwarmRoleDynamic:
+		return 2, SwarmRoleDynamic, false
+	case "emulate", "algo", "algorithm", "crypto", "parity", "3", SwarmRoleAlgo:
+		return 3, SwarmRoleAlgo, false
+	case "synthesis", "deploy", "deliver", "gateway", "4", SwarmRoleDeploy:
+		return 4, SwarmRoleDeploy, false
+	}
+
+	if strings.Contains(strings.ToLower(strings.TrimSpace(source)), "frida") {
+		return 2, SwarmRoleDynamic, false
+	}
+	normKind := normalizeBlackboardKind(rawKind, "", "")
+	switch normKind {
+	case "hook":
+		return 2, SwarmRoleDynamic, false
+	case "crypto", "parity":
+		return 3, SwarmRoleAlgo, false
+	case "gateway", "deploy":
+		return 4, SwarmRoleDeploy, false
+	default:
+		return 1, SwarmRoleStatic, false
+	}
+}
+
+func computeRecommendedRerunRolesForAdd(phase int, isTraffic bool, sessionLanes []SwarmAgentLane) []string {
+	if isTraffic {
+		return ComputeImpactedRolesForPhase(0, sessionLanes, nil)
+	}
+	return ComputeImpactedRolesForPhase(phase, sessionLanes, nil)
+}
+
+func (r *SwarmRunner) collectAllStoreSecrets() []string {
+	if r == nil || r.store == nil {
+		return nil
+	}
+	cfg := r.store.GetConfig()
+	seen := make(map[string]struct{})
+	var out []string
+	for _, p := range cfg.Profiles {
+		for _, sec := range collectProfileSecrets(p) {
+			if _, dup := seen[sec]; dup {
+				continue
+			}
+			seen[sec] = struct{}{}
+			out = append(out, sec)
+		}
+	}
+	return out
+}
+
+func newIdleSwarmSessionShell(caseID, now string) *SwarmSession {
+	return &SwarmSession{
+		ID:               generateHarnessID("swm"),
+		CaseID:           caseID,
+		ExecutionMode:    SwarmExecAdaptive,
+		MaxConcurrency:   defaultSwarmMaxConcurrency,
+		MaxStepsPerAgent: defaultSwarmMaxSteps,
+		CurrentRound:     0,
+		MaxRounds:        1,
+		Milestones:       defaultSwarmMilestones(),
+		Conversation:     []SwarmChatMessage{},
+		PendingQuestions: []SwarmPendingQuestion{},
+		Status:           SwarmStatusIdle,
+		Lanes:            []SwarmAgentLane{},
+		Blackboard:       []SwarmBlackboardEntry{},
+		ProgressReports:  []SwarmProgressReport{},
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+}
+
+func appendOperatorBlackboardEntryLocked(sess *SwarmSession, entry SwarmBlackboardEntry) {
+	if sess.Blackboard == nil {
+		sess.Blackboard = []SwarmBlackboardEntry{}
+	}
+	if len(sess.Blackboard) >= maxSwarmBlackboardEntries {
+		keep := maxSwarmBlackboardEntries - 1
+		trimmed := make([]SwarmBlackboardEntry, keep, maxSwarmBlackboardEntries)
+		copy(trimmed, sess.Blackboard[len(sess.Blackboard)-keep:])
+		sess.Blackboard = trimmed
+	}
+	sess.Blackboard = append(sess.Blackboard, entry)
+	if sess.Milestones == nil {
+		sess.Milestones = defaultSwarmMilestones()
+	}
+}
+
+// AddSwarmBlackboardEntry pins a new human-verified evidence entry directly onto
+// a Case's Shared Evidence Blackboard. If no persisted Swarm session exists yet
+// for the case, it creates a clean initialized idle SwarmSession shell so
+// operators can build up verified evidence before launching AI Swarm.
+func (r *SwarmRunner) AddSwarmBlackboardEntry(
+	ctx context.Context,
+	req BlackboardAddRequest,
+	emit func(SwarmEvent),
+) (*BlackboardAddResult, error) {
+	if r == nil {
+		return nil, errors.New("swarm runner is not initialized")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	caseID := strings.TrimSpace(req.CaseID)
+	path, err := r.swarmFilePath(caseID)
+	if err != nil {
+		return nil, err
+	}
+
+	cfg := r.getConfigSafe()
+	profileSecrets := r.collectAllStoreSecrets()
+
+	title := cleanBlackboardField(req.Title, 180, cfg.RedactSecrets, profileSecrets)
+	value := cleanBlackboardField(req.Value, 2048, cfg.RedactSecrets, profileSecrets)
+	if title == "" {
+		return nil, errors.New("blackboard entry title is required")
+	}
+	if value == "" {
+		return nil, errors.New("blackboard entry value is required")
+	}
+
+	detail := cleanBlackboardField(req.Detail, 1024, cfg.RedactSecrets, profileSecrets)
+	artifactPath := cleanBlackboardField(req.ArtifactPath, 512, cfg.RedactSecrets, profileSecrets)
+	source := strings.TrimSpace(req.Source)
+	if source == "" {
+		source = "operator_blackboard"
+	} else if len(source) > 64 {
+		source = truncatePrefixUTF8(source, 64)
+	}
+
+	phase, role, isTraffic := resolveBlackboardAddPhase(req.Phase, req.Kind, source)
+	kind := normalizeBlackboardKind(req.Kind, role, title+" "+value)
+
+	var evParts []string
+	if detail != "" {
+		evParts = append(evParts, detail)
+	}
+	if artifactPath != "" {
+		evParts = append(evParts, "artifact: "+artifactPath)
+	}
+	if len(evParts) == 0 {
+		evParts = append(evParts, source)
+	}
+	evidence := cleanBlackboardField(strings.Join(evParts, " | "), 512, cfg.RedactSecrets, profileSecrets)
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	entry := SwarmBlackboardEntry{
+		ID:           generateHarnessID("bb"),
+		Role:         role,
+		Phase:        phase,
+		Kind:         kind,
+		Title:        title,
+		Value:        value,
+		Evidence:     evidence,
+		Detail:       detail,
+		Source:       source,
+		ArtifactPath: artifactPath,
+		Verified:     true,
+		Timestamp:    now,
+	}
+
+	var (
+		persistedSnap *SwarmSession
+		rerunRoles    []string
+		activeForEmit *activeSwarmRun
+		effectiveEmit func(SwarmEvent)
+	)
+
+	// Strictly maintain lock ordering: fileMu -> mu.
+	r.fileMu.Lock()
+	r.mu.Lock()
+	act, isActive := r.active[caseID]
+	if isActive && act != nil && !act.discard && act.session != nil {
+		appendOperatorBlackboardEntryLocked(act.session, entry)
+		act.session.UpdatedAt = now
+		if act.session.CreatedAt == "" {
+			act.session.CreatedAt = now
+		}
+		rerunRoles = computeRecommendedRerunRolesForAdd(phase, isTraffic, act.session.Lanes)
+		persistedSnap = act.session.Clone()
+		activeForEmit = act
+		effectiveEmit = emit
+		if effectiveEmit == nil {
+			effectiveEmit = act.emitFn
+		}
+		r.mu.Unlock()
+
+		writeErr := r.writeSwarmSessionFileLocked(path, persistedSnap)
+		r.fileMu.Unlock()
+		if writeErr != nil {
+			return nil, writeErr
+		}
+	} else {
+		r.mu.Unlock()
+		latest, exists, loadErr := readSwarmSessionFile(path)
+		if loadErr != nil {
+			r.fileMu.Unlock()
+			return nil, loadErr
+		}
+		if !exists || latest == nil {
+			latest = newIdleSwarmSessionShell(caseID, now)
+		} else {
+			markSwarmSessionCached(latest)
+			normalizeDetachedSwarmStatus(latest)
+		}
+
+		appendOperatorBlackboardEntryLocked(latest, entry)
+		latest.UpdatedAt = now
+		if latest.CreatedAt == "" {
+			latest.CreatedAt = now
+		}
+		rerunRoles = computeRecommendedRerunRolesForAdd(phase, isTraffic, latest.Lanes)
+		persistedSnap = latest.Clone()
+		effectiveEmit = emit
+		writeErr := r.writeSwarmSessionFileLocked(path, persistedSnap)
+		r.fileMu.Unlock()
+		if writeErr != nil {
+			return nil, writeErr
+		}
+	}
+
+	entryCopy := entry.Clone()
+	evMsg := fmt.Sprintf("[%s] %s (%s)", entryCopy.Kind, entryCopy.Title, entryCopy.Source)
+	if !utf8.ValidString(evMsg) {
+		evMsg = strings.ToValidUTF8(evMsg, "")
+	}
+	ev := SwarmEvent{
+		SessionID:  persistedSnap.ID,
+		CaseID:     persistedSnap.CaseID,
+		Phase:      SwarmEventBlackboardUpdated,
+		Role:       entryCopy.Role,
+		Round:      persistedSnap.CurrentRound,
+		Milestones: cloneMilestones(persistedSnap.Milestones),
+		Message:    evMsg,
+		Entry:      &entryCopy,
+		Session:    persistedSnap.Clone(),
+		Timestamp:  time.Now().UTC().Format(time.RFC3339),
+	}
+	if activeForEmit != nil {
+		activeForEmit.emit(effectiveEmit, ev)
+	} else if effectiveEmit != nil {
+		effectiveEmit(ev)
+	}
+
+	return &BlackboardAddResult{
+		Entry:                 entry.Clone(),
+		RecommendedRerunRoles: rerunRoles,
+		Session:               persistedSnap,
 	}, nil
 }

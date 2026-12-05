@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -69,6 +70,10 @@ func (e *providerTransportError) Error() string {
 }
 
 var thinkTagBlockRe = regexp.MustCompile(`(?is)<think\b[^>]*>(.*?)</think>`)
+
+// StreamDeltaFunc receives incremental thinking/reasoning and content deltas
+// during a streaming completion request. Either string may be empty.
+type StreamDeltaFunc func(thinkingDelta, contentDelta string)
 
 // CompletionResponse is the normalized output from any supported AI provider.
 type CompletionResponse struct {
@@ -150,6 +155,15 @@ func (c *Client) Complete(ctx context.Context, profile ProviderConfig, systemPro
 // backoff, optional per-request timeout floor, and automatic HTTP 400
 // max_tokens step-down.
 func (c *Client) CompleteResilient(ctx context.Context, profile ProviderConfig, systemPrompt, userPrompt string, policy RetryPolicy) (*CompletionResponse, error) {
+	return c.CompleteResilientStream(ctx, profile, systemPrompt, userPrompt, policy, nil)
+}
+
+// CompleteResilientStream executes a chat completion request with SSE / NDJSON
+// streaming when supported by the provider and onDelta != nil, transparently
+// falling back to standard JSON parsing when the endpoint responds with
+// application/json or when onDelta == nil. Full retry, backoff, timeout floor,
+// max_tokens step-down, and secret-redaction semantics match CompleteResilient.
+func (c *Client) CompleteResilientStream(ctx context.Context, profile ProviderConfig, systemPrompt, userPrompt string, policy RetryPolicy, onDelta StreamDeltaFunc) (*CompletionResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -174,7 +188,7 @@ func (c *Client) CompleteResilient(ctx context.Context, profile ProviderConfig, 
 			return nil, sanitizeProviderError(ctx.Err(), secrets...)
 		}
 
-		resp, err := c.completeOnce(ctx, p, baseURL, systemPrompt, userPrompt, secrets)
+		resp, err := c.completeOnceStream(ctx, p, baseURL, systemPrompt, userPrompt, secrets, onDelta)
 		if err == nil {
 			return resp, nil
 		}
@@ -463,9 +477,15 @@ func computeBackoffWithJitter(base, maxDelay time.Duration, attempt int) time.Du
 }
 
 func (c *Client) completeOnce(ctx context.Context, p ProviderConfig, baseURL *url.URL, systemPrompt, userPrompt string, secrets []string) (*CompletionResponse, error) {
+	return c.completeOnceStream(ctx, p, baseURL, systemPrompt, userPrompt, secrets, nil)
+}
+
+func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseURL *url.URL, systemPrompt, userPrompt string, secrets []string, onDelta StreamDeltaFunc) (*CompletionResponse, error) {
 	timeout := c.attemptTimeout(p)
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	wantStream := onDelta != nil && (p.Provider == ProviderOpenAICompat || p.Provider == ProviderAnthropic || p.Provider == ProviderOllama)
 
 	var (
 		endpoint string
@@ -486,6 +506,9 @@ func (c *Client) completeOnce(ctx context.Context, p ProviderConfig, baseURL *ur
 			"max_tokens":  p.MaxTokens,
 			"temperature": p.Temperature,
 		}
+		if wantStream {
+			body["stream"] = true
+		}
 		payload, err = json.Marshal(body)
 		if p.APIKey != "" {
 			headers["Authorization"] = "Bearer " + p.APIKey
@@ -503,6 +526,9 @@ func (c *Client) completeOnce(ctx context.Context, p ProviderConfig, baseURL *ur
 		}
 		if strings.TrimSpace(systemPrompt) != "" {
 			body["system"] = systemPrompt
+		}
+		if wantStream {
+			body["stream"] = true
 		}
 		payload, err = json.Marshal(body)
 		headers["anthropic-version"] = anthropicAPIVersion
@@ -543,7 +569,7 @@ func (c *Client) completeOnce(ctx context.Context, p ProviderConfig, baseURL *ur
 		endpoint = joinEndpoint(baseURL, "/api/chat")
 		body := map[string]any{
 			"model":  p.Model,
-			"stream": false,
+			"stream": wantStream,
 			"messages": []map[string]string{
 				{"role": "system", "content": systemPrompt},
 				{"role": "user", "content": userPrompt},
@@ -581,7 +607,15 @@ func (c *Client) completeOnce(ctx context.Context, p ProviderConfig, baseURL *ur
 		req.Header.Set(kt, v)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	if wantStream {
+		if p.Provider == ProviderOllama {
+			req.Header.Set("Accept", "application/x-ndjson, application/json")
+		} else {
+			req.Header.Set("Accept", "text/event-stream, application/json")
+		}
+	} else {
+		req.Header.Set("Accept", "application/json")
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -598,18 +632,17 @@ func (c *Client) completeOnce(ctx context.Context, p ProviderConfig, baseURL *ur
 	}
 	defer resp.Body.Close()
 
-	respBody, err := readBoundedBody(resp.Body, maxResponseBodyBytes)
-	if err != nil {
-		transient := ctx.Err() == nil && isTransientTransportErr(err, reqCtx.Err())
-		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded)
-		return nil, &providerTransportError{
-			Message:   RedactLiteralSecrets(fmt.Sprintf("read %s response: %v", p.Provider, err), secrets...),
-			Transient: transient,
-			Timeout:   timedOut,
-		}
-	}
-
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBody, readErr := readBoundedBody(resp.Body, maxResponseBodyBytes)
+		if readErr != nil {
+			transient := ctx.Err() == nil && isTransientTransportErr(readErr, reqCtx.Err())
+			timedOut := errors.Is(readErr, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded)
+			return nil, &providerTransportError{
+				Message:   RedactLiteralSecrets(fmt.Sprintf("read %s error response: %v", p.Provider, readErr), secrets...),
+				Transient: transient,
+				Timeout:   timedOut,
+			}
+		}
 		msg := extractAPIErrorMessage(respBody)
 		if msg == "" {
 			msg = strings.TrimSpace(string(respBody))
@@ -623,6 +656,35 @@ func (c *Client) completeOnce(ctx context.Context, p ProviderConfig, baseURL *ur
 			StatusCode: resp.StatusCode,
 			Message:    redactedMsg,
 			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+		}
+	}
+
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	useStream := wantStream && !strings.Contains(ct, "application/json")
+	if useStream {
+		parsed, streamErr := readProviderStreamResponse(p.Provider, ct, resp.Body, maxResponseBodyBytes, onDelta)
+		if streamErr != nil {
+			if ctx.Err() == nil && isTransientTransportErr(streamErr, reqCtx.Err()) {
+				timedOut := errors.Is(streamErr, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded)
+				return nil, &providerTransportError{
+					Message:   RedactLiteralSecrets(fmt.Sprintf("stream %s response: %v", p.Provider, streamErr), secrets...),
+					Transient: true,
+					Timeout:   timedOut,
+				}
+			}
+			return nil, sanitizeProviderError(streamErr, secrets...)
+		}
+		return parsed, nil
+	}
+
+	respBody, err := readBoundedBody(resp.Body, maxResponseBodyBytes)
+	if err != nil {
+		transient := ctx.Err() == nil && isTransientTransportErr(err, reqCtx.Err())
+		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded)
+		return nil, &providerTransportError{
+			Message:   RedactLiteralSecrets(fmt.Sprintf("read %s response: %v", p.Provider, err), secrets...),
+			Transient: transient,
+			Timeout:   timedOut,
 		}
 	}
 
@@ -808,6 +870,7 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 				Message struct {
 					Content          string `json:"content"`
 					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
 				} `json:"message"`
 			} `json:"choices"`
 			Usage struct {
@@ -822,12 +885,16 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 			return nil, errors.New("openai_compat response contained no choices")
 		}
 		rawContent := resp.Choices[0].Message.Content
-		reasoning := strings.TrimSpace(resp.Choices[0].Message.ReasoningContent)
+		rawReasoning := resp.Choices[0].Message.ReasoningContent
+		if strings.TrimSpace(rawReasoning) == "" {
+			rawReasoning = resp.Choices[0].Message.Reasoning
+		}
+		reasoning := strings.TrimSpace(rawReasoning)
 		content, inlineThinking := extractThinkTags(rawContent)
 		thinking := combineThinking(reasoning, inlineThinking)
 		if strings.TrimSpace(content) == "" {
 			if reasoning != "" {
-				content = resp.Choices[0].Message.ReasoningContent
+				content = rawReasoning
 			} else if inlineThinking != "" {
 				content = inlineThinking
 			}
@@ -967,4 +1034,487 @@ func parseProviderResponse(provider string, body []byte) (*CompletionResponse, e
 	default:
 		return nil, fmt.Errorf("unsupported AI provider %q", provider)
 	}
+}
+
+// ==================== Streaming SSE / NDJSON Parsers ====================
+
+// thinkStreamSplitter splits incremental content chunks into thinking vs content
+// streams across arbitrary <think>...</think> tag boundaries.
+type thinkStreamSplitter struct {
+	inThink bool
+	pending string
+}
+
+func (s *thinkStreamSplitter) Feed(chunk string) (thinkingDelta, contentDelta string) {
+	if chunk == "" {
+		return "", ""
+	}
+	s.pending += chunk
+	var thinkOut, contentOut strings.Builder
+
+	for len(s.pending) > 0 {
+		low := strings.ToLower(s.pending)
+		if !s.inThink {
+			idx := strings.Index(low, "<think")
+			if idx >= 0 {
+				if idx > 0 {
+					contentOut.WriteString(s.pending[:idx])
+				}
+				after := s.pending[idx:]
+				gt := strings.IndexByte(after, '>')
+				if gt < 0 {
+					if len(after) > 64 {
+						// Not a real <think> tag; flush as content.
+						contentOut.WriteString(after)
+						s.pending = ""
+					} else {
+						s.pending = after
+					}
+					break
+				}
+				// Verify tag name boundary: "<think>" or "<think ...>"
+				if len(after) > 6 && after[6] != '>' && after[6] != ' ' && after[6] != '\t' && after[6] != '\n' && after[6] != '\r' {
+					contentOut.WriteString(after[:gt+1])
+					s.pending = after[gt+1:]
+					continue
+				}
+				s.inThink = true
+				s.pending = after[gt+1:]
+				continue
+			}
+			keep := partialTagSuffixLen(low, "<think")
+			if keep < len(s.pending) {
+				contentOut.WriteString(s.pending[:len(s.pending)-keep])
+				s.pending = s.pending[len(s.pending)-keep:]
+			}
+			break
+		}
+
+		// Currently inside <think>...</think>.
+		idx := strings.Index(low, "</think>")
+		if idx >= 0 {
+			if idx > 0 {
+				thinkOut.WriteString(s.pending[:idx])
+			}
+			s.inThink = false
+			s.pending = s.pending[idx+len("</think>"):]
+			continue
+		}
+		keep := partialTagSuffixLen(low, "</think>")
+		if keep < len(s.pending) {
+			thinkOut.WriteString(s.pending[:len(s.pending)-keep])
+			s.pending = s.pending[len(s.pending)-keep:]
+		}
+		break
+	}
+	return thinkOut.String(), contentOut.String()
+}
+
+func (s *thinkStreamSplitter) Flush() (thinkingDelta, contentDelta string) {
+	if s.pending == "" {
+		return "", ""
+	}
+	rem := s.pending
+	s.pending = ""
+	if s.inThink {
+		return rem, ""
+	}
+	return "", rem
+}
+
+func partialTagSuffixLen(low, tag string) int {
+	maxCheck := min(len(low), len(tag)-1)
+	for n := maxCheck; n >= 1; n-- {
+		if strings.HasSuffix(low, tag[:n]) {
+			return n
+		}
+	}
+	return 0
+}
+
+type boundedStreamReader struct {
+	br        *bufio.Reader
+	maxBytes  int64
+	readBytes int64
+}
+
+func newBoundedStreamReader(r io.Reader, maxBytes int64) *boundedStreamReader {
+	return &boundedStreamReader{
+		br:       bufio.NewReaderSize(r, 16*1024),
+		maxBytes: maxBytes,
+	}
+}
+
+func (r *boundedStreamReader) ReadLine() (string, error) {
+	line, err := r.br.ReadString('\n')
+	r.readBytes += int64(len(line))
+	if r.readBytes > r.maxBytes {
+		return "", fmt.Errorf("stream response body exceeded %d bytes limit", r.maxBytes)
+	}
+	return line, err
+}
+
+func (r *boundedStreamReader) ReadAllRemaining() ([]byte, error) {
+	remLimit := r.maxBytes - r.readBytes
+	if remLimit < 0 {
+		return nil, fmt.Errorf("response body exceeded %d bytes limit", r.maxBytes)
+	}
+	return readBoundedBody(r.br, remLimit)
+}
+
+func peekFirstNonSpaceByte(br *bufio.Reader) (byte, error) {
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			return 0, err
+		}
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			_ = br.UnreadByte()
+			return b, nil
+		}
+	}
+}
+
+func readProviderStreamResponse(provider, contentType string, body io.Reader, maxBytes int64, onDelta StreamDeltaFunc) (*CompletionResponse, error) {
+	sr := newBoundedStreamReader(body, maxBytes)
+
+	// Transparent fallback for servers that omit Content-Type (or send non-SSE JSON).
+	if (provider == ProviderOpenAICompat || provider == ProviderAnthropic) && !strings.Contains(contentType, "text/event-stream") {
+		first, err := peekFirstNonSpaceByte(sr.br)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, fmt.Errorf("%s stream response was empty", provider)
+			}
+			return nil, err
+		}
+		if first == '{' {
+			all, readErr := sr.ReadAllRemaining()
+			if readErr != nil {
+				return nil, readErr
+			}
+			return parseProviderResponse(provider, all)
+		}
+	}
+
+	switch provider {
+	case ProviderOpenAICompat:
+		return parseOpenAISSEStream(sr, onDelta)
+	case ProviderAnthropic:
+		return parseAnthropicSSEStream(sr, onDelta)
+	case ProviderOllama:
+		return parseOllamaNDJSONStream(sr, onDelta)
+	default:
+		all, err := sr.ReadAllRemaining()
+		if err != nil {
+			return nil, err
+		}
+		return parseProviderResponse(provider, all)
+	}
+}
+
+func parseOpenAISSEStream(sr *boundedStreamReader, onDelta StreamDeltaFunc) (*CompletionResponse, error) {
+	var (
+		contentBuf   strings.Builder
+		thinkingBuf  strings.Builder
+		splitter     thinkStreamSplitter
+		promptTokens int
+		compTokens   int
+	)
+
+	emit := func(th, ct string) {
+		if th != "" {
+			thinkingBuf.WriteString(th)
+		}
+		if ct != "" {
+			contentBuf.WriteString(ct)
+		}
+		if onDelta != nil && (th != "" || ct != "") {
+			onDelta(th, ct)
+		}
+	}
+
+	for {
+		line, err := sr.ReadLine()
+		if line != "" {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "data:") {
+				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+				if payload == "[DONE]" {
+					break
+				}
+				if payload != "" {
+					var chunk struct {
+						Choices []struct {
+							Delta struct {
+								Content          string `json:"content"`
+								ReasoningContent string `json:"reasoning_content"`
+								Reasoning        string `json:"reasoning"`
+							} `json:"delta"`
+							Message struct {
+								Content          string `json:"content"`
+								ReasoningContent string `json:"reasoning_content"`
+								Reasoning        string `json:"reasoning"`
+							} `json:"message"`
+						} `json:"choices"`
+						Usage *struct {
+							PromptTokens     int `json:"prompt_tokens"`
+							CompletionTokens int `json:"completion_tokens"`
+						} `json:"usage"`
+					}
+					if json.Unmarshal([]byte(payload), &chunk) == nil {
+						if chunk.Usage != nil {
+							if chunk.Usage.PromptTokens > 0 {
+								promptTokens = chunk.Usage.PromptTokens
+							}
+							if chunk.Usage.CompletionTokens > 0 {
+								compTokens = chunk.Usage.CompletionTokens
+							}
+						}
+						if len(chunk.Choices) > 0 {
+							d := chunk.Choices[0].Delta
+							m := chunk.Choices[0].Message
+							reasonDelta := d.ReasoningContent
+							if reasonDelta == "" {
+								reasonDelta = d.Reasoning
+							}
+							if reasonDelta == "" {
+								reasonDelta = m.ReasoningContent
+								if reasonDelta == "" {
+									reasonDelta = m.Reasoning
+								}
+							}
+							if reasonDelta != "" {
+								emit(reasonDelta, "")
+							}
+							rawContent := d.Content
+							if rawContent == "" {
+								rawContent = m.Content
+							}
+							if rawContent != "" {
+								th, ct := splitter.Feed(rawContent)
+								emit(th, ct)
+							}
+						}
+					}
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+	}
+
+	thRem, ctRem := splitter.Flush()
+	emit(thRem, ctRem)
+
+	content := contentBuf.String()
+	thinking := strings.TrimSpace(thinkingBuf.String())
+	if strings.TrimSpace(content) == "" && thinking != "" {
+		content = thinking
+	}
+	if strings.TrimSpace(content) == "" {
+		return nil, errors.New("openai_compat stream response contained empty message content")
+	}
+	return &CompletionResponse{
+		Content:          content,
+		Thinking:         thinking,
+		PromptTokens:     promptTokens,
+		CompletionTokens: compTokens,
+	}, nil
+}
+
+func parseAnthropicSSEStream(sr *boundedStreamReader, onDelta StreamDeltaFunc) (*CompletionResponse, error) {
+	var (
+		contentBuf   strings.Builder
+		thinkingBuf  strings.Builder
+		splitter     thinkStreamSplitter
+		promptTokens int
+		compTokens   int
+	)
+
+	emit := func(th, ct string) {
+		if th != "" {
+			thinkingBuf.WriteString(th)
+		}
+		if ct != "" {
+			contentBuf.WriteString(ct)
+		}
+		if onDelta != nil && (th != "" || ct != "") {
+			onDelta(th, ct)
+		}
+	}
+
+	for {
+		line, err := sr.ReadLine()
+		if line != "" {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "data:") {
+				payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+				if payload != "" && payload != "[DONE]" {
+					var ev struct {
+						Type    string `json:"type"`
+						Message *struct {
+							Usage *struct {
+								InputTokens  int `json:"input_tokens"`
+								OutputTokens int `json:"output_tokens"`
+							} `json:"usage"`
+						} `json:"message"`
+						Delta *struct {
+							Type     string `json:"type"`
+							Text     string `json:"text"`
+							Thinking string `json:"thinking"`
+						} `json:"delta"`
+						Usage *struct {
+							InputTokens  int `json:"input_tokens"`
+							OutputTokens int `json:"output_tokens"`
+						} `json:"usage"`
+					}
+					if json.Unmarshal([]byte(payload), &ev) == nil {
+						switch ev.Type {
+						case "message_start":
+							if ev.Message != nil && ev.Message.Usage != nil {
+								if ev.Message.Usage.InputTokens > 0 {
+									promptTokens = ev.Message.Usage.InputTokens
+								}
+								if ev.Message.Usage.OutputTokens > 0 {
+									compTokens = ev.Message.Usage.OutputTokens
+								}
+							}
+						case "message_delta":
+							if ev.Usage != nil {
+								if ev.Usage.InputTokens > 0 {
+									promptTokens = ev.Usage.InputTokens
+								}
+								if ev.Usage.OutputTokens > 0 {
+									compTokens = ev.Usage.OutputTokens
+								}
+							}
+						case "content_block_delta":
+							if ev.Delta != nil {
+								switch ev.Delta.Type {
+								case "thinking_delta":
+									if ev.Delta.Thinking != "" {
+										emit(ev.Delta.Thinking, "")
+									}
+								case "text_delta":
+									if ev.Delta.Text != "" {
+										th, ct := splitter.Feed(ev.Delta.Text)
+										emit(th, ct)
+									}
+								}
+							}
+						case "message_stop":
+							err = io.EOF
+						}
+					}
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+	}
+
+	thRem, ctRem := splitter.Flush()
+	emit(thRem, ctRem)
+
+	content := contentBuf.String()
+	thinking := strings.TrimSpace(thinkingBuf.String())
+	if strings.TrimSpace(content) == "" {
+		return nil, errors.New("anthropic stream response contained no text content")
+	}
+	return &CompletionResponse{
+		Content:          content,
+		Thinking:         thinking,
+		PromptTokens:     promptTokens,
+		CompletionTokens: compTokens,
+	}, nil
+}
+
+func parseOllamaNDJSONStream(sr *boundedStreamReader, onDelta StreamDeltaFunc) (*CompletionResponse, error) {
+	var (
+		contentBuf   strings.Builder
+		thinkingBuf  strings.Builder
+		splitter     thinkStreamSplitter
+		promptTokens int
+		compTokens   int
+	)
+
+	emit := func(th, ct string) {
+		if th != "" {
+			thinkingBuf.WriteString(th)
+		}
+		if ct != "" {
+			contentBuf.WriteString(ct)
+		}
+		if onDelta != nil && (th != "" || ct != "") {
+			onDelta(th, ct)
+		}
+	}
+
+	for {
+		line, err := sr.ReadLine()
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			var chunk struct {
+				Message struct {
+					Content  string `json:"content"`
+					Thinking string `json:"thinking"`
+				} `json:"message"`
+				Done            bool `json:"done"`
+				PromptEvalCount int  `json:"prompt_eval_count"`
+				EvalCount       int  `json:"eval_count"`
+			}
+			if json.Unmarshal([]byte(trimmed), &chunk) == nil {
+				if chunk.Message.Thinking != "" {
+					emit(chunk.Message.Thinking, "")
+				}
+				if chunk.Message.Content != "" {
+					th, ct := splitter.Feed(chunk.Message.Content)
+					emit(th, ct)
+				}
+				if chunk.PromptEvalCount > 0 {
+					promptTokens = chunk.PromptEvalCount
+				}
+				if chunk.EvalCount > 0 {
+					compTokens = chunk.EvalCount
+				}
+				if chunk.Done {
+					break
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+	}
+
+	thRem, ctRem := splitter.Flush()
+	emit(thRem, ctRem)
+
+	content := contentBuf.String()
+	thinking := strings.TrimSpace(thinkingBuf.String())
+	if strings.TrimSpace(content) == "" && thinking != "" {
+		content = thinking
+	}
+	if strings.TrimSpace(content) == "" {
+		return nil, errors.New("ollama stream response contained empty message content")
+	}
+	return &CompletionResponse{
+		Content:          content,
+		Thinking:         thinking,
+		PromptTokens:     promptTokens,
+		CompletionTokens: compTokens,
+	}, nil
 }

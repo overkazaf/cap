@@ -61,6 +61,12 @@ const (
 	DefaultTimeoutSec     = 90
 	MinTimeoutSec         = 5
 	MaxTimeoutSec         = 600
+
+	// Copilot multi-turn loop bounds.
+	CopilotMaxStepsUnlimited = -1
+	CopilotDefaultMaxSteps   = 16
+	CopilotMinFiniteSteps    = 1
+	CopilotMaxFiniteSteps    = 200
 )
 
 // ProviderConfig holds the persisted configuration for one AI model profile.
@@ -110,11 +116,13 @@ type PublicProviderConfig struct {
 
 // AIConfig is the persisted AI configuration stored in <capDir>/ai.json.
 type AIConfig struct {
-	ActiveProfileID string           `json:"active_profile_id"`
-	Profiles        []ProviderConfig `json:"profiles"`
-	AutoHealEnabled bool             `json:"auto_heal_enabled"`
-	MaxAutoRetries  int              `json:"max_auto_retries"`
-	RedactSecrets   bool             `json:"redact_secrets"`
+	ActiveProfileID     string           `json:"active_profile_id"`
+	Profiles            []ProviderConfig `json:"profiles"`
+	AutoHealEnabled     bool             `json:"auto_heal_enabled"`
+	MaxAutoRetries      int              `json:"max_auto_retries"`
+	RedactSecrets       bool             `json:"redact_secrets"`
+	CopilotMaxSteps     int              `json:"copilot_max_steps"`
+	CopilotShowThinking bool             `json:"copilot_show_thinking"`
 }
 
 // Clone returns a deep copy of AIConfig.
@@ -129,18 +137,41 @@ func (c AIConfig) Clone() AIConfig {
 
 // PublicAIConfig is the safe snapshot of AIConfig with all API keys masked.
 type PublicAIConfig struct {
-	ActiveProfileID string                 `json:"active_profile_id"`
-	Profiles        []PublicProviderConfig `json:"profiles"`
-	AutoHealEnabled bool                   `json:"auto_heal_enabled"`
-	MaxAutoRetries  int                    `json:"max_auto_retries"`
-	RedactSecrets   bool                   `json:"redact_secrets"`
+	ActiveProfileID     string                 `json:"active_profile_id"`
+	Profiles            []PublicProviderConfig `json:"profiles"`
+	AutoHealEnabled     bool                   `json:"auto_heal_enabled"`
+	MaxAutoRetries      int                    `json:"max_auto_retries"`
+	RedactSecrets       bool                   `json:"redact_secrets"`
+	CopilotMaxSteps     int                    `json:"copilot_max_steps"`
+	CopilotShowThinking bool                   `json:"copilot_show_thinking"`
 }
 
 // AISettingsUpdate applies partial updates to top-level AI behavior settings.
 type AISettingsUpdate struct {
-	AutoHealEnabled *bool `json:"auto_heal_enabled,omitempty"`
-	MaxAutoRetries  *int  `json:"max_auto_retries,omitempty"`
-	RedactSecrets   *bool `json:"redact_secrets,omitempty"`
+	AutoHealEnabled     *bool `json:"auto_heal_enabled,omitempty"`
+	MaxAutoRetries      *int  `json:"max_auto_retries,omitempty"`
+	RedactSecrets       *bool `json:"redact_secrets,omitempty"`
+	CopilotMaxSteps     *int  `json:"copilot_max_steps,omitempty"`
+	CopilotShowThinking *bool `json:"copilot_show_thinking,omitempty"`
+}
+
+// ClampCopilotMaxSteps normalizes a Copilot max-steps budget:
+// -1 means unlimited continuous execution; 0 or invalid non-positive values
+// normalize to CopilotDefaultMaxSteps (16); finite values are clamped to [1, 200].
+func ClampCopilotMaxSteps(v int) int {
+	if v == CopilotMaxStepsUnlimited {
+		return CopilotMaxStepsUnlimited
+	}
+	if v <= 0 {
+		return CopilotDefaultMaxSteps
+	}
+	if v < CopilotMinFiniteSteps {
+		return CopilotMinFiniteSteps
+	}
+	if v > CopilotMaxFiniteSteps {
+		return CopilotMaxFiniteSteps
+	}
+	return v
 }
 
 // ProviderPreset describes a ready-to-use model provider template for UI/CLI setup.

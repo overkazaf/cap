@@ -48,11 +48,13 @@ func NewConfigStore(capDir string) (*ConfigStore, error) {
 
 func defaultAIConfig() AIConfig {
 	return AIConfig{
-		ActiveProfileID: "",
-		Profiles:        []ProviderConfig{},
-		AutoHealEnabled: false,
-		MaxAutoRetries:  DefaultMaxAutoRetries,
-		RedactSecrets:   true,
+		ActiveProfileID:     "",
+		Profiles:            []ProviderConfig{},
+		AutoHealEnabled:     false,
+		MaxAutoRetries:      DefaultMaxAutoRetries,
+		RedactSecrets:       true,
+		CopilotMaxSteps:     CopilotDefaultMaxSteps,
+		CopilotShowThinking: true,
 	}
 }
 
@@ -76,6 +78,13 @@ func (s *ConfigStore) load() error {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return fmt.Errorf("parse AI config: %w", err)
 	}
+	// Preserve explicit false while defaulting missing legacy field to true.
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawFields); err == nil {
+		if _, hasShowThinking := rawFields["copilot_show_thinking"]; !hasShowThinking {
+			cfg.CopilotShowThinking = true
+		}
+	}
 	s.cfg = normalizeAIConfig(cfg)
 	return nil
 }
@@ -85,6 +94,7 @@ func normalizeAIConfig(cfg AIConfig) AIConfig {
 		cfg.Profiles = []ProviderConfig{}
 	}
 	cfg.MaxAutoRetries = normalizeMaxAutoRetries(cfg.MaxAutoRetries)
+	cfg.CopilotMaxSteps = ClampCopilotMaxSteps(cfg.CopilotMaxSteps)
 	seen := make(map[string]struct{}, len(cfg.Profiles))
 	cleaned := make([]ProviderConfig, 0, len(cfg.Profiles))
 	for _, p := range cfg.Profiles {
@@ -171,11 +181,13 @@ func (s *ConfigStore) GetPublicConfig() PublicAIConfig {
 	defer s.mu.RUnlock()
 
 	pub := PublicAIConfig{
-		ActiveProfileID: s.cfg.ActiveProfileID,
-		Profiles:        make([]PublicProviderConfig, len(s.cfg.Profiles)),
-		AutoHealEnabled: s.cfg.AutoHealEnabled,
-		MaxAutoRetries:  s.cfg.MaxAutoRetries,
-		RedactSecrets:   s.cfg.RedactSecrets,
+		ActiveProfileID:     s.cfg.ActiveProfileID,
+		Profiles:            make([]PublicProviderConfig, len(s.cfg.Profiles)),
+		AutoHealEnabled:     s.cfg.AutoHealEnabled,
+		MaxAutoRetries:      s.cfg.MaxAutoRetries,
+		RedactSecrets:       s.cfg.RedactSecrets,
+		CopilotMaxSteps:     s.cfg.CopilotMaxSteps,
+		CopilotShowThinking: s.cfg.CopilotShowThinking,
 	}
 	for i, p := range s.cfg.Profiles {
 		pub.Profiles[i] = toPublicProviderConfig(p)
@@ -480,6 +492,12 @@ func (s *ConfigStore) UpdateSettings(update AISettingsUpdate) error {
 	}
 	if update.RedactSecrets != nil {
 		next.RedactSecrets = *update.RedactSecrets
+	}
+	if update.CopilotMaxSteps != nil {
+		next.CopilotMaxSteps = ClampCopilotMaxSteps(*update.CopilotMaxSteps)
+	}
+	if update.CopilotShowThinking != nil {
+		next.CopilotShowThinking = *update.CopilotShowThinking
 	}
 
 	if err := s.persistLocked(next); err != nil {

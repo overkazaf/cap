@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -32,22 +33,31 @@ const (
 	CopilotActionRunArchive4D     = "run_archive_4d"
 
 	// CopilotEvent phases.
-	CopilotPhaseThinking  = "thinking"
-	CopilotPhaseToolCall  = "tool_call"
-	CopilotPhaseToolDone  = "tool_done"
-	CopilotPhaseDone      = "done"
-	CopilotPhaseError     = "error"
-	CopilotPhaseCancelled = "cancelled"
+	CopilotPhaseThinking      = "thinking"
+	CopilotPhaseThinkingDelta = "thinking_delta"
+	CopilotPhaseThought       = "thought"
+	CopilotPhaseNudge         = "nudge"
+	CopilotPhaseToolCall      = "tool_call"
+	CopilotPhaseToolDone      = "tool_done"
+	CopilotPhaseDone          = "done"
+	CopilotPhaseError         = "error"
+	CopilotPhaseCancelled     = "cancelled"
 
-	copilotMaxPersistedMessages = 40
-	copilotMaxPromptMessages    = 12
-	copilotMaxToolSteps         = 4
-	copilotMaxJSONRepairTurns   = 1
-	copilotMaxToolOutputBytes   = 24 * 1024
-	copilotMaxLiveContextBytes  = 24 * 1024
-	copilotMaxPromptToolBytes   = 6 * 1024
-	copilotMinTimeoutSec        = 90
-	copilotMaxRetries           = 2
+	copilotMaxPersistedMessages    = 40
+	copilotMaxPromptMessages       = 12
+	copilotFallbackMaxToolSteps    = 4
+	copilotMaxJSONRepairTurns      = 1
+	copilotMaxToolOutputBytes      = 24 * 1024
+	copilotMaxLiveContextBytes     = 24 * 1024
+	copilotMaxPromptToolBytes      = 6 * 1024
+	copilotRecentFullToolSteps     = 6
+	copilotCompactToolSummaryBytes = 320
+	copilotLoopGuardRepeatLimit    = 2
+	copilotLoopGuardMaxConsecutive = 3
+	copilotThinkingFlushInterval   = 120 * time.Millisecond
+	copilotThinkingFlushMinBytes   = 80
+	copilotMinTimeoutSec           = 90
+	copilotMaxRetries              = 2
 )
 
 var allowedCopilotActionKinds = map[string]bool{
@@ -102,27 +112,43 @@ func (a CopilotUIAction) Clone() CopilotUIAction {
 	return cp
 }
 
+// CopilotReasoningStep records one round's thought/reasoning and optional tool execution trace.
+type CopilotReasoningStep struct {
+	Round         int    `json:"round"`
+	Thought       string `json:"thought,omitempty"`
+	Thinking      string `json:"thinking,omitempty"`
+	Tool          string `json:"tool,omitempty"`
+	ArgsSummary   string `json:"args_summary,omitempty"`
+	ResultSummary string `json:"result_summary,omitempty"`
+	Status        string `json:"status,omitempty"`
+	DurationMs    int64  `json:"duration_ms,omitempty"`
+}
+
 // CopilotMessage represents one user or assistant message in a case-scoped Copilot session.
 type CopilotMessage struct {
-	ID               string            `json:"id"`
-	Role             string            `json:"role"` // "user" | "assistant"
-	Module           string            `json:"module,omitempty"`
-	Content          string            `json:"content"`
-	Thinking         string            `json:"thinking,omitempty"`
-	ToolSteps        []CopilotToolStep `json:"tool_steps,omitempty"`
-	Actions          []CopilotUIAction `json:"actions,omitempty"`
-	NextSuggestions  []string          `json:"next_suggestions,omitempty"`
-	Model            string            `json:"model,omitempty"`
-	Fallback         bool              `json:"fallback,omitempty"`
-	PromptTokens     int               `json:"prompt_tokens,omitempty"`
-	CompletionTokens int               `json:"completion_tokens,omitempty"`
-	LatencyMs        int64             `json:"latency_ms,omitempty"`
-	Timestamp        string            `json:"timestamp"`
+	ID               string                 `json:"id"`
+	Role             string                 `json:"role"` // "user" | "assistant"
+	Module           string                 `json:"module,omitempty"`
+	Content          string                 `json:"content"`
+	Thinking         string                 `json:"thinking,omitempty"`
+	ReasoningSteps   []CopilotReasoningStep `json:"reasoning_steps,omitempty"`
+	ToolSteps        []CopilotToolStep      `json:"tool_steps,omitempty"`
+	Actions          []CopilotUIAction      `json:"actions,omitempty"`
+	NextSuggestions  []string               `json:"next_suggestions,omitempty"`
+	Model            string                 `json:"model,omitempty"`
+	Fallback         bool                   `json:"fallback,omitempty"`
+	PromptTokens     int                    `json:"prompt_tokens,omitempty"`
+	CompletionTokens int                    `json:"completion_tokens,omitempty"`
+	LatencyMs        int64                  `json:"latency_ms,omitempty"`
+	Timestamp        string                 `json:"timestamp"`
 }
 
 // Clone returns a deep copy of CopilotMessage.
 func (m CopilotMessage) Clone() CopilotMessage {
 	cp := m
+	if m.ReasoningSteps != nil {
+		cp.ReasoningSteps = append([]CopilotReasoningStep(nil), m.ReasoningSteps...)
+	}
 	if m.ToolSteps != nil {
 		cp.ToolSteps = make([]CopilotToolStep, len(m.ToolSteps))
 		for i, st := range m.ToolSteps {
@@ -172,22 +198,28 @@ type CopilotChatRequest struct {
 	DeviceSerial   string `json:"device_serial,omitempty"`
 	ProfileID      string `json:"profile_id,omitempty"`
 	Locale         string `json:"locale,omitempty"`
+	MaxSteps       int    `json:"max_steps,omitempty"` // -1 = unlimited, 1..200 = finite cap, 0 = persisted store default
 }
 
 // CopilotEvent streams live progress updates during a Copilot turn.
 type CopilotEvent struct {
-	CaseID    string           `json:"case_id"`
-	Phase     string           `json:"phase"` // "thinking" | "tool_call" | "tool_done" | "done" | "error" | "cancelled"
-	Message   string           `json:"message,omitempty"`
-	ToolStep  *CopilotToolStep `json:"tool_step,omitempty"`
-	Reply     *CopilotMessage  `json:"reply,omitempty"`
-	Session   *CopilotSession  `json:"session,omitempty"`
-	Timestamp string           `json:"timestamp"`
+	CaseID        string           `json:"case_id"`
+	Phase         string           `json:"phase"` // "thinking" | "thinking_delta" | "thought" | "tool_call" | "tool_done" | "done" | "error" | "cancelled"
+	Round         int              `json:"round,omitempty"`
+	MaxSteps      int              `json:"max_steps,omitempty"` // -1 = unlimited
+	Message       string           `json:"message,omitempty"`
+	Thought       string           `json:"thought,omitempty"`
+	ThinkingDelta string           `json:"thinking_delta,omitempty"`
+	ToolStep      *CopilotToolStep `json:"tool_step,omitempty"`
+	Reply         *CopilotMessage  `json:"reply,omitempty"`
+	Session       *CopilotSession  `json:"session,omitempty"`
+	Timestamp     string           `json:"timestamp"`
 }
 
 type activeCopilotRun struct {
 	cancel  context.CancelFunc
 	discard bool
+	nudges  []string
 }
 
 // CopilotRunner executes bounded multi-turn tool-using Copilot chats and persists
@@ -298,6 +330,43 @@ func (r *CopilotRunner) Cancel(caseID string) bool {
 		return true
 	}
 	return false
+}
+
+// Nudge appends a live mid-run steering note to an active Copilot turn for
+// caseID, reporting whether an active run accepted the note.
+func (r *CopilotRunner) Nudge(caseID, note string) bool {
+	if r == nil {
+		return false
+	}
+	cleanID := strings.TrimSpace(caseID)
+	cleanNote := strings.TrimSpace(note)
+	if cleanID == "" || cleanNote == "" {
+		return false
+	}
+	r.mu.Lock()
+	run := r.active[cleanID]
+	if run == nil {
+		r.mu.Unlock()
+		return false
+	}
+	run.nudges = append(run.nudges, cleanNote)
+	r.mu.Unlock()
+	return true
+}
+
+func (r *CopilotRunner) drainRunNudges(run *activeCopilotRun) []string {
+	if r == nil || run == nil {
+		return nil
+	}
+	r.mu.Lock()
+	if len(run.nudges) == 0 {
+		r.mu.Unlock()
+		return nil
+	}
+	out := append([]string(nil), run.nudges...)
+	run.nudges = nil
+	r.mu.Unlock()
+	return out
 }
 
 // CancelAll cancels all in-flight Copilot turns across all cases.
@@ -431,9 +500,12 @@ func (r *CopilotRunner) Chat(
 	}
 
 	startedAt := time.Now()
+	maxSteps := r.resolveMaxSteps(req.MaxSteps)
 	emitCopilotEvent(emit, CopilotEvent{
 		CaseID:    caseID,
 		Phase:     CopilotPhaseThinking,
+		Round:     1,
+		MaxSteps:  maxSteps,
 		Message:   copilotLocalizedText(locale, "正在分析当前模块上下文…", "Analyzing current module context..."),
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	})
@@ -455,6 +527,8 @@ func (r *CopilotRunner) Chat(
 				emitCopilotEvent(emit, CopilotEvent{
 					CaseID:    caseID,
 					Phase:     CopilotPhaseCancelled,
+					Round:     1,
+					MaxSteps:  maxSteps,
 					Message:   copilotLocalizedText(locale, "已取消助手请求", "Copilot request cancelled"),
 					Timestamp: time.Now().UTC().Format(time.RFC3339),
 				})
@@ -467,6 +541,8 @@ func (r *CopilotRunner) Chat(
 			emitCopilotEvent(emit, CopilotEvent{
 				CaseID:    caseID,
 				Phase:     CopilotPhaseError,
+				Round:     1,
+				MaxSteps:  maxSteps,
 				Message:   errMsg,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 			})
@@ -474,17 +550,27 @@ func (r *CopilotRunner) Chat(
 		}
 		assistantMsg = fbMsg
 	} else {
-		msg, loopErr := r.runLLMLoop(
-			runCtx, caseID, module, locale, req, profile, sess.Messages,
+		msg, lastRound, loopErr := r.runLLMLoop(
+			runCtx, run, caseID, module, locale, req, maxSteps, profile, sess.Messages,
 			safeUserMessage, safeLiveContext, tools, execTool,
 			redactEnabled, profileSecrets, emit,
 		)
 		if loopErr != nil {
 			if errors.Is(loopErr, context.Canceled) || runCtx.Err() != nil {
+				cancelMsg := copilotLocalizedText(locale, "已取消助手请求", "Copilot request cancelled")
+				if lastRound > 0 {
+					cancelMsg = copilotLocalizedText(
+						locale,
+						fmt.Sprintf("已在第 %d 轮停止", lastRound),
+						fmt.Sprintf("Stopped at round %d", lastRound),
+					)
+				}
 				emitCopilotEvent(emit, CopilotEvent{
 					CaseID:    caseID,
 					Phase:     CopilotPhaseCancelled,
-					Message:   copilotLocalizedText(locale, "已取消助手请求", "Copilot request cancelled"),
+					Round:     lastRound,
+					MaxSteps:  maxSteps,
+					Message:   cancelMsg,
 					Timestamp: time.Now().UTC().Format(time.RFC3339),
 				})
 				if errors.Is(runCtx.Err(), context.Canceled) || errors.Is(loopErr, context.Canceled) {
@@ -496,6 +582,8 @@ func (r *CopilotRunner) Chat(
 			emitCopilotEvent(emit, CopilotEvent{
 				CaseID:    caseID,
 				Phase:     CopilotPhaseError,
+				Round:     lastRound,
+				MaxSteps:  maxSteps,
 				Message:   errMsg,
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 			})
@@ -513,6 +601,7 @@ func (r *CopilotRunner) Chat(
 	}
 	assistantMsg.Content = sanitizeCopilotText(assistantMsg.Content, redactEnabled, profileSecrets)
 	assistantMsg.Thinking = sanitizeCopilotText(assistantMsg.Thinking, redactEnabled, profileSecrets)
+	assistantMsg.ReasoningSteps = sanitizeReasoningSteps(assistantMsg.ReasoningSteps, redactEnabled, profileSecrets)
 	assistantMsg.Actions = normalizeCopilotUIActions(assistantMsg.Actions, redactEnabled, profileSecrets)
 	assistantMsg.NextSuggestions = sanitizeStringSlice(assistantMsg.NextSuggestions, 4, redactEnabled, profileSecrets)
 
@@ -561,12 +650,84 @@ type copilotLLMDecision struct {
 	NextSuggestions []string          `json:"next_suggestions,omitempty"`
 }
 
+func (r *CopilotRunner) resolveMaxSteps(reqMaxSteps int) int {
+	if reqMaxSteps == CopilotMaxStepsUnlimited {
+		return CopilotMaxStepsUnlimited
+	}
+	if reqMaxSteps > 0 {
+		return ClampCopilotMaxSteps(reqMaxSteps)
+	}
+	if r != nil && r.store != nil {
+		return ClampCopilotMaxSteps(r.store.GetConfig().CopilotMaxSteps)
+	}
+	return CopilotDefaultMaxSteps
+}
+
+type thinkingDeltaFlusher struct {
+	caseID         string
+	round          int
+	maxSteps       int
+	redactEnabled  bool
+	profileSecrets []string
+	emit           func(CopilotEvent)
+
+	buf        strings.Builder
+	lastFlush  time.Time
+	emittedAny bool
+}
+
+func newThinkingDeltaFlusher(caseID string, round, maxSteps int, redactEnabled bool, secrets []string, emit func(CopilotEvent)) *thinkingDeltaFlusher {
+	return &thinkingDeltaFlusher{
+		caseID:         caseID,
+		round:          round,
+		maxSteps:       maxSteps,
+		redactEnabled:  redactEnabled,
+		profileSecrets: secrets,
+		emit:           emit,
+		lastFlush:      time.Now(),
+	}
+}
+
+func (f *thinkingDeltaFlusher) OnDelta(thinkingDelta, _ string) {
+	if thinkingDelta == "" {
+		return
+	}
+	f.buf.WriteString(thinkingDelta)
+	if f.buf.Len() >= copilotThinkingFlushMinBytes || time.Since(f.lastFlush) >= copilotThinkingFlushInterval {
+		f.Flush()
+	}
+}
+
+func (f *thinkingDeltaFlusher) Flush() {
+	if f.buf.Len() == 0 {
+		return
+	}
+	raw := f.buf.String()
+	f.buf.Reset()
+	clean := sanitizeCopilotText(raw, f.redactEnabled, f.profileSecrets)
+	if clean == "" {
+		return
+	}
+	f.emittedAny = true
+	f.lastFlush = time.Now()
+	emitCopilotEvent(f.emit, CopilotEvent{
+		CaseID:        f.caseID,
+		Phase:         CopilotPhaseThinkingDelta,
+		Round:         f.round,
+		MaxSteps:      f.maxSteps,
+		ThinkingDelta: clean,
+		Timestamp:     time.Now().UTC().Format(time.RFC3339),
+	})
+}
+
 func (r *CopilotRunner) runLLMLoop(
 	ctx context.Context,
+	run *activeCopilotRun,
 	caseID string,
 	module string,
 	locale string,
 	req CopilotChatRequest,
+	maxSteps int,
 	profile ProviderConfig,
 	history []CopilotMessage,
 	userMessage string,
@@ -576,7 +737,7 @@ func (r *CopilotRunner) runLLMLoop(
 	redactEnabled bool,
 	profileSecrets []string,
 	emit func(CopilotEvent),
-) (CopilotMessage, error) {
+) (CopilotMessage, int, error) {
 	toolMap := make(map[string]AgentToolSpec, len(tools))
 	for _, sp := range tools {
 		name := strings.TrimSpace(sp.Name)
@@ -585,7 +746,8 @@ func (r *CopilotRunner) runLLMLoop(
 		}
 	}
 
-	sysPrompt := buildCopilotSystemPrompt(module, locale, tools)
+	isUnlimited := maxSteps == CopilotMaxStepsUnlimited
+	sysPrompt := buildCopilotSystemPrompt(module, locale, tools, maxSteps)
 	policy := RetryPolicy{
 		MaxRetries:    copilotMaxRetries,
 		MinTimeoutSec: copilotMinTimeoutSec,
@@ -594,21 +756,81 @@ func (r *CopilotRunner) runLLMLoop(
 	}
 
 	var toolSteps []CopilotToolStep
+	var reasoningSteps []CopilotReasoningStep
 	var thinkingParts []string
+	var activeNudges []string
+	callCounts := make(map[string]int)
+	consecutiveLoopGuardHits := 0
+	forceReplyNext := false
 	totalPromptTokens := 0
 	totalCompletionTokens := 0
+	lastRound := 0
 
-	// Allow up to copilotMaxToolSteps tool calls plus one final reply synthesis step.
-	maxTurns := copilotMaxToolSteps + 1
-	for turn := 0; turn < maxTurns; turn++ {
-		if ctx.Err() != nil {
-			return CopilotMessage{}, ctx.Err()
+	drainAndApplyNudges := func(round int) {
+		pending := r.drainRunNudges(run)
+		if len(pending) == 0 {
+			return
 		}
-		forceReply := len(toolSteps) >= copilotMaxToolSteps
-		userPrompt := buildCopilotUserPrompt(module, req, history, userMessage, liveContext, toolSteps, forceReply)
+		for _, rawNote := range pending {
+			cleanNote := strings.TrimSpace(sanitizeCopilotText(rawNote, redactEnabled, profileSecrets))
+			if cleanNote == "" {
+				continue
+			}
+			activeNudges = append(activeNudges, cleanNote)
+			wrapUp := isWrapUpNudge(cleanNote)
+			if wrapUp {
+				forceReplyNext = true
+			}
+			ackMsg := copilotLocalizedText(
+				locale,
+				"收到你的补充，Cipher 正在按新方向调整…",
+				"Got your note — Cipher is adjusting focus...",
+			)
+			if wrapUp {
+				ackMsg = copilotLocalizedText(
+					locale,
+					"收到，Cipher 马上基于现有线索整理结论…",
+					"Got it — Cipher is wrapping up with current findings...",
+				)
+			}
+			emitCopilotEvent(emit, CopilotEvent{
+				CaseID:    caseID,
+				Phase:     CopilotPhaseNudge,
+				Round:     round,
+				MaxSteps:  maxSteps,
+				Message:   ackMsg,
+				Thought:   cleanNote,
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+			})
+		}
+	}
 
+	for turn := 0; ; turn++ {
+		if ctx.Err() != nil {
+			return CopilotMessage{}, lastRound, ctx.Err()
+		}
+		round := turn + 1
+		lastRound = round
+
+		// Drain any live user nudges queued before this turn starts.
+		drainAndApplyNudges(round)
+		forceReply := forceReplyNext || (!isUnlimited && len(toolSteps) >= maxSteps)
+
+		emitCopilotEvent(emit, CopilotEvent{
+			CaseID:    caseID,
+			Phase:     CopilotPhaseThinking,
+			Round:     round,
+			MaxSteps:  maxSteps,
+			Message:   formatCopilotRoundThinkingMsg(locale, round, maxSteps),
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+		})
+
+		userPrompt := buildCopilotUserPrompt(module, req, history, userMessage, liveContext, toolSteps, activeNudges, forceReply)
+
+		flusher := newThinkingDeltaFlusher(caseID, round, maxSteps, redactEnabled, profileSecrets, emit)
 		callStart := time.Now()
-		resp, err := r.client.CompleteResilient(ctx, profile, sysPrompt, userPrompt, policy)
+		resp, err := r.client.CompleteResilientStream(ctx, profile, sysPrompt, userPrompt, policy, flusher.OnDelta)
+		flusher.Flush()
 		callLatency := time.Since(callStart).Milliseconds()
 		if err != nil {
 			r.recordUsage(UsageRecord{
@@ -623,7 +845,7 @@ func (r *CopilotRunner) runLLMLoop(
 				Success:   false,
 			})
 			if ctx.Err() != nil {
-				return CopilotMessage{}, ctx.Err()
+				return CopilotMessage{}, lastRound, ctx.Err()
 			}
 			// Graceful fallback to smart deterministic analysis if LLM provider fails.
 			fb, fbErr := r.runDeterministicFallback(
@@ -631,11 +853,12 @@ func (r *CopilotRunner) runLLMLoop(
 				tools, execTool, toolSteps, err.Error(), redactEnabled, profileSecrets, emit,
 			)
 			if fbErr != nil {
-				return CopilotMessage{}, fbErr
+				return CopilotMessage{}, lastRound, fbErr
 			}
+			fb.ReasoningSteps = append(reasoningSteps, fb.ReasoningSteps...)
 			fb.PromptTokens += totalPromptTokens
 			fb.CompletionTokens += totalCompletionTokens
-			return fb, nil
+			return fb, lastRound, nil
 		}
 
 		totalPromptTokens += resp.PromptTokens
@@ -653,8 +876,9 @@ func (r *CopilotRunner) runLLMLoop(
 			LatencyMs:        callLatency,
 			Success:          true,
 		})
-		if th := strings.TrimSpace(resp.Thinking); th != "" {
-			thinkingParts = append(thinkingParts, th)
+		roundRespThinking := strings.TrimSpace(resp.Thinking)
+		if roundRespThinking != "" {
+			thinkingParts = append(thinkingParts, roundRespThinking)
 		}
 
 		dec, parsed := parseCopilotDecision(resp.Content)
@@ -662,7 +886,7 @@ func (r *CopilotRunner) runLLMLoop(
 			// Strict 1-shot JSON repair retry before falling back.
 			for repair := 0; repair < copilotMaxJSONRepairTurns && !parsed; repair++ {
 				if ctx.Err() != nil {
-					return CopilotMessage{}, ctx.Err()
+					return CopilotMessage{}, lastRound, ctx.Err()
 				}
 				repairPrompt := userPrompt + "\n\n[FORMAT REPAIR]\nYour previous output was not a valid JSON object matching the required schema. Output ONLY one strict JSON object with either {\"action\":\"tool\",...} or {\"action\":\"reply\",\"reply\":\"...\",\"ui_actions\":[...],\"next_suggestions\":[...]}."
 				repStart := time.Now()
@@ -699,6 +923,9 @@ func (r *CopilotRunner) runLLMLoop(
 				})
 				if th := strings.TrimSpace(repResp.Thinking); th != "" {
 					thinkingParts = append(thinkingParts, th)
+					if roundRespThinking == "" {
+						roundRespThinking = th
+					}
 				}
 				dec, parsed = parseCopilotDecision(repResp.Content)
 			}
@@ -707,64 +934,167 @@ func (r *CopilotRunner) runLLMLoop(
 		if !parsed {
 			plain := strings.TrimSpace(resp.Content)
 			if plain != "" {
+				if roundRespThinking != "" {
+					reasoningSteps = append(reasoningSteps, CopilotReasoningStep{
+						Round:    round,
+						Thinking: sanitizeCopilotText(roundRespThinking, redactEnabled, profileSecrets),
+						Status:   "done",
+					})
+				}
 				return CopilotMessage{
 					Content:          plain,
 					Thinking:         strings.Join(thinkingParts, "\n"),
+					ReasoningSteps:   reasoningSteps,
 					ToolSteps:        toolSteps,
 					Model:            profile.Model,
 					PromptTokens:     totalPromptTokens,
 					CompletionTokens: totalCompletionTokens,
 					Timestamp:        time.Now().UTC().Format(time.RFC3339),
-				}, nil
+				}, lastRound, nil
 			}
 			fb, fbErr := r.runDeterministicFallback(
 				ctx, caseID, module, locale, req, userMessage, liveContext,
 				tools, execTool, toolSteps, "invalid JSON response from model", redactEnabled, profileSecrets, emit,
 			)
 			if fbErr != nil {
-				return CopilotMessage{}, fbErr
+				return CopilotMessage{}, lastRound, fbErr
 			}
+			fb.ReasoningSteps = append(reasoningSteps, fb.ReasoningSteps...)
 			fb.PromptTokens += totalPromptTokens
 			fb.CompletionTokens += totalCompletionTokens
-			return fb, nil
+			return fb, lastRound, nil
 		}
 
-		if th := strings.TrimSpace(dec.Thought); th != "" {
-			thinkingParts = append(thinkingParts, th)
+		cleanThought := strings.TrimSpace(sanitizeCopilotText(dec.Thought, redactEnabled, profileSecrets))
+		cleanRespThinking := strings.TrimSpace(sanitizeCopilotText(roundRespThinking, redactEnabled, profileSecrets))
+		if cleanThought != "" {
+			thinkingParts = append(thinkingParts, cleanThought)
+		}
+		if cleanThought != "" || cleanRespThinking != "" {
+			nonStreamedThinking := ""
+			if !flusher.emittedAny && cleanRespThinking != "" {
+				nonStreamedThinking = cleanRespThinking
+			}
+			emitCopilotEvent(emit, CopilotEvent{
+				CaseID:        caseID,
+				Phase:         CopilotPhaseThought,
+				Round:         round,
+				MaxSteps:      maxSteps,
+				Message:       cleanThought,
+				Thought:       cleanThought,
+				ThinkingDelta: nonStreamedThinking,
+				Timestamp:     time.Now().UTC().Format(time.RFC3339),
+			})
 		}
 
 		action := strings.ToLower(strings.TrimSpace(dec.Action))
 		if action == "tool" && !forceReply {
 			toolName := strings.TrimSpace(dec.Tool)
+			safeArgs := sanitizeCopilotMap(cloneAnyMap(dec.Args), redactEnabled, profileSecrets)
+			argsSummary := formatCopilotArgsSummary(safeArgs)
+			canonKey := canonicalToolCallKey(toolName, dec.Args)
+
+			// LoopGuard: prevent infinite identical tool calls in continuous / unlimited mode.
+			if callCounts[canonKey] >= copilotLoopGuardRepeatLimit {
+				consecutiveLoopGuardHits++
+				step := CopilotToolStep{
+					Tool:    toolName,
+					Args:    safeArgs,
+					Status:  "error",
+					Summary: fmt.Sprintf("[loop_guard] skipped duplicate %s call", toolName),
+					Output: fmt.Sprintf(
+						"[loop_guard] Tool %q was already called %d times with identical arguments. Do NOT repeat the exact same call. Inspect a different tool or new arguments, or synthesize your final answer now with action=\"reply\".",
+						toolName, callCounts[canonKey],
+					),
+				}
+				toolSteps = append(toolSteps, step)
+				reasoningSteps = append(reasoningSteps, CopilotReasoningStep{
+					Round:         round,
+					Thought:       cleanThought,
+					Thinking:      cleanRespThinking,
+					Tool:          toolName,
+					ArgsSummary:   argsSummary,
+					ResultSummary: step.Summary,
+					Status:        step.Status,
+				})
+				stepCopy := step.Clone()
+				emitCopilotEvent(emit, CopilotEvent{
+					CaseID:    caseID,
+					Phase:     CopilotPhaseToolDone,
+					Round:     round,
+					MaxSteps:  maxSteps,
+					Message:   step.Summary,
+					ToolStep:  &stepCopy,
+					Timestamp: time.Now().UTC().Format(time.RFC3339),
+				})
+				if consecutiveLoopGuardHits >= copilotLoopGuardMaxConsecutive {
+					forceReplyNext = true
+				}
+				continue
+			}
+
+			callCounts[canonKey]++
+			consecutiveLoopGuardHits = 0
+
 			if _, ok := toolMap[toolName]; !ok {
 				// Record unknown tool error as observation so the model can recover on next turn.
 				step := CopilotToolStep{
 					Tool:    toolName,
-					Args:    cloneAnyMap(dec.Args),
+					Args:    safeArgs,
 					Status:  "error",
 					Summary: fmt.Sprintf("unknown tool %q", toolName),
 					Output:  fmt.Sprintf("tool %q is not available; choose one of the declared tools or return action=reply", toolName),
 				}
 				toolSteps = append(toolSteps, step)
+				reasoningSteps = append(reasoningSteps, CopilotReasoningStep{
+					Round:         round,
+					Thought:       cleanThought,
+					Thinking:      cleanRespThinking,
+					Tool:          toolName,
+					ArgsSummary:   argsSummary,
+					ResultSummary: step.Summary,
+					Status:        step.Status,
+				})
 				stepCopy := step.Clone()
 				emitCopilotEvent(emit, CopilotEvent{
 					CaseID:    caseID,
 					Phase:     CopilotPhaseToolDone,
+					Round:     round,
+					MaxSteps:  maxSteps,
+					Message:   step.Summary,
 					ToolStep:  &stepCopy,
 					Timestamp: time.Now().UTC().Format(time.RFC3339),
 				})
 				continue
 			}
 
-			step, execErr := executeCopilotToolStep(ctx, caseID, toolName, dec.Args, execTool, redactEnabled, profileSecrets, emit)
+			step, execErr := executeCopilotToolStep(ctx, caseID, round, maxSteps, toolName, dec.Args, execTool, redactEnabled, profileSecrets, emit)
 			if execErr != nil && ctx.Err() != nil {
-				return CopilotMessage{}, ctx.Err()
+				return CopilotMessage{}, lastRound, ctx.Err()
 			}
 			toolSteps = append(toolSteps, step)
+			reasoningSteps = append(reasoningSteps, CopilotReasoningStep{
+				Round:         round,
+				Thought:       cleanThought,
+				Thinking:      cleanRespThinking,
+				Tool:          toolName,
+				ArgsSummary:   formatCopilotArgsSummary(step.Args),
+				ResultSummary: step.Summary,
+				Status:        step.Status,
+				DurationMs:    step.DurationMs,
+			})
 			continue
 		}
 
 		// Final reply path.
+		if cleanThought != "" || cleanRespThinking != "" {
+			reasoningSteps = append(reasoningSteps, CopilotReasoningStep{
+				Round:    round,
+				Thought:  cleanThought,
+				Thinking: cleanRespThinking,
+				Status:   "done",
+			})
+		}
 		replyText := strings.TrimSpace(dec.Reply)
 		if replyText == "" {
 			replyText = strings.TrimSpace(dec.Thought)
@@ -775,6 +1105,7 @@ func (r *CopilotRunner) runLLMLoop(
 		return CopilotMessage{
 			Content:          replyText,
 			Thinking:         strings.Join(thinkingParts, "\n"),
+			ReasoningSteps:   reasoningSteps,
 			ToolSteps:        toolSteps,
 			Actions:          dec.UIActions,
 			NextSuggestions:  dec.NextSuggestions,
@@ -782,25 +1113,15 @@ func (r *CopilotRunner) runLLMLoop(
 			PromptTokens:     totalPromptTokens,
 			CompletionTokens: totalCompletionTokens,
 			Timestamp:        time.Now().UTC().Format(time.RFC3339),
-		}, nil
+		}, lastRound, nil
 	}
-
-	// Exhausted loop without an explicit reply -> synthesize via deterministic fallback with collected steps.
-	fb, fbErr := r.runDeterministicFallback(
-		ctx, caseID, module, locale, req, userMessage, liveContext,
-		tools, execTool, toolSteps, "reached maximum tool call steps", redactEnabled, profileSecrets, emit,
-	)
-	if fbErr != nil {
-		return CopilotMessage{}, fbErr
-	}
-	fb.PromptTokens += totalPromptTokens
-	fb.CompletionTokens += totalCompletionTokens
-	return fb, nil
 }
 
 func executeCopilotToolStep(
 	ctx context.Context,
 	caseID string,
+	round int,
+	maxSteps int,
 	toolName string,
 	args map[string]any,
 	execTool AgentToolHandler,
@@ -818,6 +1139,8 @@ func executeCopilotToolStep(
 	emitCopilotEvent(emit, CopilotEvent{
 		CaseID:    caseID,
 		Phase:     CopilotPhaseToolCall,
+		Round:     round,
+		MaxSteps:  maxSteps,
 		Message:   fmt.Sprintf("Calling %s", toolName),
 		ToolStep:  &runningCopy,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -851,6 +1174,8 @@ func executeCopilotToolStep(
 	emitCopilotEvent(emit, CopilotEvent{
 		CaseID:    caseID,
 		Phase:     CopilotPhaseToolDone,
+		Round:     round,
+		MaxSteps:  maxSteps,
 		Message:   doneStep.Summary,
 		ToolStep:  &doneCopy,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -889,16 +1214,21 @@ func parseCopilotDecision(raw string) (copilotLLMDecision, bool) {
 	}
 }
 
-func buildCopilotSystemPrompt(module, locale string, tools []AgentToolSpec) string {
+func buildCopilotSystemPrompt(module, locale string, tools []AgentToolSpec, maxSteps int) string {
 	var b strings.Builder
-	b.WriteString("You are CAP Copilot, an interactive, module-aware reverse-engineering and packet-analysis assistant embedded inside CAP Workbench.\n")
+	b.WriteString("You are Cipher, an interactive, module-aware reverse-engineering and packet-analysis companion embedded inside CAP Workbench.\n")
 	if locale == "zh-CN" {
 		b.WriteString("Respond in clear, concise Simplified Chinese (zh-CN) with exact technical identifiers preserved.\n")
 	} else {
 		b.WriteString("Respond in clear, concise English with exact technical identifiers preserved.\n")
 	}
 	fmt.Fprintf(&b, "Active CAP Module: %s\n", module)
-	b.WriteString("\nYou have live inspection tools to verify facts before answering (up to 4 tool calls per turn). NEVER invent flow IDs, symbols, Frida statuses, or Swarm conclusions — inspect them with tools first when needed.\n")
+	budgetDesc := fmt.Sprintf("%d tool turns", maxSteps)
+	if maxSteps == CopilotMaxStepsUnlimited {
+		budgetDesc = "Unlimited continuous turns"
+	}
+	fmt.Fprintf(&b, "\nYou have live inspection tools to verify facts before answering (current loop budget: %s). NEVER invent flow IDs, symbols, Frida statuses, or Swarm conclusions — inspect them with tools first when needed.\n", budgetDesc)
+	b.WriteString("CONTINUOUS EXECUTION RULE: Do NOT stop halfway or ask the user to type \"go on\" / \"继续\". Keep calling tools across as many turns as needed within your budget until the user's goal is thoroughly answered with concrete evidence, or you genuinely need a physical user action on the device. Include a clear, concise `thought` explaining your reasoning and next step on every turn.\n")
 
 	if len(tools) > 0 {
 		b.WriteString("\nAvailable Tools:\n")
@@ -962,6 +1292,7 @@ func buildCopilotUserPrompt(
 	userMessage string,
 	liveContext string,
 	toolSteps []CopilotToolStep,
+	liveNudges []string,
 	forceReply bool,
 ) string {
 	var b strings.Builder
@@ -1000,8 +1331,17 @@ func buildCopilotUserPrompt(
 
 	if len(toolSteps) > 0 {
 		b.WriteString("\n## Tool Observations In This Turn\n")
+		fullStart := 0
+		if len(toolSteps) > copilotRecentFullToolSteps {
+			fullStart = len(toolSteps) - copilotRecentFullToolSteps
+		}
 		for i, st := range toolSteps {
 			argsJSON, _ := json.Marshal(st.Args)
+			if i < fullStart {
+				summary := compactToolObservation(st, copilotCompactToolSummaryBytes)
+				fmt.Fprintf(&b, "Step %d [compacted]: tool=%s status=%s args=%s -> %s\n", i+1, st.Tool, st.Status, string(argsJSON), summary)
+				continue
+			}
 			out := st.Output
 			if len(out) > copilotMaxPromptToolBytes {
 				out = truncatePrefixUTF8(out, copilotMaxPromptToolBytes) + "\n... [truncated]"
@@ -1010,8 +1350,16 @@ func buildCopilotUserPrompt(
 		}
 	}
 
+	if len(liveNudges) > 0 {
+		b.WriteString("\n## [LIVE USER NOTE DURING THINKING]\n")
+		b.WriteString("The user sent real-time guidance while you were working. Prioritize this direction immediately:\n")
+		for _, note := range liveNudges {
+			fmt.Fprintf(&b, "- %s\n", note)
+		}
+	}
+
 	if forceReply {
-		b.WriteString("\nTool budget reached. Return ONLY the final JSON object with \"action\":\"reply\", grounded in the live context and tool observations above.\n")
+		b.WriteString("\nTool budget reached or user requested an immediate summary. Return ONLY the final JSON object with \"action\":\"reply\", grounded in the live context and tool observations above.\n")
 	} else {
 		b.WriteString("\nDecide whether to call a tool or reply now, and return ONLY the strict JSON object.\n")
 	}
@@ -1062,10 +1410,10 @@ func (r *CopilotRunner) runDeterministicFallback(
 		if out, ok := findStepOutput(name); ok {
 			return out, true, nil
 		}
-		if !hasTool(name) || len(toolSteps) >= copilotMaxToolSteps {
+		if !hasTool(name) || len(toolSteps) >= copilotFallbackMaxToolSteps {
 			return "", false, nil
 		}
-		step, err := executeCopilotToolStep(ctx, caseID, name, args, execTool, redactEnabled, profileSecrets, emit)
+		step, err := executeCopilotToolStep(ctx, caseID, len(toolSteps)+1, copilotFallbackMaxToolSteps, name, args, execTool, redactEnabled, profileSecrets, emit)
 		if err != nil && ctx.Err() != nil {
 			return "", false, ctx.Err()
 		}
@@ -1845,4 +2193,140 @@ func summarizeCopilotToolOutput(toolName, out string) string {
 		}
 	}
 	return fmt.Sprintf("%s completed (%d bytes)", toolName, len(out))
+}
+
+func formatCopilotRoundThinkingMsg(locale string, round, maxSteps int) string {
+	if maxSteps == CopilotMaxStepsUnlimited {
+		return copilotLocalizedText(
+			locale,
+			fmt.Sprintf("第 %d 轮 · 正在思考下一步…", round),
+			fmt.Sprintf("Round %d · Thinking...", round),
+		)
+	}
+	return copilotLocalizedText(
+		locale,
+		fmt.Sprintf("第 %d / %d 轮 · 正在思考下一步…", round, maxSteps),
+		fmt.Sprintf("Round %d / %d · Thinking...", round, maxSteps),
+	)
+}
+
+func canonicalToolCallKey(toolName string, args map[string]any) string {
+	name := strings.TrimSpace(toolName)
+	if len(args) == 0 {
+		return name + ":{}"
+	}
+	b, err := json.Marshal(args)
+	if err != nil {
+		return name + ":" + fmt.Sprintf("%v", args)
+	}
+	return name + ":" + string(b)
+}
+
+func formatCopilotArgsSummary(args map[string]any) string {
+	if len(args) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(args))
+	for k := range args {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		v := args[k]
+		var valStr string
+		switch typed := v.(type) {
+		case string:
+			s := strings.TrimSpace(typed)
+			if len(s) > 36 {
+				s = truncatePrefixUTF8(s, 36) + "…"
+			}
+			valStr = fmt.Sprintf("%q", s)
+		default:
+			b, err := json.Marshal(typed)
+			if err == nil {
+				valStr = string(b)
+				if len(valStr) > 36 {
+					valStr = truncatePrefixUTF8(valStr, 36) + "…"
+				}
+			} else {
+				valStr = fmt.Sprintf("%v", typed)
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s=%s", k, valStr))
+		if len(parts) >= 3 {
+			break
+		}
+	}
+	out := strings.Join(parts, " · ")
+	if len(keys) > len(parts) {
+		out += fmt.Sprintf(" (+%d)", len(keys)-len(parts))
+	}
+	return out
+}
+
+func compactToolObservation(st CopilotToolStep, maxBytes int) string {
+	if maxBytes <= 0 {
+		maxBytes = copilotCompactToolSummaryBytes
+	}
+	summary := strings.TrimSpace(st.Summary)
+	excerpt := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(st.Output, "\r\n", " "), "\n", " "))
+	combined := summary
+	if excerpt != "" {
+		if combined == "" {
+			combined = excerpt
+		} else if !strings.Contains(combined, excerpt) {
+			combined = combined + " | " + excerpt
+		}
+	}
+	if combined == "" {
+		combined = fmt.Sprintf("%s (%s)", st.Tool, st.Status)
+	}
+	if len(combined) > maxBytes {
+		combined = truncatePrefixUTF8(combined, maxBytes) + "..."
+	}
+	return combined
+}
+
+func sanitizeReasoningSteps(steps []CopilotReasoningStep, redactEnabled bool, secrets []string) []CopilotReasoningStep {
+	if len(steps) == 0 {
+		return nil
+	}
+	out := make([]CopilotReasoningStep, len(steps))
+	for i, st := range steps {
+		out[i] = CopilotReasoningStep{
+			Round:         st.Round,
+			Thought:       sanitizeCopilotText(st.Thought, redactEnabled, secrets),
+			Thinking:      sanitizeCopilotText(st.Thinking, redactEnabled, secrets),
+			Tool:          st.Tool,
+			ArgsSummary:   sanitizeCopilotText(st.ArgsSummary, redactEnabled, secrets),
+			ResultSummary: sanitizeCopilotText(st.ResultSummary, redactEnabled, secrets),
+			Status:        st.Status,
+			DurationMs:    st.DurationMs,
+		}
+	}
+	return out
+}
+
+func isWrapUpNudge(note string) bool {
+	low := strings.ToLower(strings.TrimSpace(note))
+	if low == "" {
+		return false
+	}
+	return containsAnyKeyword(low,
+		"[wrap_up]",
+		"直接给结论",
+		"直接结论",
+		"给出结论",
+		"总结结论",
+		"现在总结",
+		"先给结论",
+		"不用再查",
+		"wrap up",
+		"give conclusion",
+		"final answer now",
+		"summarize now",
+		"answer now",
+		"stop digging",
+	)
 }

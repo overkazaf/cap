@@ -5,7 +5,13 @@
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
   import { parseMarkdownBlocks, parseInlineTokens } from '../lib/markdown.js'
-  import { activeAIProfile, isAIConfigured } from '../lib/aiState.js'
+  import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
+  import {
+    activeAIProfile,
+    isAIConfigured,
+    AI_COPILOT_MAX_STEPS_UNLIMITED,
+    AI_COPILOT_MAX_STEPS_PRESETS,
+  } from '../lib/aiState.js'
   import { activeRECase } from '../lib/notebookState.js'
   import { activeWorkspace } from '../lib/workspaceState.js'
   import {
@@ -14,6 +20,14 @@
     copilotRunning,
     copilotLiveStatus,
     copilotLiveToolSteps,
+    copilotLiveRound,
+    copilotLiveMaxSteps,
+    copilotLiveThinking,
+    copilotLiveTimeline,
+    copilotLiveStartedAt,
+    copilotLiveActiveTool,
+    copilotMaxSteps,
+    copilotShowThinking,
     copilotContextModule,
     copilotSelectedFlowId,
     copilotAppliedActionIds,
@@ -26,8 +40,11 @@
     isSafeAutoApplyAction,
     setCopilotContextModule,
     setCopilotSelectedFlowId,
+    setCopilotMaxSteps,
+    setCopilotShowThinking,
     loadAICopilotSession,
     sendAICopilotMessage,
+    nudgeAICopilot,
     cancelAICopilot,
     clearAICopilotSession,
     applyCopilotEvent,
@@ -49,13 +66,25 @@
   let inputText = ''
   let textareaEl = null
   let feedEl = null
+  let liveThinkEl = null
   let confirmingClear = false
   let clearing = false
   let stopping = false
+  let nudging = false
   let showQuickPromptsTray = false
+  let showLoopPopover = false
+  let customStepsDraft = ''
+  let liveCompactView = false
+  let liveStreamCollapsed = false
+  let expandedLiveSteps = {}
   let expandedThinking = {}
+  let expandedRawStepThinking = {}
   let expandedTools = {}
   let runningActions = {}
+
+  // Live elapsed timer while Cipher is thinking
+  let elapsedSeconds = 0
+  let elapsedTimer = null
 
   // Smart sticky-bottom auto-scroll
   let autoFollow = true
@@ -74,13 +103,40 @@
   $: moduleLabel = $t(`copilot.modules.${effectiveModule}`)
   $: quickPrompts = getQuickPromptsForModule(effectiveModule)
   $: promptGroup = getModulePromptGroup(effectiveModule)
-  $: composerPlaceholder = resolvePlaceholder(effectiveModule, promptGroup, $t)
+  $: composerPlaceholder = $copilotRunning
+    ? $t('copilot.live.nudgePlaceholder')
+    : resolvePlaceholder(effectiveModule, promptGroup, $t)
 
   $: messages = Array.isArray($copilotSession?.messages) ? $copilotSession.messages : []
+  $: latestAssistantId = findLatestAssistantId(messages)
   $: totalTokens =
     (Number($copilotSession?.total_prompt_tokens) || 0) +
     (Number($copilotSession?.total_completion_tokens) || 0)
   $: hasMessages = messages.length > 0
+  $: isUnlimitedBudget = $copilotMaxSteps === AI_COPILOT_MAX_STEPS_UNLIMITED
+  $: isCustomLoopBudget =
+    !isUnlimitedBudget && !AI_COPILOT_MAX_STEPS_PRESETS.includes($copilotMaxSteps)
+  $: liveRoundLabel =
+    $copilotLiveMaxSteps === AI_COPILOT_MAX_STEPS_UNLIMITED
+      ? $t('copilot.live.roundUnlimited', { round: Math.max(1, $copilotLiveRound || 1) })
+      : $t('copilot.live.roundFinite', {
+          round: Math.max(1, $copilotLiveRound || 1),
+          max: $copilotLiveMaxSteps || 16,
+        })
+  $: liveWhisper = resolveLiveWhisper($copilotLiveActiveTool, $copilotLiveStatus, $t)
+  $: contextFocusChip = resolveContextFocusChip(effectiveModule, promptGroup, $t)
+
+  // Live elapsed seconds ticker
+  $: if ($copilotRunning) {
+    startElapsedTicker()
+  } else {
+    stopElapsedTicker()
+  }
+
+  // Keep live streaming thought box pinned to bottom as chunks arrive
+  $: if ($copilotRunning && $copilotShowThinking && $copilotLiveThinking && !liveStreamCollapsed && !liveCompactView) {
+    void pinLiveThinkingBottom()
+  }
 
   // Keep shared module store synced when parent passes activeModule
   $: if (activeModule) {
@@ -97,26 +153,113 @@
     if (changed) {
       confirmingClear = false
       expandedThinking = {}
+      expandedRawStepThinking = {}
       expandedTools = {}
+      expandedLiveSteps = {}
     }
     void loadAICopilotSession(effectiveCaseId)
   }
 
-  // Auto-scroll signature tracks new messages, live status & live tool steps
+  // Auto-scroll signature tracks new messages, live status, round, thinking stream & live timeline
   $: scrollSig = [
     messages.length,
     messages.length > 0 ? messages[messages.length - 1]?.id || '' : '',
     $copilotRunning ? 1 : 0,
+    $copilotLiveRound,
     $copilotLiveStatus || '',
     $copilotLiveToolSteps.length,
+    $copilotLiveTimeline.length,
+    $copilotLiveThinking ? Math.floor($copilotLiveThinking.length / 120) : 0,
   ].join('|')
 
   $: if (scrollSig !== lastScrollSig) {
     lastScrollSig = scrollSig
     if (autoFollow) {
       void scrollToBottom()
-    } else if (hasMessages) {
+    } else if (hasMessages || $copilotRunning) {
       hasUnread = true
+    }
+  }
+
+  function findLatestAssistantId(list) {
+    if (!Array.isArray(list)) return ''
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i]?.role === 'assistant') return list[i].id || ''
+    }
+    return ''
+  }
+
+  function startElapsedTicker() {
+    if (elapsedTimer) return
+    const update = () => {
+      const started = $copilotLiveStartedAt || Date.now()
+      elapsedSeconds = Math.max(0, (Date.now() - started) / 1000)
+    }
+    update()
+    elapsedTimer = setInterval(update, 200)
+  }
+
+  function stopElapsedTicker() {
+    if (elapsedTimer) {
+      clearInterval(elapsedTimer)
+      elapsedTimer = null
+    }
+    elapsedSeconds = 0
+  }
+
+  async function pinLiveThinkingBottom() {
+    await tick()
+    if (liveThinkEl) {
+      liveThinkEl.scrollTop = liveThinkEl.scrollHeight
+    }
+  }
+
+  function resolveLiveWhisper(activeTool, statusText, tr) {
+    switch (String(activeTool || '').trim()) {
+      case 'flows_search':
+        return tr('copilot.live.whisperScanningFlows')
+      case 'flow_detail':
+        return tr('copilot.live.whisperFlowDetail')
+      case 'swarm_inspect':
+        return tr('copilot.live.whisperSwarm')
+      case 'frida_env_check':
+        return tr('copilot.live.whisperFrida')
+      case 'probe_capture':
+        return tr('copilot.live.whisperCapture')
+      case 'list_workspace_files':
+      case 'read_workspace_file':
+        return tr('copilot.live.whisperWorkspace')
+      case 'read_case_notes':
+        return tr('copilot.live.whisperNotes')
+      case 'gateway_status':
+        return tr('copilot.live.whisperGateway')
+      default:
+        return statusText || tr('copilot.live.whisperThinking')
+    }
+  }
+
+  function resolveContextFocusChip(mod, group, tr) {
+    if (mod === 'capture') {
+      return {
+        label: tr('copilot.live.quickFocusCapture'),
+        prompt: tr('copilot.live.quickFocusCapturePrompt'),
+      }
+    }
+    if (mod === 'flows' || group === 'flows') {
+      return {
+        label: tr('copilot.live.quickFocusFlows'),
+        prompt: tr('copilot.live.quickFocusFlowsPrompt'),
+      }
+    }
+    if (group === 'reverse') {
+      return {
+        label: tr('copilot.live.quickFocusReverse'),
+        prompt: tr('copilot.live.quickFocusReversePrompt'),
+      }
+    }
+    return {
+      label: tr('copilot.live.quickFocusDefault'),
+      prompt: tr('copilot.live.quickFocusDefaultPrompt'),
     }
   }
 
@@ -150,6 +293,7 @@
 
   onDestroy(() => {
     destroyed = true
+    stopElapsedTicker()
     if (typeof unsubCopilotEvent === 'function') {
       try {
         unsubCopilotEvent()
@@ -188,7 +332,13 @@
 
   async function submitPrompt(rawText) {
     const clean = String(rawText ?? inputText).trim()
-    if (!clean || $copilotRunning) return
+    if (!clean) return
+
+    // While Cipher is thinking, composer acts as a live mid-run steering nudge!
+    if ($copilotRunning) {
+      await sendNudgeNote(clean, rawText === undefined)
+      return
+    }
 
     if (rawText === undefined) {
       inputText = ''
@@ -196,7 +346,9 @@
       resizeComposer()
     }
     showQuickPromptsTray = false
+    showLoopPopover = false
     confirmingClear = false
+    expandedLiveSteps = {}
     autoFollow = true
 
     try {
@@ -206,6 +358,7 @@
           module: effectiveModule,
           message: clean,
           selected_flow_id: $copilotSelectedFlowId,
+          max_steps: $copilotMaxSteps,
         },
         getActionCallbacks()
       )
@@ -213,6 +366,42 @@
       const msg = err?.message || String(err)
       toast.error(translate('copilot.toast.sendFailed', { error: msg }))
     }
+  }
+
+  async function sendNudgeNote(noteText, clearInput = false) {
+    const clean = String(noteText || '').trim()
+    if (!clean || !$copilotRunning || nudging) return
+    nudging = true
+    if (clearInput) {
+      inputText = ''
+      await tick()
+      resizeComposer()
+    }
+    try {
+      const ok = await nudgeAICopilot(effectiveCaseId, clean)
+      if (ok) {
+        toast.info(translate('copilot.toast.nudgeSent'))
+      } else {
+        toast.warning(translate('copilot.toast.nudgeFailed'))
+      }
+    } finally {
+      nudging = false
+    }
+  }
+
+  async function handleSelectLoopPreset(val) {
+    customStepsDraft = ''
+    await setCopilotMaxSteps(val)
+    toast.success(translate('copilot.toast.loopSaved'))
+  }
+
+  async function handleApplyCustomLoopSteps() {
+    const parsed = parseInt(String(customStepsDraft).trim(), 10)
+    if (!Number.isFinite(parsed) || parsed < 1) return
+    const clamped = Math.min(200, Math.max(1, parsed))
+    customStepsDraft = String(clamped)
+    await setCopilotMaxSteps(clamped)
+    toast.success(translate('copilot.toast.loopSaved'))
   }
 
   function handleComposerKeydown(e) {
@@ -240,7 +429,9 @@
       await clearAICopilotSession(effectiveCaseId)
       confirmingClear = false
       expandedThinking = {}
+      expandedRawStepThinking = {}
       expandedTools = {}
+      expandedLiveSteps = {}
       toast.success(translate('copilot.toast.cleared'))
     } catch (err) {
       toast.error(translate('copilot.toast.clearFailed', { error: err?.message || err }))
@@ -249,10 +440,32 @@
     }
   }
 
+  function isMessageReasoningExpanded(msgId) {
+    if (Object.prototype.hasOwnProperty.call(expandedThinking, msgId)) {
+      return Boolean(expandedThinking[msgId])
+    }
+    return Boolean($copilotShowThinking && msgId && msgId === latestAssistantId)
+  }
+
   function toggleThinking(msgId) {
+    const currentlyOpen = isMessageReasoningExpanded(msgId)
     expandedThinking = {
       ...expandedThinking,
-      [msgId]: !expandedThinking[msgId],
+      [msgId]: !currentlyOpen,
+    }
+  }
+
+  function toggleRawStepThinking(key) {
+    expandedRawStepThinking = {
+      ...expandedRawStepThinking,
+      [key]: !expandedRawStepThinking[key],
+    }
+  }
+
+  function toggleLiveStep(stepId) {
+    expandedLiveSteps = {
+      ...expandedLiveSteps,
+      [stepId]: !expandedLiveSteps[stepId],
     }
   }
 
@@ -430,13 +643,18 @@
                       <span class="msg-time mono tabular-nums">{formatTime(msg.timestamp)}</span>
                     {/if}
                   </div>
-                  <p class="user-text">{msg.content}</p>
+                  <p class="user-text">{maskPathsInText(msg.content, $privacyConfig)}</p>
                 </div>
               </article>
             {:else}
               <!-- Assistant Readable Card -->
-              {@const contentBlocks = parseMarkdownBlocks(msg.content)}
-              {@const isThinkingOpen = Boolean(expandedThinking[msg.id])}
+              {@const contentBlocks = parseMarkdownBlocks(maskPathsInText(msg.content, $privacyConfig))}
+              {@const hasReasoningSteps = Array.isArray(msg.reasoning_steps) && msg.reasoning_steps.length > 0}
+              {@const hasReasoning = hasReasoningSteps || Boolean(msg.thinking)}
+              {@const isThinkingOpen =
+                Object.prototype.hasOwnProperty.call(expandedThinking, msg.id)
+                  ? Boolean(expandedThinking[msg.id])
+                  : Boolean($copilotShowThinking && msg.id && msg.id === latestAssistantId)}
               <article class="msg-row assistant-row">
                 <div class="assistant-card">
                   <header class="assistant-head">
@@ -470,9 +688,9 @@
                     </div>
                   </header>
 
-                  <!-- Collapsible AI Thinking Pill -->
-                  {#if msg.thinking}
-                    <div class="thinking-block">
+                  <!-- Structured Reasoning Summary / Collapsible Thinking -->
+                  {#if hasReasoning}
+                    <div class="thinking-block" class:open={isThinkingOpen}>
                       <button
                         type="button"
                         class="thinking-toggle"
@@ -480,14 +698,74 @@
                         on:click={() => toggleThinking(msg.id)}
                       >
                         <Icon name={isThinkingOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+                        <Icon name="sparkles" size={11} />
                         <span>
-                          {isThinkingOpen
-                            ? $t('copilot.message.thinkingHide')
-                            : $t('copilot.message.thinkingToggle')}
+                          {#if hasReasoningSteps}
+                            {$t('copilot.message.reasoningSummary', { count: msg.reasoning_steps.length })}
+                          {:else}
+                            {isThinkingOpen
+                              ? $t('copilot.message.thinkingHide')
+                              : $t('copilot.message.thinkingToggle')}
+                          {/if}
                         </span>
                       </button>
+
                       {#if isThinkingOpen}
-                        <div class="thinking-body">{msg.thinking}</div>
+                        {#if hasReasoningSteps}
+                          <div class="reasoning-trace-box">
+                            {#each msg.reasoning_steps as rStep, rIdx (`${msg.id}_rs_${rIdx}`)}
+                              {@const rawKey = `${msg.id}_rs_raw_${rIdx}`}
+                              <div class="reasoning-trace-item">
+                                <span class="round-pill mono tabular-nums">
+                                  {$t('copilot.message.roundTag', { round: rStep.round || rIdx + 1 })}
+                                </span>
+                                <div class="reasoning-trace-main">
+                                  {#if rStep.thought}
+                                    <div class="reasoning-thought-line">
+                                      {maskPathsInText(rStep.thought, $privacyConfig)}
+                                    </div>
+                                  {/if}
+                                  {#if rStep.tool}
+                                    <div class="reasoning-tool-line">
+                                      <span class="reasoning-tool-badge st-{rStep.status || 'done'}">
+                                        <Icon name={toolStatusIcon(rStep.status || 'done')} size={10} />
+                                        <span class="mono">{rStep.tool}</span>
+                                      </span>
+                                      {#if rStep.args_summary}
+                                        <span class="reasoning-args mono truncate" title={maskPathsInText(rStep.args_summary, $privacyConfig)}>
+                                          {maskPathsInText(rStep.args_summary, $privacyConfig)}
+                                        </span>
+                                      {/if}
+                                      {#if rStep.duration_ms > 0}
+                                        <span class="tool-dur mono tabular-nums">{formatDuration(rStep.duration_ms)}</span>
+                                      {/if}
+                                    </div>
+                                    {#if rStep.result_summary}
+                                      <div class="reasoning-result-line">
+                                        {maskPathsInText(rStep.result_summary, $privacyConfig)}
+                                      </div>
+                                    {/if}
+                                  {/if}
+                                  {#if rStep.thinking}
+                                    <button
+                                      type="button"
+                                      class="raw-think-toggle"
+                                      on:click={() => toggleRawStepThinking(rawKey)}
+                                    >
+                                      <Icon name={expandedRawStepThinking[rawKey] ? 'chevron-down' : 'chevron-right'} size={10} />
+                                      <span>{$t('copilot.message.rawThinkingToggle')}</span>
+                                    </button>
+                                    {#if expandedRawStepThinking[rawKey]}
+                                      <div class="raw-think-body mono">{maskPathsInText(rStep.thinking, $privacyConfig)}</div>
+                                    {/if}
+                                  {/if}
+                                </div>
+                              </div>
+                            {/each}
+                          </div>
+                        {:else if msg.thinking}
+                          <div class="thinking-body">{maskPathsInText(msg.thinking, $privacyConfig)}</div>
+                        {/if}
                       {/if}
                     </div>
                   {/if}
@@ -504,7 +782,7 @@
                             class="tool-chip st-{step.status}"
                             class:expanded={isExpanded}
                             aria-expanded={isExpanded}
-                            title={step.summary || step.tool}
+                            title={maskPathsInText(step.summary || step.tool, $privacyConfig)}
                             on:click={() => toggleToolStep(msg.id, sIdx)}
                           >
                             <Icon name={toolStatusIcon(step.status)} size={11} />
@@ -524,11 +802,11 @@
                             <div class="tool-detail-head">
                               <span class="mono tool-detail-name">{step.tool}</span>
                               {#if step.summary}
-                                <span class="tool-detail-summary">{step.summary}</span>
+                                <span class="tool-detail-summary">{maskPathsInText(step.summary, $privacyConfig)}</span>
                               {/if}
                             </div>
                             {#if step.output}
-                              <pre class="tool-detail-output mono">{step.output}</pre>
+                              <pre class="tool-detail-output mono">{maskPathsInText(step.output, $privacyConfig)}</pre>
                             {:else if !step.summary}
                               <p class="tool-detail-empty">{$t('copilot.message.toolNoOutput')}</p>
                             {/if}
@@ -690,22 +968,38 @@
                     </div>
                   {/if}
 
-                  <!-- Follow-Up Suggestion Chips -->
-                  {#if msg.next_suggestions && msg.next_suggestions.length > 0}
+                  <!-- Follow-Up Suggestion Chips + Subtle Continue Deeper Pill -->
+                  {#if (msg.next_suggestions && msg.next_suggestions.length > 0) || (msg.id === latestAssistantId && !$copilotRunning)}
                     <div class="suggestions-bar">
-                      <span class="suggestions-label">{$t('copilot.message.nextSuggestionsTitle')}</span>
+                      {#if msg.next_suggestions && msg.next_suggestions.length > 0}
+                        <span class="suggestions-label">{$t('copilot.message.nextSuggestionsTitle')}</span>
+                      {/if}
                       <div class="suggestions-row">
-                        {#each msg.next_suggestions as suggestion, sugIdx (`${msg.id}_sug_${sugIdx}`)}
+                        {#if msg.next_suggestions && msg.next_suggestions.length > 0}
+                          {#each msg.next_suggestions as suggestion, sugIdx (`${msg.id}_sug_${sugIdx}`)}
+                            <button
+                              type="button"
+                              class="suggestion-chip"
+                              disabled={$copilotRunning}
+                              on:click={() => submitPrompt(suggestion)}
+                            >
+                              <span>{suggestion}</span>
+                              <Icon name="arrow-right" size={11} />
+                            </button>
+                          {/each}
+                        {/if}
+                        {#if msg.id === latestAssistantId && !$copilotRunning}
                           <button
                             type="button"
-                            class="suggestion-chip"
+                            class="suggestion-chip continue-deeper-chip"
                             disabled={$copilotRunning}
-                            on:click={() => submitPrompt(suggestion)}
+                            on:click={() => submitPrompt($t('copilot.message.continueDeeperPrompt'))}
                           >
-                            <span>{suggestion}</span>
+                            <Icon name="sparkles" size={11} />
+                            <span>{$t('copilot.message.continueDeeper')}</span>
                             <Icon name="arrow-right" size={11} />
                           </button>
-                        {/each}
+                        {/if}
                       </div>
                     </div>
                   {/if}
@@ -714,45 +1008,220 @@
             {/if}
           {/each}
 
-          <!-- Live Streaming / Thinking Card -->
+          <!-- Warm Interactive Cipher Live Reasoning Card -->
           {#if $copilotRunning}
             <article class="msg-row assistant-row">
-              <div class="live-card" role="status" aria-live="polite">
+              <div class="live-card" class:compact-live={liveCompactView} role="status" aria-live="polite">
                 <div class="live-top">
                   <div class="live-indicator">
-                    <span class="live-pulse-dot" aria-hidden="true"></span>
-                    <span class="live-status-text">
-                      {$copilotLiveStatus || $t('copilot.live.thinking')}
+                    <span class="cipher-emblem" aria-hidden="true">
+                      <Icon name="sparkles" size={12} />
+                    </span>
+                    <span class="live-round-badge mono tabular-nums" class:unlimited={$copilotLiveMaxSteps === AI_COPILOT_MAX_STEPS_UNLIMITED}>
+                      {liveRoundLabel}
+                    </span>
+                    <span class="live-elapsed mono tabular-nums">
+                      <Icon name="clock" size={10} />
+                      <span>{elapsedSeconds.toFixed(1)}s</span>
                     </span>
                   </div>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon="square"
-                    loading={stopping}
-                    on:click={handleStop}
-                  >
-                    {stopping ? $t('copilot.live.stopping') : $t('copilot.live.stop')}
-                  </Button>
+
+                  <div class="live-head-controls">
+                    <button
+                      type="button"
+                      class="live-mode-btn"
+                      title={liveCompactView ? $t('copilot.live.viewDetailed') : $t('copilot.live.viewCompact')}
+                      on:click={() => (liveCompactView = !liveCompactView)}
+                    >
+                      <Icon name={liveCompactView ? 'chevron-down' : 'chevron-up'} size={11} />
+                      <span>{liveCompactView ? $t('copilot.live.viewDetailed') : $t('copilot.live.viewCompact')}</span>
+                    </button>
+                    <Button
+                      variant="subtle"
+                      size="xs"
+                      icon="square"
+                      loading={stopping}
+                      on:click={handleStop}
+                    >
+                      {stopping ? $t('copilot.live.stopping') : $t('copilot.live.stop')}
+                    </Button>
+                  </div>
                 </div>
 
-                {#if $copilotLiveToolSteps.length > 0}
-                  <div class="live-tools-row">
-                    {#each $copilotLiveToolSteps as lStep, lsIdx (`live_tool_${lsIdx}_${lStep.tool}`)}
-                      <span class="live-tool-pill st-{lStep.status}">
-                        {#if lStep.status === 'running'}
-                          <span class="mini-spinner" aria-hidden="true"></span>
+                <!-- Warm Companion Context-Aware Status Whisper -->
+                <div class="live-whisper-row">
+                  <span class="live-pulse-dot" aria-hidden="true"></span>
+                  <span class="live-status-text">
+                    {maskPathsInText(liveWhisper, $privacyConfig)}
+                  </span>
+                </div>
+
+                {#if !liveCompactView}
+                  <!-- Live Step-by-Step Interactive Reasoning Timeline -->
+                  {#if $copilotLiveTimeline.length > 0}
+                    <div class="live-timeline">
+                      {#each $copilotLiveTimeline as entry (entry.id)}
+                        {#if entry.kind === 'nudge'}
+                          <div class="live-nudge-pill" class:acked={entry.acknowledged}>
+                            <span class="nudge-badge">
+                              <Icon name="send" size={10} />
+                              <span>{$t('copilot.live.nudgeBadge')}</span>
+                            </span>
+                            <span class="nudge-text">{maskPathsInText(entry.note, $privacyConfig)}</span>
+                            {#if entry.acknowledged}
+                              <span class="nudge-ack-icon" title={entry.ackMessage || ''}>
+                                <Icon name="check" size={10} />
+                              </span>
+                            {/if}
+                          </div>
                         {:else}
-                          <Icon name={toolStatusIcon(lStep.status)} size={11} />
+                          {@const stepExpanded = Boolean(expandedLiveSteps[entry.id])}
+                          <div class="live-step-item st-{entry.status}">
+                            <div class="live-step-head">
+                              <span class="round-pill mono tabular-nums">
+                                {$t('copilot.message.roundTag', { round: entry.round || 1 })}
+                              </span>
+                              <div class="live-step-content">
+                                {#if entry.thought}
+                                  <div class="live-step-thought">
+                                    {maskPathsInText(entry.thought, $privacyConfig)}
+                                  </div>
+                                {/if}
+                                {#if entry.tool}
+                                  <div class="live-step-tool-bar">
+                                    <button
+                                      type="button"
+                                      class="live-tool-btn st-{entry.status}"
+                                      aria-expanded={stepExpanded}
+                                      on:click={() => toggleLiveStep(entry.id)}
+                                    >
+                                      {#if entry.status === 'running'}
+                                        <span class="mini-spinner" aria-hidden="true"></span>
+                                      {:else}
+                                        <Icon name={toolStatusIcon(entry.status)} size={10} />
+                                      {/if}
+                                      <span class="mono live-tool-name">{entry.tool}</span>
+                                      {#if entry.argsSummary}
+                                        <span class="live-tool-args mono truncate">
+                                          {maskPathsInText(entry.argsSummary, $privacyConfig)}
+                                        </span>
+                                      {/if}
+                                      {#if entry.durationMs > 0}
+                                        <span class="tool-dur mono tabular-nums">{formatDuration(entry.durationMs)}</span>
+                                      {/if}
+                                      {#if entry.output || entry.summary}
+                                        <Icon name={stepExpanded ? 'chevron-down' : 'chevron-right'} size={10} />
+                                      {/if}
+                                    </button>
+
+                                    {#if entry.status === 'done'}
+                                      <button
+                                        type="button"
+                                        class="focus-step-btn"
+                                        disabled={nudging}
+                                        title={$t('copilot.live.nudgeFocusStep')}
+                                        on:click={() =>
+                                          sendNudgeNote(
+                                            translate('copilot.live.nudgeFocusPrompt', {
+                                              tool: entry.tool,
+                                              hint: entry.argsSummary || entry.summary || entry.tool,
+                                            })
+                                          )}
+                                      >
+                                        <Icon name="pin" size={10} />
+                                        <span>{$t('copilot.live.nudgeFocusStep')}</span>
+                                      </button>
+                                    {/if}
+                                  </div>
+
+                                  {#if stepExpanded && (entry.summary || entry.output)}
+                                    <div class="live-step-detail">
+                                      {#if entry.summary}
+                                        <div class="live-step-summary">
+                                          {maskPathsInText(entry.summary, $privacyConfig)}
+                                        </div>
+                                      {/if}
+                                      {#if entry.output}
+                                        <pre class="live-step-output mono">{maskPathsInText(entry.output, $privacyConfig)}</pre>
+                                      {/if}
+                                    </div>
+                                  {/if}
+                                {/if}
+                              </div>
+                            </div>
+                          </div>
                         {/if}
-                        <span class="mono">{lStep.tool}</span>
-                        {#if lStep.duration_ms > 0}
-                          <span class="tool-dur mono tabular-nums">{formatDuration(lStep.duration_ms)}</span>
-                        {/if}
-                      </span>
-                    {/each}
-                  </div>
+                      {/each}
+                    </div>
+                  {:else if $copilotLiveToolSteps.length > 0}
+                    <div class="live-tools-row">
+                      {#each $copilotLiveToolSteps as lStep, lsIdx (`live_tool_${lsIdx}_${lStep.tool}`)}
+                        <span class="live-tool-pill st-{lStep.status}">
+                          {#if lStep.status === 'running'}
+                            <span class="mini-spinner" aria-hidden="true"></span>
+                          {:else}
+                            <Icon name={toolStatusIcon(lStep.status)} size={11} />
+                          {/if}
+                          <span class="mono">{lStep.tool}</span>
+                          {#if lStep.duration_ms > 0}
+                            <span class="tool-dur mono tabular-nums">{formatDuration(lStep.duration_ms)}</span>
+                          {/if}
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+
+                  <!-- Live Streaming Model Reasoning Box -->
+                  {#if $copilotShowThinking && $copilotLiveThinking}
+                    <div class="live-stream-box">
+                      <div class="live-stream-head">
+                        <span class="live-stream-title">
+                          <Icon name="sparkles" size={11} />
+                          <span>{$t('copilot.live.streamTitle')}</span>
+                          <span class="live-stream-count mono tabular-nums">{$copilotLiveThinking.length}</span>
+                        </span>
+                        <button
+                          type="button"
+                          class="live-stream-toggle"
+                          on:click={() => (liveStreamCollapsed = !liveStreamCollapsed)}
+                        >
+                          {liveStreamCollapsed ? $t('copilot.live.streamExpand') : $t('copilot.live.streamCollapse')}
+                        </button>
+                      </div>
+                      {#if !liveStreamCollapsed}
+                        <pre class="live-stream-body mono" bind:this={liveThinkEl}>{maskPathsInText($copilotLiveThinking, $privacyConfig)}</pre>
+                      {/if}
+                    </div>
+                  {/if}
                 {/if}
+
+                <!-- 1-Click Interactive Quick-Nudge Chips -->
+                <div class="quick-nudge-row">
+                  <button
+                    type="button"
+                    class="quick-nudge-chip wrapup"
+                    disabled={nudging}
+                    on:click={() => sendNudgeNote($t('copilot.live.quickWrapUpPrompt'))}
+                  >
+                    {$t('copilot.live.quickWrapUp')}
+                  </button>
+                  <button
+                    type="button"
+                    class="quick-nudge-chip"
+                    disabled={nudging}
+                    on:click={() => sendNudgeNote(contextFocusChip.prompt)}
+                  >
+                    {contextFocusChip.label}
+                  </button>
+                  <button
+                    type="button"
+                    class="quick-nudge-chip"
+                    disabled={nudging}
+                    on:click={() => sendNudgeNote($t('copilot.live.quickDigDeeperPrompt'))}
+                  >
+                    {$t('copilot.live.quickDigDeeper')}
+                  </button>
+                </div>
               </div>
             </article>
           {/if}
@@ -770,7 +1239,82 @@
 
   <!-- Docked Bottom Composer -->
   <footer class="composer-dock">
-    {#if showQuickPromptsTray && hasMessages}
+    {#if showLoopPopover}
+      <div class="loop-popover">
+        <div class="loop-popover-head">
+          <span class="loop-popover-title">
+            <Icon name="repeat" size={11} />
+            <span>{$t('copilot.loop.title')}</span>
+          </span>
+          <button
+            type="button"
+            class="icon-ghost-btn"
+            aria-label="Close"
+            on:click={() => (showLoopPopover = false)}
+          >
+            <Icon name="x" size={11} />
+          </button>
+        </div>
+
+        <div class="loop-presets-row">
+          {#each AI_COPILOT_MAX_STEPS_PRESETS as preset (preset)}
+            <button
+              type="button"
+              class="loop-preset-btn mono tabular-nums"
+              class:active={$copilotMaxSteps === preset}
+              class:unlimited={preset === AI_COPILOT_MAX_STEPS_UNLIMITED}
+              on:click={() => handleSelectLoopPreset(preset)}
+            >
+              {preset === AI_COPILOT_MAX_STEPS_UNLIMITED
+                ? $t('copilot.loop.unlimited')
+                : $t('copilot.loop.roundsUnit', { count: preset })}
+            </button>
+          {/each}
+        </div>
+
+        <div class="loop-popover-foot">
+          <div class="loop-custom-group">
+            <input
+              type="number"
+              min="1"
+              max="200"
+              class="loop-custom-input mono tabular-nums"
+              class:active-custom={isCustomLoopBudget}
+              bind:value={customStepsDraft}
+              placeholder={isCustomLoopBudget
+                ? String($copilotMaxSteps)
+                : $t('copilot.loop.customPlaceholder')}
+              on:keydown={(e) => {
+                if (e.key === 'Enter') handleApplyCustomLoopSteps()
+              }}
+            />
+            <button
+              type="button"
+              class="loop-apply-btn"
+              disabled={!String(customStepsDraft).trim()}
+              on:click={handleApplyCustomLoopSteps}
+            >
+              {$t('copilot.loop.apply')}
+            </button>
+          </div>
+
+          <label class="loop-think-toggle">
+            <input
+              type="checkbox"
+              checked={$copilotShowThinking}
+              on:change={(e) => setCopilotShowThinking(e.currentTarget.checked)}
+            />
+            <span>{$t('copilot.loop.showThinkingToggle')}</span>
+          </label>
+        </div>
+
+        {#if isUnlimitedBudget}
+          <div class="loop-unlimited-hint">{$t('copilot.loop.unlimitedHint')}</div>
+        {/if}
+      </div>
+    {/if}
+
+    {#if showQuickPromptsTray && hasMessages && !$copilotRunning}
       <div class="quick-tray">
         {#each quickPrompts as prompt (prompt.id)}
           {@const promptText = $t(prompt.labelKey)}
@@ -787,8 +1331,25 @@
       </div>
     {/if}
 
-    {#if $copilotSelectedFlowId || hasMessages}
-      <div class="composer-meta-row">
+    <div class="composer-meta-row">
+      <div class="composer-meta-left">
+        <button
+          type="button"
+          class="loop-budget-pill mono tabular-nums"
+          class:unlimited={isUnlimitedBudget}
+          class:open={showLoopPopover}
+          aria-expanded={showLoopPopover}
+          title={$t('copilot.loop.title')}
+          on:click={() => (showLoopPopover = !showLoopPopover)}
+        >
+          <Icon name="repeat" size={10} />
+          <span>
+            {isUnlimitedBudget
+              ? $t('copilot.loop.pillUnlimited')
+              : $t('copilot.loop.pillFinite', { count: $copilotMaxSteps })}
+          </span>
+        </button>
+
         {#if $copilotSelectedFlowId}
           <span class="selected-flow-pill mono">
             <Icon name="activity" size={10} />
@@ -804,30 +1365,29 @@
             </button>
           </span>
         {/if}
-
-        {#if hasMessages}
-          <button
-            type="button"
-            class="prompts-toggle-btn"
-            class:active={showQuickPromptsTray}
-            aria-expanded={showQuickPromptsTray}
-            on:click={() => (showQuickPromptsTray = !showQuickPromptsTray)}
-          >
-            <Icon name="sparkles" size={11} />
-            <span>{$t('copilot.prompts.toggle')}</span>
-          </button>
-        {/if}
       </div>
-    {/if}
 
-    <div class="composer-shell">
+      {#if hasMessages && !$copilotRunning}
+        <button
+          type="button"
+          class="prompts-toggle-btn"
+          class:active={showQuickPromptsTray}
+          aria-expanded={showQuickPromptsTray}
+          on:click={() => (showQuickPromptsTray = !showQuickPromptsTray)}
+        >
+          <Icon name="sparkles" size={11} />
+          <span>{$t('copilot.prompts.toggle')}</span>
+        </button>
+      {/if}
+    </div>
+
+    <div class="composer-shell" class:nudging-shell={$copilotRunning}>
       <textarea
         bind:this={textareaEl}
         bind:value={inputText}
         rows="1"
         class="composer-input"
         placeholder={composerPlaceholder}
-        disabled={$copilotRunning}
         on:input={resizeComposer}
         on:keydown={handleComposerKeydown}
       ></textarea>
@@ -835,14 +1395,24 @@
       <div class="composer-send">
         {#if $copilotRunning}
           <Button
+            variant="primary"
+            size="sm"
+            icon="send"
+            disabled={!inputText.trim() || nudging}
+            loading={nudging}
+            on:click={() => submitPrompt()}
+          >
+            {$t('copilot.live.nudgeSend')}
+          </Button>
+          <Button
             variant="danger"
             size="sm"
+            iconOnly
             icon="square"
             loading={stopping}
+            title={$t('copilot.live.stop')}
             on:click={handleStop}
-          >
-            {$t('copilot.live.stop')}
-          </Button>
+          />
         {:else}
           <Button
             variant="primary"
@@ -857,7 +1427,9 @@
       </div>
     </div>
 
-    <div class="composer-hint">{$t('copilot.composer.hint')}</div>
+    <div class="composer-hint">
+      {$copilotRunning ? $t('copilot.live.nudgeHint') : $t('copilot.composer.hint')}
+    </div>
   </footer>
 </section>
 
@@ -1294,6 +1866,135 @@
     line-height: var(--leading-relaxed);
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  /* Structured Reasoning Trace on Completed Messages */
+  .reasoning-trace-box {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 10px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+  }
+
+  .reasoning-trace-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .round-pill {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    margin-top: 1px;
+  }
+
+  .reasoning-trace-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .reasoning-thought-line {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    line-height: var(--leading-normal);
+    word-break: break-word;
+  }
+
+  .reasoning-tool-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .reasoning-tool-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 19px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+  }
+
+  .reasoning-tool-badge.st-done {
+    color: var(--status-success);
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+  }
+
+  .reasoning-tool-badge.st-error {
+    color: var(--status-danger);
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+  }
+
+  .reasoning-args {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    max-width: 280px;
+  }
+
+  .reasoning-result-line {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    line-height: var(--leading-normal);
+    word-break: break-word;
+  }
+
+  .raw-think-toggle {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 5px;
+    border: none;
+    background: transparent;
+    color: var(--text-faint);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+    border-radius: var(--radius-xs);
+  }
+
+  .raw-think-toggle:hover {
+    color: var(--text-secondary);
+    background: var(--bg-hover);
+  }
+
+  .raw-think-body {
+    padding: 6px 8px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-xs);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    line-height: var(--leading-normal);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 140px;
+    overflow-y: auto;
   }
 
   /* Live Tool Query Chips */
@@ -1739,15 +2440,33 @@
     cursor: not-allowed;
   }
 
-  /* Live Thinking Card */
+  .continue-deeper-chip {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .continue-deeper-chip:hover:not(:disabled) {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--text-primary);
+  }
+
+  /* Warm Interactive Cipher Live Thinking Card */
   .live-card {
     background: var(--bg-surface);
-    border: 1px solid var(--border-default);
+    border: 1px solid var(--accent-border);
     border-radius: var(--radius-lg);
-    padding: 10px 12px;
+    padding: 11px 12px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 9px;
+    box-shadow: var(--shadow-sm);
+  }
+
+  .live-card.compact-live {
+    gap: 6px;
+    padding: 9px 11px;
   }
 
   .live-top {
@@ -1755,18 +2474,95 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    flex-wrap: wrap;
   }
 
   .live-indicator {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .cipher-emblem {
+    width: 22px;
+    height: 22px;
+    border-radius: var(--radius-full);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    animation: cap-pulse 1.9s ease-in-out infinite;
+  }
+
+  .live-round-badge {
+    display: inline-flex;
+    align-items: center;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--radius-full);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-primary);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+  }
+
+  .live-round-badge.unlimited {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .live-elapsed {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+  }
+
+  .live-head-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .live-mode-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .live-mode-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .live-whisper-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
     min-width: 0;
   }
 
   .live-pulse-dot {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: var(--accent);
     flex-shrink: 0;
@@ -1776,7 +2572,296 @@
   .live-status-text {
     font-size: var(--text-sm);
     color: var(--text-secondary);
-    line-height: var(--leading-tight);
+    line-height: var(--leading-normal);
+    word-break: break-word;
+  }
+
+  /* Live Step-by-Step Interactive Timeline */
+  .live-timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 9px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    max-height: 260px;
+    overflow-y: auto;
+  }
+
+  .live-step-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .live-step-head {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .live-step-content {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .live-step-thought {
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+    line-height: var(--leading-normal);
+    word-break: break-word;
+  }
+
+  .live-step-tool-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .live-tool-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    min-width: 0;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .live-tool-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .live-tool-btn.st-done {
+    color: var(--status-success);
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+  }
+
+  .live-tool-btn.st-error {
+    color: var(--status-danger);
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+  }
+
+  .live-tool-name {
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .live-tool-args {
+    color: var(--text-muted);
+    max-width: 210px;
+  }
+
+  .focus-step-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--radius-full);
+    background: transparent;
+    border: 1px dashed var(--border-default);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .focus-step-btn:hover:not(:disabled) {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .focus-step-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .live-step-detail {
+    padding: 6px 8px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-xs);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .live-step-summary {
+    font-size: var(--text-2xs);
+    color: var(--text-secondary);
+  }
+
+  .live-step-output {
+    font-size: var(--text-2xs);
+    line-height: var(--leading-normal);
+    color: var(--text-muted);
+    max-height: 120px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .live-nudge-pill {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+  }
+
+  .live-nudge-pill.acked {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+  }
+
+  .nudge-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .nudge-text {
+    flex: 1;
+    min-width: 0;
+    word-break: break-word;
+  }
+
+  .nudge-ack-icon {
+    color: var(--status-success);
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  /* Live Streaming Model Reasoning Box */
+  .live-stream-box {
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+
+  .live-stream-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px;
+    background: var(--bg-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .live-stream-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .live-stream-count {
+    font-weight: 400;
+    color: var(--text-faint);
+  }
+
+  .live-stream-toggle {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+    padding: 1px 4px;
+    border-radius: var(--radius-xs);
+  }
+
+  .live-stream-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .live-stream-body {
+    padding: 7px 9px;
+    max-height: 148px;
+    overflow-y: auto;
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+    color: var(--text-muted);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* Interactive Quick-Nudge Chips inside Live Card */
+  .quick-nudge-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding-top: 2px;
+  }
+
+  .quick-nudge-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 23px;
+    padding: 0 9px;
+    border-radius: var(--radius-full);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .quick-nudge-chip:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .quick-nudge-chip.wrapup {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .quick-nudge-chip.wrapup:hover:not(:disabled) {
+    background: var(--status-warning-bg);
+    color: var(--text-primary);
+  }
+
+  .quick-nudge-chip:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
   }
 
   .live-tools-row {
@@ -1891,6 +2976,185 @@
     flex-wrap: wrap;
   }
 
+  .composer-meta-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  /* Loop Budget Pill & Inline Popover */
+  .loop-budget-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 21px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-default);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .loop-budget-pill:hover,
+  .loop-budget-pill.open {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .loop-budget-pill.unlimited {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .loop-popover {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    box-shadow: var(--shadow-md);
+  }
+
+  .loop-popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .loop-popover-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .loop-presets-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .loop-preset-btn {
+    height: 23px;
+    padding: 0 9px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .loop-preset-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+  }
+
+  .loop-preset-btn.active {
+    background: var(--bg-active);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .loop-preset-btn.unlimited.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .loop-popover-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .loop-custom-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .loop-custom-input {
+    width: 68px;
+    height: 23px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    color: var(--text-primary);
+    font-size: var(--text-2xs);
+  }
+
+  .loop-custom-input.active-custom {
+    border-color: var(--accent-border);
+  }
+
+  .loop-apply-btn {
+    height: 23px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-default);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+  }
+
+  .loop-apply-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .loop-apply-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .loop-think-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-2xs);
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .loop-unlimited-hint {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    line-height: var(--leading-normal);
+  }
+
+  .composer-shell.nudging-shell {
+    border-color: var(--accent-border);
+  }
+
+  .composer-send {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
   .selected-flow-pill {
     display: inline-flex;
     align-items: center;
@@ -1981,17 +3245,6 @@
 
   .composer-input::placeholder {
     color: var(--text-faint);
-  }
-
-  .composer-input:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-  }
-
-  .composer-send {
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
   }
 
   .composer-hint {

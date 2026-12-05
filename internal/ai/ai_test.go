@@ -1838,3 +1838,92 @@ func TestAuditSecurityAndHardeningFixes(t *testing.T) {
 		}
 	})
 }
+
+func TestCopilotSettingsDefaultsLegacyAndRoundTrip(t *testing.T) {
+	// 1. ClampCopilotMaxSteps edge cases.
+	cases := []struct {
+		in   int
+		want int
+	}{
+		{-1, CopilotMaxStepsUnlimited},
+		{-5, CopilotDefaultMaxSteps},
+		{0, CopilotDefaultMaxSteps},
+		{1, 1},
+		{16, 16},
+		{64, 64},
+		{200, 200},
+		{999, CopilotMaxFiniteSteps},
+	}
+	for _, tc := range cases {
+		if got := ClampCopilotMaxSteps(tc.in); got != tc.want {
+			t.Errorf("ClampCopilotMaxSteps(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	// 2. Fresh ConfigStore defaults.
+	dir := t.TempDir()
+	store, err := NewConfigStore(dir)
+	if err != nil {
+		t.Fatalf("NewConfigStore: %v", err)
+	}
+	pub := store.GetPublicConfig()
+	if pub.CopilotMaxSteps != CopilotDefaultMaxSteps {
+		t.Fatalf("default CopilotMaxSteps = %d, want %d", pub.CopilotMaxSteps, CopilotDefaultMaxSteps)
+	}
+	if !pub.CopilotShowThinking {
+		t.Fatalf("default CopilotShowThinking = false, want true")
+	}
+
+	// 3. Legacy ai.json without copilot_max_steps / copilot_show_thinking loads cleanly with defaults (16, true).
+	legacyDir := t.TempDir()
+	legacyJSON := `{"active_profile_id":"","profiles":[],"auto_heal_enabled":true,"max_auto_retries":4,"redact_secrets":true}`
+	if err := os.WriteFile(filepath.Join(legacyDir, "ai.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy ai.json: %v", err)
+	}
+	legacyStore, err := NewConfigStore(legacyDir)
+	if err != nil {
+		t.Fatalf("NewConfigStore legacy: %v", err)
+	}
+	legacyPub := legacyStore.GetPublicConfig()
+	if legacyPub.CopilotMaxSteps != CopilotDefaultMaxSteps {
+		t.Fatalf("legacy CopilotMaxSteps = %d, want %d", legacyPub.CopilotMaxSteps, CopilotDefaultMaxSteps)
+	}
+	if !legacyPub.CopilotShowThinking {
+		t.Fatalf("legacy CopilotShowThinking = false, want true")
+	}
+
+	// 4. Explicit updates: unlimited (-1), explicit false for CopilotShowThinking, reload roundtrip, and Clone.
+	if err := store.UpdateSettings(AISettingsUpdate{
+		CopilotMaxSteps:     intPtr(CopilotMaxStepsUnlimited),
+		CopilotShowThinking: boolPtr(false),
+	}); err != nil {
+		t.Fatalf("UpdateSettings unlimited/false: %v", err)
+	}
+	reloaded, err := NewConfigStore(dir)
+	if err != nil {
+		t.Fatalf("reload ConfigStore: %v", err)
+	}
+	rPub := reloaded.GetPublicConfig()
+	if rPub.CopilotMaxSteps != CopilotMaxStepsUnlimited {
+		t.Fatalf("reloaded CopilotMaxSteps = %d, want -1", rPub.CopilotMaxSteps)
+	}
+	if rPub.CopilotShowThinking {
+		t.Fatalf("reloaded CopilotShowThinking = true, want explicitly saved false")
+	}
+	cloned := reloaded.GetConfig().Clone()
+	if cloned.CopilotMaxSteps != CopilotMaxStepsUnlimited || cloned.CopilotShowThinking {
+		t.Fatalf("Clone mismatch: %+v", cloned)
+	}
+
+	// 5. Clamping > 200 on UpdateSettings and restoring true.
+	if err := reloaded.UpdateSettings(AISettingsUpdate{
+		CopilotMaxSteps:     intPtr(500),
+		CopilotShowThinking: boolPtr(true),
+	}); err != nil {
+		t.Fatalf("UpdateSettings clamp: %v", err)
+	}
+	rPub2 := reloaded.GetPublicConfig()
+	if rPub2.CopilotMaxSteps != CopilotMaxFiniteSteps || !rPub2.CopilotShowThinking {
+		t.Fatalf("post-clamp config mismatch: %+v", rPub2)
+	}
+}

@@ -594,3 +594,167 @@ func TestCompleteResilient_SecretRedactionAndRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestCompleteResilientStream_SSEAndJSONFallback(t *testing.T) {
+	t.Run("openai_sse_reasoning_content_and_think_tags_split", func(t *testing.T) {
+		var sawStreamTrue atomic.Bool
+		baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if st, ok := body["stream"].(bool); ok && st {
+				sawStreamTrue.Store(true)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			chunks := []string{
+				`data: {"choices":[{"delta":{"reasoning_content":"Inspecting "}}]}`,
+				`data: {"choices":[{"delta":{"reasoning":"audio flows. "}}]}`,
+				`data: {"choices":[{"delta":{"content":"<thi"}}]}`,
+				`data: {"choices":[{"delta":{"content":"nk>Check m3u8</th"}}]}`,
+				`data: {"choices":[{"delta":{"content":"ink>{\"action\":\"reply\",\"reply\":\"done\"}"}}],"usage":{"prompt_tokens":44,"completion_tokens":19}}`,
+				`data: [DONE]`,
+			}
+			for _, line := range chunks {
+				_, _ = fmt.Fprintln(w, line)
+				_, _ = fmt.Fprintln(w)
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+		}))
+
+		client := NewClient()
+		attach(client)
+
+		var gotThink, gotContent strings.Builder
+		var deltaCalls int
+		resp, err := client.CompleteResilientStream(context.Background(), ProviderConfig{
+			Provider: ProviderOpenAICompat,
+			BaseURL:  baseURL + "/v1",
+			APIKey:   "sk-stream-test-key",
+			Model:    "deepseek-reasoner",
+		}, "sys", "usr", RetryPolicy{NoRetry: true}, func(th, ct string) {
+			deltaCalls++
+			gotThink.WriteString(th)
+			gotContent.WriteString(ct)
+		})
+		if err != nil {
+			t.Fatalf("CompleteResilientStream: %v", err)
+		}
+		if !sawStreamTrue.Load() {
+			t.Fatalf("expected request body stream=true")
+		}
+		if deltaCalls < 3 {
+			t.Fatalf("expected incremental delta callbacks, got %d", deltaCalls)
+		}
+		wantThink := "Inspecting audio flows. Check m3u8"
+		if resp.Thinking != wantThink || gotThink.String() != wantThink {
+			t.Fatalf("thinking mismatch: resp=%q streamed=%q want=%q", resp.Thinking, gotThink.String(), wantThink)
+		}
+		wantContent := `{"action":"reply","reply":"done"}`
+		if resp.Content != wantContent || gotContent.String() != wantContent {
+			t.Fatalf("content mismatch: resp=%q streamed=%q want=%q", resp.Content, gotContent.String(), wantContent)
+		}
+		if resp.PromptTokens != 44 || resp.CompletionTokens != 19 {
+			t.Fatalf("usage mismatch: prompt=%d comp=%d", resp.PromptTokens, resp.CompletionTokens)
+		}
+	})
+
+	t.Run("openai_transparent_json_fallback", func(t *testing.T) {
+		baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"plain-json-reply","reasoning_content":"json-thought"}}],"usage":{"prompt_tokens":15,"completion_tokens":7}}`))
+		}))
+
+		client := NewClient()
+		attach(client)
+
+		resp, err := client.CompleteResilientStream(context.Background(), ProviderConfig{
+			Provider: ProviderOpenAICompat,
+			BaseURL:  baseURL + "/v1",
+			Model:    "gpt-4.1",
+		}, "sys", "usr", RetryPolicy{NoRetry: true}, func(string, string) {})
+		if err != nil {
+			t.Fatalf("CompleteResilientStream JSON fallback: %v", err)
+		}
+		if resp.Content != "plain-json-reply" || resp.Thinking != "json-thought" {
+			t.Fatalf("unexpected fallback response: %+v", resp)
+		}
+	})
+
+	t.Run("anthropic_sse_thinking_and_text", func(t *testing.T) {
+		baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			lines := []string{
+				`event: message_start`,
+				`data: {"type":"message_start","message":{"usage":{"input_tokens":31}}}`,
+				`event: content_block_delta`,
+				`data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Step A -> "}}`,
+				`data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"Step B"}}`,
+				`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"final-anthropic"}}`,
+				`data: {"type":"message_delta","usage":{"output_tokens":11}}`,
+				`data: {"type":"message_stop"}`,
+			}
+			for _, ln := range lines {
+				_, _ = fmt.Fprintln(w, ln)
+			}
+		}))
+
+		client := NewClient()
+		attach(client)
+
+		var streamedThink strings.Builder
+		resp, err := client.CompleteResilientStream(context.Background(), ProviderConfig{
+			Provider: ProviderAnthropic,
+			BaseURL:  baseURL,
+			APIKey:   "sk-ant-test",
+			Model:    "claude-sonnet-4-20250514",
+		}, "sys", "usr", RetryPolicy{NoRetry: true}, func(th, _ string) {
+			streamedThink.WriteString(th)
+		})
+		if err != nil {
+			t.Fatalf("Anthropic SSE failed: %v", err)
+		}
+		if resp.Thinking != "Step A -> Step B" || streamedThink.String() != "Step A -> Step B" {
+			t.Fatalf("anthropic thinking = %q / %q", resp.Thinking, streamedThink.String())
+		}
+		if resp.Content != "final-anthropic" || resp.PromptTokens != 31 || resp.CompletionTokens != 11 {
+			t.Fatalf("anthropic resp = %+v", resp)
+		}
+	})
+
+	t.Run("ollama_ndjson_thinking_and_content", func(t *testing.T) {
+		baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			lines := []string{
+				`{"message":{"thinking":"local "},"done":false}`,
+				`{"message":{"thinking":"reason"},"done":false}`,
+				`{"message":{"content":"ollama-ok"},"done":true,"prompt_eval_count":21,"eval_count":9}`,
+			}
+			for _, ln := range lines {
+				_, _ = fmt.Fprintln(w, ln)
+			}
+		}))
+
+		client := NewClient()
+		attach(client)
+
+		var streamedThink strings.Builder
+		resp, err := client.CompleteResilientStream(context.Background(), ProviderConfig{
+			Provider: ProviderOllama,
+			BaseURL:  baseURL,
+			Model:    "deepseek-r1:14b",
+		}, "sys", "usr", RetryPolicy{NoRetry: true}, func(th, _ string) {
+			streamedThink.WriteString(th)
+		})
+		if err != nil {
+			t.Fatalf("Ollama NDJSON failed: %v", err)
+		}
+		if resp.Thinking != "local reason" || streamedThink.String() != "local reason" {
+			t.Fatalf("ollama thinking = %q / %q", resp.Thinking, streamedThink.String())
+		}
+		if resp.Content != "ollama-ok" || resp.PromptTokens != 21 || resp.CompletionTokens != 9 {
+			t.Fatalf("ollama resp = %+v", resp)
+		}
+	})
+}

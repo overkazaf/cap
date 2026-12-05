@@ -46,8 +46,8 @@ registerMessages('ai', {
       failed: 'Failed',
     },
     settings: {
-      title: 'AI Assistant & Auto-Heal',
-      subtitle: 'Configure cloud or local LLM providers, API key privacy, and bounded self-healing guardrails.',
+      title: 'Cipher AI & Auto-Heal',
+      subtitle: 'Configure cloud or local LLM providers, Cipher continuous loop & live thinking, API key privacy, and self-healing guardrails.',
       activeBadge: 'Active · {model}',
       notConfiguredBadge: 'Not Configured',
       presets: {
@@ -127,6 +127,14 @@ registerMessages('ai', {
         redactTitle: 'Redact Secrets Before Remote Calls',
         redactDesc: 'Automatically redact API keys, Cookies, Bearer tokens, PEM keys & proxy passwords before calling remote LLMs.',
         redactWarning: 'Disabling secret redaction may send raw tokens or credentials found in logs to your configured AI provider.',
+        copilotMaxStepsTitle: 'Cipher Max Loop Rounds',
+        copilotMaxStepsDesc: 'Maximum tool-calling rounds per Cipher turn (1–200, default 16), or ∞ Unlimited continuous execution with automatic loop-guard & context compaction.',
+        copilotStepsUnit: '{n} rounds',
+        copilotStepsUnlimited: '∞ Unlimited',
+        copilotStepsCustomPlaceholder: '1–200',
+        copilotStepsApply: 'Apply',
+        copilotShowThinkingTitle: 'Show Live Reasoning & Thinking Process',
+        copilotShowThinkingDesc: 'Stream Cipher’s live model reasoning and expand structured per-round thought timelines by default.',
       },
       usage: {
         title: 'Token Usage & History',
@@ -155,6 +163,7 @@ registerMessages('ai', {
         colLatency: 'Latency',
         kinds: {
           agent: 'Agent',
+          copilot: 'Cipher',
           harness: 'Harness',
           writeup: 'Writeup',
           diagnose: 'Diagnose',
@@ -369,8 +378,8 @@ registerMessages('ai', {
       failed: '执行失败',
     },
     settings: {
-      title: 'AI 助手与自愈配置',
-      subtitle: '配置云端或本地大语言模型、API 密钥隐私保护以及有界自动修复护栏。',
+      title: 'Cipher AI 与自愈配置',
+      subtitle: '配置云端或本地大语言模型、Cipher 持续循环与实时思考流、API 密钥隐私保护以及自动修复护栏。',
       activeBadge: '当前生效 · {model}',
       notConfiguredBadge: '未配置',
       presets: {
@@ -450,6 +459,14 @@ registerMessages('ai', {
         redactTitle: '调用远端模型前自动脱敏敏感信息',
         redactDesc: '在请求远端大模型前自动脱敏 API 密钥、Cookie、Bearer Token、PEM 私钥与代理密码。',
         redactWarning: '关闭隐私脱敏可能导致日志中的原始凭证或令牌被发送至远端模型服务商。',
+        copilotMaxStepsTitle: 'Cipher 单轮最大循环步数',
+        copilotMaxStepsDesc: '控制 Cipher 每次提问允许连续调用工具的轮数（1–200，默认 16），或设为 ∞ 无限持续推进（内置防死循环保护与上下文滚动压缩）。',
+        copilotStepsUnit: '{n} 轮',
+        copilotStepsUnlimited: '∞ 无限',
+        copilotStepsCustomPlaceholder: '1–200',
+        copilotStepsApply: '应用',
+        copilotShowThinkingTitle: '展示实时思考流与推理过程',
+        copilotShowThinkingDesc: '默认实时展示 Cipher 的流式模型思考过程，并在回复卡片中默认展开分轮推理时间线。',
       },
       usage: {
         title: 'Token 消耗统计与记录',
@@ -478,6 +495,7 @@ registerMessages('ai', {
         colLatency: '耗时',
         kinds: {
           agent: 'Agent',
+          copilot: 'Cipher',
           harness: '多模型 Harness',
           writeup: '报告生成',
           diagnose: '诊断',

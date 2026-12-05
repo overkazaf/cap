@@ -156,7 +156,8 @@ func (a *App) GetAICopilotSession(caseID string) (*ai.CopilotSession, error) {
 
 // SendAICopilotMessage sends one conversational message to the module-aware CAP
 // Copilot, hydrating live workspace/flow/swarm/Frida/gateway context, executing
-// up to 4 read-only inspection tools, and streaming live EventAICopilot updates.
+// read-only inspection tools up to the configured max_steps budget (or unlimited),
+// and streaming live EventAICopilot reasoning & tool updates.
 func (a *App) SendAICopilotMessage(req ai.CopilotChatRequest) (*ai.CopilotMessage, error) {
 	runner, err := a.ensureCopilotRunner()
 	if err != nil {
@@ -210,6 +211,16 @@ func (a *App) CancelAICopilot(caseID string) (bool, error) {
 		return false, err
 	}
 	return runner.Cancel(a.resolveCopilotCaseID(caseID)), nil
+}
+
+// NudgeAICopilot queues a live mid-run steering note for an active Copilot turn
+// on caseID, reporting whether an active run accepted the note.
+func (a *App) NudgeAICopilot(caseID, note string) bool {
+	runner, err := a.ensureCopilotRunner()
+	if err != nil {
+		return false
+	}
+	return runner.Nudge(a.resolveCopilotCaseID(caseID), note)
 }
 
 // ClearAICopilotSession cancels any active Copilot turn and deletes the persisted session for caseID.

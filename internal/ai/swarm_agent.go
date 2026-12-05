@@ -136,6 +136,10 @@ type SwarmBlackboardEntry struct {
 	Title             string                    `json:"title"`
 	Value             string                    `json:"value"`
 	Evidence          string                    `json:"evidence,omitempty"`
+	Detail            string                    `json:"detail,omitempty"`
+	Source            string                    `json:"source,omitempty"`        // e.g. "operator_frida" | "operator_blackboard"
+	ArtifactPath      string                    `json:"artifact_path,omitempty"` // relative workspace path(s)
+	Verified          bool                      `json:"verified,omitempty"`
 	Timestamp         string                    `json:"timestamp"`
 	Revision          int                       `json:"revision,omitempty"`
 	UpdatedAt         string                    `json:"updated_at,omitempty"`
@@ -943,7 +947,10 @@ func (r *SwarmRunner) RunSwarm(
 	defer r.unregisterActiveRun(caseID, active, cancel)
 
 	// Load existing session when resuming or sending a follow-up.
+	// Also preserve pre-pinned operator Blackboard entries from an idle shell session
+	// created prior to launching the first Swarm run.
 	var existing *SwarmSession
+	var preSeededBlackboard []SwarmBlackboardEntry
 	if req.Resume || followUp != "" {
 		r.fileMu.Lock()
 		loaded, exists, loadErr := readSwarmSessionFile(path)
@@ -955,6 +962,18 @@ func (r *SwarmRunner) RunSwarm(
 			markSwarmSessionCached(loaded)
 			normalizeDetachedSwarmStatus(loaded)
 			existing = loaded
+		}
+	} else {
+		r.fileMu.Lock()
+		loaded, exists, loadErr := readSwarmSessionFile(path)
+		r.fileMu.Unlock()
+		if loadErr == nil && exists && loaded != nil &&
+			strings.EqualFold(strings.TrimSpace(loaded.Status), SwarmStatusIdle) &&
+			len(loaded.Blackboard) > 0 {
+			preSeededBlackboard = make([]SwarmBlackboardEntry, len(loaded.Blackboard))
+			for i, entry := range loaded.Blackboard {
+				preSeededBlackboard[i] = entry.Clone()
+			}
 		}
 	}
 
@@ -1227,6 +1246,10 @@ func (r *SwarmRunner) RunSwarm(
 		if hasReporterProfile {
 			resolvedReporterProfileID = reporterProfile.ID
 		}
+		initialBB := []SwarmBlackboardEntry{}
+		if len(preSeededBlackboard) > 0 {
+			initialBB = preSeededBlackboard
+		}
 		session = &SwarmSession{
 			ID:                  generateHarnessID("swm"),
 			CaseID:              caseID,
@@ -1252,7 +1275,7 @@ func (r *SwarmRunner) RunSwarm(
 			ReporterProfileID:   resolvedReporterProfileID,
 			Status:              SwarmStatusRunning,
 			Lanes:               lanes,
-			Blackboard:          []SwarmBlackboardEntry{},
+			Blackboard:          initialBB,
 			ProgressReports:     []SwarmProgressReport{},
 			CreatedAt:           now,
 			UpdatedAt:           now,
@@ -2540,13 +2563,13 @@ func blackboardDedupKey(kind, title, value string) string {
 
 func normalizeBlackboardKind(rawKind, role, text string) string {
 	switch strings.ToLower(strings.TrimSpace(rawKind)) {
-	case "symbol", "jni", "func", "function", "rva", "offset":
+	case "symbol", "jni", "func", "function", "rva", "offset", "address", "export":
 		return "symbol"
-	case "endpoint", "api", "url", "flow", "http":
+	case "endpoint", "api", "url", "flow", "http", "traffic", "request", "response":
 		return "endpoint"
-	case "crypto", "cipher", "sign", "signature", "hash", "hmac", "aes", "algo", "algorithm":
+	case "crypto", "cipher", "sign", "signature", "signature_algo", "crypto_key", "key", "iv", "salt", "hash", "hmac", "aes", "algo", "algorithm":
 		return "crypto"
-	case "hook", "frida", "trace", "runtime":
+	case "hook", "hook_finding", "frida", "frida_script", "script_artifact", "dynamic_finding", "trace", "runtime":
 		return "hook"
 	case "parity", "verify", "verified", "match", "emulate":
 		return "parity"

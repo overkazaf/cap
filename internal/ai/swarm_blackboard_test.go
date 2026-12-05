@@ -910,3 +910,263 @@ func TestBlackboardComputeImpactedRolesAndSecretRedaction(t *testing.T) {
 		t.Fatalf("raw secret leaked into persisted session or rerun prompt!")
 	}
 }
+
+func TestAddSwarmBlackboardEntryEmptyCaseIdleShellAndDownstreamRoles(t *testing.T) {
+	capDir := t.TempDir()
+	store, err := NewConfigStore(capDir)
+	if err != nil {
+		t.Fatalf("NewConfigStore: %v", err)
+	}
+	const profileSecret = "sk-operator-profile-secret-889900"
+	addSwarmTestProfile(t, store, "p-add-sec", "Secret Profile", "http://127.0.0.1:9", "gpt-4.1", profileSecret, true)
+	runner := NewSwarmRunner(capDir, store, NewClient())
+
+	const caseID = "case-bb-add-empty"
+	var events []SwarmEvent
+	var evMu sync.Mutex
+	emit := func(ev SwarmEvent) {
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+	}
+
+	// Validation errors must fail without creating a session file.
+	if _, err := runner.AddSwarmBlackboardEntry(context.Background(), BlackboardAddRequest{
+		CaseID: caseID,
+		Phase:  "dynamic",
+		Title:  "   ",
+		Value:  "HMAC-SHA256",
+	}, emit); err == nil {
+		t.Fatal("expected error for empty title")
+	}
+	if _, err := runner.AddSwarmBlackboardEntry(context.Background(), BlackboardAddRequest{
+		CaseID: caseID,
+		Phase:  "dynamic",
+		Title:  "Sign Algo",
+		Value:  "   ",
+	}, emit); err == nil {
+		t.Fatal("expected error for empty value")
+	}
+	path, err := runner.swarmFilePath(caseID)
+	if err != nil {
+		t.Fatalf("swarmFilePath: %v", err)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatalf("expected no session file on disk after validation errors, got statErr=%v", statErr)
+	}
+
+	// Add dynamic Frida finding to a brand-new case with no prior Swarm.
+	res, err := runner.AddSwarmBlackboardEntry(context.Background(), BlackboardAddRequest{
+		CaseID:       caseID,
+		Phase:        "dynamic",
+		Kind:         "hook_finding",
+		Title:        "X-Sign Frida Hook Finding",
+		Value:        "Confirmed HMAC-SHA256(body+ts, key=s3cr3t) leak=" + profileSecret,
+		Detail:       "Attached com.demo.app via launch_attach",
+		Source:       "operator_frida",
+		ArtifactPath: "scripts/frida-sign.js, evidence/frida-sign.log",
+	}, emit)
+	if err != nil {
+		t.Fatalf("AddSwarmBlackboardEntry(dynamic): %v", err)
+	}
+	if res.Session == nil || res.Session.Status != SwarmStatusIdle || res.Session.CaseID != caseID {
+		t.Fatalf("expected clean idle SwarmSession shell, got %+v", res.Session)
+	}
+	if !res.Entry.Verified || res.Entry.Phase != 2 || res.Entry.Role != SwarmRoleDynamic || res.Entry.Kind != "hook" {
+		t.Fatalf("unexpected entry metadata: %+v", res.Entry)
+	}
+	if res.Entry.Source != "operator_frida" || res.Entry.ArtifactPath != "scripts/frida-sign.js, evidence/frida-sign.log" {
+		t.Fatalf("unexpected source/artifact_path: %+v", res.Entry)
+	}
+	if strings.Contains(res.Entry.Value, profileSecret) {
+		t.Fatalf("profile secret leaked into entry value: %q", res.Entry.Value)
+	}
+	wantDynRerun := []string{SwarmRoleAlgo, SwarmRoleDeploy}
+	if !reflect.DeepEqual(res.RecommendedRerunRoles, wantDynRerun) {
+		t.Fatalf("dynamic recommended rerun roles = %v, want %v", res.RecommendedRerunRoles, wantDynRerun)
+	}
+
+	// Verify persisted file permissions (0600 on Unix) and no leaked secret on disk.
+	if runtime.GOOS != "windows" {
+		fi, statErr := os.Stat(path)
+		if statErr != nil {
+			t.Fatalf("stat persisted file: %v", statErr)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("persisted session mode = %#o, want 0600", fi.Mode().Perm())
+		}
+	}
+	diskBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read persisted file: %v", err)
+	}
+	if strings.Contains(string(diskBytes), profileSecret) {
+		t.Fatalf("profile secret leaked onto disk")
+	}
+
+	// Verify blackboard_updated event was emitted.
+	evMu.Lock()
+	evCount := len(events)
+	var firstEv SwarmEvent
+	if evCount > 0 {
+		firstEv = events[0]
+	}
+	evMu.Unlock()
+	if evCount != 1 || firstEv.Phase != SwarmEventBlackboardUpdated || firstEv.Entry == nil || firstEv.Entry.ID != res.Entry.ID {
+		t.Fatalf("unexpected emitted events: count=%d first=%+v", evCount, firstEv)
+	}
+
+	// Verify phase -> recommended rerun roles across traffic, static, emulate, synthesis.
+	phaseExpectations := []struct {
+		phase     string
+		kind      string
+		wantPhase int
+		wantRole  string
+		wantKind  string
+		wantRerun []string
+	}{
+		{
+			phase:     "traffic",
+			kind:      "endpoint",
+			wantPhase: 1,
+			wantRole:  SwarmRoleStatic,
+			wantKind:  "endpoint",
+			wantRerun: []string{SwarmRoleStatic, SwarmRoleDynamic, SwarmRoleAlgo, SwarmRoleDeploy},
+		},
+		{
+			phase:     "static",
+			kind:      "symbol",
+			wantPhase: 1,
+			wantRole:  SwarmRoleStatic,
+			wantKind:  "symbol",
+			wantRerun: []string{SwarmRoleDynamic, SwarmRoleAlgo, SwarmRoleDeploy},
+		},
+		{
+			phase:     "emulate",
+			kind:      "signature_algo",
+			wantPhase: 3,
+			wantRole:  SwarmRoleAlgo,
+			wantKind:  "crypto",
+			wantRerun: []string{SwarmRoleAlgo, SwarmRoleDeploy},
+		},
+		{
+			phase:     "synthesis",
+			kind:      "deploy",
+			wantPhase: 4,
+			wantRole:  SwarmRoleDeploy,
+			wantKind:  "deploy",
+			wantRerun: []string{SwarmRoleDeploy},
+		},
+	}
+
+	for _, tc := range phaseExpectations {
+		addRes, addErr := runner.AddSwarmBlackboardEntry(context.Background(), BlackboardAddRequest{
+			CaseID: caseID,
+			Phase:  tc.phase,
+			Kind:   tc.kind,
+			Title:  "Entry for " + tc.phase,
+			Value:  "Verified value for " + tc.phase,
+		}, nil)
+		if addErr != nil {
+			t.Fatalf("AddSwarmBlackboardEntry(%s): %v", tc.phase, addErr)
+		}
+		if addRes.Entry.Phase != tc.wantPhase || addRes.Entry.Role != tc.wantRole || addRes.Entry.Kind != tc.wantKind {
+			t.Fatalf("phase=%s got (phase=%d role=%s kind=%s), want (%d %s %s)",
+				tc.phase, addRes.Entry.Phase, addRes.Entry.Role, addRes.Entry.Kind, tc.wantPhase, tc.wantRole, tc.wantKind)
+		}
+		if !reflect.DeepEqual(addRes.RecommendedRerunRoles, tc.wantRerun) {
+			t.Fatalf("phase=%s recommended rerun roles = %v, want %v", tc.phase, addRes.RecommendedRerunRoles, tc.wantRerun)
+		}
+	}
+
+	loaded, err := runner.GetSession(caseID)
+	if err != nil || loaded == nil {
+		t.Fatalf("GetSession: err=%v loaded=%v", err, loaded)
+	}
+	if len(loaded.Blackboard) != 5 {
+		t.Fatalf("expected 5 persisted blackboard entries, got %d", len(loaded.Blackboard))
+	}
+}
+
+func TestAddSwarmBlackboardEntryExistingSessionAndFirstLaunchCarryover(t *testing.T) {
+	var sawPrePinned atomic.Bool
+	runner, store, _, baseURL, _ := setupSwarmTestEnv(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sysPrompt, userPrompt, err := decodeOpenAIRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if strings.Contains(userPrompt, "PrePinnedFridaKeyMarker") {
+			sawPrePinned.Store(true)
+		}
+		role := detectSwarmPromptRole(sysPrompt)
+		if role != "" {
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought": "Used pre-pinned blackboard finding",
+				"plan":    "Finish",
+				"action":  "finish",
+				"summary": "Done",
+				"verdict": "confirmed",
+			}), "", 20, 15)
+			return
+		}
+		writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+			"executive_summary": "Synthesized with pre-pinned finding.",
+			"overall_verdict":   "confirmed",
+		}), "", 15, 10)
+	}))
+	addSwarmTestProfile(t, store, "p-carry", "Test Model", baseURL, "gpt-4.1", "sk-carry-123456", true)
+
+	// 1. Existing completed session: appending preserves all prior entries & lanes.
+	const existingCaseID = "case-bb-add-existing"
+	seedPersistedSwarmSession(t, runner, makeFourLaneVerifiedSession(existingCaseID))
+	addExisting, err := runner.AddSwarmBlackboardEntry(context.Background(), BlackboardAddRequest{
+		CaseID: existingCaseID,
+		Phase:  "dynamic",
+		Kind:   "crypto_key",
+		Title:  "AES Key Dump",
+		Value:  "AES-128-CBC key captured from Frida Interceptor",
+		Source: "operator_frida",
+	}, nil)
+	if err != nil {
+		t.Fatalf("AddSwarmBlackboardEntry(existing): %v", err)
+	}
+	if addExisting.Session == nil || len(addExisting.Session.Blackboard) != 3 {
+		t.Fatalf("expected 3 entries (2 prior + 1 new), got %+v", addExisting.Session)
+	}
+	if addExisting.Session.Status != SwarmStatusCompleted {
+		t.Fatalf("expected existing session status preserved as completed, got %q", addExisting.Session.Status)
+	}
+
+	// 2. Empty case -> pre-pin entry before Swarm -> first fresh RunSwarm preserves & injects it!
+	const carryoverCaseID = "case-bb-carryover"
+	if _, err := runner.AddSwarmBlackboardEntry(context.Background(), BlackboardAddRequest{
+		CaseID: carryoverCaseID,
+		Phase:  "dynamic",
+		Kind:   "hook_finding",
+		Title:  "PrePinnedFridaKeyMarker",
+		Value:  "libsign.so!0x5540 returns hex signature",
+		Source: "operator_frida",
+	}, nil); err != nil {
+		t.Fatalf("pre-pin AddSwarmBlackboardEntry: %v", err)
+	}
+
+	reporterOff := false
+	sess, err := runner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:           carryoverCaseID,
+		Goal:             "Reconstruct signing algorithm",
+		ExecutionMode:    SwarmExecStaged,
+		Roles:            []string{SwarmRoleStatic},
+		MaxStepsPerAgent: 2,
+		ReporterEnabled:  &reporterOff,
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("RunSwarm after pre-pin: %v", err)
+	}
+	if sess == nil || len(sess.Blackboard) == 0 || sess.Blackboard[0].Title != "PrePinnedFridaKeyMarker" {
+		t.Fatalf("expected pre-pinned entry to carry over into first Swarm run, got %+v", sess)
+	}
+	if !sawPrePinned.Load() {
+		t.Fatal("expected specialist agent prompt to receive pre-pinned Blackboard entry")
+	}
+}

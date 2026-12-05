@@ -81,7 +81,35 @@ func NewManager(capDir string) (*Manager, error) {
 
 // Store returns the underlying thread-safe ConfigStore.
 func (m *Manager) Store() *ConfigStore {
+	if m == nil {
+		return nil
+	}
 	return m.store
+}
+
+// Client returns the underlying resilient HTTP AI client.
+func (m *Manager) Client() *Client {
+	if m == nil {
+		return nil
+	}
+	return m.client
+}
+
+// ResolveProfile returns the enabled provider configuration for overrideID (or
+// the active profile when overrideID is empty).
+func (m *Manager) ResolveProfile(overrideID string) (ProviderConfig, error) {
+	if m == nil || m.store == nil {
+		return ProviderConfig{}, errors.New("AI manager is not initialized")
+	}
+	return m.resolveProfile(overrideID)
+}
+
+// RecordUsage appends a usage ledger entry to the manager's persistent UsageStore.
+func (m *Manager) RecordUsage(rec UsageRecord) {
+	if m == nil {
+		return
+	}
+	m.recordUsage(rec)
 }
 
 // Usage returns the underlying persistent UsageStore.
@@ -244,6 +272,21 @@ func (m *Manager) UpdateSwarmBlackboard(
 		return nil, errors.New("swarm runner is not initialized")
 	}
 	return m.swarm.UpdateSwarmBlackboard(ctx, req, emit)
+}
+
+// AddSwarmBlackboardEntry appends a human-verified evidence entry directly onto
+// a Case's Shared Evidence Blackboard, creating a clean idle SwarmSession shell
+// if no Swarm has run yet for that case, persisting atomically, emitting
+// SwarmEventBlackboardUpdated, and returning recommended downstream rerun roles.
+func (m *Manager) AddSwarmBlackboardEntry(
+	ctx context.Context,
+	req BlackboardAddRequest,
+	emit func(SwarmEvent),
+) (*BlackboardAddResult, error) {
+	if m == nil || m.swarm == nil {
+		return nil, errors.New("swarm runner is not initialized")
+	}
+	return m.swarm.AddSwarmBlackboardEntry(ctx, req, emit)
 }
 
 // ArchiveAndVerifyCase runs the 4D Anti-Narrative-Fixation audit (with optional

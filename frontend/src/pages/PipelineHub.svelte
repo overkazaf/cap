@@ -20,8 +20,10 @@
     selectRECase,
   } from '../lib/notebookState.js'
   import { isAIConfigured } from '../lib/aiState.js'
-  import { promptGoalAfterAPKImport } from '../lib/aiAgentState.js'
+  import { promptGoalAfterAPKImport, openAISwarmDrawer } from '../lib/aiAgentState.js'
   import { reHarnessRunning } from '../lib/reHarnessState.js'
+  import { navigate } from '../lib/navigation.js'
+  import { workspacesList, refreshWorkspaces } from '../lib/workspaceState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatDuration, formatTime } from '../lib/format.js'
   import { registerCommands } from '../lib/commandPalette.js'
@@ -30,6 +32,7 @@
   import Badge from '../components/Badge.svelte'
   import Button from '../components/Button.svelte'
   import REHarnessPanel from '../components/REHarnessPanel.svelte'
+  import WorkspaceHubPanel from '../components/WorkspaceHubPanel.svelte'
   import Notebook from './Notebook.svelte'
 
   const api = () => window?.go?.wailsgui?.App
@@ -537,6 +540,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
       const cid = activeCase?.id || ''
       await Promise.all([
         refreshPipelineSnapshot(cid),
+        refreshWorkspaces().catch(() => {}),
         loadHealth(),
         loadFlowsAndSigners(),
       ])
@@ -1149,6 +1153,21 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         <span>{$t('pipeline.tabs.overview')}</span>
         {#if $pipelineIntakeRunning}
           <span class="tab-pulse" aria-hidden="true"></span>
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'workspaces'}
+        class="hub-tab"
+        class:active={activeTab === 'workspaces'}
+        on:click={() => pipelineHubTab.set('workspaces')}
+      >
+        <Icon name="folder" size={13} />
+        <span>{$t('workspace.pipelineTab.label')}</span>
+        {#if $workspacesList?.length > 0}
+          <span class="tab-badge mono tabular-nums">{$workspacesList.length}</span>
         {/if}
       </button>
 
@@ -2104,6 +2123,16 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   {:else if activeTab === 'harness'}
     <div class="hub-scroll">
       <REHarnessPanel />
+    </div>
+
+  <!-- ==================== Tab 5: Unified Workspaces & Local Files ==================== -->
+  {:else if activeTab === 'workspaces'}
+    <div class="hub-scroll">
+      <WorkspaceHubPanel
+        onOpenSwarm={(ws) => openAISwarmDrawer({ caseId: ws?.id || $activeRECase?.id || '' })}
+        onOpenTerminal={() => navigate('terminal')}
+        onSelectOverview={() => pipelineHubTab.set('overview')}
+      />
     </div>
   {/if}
 </div>

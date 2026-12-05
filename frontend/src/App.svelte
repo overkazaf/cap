@@ -35,6 +35,7 @@
   import AIHealDrawer from './components/AIHealDrawer.svelte'
   import AIAgentDrawer from './components/AIAgentDrawer.svelte'
   import NoteDrawer from './components/NoteDrawer.svelte'
+  import WorkspaceSwitcher from './components/WorkspaceSwitcher.svelte'
   import StageShell from './components/StageShell.svelte'
   import OnboardingWelcomeModal from './components/OnboardingWelcomeModal.svelte'
   import OnboardingTour from './components/OnboardingTour.svelte'
@@ -65,6 +66,11 @@
     noteDrawerOpen,
     RE_MODULES,
   } from './lib/notebookState.js'
+  import {
+    activeWorkspace,
+    refreshWorkspaces,
+    workspaceCreateModalOpen,
+  } from './lib/workspaceState.js'
 
   import PipelineHub from './pages/PipelineHub.svelte'
   import Capture from './pages/Capture.svelte'
@@ -429,6 +435,13 @@
         pipelineIntakeRunning.set(true)
       } else if (ev.step === 'record_case' && (ev.status === 'done' || ev.status === 'error')) {
         pipelineIntakeRunning.set(false)
+        refreshWorkspaces().catch(() => {})
+      }
+    })
+    on('ai:agent-swarm', (ev) => {
+      if (!ev) return
+      if (ev.type === 'done' || ev.type === 'error' || ev.type === 'archived' || ev.type === 'milestone_verified') {
+        refreshWorkspaces().catch(() => {})
       }
     })
   }
@@ -464,6 +477,7 @@
     await syncShellState()
     refreshDeviceCount()
     refreshAIConfig()
+    refreshWorkspaces().catch(() => {})
     refreshRECases().then(({ cases, activeCase }) => {
       const hasExistingCases = Boolean(activeCase?.id) || (Array.isArray(cases) && cases.length > 0)
       maybeAutoOpenWelcome(hasExistingCases)
@@ -480,6 +494,13 @@
   })
 
   $: activeMeta = getPageMeta($currentPage)
+  let lastSyncedCaseId = ''
+  $: if ($activeRECase?.id && $activeRECase.id !== lastSyncedCaseId) {
+    lastSyncedCaseId = $activeRECase.id
+    if ($activeWorkspace?.id !== $activeRECase.id) {
+      refreshWorkspaces().catch(() => {})
+    }
+  }
   $: activeLocaleMeta = getLocaleMeta($locale)
   $: alternateLocaleMeta = SUPPORTED_LOCALES.find((l) => l.id !== $locale) || SUPPORTED_LOCALES[0]
   $: activeThemeLabel = $t(`common.themes.${$currentTheme}`)
@@ -535,6 +556,34 @@
         run: () => navigate(tool.id),
       }
     }),
+    {
+      id: 'workspace:manage',
+      label: $t('workspace.palette.manageWorkspaces'),
+      category: $t('common.palette.categories.workspaces'),
+      icon: 'folder',
+      keywords: 'workspace workspaces local directory folder files explorer multi project 工作区 目录 文件 浏览器 多项目',
+      badge: $activeWorkspace?.name || '',
+      run: () => navigate('pipeline', { hubTab: 'workspaces' }),
+    },
+    {
+      id: 'workspace:create',
+      label: $t('workspace.palette.newWorkspace'),
+      category: $t('common.palette.categories.actions'),
+      icon: 'plus',
+      keywords: 'new create workspace project folder apk domain 新建 创建 工作区 项目 目录',
+      run: () => {
+        navigate('pipeline', { hubTab: 'workspaces' })
+        workspaceCreateModalOpen.set(true)
+      },
+    },
+    {
+      id: 'capture:ai-doctor',
+      label: $t('captureDoctor.palette.openDoctor'),
+      category: $t('common.palette.categories.actions'),
+      icon: 'sparkles',
+      keywords: 'capture ai doctor diagnose self heal android phone usb proxy ca pinning 抓包 诊断 修复 手机 代理 证书',
+      run: () => navigate('capture'),
+    },
     {
       id: 'ai-agent:open',
       label: $t('aiAgent.palette.subtitle'),
@@ -910,7 +959,16 @@
           </button>
         {/if}
 
-        <!-- 3. Quick Note + Active Case Pill -->
+        <!-- 3. Unified Workspace Switcher + Quick Note Pill -->
+        <WorkspaceSwitcher
+          onManageAll={() => navigate('pipeline', { hubTab: 'workspaces' })}
+          onOpenCreate={() => {
+            navigate('pipeline', { hubTab: 'workspaces' })
+            workspaceCreateModalOpen.set(true)
+          }}
+          onOpenTerminal={() => navigate('terminal')}
+        />
+
         <button
           class="quick-note-pill"
           data-tour="topbar-note"

@@ -10,6 +10,7 @@
   import { openRecon } from '../lib/reconState.js'
   import { openNoteDrawer } from '../lib/notebookState.js'
   import { openParityCheck } from '../lib/pipelineState.js'
+  import { activeWorkspace, workspaceScopeFlows } from '../lib/workspaceState.js'
   import { toast } from '../lib/toast.js'
   import { registerCommands } from '../lib/commandPalette.js'
 
@@ -271,8 +272,30 @@
   // Distinct hosts for quick filter dropdown/chips
   $: distinctHosts = Array.from(new Set(flows.map((f) => f.host).filter(Boolean))).slice(0, 20)
 
+  function matchesWorkspaceDomains(flow, domains) {
+    if (!Array.isArray(domains) || domains.length === 0) return true
+    const host = extractFlowReconHost(flow).toLowerCase()
+    if (!host) return false
+    return domains.some((d) => {
+      const dom = String(d || '').trim().toLowerCase()
+      if (!dom) return false
+      return host === dom || host.endsWith(`.${dom}`)
+    })
+  }
+
+  $: wsScopedDomains = $activeWorkspace?.scoped_domains || []
+  $: wsDomainFilterActive = Boolean($activeWorkspace && $workspaceScopeFlows && wsScopedDomains.length > 0)
+  $: wsScopeTooltip = !$activeWorkspace
+    ? ''
+    : wsScopedDomains.length === 0
+      ? $t('workspace.scope.flowsTooltipUnscoped', { name: $activeWorkspace.name })
+      : $workspaceScopeFlows
+        ? $t('workspace.scope.flowsTooltipActive', { domains: wsScopedDomains.join(', ') })
+        : $t('workspace.scope.flowsTooltipOff', { domains: wsScopedDomains.join(', ') })
+
   // Client-side facet filtering on top of backend GetFlows results
   $: filteredFlows = flows.filter((f) => {
+    if (wsDomainFilterActive && !matchesWorkspaceDomains(f, wsScopedDomains)) return false
     if (!matchStatusFilter(f.status, filterStatus)) return false
     if (filterType && classifyContentType(f.body_type) !== filterType) return false
     return true
@@ -1702,6 +1725,24 @@
         {/each}
       </datalist>
     </div>
+
+    {#if $activeWorkspace}
+      <button
+        type="button"
+        class="ws-scope-pill"
+        class:active={$workspaceScopeFlows}
+        class:enforced={wsDomainFilterActive}
+        title={wsScopeTooltip}
+        aria-pressed={$workspaceScopeFlows}
+        on:click={() => workspaceScopeFlows.update((v) => !v)}
+      >
+        <Icon name="folder" size={12} />
+        <span class="ws-scope-label">{$t('workspace.scope.pillLabel')}</span>
+        {#if wsScopedDomains.length > 0}
+          <span class="ws-scope-cnt mono tabular-nums">{wsScopedDomains.length}</span>
+        {/if}
+      </button>
+    {/if}
 
     <div class="toolbar-count mono tabular-nums" title={$t('core.flows.countTitle')}>
       {#if filteredFlows.length !== flows.length}
@@ -4565,5 +4606,50 @@
     .timing-grid {
       grid-template-columns: 1fr;
     }
+  }
+
+  .ws-scope-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  }
+
+  .ws-scope-pill:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-default);
+  }
+
+  .ws-scope-pill.active {
+    border-color: var(--border-focus);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .ws-scope-pill.enforced {
+    font-weight: 600;
+  }
+
+  .ws-scope-label {
+    white-space: nowrap;
+  }
+
+  .ws-scope-cnt {
+    padding: 0 5px;
+    border-radius: var(--radius-full);
+    background: var(--bg-elevated);
+    font-size: 10.5px;
+    line-height: 16px;
   }
 </style>

@@ -1,6 +1,7 @@
 import { writable, derived, get } from 'svelte/store'
 import './locales/tools.js'
 import { translate } from './i18n.js'
+import { activeWorkspace, workspaceTerminalUseCwd } from './workspaceState.js'
 
 export const TERMINAL_STORAGE_KEY = 'cap.ui.terminal.v1'
 export const TERMINAL_MAX_TABS = 12
@@ -757,10 +758,16 @@ export async function executeTerminalCommand(rawCmd, targetTabId = null) {
   let durationMs = 0
 
   try {
-    if (!app?.ExecCommand) {
+    const useWsCwd = get(workspaceTerminalUseCwd)
+    const activeWsId = get(activeWorkspace)?.id || ''
+    let res
+    if (useWsCwd && activeWsId && typeof app?.ExecCommandInWorkspace === 'function') {
+      res = await app.ExecCommandInWorkspace(cmd, activeWsId)
+    } else if (typeof app?.ExecCommand === 'function') {
+      res = await app.ExecCommand(cmd)
+    } else {
       throw new Error(translate('tools.terminal.backendUnavailable'))
     }
-    const res = await app.ExecCommand(cmd)
     const rawOut = String(res ?? '').replace(/\n+$/, '')
     durationMs = Math.max(0, Math.round(nowMs() - t0))
     status = looksLikeError(rawOut) ? 'error' : 'ok'

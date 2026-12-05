@@ -4,6 +4,7 @@
   import { t, translate } from '../lib/i18n.js'
   import { gatewayState as S, gatewayHandoff } from '../lib/gatewayState.js'
   import { openAIHealModal } from '../lib/aiState.js'
+  import { activeWorkspace, workspaceScopeGateway } from '../lib/workspaceState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatDuration, formatTime } from '../lib/format.js'
   import { hasPrimaryMod } from '../lib/shortcuts.js'
@@ -561,7 +562,49 @@ rpc.exports = {
   $: refreshRouteCandidates = routes.filter((r) => r.slug && r.slug !== activeRouteSlugKey)
   $: selectedWorkerStatus = selectedWorker?.id ? (workerStatusById[selectedWorker.id] || null) : null
 
+  function routeMatchesWorkspace(route, ws) {
+    if (!route || !ws) return true
+    const ids = Array.isArray(ws.gateway_route_ids) ? ws.gateway_route_ids : []
+    const domains = Array.isArray(ws.scoped_domains) ? ws.scoped_domains : []
+    if (ids.length === 0 && domains.length === 0) return true
+    const slug = String(route.slug || '').trim()
+    const rid = String(route.id || '').trim()
+    if (ids.some((x) => x === slug || x === rid)) return true
+    if (domains.length > 0 && route.upstream_url) {
+      let host = ''
+      try {
+        host = new URL(route.upstream_url).hostname.replace(/^\[|\]$/g, '').toLowerCase()
+      } catch (_) {
+        host = String(route.upstream_url).replace(/^https?:\/\//i, '').replace(/[/:].*$/, '').toLowerCase()
+      }
+      if (host && domains.some((d) => host === d || host.endsWith(`.${d}`))) {
+        return true
+      }
+    }
+    return false
+  }
+
+  $: wsRouteIds = $activeWorkspace?.gateway_route_ids || []
+  $: wsScopedDomains = $activeWorkspace?.scoped_domains || []
+  $: wsGatewayHasLinks = wsRouteIds.length > 0 || wsScopedDomains.length > 0
+  $: wsGatewayFilterActive = Boolean($activeWorkspace && $workspaceScopeGateway && wsGatewayHasLinks)
+  $: wsMatchedRouteCount =
+    $activeWorkspace && wsGatewayHasLinks
+      ? routes.filter((r) => routeMatchesWorkspace(r, $activeWorkspace)).length
+      : 0
+  $: wsGatewayTooltip = !$activeWorkspace
+    ? ''
+    : !wsGatewayHasLinks
+      ? $t('workspace.scope.gatewayTooltipUnscoped', { name: $activeWorkspace.name })
+      : $workspaceScopeGateway
+        ? $t('workspace.scope.gatewayTooltipActive', {
+            name: $activeWorkspace.name,
+            count: wsMatchedRouteCount,
+          })
+        : $t('workspace.scope.gatewayTooltipOff', { name: $activeWorkspace.name })
+
   $: filteredRoutes = routes.filter((r) => {
+    if (wsGatewayFilterActive && !routeMatchesWorkspace(r, $activeWorkspace)) return false
     const q = routeSearch.trim().toLowerCase()
     if (!q) return true
     return (
@@ -3362,6 +3405,23 @@ rpc.exports = {
             >
               {$t('gateway.routes.fromFlow')}
             </Button>
+            {#if $activeWorkspace}
+              <button
+                type="button"
+                class="ws-scope-pill"
+                class:active={$workspaceScopeGateway}
+                class:enforced={wsGatewayFilterActive}
+                title={wsGatewayTooltip}
+                aria-pressed={$workspaceScopeGateway}
+                on:click={() => workspaceScopeGateway.update((v) => !v)}
+              >
+                <Icon name="folder" size={12} />
+                <span>{$t('workspace.scope.pillLabel')}</span>
+                {#if wsGatewayHasLinks}
+                  <span class="ws-scope-cnt mono tabular-nums">{wsMatchedRouteCount}</span>
+                {/if}
+              </button>
+            {/if}
           </div>
 
           <!-- Inline Publish from Captured Flow Picker -->
@@ -8342,5 +8402,46 @@ rpc.exports = {
     color: var(--text-secondary);
     white-space: pre-wrap;
     word-break: break-word;
+  }
+
+  .ws-scope-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  }
+
+  .ws-scope-pill:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-default);
+  }
+
+  .ws-scope-pill.active {
+    border-color: var(--border-focus);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .ws-scope-pill.enforced {
+    font-weight: 600;
+  }
+
+  .ws-scope-cnt {
+    padding: 0 5px;
+    border-radius: var(--radius-full);
+    background: var(--bg-elevated);
+    font-size: 10px;
+    line-height: 15px;
   }
 </style>

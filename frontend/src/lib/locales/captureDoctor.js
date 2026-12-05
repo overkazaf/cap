@@ -98,6 +98,9 @@ registerMessages('captureDoctor', {
       probeFailed: 'Probe failed: {error}',
       diagnoseFailed: 'Diagnosis failed: {error}',
     },
+    palette: {
+      openDoctor: 'AI Capture Auto-Diagnose & Self-Heal',
+    },
   },
 
   'zh-CN': {
@@ -196,6 +199,9 @@ registerMessages('captureDoctor', {
       apiUnavailable: 'Capture AI Doctor 后端接口不可用。',
       probeFailed: '探针检测失败：{error}',
       diagnoseFailed: 'AI 诊断失败：{error}',
+    },
+    palette: {
+      openDoctor: 'AI 真机抓包自动诊断与修复',
     },
   },
 })

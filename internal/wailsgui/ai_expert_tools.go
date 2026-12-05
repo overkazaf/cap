@@ -1039,10 +1039,44 @@ func (a *App) toolPromoteGateway(ctx context.Context, toolCtx *agentToolContext,
 	routeURL := ""
 	gatewayRunning := false
 	gatewayListenAddr := gateway.DefaultListenAddr
+	var hostCandidates []string
 	if gwMgr, gwErr := a.ensureGatewayManager(); gwErr == nil && gwMgr != nil {
 		gatewayRunning = gwMgr.IsRunning()
 		if addr := strings.TrimSpace(gwMgr.ListenAddr()); addr != "" {
 			gatewayListenAddr = addr
+		}
+		for _, r := range gwMgr.ListRoutes() {
+			if (res.RouteID != "" && r.ID == res.RouteID) || (res.RouteSlug != "" && r.Slug == res.RouteSlug) {
+				if strings.TrimSpace(r.UpstreamURL) != "" {
+					hostCandidates = append(hostCandidates, r.UpstreamURL)
+				}
+				break
+			}
+		}
+	}
+	if req.BindFlowID != "" && a.store != nil {
+		if f, ferr := a.store.GetFlow(req.BindFlowID); ferr == nil && f != nil {
+			if strings.TrimSpace(f.Host) != "" {
+				hostCandidates = append(hostCandidates, f.Host)
+			} else if strings.TrimSpace(f.URL) != "" {
+				hostCandidates = append(hostCandidates, f.URL)
+			}
+		}
+	}
+	if strings.TrimSpace(req.EndpointURL) != "" {
+		hostCandidates = append(hostCandidates, req.EndpointURL)
+	}
+	if notesMgr, nerr := a.ensureNotesManager(); nerr == nil && notesMgr != nil {
+		routeKey := firstNonEmpty(strings.TrimSpace(res.RouteSlug), strings.TrimSpace(res.RouteID))
+		if routeKey != "" {
+			if updated, lerr := notesMgr.LinkCaseGatewayRoute(caseID, routeKey); lerr == nil && updated != nil {
+				a.syncWorkspaceManifestIfExists(updated)
+			}
+		}
+		if len(hostCandidates) > 0 {
+			if updated, derr := notesMgr.AddCaseScopedDomains(caseID, hostCandidates...); derr == nil && updated != nil {
+				a.syncWorkspaceManifestIfExists(updated)
+			}
 		}
 	}
 	if res.EndpointPath != "" {
@@ -1137,20 +1171,56 @@ func (a *App) toolExportDeployment(_ context.Context, toolCtx *agentToolContext,
 		safeSubdir = "default"
 	}
 
-	deploymentsBase, err := filepath.Abs(filepath.Clean(filepath.Join(capDir, "deployments")))
-	if err != nil {
-		return "", fmt.Errorf("resolve deployments base dir: %w", err)
-	}
-	deployDir, err := filepath.Abs(filepath.Clean(filepath.Join(deploymentsBase, safeSubdir)))
-	if err != nil {
-		return "", fmt.Errorf("resolve deployment target dir: %w", err)
-	}
-	if err := ensureStrictSubpath(deploymentsBase, deployDir); err != nil {
-		return "", err
+	wsCaseID := firstNonEmpty(rawCaseID, ctxCaseID)
+	deployDir := ""
+	if rawOutDir == "" && wsCaseID != "" {
+		if wsDir, wsErr := a.resolveWorkspaceDir(wsCaseID); wsErr == nil && strings.TrimSpace(wsDir) != "" {
+			cleanWS, absErr := filepath.Abs(filepath.Clean(wsDir))
+			if absErr == nil {
+				candidateDeploy := filepath.Clean(filepath.Join(cleanWS, "deploy"))
+				if subErr := ensureStrictSubpath(cleanWS, candidateDeploy); subErr == nil {
+					if fi, lerr := os.Lstat(cleanWS); lerr != nil && !os.IsNotExist(lerr) {
+						return "", fmt.Errorf("stat workspace dir: %w", lerr)
+					} else if lerr == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir()) {
+						return "", fmt.Errorf("workspace dir %q is invalid or symlink", cleanWS)
+					}
+					if fi, lerr := os.Lstat(candidateDeploy); lerr != nil && !os.IsNotExist(lerr) {
+						return "", fmt.Errorf("stat workspace deploy dir: %w", lerr)
+					} else if lerr == nil && (fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir()) {
+						return "", fmt.Errorf("workspace deploy path %q is invalid or symlink", candidateDeploy)
+					}
+					if err := os.MkdirAll(candidateDeploy, 0o700); err != nil {
+						return "", fmt.Errorf("create workspace deployment dir: %w", err)
+					}
+					realWS, rErr1 := filepath.EvalSymlinks(cleanWS)
+					realDeploy, rErr2 := filepath.EvalSymlinks(candidateDeploy)
+					if rErr1 != nil || rErr2 != nil {
+						return "", fmt.Errorf("resolve workspace deployment symlinks")
+					}
+					if err := ensureStrictSubpath(realWS, realDeploy); err != nil {
+						return "", err
+					}
+					deployDir = candidateDeploy
+				}
+			}
+		}
 	}
 
-	if err := os.MkdirAll(deployDir, 0o700); err != nil {
-		return "", fmt.Errorf("create deployment dir: %w", err)
+	if deployDir == "" {
+		deploymentsBase, err := filepath.Abs(filepath.Clean(filepath.Join(capDir, "deployments")))
+		if err != nil {
+			return "", fmt.Errorf("resolve deployments base dir: %w", err)
+		}
+		deployDir, err = filepath.Abs(filepath.Clean(filepath.Join(deploymentsBase, safeSubdir)))
+		if err != nil {
+			return "", fmt.Errorf("resolve deployment target dir: %w", err)
+		}
+		if err := ensureStrictSubpath(deploymentsBase, deployDir); err != nil {
+			return "", err
+		}
+		if err := os.MkdirAll(deployDir, 0o700); err != nil {
+			return "", fmt.Errorf("create deployment dir: %w", err)
+		}
 	}
 
 	listenAddr := firstNonEmpty(argString(args, "listen_addr"), gwMgr.GetConfig().ListenAddr, "0.0.0.0:9090")
@@ -1182,7 +1252,6 @@ func (a *App) toolExportDeployment(_ context.Context, toolCtx *agentToolContext,
 
 	files := []string{openAPIPath, dockerfilePath, composePath}
 	var scriptFiles []string
-	wsCaseID := firstNonEmpty(rawCaseID, ctxCaseID)
 	if wsCaseID != "" {
 		if bundled, bundleErr := a.bundleWorkspaceScriptsForDeployment(wsCaseID, deployDir); bundleErr == nil && len(bundled) > 0 {
 			scriptFiles = bundled
@@ -1239,12 +1308,13 @@ var allowedDeployScriptExts = map[string]struct{}{
 }
 
 func (a *App) bundleWorkspaceScriptsForDeployment(caseID, deployDir string) ([]string, error) {
-	safeCaseID, err := validateSafeWorkspaceCaseID(caseID)
+	if _, err := validateSafeWorkspaceCaseID(caseID); err != nil {
+		return nil, err
+	}
+	candidateDir, err := a.resolveWorkspaceDir(caseID)
 	if err != nil {
 		return nil, err
 	}
-	capDir, _ := a.expertCapDirAndJadx()
-	candidateDir := filepath.Clean(filepath.Join(capDir, "workspaces", safeCaseID))
 	fi, statErr := os.Lstat(candidateDir)
 	if statErr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 		return nil, nil
@@ -1271,6 +1341,7 @@ func (a *App) bundleWorkspaceScriptsForDeployment(caseID, deployDir string) ([]s
 	var candidates []candidate
 	var totalBytes int64
 
+	cleanDeployDir := filepath.Clean(deployDir)
 	_ = filepath.WalkDir(wsDir, func(path string, d fs.DirEntry, werr error) error {
 		if werr != nil || path == wsDir {
 			return nil
@@ -1282,6 +1353,16 @@ func (a *App) bundleWorkspaceScriptsForDeployment(caseID, deployDir string) ([]s
 			return nil
 		}
 		if d.IsDir() {
+			if filepath.Clean(path) == cleanDeployDir {
+				return filepath.SkipDir
+			}
+			switch d.Name() {
+			case "deploy", "archive", "reports", "evidence", ".git", "node_modules", "__pycache__":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == "workspace.json" && filepath.Dir(path) == wsDir {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))

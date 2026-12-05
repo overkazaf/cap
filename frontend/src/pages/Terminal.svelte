@@ -10,6 +10,11 @@
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatDuration, formatTime } from '../lib/format.js'
   import {
+    activeWorkspace,
+    workspaceTerminalUseCwd,
+    shortenWorkspacePath,
+  } from '../lib/workspaceState.js'
+  import {
     terminalState,
     activeTerminalTab,
     ensureDefaultTerminalTab,
@@ -241,6 +246,21 @@
     </div>
 
     <div class="chrome-actions">
+      {#if $activeWorkspace?.workspace_dir}
+        <button
+          type="button"
+          class="ws-cwd-pill"
+          class:active={$workspaceTerminalUseCwd}
+          aria-pressed={$workspaceTerminalUseCwd}
+          title={$workspaceTerminalUseCwd
+            ? $t('workspace.terminal.cwdActiveTooltip', { path: $activeWorkspace.workspace_dir })
+            : $t('workspace.terminal.cwdInactiveTooltip', { path: $activeWorkspace.workspace_dir })}
+          on:click={() => workspaceTerminalUseCwd.update((v) => !v)}
+        >
+          <Icon name="folder" size={12} />
+          <span class="mono truncate">{shortenWorkspacePath($activeWorkspace.workspace_dir, 28)}</span>
+        </button>
+      {/if}
       <Button
         variant="ghost"
         size="xs"
@@ -859,5 +879,34 @@
   .hist-count {
     font-size: 10.5px;
     color: #64748b;
+  }
+
+  .ws-cwd-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 220px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-size: 11px;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+  }
+
+  .ws-cwd-pill:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-default);
+  }
+
+  .ws-cwd-pill.active {
+    border-color: var(--border-focus);
+    background: var(--accent-soft);
+    color: var(--accent);
   }
 </style>

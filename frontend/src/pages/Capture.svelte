@@ -6,6 +6,7 @@
   import { formatBytes, formatDuration, formatCount, copyToClipboard } from '../lib/format.js'
   import { navigate } from '../lib/navigation.js'
   import { openFridaStudio } from '../lib/fridaState.js'
+  import { activeRECase } from '../lib/notebookState.js'
   import { toast } from '../lib/toast.js'
   import { registerCommands } from '../lib/commandPalette.js'
 
@@ -13,6 +14,7 @@
   import Badge from '../components/Badge.svelte'
   import Button from '../components/Button.svelte'
   import EmptyState from '../components/EmptyState.svelte'
+  import CaptureAIDoctorPanel from '../components/CaptureAIDoctorPanel.svelte'
 
   const appApi = () => window?.go?.wailsgui?.App
 
@@ -1225,6 +1227,14 @@
           {/if}
         </div>
       </section>
+
+      <!-- AI Device Capture Auto-Diagnose & Self-Heal Panel -->
+      <CaptureAIDoctorPanel
+        selectedSerial={selectedDevice}
+        targetPackage={$activeRECase?.package_name || ''}
+        onOpenFrida={() => navigate('frida')}
+        onRefreshDevices={refreshDevices}
+      />
 
       <!-- CA Certificate & Companion Guard Safety Card -->
       <section class="cap-card protection-card">

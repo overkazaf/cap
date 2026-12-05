@@ -164,7 +164,7 @@ func NewApp(st store.Store) *App {
 			},
 		)
 	}
-	return &App{
+	app := &App{
 		store:            st,
 		certDir:          capDir,
 		plugins:          pluginEngine,
@@ -185,6 +185,10 @@ func NewApp(st store.Store) *App {
 		aiMgr:            aiMgr,
 		notesMgr:         notesMgr,
 	}
+	if app.aiMgr != nil {
+		app.aiMgr.SetWorkspaceDirResolver(app.resolveWorkspaceDir)
+	}
+	return app
 }
 
 func (a *App) Startup(ctx context.Context) {
@@ -203,6 +207,7 @@ func (a *App) Shutdown(ctx context.Context) {
 	// RE jobs, Recon jobs, Gateway server, and auto-run plugin scripts cleanly.
 	_ = a.CancelDeepTrace()
 	_ = a.CancelAIAutoHeal()
+	_ = a.CancelCaptureAIDoctor()
 
 	a.mu.Lock()
 	aiMgr := a.aiMgr
@@ -474,6 +479,28 @@ func (a *App) ResolveBreakpoint(bpID, action string, url, method, body string, h
 // ==================== Terminal ====================
 
 func (a *App) ExecCommand(cmd string) (string, error) {
+	return a.execCommandInDir(cmd, "")
+}
+
+// ExecCommandInWorkspace executes cmdStr inside caseID's unified workspace
+// directory (ensuring the directory exists first), falling back cleanly to
+// ExecCommand when caseID is empty.
+func (a *App) ExecCommandInWorkspace(cmdStr, caseID string) (string, error) {
+	cleanID := strings.TrimSpace(caseID)
+	if cleanID == "" {
+		return a.ExecCommand(cmdStr)
+	}
+	wsDir, err := a.resolveWorkspaceDir(cleanID)
+	if err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(wsDir, 0o700); err != nil {
+		return "", fmt.Errorf("create workspace directory: %w", err)
+	}
+	return a.execCommandInDir(cmdStr, wsDir)
+}
+
+func (a *App) execCommandInDir(cmd, dir string) (string, error) {
 	cmd = strings.TrimSpace(cmd)
 	if cmd == "" {
 		return "", nil
@@ -484,6 +511,9 @@ func (a *App) ExecCommand(cmd string) (string, error) {
 	}
 	c := exec.Command(shell, "-c", cmd)
 	c.Env = os.Environ()
+	if strings.TrimSpace(dir) != "" {
+		c.Dir = dir
+	}
 	out, err := c.CombinedOutput()
 	result := string(out)
 	if err != nil {

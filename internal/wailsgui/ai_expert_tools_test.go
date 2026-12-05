@@ -581,7 +581,7 @@ print(json.dumps({"sign": digest, "headers": {"X-Sign": digest}}))
 		t.Fatalf("promoted script file missing at %q: %v", promoteOut.ScriptPath, err)
 	}
 
-	// 4. export_deployment: write real openapi.json, Dockerfile, docker-compose.yml under <capDir>/deployments/<caseID>/.
+	// 4. export_deployment: write real openapi.json, Dockerfile, docker-compose.yml under <WorkspaceDir>/deploy/.
 	rawDeploy, err := handler(context.Background(), ai.AgentToolCall{
 		Tool: "export_deployment",
 		Args: map[string]any{
@@ -605,7 +605,7 @@ print(json.dumps({"sign": digest, "headers": {"X-Sign": digest}}))
 	if err := json.Unmarshal([]byte(rawDeploy), &deployOut); err != nil {
 		t.Fatalf("unmarshal export_deployment output: %v", err)
 	}
-	expectedBase := filepath.Join(app.certDir, "deployments", createdCase.ID)
+	expectedBase := filepath.Join(app.certDir, "workspaces", createdCase.ID, "deploy")
 	if deployOut.DeployDir != expectedBase {
 		t.Fatalf("deploy_dir = %q, want %q", deployOut.DeployDir, expectedBase)
 	}

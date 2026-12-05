@@ -21,18 +21,21 @@ func (a *App) ensureAIManager() (*ai.Manager, error) {
 	a.mu.Unlock()
 
 	if mgr != nil {
+		mgr.SetWorkspaceDirResolver(a.resolveWorkspaceDir)
 		return mgr, nil
 	}
 	created, err := ai.NewManager(capDir)
 	if err != nil {
 		return nil, err
 	}
+	created.SetWorkspaceDirResolver(a.resolveWorkspaceDir)
 	a.mu.Lock()
 	if a.aiMgr == nil {
 		a.aiMgr = created
 	}
 	mgr = a.aiMgr
 	a.mu.Unlock()
+	mgr.SetWorkspaceDirResolver(a.resolveWorkspaceDir)
 	return mgr, nil
 }
 

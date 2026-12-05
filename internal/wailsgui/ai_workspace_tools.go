@@ -22,7 +22,6 @@ import (
 	"unicode"
 
 	"github.com/overkazaf/cap/internal/ai"
-	"github.com/overkazaf/cap/internal/config"
 	"github.com/overkazaf/cap/internal/fsutil"
 	"github.com/overkazaf/cap/internal/redaction"
 )
@@ -80,8 +79,8 @@ func workspaceToolSpecs() []ai.AgentToolSpec {
 	return []ai.AgentToolSpec{
 		{
 			Name:        "workspace_file",
-			Description: "Manage persistent per-case RE scripts, Frida hooks, notes, and verification artifacts under ~/.cap/workspaces/<safeCaseID>/ (actions: list, read, write, append, patch, delete; atomic 0600 writes <=256 KiB; paginated read <=32 KiB).",
-			ArgsHint:    `{"action": "list|read|write|append|patch|delete", "path": "relative/file.py", "case_id": "optional", "content": "for write/append", "target": "exact unique string for patch", "replacement": "replacement string for patch", "offset_line": 1, "max_lines": 120}`,
+			Description: "Manage persistent per-case RE scripts, Frida hooks, notes, and verification artifacts inside the unified workspace directory (<WorkspaceDir>/, storing scripts under scripts/ or explicit relative paths; actions: list, read, write, append, patch, delete; atomic 0600 writes <=256 KiB; paginated read <=32 KiB).",
+			ArgsHint:    `{"action": "list|read|write|append|patch|delete", "path": "scripts/sign.py", "case_id": "optional", "content": "for write/append", "target": "exact unique string for patch", "replacement": "replacement string for patch", "offset_line": 1, "max_lines": 120}`,
 		},
 		{
 			Name:        "workspace_run",
@@ -216,40 +215,28 @@ func (a *App) makeAllExpertToolHandler(toolCtx *agentToolContext) ai.AgentToolHa
 	}
 }
 
-// workspaceDirForCase resolves, validates, and ensures the isolated per-case
-// workspace directory `<capDir>/workspaces/<safeCaseID>` with 0700 permissions.
+// workspaceDirForCase resolves, validates, and ensures the unified per-case
+// workspace directory (either custom WorkspaceDir or <capDir>/workspaces/<safeCaseID>)
+// with 0700 permissions and strict symlink protection.
 func (a *App) workspaceDirForCase(caseID string) (string, error) {
 	safeCaseID, err := validateSafeWorkspaceCaseID(caseID)
 	if err != nil {
 		return "", err
 	}
 
-	capDir := ""
-	if a != nil {
-		a.mu.Lock()
-		capDir = strings.TrimSpace(a.certDir)
-		a.mu.Unlock()
-	}
-	if capDir == "" {
-		capDir = config.DefaultDir()
-	}
-
-	workspacesBase, err := filepath.Abs(filepath.Clean(filepath.Join(capDir, "workspaces")))
+	resolved, err := a.resolveWorkspaceDir(safeCaseID)
 	if err != nil {
-		return "", fmt.Errorf("resolve workspaces base dir: %w", err)
+		return "", err
 	}
-	wsDir, err := filepath.Abs(filepath.Clean(filepath.Join(workspacesBase, safeCaseID)))
+	wsDir, err := filepath.Abs(filepath.Clean(resolved))
 	if err != nil {
 		return "", fmt.Errorf("resolve case workspace dir: %w", err)
 	}
-	if err := ensureStrictSubpath(workspacesBase, wsDir); err != nil {
-		return "", err
-	}
 
-	if err := os.MkdirAll(workspacesBase, 0o700); err != nil {
-		return "", fmt.Errorf("create workspaces base dir: %w", err)
+	parentDir := filepath.Dir(wsDir)
+	if err := os.MkdirAll(parentDir, 0o700); err != nil {
+		return "", fmt.Errorf("create workspaces parent dir: %w", err)
 	}
-	_ = os.Chmod(workspacesBase, 0o700)
 
 	if fi, lerr := os.Lstat(wsDir); lerr == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
@@ -269,15 +256,15 @@ func (a *App) workspaceDirForCase(caseID string) (string, error) {
 		return "", fmt.Errorf("chmod case workspace dir: %w", err)
 	}
 
-	realBase, err := filepath.EvalSymlinks(workspacesBase)
+	realParent, err := filepath.EvalSymlinks(parentDir)
 	if err != nil {
-		return "", fmt.Errorf("resolve workspaces base symlinks: %w", err)
+		return "", fmt.Errorf("resolve workspace parent symlinks: %w", err)
 	}
 	realWS, err := filepath.EvalSymlinks(wsDir)
 	if err != nil {
 		return "", fmt.Errorf("resolve case workspace symlinks: %w", err)
 	}
-	if err := ensureStrictSubpath(realBase, realWS); err != nil {
+	if err := ensureStrictSubpath(realParent, realWS); err != nil {
 		return "", err
 	}
 	return wsDir, nil

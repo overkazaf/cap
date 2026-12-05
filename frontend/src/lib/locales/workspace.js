@@ -182,6 +182,26 @@ export const WORKSPACE_MESSAGES = {
       actionFailed: 'Workspace action failed: {error}',
       backendUnavailable: 'Workspace backend API is unavailable.',
     },
+    palette: {
+      manageWorkspaces: 'Workspaces & Local Files',
+      newWorkspace: 'New RE Workspace',
+    },
+    pipelineTab: {
+      label: 'Workspaces & Files',
+    },
+    scope: {
+      pillLabel: 'Current Workspace',
+      flowsTooltipActive: 'Filtering flows to workspace domains: {domains}',
+      flowsTooltipUnscoped: 'Workspace "{name}" has no scoped domains configured — showing all flows',
+      flowsTooltipOff: 'Click to filter flows to active workspace domains ({domains})',
+      gatewayTooltipActive: 'Filtering routes to workspace "{name}" ({count} linked)',
+      gatewayTooltipUnscoped: 'Workspace "{name}" has no linked routes or scoped domains — showing all routes',
+      gatewayTooltipOff: 'Click to filter routes to workspace "{name}"',
+    },
+    terminal: {
+      cwdActiveTooltip: 'Running commands inside workspace directory: {path} (click to disable)',
+      cwdInactiveTooltip: 'Click to run commands inside active workspace directory: {path}',
+    },
   },
 
   'zh-CN': {
@@ -364,6 +384,26 @@ export const WORKSPACE_MESSAGES = {
       finderOpened: '已在 Finder 中打开',
       actionFailed: '工作区操作失败：{error}',
       backendUnavailable: '工作区后端接口暂不可用。',
+    },
+    palette: {
+      manageWorkspaces: '工作区与本地文件',
+      newWorkspace: '新建逆向工作区',
+    },
+    pipelineTab: {
+      label: '工作区 & 文件',
+    },
+    scope: {
+      pillLabel: '当前工作区',
+      flowsTooltipActive: '已按当前工作区域名筛选流量：{domains}',
+      flowsTooltipUnscoped: '工作区「{name}」暂未配置作用域域名 — 显示全部流量',
+      flowsTooltipOff: '点击按当前工作区作用域域名筛选流量（{domains}）',
+      gatewayTooltipActive: '已按当前工作区「{name}」筛选路由（关联 {count} 条）',
+      gatewayTooltipUnscoped: '工作区「{name}」暂未关联路由或作用域域名 — 显示全部路由',
+      gatewayTooltipOff: '点击按当前工作区「{name}」筛选网关路由',
+    },
+    terminal: {
+      cwdActiveTooltip: '当前在工作区目录中执行命令：{path}（点击关闭）',
+      cwdInactiveTooltip: '点击启用在当前工作区目录中执行命令：{path}',
     },
   },
 }

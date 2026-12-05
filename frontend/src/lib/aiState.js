@@ -1,11 +1,19 @@
 import { writable, derived, get } from 'svelte/store'
 
+export const AI_COPILOT_MAX_STEPS_UNLIMITED = -1
+export const AI_COPILOT_DEFAULT_MAX_STEPS = 16
+export const AI_COPILOT_MIN_FINITE_STEPS = 1
+export const AI_COPILOT_MAX_FINITE_STEPS = 200
+export const AI_COPILOT_MAX_STEPS_PRESETS = [8, 16, 32, 64, AI_COPILOT_MAX_STEPS_UNLIMITED]
+
 export const DEFAULT_AI_CONFIG = {
   active_profile_id: '',
   profiles: [],
   auto_heal_enabled: false,
   max_auto_retries: 3,
   redact_secrets: true,
+  copilot_max_steps: AI_COPILOT_DEFAULT_MAX_STEPS,
+  copilot_show_thinking: true,
 }
 
 export const AI_PROVIDER_PROTOCOLS = [
@@ -23,6 +31,16 @@ function appApi() {
   return window?.go?.wailsgui?.App
 }
 
+export function normalizeCopilotMaxSteps(raw) {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return AI_COPILOT_DEFAULT_MAX_STEPS
+  const rounded = Math.round(n)
+  if (rounded === AI_COPILOT_MAX_STEPS_UNLIMITED) return AI_COPILOT_MAX_STEPS_UNLIMITED
+  if (rounded <= 0) return AI_COPILOT_DEFAULT_MAX_STEPS
+  if (rounded > AI_COPILOT_MAX_FINITE_STEPS) return AI_COPILOT_MAX_FINITE_STEPS
+  return rounded
+}
+
 export function normalizeAIConfig(raw) {
   if (!raw || typeof raw !== 'object') {
     return { ...DEFAULT_AI_CONFIG, profiles: [] }
@@ -34,6 +52,8 @@ export function normalizeAIConfig(raw) {
     auto_heal_enabled: Boolean(raw.auto_heal_enabled),
     max_auto_retries: Number.isFinite(retries) && retries >= 1 && retries <= 5 ? Math.round(retries) : 3,
     redact_secrets: typeof raw.redact_secrets === 'boolean' ? raw.redact_secrets : true,
+    copilot_max_steps: normalizeCopilotMaxSteps(raw.copilot_max_steps),
+    copilot_show_thinking: typeof raw.copilot_show_thinking === 'boolean' ? raw.copilot_show_thinking : true,
   }
 }
 

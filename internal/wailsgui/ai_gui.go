@@ -44,9 +44,11 @@ func (a *App) GetAIConfig() ai.PublicAIConfig {
 	mgr, err := a.ensureAIManager()
 	if err != nil {
 		return ai.PublicAIConfig{
-			Profiles:       []ai.PublicProviderConfig{},
-			MaxAutoRetries: ai.DefaultMaxAutoRetries,
-			RedactSecrets:  true,
+			Profiles:            []ai.PublicProviderConfig{},
+			MaxAutoRetries:      ai.DefaultMaxAutoRetries,
+			RedactSecrets:       true,
+			CopilotMaxSteps:     ai.CopilotDefaultMaxSteps,
+			CopilotShowThinking: true,
 		}
 	}
 	return mgr.GetPublicConfig()

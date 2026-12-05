@@ -11,6 +11,9 @@
     setAIConfigSnapshot,
     AI_PROVIDER_PROTOCOLS,
     AI_MAX_RETRIES_OPTIONS,
+    AI_COPILOT_MAX_STEPS_UNLIMITED,
+    AI_COPILOT_MAX_STEPS_PRESETS,
+    normalizeCopilotMaxSteps,
   } from '../lib/aiState.js'
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
@@ -35,6 +38,7 @@
   let deletingId = ''
   let activatingId = ''
   let updatingGuardrails = false
+  let customCopilotStepsInput = ''
 
   // Persistent Token Usage & History state
   let usageSummary = null
@@ -103,6 +107,10 @@
   $: usageByModel = Array.isArray(usageSummary?.by_model) ? usageSummary.by_model : []
   $: usageRecent = Array.isArray(usageSummary?.recent) ? usageSummary.recent : []
   $: maxModelTokens = usageByModel.reduce((m, item) => Math.max(m, Number(item?.total_tokens) || 0), 0)
+  $: currentCopilotMaxSteps = normalizeCopilotMaxSteps($aiConfig.copilot_max_steps)
+  $: isCustomCopilotSteps =
+    currentCopilotMaxSteps !== AI_COPILOT_MAX_STEPS_UNLIMITED &&
+    !AI_COPILOT_MAX_STEPS_PRESETS.includes(currentCopilotMaxSteps)
 
   function loadProfileIntoEditor(profile) {
     if (!profile) return
@@ -356,6 +364,14 @@
     } finally {
       if (!destroyed) updatingGuardrails = false
     }
+  }
+
+  async function applyCustomCopilotSteps() {
+    const parsed = parseInt(String(customCopilotStepsInput).trim(), 10)
+    if (!Number.isFinite(parsed) || parsed < 1) return
+    const clamped = Math.min(200, Math.max(1, parsed))
+    customCopilotStepsInput = String(clamped)
+    await updateGuardrails({ copilot_max_steps: clamped })
   }
 
   async function refreshUsageSummary() {
@@ -1032,6 +1048,85 @@
         <span>{$t('ai.settings.guardrails.redactWarning')}</span>
       </div>
     {/if}
+
+    <div class="pref-divider"></div>
+
+    <div class="pref-row copilot-steps-row">
+      <div class="pref-info">
+        <div class="pref-title-sm">
+          <Icon name="repeat" size={13} />
+          <span>{$t('ai.settings.guardrails.copilotMaxStepsTitle')}</span>
+        </div>
+        <div class="pref-desc">{$t('ai.settings.guardrails.copilotMaxStepsDesc')}</div>
+      </div>
+      <div class="copilot-steps-controls">
+        <div class="retry-pills">
+          {#each AI_COPILOT_MAX_STEPS_PRESETS as preset (preset)}
+            <button
+              type="button"
+              class="size-chip mono tabular-nums"
+              class:active={currentCopilotMaxSteps === preset}
+              class:unlimited-chip={preset === AI_COPILOT_MAX_STEPS_UNLIMITED}
+              disabled={updatingGuardrails}
+              on:click={() => {
+                customCopilotStepsInput = ''
+                updateGuardrails({ copilot_max_steps: preset })
+              }}
+            >
+              {preset === AI_COPILOT_MAX_STEPS_UNLIMITED
+                ? $t('ai.settings.guardrails.copilotStepsUnlimited')
+                : $t('ai.settings.guardrails.copilotStepsUnit', { n: preset })}
+            </button>
+          {/each}
+        </div>
+        <div class="custom-steps-box">
+          <input
+            type="number"
+            min="1"
+            max="200"
+            class="cap-input mono tabular-nums custom-steps-input"
+            class:active-custom={isCustomCopilotSteps}
+            bind:value={customCopilotStepsInput}
+            placeholder={isCustomCopilotSteps
+              ? String(currentCopilotMaxSteps)
+              : $t('ai.settings.guardrails.copilotStepsCustomPlaceholder')}
+            disabled={updatingGuardrails}
+            on:keydown={(e) => {
+              if (e.key === 'Enter') applyCustomCopilotSteps()
+            }}
+          />
+          <Button
+            variant="secondary"
+            size="xs"
+            disabled={updatingGuardrails || !String(customCopilotStepsInput).trim()}
+            on:click={applyCustomCopilotSteps}
+          >
+            {$t('ai.settings.guardrails.copilotStepsApply')}
+          </Button>
+        </div>
+      </div>
+    </div>
+
+    <div class="pref-divider"></div>
+
+    <div class="pref-row">
+      <div class="pref-info">
+        <div class="pref-title-sm">
+          <Icon name="sparkles" size={13} />
+          <span>{$t('ai.settings.guardrails.copilotShowThinkingTitle')}</span>
+        </div>
+        <div class="pref-desc">{$t('ai.settings.guardrails.copilotShowThinkingDesc')}</div>
+      </div>
+      <label class="switch">
+        <input
+          type="checkbox"
+          checked={$aiConfig.copilot_show_thinking}
+          disabled={updatingGuardrails}
+          on:change={(e) => updateGuardrails({ copilot_show_thinking: e.currentTarget.checked })}
+        />
+        <span class="switch-track"></span>
+      </label>
+    </div>
   </div>
 
   <!-- Token Usage & History Card -->
@@ -1739,6 +1834,42 @@
     align-items: center;
     gap: 5px;
     flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  .copilot-steps-row {
+    align-items: flex-start;
+  }
+
+  .copilot-steps-controls {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .custom-steps-box {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .custom-steps-input {
+    width: 82px;
+    height: 26px;
+    padding: 0 8px;
+    font-size: var(--text-xs);
+  }
+
+  .custom-steps-input.active-custom {
+    border-color: var(--accent-border);
+  }
+
+  .size-chip.unlimited-chip.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
   }
 
   .size-chip {

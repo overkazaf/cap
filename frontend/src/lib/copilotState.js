@@ -4,7 +4,13 @@ import { locale, translate } from './i18n.js'
 import { navigate } from './navigation.js'
 import { toast } from './toast.js'
 import { activeRECase } from './notebookState.js'
-import { activeAIProfile } from './aiState.js'
+import {
+  aiConfig,
+  activeAIProfile,
+  setAIConfigSnapshot,
+  normalizeCopilotMaxSteps,
+  AI_COPILOT_DEFAULT_MAX_STEPS,
+} from './aiState.js'
 import { state as captureState } from './captureState.js'
 import {
   openSwarmExpandedPane,
@@ -163,6 +169,47 @@ export function newEmptyCopilotSession(caseId = '') {
   }
 }
 
+const STORAGE_MAX_STEPS_KEY = 'cap.copilot.maxSteps'
+const STORAGE_SHOW_THINKING_KEY = 'cap.copilot.showThinking'
+const MAX_LIVE_THINKING_CHARS = 24000
+
+function safeStorageGet(key) {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(key)
+    }
+  } catch (_) {}
+  return null
+}
+
+function safeStorageSet(key, val) {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(key, String(val))
+    }
+  } catch (_) {}
+}
+
+function readInitialMaxSteps() {
+  const fromCfg = get(aiConfig)?.copilot_max_steps
+  if (fromCfg !== undefined && fromCfg !== null && fromCfg !== 0) {
+    return normalizeCopilotMaxSteps(fromCfg)
+  }
+  const saved = safeStorageGet(STORAGE_MAX_STEPS_KEY)
+  if (saved !== null && saved !== '') {
+    return normalizeCopilotMaxSteps(saved)
+  }
+  return AI_COPILOT_DEFAULT_MAX_STEPS
+}
+
+function readInitialShowThinking() {
+  const saved = safeStorageGet(STORAGE_SHOW_THINKING_KEY)
+  if (saved === 'false') return false
+  if (saved === 'true') return true
+  const fromCfg = get(aiConfig)?.copilot_show_thinking
+  return typeof fromCfg === 'boolean' ? fromCfg : true
+}
+
 // Primary Copilot Session & Live Status Stores
 export const copilotSession = writable(newEmptyCopilotSession())
 export const copilotRunning = writable(false)
@@ -170,6 +217,36 @@ export const copilotLiveStatus = writable('')
 export const copilotLiveToolSteps = writable([])
 export const copilotContextModule = writable('flows')
 export const copilotSelectedFlowId = writable('')
+
+// Configurable Loop Budget & Live Reasoning Stream Stores
+export const copilotMaxSteps = writable(readInitialMaxSteps())
+export const copilotShowThinking = writable(readInitialShowThinking())
+export const copilotLiveRound = writable(0)
+export const copilotLiveMaxSteps = writable(readInitialMaxSteps())
+export const copilotLiveThinking = writable('')
+export const copilotLiveTimeline = writable([])
+export const copilotLiveStartedAt = writable(0)
+export const copilotLiveActiveTool = writable('')
+
+// Keep Copilot loop & thinking preferences synced whenever backend aiConfig refreshes.
+let hasSyncedAIConfig = false
+aiConfig.subscribe(($cfg) => {
+  if (!$cfg || typeof $cfg !== 'object') return
+  if (!hasSyncedAIConfig) {
+    hasSyncedAIConfig = true
+    // Only overwrite localStorage defaults once backend snapshot has profiles or non-default settings;
+    // on initial mount refreshAIConfig() updates aiConfig cleanly.
+  }
+  if ($cfg.copilot_max_steps !== undefined && $cfg.copilot_max_steps !== 0) {
+    const norm = normalizeCopilotMaxSteps($cfg.copilot_max_steps)
+    copilotMaxSteps.set(norm)
+    safeStorageSet(STORAGE_MAX_STEPS_KEY, norm)
+  }
+  if (typeof $cfg.copilot_show_thinking === 'boolean') {
+    copilotShowThinking.set($cfg.copilot_show_thinking)
+    safeStorageSet(STORAGE_SHOW_THINKING_KEY, $cfg.copilot_show_thinking ? 'true' : 'false')
+  }
+})
 
 // Live Cross-Module Action Bus Stores (consumed by Flows.svelte, Capture.svelte, AIAgentDrawer.svelte)
 export const copilotFlowFilter = writable(null)
@@ -183,6 +260,8 @@ let loadSessionGen = 0
 let flowSelectSeq = 0
 let captureDoctorSeq = 0
 let optimisticMsgSeq = 0
+let timelineEntrySeq = 0
+let lastThinkingRound = 0
 
 function appApi() {
   if (typeof window === 'undefined') return null
@@ -213,6 +292,54 @@ function normalizeStringArray(raw) {
     out.push(clean)
   }
   return out
+}
+
+export function formatToolArgsSummary(args) {
+  if (!args || typeof args !== 'object') return ''
+  const entries = Object.entries(args).filter(([, v]) => v !== undefined && v !== null && v !== '')
+  if (entries.length === 0) return ''
+  entries.sort(([a], [b]) => a.localeCompare(b))
+  const parts = []
+  for (const [k, v] of entries.slice(0, 3)) {
+    let str
+    if (typeof v === 'string') {
+      const clean = v.trim()
+      str = `"${clean.length > 34 ? clean.slice(0, 34) + '…' : clean}"`
+    } else {
+      try {
+        const s = JSON.stringify(v)
+        str = s.length > 34 ? s.slice(0, 34) + '…' : s
+      } catch (_) {
+        str = String(v)
+      }
+    }
+    parts.push(`${k}=${str}`)
+  }
+  const suffix = entries.length > 3 ? ` (+${entries.length - 3})` : ''
+  return parts.join(' · ') + suffix
+}
+
+export function normalizeCopilotReasoningStep(raw, fallbackIndex = 0) {
+  if (!raw || typeof raw !== 'object') return null
+  const round = toNonNegInt(raw.round, fallbackIndex + 1)
+  const thought = typeof raw.thought === 'string' ? raw.thought.trim() : ''
+  const thinking = typeof raw.thinking === 'string' ? raw.thinking.trim() : ''
+  const tool = typeof raw.tool === 'string' ? raw.tool.trim() : ''
+  const argsSummary = typeof raw.args_summary === 'string' ? raw.args_summary.trim() : ''
+  const resultSummary = typeof raw.result_summary === 'string' ? raw.result_summary.trim() : ''
+  const status = typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : 'done'
+  const durationMs = toNonNegInt(raw.duration_ms, 0)
+  if (!thought && !thinking && !tool) return null
+  return {
+    round,
+    thought,
+    thinking,
+    tool,
+    args_summary: argsSummary,
+    result_summary: resultSummary,
+    status: status || 'done',
+    duration_ms: durationMs,
+  }
 }
 
 export function normalizeCopilotToolStep(raw) {
@@ -254,6 +381,9 @@ export function normalizeCopilotMessage(raw, fallbackIndex = 0) {
   if (!raw || typeof raw !== 'object') return null
   const role = raw.role === 'user' ? 'user' : 'assistant'
   const id = String(raw.id || '').trim() || `msg_${role}_${fallbackIndex}_${Date.now()}`
+  const reasoningSteps = Array.isArray(raw.reasoning_steps)
+    ? raw.reasoning_steps.map((rs, idx) => normalizeCopilotReasoningStep(rs, idx)).filter(Boolean)
+    : []
   const toolSteps = Array.isArray(raw.tool_steps)
     ? raw.tool_steps.map((s) => normalizeCopilotToolStep(s)).filter(Boolean)
     : []
@@ -267,6 +397,7 @@ export function normalizeCopilotMessage(raw, fallbackIndex = 0) {
     module: typeof raw.module === 'string' ? raw.module.trim() : '',
     content: typeof raw.content === 'string' ? raw.content : '',
     thinking: typeof raw.thinking === 'string' ? raw.thinking : '',
+    reasoning_steps: reasoningSteps,
     tool_steps: toolSteps,
     actions,
     next_suggestions: nextSuggestions,
@@ -326,6 +457,206 @@ export function setCopilotSelectedFlowId(flowId) {
 
 export function clearCopilotFlowFilter() {
   copilotFlowFilter.set(null)
+}
+
+export async function setCopilotMaxSteps(value) {
+  const norm = normalizeCopilotMaxSteps(value)
+  copilotMaxSteps.set(norm)
+  safeStorageSet(STORAGE_MAX_STEPS_KEY, norm)
+  const api = appApi()
+  if (api?.UpdateAISettings) {
+    try {
+      const updated = await api.UpdateAISettings({ copilot_max_steps: norm })
+      if (updated && typeof updated === 'object') {
+        setAIConfigSnapshot(updated)
+      }
+    } catch (_) {}
+  }
+  return norm
+}
+
+export async function setCopilotShowThinking(enabled) {
+  const flag = Boolean(enabled)
+  copilotShowThinking.set(flag)
+  safeStorageSet(STORAGE_SHOW_THINKING_KEY, flag ? 'true' : 'false')
+  const api = appApi()
+  if (api?.UpdateAISettings) {
+    try {
+      const updated = await api.UpdateAISettings({ copilot_show_thinking: flag })
+      if (updated && typeof updated === 'object') {
+        setAIConfigSnapshot(updated)
+      }
+    } catch (_) {}
+  }
+  return flag
+}
+
+function resetLiveCopilotBuffers(keepStatus = false) {
+  copilotRunning.set(false)
+  if (!keepStatus) {
+    copilotLiveStatus.set('')
+  }
+  copilotLiveToolSteps.set([])
+  copilotLiveRound.set(0)
+  copilotLiveThinking.set('')
+  copilotLiveTimeline.set([])
+  copilotLiveStartedAt.set(0)
+  copilotLiveActiveTool.set('')
+  lastThinkingRound = 0
+}
+
+function appendLiveThinkingText(delta, round = 0) {
+  if (!delta) return
+  copilotLiveThinking.update((prev) => {
+    let next = prev || ''
+    if (round > 0 && lastThinkingRound > 0 && round !== lastThinkingRound && next.trim()) {
+      next += `\n\n── R${round} ──\n`
+    }
+    if (round > 0) {
+      lastThinkingRound = round
+    }
+    next += delta
+    if (next.length > MAX_LIVE_THINKING_CHARS) {
+      next = '…' + next.slice(next.length - MAX_LIVE_THINKING_CHARS)
+    }
+    return next
+  })
+}
+
+function upsertTimelineThought(list, round, thought) {
+  const items = Array.isArray(list) ? [...list] : []
+  if (!thought) return items
+  // Attach to an existing step entry for this round that doesn't have a thought yet, or update if same round without tool.
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]
+    if (it.kind === 'step' && it.round === round && !it.tool) {
+      items[i] = { ...it, thought }
+      return items
+    }
+  }
+  items.push({
+    id: `tl_${++timelineEntrySeq}`,
+    kind: 'step',
+    round: round || 1,
+    thought,
+    tool: '',
+    argsSummary: '',
+    status: 'thinking',
+    summary: '',
+    output: '',
+    durationMs: 0,
+  })
+  return items
+}
+
+function upsertTimelineToolCall(list, round, step) {
+  const items = Array.isArray(list) ? [...list] : []
+  if (!step) return items
+  const argsSummary = formatToolArgsSummary(step.args)
+  // Attach tool to the latest thought entry for this round if it has no tool yet.
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]
+    if (it.kind === 'step' && (!round || it.round === round) && !it.tool) {
+      items[i] = {
+        ...it,
+        round: round || it.round || 1,
+        tool: step.tool,
+        argsSummary,
+        status: 'running',
+      }
+      return items
+    }
+  }
+  items.push({
+    id: `tl_${++timelineEntrySeq}`,
+    kind: 'step',
+    round: round || 1,
+    thought: '',
+    tool: step.tool,
+    argsSummary,
+    status: 'running',
+    summary: '',
+    output: '',
+    durationMs: 0,
+  })
+  return items
+}
+
+function upsertTimelineToolDone(list, round, step) {
+  const items = Array.isArray(list) ? [...list] : []
+  if (!step) return items
+  const argsSummary = formatToolArgsSummary(step.args)
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]
+    if (it.kind === 'step' && it.tool === step.tool && it.status === 'running') {
+      items[i] = {
+        ...it,
+        round: round || it.round || 1,
+        argsSummary: argsSummary || it.argsSummary,
+        status: step.status || 'done',
+        summary: step.summary || '',
+        output: step.output || '',
+        durationMs: toNonNegInt(step.duration_ms, 0),
+      }
+      return items
+    }
+  }
+  // Handle immediate tool_done (e.g. loop_guard or unknown tool) attached to current round thought if present.
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]
+    if (it.kind === 'step' && round > 0 && it.round === round && !it.tool) {
+      items[i] = {
+        ...it,
+        tool: step.tool,
+        argsSummary,
+        status: step.status || 'done',
+        summary: step.summary || '',
+        output: step.output || '',
+        durationMs: toNonNegInt(step.duration_ms, 0),
+      }
+      return items
+    }
+  }
+  items.push({
+    id: `tl_${++timelineEntrySeq}`,
+    kind: 'step',
+    round: round || 1,
+    thought: '',
+    tool: step.tool,
+    argsSummary,
+    status: step.status || 'done',
+    summary: step.summary || '',
+    output: step.output || '',
+    durationMs: toNonNegInt(step.duration_ms, 0),
+  })
+  return items
+}
+
+function upsertTimelineNudge(list, round, note, ackMessage = '', acknowledged = false) {
+  const items = Array.isArray(list) ? [...list] : []
+  const cleanNote = String(note || '').trim()
+  if (!cleanNote) return items
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i]
+    if (it.kind === 'nudge' && it.note === cleanNote && !it.acknowledged) {
+      items[i] = {
+        ...it,
+        round: round || it.round,
+        ackMessage: ackMessage || it.ackMessage,
+        acknowledged: acknowledged || it.acknowledged,
+      }
+      return items
+    }
+  }
+  items.push({
+    id: `tl_nudge_${++timelineEntrySeq}`,
+    kind: 'nudge',
+    round: round || get(copilotLiveRound) || 1,
+    note: cleanNote,
+    ackMessage,
+    acknowledged,
+  })
+  return items
 }
 
 function upsertLiveToolStep(prevList, step) {
@@ -702,6 +1033,10 @@ export async function sendAICopilotMessage(req = {}, callbacks = {}) {
     req.profile_id !== undefined ? req.profile_id : get(activeAIProfile)?.id || ''
   ).trim()
   const activeLoc = String(req.locale || get(locale) || 'en').trim()
+  const maxSteps =
+    req.max_steps !== undefined && req.max_steps !== 0
+      ? normalizeCopilotMaxSteps(req.max_steps)
+      : get(copilotMaxSteps)
 
   const payload = {
     case_id: targetCaseId,
@@ -711,6 +1046,7 @@ export async function sendAICopilotMessage(req = {}, callbacks = {}) {
     device_serial: deviceSerial,
     profile_id: profileId,
     locale: activeLoc,
+    max_steps: maxSteps,
   }
 
   // Optimistically append user message so conversation feels responsive immediately
@@ -721,6 +1057,7 @@ export async function sendAICopilotMessage(req = {}, callbacks = {}) {
     module: mod,
     content: cleanMessage,
     thinking: '',
+    reasoning_steps: [],
     tool_steps: [],
     actions: [],
     next_suggestions: [],
@@ -745,6 +1082,13 @@ export async function sendAICopilotMessage(req = {}, callbacks = {}) {
 
   copilotRunning.set(true)
   copilotLiveToolSteps.set([])
+  copilotLiveRound.set(1)
+  copilotLiveMaxSteps.set(maxSteps)
+  copilotLiveThinking.set('')
+  copilotLiveTimeline.set([])
+  copilotLiveStartedAt.set(Date.now())
+  copilotLiveActiveTool.set('')
+  lastThinkingRound = 0
   copilotLiveStatus.set(translate('copilot.live.thinking'))
 
   try {
@@ -753,9 +1097,7 @@ export async function sendAICopilotMessage(req = {}, callbacks = {}) {
     if (reply) {
       copilotSession.update((prev) => mergeAssistantReplyIntoSession(prev, reply, targetCaseId))
     }
-    copilotRunning.set(false)
-    copilotLiveStatus.set('')
-    copilotLiveToolSteps.set([])
+    resetLiveCopilotBuffers(false)
 
     if (reply) {
       await autoApplySafeMessageActions(reply, {
@@ -765,10 +1107,34 @@ export async function sendAICopilotMessage(req = {}, callbacks = {}) {
     }
     return reply
   } catch (err) {
-    copilotRunning.set(false)
-    copilotLiveStatus.set('')
-    copilotLiveToolSteps.set([])
+    resetLiveCopilotBuffers(false)
     throw err
+  }
+}
+
+/**
+ * Sends a live mid-run steering note ("nudge") to an active Cipher turn
+ * without cancelling or interrupting ongoing analysis.
+ */
+export async function nudgeAICopilot(caseId, rawNote) {
+  const cleanNote = String(rawNote || '').trim()
+  if (!cleanNote) return false
+  const api = appApi()
+  if (!api?.NudgeAICopilot) {
+    return false
+  }
+  const targetId = resolveCaseId(caseId)
+  try {
+    const accepted = Boolean(await api.NudgeAICopilot(targetId, cleanNote))
+    if (accepted) {
+      const displayNote = cleanNote.replace(/^\[wrap_up\]\s*/i, '').trim() || cleanNote
+      copilotLiveTimeline.update((list) =>
+        upsertTimelineNudge(list, get(copilotLiveRound) || 1, displayNote, '', false)
+      )
+    }
+    return accepted
+  } catch (_) {
+    return false
   }
 }
 
@@ -778,22 +1144,16 @@ export async function sendAICopilotMessage(req = {}, callbacks = {}) {
 export async function cancelAICopilot(caseId) {
   const api = appApi()
   if (!api?.CancelAICopilot) {
-    copilotRunning.set(false)
-    copilotLiveStatus.set('')
-    copilotLiveToolSteps.set([])
+    resetLiveCopilotBuffers(false)
     return false
   }
   const targetId = resolveCaseId(caseId)
   try {
     const cancelled = Boolean(await api.CancelAICopilot(targetId))
-    copilotRunning.set(false)
-    copilotLiveStatus.set('')
-    copilotLiveToolSteps.set([])
+    resetLiveCopilotBuffers(false)
     return cancelled
   } catch (_) {
-    copilotRunning.set(false)
-    copilotLiveStatus.set('')
-    copilotLiveToolSteps.set([])
+    resetLiveCopilotBuffers(false)
     return false
   }
 }
@@ -809,9 +1169,7 @@ export async function clearAICopilotSession(caseId) {
   const targetId = resolveCaseId(caseId)
   await api.ClearAICopilotSession(targetId)
   copilotSession.set(newEmptyCopilotSession(targetId))
-  copilotRunning.set(false)
-  copilotLiveStatus.set('')
-  copilotLiveToolSteps.set([])
+  resetLiveCopilotBuffers(false)
   copilotAppliedActionIds.set({})
 }
 
@@ -830,20 +1188,82 @@ export function applyCopilotEvent(ev, callbacks = {}) {
 
   const phase = String(ev.phase || '').trim().toLowerCase()
   const message = typeof ev.message === 'string' ? ev.message.trim() : ''
+  const thought = typeof ev.thought === 'string' ? ev.thought.trim() : ''
+  const thinkingDelta = typeof ev.thinking_delta === 'string' ? ev.thinking_delta : ''
+  const round = toNonNegInt(ev.round, 0)
+  const hasMaxSteps = ev.max_steps !== undefined && ev.max_steps !== null && Number(ev.max_steps) !== 0
+  const maxSteps = hasMaxSteps ? normalizeCopilotMaxSteps(ev.max_steps) : null
   const toolStep = ev.tool_step ? normalizeCopilotToolStep(ev.tool_step) : null
+
+  if (round > 0) {
+    copilotLiveRound.set(round)
+  }
+  if (maxSteps !== null) {
+    copilotLiveMaxSteps.set(maxSteps)
+  }
+
+  const ensureStarted = () => {
+    if (!get(copilotLiveStartedAt)) {
+      copilotLiveStartedAt.set(Date.now())
+    }
+  }
 
   switch (phase) {
     case 'thinking': {
       copilotRunning.set(true)
+      ensureStarted()
+      copilotLiveActiveTool.set('')
       copilotLiveStatus.set(message || translate('copilot.live.thinking'))
+      break
+    }
+
+    case 'thinking_delta': {
+      copilotRunning.set(true)
+      ensureStarted()
+      if (thinkingDelta) {
+        appendLiveThinkingText(thinkingDelta, round)
+      }
+      break
+    }
+
+    case 'thought': {
+      copilotRunning.set(true)
+      ensureStarted()
+      if (thinkingDelta) {
+        appendLiveThinkingText(thinkingDelta, round)
+      }
+      if (thought) {
+        copilotLiveTimeline.update((list) => upsertTimelineThought(list, round || get(copilotLiveRound) || 1, thought))
+        copilotLiveStatus.set(thought)
+      }
+      break
+    }
+
+    case 'nudge': {
+      copilotRunning.set(true)
+      ensureStarted()
+      const displayNote = thought.replace(/^\[wrap_up\]\s*/i, '').trim() || thought
+      if (displayNote) {
+        copilotLiveTimeline.update((list) =>
+          upsertTimelineNudge(list, round || get(copilotLiveRound) || 1, displayNote, message, true)
+        )
+      }
+      if (message) {
+        copilotLiveStatus.set(message)
+      }
       break
     }
 
     case 'tool_call': {
       copilotRunning.set(true)
+      ensureStarted()
       if (toolStep) {
         const runningStep = { ...toolStep, status: 'running' }
+        copilotLiveActiveTool.set(runningStep.tool)
         copilotLiveToolSteps.update((list) => upsertLiveToolStep(list, runningStep))
+        copilotLiveTimeline.update((list) =>
+          upsertTimelineToolCall(list, round || get(copilotLiveRound) || 1, runningStep)
+        )
         copilotLiveStatus.set(
           message || translate('copilot.live.toolCall', { tool: runningStep.tool })
         )
@@ -854,8 +1274,12 @@ export function applyCopilotEvent(ev, callbacks = {}) {
     }
 
     case 'tool_done': {
+      copilotLiveActiveTool.set('')
       if (toolStep) {
         copilotLiveToolSteps.update((list) => upsertLiveToolStep(list, toolStep))
+        copilotLiveTimeline.update((list) =>
+          upsertTimelineToolDone(list, round || get(copilotLiveRound) || 1, toolStep)
+        )
         copilotLiveStatus.set(
           message || translate('copilot.live.toolDone', { tool: toolStep.tool })
         )
@@ -880,9 +1304,7 @@ export function applyCopilotEvent(ev, callbacks = {}) {
         )
       }
 
-      copilotRunning.set(false)
-      copilotLiveStatus.set('')
-      copilotLiveToolSteps.set([])
+      resetLiveCopilotBuffers(false)
 
       if (normalizedReply) {
         void autoApplySafeMessageActions(normalizedReply, {
@@ -894,16 +1316,13 @@ export function applyCopilotEvent(ev, callbacks = {}) {
     }
 
     case 'error': {
-      copilotRunning.set(false)
-      copilotLiveToolSteps.set([])
+      resetLiveCopilotBuffers(true)
       copilotLiveStatus.set(message || '')
       break
     }
 
     case 'cancelled': {
-      copilotRunning.set(false)
-      copilotLiveToolSteps.set([])
-      copilotLiveStatus.set('')
+      resetLiveCopilotBuffers(false)
       break
     }
 

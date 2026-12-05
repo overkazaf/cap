@@ -44,6 +44,16 @@
   let refreshingEnv = false
   let serverBusy = false
 
+  // Compatibility & Stability Advisor state
+  let compatReport = null
+  let checkingCompat = false
+  let showCompatPanel = false
+  let compatDismissed = false
+  let applyingFix = ''
+  let syncingHost = false
+  let compatSeq = 0
+  let compatDebounceTimer = null
+
   // Inline Deploy & Runtime Config panels
   let showDeployPanel = false
   let deployVersion = ''
@@ -242,6 +252,20 @@
       ? 'warning'
       : 'danger'
 
+  $: compatIssues = compatReport?.issues || []
+  $: compatRecommended = compatReport?.recommended_versions || []
+  $: compatPrimaryVer = compatRecommended.find((r) => r.primary)?.version || compatRecommended[0]?.version || ''
+  $: selectedStableVer = /^\d+\.\d+\.\d+$/.test(deployVersion.trim()) ? deployVersion.trim() : compatPrimaryVer
+  $: compatBadgeVariant = compatReport?.risk_level === 'high'
+    ? 'danger'
+    : compatReport?.risk_level === 'caution'
+      ? 'warning'
+      : 'success'
+  $: showCompatCard = Boolean(
+    compatReport && (showCompatPanel || showDeployPanel || (compatReport.risk_level === 'high' && !compatDismissed))
+  )
+  $: startupLogText = serverStatus?.startup_log || compatReport?.startup_log || ''
+
   // Register Command Palette shortcuts
   $: {
     const _t = $t
@@ -372,6 +396,7 @@
         await refreshServerStatus()
       } else {
         serverStatus = null
+        compatReport = null
       }
     } finally {
       refreshingEnv = false
@@ -382,6 +407,7 @@
     const app = api()
     if (!app?.GetFridaServerStatus || !selectedDevice) {
       serverStatus = null
+      compatReport = null
       return
     }
     try {
@@ -390,6 +416,97 @@
         deployPort = serverStatus.port
       }
     } catch (_) {}
+    await diagnoseCompatibility(deployVersion)
+  }
+
+  async function diagnoseCompatibility(targetVer = deployVersion) {
+    const app = api()
+    if (!app?.DiagnoseFridaCompatibility || !selectedDevice) {
+      compatReport = null
+      return
+    }
+    const reqId = ++compatSeq
+    checkingCompat = true
+    try {
+      const rep = await app.DiagnoseFridaCompatibility(
+        selectedDevice,
+        Number(deployPort) || 27042,
+        String(targetVer || '').trim()
+      )
+      if (reqId === compatSeq && rep) {
+        compatReport = rep
+      }
+    } catch (_) {
+    } finally {
+      if (reqId === compatSeq) {
+        checkingCompat = false
+      }
+    }
+  }
+
+  function scheduleCompatibilityCheck() {
+    if (compatDebounceTimer) clearTimeout(compatDebounceTimer)
+    compatDismissed = false
+    compatDebounceTimer = setTimeout(() => {
+      diagnoseCompatibility(deployVersion)
+    }, 280)
+  }
+
+  async function applyStabilityFix(action) {
+    const app = api()
+    if (!app?.ApplyFridaStabilityFix || !selectedDevice || applyingFix) return
+    applyingFix = action
+    try {
+      const res = await app.ApplyFridaStabilityFix(selectedDevice, action)
+      if (res?.status) {
+        serverStatus = res.status
+      }
+      toast.success(translate('frida.toast.fixApplied', { msg: res?.message || action }))
+      await diagnoseCompatibility(deployVersion)
+    } catch (e) {
+      toast.error(translate('frida.toast.fixFailed', { err: e?.message || e }))
+      await refreshServerStatus()
+    } finally {
+      applyingFix = ''
+    }
+  }
+
+  function selectRecommendedVersion(ver) {
+    if (!ver) return
+    deployVersion = ver
+    compatDismissed = false
+    diagnoseCompatibility(ver)
+  }
+
+  async function deployRecommendedVersion(ver) {
+    if (!ver || deploying) return
+    deployVersion = ver
+    showDeployPanel = true
+    showRuntimePanel = false
+    await handleDeployServer()
+  }
+
+  async function syncHostFrida(ver) {
+    const app = api()
+    if (!app?.SyncHostFridaVersion || !ver || syncingHost) return
+    syncingHost = true
+    try {
+      const res = await app.SyncHostFridaVersion(ver)
+      if (res?.toolchain) {
+        toolchain = res.toolchain
+      }
+      toast.success(translate('frida.toast.hostSynced', { version: res?.installed_version || ver }))
+      await refreshServerStatus()
+    } catch (e) {
+      toast.error(translate('frida.toast.hostSyncFailed', { err: e?.message || e }))
+    } finally {
+      syncingHost = false
+    }
+  }
+
+  function switchToLaunchAttach() {
+    mode = 'launch_attach'
+    toast.info(translate('frida.toast.switchedLaunchAttach'))
   }
 
   async function loadScripts() {
@@ -449,12 +566,15 @@
         serial: selectedDevice,
         binary_path: serverStatus?.binary_path || '',
         port: Number(deployPort) || 27042,
-        listen_host: '0.0.0.0',
+        listen_host: '127.0.0.1',
         forward_port: true,
+        safe_mode: true,
       })
       toast.success(translate('frida.toast.serverStarted', { serial: selectedDevice }))
+      await diagnoseCompatibility(deployVersion)
     } catch (e) {
       toast.error(translate('frida.toast.serverFailed', { err: e?.message || e }))
+      await refreshServerStatus()
     } finally {
       serverBusy = false
     }
@@ -471,6 +591,7 @@
         Number(deployPort) || 27042
       )
       toast.info(translate('frida.toast.serverStopped'))
+      await diagnoseCompatibility(deployVersion)
     } catch (e) {
       toast.error(translate('frida.toast.serverFailed', { err: e?.message || e }))
     } finally {
@@ -493,12 +614,14 @@
         port: Number(deployPort) || 27042,
         auto_start: deployAutoStart,
         forward_port: deployForwardPort,
+        safe_mode: true,
       })
       if (res?.status) {
         serverStatus = res.status
       } else {
         await refreshServerStatus()
       }
+      await diagnoseCompatibility(deployVersion)
       toast.success(translate('frida.toast.deployDone', { msg: res?.message || 'OK' }))
       showDeployPanel = false
     } catch (e) {
@@ -546,7 +669,7 @@
     if (p.running && p.pid > 0) {
       mode = 'attach'
     } else {
-      mode = 'spawn'
+      mode = compatReport?.recommend_launch_attach ? 'launch_attach' : 'spawn'
     }
     showProcPicker = false
   }
@@ -907,7 +1030,7 @@
     if (!h) return
     if (h.serial) selectedDevice = h.serial
     if (h.target) target = h.target
-    if (h.mode === 'spawn' || h.mode === 'attach') mode = h.mode
+    if (h.mode === 'spawn' || h.mode === 'attach' || h.mode === 'launch_attach') mode = h.mode
     if (h.leftTab) leftTab = h.leftTab
     if (h.scriptCode) {
       scriptId = ''
@@ -996,6 +1119,7 @@
 
   onDestroy(() => {
     if (clockTimer) clearInterval(clockTimer)
+    if (compatDebounceTimer) clearTimeout(compatDebounceTimer)
     if (unsubHandoff) unsubHandoff()
     if (unregisterCmds) unregisterCmds()
     for (const off of unsubs) {
@@ -1101,6 +1225,35 @@
       >
         {$t('frida.topbar.deployServer')}
       </Button>
+
+      {#if compatReport}
+        <button
+          type="button"
+          class="compat-pill risk-{compatReport.risk_level}"
+          class:active={showCompatCard}
+          title={$t('frida.topbar.compatTitle')}
+          on:click={() => {
+            if (showCompatCard) {
+              showCompatPanel = false
+              compatDismissed = true
+            } else {
+              showCompatPanel = true
+              compatDismissed = false
+            }
+          }}
+        >
+          <Badge variant={compatBadgeVariant} size="xs" dot pulse={compatReport.risk_level === 'high'}>
+            {#if compatReport.risk_level === 'high'}
+              {$t('frida.topbar.compatHigh', { count: compatIssues.length })}
+            {:else if compatReport.risk_level === 'caution'}
+              {$t('frida.topbar.compatCaution', { count: compatIssues.length })}
+            {:else}
+              {$t('frida.topbar.compatSafe')}
+            {/if}
+          </Badge>
+          <Icon name={showCompatCard ? 'chevron-up' : 'chevron-down'} size={11} />
+        </button>
+      {/if}
     </div>
 
     <div class="env-spacer"></div>
@@ -1129,6 +1282,233 @@
     </button>
   </section>
 
+  <!-- Device Compatibility & Anti-Reboot Advisor Card -->
+  {#if showCompatCard && compatReport}
+    <section class="compat-card risk-{compatReport.risk_level}">
+      <div class="compat-head">
+        <div class="compat-head-left">
+          <span class="compat-icon risk-{compatReport.risk_level}">
+            <Icon
+              name={compatReport.risk_level === 'high'
+                ? 'alert-circle'
+                : compatReport.risk_level === 'caution'
+                  ? 'alert-triangle'
+                  : 'shield-check'}
+              size={14}
+            />
+          </span>
+          <div class="compat-title-block">
+            <div class="compat-title-row">
+              <span class="compat-title">{$t('frida.compat.title')}</span>
+              <Badge variant={compatBadgeVariant} size="xs" dot>
+                {#if compatReport.risk_level === 'high'}
+                  {$t('frida.compat.riskHigh')}
+                {:else if compatReport.risk_level === 'caution'}
+                  {$t('frida.compat.riskCaution')}
+                {:else}
+                  {$t('frida.compat.riskSafe')}
+                {/if}
+              </Badge>
+              <span class="compat-device mono truncate">{compatReport.device_summary}</span>
+            </div>
+            <div class="compat-env-pills">
+              {#if compatReport.is_pixel_tensor}
+                <Badge variant="purple" size="xs" mono>{$t('frida.compat.pillPixelTensor')}</Badge>
+              {/if}
+              {#if compatReport.selinux_mode}
+                <Badge
+                  variant={compatReport.selinux_mode === 'Enforcing' ? 'warning' : 'success'}
+                  size="xs"
+                  mono
+                >
+                  {$t('frida.compat.pillSelinux', { val: compatReport.selinux_mode })}
+                </Badge>
+              {/if}
+              {#if compatReport.android_sdk >= 33}
+                <Badge
+                  variant={compatReport.usap_enabled === 'false'
+                    ? 'success'
+                    : compatReport.usap_enabled === 'true'
+                      ? 'warning'
+                      : 'neutral'}
+                  size="xs"
+                  mono
+                >
+                  {#if compatReport.usap_enabled === 'true'}
+                    {$t('frida.compat.pillUsapOn')}
+                  {:else if compatReport.usap_enabled === 'false'}
+                    {$t('frida.compat.pillUsapOff')}
+                  {:else}
+                    {$t('frida.compat.pillUsapUnknown')}
+                  {/if}
+                </Badge>
+              {/if}
+              {#if compatReport.root_framework}
+                <Badge variant="neutral" size="xs" mono>
+                  {$t('frida.compat.pillRoot', { val: compatReport.root_framework })}
+                </Badge>
+              {/if}
+              {#if compatReport.zygisk_modules?.length > 0}
+                <Badge variant="warning" size="xs" mono>
+                  {$t('frida.compat.pillZygisk', { count: compatReport.zygisk_modules.length })}
+                </Badge>
+              {/if}
+              {#if compatReport.stale_temp_found}
+                <Badge variant="danger" size="xs" mono>{$t('frida.compat.pillStaleTemp')}</Badge>
+              {/if}
+            </div>
+          </div>
+        </div>
+        <div class="compat-head-actions">
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="refresh"
+            loading={checkingCompat}
+            on:click={() => diagnoseCompatibility(deployVersion)}
+          >
+            {$t('frida.compat.recheck')}
+          </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="x"
+            on:click={() => {
+              showCompatPanel = false
+              compatDismissed = true
+            }}
+          >
+            {$t('frida.compat.collapse')}
+          </Button>
+        </div>
+      </div>
+
+      {#if compatIssues.length > 0}
+        <div class="compat-issues">
+          {#each compatIssues as iss (iss.id + ':' + iss.title)}
+            <div class="compat-issue sev-{iss.severity}">
+              <span class="ci-icon sev-{iss.severity}">
+                <Icon
+                  name={iss.severity === 'critical'
+                    ? 'alert-circle'
+                    : iss.severity === 'warning'
+                      ? 'alert-triangle'
+                      : 'info'}
+                  size={13}
+                />
+              </span>
+              <div class="ci-body">
+                <div class="ci-title">{iss.title}</div>
+                <div class="ci-detail">{iss.detail}</div>
+              </div>
+              {#if iss.fix_action}
+                <Button
+                  variant={iss.severity === 'critical' ? 'primary' : 'secondary'}
+                  size="xs"
+                  icon="zap"
+                  loading={applyingFix === iss.fix_action}
+                  disabled={Boolean(applyingFix)}
+                  on:click={() => applyStabilityFix(iss.fix_action)}
+                >
+                  {applyingFix === iss.fix_action
+                    ? $t('frida.compat.applyingFix')
+                    : $t(`frida.compat.fixActions.${iss.fix_action}`)}
+                </Button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {:else}
+        <div class="compat-safe-note">
+          <Icon name="check-circle" size={13} />
+          <span>{$t('frida.compat.noIssuesSummary', { device: compatReport.device_summary })}</span>
+        </div>
+      {/if}
+
+      {#if compatReport.recommend_launch_attach && mode !== 'launch_attach'}
+        <div class="compat-tip-row">
+          <Icon name="shield" size={12} />
+          <span class="compat-tip-text">{$t('frida.compat.launchAttachHint')}</span>
+          <Button variant="secondary" size="xs" icon="shield-check" on:click={switchToLaunchAttach}>
+            {$t('frida.compat.useLaunchAttach')}
+          </Button>
+        </div>
+      {/if}
+
+      {#if startupLogText}
+        <div class="compat-log-box">
+          <div class="compat-log-head">
+            <Icon name="terminal" size={12} />
+            <span>{$t('frida.compat.startupLogTitle')}</span>
+          </div>
+          <pre class="compat-log-pre mono">{startupLogText}</pre>
+        </div>
+      {/if}
+
+      {#if compatRecommended.length > 0}
+        <div class="compat-picks-bar">
+          <span class="compat-picks-label">{$t('frida.compat.quickPicksLabel')}</span>
+          <div class="compat-picks-list">
+            {#each compatRecommended as rec (rec.version)}
+              <button
+                type="button"
+                class="ver-chip mono"
+                class:active={selectedStableVer === rec.version}
+                class:primary={rec.primary}
+                title={`${rec.label}: ${rec.note}`}
+                on:click={() => selectRecommendedVersion(rec.version)}
+              >
+                <span>v{rec.version}</span>
+                {#if rec.primary}
+                  <span class="ver-chip-tag">{$t('frida.compat.primaryTag')}</span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+          <div class="env-spacer"></div>
+          <div class="compat-picks-actions">
+            {#if selectedStableVer}
+              <Button
+                variant="primary"
+                size="xs"
+                icon="download"
+                loading={deploying}
+                disabled={!selectedDevice || deploying}
+                on:click={() => deployRecommendedVersion(selectedStableVer)}
+              >
+                {$t('frida.compat.deployStableBtn', { version: selectedStableVer })}
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="refresh"
+                loading={syncingHost}
+                disabled={syncingHost}
+                on:click={() => syncHostFrida(selectedStableVer)}
+              >
+                {syncingHost
+                  ? $t('frida.compat.syncingHost')
+                  : $t('frida.compat.syncHostBtn', { version: selectedStableVer })}
+              </Button>
+            {/if}
+            {#if serverStatus?.binary_path}
+              <Button
+                variant="ghost"
+                size="xs"
+                icon="refresh"
+                loading={applyingFix === 'graceful_restart'}
+                disabled={Boolean(applyingFix)}
+                on:click={() => applyStabilityFix('graceful_restart')}
+              >
+                {$t('frida.compat.fixActions.graceful_restart')}
+              </Button>
+            {/if}
+          </div>
+        </div>
+      {/if}
+    </section>
+  {/if}
+
   <!-- Optional Collapsible: Deploy frida-server Panel -->
   {#if showDeployPanel}
     <section class="drawer-panel cap-card">
@@ -1149,6 +1529,7 @@
             type="text"
             class="cap-input mono"
             bind:value={deployVersion}
+            on:input={scheduleCompatibilityCheck}
             placeholder={toolchain?.frida_version || $t('frida.deploy.versionPlaceholder')}
           />
         </label>
@@ -1339,6 +1720,19 @@
         on:click={() => (mode = 'spawn')}
       >
         {$t('frida.targetBar.modeSpawn')}
+      </button>
+      <button
+        type="button"
+        class="seg-btn"
+        class:active={mode === 'launch_attach'}
+        disabled={isSessionRunning}
+        title={$t('frida.targetBar.modeLaunchAttachTitle')}
+        on:click={() => (mode = 'launch_attach')}
+      >
+        <span>{$t('frida.targetBar.modeLaunchAttach')}</span>
+        {#if compatReport?.recommend_launch_attach}
+          <span class="seg-rec">{$t('frida.targetBar.modeRecommendedTag')}</span>
+        {/if}
       </button>
       <button
         type="button"
@@ -2801,5 +3195,344 @@
     flex: 1;
     min-width: 0;
     word-break: break-word;
+  }
+
+  /* ==================== Stability & Compatibility Advisor ==================== */
+  .compat-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast);
+  }
+
+  .compat-pill:hover,
+  .compat-pill.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--text-primary);
+  }
+
+  .compat-pill.risk-high {
+    border-color: var(--status-danger-border);
+    background: var(--status-danger-bg);
+  }
+
+  .compat-pill.risk-caution {
+    border-color: var(--status-warning-border);
+    background: var(--status-warning-bg);
+  }
+
+  .compat-card {
+    margin: 8px 14px 0;
+    padding: 10px 12px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .compat-card.risk-high {
+    border-color: var(--status-danger-border);
+    box-shadow: inset 3px 0 0 var(--status-danger);
+  }
+
+  .compat-card.risk-caution {
+    border-color: var(--status-warning-border);
+    box-shadow: inset 3px 0 0 var(--status-warning);
+  }
+
+  .compat-card.risk-safe {
+    border-color: var(--status-success-border);
+    box-shadow: inset 3px 0 0 var(--status-success);
+  }
+
+  .compat-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .compat-head-left {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .compat-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .compat-icon.risk-high {
+    color: var(--status-danger);
+    background: var(--status-danger-bg);
+  }
+
+  .compat-icon.risk-caution {
+    color: var(--status-warning);
+    background: var(--status-warning-bg);
+  }
+
+  .compat-icon.risk-safe {
+    color: var(--status-success);
+    background: var(--status-success-bg);
+  }
+
+  .compat-title-block {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .compat-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .compat-title {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .compat-device {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .compat-env-pills {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .compat-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .compat-issues {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+
+  .compat-issue {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .compat-issue.sev-critical {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+  }
+
+  .compat-issue.sev-warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+  }
+
+  .ci-icon {
+    flex-shrink: 0;
+    display: inline-flex;
+  }
+
+  .ci-icon.sev-critical {
+    color: var(--status-danger);
+  }
+
+  .ci-icon.sev-warning {
+    color: var(--status-warning);
+  }
+
+  .ci-icon.sev-info {
+    color: var(--status-info);
+  }
+
+  .ci-body {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .ci-title {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .ci-detail {
+    font-size: 11px;
+    color: var(--text-secondary);
+    line-height: 1.4;
+    margin-top: 2px;
+  }
+
+  .compat-safe-note {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    color: var(--status-success);
+  }
+
+  .compat-tip-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+  }
+
+  .compat-tip-text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .compat-log-box {
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--status-danger-border);
+    background: var(--bg-input);
+    overflow: hidden;
+  }
+
+  .compat-log-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .compat-log-pre {
+    margin: 0;
+    padding: 6px 8px;
+    max-height: 110px;
+    overflow: auto;
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .compat-picks-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .compat-picks-label {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .compat-picks-list {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .ver-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 23px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .ver-chip:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .ver-chip.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .ver-chip-tag {
+    font-size: 9.5px;
+    padding: 0 4px;
+    border-radius: var(--radius-xs);
+    background: var(--status-success-bg);
+    color: var(--status-success);
+    font-weight: 600;
+  }
+
+  .compat-picks-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .seg-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .seg-rec {
+    font-size: 9.5px;
+    line-height: 1.2;
+    padding: 1px 4px;
+    border-radius: var(--radius-xs);
+    background: var(--status-success-bg);
+    color: var(--status-success);
+    font-weight: 600;
   }
 </style>

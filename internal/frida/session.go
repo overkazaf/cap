@@ -9,11 +9,101 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/overkazaf/cap/internal/android"
 )
+
+var safePackageNameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+
+// ValidatePackageName verifies that an Android package name contains only safe
+// characters and cannot inject shell or ADB arguments.
+func ValidatePackageName(pkg string) error {
+	p := strings.TrimSpace(pkg)
+	if p == "" {
+		return fmt.Errorf("target package name is required")
+	}
+	if strings.HasPrefix(p, "-") || strings.Contains(p, "..") || !safePackageNameRe.MatchString(p) {
+		return fmt.Errorf("invalid Android package name %q (allowed: a-z, A-Z, 0-9, ., _, -)", pkg)
+	}
+	return nil
+}
+
+func isNumericPID(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	v, err := strconv.Atoi(s)
+	return err == nil && v > 0
+}
+
+func launchAppAndWaitPID(serial, pkg string, timeout time.Duration) (int, error) {
+	if err := ValidatePackageName(pkg); err != nil {
+		return 0, err
+	}
+	resolved, err := android.GetDeviceSerial(serial)
+	if err != nil {
+		return 0, err
+	}
+	if timeout <= 0 {
+		timeout = 4 * time.Second
+	}
+
+	// Launch app normally via Android Launcher without hooking zygote64
+	if out, launchErr := android.AdbCmd(resolved, "shell", "monkey", "-p", pkg, "-c", "android.intent.category.LAUNCHER", "1"); launchErr != nil {
+		return 0, fmt.Errorf("launch %s via ADB monkey: %w (%s)", pkg, launchErr, out)
+	}
+
+	deadline := time.Now().Add(timeout)
+	for {
+		if pidOut, err := android.AdbCmd(resolved, "shell", "pidof", pkg); err == nil {
+			if pid := parseFirstPositivePID(pidOut); pid > 0 {
+				return pid, nil
+			}
+		}
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return 0, fmt.Errorf("launched %s via ADB, but process PID did not appear within %s (verify the app launches normally on device)", pkg, timeout)
+}
+
+func parseFirstPositivePID(raw string) int {
+	for _, tok := range strings.Fields(raw) {
+		if pid, err := strconv.Atoi(strings.TrimSpace(tok)); err == nil && pid > 0 {
+			return pid
+		}
+	}
+	return 0
+}
+
+func diagnoseDetachReason(reason, mode string) string {
+	low := strings.ToLower(strings.TrimSpace(reason))
+	switch {
+	case strings.Contains(low, "device-lost"):
+		return "ADB/USB connection lost — if the device soft-rebooted (common on Pixel Tensor + Frida 16.5.x), switch from Spawn (-f) to Launch-then-Attach, disable USAP pool, and deploy Frida 16.4.10 (Android 14) or 16.6.6+ (Android 15)."
+	case strings.Contains(low, "server-terminated") || strings.Contains(low, "connection-closed") || strings.Contains(low, "transport"):
+		return "frida-server terminated unexpectedly on device. Clean /data/local/tmp/re.frida.server*, disable USAP pool, check SELinux mode, or switch away from Frida 16.5.x on Android 14–15."
+	case strings.Contains(low, "process-terminated") || strings.Contains(low, "process-replaced"):
+		if mode == ModeSpawn {
+			return "Target app exited or crashed during Spawn. Possible causes: anti-Frida detection (try stealth rename / anti-detect script), Frida 16.5.x ART regression, or Zygote64 hook instability — try Launch-then-Attach mode."
+		}
+		return "Target app exited or crashed while attached. Possible causes: anti-Frida detection (try stealth rename / anti-detect script) or Frida 16.5.x instability on Android 14–15 (try 16.4.10 or 16.6.6+)."
+	default:
+		return ""
+	}
+}
 
 // Manager owns the Frida script store, toolchain configuration, and active
 // instrumentation session lifecycle.
@@ -142,10 +232,12 @@ func (m *Manager) StartSession(cfg SessionConfig) (*SessionState, error) {
 	}
 
 	mode := strings.ToLower(strings.TrimSpace(cfg.Mode))
-	if mode != ModeSpawn && mode != ModeAttach {
+	if mode != ModeSpawn && mode != ModeAttach && mode != ModeLaunchAttach {
 		mode = ModeAttach
 	}
 	cfg.Mode = mode
+	originalMode := mode
+	originalTarget := cfg.Target
 
 	if cfg.RemoteHost == "" && cfg.Port > 0 && cfg.Port != DefaultPort {
 		cfg.RemoteHost = fmt.Sprintf("127.0.0.1:%d", cfg.Port)
@@ -183,6 +275,24 @@ func (m *Manager) StartSession(cfg SessionConfig) (*SessionState, error) {
 		return nil, fmt.Errorf("%s", msg)
 	}
 
+	// Zygote-free Launch-then-Attach: launch app normally via ADB, wait for PID, then attach without hooking zygote64.
+	driverCfg := cfg
+	launchedPID := 0
+	if originalMode == ModeLaunchAttach {
+		if isNumericPID(cfg.Target) {
+			launchedPID, _ = strconv.Atoi(cfg.Target)
+			driverCfg.Mode = ModeAttach
+		} else {
+			pid, launchErr := launchAppAndWaitPID(cfg.Serial, cfg.Target, 4*time.Second)
+			if launchErr != nil {
+				return nil, launchErr
+			}
+			launchedPID = pid
+			driverCfg.Mode = ModeAttach
+			driverCfg.Target = strconv.Itoa(pid)
+		}
+	}
+
 	// Stop any existing running session before starting a new one
 	_ = m.StopSession()
 
@@ -198,9 +308,9 @@ func (m *Manager) StartSession(cfg SessionConfig) (*SessionState, error) {
 	)
 
 	if driver == DriverPythonBridge {
-		cmd, stdin, tempFiles, err = buildPythonBridgeCmd(ctx, tc.PythonPath, cfg)
+		cmd, stdin, tempFiles, err = buildPythonBridgeCmd(ctx, tc.PythonPath, driverCfg)
 	} else {
-		cmd, tempFiles, err = buildFridaCLICmd(ctx, tc.FridaCLIPath, cfg)
+		cmd, tempFiles, err = buildFridaCLICmd(ctx, tc.FridaCLIPath, driverCfg)
 	}
 	if err != nil {
 		cancel()
@@ -248,14 +358,15 @@ func (m *Manager) StartSession(cfg SessionConfig) (*SessionState, error) {
 	m.state = &SessionState{
 		ID:           sessionID,
 		Serial:       cfg.Serial,
-		Target:       cfg.Target,
-		Mode:         cfg.Mode,
+		Target:       originalTarget,
+		Mode:         originalMode,
 		ScriptID:     cfg.ScriptID,
 		ScriptName:   scriptName,
 		Driver:       driver,
 		Status:       StatusStarting,
 		Running:      true,
-		Paused:       cfg.Mode == ModeSpawn && !cfg.NoPause,
+		Paused:       originalMode == ModeSpawn && !cfg.NoPause,
+		PID:          launchedPID,
 		RemoteHost:   cfg.RemoteHost,
 		CanHotReload: driver == DriverPythonBridge,
 		StartedAtMs:  startedAt,
@@ -269,10 +380,14 @@ func (m *Manager) StartSession(cfg SessionConfig) (*SessionState, error) {
 		onState(snap)
 	}
 
+	startMsg := fmt.Sprintf("Starting Frida session (%s · %s) on %s", driver, originalMode, originalTarget)
+	if originalMode == ModeLaunchAttach && launchedPID > 0 {
+		startMsg = fmt.Sprintf("Launched %s via ADB (PID %d) — attaching without hooking zygote64 (%s)", originalTarget, launchedPID, driver)
+	}
 	m.appendEvent(sessionID, LogEvent{
 		Level:    "system",
 		Category: "lifecycle",
-		Message:  fmt.Sprintf("Starting Frida session (%s · %s) on %s", driver, cfg.Mode, cfg.Target),
+		Message:  startMsg,
 	})
 
 	// Stream stdout, stderr, and wait for process exit
@@ -517,10 +632,17 @@ func (m *Manager) handleBridgeLine(sessionID, line string) {
 }
 
 func (m *Manager) handleLifecycleEvent(sessionID, evName string, msg map[string]any) {
+	reasonStr, _ := msg["reason"].(string)
+
 	m.mu.Lock()
 	var snap *SessionState
 	onState := m.onState
+	sessMode := ""
+	stoppedByUser := m.active != nil && m.active.id == sessionID && m.active.stopping.Load()
+	var detachHint string
+	abnormalDetach := false
 	if m.state != nil && m.state.ID == sessionID {
+		sessMode = m.state.Mode
 		if pidFloat, ok := msg["pid"].(float64); ok && pidFloat > 0 {
 			m.state.PID = int(pidFloat)
 		}
@@ -539,12 +661,24 @@ func (m *Manager) handleLifecycleEvent(sessionID, evName string, msg map[string]
 			m.state.ReloadCount++
 		case "detached":
 			m.state.Running = false
-			m.state.Status = StatusStopped
+			if !stoppedByUser && !strings.Contains(strings.ToLower(reasonStr), "application-requested") {
+				detachHint = diagnoseDetachReason(reasonStr, sessMode)
+				if detachHint != "" {
+					abnormalDetach = true
+					m.state.Status = StatusError
+					m.state.Error = fmt.Sprintf("Detached (%s): %s", reasonStr, detachHint)
+				} else {
+					m.state.Status = StatusStopped
+				}
+			} else {
+				m.state.Status = StatusStopped
+			}
 		}
 		snap = cloneSessionState(m.state)
 	}
 	m.mu.Unlock()
 
+	level := "system"
 	detail := evName
 	switch evName {
 	case "connecting":
@@ -558,13 +692,18 @@ func (m *Manager) handleLifecycleEvent(sessionID, evName string, msg map[string]
 	case "reloaded":
 		detail = "Script hot-reloaded without restarting target process"
 	case "detached":
-		detail = fmt.Sprintf("Detached: %v", msg["reason"])
+		if abnormalDetach {
+			level = "error"
+			detail = fmt.Sprintf("Detached (%s) — %s", reasonStr, detachHint)
+		} else {
+			detail = fmt.Sprintf("Detached: %v", msg["reason"])
+		}
 	case "exited":
 		return
 	}
 
 	m.appendEvent(sessionID, LogEvent{
-		Level:    "system",
+		Level:    level,
 		Category: "lifecycle",
 		Message:  detail,
 	})
@@ -819,6 +958,8 @@ func buildFridaCLICmd(ctx context.Context, fridaCLIPath string, cfg SessionConfi
 
 	if cfg.Mode == ModeSpawn {
 		args = append(args, "-f", cfg.Target)
+	} else if isNumericPID(cfg.Target) {
+		args = append(args, "-p", cfg.Target)
 	} else {
 		args = append(args, cfg.Target)
 	}

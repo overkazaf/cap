@@ -17,8 +17,9 @@ const (
 	DriverFridaCLI     = "frida-cli"
 	DriverNone         = "none"
 
-	ModeSpawn  = "spawn"
-	ModeAttach = "attach"
+	ModeSpawn        = "spawn"
+	ModeAttach       = "attach"
+	ModeLaunchAttach = "launch_attach"
 
 	StatusIdle     = "idle"
 	StatusStarting = "starting"
@@ -65,6 +66,17 @@ type ServerStatus struct {
 	Rooted         bool     `json:"rooted"`
 	DeviceABI      string   `json:"device_abi,omitempty"`
 	FridaArch      string   `json:"frida_arch,omitempty"`
+	DeviceModel    string   `json:"device_model,omitempty"`
+	DeviceCodename string   `json:"device_codename,omitempty"`
+	SoC            string   `json:"soc,omitempty"`
+	AndroidRelease string   `json:"android_release,omitempty"`
+	AndroidSDK     int      `json:"android_sdk,omitempty"`
+	SELinuxMode    string   `json:"selinux_mode,omitempty"`
+	USAPEnabled    string   `json:"usap_enabled,omitempty"` // "true" | "false" | "unknown"
+	RootFramework  string   `json:"root_framework,omitempty"`
+	ZygiskModules  []string `json:"zygisk_modules,omitempty"`
+	StaleTempFound bool     `json:"stale_temp_found,omitempty"`
+	StartupLog     string   `json:"startup_log,omitempty"`
 	Running        bool     `json:"running"`
 	PID            string   `json:"pid,omitempty"`
 	ProcessName    string   `json:"process_name,omitempty"`
@@ -100,6 +112,7 @@ type DeployOptions struct {
 	Port            int    `json:"port,omitempty"`              // default 27042
 	AutoStart       bool   `json:"auto_start"`
 	ForwardPort     bool   `json:"forward_port"`
+	SafeMode        bool   `json:"safe_mode,omitempty"`
 	CacheDir        string `json:"-"`
 	OnProgress      func(DeployProgressEvent) `json:"-"`
 }
@@ -122,9 +135,11 @@ type StartServerOptions struct {
 	Serial      string `json:"serial"`
 	BinaryPath  string `json:"binary_path,omitempty"` // empty = auto-detect in /data/local/tmp
 	Port        int    `json:"port,omitempty"`        // default 27042
-	ListenHost  string `json:"listen_host,omitempty"` // default "0.0.0.0" (or "127.0.0.1")
+	ListenHost  string `json:"listen_host,omitempty"` // default "127.0.0.1"
 	ForwardPort bool   `json:"forward_port"`
 	HostVersion string `json:"host_version,omitempty"`
+	DisableUSAP bool   `json:"disable_usap,omitempty"`
+	SafeMode    bool   `json:"safe_mode,omitempty"`
 }
 
 // ProcessEntry represents an installed application or running process on device.

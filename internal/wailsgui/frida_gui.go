@@ -23,6 +23,7 @@ type FridaDeployRequest struct {
 	Port            int    `json:"port"`
 	AutoStart       bool   `json:"auto_start"`
 	ForwardPort     bool   `json:"forward_port"`
+	SafeMode        bool   `json:"safe_mode"`
 }
 
 // FridaStartRequest configures starting frida-server on an Android device.
@@ -32,6 +33,8 @@ type FridaStartRequest struct {
 	Port        int    `json:"port"`
 	ListenHost  string `json:"listen_host"`
 	ForwardPort bool   `json:"forward_port"`
+	DisableUSAP bool   `json:"disable_usap"`
+	SafeMode    bool   `json:"safe_mode"`
 }
 
 func (a *App) ensureFridaManager() (*frida.Manager, error) {
@@ -127,7 +130,9 @@ func (a *App) StartFrida(serial string) (string, error) {
 	st, err := a.StartFridaServer(FridaStartRequest{
 		Serial:      serial,
 		Port:        a.defaultFridaPort(),
+		ListenHost:  "127.0.0.1",
 		ForwardPort: true,
+		SafeMode:    true,
 	})
 	if err != nil {
 		return "", err
@@ -205,6 +210,7 @@ func (a *App) DeployFridaServer(req FridaDeployRequest) (*frida.DeployResult, er
 		Port:            port,
 		AutoStart:       req.AutoStart,
 		ForwardPort:     req.ForwardPort,
+		SafeMode:        req.SafeMode,
 		CacheDir:        mgr.CacheDir(),
 		OnProgress: func(ev frida.DeployProgressEvent) {
 			if a.events != nil {
@@ -235,6 +241,8 @@ func (a *App) StartFridaServer(req FridaStartRequest) (*frida.ServerStatus, erro
 		ListenHost:  req.ListenHost,
 		ForwardPort: req.ForwardPort,
 		HostVersion: hostVer,
+		DisableUSAP: req.DisableUSAP,
+		SafeMode:    req.SafeMode,
 	})
 }
 
@@ -249,6 +257,68 @@ func (a *App) StopFridaServer(serial, binaryName string, port int) (*frida.Serve
 		hostVer = tc.FridaVersion
 	}
 	return frida.StopServer(serial, binaryName, port, hostVer)
+}
+
+// DiagnoseFridaCompatibility probes the Android device environment and assesses
+// Frida version/SoC/Android-SDK/USAP/SELinux/Zygisk stability & reboot risks.
+func (a *App) DiagnoseFridaCompatibility(serial string, port int, targetVersion string) (*frida.CompatibilityReport, error) {
+	if port <= 0 {
+		port = a.defaultFridaPort()
+	}
+	hostVer := ""
+	if mgr, err := a.ensureFridaManager(); err == nil {
+		tc := mgr.GetToolchain(false)
+		hostVer = tc.FridaVersion
+		if hostVer == "" {
+			hostVer = tc.FridaCLIVersion
+		}
+	}
+	st, err := frida.CheckServer(serial, port, hostVer)
+	if err != nil {
+		return nil, err
+	}
+	return frida.AssessCompatibility(st, targetVersion), nil
+}
+
+// ApplyFridaStabilityFix applies a strictly allowlisted device stability fix
+// ("disable_usap", "clean_temp", "selinux_permissive", or "graceful_restart").
+func (a *App) ApplyFridaStabilityFix(serial, action string) (*frida.StabilityFixResult, error) {
+	if err := frida.ValidateStabilityFixAction(action); err != nil {
+		return nil, err
+	}
+	hostVer := ""
+	if mgr, err := a.ensureFridaManager(); err == nil {
+		tc := mgr.GetToolchain(false)
+		hostVer = tc.FridaVersion
+		if hostVer == "" {
+			hostVer = tc.FridaCLIVersion
+		}
+	}
+	return frida.ApplyStabilityFix(serial, action, a.defaultFridaPort(), hostVer)
+}
+
+// SyncHostFridaVersion safely upgrades/downgrades the host Python `frida` package
+// to match a strict X.Y.Z semver version and refreshes cached ToolchainInfo.
+func (a *App) SyncHostFridaVersion(version string) (*frida.HostSyncResult, error) {
+	cleanVer, err := frida.ValidateSemverStrict(version)
+	if err != nil {
+		return nil, err
+	}
+	mgr, err := a.ensureFridaManager()
+	if err != nil {
+		return nil, err
+	}
+	tc := mgr.GetToolchain(false)
+	if tc.PythonPath == "" {
+		tc = mgr.GetToolchain(true)
+	}
+	res, syncErr := frida.SyncHostFridaVersion(context.Background(), tc.PythonPath, cleanVer)
+	refreshed := mgr.GetToolchain(true)
+	if res != nil {
+		res.Toolchain = refreshed
+		res.InstalledVersion = refreshed.FridaVersion
+	}
+	return res, syncErr
 }
 
 // ListFridaProcesses enumerates installed apps and running processes on device.

@@ -11,6 +11,7 @@
   } from '../lib/aiState.js'
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
   import { navigate, pipelineHubTab } from '../lib/navigation.js'
+  import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import {
     agentSkills,
     selectedAgentSkillIds,
@@ -4523,8 +4524,8 @@
                                 {#if argEntries.length > 0}
                                   <div class="arg-chips">
                                     {#each argEntries as arg (`${stepKey}-arg-${arg.key}`)}
-                                      <span class="arg-chip mono" title={`${arg.key}=${arg.full}`}>
-                                        <span class="arg-key">{arg.key}</span><span class="arg-eq">=</span><span class="arg-val">{arg.display}</span>
+                                      <span class="arg-chip mono" title={`${arg.key}=${maskPathsInText(arg.full, $privacyConfig)}`}>
+                                        <span class="arg-key">{arg.key}</span><span class="arg-eq">=</span><span class="arg-val">{maskPathsInText(arg.display, $privacyConfig)}</span>
                                       </span>
                                     {/each}
                                   </div>
@@ -4570,10 +4571,10 @@
 
                                 {#if obsOpen}
                                   {#if step.error}
-                                    <pre class="obs-pre error-pre mono">{step.error}</pre>
+                                    <pre class="obs-pre error-pre mono">{maskPathsInText(step.error, $privacyConfig)}</pre>
                                   {/if}
                                   {#if step.output}
-                                    <pre class="obs-pre mono">{step.output}</pre>
+                                    <pre class="obs-pre mono">{maskPathsInText(step.output, $privacyConfig)}</pre>
                                   {/if}
                                 {/if}
                               </div>
@@ -4884,7 +4885,7 @@
                     <span class="convo-time mono tabular-nums">{formatTime(msg.timestamp)}</span>
                   {/if}
                 </div>
-                <p class="convo-msg-body">{msg.content}</p>
+                <p class="convo-msg-body">{maskPathsInText(msg.content, $privacyConfig)}</p>
               </div>
             {/each}
           </div>
@@ -5580,7 +5581,7 @@
                                     {#if step.plan}
                                       <p class="step-plan">
                                         <span class="plan-label">{$t('aiSwarm.lanes.planLabel')}</span>
-                                        <span class="plan-text">{step.plan}</span>
+                                        <span class="plan-text">{maskPathsInText(step.plan, $privacyConfig)}</span>
                                       </p>
                                     {/if}
 
@@ -5595,11 +5596,11 @@
                                             {#each argEntries as arg (`focus-${stepKey}-arg-${arg.key}`)}
                                               <span
                                                 class="arg-chip mono"
-                                                title={`${arg.key}=${arg.full}`}
+                                                title={`${arg.key}=${maskPathsInText(arg.full, $privacyConfig)}`}
                                               >
                                                 <span class="arg-key">{arg.key}</span><span
                                                   class="arg-eq">=</span
-                                                ><span class="arg-val">{arg.display}</span>
+                                                ><span class="arg-val">{maskPathsInText(arg.display, $privacyConfig)}</span>
                                               </span>
                                             {/each}
                                           </div>
@@ -5653,10 +5654,10 @@
 
                                         {#if obsOpen}
                                           {#if step.error}
-                                            <pre class="obs-pre focus-obs-pre error-pre mono">{step.error}</pre>
+                                            <pre class="obs-pre focus-obs-pre error-pre mono">{maskPathsInText(step.error, $privacyConfig)}</pre>
                                           {/if}
                                           {#if step.output}
-                                            <pre class="obs-pre focus-obs-pre mono">{step.output}</pre>
+                                            <pre class="obs-pre focus-obs-pre mono">{maskPathsInText(step.output, $privacyConfig)}</pre>
                                           {/if}
                                         {/if}
                                       </div>

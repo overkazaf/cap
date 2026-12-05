@@ -10,6 +10,7 @@
   import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
   import { activeAIProfile, isAIConfigured, refreshAIConfig, requestOpenAISettings } from '../lib/aiState.js'
   import { activeRECase, refreshRECases, selectRECase } from '../lib/notebookState.js'
+  import { privacyConfig, maskTooltipPath, maskPathsInText } from '../lib/privacyState.js'
   import {
     agentSkills,
     selectedAgentSkillIds,
@@ -1403,9 +1404,12 @@
             {#if apkBasename || pkgName || soBasename}
               <div class="context-strip mono">
                 {#if apkBasename}
-                  <span class="ctx-tag" title={currentCase?.target_apk || session?.target_apk}>
+                  <span
+                    class="ctx-tag"
+                    title={maskTooltipPath(currentCase?.target_apk || session?.target_apk, $privacyConfig, { isDir: false })}
+                  >
                     <span class="ctx-k">{$t('aiAgent.goal.contextApk')}</span>
-                    <span class="ctx-v truncate">{apkBasename}</span>
+                    <span class="ctx-v truncate">{maskPathsInText(apkBasename, $privacyConfig)}</span>
                   </span>
                 {/if}
                 {#if pkgName}
@@ -1415,9 +1419,12 @@
                   </span>
                 {/if}
                 {#if soBasename}
-                  <span class="ctx-tag" title={currentCase?.target_so || session?.target_so}>
+                  <span
+                    class="ctx-tag"
+                    title={maskTooltipPath(currentCase?.target_so || session?.target_so, $privacyConfig, { isDir: false })}
+                  >
                     <span class="ctx-k">{$t('aiAgent.goal.contextSo')}</span>
-                    <span class="ctx-v truncate">{soBasename}</span>
+                    <span class="ctx-v truncate">{maskPathsInText(soBasename, $privacyConfig)}</span>
                   </span>
                 {/if}
               </div>
@@ -1932,10 +1939,10 @@
 
                       {#if outputOpen}
                         {#if step.error}
-                          <pre class="code-pre error-pre mono">{step.error}</pre>
+                          <pre class="code-pre error-pre mono">{maskPathsInText(step.error, $privacyConfig)}</pre>
                         {/if}
                         {#if step.output}
-                          <pre class="code-pre mono">{step.output}</pre>
+                          <pre class="code-pre mono">{maskPathsInText(step.output, $privacyConfig)}</pre>
                         {/if}
                       {/if}
                     </div>

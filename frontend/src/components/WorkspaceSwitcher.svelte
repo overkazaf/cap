@@ -12,6 +12,7 @@
     openWorkspaceInFinder,
     shortenWorkspacePath,
   } from '../lib/workspaceState.js'
+  import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
   import Icon from './Icon.svelte'
 
   export let onManageAll = null
@@ -59,7 +60,9 @@
   $: triggerTooltip = $activeWorkspace
     ? $t('workspace.switcher.tooltipWithPath', {
         name: $activeWorkspace.name,
-        path: shortenWorkspacePath($activeWorkspace.workspace_dir, 56) || '—',
+        path: $privacyConfig.enabled
+          ? maskTooltipPath($activeWorkspace.workspace_dir, $privacyConfig, { isDir: true }) || '—'
+          : shortenWorkspacePath($activeWorkspace.workspace_dir, 56) || '—',
       })
     : $t('workspace.switcher.tooltipEmpty')
 
@@ -342,8 +345,14 @@
                   </div>
 
                   {#if ws.workspace_dir}
-                    <div class="row-path mono truncate" title={ws.workspace_dir}>
-                      {shortenWorkspacePath(ws.workspace_dir, 38)}
+                    <div
+                      class="row-path mono truncate"
+                      class:privacy-blur-target={$privacyConfig.enabled}
+                      title={maskTooltipPath(ws.workspace_dir, $privacyConfig, { isDir: true })}
+                    >
+                      {$privacyConfig.enabled
+                        ? maskLocalPath(ws.workspace_dir, $privacyConfig, { isDir: true })
+                        : shortenWorkspacePath(ws.workspace_dir, 38)}
                     </div>
                   {/if}
                 </div>

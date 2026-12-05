@@ -14,6 +14,12 @@
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
   import { navigate } from '../lib/navigation.js'
   import {
+    privacyConfig,
+    maskLocalPath,
+    maskTooltipPath,
+    maskPathsInText,
+  } from '../lib/privacyState.js'
+  import {
     agentSkills,
     writeupSkills,
     selectedAgentSkillIds,
@@ -122,7 +128,7 @@
       : ''
   $: parsedMarkdownBlocks =
     activeWriteup && activeWriteup.format !== 'html_arxiv' && mdViewMode === 'preview'
-      ? parseMarkdownBlocks(activeWriteup.content)
+      ? parseMarkdownBlocks(maskPathsInText(activeWriteup.content, $privacyConfig))
       : []
 
   $: if (!activeWriteup || activeWriteup.format !== 'html_arxiv') {
@@ -1803,14 +1809,15 @@
             <button
               type="button"
               class="saved-path-copy mono truncate"
-              title={$t('reHarness.harness.writeup.copyPathTitle')}
+              class:privacy-blur-target={$privacyConfig.enabled}
+              title={maskTooltipPath(activeWriteup.saved_path, $privacyConfig, { isDir: false })}
               on:click={() =>
                 copyToClipboard(
                   activeWriteup.saved_path,
                   translate('reHarness.harness.toast.copiedPath'),
                 )}
             >
-              {activeWriteup.saved_path}
+              {maskLocalPath(activeWriteup.saved_path, $privacyConfig, { isDir: false })}
             </button>
             <Button
               variant="ghost"
@@ -1906,7 +1913,7 @@
                 title: activeWriteup.title || activeWriteup.skill_name || 'arXiv',
               })}
               sandbox=""
-              srcdoc={activeWriteup.content}
+              srcdoc={maskPathsInText(activeWriteup.content, $privacyConfig)}
             ></iframe>
           </div>
         {:else if activeWriteup.format !== 'html_arxiv' && mdViewMode === 'preview'}
@@ -2051,7 +2058,7 @@
             {/each}
           </article>
         {:else}
-          <pre class="writeup-source mono"><code>{activeWriteup.content}</code></pre>
+          <pre class="writeup-source mono"><code>{maskPathsInText(activeWriteup.content, $privacyConfig)}</code></pre>
         {/if}
       </div>
     {/if}

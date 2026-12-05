@@ -2,6 +2,7 @@
   import { fly } from 'svelte/transition'
   import { toasts, dismissToast } from '../lib/toast.js'
   import { t } from '../lib/i18n.js'
+  import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import Icon from './Icon.svelte'
 
   const ICON_MAP = {
@@ -25,9 +26,9 @@
       </span>
       <div class="toast-body">
         {#if item.title}
-          <div class="toast-title">{item.title}</div>
+          <div class="toast-title">{maskPathsInText(item.title, $privacyConfig)}</div>
         {/if}
-        <div class="toast-msg">{item.message}</div>
+        <div class="toast-msg">{maskPathsInText(item.message, $privacyConfig)}</div>
       </div>
       {#if item.action}
         <button

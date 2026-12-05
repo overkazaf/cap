@@ -3,6 +3,7 @@ import './locales/workspace.js'
 import { translate } from './i18n.js'
 import { refreshRECases } from './notebookState.js'
 import { refreshPipelineSnapshot } from './pipelineState.js'
+import { registerPrivacyKnownDirs } from './privacyState.js'
 
 export const WORKSPACE_MILESTONE_KEYS = [
   'static_mapped',
@@ -72,6 +73,24 @@ function createPersistedBoolStore(key, defaultValue) {
 
 export const workspacesList = writable([])
 export const activeWorkspace = writable(null)
+
+function syncPrivacyWorkspaceDirs(list, active) {
+  const dirs = []
+  if (Array.isArray(list)) {
+    for (const ws of list) {
+      if (ws?.workspace_dir) dirs.push(ws.workspace_dir)
+    }
+  }
+  if (active?.workspace_dir) dirs.push(active.workspace_dir)
+  registerPrivacyKnownDirs(dirs)
+}
+
+workspacesList.subscribe((list) => {
+  syncPrivacyWorkspaceDirs(list, get(activeWorkspace))
+})
+activeWorkspace.subscribe((active) => {
+  syncPrivacyWorkspaceDirs(get(workspacesList), active)
+})
 export const workspacesLoading = writable(false)
 export const workspaceFiles = writable({
   workspace_dir: '',

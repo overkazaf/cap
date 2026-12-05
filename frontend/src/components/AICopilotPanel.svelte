@@ -5,6 +5,7 @@
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
   import { parseMarkdownBlocks, parseInlineTokens } from '../lib/markdown.js'
+  import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import { activeAIProfile, isAIConfigured } from '../lib/aiState.js'
   import { activeRECase } from '../lib/notebookState.js'
   import { activeWorkspace } from '../lib/workspaceState.js'
@@ -430,12 +431,12 @@
                       <span class="msg-time mono tabular-nums">{formatTime(msg.timestamp)}</span>
                     {/if}
                   </div>
-                  <p class="user-text">{msg.content}</p>
+                  <p class="user-text">{maskPathsInText(msg.content, $privacyConfig)}</p>
                 </div>
               </article>
             {:else}
               <!-- Assistant Readable Card -->
-              {@const contentBlocks = parseMarkdownBlocks(msg.content)}
+              {@const contentBlocks = parseMarkdownBlocks(maskPathsInText(msg.content, $privacyConfig))}
               {@const isThinkingOpen = Boolean(expandedThinking[msg.id])}
               <article class="msg-row assistant-row">
                 <div class="assistant-card">
@@ -487,7 +488,7 @@
                         </span>
                       </button>
                       {#if isThinkingOpen}
-                        <div class="thinking-body">{msg.thinking}</div>
+                        <div class="thinking-body">{maskPathsInText(msg.thinking, $privacyConfig)}</div>
                       {/if}
                     </div>
                   {/if}
@@ -504,7 +505,7 @@
                             class="tool-chip st-{step.status}"
                             class:expanded={isExpanded}
                             aria-expanded={isExpanded}
-                            title={step.summary || step.tool}
+                            title={maskPathsInText(step.summary || step.tool, $privacyConfig)}
                             on:click={() => toggleToolStep(msg.id, sIdx)}
                           >
                             <Icon name={toolStatusIcon(step.status)} size={11} />
@@ -524,11 +525,11 @@
                             <div class="tool-detail-head">
                               <span class="mono tool-detail-name">{step.tool}</span>
                               {#if step.summary}
-                                <span class="tool-detail-summary">{step.summary}</span>
+                                <span class="tool-detail-summary">{maskPathsInText(step.summary, $privacyConfig)}</span>
                               {/if}
                             </div>
                             {#if step.output}
-                              <pre class="tool-detail-output mono">{step.output}</pre>
+                              <pre class="tool-detail-output mono">{maskPathsInText(step.output, $privacyConfig)}</pre>
                             {:else if !step.summary}
                               <p class="tool-detail-empty">{$t('copilot.message.toolNoOutput')}</p>
                             {/if}
@@ -722,7 +723,7 @@
                   <div class="live-indicator">
                     <span class="live-pulse-dot" aria-hidden="true"></span>
                     <span class="live-status-text">
-                      {$copilotLiveStatus || $t('copilot.live.thinking')}
+                      {maskPathsInText($copilotLiveStatus || $t('copilot.live.thinking'), $privacyConfig)}
                     </span>
                   </div>
                   <Button

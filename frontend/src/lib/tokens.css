@@ -290,3 +290,13 @@ textarea {
     transform: rotate(360deg);
   }
 }
+
+/* Screen-Recording Privacy Blur Utility (stays blurred on hover so mouseover never leaks) */
+[data-privacy-mask="blur"] .privacy-blur-target,
+[data-privacy-mask="blur"] .privacy-blur-target:hover,
+[data-privacy-mask="blur"] .privacy-blur-target:focus {
+  filter: blur(5.5px);
+  user-select: none;
+  -webkit-user-select: none;
+  transition: filter 0.15s ease;
+}

@@ -27,6 +27,7 @@
   import { reHarnessRunning } from '../lib/reHarnessState.js'
   import { navigate } from '../lib/navigation.js'
   import { workspacesList, refreshWorkspaces } from '../lib/workspaceState.js'
+  import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatDuration, formatTime } from '../lib/format.js'
   import { registerCommands } from '../lib/commandPalette.js'
@@ -2120,7 +2121,11 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                 {#if promoteResult?.script_path}
                   <div class="kv-row">
                     <span class="kv-k">{$t('pipeline.parity.promotedScriptPath')}</span>
-                    <code class="kv-v truncate">{promoteResult.script_path}</code>
+                    <code
+                      class="kv-v truncate"
+                      class:privacy-blur-target={$privacyConfig.enabled}
+                      title={maskTooltipPath(promoteResult.script_path, $privacyConfig, { isDir: false })}
+                    >{maskLocalPath(promoteResult.script_path, $privacyConfig, { isDir: false })}</code>
                     <button type="button" class="mini-icon-btn" on:click={() => copyToClipboard(promoteResult.script_path)}>
                       <Icon name="copy" size={11} />
                     </button>

@@ -12,6 +12,7 @@
   import { copyToClipboard, formatBytes, formatDuration } from '../lib/format.js'
   import { hasPrimaryMod, MOD_LABEL } from '../lib/shortcuts.js'
   import { registerCommands } from '../lib/commandPalette.js'
+  import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
 
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
@@ -3925,6 +3926,7 @@
             <input
               type="text"
               class="cap-input mono flex-1"
+              class:privacy-blur-target={$privacyConfig.enabled && Boolean(binaryPath)}
               bind:value={binaryPath}
               placeholder={$t('reLab.native.pathPlaceholder')}
               on:keydown={(e) => { if (e.key === 'Enter') analyzeBinary() }}
@@ -5466,6 +5468,7 @@
             <input
               type="text"
               class="cap-input mono flex-1"
+              class:privacy-blur-target={$privacyConfig.enabled && Boolean(jadxApkPath)}
               bind:value={jadxApkPath}
               placeholder={$t('reLab.jadx.apkPlaceholder')}
               on:keydown={(e) => { if (e.key === 'Enter') decompileWithJadx() }}
@@ -5525,7 +5528,11 @@
               {/if}
             </div>
             <div class="strip-spacer"></div>
-            <span class="meta-text mono truncate">{jadxWorkspace.workspace_dir}</span>
+            <span
+              class="meta-text mono truncate"
+              class:privacy-blur-target={$privacyConfig.enabled}
+              title={maskTooltipPath(jadxWorkspace.workspace_dir, $privacyConfig, { isDir: true })}
+            >{maskLocalPath(jadxWorkspace.workspace_dir, $privacyConfig, { isDir: true })}</span>
           </section>
         {/if}
 

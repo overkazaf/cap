@@ -12,6 +12,7 @@
   import { openRELab } from '../lib/reLabState.js'
   import { activeRECase, openNoteDrawer } from '../lib/notebookState.js'
   import { copyToClipboard, formatBytes, formatDuration } from '../lib/format.js'
+  import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
@@ -2417,7 +2418,11 @@
                     <div>
                       <div class="apk-pkg mono">{result.apk_info.package || result.package}</div>
                       {#if result.apk_path}
-                        <div class="apk-path mono truncate" title={clipText(result.apk_path, 120)}>{result.apk_path}</div>
+                        <div
+                          class="apk-path mono truncate"
+                          class:privacy-blur-target={$privacyConfig.enabled}
+                          title={clipText(maskTooltipPath(result.apk_path, $privacyConfig, { isDir: false }), 120)}
+                        >{maskLocalPath(result.apk_path, $privacyConfig, { isDir: false })}</div>
                       {/if}
                     </div>
                   </div>

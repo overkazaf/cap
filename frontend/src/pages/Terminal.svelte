@@ -15,6 +15,12 @@
     shortenWorkspacePath,
   } from '../lib/workspaceState.js'
   import {
+    privacyConfig,
+    maskLocalPath,
+    maskTooltipPath,
+    maskPathsInText,
+  } from '../lib/privacyState.js'
+  import {
     terminalState,
     activeTerminalTab,
     ensureDefaultTerminalTab,
@@ -247,18 +253,23 @@
 
     <div class="chrome-actions">
       {#if $activeWorkspace?.workspace_dir}
+        {@const cwdTooltipPath = maskTooltipPath($activeWorkspace.workspace_dir, $privacyConfig, { isDir: true })}
         <button
           type="button"
           class="ws-cwd-pill"
           class:active={$workspaceTerminalUseCwd}
           aria-pressed={$workspaceTerminalUseCwd}
           title={$workspaceTerminalUseCwd
-            ? $t('workspace.terminal.cwdActiveTooltip', { path: $activeWorkspace.workspace_dir })
-            : $t('workspace.terminal.cwdInactiveTooltip', { path: $activeWorkspace.workspace_dir })}
+            ? $t('workspace.terminal.cwdActiveTooltip', { path: cwdTooltipPath })
+            : $t('workspace.terminal.cwdInactiveTooltip', { path: cwdTooltipPath })}
           on:click={() => workspaceTerminalUseCwd.update((v) => !v)}
         >
           <Icon name="folder" size={12} />
-          <span class="mono truncate">{shortenWorkspacePath($activeWorkspace.workspace_dir, 28)}</span>
+          <span class="mono truncate" class:privacy-blur-target={$privacyConfig.enabled}>
+            {$privacyConfig.enabled
+              ? maskLocalPath($activeWorkspace.workspace_dir, $privacyConfig, { isDir: true })
+              : shortenWorkspacePath($activeWorkspace.workspace_dir, 28)}
+          </span>
         </button>
       {/if}
       <Button
@@ -313,7 +324,7 @@
           <button
             type="button"
             class="preset-chip"
-            title={$t('tools.terminal.presetTooltip', { cmd: p.cmd })}
+            title={$t('tools.terminal.presetTooltip', { cmd: maskPathsInText(p.cmd, $privacyConfig) })}
             disabled={activeTab?.running}
             on:click={(e) => runPreset(p, e)}
           >
@@ -354,7 +365,7 @@
             <div class="block-header">
               <div class="block-cmd mono">
                 <span class="prompt-glyph">$</span>
-                <span class="cmd-text">{block.cmd}</span>
+                <span class="cmd-text">{maskPathsInText(block.cmd, $privacyConfig)}</span>
               </div>
               <div class="block-meta">
                 <span class="block-time mono tabular-nums">{formatTime(block.timestamp)}</span>
@@ -394,7 +405,7 @@
                 <span>{$t('tools.terminal.executing')}</span>
               </div>
             {:else if block.output}
-              <pre class="block-output mono" class:wrap={wordWrap} class:is-err={block.status === 'error'}>{block.output}</pre>
+              <pre class="block-output mono" class:wrap={wordWrap} class:is-err={block.status === 'error'}>{maskPathsInText(block.output, $privacyConfig)}</pre>
             {:else}
               <div class="block-empty mono">{$t('tools.terminal.noOutput')}</div>
             {/if}

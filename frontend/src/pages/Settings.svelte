@@ -6,6 +6,20 @@
   import { toast } from '../lib/toast.js'
   import { copyToClipboard } from '../lib/format.js'
   import { aiSettingsFocusRequest } from '../lib/aiState.js'
+  import {
+    PRIVACY_STYLES,
+    privacyMaskEnabled,
+    privacyMaskStyle,
+    privacyExtraTerms,
+    privacyConfig,
+    setPrivacyMaskEnabled,
+    setPrivacyMaskStyle,
+    setPrivacyExtraTerms,
+    syncPrivacyFromSettings,
+    maskLocalPath,
+    maskTooltipPath,
+    maskPathsInText,
+  } from '../lib/privacyState.js'
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
   import Button from '../components/Button.svelte'
@@ -50,6 +64,53 @@
   let tlsErrors = []
   let confirmClearFlows = false
   let clearingFlows = false
+
+  const SAMPLE_PRIVACY_DIR = '/Users/alice/company-secret/re-work'
+  const SAMPLE_PRIVACY_FILE = '/Users/alice/company-secret/re-work/target.apk'
+  let privacyExtraTermsDraft = ''
+  let lastSyncedPrivacyTerms = ''
+
+  $: if ($privacyExtraTerms !== lastSyncedPrivacyTerms) {
+    lastSyncedPrivacyTerms = $privacyExtraTerms
+    privacyExtraTermsDraft = $privacyExtraTerms
+  }
+  $: privacyPreviewCfg = {
+    ...$privacyConfig,
+    extraTerms: privacyExtraTermsDraft,
+  }
+  $: previewDirText = maskLocalPath(SAMPLE_PRIVACY_DIR, privacyPreviewCfg, { isDir: true })
+  $: previewDirTip = maskTooltipPath(SAMPLE_PRIVACY_DIR, privacyPreviewCfg, { isDir: true })
+  $: previewFileText = maskLocalPath(SAMPLE_PRIVACY_FILE, privacyPreviewCfg, { isDir: false })
+  $: previewFileTip = maskTooltipPath(SAMPLE_PRIVACY_FILE, privacyPreviewCfg, { isDir: false })
+
+  function handlePrivacyEnabledChange(checked) {
+    const next = setPrivacyMaskEnabled(checked)
+    if (next) {
+      toast.success(
+        translate('privacy.toast.enabled', {
+          style: translate(`privacy.styles.${$privacyMaskStyle}.label`),
+        }),
+      )
+    } else {
+      toast.info(translate('privacy.toast.disabled'))
+    }
+  }
+
+  function handlePrivacyStyleSelect(style) {
+    const next = setPrivacyMaskStyle(style)
+    toast.success(
+      translate('privacy.toast.styleUpdated', {
+        style: translate(`privacy.styles.${next}.label`),
+      }),
+    )
+  }
+
+  function commitPrivacyExtraTerms() {
+    if (privacyExtraTermsDraft === $privacyExtraTerms) return
+    lastSyncedPrivacyTerms = privacyExtraTermsDraft
+    setPrivacyExtraTerms(privacyExtraTermsDraft)
+    toast.success(translate('privacy.toast.extraTermsSaved'))
+  }
 
   const themeMeta = getThemeMeta()
 
@@ -126,6 +187,7 @@
       ])
       if (s && typeof s === 'object') {
         settings = { ...settings, ...s }
+        await syncPrivacyFromSettings(s)
       }
       if (ver) version = ver.startsWith('v') ? ver : `v${ver}`
       proxyRunning = Boolean(running)
@@ -234,7 +296,8 @@
       `Auto-detect ADB: ${settings.auto_detect}`,
       `Auto-install CA: ${settings.install_cert}`,
     ].join('\n')
-    copyToClipboard(diag, translate('tools.settings.toast.diagnosticsCopied'))
+    const safeDiag = $privacyConfig.enabled ? maskPathsInText(diag, $privacyConfig) : diag
+    copyToClipboard(safeDiag, translate('tools.settings.toast.diagnosticsCopied'))
   }
 
   $: activeThemeId = $currentTheme || settings.theme || 'dark'
@@ -396,6 +459,109 @@
           </div>
         </div>
 
+        <!-- Screen-Recording Privacy & Path Masking Card -->
+        <div class="pref-card cap-card">
+          <div class="pref-card-head">
+            <div>
+              <div class="pref-title privacy-card-title">
+                <Icon name={$privacyMaskEnabled ? 'eye-off' : 'eye'} size={15} />
+                <span>{$t('privacy.settings.cardTitle')}</span>
+              </div>
+              <div class="pref-desc">{$t('privacy.settings.cardDesc')}</div>
+            </div>
+            <Badge variant={$privacyMaskEnabled ? 'warning' : 'neutral'} size="xs" dot={$privacyMaskEnabled}>
+              {$privacyMaskEnabled ? $t('privacy.settings.statusOn') : $t('privacy.settings.statusOff')}
+            </Badge>
+          </div>
+
+          <div class="pref-row">
+            <div class="pref-info">
+              <div class="pref-title">{$t('privacy.settings.enableTitle')}</div>
+              <div class="pref-desc">{$t('privacy.settings.enableDesc')}</div>
+            </div>
+            <label class="switch">
+              <input
+                type="checkbox"
+                checked={$privacyMaskEnabled}
+                on:change={(e) => handlePrivacyEnabledChange(e.target.checked)}
+              />
+              <span class="switch-track"></span>
+            </label>
+          </div>
+
+          <div class="pref-divider"></div>
+
+          <div class="privacy-block">
+            <div class="pref-info">
+              <div class="pref-title">{$t('privacy.settings.styleTitle')}</div>
+              <div class="pref-desc">{$t('privacy.settings.styleDesc')}</div>
+            </div>
+            <div class="privacy-style-grid">
+              {#each PRIVACY_STYLES as st (st)}
+                <button
+                  type="button"
+                  class="privacy-style-card"
+                  class:active={$privacyMaskStyle === st}
+                  on:click={() => handlePrivacyStyleSelect(st)}
+                >
+                  <div class="privacy-style-head">
+                    <span class="privacy-style-name">{$t(`privacy.styles.${st}.label`)}</span>
+                    {#if $privacyMaskStyle === st}
+                      <span class="privacy-style-check"><Icon name="check" size={12} /></span>
+                    {/if}
+                  </div>
+                  <div class="privacy-style-desc">{$t(`privacy.styles.${st}.desc`)}</div>
+                </button>
+              {/each}
+            </div>
+          </div>
+
+          <div class="pref-divider"></div>
+
+          <div class="privacy-block">
+            <div class="pref-info">
+              <div class="pref-title">{$t('privacy.settings.extraTermsTitle')}</div>
+              <div class="pref-desc">{$t('privacy.settings.extraTermsDesc')}</div>
+            </div>
+            <textarea
+              rows="2"
+              class="cap-input mono privacy-terms-input"
+              bind:value={privacyExtraTermsDraft}
+              placeholder={$t('privacy.settings.extraTermsPlaceholder')}
+              on:change={commitPrivacyExtraTerms}
+              on:blur={commitPrivacyExtraTerms}
+            ></textarea>
+            <div class="privacy-terms-hint">{$t('privacy.settings.extraTermsHint')}</div>
+          </div>
+
+          <div class="privacy-preview-box">
+            <div class="privacy-preview-head">
+              <span class="stat-k">{$t('privacy.settings.previewTitle')}</span>
+              {#if !$privacyMaskEnabled}
+                <span class="privacy-preview-note">{$t('privacy.settings.previewModeOffHint')}</span>
+              {/if}
+            </div>
+            <div class="privacy-preview-rows">
+              <div class="privacy-preview-row">
+                <span class="privacy-preview-label">{$t('privacy.settings.previewDirLabel')}</span>
+                <code
+                  class="privacy-preview-val mono truncate"
+                  class:privacy-blur-target={$privacyMaskEnabled}
+                  title={previewDirTip}
+                >{previewDirText}</code>
+              </div>
+              <div class="privacy-preview-row">
+                <span class="privacy-preview-label">{$t('privacy.settings.previewFileLabel')}</span>
+                <code
+                  class="privacy-preview-val mono truncate"
+                  class:privacy-blur-target={$privacyMaskEnabled}
+                  title={previewFileTip}
+                >{previewFileText}</code>
+              </div>
+            </div>
+          </div>
+        </div>
+
       {:else if activeSection === 'proxy'}
         <header class="panel-head">
           <h2>{$t('tools.settings.proxy.title')}</h2>
@@ -454,7 +620,11 @@
             </div>
             <div class="stat-tile">
               <span class="stat-k">{$t('tools.settings.proxy.caStorePath')}</span>
-              <span class="stat-v mono">~/.cap/cap-ca.crt</span>
+              <span
+                class="stat-v mono truncate"
+                class:privacy-blur-target={$privacyConfig.enabled}
+                title={maskTooltipPath('~/.cap/cap-ca.crt', $privacyConfig, { isDir: false })}
+              >{maskLocalPath('~/.cap/cap-ca.crt', $privacyConfig, { isDir: false })}</span>
             </div>
           </div>
 
@@ -548,6 +718,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.frida_python_path)}
               bind:value={settings.frida_python_path}
               placeholder="auto"
               on:change={() => setSetting('frida_python_path', settings.frida_python_path)}
@@ -564,6 +735,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.frida_cli_path)}
               bind:value={settings.frida_cli_path}
               placeholder="auto"
               on:change={() => setSetting('frida_cli_path', settings.frida_cli_path)}
@@ -610,6 +782,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_r2_path)}
               bind:value={settings.re_r2_path}
               placeholder="auto"
               on:change={() => setSetting('re_r2_path', settings.re_r2_path)}
@@ -626,6 +799,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_java_path)}
               bind:value={settings.re_java_path}
               placeholder="auto"
               on:change={() => setSetting('re_java_path', settings.re_java_path)}
@@ -642,6 +816,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_mvn_path)}
               bind:value={settings.re_mvn_path}
               placeholder="auto"
               on:change={() => setSetting('re_mvn_path', settings.re_mvn_path)}
@@ -658,6 +833,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_unidbg_dir)}
               bind:value={settings.re_unidbg_dir}
               placeholder="/path/to/unidbg"
               on:change={() => setSetting('re_unidbg_dir', settings.re_unidbg_dir)}
@@ -674,6 +850,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_python_path)}
               bind:value={settings.re_python_path}
               placeholder="auto"
               on:change={() => setSetting('re_python_path', settings.re_python_path)}
@@ -690,6 +867,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_qiling_python_path)}
               bind:value={settings.re_qiling_python_path}
               placeholder="auto"
               on:change={() => setSetting('re_qiling_python_path', settings.re_qiling_python_path)}
@@ -706,6 +884,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_angr_python_path)}
               bind:value={settings.re_angr_python_path}
               placeholder="auto"
               on:change={() => setSetting('re_angr_python_path', settings.re_angr_python_path)}
@@ -722,6 +901,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_qiling_rootfs)}
               bind:value={settings.re_qiling_rootfs}
               placeholder="/path/to/qiling/rootfs/arm64_linux"
               on:change={() => setSetting('re_qiling_rootfs', settings.re_qiling_rootfs)}
@@ -770,6 +950,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.recon_nmap_path)}
               bind:value={settings.recon_nmap_path}
               placeholder="auto"
               on:change={() => setSetting('recon_nmap_path', settings.recon_nmap_path)}
@@ -786,6 +967,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.recon_subfinder_path)}
               bind:value={settings.recon_subfinder_path}
               placeholder="auto"
               on:change={() => setSetting('recon_subfinder_path', settings.recon_subfinder_path)}
@@ -802,6 +984,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.recon_whois_path)}
               bind:value={settings.recon_whois_path}
               placeholder="auto"
               on:change={() => setSetting('recon_whois_path', settings.recon_whois_path)}
@@ -818,6 +1001,7 @@
             <input
               type="text"
               class="cap-input mono addr-input"
+              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.recon_dig_path)}
               bind:value={settings.recon_dig_path}
               placeholder="auto"
               on:change={() => setSetting('recon_dig_path', settings.recon_dig_path)}
@@ -983,7 +1167,11 @@
             </div>
             <div class="meta-kv">
               <span class="stat-k">{$t('tools.settings.about.configDir')}</span>
-              <span class="stat-v mono">~/.cap</span>
+              <span
+                class="stat-v mono"
+                class:privacy-blur-target={$privacyConfig.enabled}
+                title={maskTooltipPath('~/.cap', $privacyConfig, { isDir: true })}
+              >{maskLocalPath('~/.cap', $privacyConfig, { isDir: true })}</span>
             </div>
           </div>
 
@@ -1655,5 +1843,147 @@
     flex-wrap: wrap;
     gap: 8px;
     padding-top: 2px;
+  }
+
+  /* Screen-Recording Privacy Settings */
+  .privacy-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .privacy-block {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .privacy-style-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .privacy-style-card {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 10px 11px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    text-align: left;
+    cursor: pointer;
+    transition: all var(--transition-fast);
+  }
+
+  .privacy-style-card:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+  }
+
+  .privacy-style-card.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    box-shadow: var(--focus-ring);
+  }
+
+  .privacy-style-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .privacy-style-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .privacy-style-check {
+    color: var(--accent);
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .privacy-style-desc {
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--text-muted);
+  }
+
+  .privacy-terms-input {
+    height: auto;
+    min-height: 54px;
+    padding: 8px 10px;
+    resize: vertical;
+    line-height: 1.45;
+  }
+
+  .privacy-terms-hint {
+    font-size: 11px;
+    color: var(--text-faint);
+  }
+
+  .privacy-preview-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .privacy-preview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .privacy-preview-note {
+    font-size: 11px;
+    color: var(--text-faint);
+  }
+
+  .privacy-preview-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .privacy-preview-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .privacy-preview-label {
+    font-size: 11px;
+    color: var(--text-muted);
+    min-width: 96px;
+    flex-shrink: 0;
+  }
+
+  .privacy-preview-val {
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+    padding: 2px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    min-width: 0;
+  }
+
+  .privacy-path-input {
+    filter: blur(5px);
+    transition: filter 0.15s ease;
+  }
+
+  .privacy-path-input:focus {
+    filter: none;
   }
 </style>

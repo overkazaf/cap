@@ -11,6 +11,12 @@
     getSwarmRoleMeta,
     loadAISwarmArchive,
   } from '../lib/aiSwarmState.js'
+  import {
+    privacyConfig,
+    maskLocalPath,
+    maskTooltipPath,
+    maskPathsInText,
+  } from '../lib/privacyState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
 
@@ -1139,7 +1145,11 @@
                 </div>
 
                 <div class="copy-path-row">
-                  <code class="mono truncate" title={archiveDir}>{archiveDir}</code>
+                  <code
+                    class="mono truncate"
+                    class:privacy-blur-target={$privacyConfig.enabled}
+                    title={maskTooltipPath(archiveDir, $privacyConfig, { isDir: true })}
+                  >{maskLocalPath(archiveDir, $privacyConfig, { isDir: true })}</code>
                   <button
                     type="button"
                     class="icon-action-btn"
@@ -1185,7 +1195,11 @@
                         >
                           <Icon name={chk.passed ? 'check-circle' : 'alert-triangle'} size={12} />
                         </span>
-                        <code class="check-path mono truncate" title={chk.path}>{chk.path}</code>
+                        <code
+                          class="check-path mono truncate"
+                          class:privacy-blur-target={$privacyConfig.enabled}
+                          title={maskTooltipPath(chk.path, $privacyConfig, { isDir: false })}
+                        >{maskLocalPath(chk.path, $privacyConfig, { isDir: false })}</code>
                         <span class="tonal-pill compact-pill t-neutral">
                           {$t(`aiSwarm.auditArchive.vault.checkCategories.${chk.category}`) ===
                           `aiSwarm.auditArchive.vault.checkCategories.${chk.category}`
@@ -1243,7 +1257,7 @@
                       {#if chk.issues.length > 0}
                         <div class="check-issues-line">
                           <span class="issue-k">{$t('aiSwarm.auditArchive.vault.issuesLabel')}</span>
-                          <span>{chk.issues.join(' · ')}</span>
+                          <span>{maskPathsInText(chk.issues.join(' · '), $privacyConfig)}</span>
                         </div>
                       {/if}
                     </div>

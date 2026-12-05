@@ -5,6 +5,7 @@
   import { gatewayState as S, gatewayHandoff } from '../lib/gatewayState.js'
   import { openAIHealModal } from '../lib/aiState.js'
   import { activeWorkspace, workspaceScopeGateway } from '../lib/workspaceState.js'
+  import { privacyConfig } from '../lib/privacyState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatDuration, formatTime } from '../lib/format.js'
   import { hasPrimaryMod } from '../lib/shortcuts.js'
@@ -3875,6 +3876,7 @@ rpc.exports = {
                             <input
                               type="text"
                               class="cap-input mono"
+                              class:privacy-blur-target={$privacyConfig.enabled && Boolean(rMtlsCertPath)}
                               bind:value={rMtlsCertPath}
                               on:input={() => { mtlsValidateSeq++; mtlsValidation = null; validatingMtls = false }}
                               placeholder={$t('gateway.routes.editor.mtlsCertPlaceholder')}
@@ -3885,6 +3887,7 @@ rpc.exports = {
                             <input
                               type="text"
                               class="cap-input mono"
+                              class:privacy-blur-target={$privacyConfig.enabled && Boolean(rMtlsKeyPath)}
                               bind:value={rMtlsKeyPath}
                               on:input={() => { mtlsValidateSeq++; mtlsValidation = null; validatingMtls = false }}
                               placeholder={$t('gateway.routes.editor.mtlsKeyPlaceholder')}

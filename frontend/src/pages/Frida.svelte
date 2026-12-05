@@ -10,6 +10,7 @@
   import { copyToClipboard } from '../lib/format.js'
   import { hasPrimaryMod, MOD_LABEL } from '../lib/shortcuts.js'
   import { registerCommands } from '../lib/commandPalette.js'
+  import { privacyConfig, maskLocalPath, maskPathsInText } from '../lib/privacyState.js'
 
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
@@ -1250,7 +1251,7 @@
           {#each toolchain.issues as iss}
             <div class="issue-line">
               <Icon name="alert-triangle" size={12} />
-              <span>{iss}</span>
+              <span>{maskPathsInText(iss, $privacyConfig)}</span>
             </div>
           {/each}
         </div>
@@ -1258,7 +1259,7 @@
 
       <div class="drawer-foot">
         <span class="mono hint-muted">
-          {$t('frida.runtimeConfig.detectedPython')}: {toolchain?.python_path || '—'} · {$t('frida.runtimeConfig.detectedFrida')}: {toolchain?.frida_version || '—'}
+          {$t('frida.runtimeConfig.detectedPython')}: <span class:privacy-blur-target={$privacyConfig.enabled && Boolean(toolchain?.python_path)}>{toolchain?.python_path ? maskLocalPath(toolchain.python_path, $privacyConfig, { isDir: false }) : '—'}</span> · {$t('frida.runtimeConfig.detectedFrida')}: {toolchain?.frida_version || '—'}
         </span>
         <div class="env-spacer"></div>
         <Button variant="primary" size="sm" icon="check" loading={savingRuntime} on:click={saveRuntimeConfig}>

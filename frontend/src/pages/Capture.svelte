@@ -12,6 +12,7 @@
   import { navigate } from '../lib/navigation.js'
   import { openFridaStudio } from '../lib/fridaState.js'
   import { activeRECase } from '../lib/notebookState.js'
+  import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import { toast } from '../lib/toast.js'
   import { registerCommands } from '../lib/commandPalette.js'
 
@@ -1591,13 +1592,13 @@
               {#each filteredLogs as entry (typeof entry === 'string' ? entry : entry.id)}
                 {#if typeof entry === 'string'}
                   <div class="log-row lvl-info">
-                    <span class="log-msg">{entry}</span>
+                    <span class="log-msg">{maskPathsInText(entry, $privacyConfig)}</span>
                   </div>
                 {:else}
                   <div class="log-row lvl-{entry.level}">
                     <span class="log-time tabular-nums">{entry.time}</span>
                     <span class="log-dot"></span>
-                    <span class="log-msg">{entry.msg}</span>
+                    <span class="log-msg">{maskPathsInText(entry.msg, $privacyConfig)}</span>
                   </div>
                 {/if}
               {/each}

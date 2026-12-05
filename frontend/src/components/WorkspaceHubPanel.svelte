@@ -25,6 +25,12 @@
     shortenWorkspacePath,
     apkBasename,
   } from '../lib/workspaceState.js'
+  import {
+    privacyConfig,
+    maskLocalPath,
+    maskTooltipPath,
+    maskPathsInText,
+  } from '../lib/privacyState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
   import EmptyState from './EmptyState.svelte'
@@ -600,12 +606,16 @@
 
     <div class="header-right">
       {#if $activeWorkspace?.workspace_dir}
-        <div class="active-dir-pill" title={$activeWorkspace.workspace_dir}>
+        <div
+          class="active-dir-pill"
+          title={maskTooltipPath($activeWorkspace.workspace_dir, $privacyConfig, { isDir: true })}
+        >
           <Icon name="folder" size={13} />
           <span class="dir-label">{$t('workspace.hub.activeFolderLabel')}:</span>
           <button
             type="button"
             class="dir-path-btn mono truncate"
+            class:privacy-blur-target={$privacyConfig.enabled}
             title={$t('workspace.hub.copyPath')}
             on:click={() =>
               copyToClipboard(
@@ -613,7 +623,9 @@
                 translate('workspace.toast.pathCopied'),
               )}
           >
-            {shortenWorkspacePath($activeWorkspace.workspace_dir, 42)}
+            {$privacyConfig.enabled
+              ? maskLocalPath($activeWorkspace.workspace_dir, $privacyConfig, { isDir: true })
+              : shortenWorkspacePath($activeWorkspace.workspace_dir, 42)}
           </button>
           <button
             type="button"
@@ -840,9 +852,15 @@
                       </span>
                     {/if}
                     {#if apkName}
-                      <span class="meta-item mono truncate" title={ws.target_apk}>
+                      <span
+                        class="meta-item mono truncate"
+                        class:privacy-blur-target={$privacyConfig.enabled && $privacyConfig.style === 'blur'}
+                        title={maskTooltipPath(ws.target_apk, $privacyConfig, { isDir: false })}
+                      >
                         <Icon name="box" size={11} />
-                        {apkName}
+                        {$privacyConfig.enabled && $privacyConfig.style === 'strict'
+                          ? maskLocalPath(apkName, $privacyConfig, { isDir: false })
+                          : maskPathsInText(apkName, $privacyConfig)}
                       </span>
                     {:else if !ws.package_name}
                       <span class="meta-item faint">{$t('workspace.hub.board.noApk')}</span>
@@ -952,7 +970,10 @@
                     <button
                       type="button"
                       class="folder-path-btn mono truncate"
-                      title={ws.workspace_dir || '—'}
+                      class:privacy-blur-target={$privacyConfig.enabled && Boolean(ws.workspace_dir)}
+                      title={ws.workspace_dir
+                        ? maskTooltipPath(ws.workspace_dir, $privacyConfig, { isDir: true })
+                        : '—'}
                       on:click={() =>
                         ws.workspace_dir &&
                         copyToClipboard(
@@ -960,7 +981,11 @@
                           translate('workspace.toast.pathCopied'),
                         )}
                     >
-                      {shortenWorkspacePath(ws.workspace_dir, 40) || '—'}
+                      {ws.workspace_dir
+                        ? ($privacyConfig.enabled
+                            ? maskLocalPath(ws.workspace_dir, $privacyConfig, { isDir: true })
+                            : shortenWorkspacePath(ws.workspace_dir, 40))
+                        : '—'}
                     </button>
                   </div>
                   <div class="folder-tags">
@@ -1393,7 +1418,7 @@
                     {#each previewLines as line, idx (idx)}
                       <div class="code-line">
                         <span class="line-no tabular-nums">{idx + 1}</span>
-                        <span class="line-text">{line || ' '}</span>
+                        <span class="line-text">{maskPathsInText(line, $privacyConfig) || ' '}</span>
                       </div>
                     {/each}
                   </div>
@@ -1470,7 +1495,7 @@
               />
               <div class="mode-copy">
                 <span class="mode-title">{$t('workspace.hub.modal.dirModeDefault')}</span>
-                <span class="mode-hint mono">{$t('workspace.hub.modal.dirModeDefaultHint')}</span>
+                <span class="mode-hint mono">{maskPathsInText($t('workspace.hub.modal.dirModeDefaultHint'), $privacyConfig)}</span>
               </div>
             </label>
 
@@ -1493,6 +1518,7 @@
               <input
                 type="text"
                 class="cap-input full-input mono"
+                class:privacy-blur-target={$privacyConfig.enabled && Boolean(formWorkspaceDir)}
                 bind:value={formWorkspaceDir}
                 placeholder={$t('workspace.hub.modal.dirPathPlaceholder')}
                 aria-label={$t('workspace.hub.modal.dirPathLabel')}
@@ -1526,6 +1552,7 @@
                 id="ws-apk-input"
                 type="text"
                 class="cap-input full-input mono"
+                class:privacy-blur-target={$privacyConfig.enabled && Boolean(formTargetApk)}
                 bind:value={formTargetApk}
                 placeholder={$t('workspace.hub.modal.apkPlaceholder')}
               />

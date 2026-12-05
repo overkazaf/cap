@@ -73,6 +73,14 @@
     refreshWorkspaces,
     workspaceCreateModalOpen,
   } from './lib/workspaceState.js'
+  import {
+    PRIVACY_STYLES,
+    privacyMaskEnabled,
+    privacyMaskStyle,
+    togglePrivacyMask,
+    setPrivacyMaskStyle,
+    syncPrivacyFromSettings,
+  } from './lib/privacyState.js'
 
   import PipelineHub from './pages/PipelineHub.svelte'
   import Capture from './pages/Capture.svelte'
@@ -180,6 +188,21 @@
     const next = toggleLocale()
     const meta = getLocaleMeta(next)
     toast.info(translate('common.toast.languageSwitched', { lang: meta.nativeLabel }))
+  }
+
+  function handleTogglePrivacyMask() {
+    const next = togglePrivacyMask()
+    if (next) {
+      const styleLabel = translate(`privacy.styles.${$privacyMaskStyle}.label`)
+      toast.info(translate('privacy.toast.enabled', { style: styleLabel }))
+    } else {
+      toast.info(translate('privacy.toast.disabled'))
+    }
+  }
+
+  function handleSelectPrivacyStyle(style) {
+    const next = setPrivacyMaskStyle(style)
+    toast.info(translate('privacy.toast.styleUpdated', { style: translate(`privacy.styles.${next}.label`) }))
   }
 
   async function syncShellState() {
@@ -487,6 +510,7 @@
         api?.GetSetting?.('proxy_addr').catch(() => ''),
         api?.GetVersion?.().catch(() => ''),
         syncLocaleFromSettings(),
+        syncPrivacyFromSettings(api),
       ])
       applyTheme(theme || 'dark')
       if (fontSize) {
@@ -704,6 +728,29 @@
       keywords: 'delete reset database history clear flows 清空 流量',
       run: clearAllFlows,
     },
+    {
+      id: 'privacy:toggle',
+      label: $t('privacy.palette.toggle'),
+      category: $t('common.palette.categories.interface'),
+      icon: $privacyMaskEnabled ? 'eye-off' : 'eye',
+      keywords: 'privacy mask redact blur screen recording hide local path directory folder 录屏 隐私 打码 脱敏 目录 路径 隐藏',
+      badge: $privacyMaskEnabled
+        ? $t('privacy.palette.badgeOn', { style: $t(`privacy.styles.${$privacyMaskStyle}.short`) })
+        : $t('privacy.palette.badgeOff'),
+      run: handleTogglePrivacyMask,
+    },
+    ...PRIVACY_STYLES.map((st) => {
+      const styleLabel = $t(`privacy.styles.${st}.label`)
+      return {
+        id: `privacy:style:${st}`,
+        label: $t('privacy.palette.switchStyle', { style: styleLabel }),
+        category: $t('common.palette.categories.appearance'),
+        icon: 'eye-off',
+        keywords: `privacy mask style ${st} ${styleLabel} 录屏 打码 样式 脱敏 模糊 严格`,
+        badge: $privacyMaskStyle === st ? $t('common.palette.badges.current') : '',
+        run: () => handleSelectPrivacyStyle(st),
+      }
+    }),
     {
       id: 'ui:sidebar',
       label: sidebarExpanded
@@ -1021,7 +1068,25 @@
           <Kbd keys={['Mod', 'J']} size="xs" />
         </button>
 
-        <!-- 4. Compact Utility Menu Popover (Language / Theme / Guide) -->
+        <!-- 4. One-click Screen-Recording Privacy Path Masking Toggle -->
+        <button
+          type="button"
+          class="privacy-toggle-btn"
+          class:active={$privacyMaskEnabled}
+          aria-pressed={$privacyMaskEnabled}
+          aria-label={$t('privacy.topbar.ariaToggle')}
+          title={$privacyMaskEnabled
+            ? $t('privacy.topbar.tooltipOn', { style: $t(`privacy.styles.${$privacyMaskStyle}.label`) })
+            : $t('privacy.topbar.tooltipOff')}
+          on:click={handleTogglePrivacyMask}
+        >
+          <Icon name={$privacyMaskEnabled ? 'eye-off' : 'eye'} size={14} />
+          {#if $privacyMaskEnabled}
+            <span class="privacy-badge">{$t('privacy.topbar.badgeOn')}</span>
+          {/if}
+        </button>
+
+        <!-- 5. Compact Utility Menu Popover (Language / Theme / Guide) -->
         <div class="utility-menu-wrap" bind:this={utilityMenuEl}>
           <button
             type="button"
@@ -1918,6 +1983,50 @@
     position: relative;
     display: inline-flex;
     align-items: center;
+  }
+
+  .privacy-toggle-btn {
+    height: 28px;
+    min-width: 28px;
+    padding: 0 7px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .privacy-toggle-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .privacy-toggle-btn.active {
+    padding: 0 9px;
+    border-radius: var(--radius-full);
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .privacy-toggle-btn.active:hover {
+    border-color: var(--status-warning);
+  }
+
+  .privacy-badge {
+    white-space: nowrap;
+    line-height: 1;
   }
 
   .topbar-icon-btn {

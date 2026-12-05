@@ -616,6 +616,9 @@ func loadSettings(path string) map[string]string {
 		"recon_whois_path":      "",
 		"recon_dig_path":        "",
 		"gateway_addr":          "127.0.0.1:9090",
+		"privacy_mask_paths":    "false",
+		"privacy_mask_style":    "redact",
+		"privacy_extra_terms":   "",
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {

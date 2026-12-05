@@ -12,6 +12,7 @@
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatDuration, formatTime } from '../lib/format.js'
   import { openAIHealModal } from '../lib/aiState.js'
+  import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
@@ -889,7 +890,11 @@
       <!-- Local Plugins Folder Header -->
       <div class="local-dir-bar">
         <span class="dir-icon"><Icon name="folder" size={12} /></span>
-        <span class="dir-path mono truncate" title={pluginDir}>{pluginDir}</span>
+        <span
+          class="dir-path mono truncate"
+          class:privacy-blur-target={$privacyConfig.enabled}
+          title={maskTooltipPath(pluginDir, $privacyConfig, { isDir: true })}
+        >{maskLocalPath(pluginDir, $privacyConfig, { isDir: true })}</span>
         <div class="dir-actions">
           <button
             type="button"

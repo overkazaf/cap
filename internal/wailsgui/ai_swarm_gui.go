@@ -2,9 +2,11 @@ package wailsgui
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/overkazaf/cap/internal/ai"
+	"github.com/overkazaf/cap/internal/notify"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -16,6 +18,68 @@ func (a *App) emitSwarmEvent(ev ai.SwarmEvent) {
 	a.mu.Unlock()
 	if events != nil {
 		events.Emit(EventAISwarm, ev)
+	}
+	switch ev.Phase {
+	case ai.SwarmEventCompleted:
+		summary := strings.TrimSpace(ev.Message)
+		if summary == "" && ev.Session != nil {
+			summary = strings.TrimSpace(ev.Session.Goal)
+		}
+		if summary == "" {
+			summary = "AI Swarm campaign completed."
+		}
+		a.NotifyTaskEvent(notify.TaskEvent{
+			Event:     notify.EventSwarmComplete,
+			Severity:  notify.SeveritySuccess,
+			Title:     "AI Swarm Completed",
+			Summary:   summary,
+			TaskID:    ev.SessionID,
+			Workspace: ev.CaseID,
+			Progress:  100,
+		})
+	case ai.SwarmEventError:
+		summary := strings.TrimSpace(ev.Message)
+		if summary == "" {
+			summary = "AI Swarm encountered an error."
+		}
+		a.NotifyTaskEvent(notify.TaskEvent{
+			Event:     notify.EventSwarmError,
+			Severity:  notify.SeverityError,
+			Title:     "AI Swarm Error",
+			Summary:   summary,
+			TaskID:    ev.SessionID,
+			Workspace: ev.CaseID,
+		})
+	case ai.SwarmEventMilestoneUpdated:
+		if ev.MilestoneStatus == ai.MilestoneStatusVerified {
+			done, total := 0, len(ev.Milestones)
+			for _, st := range ev.Milestones {
+				if st == ai.MilestoneStatusVerified {
+					done++
+				}
+			}
+			pct := 0
+			if total > 0 {
+				pct = (done * 100) / total
+			}
+			summary := strings.TrimSpace(ev.Message)
+			if summary == "" {
+				summary = fmt.Sprintf("Milestone %s verified (%d/%d).", ev.Milestone, done, total)
+			}
+			a.NotifyTaskEvent(notify.TaskEvent{
+				Event:     notify.EventSwarmMilestone,
+				Severity:  notify.SeverityInfo,
+				Title:     fmt.Sprintf("AI Swarm Milestone: %s", ev.Milestone),
+				Summary:   summary,
+				TaskID:    ev.SessionID,
+				Workspace: ev.CaseID,
+				Progress:  pct,
+				Fields: map[string]string{
+					"milestone": ev.Milestone,
+					"status":    ev.MilestoneStatus,
+				},
+			})
+		}
 	}
 }
 

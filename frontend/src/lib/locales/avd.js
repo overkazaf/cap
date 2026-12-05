@@ -114,6 +114,10 @@ registerMessages('avd', {
       loadFailed: 'Failed to inspect AVD environment: {error}',
       actionFailed: 'Operation failed: {error}',
     },
+    captureTab: {
+      physical: 'Devices & Routing',
+      avd: 'AVD Emulators',
+    },
   },
 
   'zh-CN': {
@@ -228,6 +232,10 @@ registerMessages('avd', {
       apiUnavailable: 'AVD 管理器后端 RPC 接口不可用。',
       loadFailed: '检测 AVD 环境失败：{error}',
       actionFailed: '执行失败：{error}',
+    },
+    captureTab: {
+      physical: '真机连接与代理',
+      avd: 'AVD 模拟器管理',
     },
   },
 })

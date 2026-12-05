@@ -21,6 +21,7 @@
   import Button from '../components/Button.svelte'
   import EmptyState from '../components/EmptyState.svelte'
   import CaptureAIDoctorPanel from '../components/CaptureAIDoctorPanel.svelte'
+  import AVDManagerPanel from '../components/AVDManagerPanel.svelte'
 
   const appApi = () => window?.go?.wailsgui?.App
 
@@ -41,6 +42,7 @@
   // Sync device selector if Copilot triggered Capture Doctor targeting a specific serial
   $: if ($copilotCaptureDoctorTrigger && $copilotCaptureDoctorTrigger.seq > lastSyncedCopilotDoctorSeq) {
     lastSyncedCopilotDoctorSeq = $copilotCaptureDoctorTrigger.seq
+    deviceSubTab = 'physical'
     const trigSerial = String($copilotCaptureDoctorTrigger.device_serial || '').trim()
     if (trigSerial) {
       selectedDevice = trigSerial
@@ -63,6 +65,7 @@
   let whitelistText = S.whitelistText
   let blacklistText = S.blacklistText
 
+  let deviceSubTab = S.deviceSubTab || 'physical'
   let rightTab = S.rightTab || 'logs'
   let showWifiPanel = S.showWifiPanel
   let showDomainFilter = S.showDomainFilter
@@ -111,6 +114,7 @@
     S.selectedApp = selectedApp
     S.whitelistText = whitelistText
     S.blacklistText = blacklistText
+    S.deviceSubTab = deviceSubTab
     S.rightTab = rightTab
     S.showWifiPanel = showWifiPanel
     S.showDomainFilter = showDomainFilter
@@ -511,6 +515,20 @@
     lastManualCertPrompt = false
     if (selectedDevice) {
       await Promise.all([refreshConnectionStatus(selectedDevice), scanEnv()])
+    }
+  }
+
+  async function handleSelectAVDSerial(serial) {
+    const clean = String(serial || '').trim()
+    if (!clean) return
+    selectedDevice = clean
+    S.selectedDevice = clean
+    deviceSubTab = 'physical'
+    await refreshDevices()
+    if (selectedDevice !== clean && devices.some((d) => d.serial === clean)) {
+      selectedDevice = clean
+      S.selectedDevice = clean
+      await onDeviceChange()
     }
   }
 
@@ -1015,8 +1033,44 @@
 
   <!-- Main Workspace Grid -->
   <div class="workspace-grid">
-    <!-- Left Column: Guided Android Setup, CA Cert & Companion Guard, Device Profile -->
+    <!-- Left Column: Guided Android Setup, CA Cert & Companion Guard, Device Profile / AVD Manager -->
     <div class="device-column">
+      <div class="device-subtabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={deviceSubTab === 'physical'}
+          class="device-subtab-btn"
+          class:active={deviceSubTab === 'physical'}
+          on:click={() => (deviceSubTab = 'physical')}
+        >
+          <Icon name="smartphone" size={13} />
+          <span>{$t('avd.captureTab.physical')}</span>
+          {#if devices.length > 0}
+            <span class="subtab-count mono tabular-nums">{devices.length}</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={deviceSubTab === 'avd'}
+          class="device-subtab-btn"
+          class:active={deviceSubTab === 'avd'}
+          on:click={() => (deviceSubTab = 'avd')}
+        >
+          <Icon name="cpu" size={13} />
+          <span>{$t('avd.captureTab.avd')}</span>
+        </button>
+      </div>
+
+      {#if deviceSubTab === 'avd'}
+        <AVDManagerPanel
+          proxyPort={Number(port) || 8080}
+          compact
+          onRefreshDevices={refreshDevices}
+          onSelectSerial={handleSelectAVDSerial}
+        />
+      {:else}
       <!-- Guided Setup & Connect Card -->
       <section class="cap-card stepper-card">
         <div class="section-head">
@@ -1502,6 +1556,7 @@
           </EmptyState>
         {/if}
       </section>
+      {/if}
     </div>
 
     <!-- Right Column: Activity Console, Top Hosts, TLS Diagnostics -->
@@ -1912,6 +1967,53 @@
     min-height: 0;
     overflow-y: auto;
     padding-right: 2px;
+  }
+
+  .device-subtabs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding: 4px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .device-subtab-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .device-subtab-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+
+  .device-subtab-btn.active {
+    color: var(--text-primary);
+    background: var(--bg-surface);
+    border-color: var(--border-default);
+    font-weight: 600;
+  }
+
+  .subtab-count {
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
   }
 
   .section-head {

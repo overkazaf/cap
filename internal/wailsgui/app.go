@@ -225,6 +225,7 @@ func (a *App) Shutdown(ctx context.Context) {
 		aiMgr.CancelAllCopilots()
 	}
 	a.releaseCopilotRunner()
+	a.releaseNotifyManager()
 	if pipelineMgr != nil {
 		pipelineMgr.CancelIntake()
 	}

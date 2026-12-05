@@ -17,6 +17,7 @@ import (
 
 	"github.com/overkazaf/cap/internal/export/agent"
 	"github.com/overkazaf/cap/internal/gateway"
+	"github.com/overkazaf/cap/internal/notify"
 	"github.com/overkazaf/cap/internal/pipeline"
 	"github.com/overkazaf/cap/internal/sign"
 	"github.com/overkazaf/cap/internal/types"
@@ -852,6 +853,33 @@ func (a *App) PublishRestoredFlowToGateway(req RestoredGatewayPublishRequest) (*
 
 	endpointURL := formatGatewayEndpointURL(gwMgr.ListenAddr(), route.Slug)
 	curlExample := buildGatewayCurlExample(route, endpointURL, effectiveInputs, gwMgr.GetConfig().RequireAuth)
+
+	verifyStatus := "skipped"
+	pubSeverity := notify.SeveritySuccess
+	if verifyResult != nil {
+		if verifyResult.Status >= 200 && verifyResult.Status < 300 {
+			verifyStatus = fmt.Sprintf("passed (HTTP %d)", verifyResult.Status)
+		} else if verifyResult.Error != "" {
+			verifyStatus = fmt.Sprintf("failed (%s)", verifyResult.Error)
+			pubSeverity = notify.SeverityWarning
+		} else {
+			verifyStatus = fmt.Sprintf("HTTP %d", verifyResult.Status)
+			pubSeverity = notify.SeverityWarning
+		}
+	}
+	a.NotifyTaskEvent(notify.TaskEvent{
+		Event:     notify.EventGatewayPublish,
+		Severity:  pubSeverity,
+		Title:     fmt.Sprintf("Gateway Route Published: /gw/%s", route.Slug),
+		Summary:   fmt.Sprintf("Endpoint %s is published (%s, verify: %s).", endpointURL, route.RestorationMode, verifyStatus),
+		Workspace: resolvedCaseID,
+		Fields: map[string]string{
+			"slug":         route.Slug,
+			"endpoint":     endpointURL,
+			"verification": verifyStatus,
+			"mode":         route.RestorationMode,
+		},
+	})
 
 	return &RestoredGatewayPublishResult{
 		Route:          route,

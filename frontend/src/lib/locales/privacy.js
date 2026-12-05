@@ -33,7 +33,7 @@ registerMessages('privacy', {
     },
     settings: {
       cardTitle: 'Screen-Recording Privacy & Path Masking',
-      cardDesc: 'Hide local directory and folder names across workspaces, terminal, AI Copilot, Swarm logs, and toasts while recording your screen.',
+      cardDesc: 'Hide local directory and folder names across workspaces, terminal, Cipher, Swarm logs, and toasts while recording your screen.',
       statusOn: 'Masking On',
       statusOff: 'Off',
       enableTitle: 'Mask Local Directory Paths',
@@ -43,7 +43,7 @@ registerMessages('privacy', {
       extraTermsTitle: 'Extra Sensitive Keywords / Folder Names',
       extraTermsDesc: 'Optional comma or newline-separated custom names (company, client, project folder) to always redact as ••••.',
       extraTermsPlaceholder: 'e.g. secret-client, acme-corp, internal-app',
-      extraTermsHint: 'Minimum 2 characters per term; matched case-insensitively across paths, logs, and Copilot replies.',
+      extraTermsHint: 'Minimum 2 characters per term; matched case-insensitively across paths, logs, and Cipher replies.',
       previewTitle: 'Live Preview',
       previewDirLabel: 'Sample Directory',
       previewFileLabel: 'Sample File',
@@ -88,7 +88,7 @@ registerMessages('privacy', {
     },
     settings: {
       cardTitle: '录屏隐私与路径打码',
-      cardDesc: '录屏演示时自动隐藏工作区、终端、AI 随行助手、蜂群日志与全局提示中的本地目录与文件夹名称。',
+      cardDesc: '录屏演示时自动隐藏工作区、终端、Cipher、蜂群日志与全局提示中的本地目录与文件夹名称。',
       statusOn: '打码中',
       statusOff: '未开启',
       enableTitle: '开启本地目录路径打码',

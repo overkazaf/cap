@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/overkazaf/cap/internal/android"
+	"github.com/overkazaf/cap/internal/notify"
 	"github.com/overkazaf/cap/internal/proxy"
 	"github.com/overkazaf/cap/internal/screen"
 	captrace "github.com/overkazaf/cap/internal/trace"
@@ -1417,6 +1418,18 @@ func (a *App) StartDeepTrace(flowID, packageName, apkPath string, forceRefresh b
 				ElapsedMs: elapsed,
 				Error:     traceErr.Error(),
 			})
+			a.NotifyTaskEvent(notify.TaskEvent{
+				Event:      notify.EventDeepTraceComplete,
+				Severity:   notify.SeverityError,
+				Title:      fmt.Sprintf("DeepTrace Failed: %s", packageName),
+				Summary:    traceErr.Error(),
+				TaskID:     runID,
+				DurationMs: elapsed,
+				Fields: map[string]string{
+					"package": packageName,
+					"flow_id": flowID,
+				},
+			})
 			return
 		}
 		a.events.Emit(EventTraceDone, TraceDonePayload{
@@ -1426,6 +1439,19 @@ func (a *App) StartDeepTrace(flowID, packageName, apkPath string, forceRefresh b
 			ElapsedMs: elapsed,
 			Counts:    counts,
 			Result:    result,
+		})
+		a.NotifyTaskEvent(notify.TaskEvent{
+			Event:      notify.EventDeepTraceComplete,
+			Severity:   notify.SeveritySuccess,
+			Title:      fmt.Sprintf("DeepTrace Complete: %s", packageName),
+			Summary:    fmt.Sprintf("Matched %d DEX strings, %d Java methods, %d native symbols, %d graph edges.", counts.DexMatches, counts.JavaMatches, counts.NativeMatches, counts.GraphEdges),
+			TaskID:     runID,
+			DurationMs: elapsed,
+			Progress:   100,
+			Fields: map[string]string{
+				"package": packageName,
+				"flow_id": flowID,
+			},
 		})
 	}()
 

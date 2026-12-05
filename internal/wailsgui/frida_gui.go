@@ -8,6 +8,7 @@ import (
 
 	"github.com/overkazaf/cap/internal/android"
 	"github.com/overkazaf/cap/internal/frida"
+	"github.com/overkazaf/cap/internal/notify"
 	"github.com/overkazaf/cap/internal/unpin"
 )
 
@@ -56,16 +57,31 @@ func (a *App) ensureFridaManager() (*frida.Manager, error) {
 		PythonPath: pyPath,
 		FridaPath:  cliPath,
 	})
-	if a.events != nil {
-		created.SetCallbacks(
-			func(ev frida.LogEvent) {
+	created.SetCallbacks(
+		func(ev frida.LogEvent) {
+			if a.events != nil {
 				a.events.Emit(EventFridaLog, ev)
-			},
-			func(st *frida.SessionState) {
+			}
+			if ev.Category == "lifecycle" && ev.Level == "error" {
+				low := strings.ToLower(ev.Message)
+				if strings.Contains(low, "process-terminated") ||
+					strings.Contains(low, "server-terminated") ||
+					strings.Contains(low, "device-lost") {
+					a.NotifyTaskEvent(notify.TaskEvent{
+						Event:    notify.EventFridaAlert,
+						Severity: notify.SeverityError,
+						Title:    "Frida Session Detached Unexpectedly",
+						Summary:  ev.Message,
+					})
+				}
+			}
+		},
+		func(st *frida.SessionState) {
+			if a.events != nil {
 				a.events.Emit(EventFridaStatus, st)
-			},
-		)
-	}
+			}
+		},
+	)
 	a.mu.Lock()
 	if a.fridaMgr == nil {
 		a.fridaMgr = created

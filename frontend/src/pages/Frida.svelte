@@ -2571,7 +2571,7 @@
   .seg-btn.active {
     background: var(--bg-elevated);
     color: var(--text-primary);
-    box-shadow: var(--shadow-xs);
+    box-shadow: var(--shadow-sm);
   }
 
   .check-opt {

@@ -151,6 +151,9 @@ registerMessages('notify', {
       validationNameOrUrl: 'Please enter a valid Webhook URL.',
       validationTelegram: 'Telegram requires both Bot Token and Chat ID.',
     },
+    palette: {
+      openNotifications: 'Settings: Bots & Notifications',
+    },
   },
   'zh-CN': {
     header: {
@@ -301,6 +304,9 @@ registerMessages('notify', {
       historyCleared: '已清空推送记录',
       validationNameOrUrl: '请填写有效的 http:// 或 https:// Webhook 地址。',
       validationTelegram: 'Telegram 机器人需要同时填写 Bot Token 与 Chat ID。',
+    },
+    palette: {
+      openNotifications: '设置：消息通知与机器人',
     },
   },
 })

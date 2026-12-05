@@ -17,6 +17,7 @@ import (
 	"github.com/overkazaf/cap/internal/export/agent"
 	"github.com/overkazaf/cap/internal/frida"
 	"github.com/overkazaf/cap/internal/notes"
+	"github.com/overkazaf/cap/internal/notify"
 	"github.com/overkazaf/cap/internal/types"
 )
 
@@ -200,6 +201,25 @@ func (a *App) SendAICopilotMessage(req ai.CopilotChatRequest) (*ai.CopilotMessag
 	reply, _, err := runner.Chat(a.appBaseContext(), req, specs, handler, liveContext, a.emitCopilotEvent)
 	if err != nil {
 		return nil, err
+	}
+	if reply != nil && !reply.Fallback {
+		summary := truncateCopilotUTF8(strings.TrimSpace(reply.Content), 240)
+		if summary == "" {
+			summary = "Cipher finished responding."
+		}
+		a.NotifyTaskEvent(notify.TaskEvent{
+			Event:      notify.EventCopilotComplete,
+			Severity:   notify.SeveritySuccess,
+			Title:      fmt.Sprintf("Cipher Copilot Completed (%s)", firstNonEmpty(strings.TrimSpace(req.Module), "general")),
+			Summary:    summary,
+			Workspace:  req.CaseID,
+			DurationMs: reply.LatencyMs,
+			Fields: map[string]string{
+				"module":     firstNonEmpty(strings.TrimSpace(req.Module), "general"),
+				"model":      reply.Model,
+				"tool_steps": fmt.Sprintf("%d", len(reply.ToolSteps)),
+			},
+		})
 	}
 	return reply, nil
 }
@@ -1034,6 +1054,60 @@ func (a *App) copilotToolFridaEnvCheck(ctx context.Context, toolCtx *agentToolCo
 		}
 	}
 
+	var compatSummary map[string]any
+	if serverStatus != nil {
+		if compat := frida.AssessCompatibility(serverStatus, ""); compat != nil {
+			recVers := make([]string, 0, len(compat.RecommendedVersions))
+			for _, rv := range compat.RecommendedVersions {
+				if rv.Version != "" {
+					recVers = append(recVers, rv.Version)
+				}
+			}
+			compatIssues := make([]map[string]any, 0, len(compat.Issues))
+			for _, ci := range compat.Issues {
+				compatIssues = append(compatIssues, map[string]any{
+					"id":                   ci.ID,
+					"severity":             ci.Severity,
+					"title":                ci.Title,
+					"detail":               ci.Detail,
+					"fix_action":           ci.FixAction,
+					"recommended_versions": ci.RecommendedVersions,
+				})
+				if ci.Severity == "critical" {
+					msg := fmt.Sprintf("[Frida Compat/%s] %s: %s", ci.ID, ci.Title, ci.Detail)
+					issues = append(issues, msg)
+					if likelyStuck == "" {
+						likelyStuck = msg
+					}
+				}
+			}
+			if compat.RecommendLaunchAttach {
+				fixes = append(fixes, "Use Launch-then-Attach (`launch_attach`) mode instead of raw Zygote `spawn` to avoid Android 14/15 + Pixel Tensor crashes.")
+			}
+			if compat.HostSyncCommand != "" {
+				fixes = append(fixes, fmt.Sprintf("Sync host Frida client to match server: `%s`", compat.HostSyncCommand))
+			}
+			compatSummary = map[string]any{
+				"device_summary":          compat.DeviceSummary,
+				"device_model":            compat.DeviceModel,
+				"device_codename":         compat.DeviceCodename,
+				"soc":                     compat.SoC,
+				"android_sdk":             compat.AndroidSDK,
+				"android_release":         compat.AndroidRelease,
+				"is_pixel_tensor":         compat.IsPixelTensor,
+				"risk_level":              compat.RiskLevel,
+				"selinux_mode":            compat.SELinuxMode,
+				"usap_enabled":            compat.USAPEnabled,
+				"root_framework":          compat.RootFramework,
+				"zygisk_modules":          compat.ZygiskModules,
+				"issues":                  compatIssues,
+				"recommended_versions":    recVers,
+				"recommend_launch_attach": compat.RecommendLaunchAttach,
+				"host_sync_command":       compat.HostSyncCommand,
+			}
+		}
+	}
+
 	healthy := len(issues) == 0
 
 	out := map[string]any{
@@ -1052,6 +1126,7 @@ func (a *App) copilotToolFridaEnvCheck(ctx context.Context, toolCtx *agentToolCo
 		"session":             compactFridaSessionState(sessState),
 		"server":              serverStatus,
 		"server_error":        serverErrStr,
+		"compatibility":       compatSummary,
 		"likely_stuck_reason": likelyStuck,
 		"issues":              issues,
 		"recommended_fixes":   fixes,

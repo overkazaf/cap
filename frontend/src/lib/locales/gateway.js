@@ -935,7 +935,7 @@ registerMessages('gateway', {
         signerNameLabel: '签名器名称',
         signerNamePlaceholder: '例如 kugou-v5-signer',
         dynamicParamsTitle: '动态业务入参（自动参数化为 {{input.<参数>}}）',
-        dynamicParamsHint: '勾选后的业务参数将在调用 /gw/{slug} 时动态替换，不再锁死抓包旧值。',
+        dynamicParamsHint: '勾选后的业务参数将在调用 /gw/<slug> 时动态替换，不再锁死抓包旧值。',
         noDynamicParams: '该流量未解析到 Query 或顶层 JSON 参数。',
         addCustomParamPlaceholder: '添加自定义入参名…',
         addCustomParamBtn: '添加',

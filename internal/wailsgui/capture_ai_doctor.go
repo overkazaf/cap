@@ -15,6 +15,7 @@ import (
 
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/android"
+	"github.com/overkazaf/cap/internal/notify"
 	"github.com/overkazaf/cap/internal/proxy"
 	"github.com/overkazaf/cap/internal/types"
 )
@@ -1091,6 +1092,29 @@ func (a *App) AutoDiagnoseAndHealCapture(req CaptureDoctorRequest) (*CaptureDoct
 			Snapshot: res.After,
 			Result:   res,
 		})
+		if status != "cancelled" {
+			sev := notify.SeverityInfo
+			switch status {
+			case "healed", "already_healthy":
+				sev = notify.SeveritySuccess
+			case "needs_user_action", "pinning_detected", "partial":
+				sev = notify.SeverityWarning
+			case "error":
+				sev = notify.SeverityError
+			}
+			a.NotifyTaskEvent(notify.TaskEvent{
+				Event:      notify.EventCaptureDoctor,
+				Severity:   sev,
+				Title:      fmt.Sprintf("Capture AI Doctor: %s", status),
+				Summary:    firstNonEmpty(res.Summary, res.Error, status),
+				DurationMs: res.ElapsedMs,
+				Fields: map[string]string{
+					"status": status,
+					"serial": req.DeviceSerial,
+					"steps":  strconv.Itoa(len(res.Steps)),
+				},
+			})
+		}
 		return res, nil
 	}
 

@@ -39,6 +39,7 @@ export const state = {
   blacklistText: '',
 
   // Capture page UI state
+  deviceSubTab: 'physical', // 'physical' | 'avd'
   rightTab: 'logs', // 'logs' | 'hosts' | 'tls'
   showWifiPanel: false,
   showDomainFilter: false,

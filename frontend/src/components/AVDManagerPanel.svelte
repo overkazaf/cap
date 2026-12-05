@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import '../lib/locales/avd.js'
   import { t } from '../lib/i18n.js'
+  import { privacyConfig, maskLocalPath, maskTooltipPath, maskPathsInText } from '../lib/privacyState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
   import Badge from './Badge.svelte'
@@ -310,8 +311,8 @@
         </span>
       </div>
       {#if toolchain.sdk_root}
-        <div class="sdk-root-line mono truncate" title={toolchain.sdk_root}>
-          {$t('avd.toolchain.sdkRoot', { path: toolchain.sdk_root })}
+        <div class="sdk-root-line mono truncate" title={maskTooltipPath(toolchain.sdk_root, $privacyConfig, { isDir: true })}>
+          {$t('avd.toolchain.sdkRoot', { path: maskLocalPath(toolchain.sdk_root, $privacyConfig, { isDir: true }) })}
         </div>
       {/if}
     </div>
@@ -372,7 +373,7 @@
   {#if errorText}
     <div class="feedback-banner is-error" role="alert">
       <Icon name="alert-circle" size={14} />
-      <span class="feedback-text">{errorText}</span>
+      <span class="feedback-text">{maskPathsInText(errorText, $privacyConfig)}</span>
       <button
         type="button"
         class="dismiss-btn"
@@ -389,9 +390,11 @@
     <div class="feedback-banner is-success" role="status">
       <Icon name="check-circle" size={14} />
       <div class="feedback-content">
-        <span class="feedback-text">{notice.message}</span>
+        <span class="feedback-text">{maskPathsInText(notice.message, $privacyConfig)}</span>
         {#if notice.logPath}
-          <span class="feedback-sub mono">{$t('avd.feedback.logPath', { path: notice.logPath })}</span>
+          <span class="feedback-sub mono" title={maskTooltipPath(notice.logPath, $privacyConfig, { isDir: false })}>
+            {$t('avd.feedback.logPath', { path: maskLocalPath(notice.logPath, $privacyConfig, { isDir: false }) })}
+          </span>
         {/if}
       </div>
       <button
@@ -442,7 +445,7 @@
               </Badge>
             </div>
             {#if step.message}
-              <p class="step-msg mono">{step.message}</p>
+              <p class="step-msg mono">{maskPathsInText(step.message, $privacyConfig)}</p>
             {/if}
           </div>
         {/each}
@@ -475,7 +478,7 @@
                 >
                   {avd.running ? $t('avd.localSection.running') : $t('avd.localSection.stopped')}
                 </Badge>
-                <span class="avd-name mono">{avd.name}</span>
+                <span class="avd-name mono" title={avd.path ? maskTooltipPath(avd.path, $privacyConfig, { isDir: true }) : avd.name}>{avd.name}</span>
                 {#if avd.serial}
                   <Badge variant="accent" size="xs" mono>{avd.serial}</Badge>
                 {/if}

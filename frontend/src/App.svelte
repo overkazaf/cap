@@ -49,6 +49,7 @@
     maybeAutoOpenWelcome,
   } from './lib/onboardingState.js'
   import { refreshAIConfig, requestOpenAISettings } from './lib/aiState.js'
+  import { notifySettingsFocusRequest } from './lib/notifyState.js'
   import { reHarnessRunning } from './lib/reHarnessState.js'
   import {
     openAIAgentDrawer,
@@ -632,6 +633,17 @@
       icon: 'sparkles',
       keywords: 'capture ai doctor diagnose self heal android phone usb proxy ca pinning 抓包 诊断 修复 手机 代理 证书',
       run: () => navigate('capture'),
+    },
+    {
+      id: 'settings:notifications',
+      label: $t('notify.palette.openNotifications'),
+      category: $t('common.palette.categories.actions'),
+      icon: 'send',
+      keywords: 'notify notifications bot feishu dingtalk wecom telegram discord slack webhook desktop alert 消息 通知 机器人 飞书 钉钉 企业微信 告警',
+      run: () => {
+        notifySettingsFocusRequest.update((n) => n + 1)
+        navigate('settings')
+      },
     },
     {
       id: 'ai-copilot:open',

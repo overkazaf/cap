@@ -17,6 +17,7 @@
   import { openNoteDrawer, activeRECase } from '../lib/notebookState.js'
   import { openParityCheck } from '../lib/pipelineState.js'
   import { activeWorkspace, workspaceScopeFlows } from '../lib/workspaceState.js'
+  import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import { openAICopilot } from '../lib/aiAgentState.js'
   import {
     copilotFlowFilter,
@@ -2051,9 +2052,9 @@
               <span class="cfb-prefix">{$t('copilot.flowBanner.prefix')}</span>
               <span
                 class="cfb-reason truncate"
-                title={$copilotFlowFilter?.reason || $copilotFlowFilter?.query || $copilotFlowFilter?.host || ''}
+                title={maskPathsInText($copilotFlowFilter?.reason || $copilotFlowFilter?.query || $copilotFlowFilter?.host || '', $privacyConfig)}
               >
-                {$copilotFlowFilter?.reason || $copilotFlowFilter?.query || $copilotFlowFilter?.host || $copilotFlowFilter?.method || 'Flows'}
+                {maskPathsInText($copilotFlowFilter?.reason || $copilotFlowFilter?.query || $copilotFlowFilter?.host || $copilotFlowFilter?.method || 'Flows', $privacyConfig)}
               </span>
               <span class="cfb-sep">·</span>
               <span class="cfb-count mono tabular-nums">

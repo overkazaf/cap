@@ -161,6 +161,7 @@ export const notifyConfig = writable({ ...DEFAULT_NOTIFY_CONFIG, bots: [] })
 export const notifyPresets = writable([...FALLBACK_NOTIFY_PRESETS])
 export const notifyHistory = writable([])
 export const notifyLoading = writable(false)
+export const notifySettingsFocusRequest = writable(0)
 
 export const notifyEnabledBotCount = derived(notifyConfig, ($cfg) => {
   if (!$cfg || !Array.isArray($cfg.bots)) return 0

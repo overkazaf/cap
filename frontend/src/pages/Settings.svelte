@@ -6,6 +6,7 @@
   import { toast } from '../lib/toast.js'
   import { copyToClipboard } from '../lib/format.js'
   import { aiSettingsFocusRequest } from '../lib/aiState.js'
+  import { notifySettingsFocusRequest } from '../lib/notifyState.js'
   import {
     PRIVACY_STYLES,
     privacyMaskEnabled,
@@ -25,6 +26,7 @@
   import Button from '../components/Button.svelte'
   import Kbd from '../components/Kbd.svelte'
   import AISettingsPanel from '../components/AISettingsPanel.svelte'
+  import NotifySettingsPanel from '../components/NotifySettingsPanel.svelte'
 
   const api = () => window?.go?.wailsgui?.App
 
@@ -120,6 +122,7 @@
     { id: 'android', icon: 'smartphone' },
     { id: 'relab_gateway', icon: 'cpu' },
     { id: 'ai', icon: 'sparkles' },
+    { id: 'notifications', icon: 'send' },
     { id: 'storage', icon: 'database' },
     { id: 'shortcuts', icon: 'command' },
     { id: 'about', icon: 'info' },
@@ -305,6 +308,10 @@
   $: if ($aiSettingsFocusRequest > 0) {
     activeSection = 'ai'
     aiSettingsFocusRequest.set(0)
+  }
+  $: if ($notifySettingsFocusRequest > 0) {
+    activeSection = 'notifications'
+    notifySettingsFocusRequest.set(0)
   }
 
   onMount(loadAll)
@@ -1011,6 +1018,9 @@
 
       {:else if activeSection === 'ai'}
         <AISettingsPanel />
+
+      {:else if activeSection === 'notifications'}
+        <NotifySettingsPanel />
 
       {:else if activeSection === 'storage'}
         <header class="panel-head">

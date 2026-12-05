@@ -3,7 +3,7 @@ import { registerMessages } from '../i18n.js'
 registerMessages('marketplace', {
   en: {
     badge: {
-      preview: 'Preview · Coming Soon',
+      preview: 'Coming Soon',
       comingSoon: 'Coming Soon',
       anonymized: 'Strictly Anonymized',
       verified: 'Verified Workflow',
@@ -11,17 +11,17 @@ registerMessages('marketplace', {
     header: {
       title: 'Expert Case Marketplace',
       subtitle:
-        'Preview strictly anonymized end-to-end reverse engineering case studies and upcoming 1-on-1 paid expert consultations. No active billing is enabled yet.',
+        'Explore strictly anonymized end-to-end reverse engineering case studies. 1-on-1 expert consultations and case publishing are opening soon.',
       publishCta: 'Publish My Case & Consult (Coming Soon)',
-      publishCtaTooltip: 'Expert onboarding and case publishing are coming soon. Join Discord for early access.',
+      publishCtaTooltip: 'Expert onboarding and case publishing are opening soon. Join Discord for early access.',
       statsCases: '{count} Showcase Cases',
       statsPlatforms: '4 Platforms Covered',
       statsCompliance: '100% Desensitized',
     },
     waitlist: {
-      badge: 'Community Waitlist',
-      title: 'Join the Official CAP Discord for Expert Beta & Early Access',
-      desc: 'Discuss complex mobile/web protocol challenges, propose case categories, or apply as a verified reverse-engineering specialist before the marketplace launches.',
+      badge: 'Community Early Access',
+      title: 'Join the Official CAP Discord for Marketplace Early Access',
+      desc: 'Discuss complex mobile/web protocol challenges, propose case categories, or apply as a verified reverse-engineering specialist ahead of launch.',
       discordCta: 'Join Discord Community',
       copyInvite: 'Copy Invite',
       copiedInvite: 'Discord invite link copied',
@@ -30,7 +30,7 @@ registerMessages('marketplace', {
     filters: {
       platformLabel: 'Platform',
       domainLabel: 'Domain',
-      searchPlaceholder: 'Search anonymized cases, OLLVM, VMP, Cronet, expert handle…',
+      searchHint: 'Search anonymized cases, OLLVM, VMP, Cronet, expert handle…',
       clearSearch: 'Clear search',
       resetAll: 'Reset Filters',
       showingCount: 'Showing {shown} of {total} anonymized cases',
@@ -56,12 +56,12 @@ registerMessages('marketplace', {
       deliverablesLabel: 'Verified Deliverables',
       expertLabel: 'Specialist',
       slaLabel: 'Response SLA',
-      tierLabel: 'Consultation Tier',
-      toggleBrief: 'Workflow Preview',
-      hideBrief: 'Hide Preview',
+      tierLabel: 'Service Tier',
+      toggleBrief: 'Workflow Overview',
+      hideBrief: 'Hide Overview',
       briefTitle: 'Anonymized 4-Stage Restoration Outline',
       bookCta: 'Book Expert Consultation (Coming Soon)',
-      bookCtaTooltip: 'Paid expert consultation booking is currently disabled during preview.',
+      bookCtaTooltip: 'Expert consultation booking is opening soon. Join our Discord community for early access.',
       deliverables: {
         captureChain: 'Captured Call Chain',
         localScript: 'Local Restored Signer',
@@ -74,9 +74,9 @@ registerMessages('marketplace', {
       desc: 'Try clearing the search query or switching platform and domain filters.',
     },
     footer: {
-      noticeTitle: 'Anonymization & Preview Notice',
+      noticeTitle: 'Anonymization & Availability Notice',
       noticeBody:
-        'All showcased entries are strictly desensitized architectural previews with zero raw brand names or proprietary binaries. Booking, escrow, and publishing flows are intentionally disabled until public launch.',
+        'All showcased cases are strictly anonymized with zero raw brand names, proprietary binaries, or sensitive business data. Expert consultation booking and case publishing are opening soon.',
     },
     cases: {
       shortVideo: {
@@ -89,7 +89,7 @@ registerMessages('marketplace', {
           h3: 'Device Context & Risk Header Parity',
         },
         sla: '< 4h',
-        tier: 'Tier-S+ · 1v1 Deep-Dive (TBD)',
+        tier: 'Tier-S+ · 1v1 Deep-Dive',
         brief: {
           s1: 'Capture: Bypass custom Cronet certificate verification and record structured Protobuf feed flows.',
           s2: 'Reverse: Trace native JNI entry points and isolate OLLVM-flattened digest routines.',
@@ -107,7 +107,7 @@ registerMessages('marketplace', {
           h3: 'Lossless Stream Auth Header Replay',
         },
         sla: '< 6h',
-        tier: 'Tier-S · Guided Walkthrough (TBD)',
+        tier: 'Tier-S · Guided Walkthrough',
         brief: {
           s1: 'Capture: Isolate V5 playback handshake, CDN token lease, and key-exchange frames.',
           s2: 'Reverse: Locate Java/Native crypto bridge and recover dynamic salt derivation table.',
@@ -125,7 +125,7 @@ registerMessages('marketplace', {
           h3: 'Headless Local Risk-Token Signer',
         },
         sla: '< 4h',
-        tier: 'Tier-S+ · 1v1 Deep-Dive (TBD)',
+        tier: 'Tier-S+ · 1v1 Deep-Dive',
         brief: {
           s1: 'Capture: Correlate XHR/Fetch waterfalls with anti-bot cookie and signed query params.',
           s2: 'Reverse: Apply AST constant folding and opcode tracing across the JS-VMP dispatcher.',
@@ -143,7 +143,7 @@ registerMessages('marketplace', {
           h3: 'TLS Pinning Bypass & Protobuf Schema',
         },
         sla: '< 8h',
-        tier: 'Tier-S · Architecture Review (TBD)',
+        tier: 'Tier-S · Architecture Review',
         brief: {
           s1: 'Capture: Establish non-intrusive iOS TLS inspection and map GraphQL/Protobuf endpoints.',
           s2: 'Reverse: Symbolicate Mach-O signing helpers and hook ObjC message dispatch via Frida.',
@@ -161,7 +161,7 @@ registerMessages('marketplace', {
           h3: 'Geo-Param Local Gateway Signing',
         },
         sla: '< 6h',
-        tier: 'Tier-S · Guided Walkthrough (TBD)',
+        tier: 'Tier-S · Guided Walkthrough',
         brief: {
           s1: 'Capture: Decode multiplexed Cronet streams and extract signed coordinate headers.',
           s2: 'Reverse: Trace JNI bridge arguments and isolate white-box lookup tables in native SO.',
@@ -179,7 +179,7 @@ registerMessages('marketplace', {
           h3: 'Live Room Auth Token Local Signer',
         },
         sla: '< 6h',
-        tier: 'Tier-S+ · 1v1 Deep-Dive (TBD)',
+        tier: 'Tier-S+ · 1v1 Deep-Dive',
         brief: {
           s1: 'Capture: Capture upgrade negotiation and binary WebSocket heartbeat/danmaku frames.',
           s2: 'Reverse: Dissect custom framing codec, zlib/zstd compression flags, and session keys.',
@@ -197,7 +197,7 @@ registerMessages('marketplace', {
           h3: 'High-Concurrency Queue Protocol Parity',
         },
         sla: '< 12h',
-        tier: 'Tier-A · Case Consultation (TBD)',
+        tier: 'Tier-A · Case Consultation',
         brief: {
           s1: 'Capture: Record mini-program WebView/H5 traffic and map nonce/timestamp dependencies.',
           s2: 'Reverse: Decompile WXS modules and recover salted H5 request signature pipeline.',
@@ -210,7 +210,7 @@ registerMessages('marketplace', {
 
   'zh-CN': {
     badge: {
-      preview: '预览占位 · Coming Soon',
+      preview: '即将开放',
       comingSoon: '即将开放',
       anonymized: '严格脱敏展示',
       verified: '完整链路验证',
@@ -218,17 +218,17 @@ registerMessages('marketplace', {
     header: {
       title: '专家还原案例市场',
       subtitle:
-        '浏览严格脱敏的端到端逆向还原示范案例，预览即将上线的专家 1v1 付费咨询与案例发布市场（当前仅作架构占位展示，未开启计费与交易）。',
+        '浏览严格脱敏的端到端逆向还原示范案例，专家 1v1 咨询与案例发布服务即将开放。',
       publishCta: '发布我的案例接单（即将开放）',
-      publishCtaTooltip: '专家入驻与案例发布功能即将上线，欢迎加入官方 Discord 参与内测讨论。',
+      publishCtaTooltip: '专家入驻与案例发布功能即将开放，欢迎加入官方 Discord 社区获取抢先体验资格。',
       statsCases: '{count} 个脱敏示范案例',
       statsPlatforms: '覆盖 4 大主流端',
-      statsCompliance: '100% 脱敏合规预览',
+      statsCompliance: '100% 脱敏合规',
     },
     waitlist: {
-      badge: '社区候补与内测',
-      title: '加入 CAP 官方 Discord 社区，抢先获取专家市场内测资格',
-      desc: '交流移动端与 Web 协议逆向难题、提议你最关心的脱敏案例方向，或在市场正式开放前申请成为认证逆向专家。',
+      badge: '社区抢先体验',
+      title: '加入 CAP 官方 Discord 社区，抢先获取专家市场体验资格',
+      desc: '交流移动端与 Web 协议逆向难题、反馈关注的脱敏案例方向，或在市场正式开放前申请成为认证逆向专家。',
       discordCta: '加入 Discord 社区',
       copyInvite: '复制邀请链接',
       copiedInvite: '已复制 Discord 社区邀请链接',
@@ -237,7 +237,7 @@ registerMessages('marketplace', {
     filters: {
       platformLabel: '目标平台',
       domainLabel: '业务领域',
-      searchPlaceholder: '搜索脱敏案例、OLLVM、JS-VMP、Cronet、专家编号…',
+      searchHint: '搜索脱敏案例、OLLVM、JS-VMP、Cronet、专家编号…',
       clearSearch: '清空搜索',
       resetAll: '重置筛选',
       showingCount: '当前展示 {shown} / {total} 个脱敏案例',
@@ -263,12 +263,12 @@ registerMessages('marketplace', {
       deliverablesLabel: '已验证交付物',
       expertLabel: '认证专家',
       slaLabel: '响应 SLA',
-      tierLabel: '咨询档位占位',
-      toggleBrief: '脱敏链路预览',
-      hideBrief: '收起预览',
+      tierLabel: '参考服务档位',
+      toggleBrief: '查看还原链路',
+      hideBrief: '收起详情',
       briefTitle: '脱敏四阶段还原大纲（CAP 标准链路）',
       bookCta: '预约专家付费咨询（即将开放）',
-      bookCtaTooltip: '预览占位阶段暂不开放付费预约，后续上线后可一键发起专家咨询。',
+      bookCtaTooltip: '专家咨询预约功能即将开放，欢迎加入官方 Discord 社区获取抢先体验资格。',
       deliverables: {
         captureChain: '抓包调用链',
         localScript: '本地化还原脚本',
@@ -281,9 +281,9 @@ registerMessages('marketplace', {
       desc: '请尝试清空搜索关键词，或切换目标平台与业务领域筛选条件。',
     },
     footer: {
-      noticeTitle: '脱敏合规与预览说明',
+      noticeTitle: '脱敏合规与服务说明',
       noticeBody:
-        '本页面所有案例均为严格脱敏后的架构示范占位，不含任何真实商标名称、原始安装包或商业机密。预约咨询、托管结算与案例发布入口当前均处于禁用状态。',
+        '本页面所有案例均经过严格脱敏处理，不含任何真实商标名称、原始安装包或敏感业务数据。专家咨询预约与案例发布功能即将开放。',
     },
     cases: {
       shortVideo: {
@@ -296,7 +296,7 @@ registerMessages('marketplace', {
           h3: '设备指纹与风控上下文补齐',
         },
         sla: '< 4 小时',
-        tier: 'Tier-S+ · 1v1 深度拆解（待定）',
+        tier: 'Tier-S+ · 1v1 深度拆解',
         brief: {
           s1: '抓包：绕过定制 Cronet 证书校验，录制结构化 Protobuf 核心请求链。',
           s2: '逆向：定位 JNI 签名入口，剥离 OLLVM 控制流平坦化摘要逻辑。',
@@ -314,7 +314,7 @@ registerMessages('marketplace', {
           h3: '无损音质鉴权头本地复现',
         },
         sla: '< 6 小时',
-        tier: 'Tier-S · 专家带练拆解（待定）',
+        tier: 'Tier-S · 专家带练拆解',
         brief: {
           s1: '抓包：分离 V5 播放握手、CDN 令牌租约与密钥协商报文。',
           s2: '逆向：追踪 Java/Native 加密桥接层并还原动态盐值派生表。',
@@ -332,7 +332,7 @@ registerMessages('marketplace', {
           h3: '风控令牌本地无头签发',
         },
         sla: '< 4 小时',
-        tier: 'Tier-S+ · 1v1 深度拆解（待定）',
+        tier: 'Tier-S+ · 1v1 深度拆解',
         brief: {
           s1: '抓包：关联 XHR/Fetch 调用瀑布流、风控 Cookie 与签名查询参数。',
           s2: '逆向：基于 AST 常量折叠与指令轨迹追踪还原 JS-VMP 分发核心。',
@@ -350,7 +350,7 @@ registerMessages('marketplace', {
           h3: '证书绑定绕过与 Protobuf 解析',
         },
         sla: '< 8 小时',
-        tier: 'Tier-S · 架构诊断咨询（待定）',
+        tier: 'Tier-S · 架构诊断咨询',
         brief: {
           s1: '抓包：建立非侵入式 iOS TLS 抓包链路并梳理 GraphQL/Protobuf 接口。',
           s2: '逆向：恢复 Mach-O 关键签名符号，通过 Frida 追踪 ObjC 消息分发。',
@@ -368,7 +368,7 @@ registerMessages('marketplace', {
           h3: '地理围栏签名参数本地化网关',
         },
         sla: '< 6 小时',
-        tier: 'Tier-S · 专家带练拆解（待定）',
+        tier: 'Tier-S · 专家带练拆解',
         brief: {
           s1: '抓包：解复用 Cronet 加密通道并提取坐标相关签名请求头。',
           s2: '逆向：追踪 JNI 传参链路，分离 Native SO 白盒查表变换逻辑。',
@@ -386,7 +386,7 @@ registerMessages('marketplace', {
           h3: '实时房间鉴权 Token 本地签名器',
         },
         sla: '< 6 小时',
-        tier: 'Tier-S+ · 1v1 深度拆解（待定）',
+        tier: 'Tier-S+ · 1v1 深度拆解',
         brief: {
           s1: '抓包：捕获协议升级握手以及二进制 WebSocket 心跳与弹幕帧。',
           s2: '逆向：拆解自定义帧编解码结构、压缩标记位与会话密钥派生。',
@@ -404,7 +404,7 @@ registerMessages('marketplace', {
           h3: '高并发排队接口协议级复现',
         },
         sla: '< 12 小时',
-        tier: 'Tier-A · 案例答疑咨询（待定）',
+        tier: 'Tier-A · 案例答疑咨询',
         brief: {
           s1: '抓包：录制小程序 WebView/H5 交互请求并梳理 Nonce 与时间戳依赖。',
           s2: '逆向：反编译 WXS 模块并还原加盐 H5 请求签名构造流程。',

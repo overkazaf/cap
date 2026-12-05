@@ -352,8 +352,8 @@
             type="text"
             class="cap-input search-input"
             bind:value={searchQuery}
-            placeholder={$t('marketplace.filters.searchPlaceholder')}
-            aria-label={$t('marketplace.filters.searchPlaceholder')}
+            placeholder={$t('marketplace.filters.searchHint')}
+            aria-label={$t('marketplace.filters.searchHint')}
           />
           {#if searchQuery}
             <button

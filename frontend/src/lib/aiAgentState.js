@@ -8,6 +8,7 @@ import {
   setCopilotSelectedFlowId,
   loadAICopilotSession,
 } from './copilotState.js'
+import { aiSwarmPrefillGoal } from './aiSwarmState.js'
 
 export const aiAgentDrawerOpen = writable(false)
 export const aiDrawerMode = writable('single') // 'copilot' | 'single' | 'swarm'
@@ -247,9 +248,15 @@ export function openAIAgentDrawer({ caseId = '', goal = '', focusGoalInput = fal
  *
  * @param {object} [opts]
  * @param {string} [opts.caseId]
+ * @param {string} [opts.goal]
+ * @param {boolean} [opts.focusGoalInput]
  */
-export function openAISwarmDrawer({ caseId = '' } = {}) {
-  openAIAgentDrawer({ caseId, mode: 'swarm' })
+export function openAISwarmDrawer({ caseId = '', goal = '', focusGoalInput = false } = {}) {
+  const cleanGoal = typeof goal === 'string' ? goal.trim() : ''
+  if (cleanGoal) {
+    aiSwarmPrefillGoal.set(cleanGoal)
+  }
+  openAIAgentDrawer({ caseId, goal: cleanGoal, focusGoalInput, mode: 'swarm' })
 }
 
 /**

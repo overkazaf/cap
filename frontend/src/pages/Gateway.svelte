@@ -4,7 +4,9 @@
   import { t, translate } from '../lib/i18n.js'
   import { gatewayState as S, gatewayHandoff } from '../lib/gatewayState.js'
   import { openAIHealModal } from '../lib/aiState.js'
-  import { activeWorkspace, workspaceScopeGateway } from '../lib/workspaceState.js'
+  import { openAISwarmDrawer } from '../lib/aiAgentState.js'
+  import { activeRECase } from '../lib/notebookState.js'
+  import { activeWorkspace, workspaceScopeGateway, refreshWorkspaces } from '../lib/workspaceState.js'
   import { privacyConfig } from '../lib/privacyState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatDuration, formatTime } from '../lib/format.js'
@@ -218,6 +220,11 @@ rpc.exports = {
   let rRateLimitRps = 0
   let rTimeoutSec = 15
   let rSourceFlowId = ''
+  let rRestorationMode = ''
+  let rVerifiedAt = ''
+  let rVerifiedStatus = 0
+  let rDynamicParams = []
+  let rDetectedSigParams = []
   // Route Production Controls fields
   let openTlsSection = true
   let openAccountSection = true
@@ -246,15 +253,36 @@ rpc.exports = {
   let urlInputEl = null
   let bodyInputEl = null
 
-  // Publish from Captured Flow picker
+  // Guided Local-Restoration-to-Gateway Publishing Wizard
   let showFlowPicker = false
   let capturedFlows = []
   let loadingFlows = false
   let flowSearch = ''
   let selectedFlowId = ''
+  let publishCaseId = ''
   let publishSlug = ''
   let publishName = ''
   let publishingFlow = false
+  let assessLoading = false
+  let assessError = ''
+  let assessSeq = 0
+  let flowAssessment = null
+  let selectedDynamicParams = []
+  let customDynamicParamInput = ''
+  let publishBindTab = 'promote_local_script' // 'bind_existing_signer' | 'promote_local_script'
+  let publishSignerId = ''
+  let publishScriptEngine = 'python' // 'python' | 'node' | 'shell' | 'unidbg' | 'http'
+  let publishWorkspaceScript = ''
+  let publishScriptCode = ''
+  let publishEndpointUrl = ''
+  let publishSignerName = ''
+  let publishInjectTarget = 'query' // 'query' | 'header' | 'body_json'
+  let publishTargetField = ''
+  let publishAllowDraft = false
+  let publishAutoStart = true
+  let publishVerifyBefore = true
+  let publishVerifyInputs = {}
+  let publishResult = null
 
   // Live Route Test Console
   let testInputTab = 'input' // 'input' | 'body' | 'headers'
@@ -1318,6 +1346,11 @@ rpc.exports = {
     rRateLimitRps = Number(r.rate_limit_rps) || 0
     rTimeoutSec = Number(r.timeout_sec) || 15
     rSourceFlowId = r.source_flow_id || ''
+    rRestorationMode = r.restoration_mode || ''
+    rVerifiedAt = r.verified_at || ''
+    rVerifiedStatus = Number(r.verified_status) || 0
+    rDynamicParams = Array.isArray(r.dynamic_params) ? [...r.dynamic_params] : []
+    rDetectedSigParams = Array.isArray(r.detected_sig_params) ? [...r.detected_sig_params] : []
 
     // Pro Controls fields
     rTlsProfile = r.tls_profile || 'go_default'
@@ -1343,6 +1376,7 @@ rpc.exports = {
   }
 
   function createNewRoute() {
+    showFlowPicker = false
     selectedRoute = null
     isNewRoute = true
     confirmDeleteRouteId = null
@@ -1364,6 +1398,11 @@ rpc.exports = {
     rRateLimitRps = 0
     rTimeoutSec = 15
     rSourceFlowId = ''
+    rRestorationMode = ''
+    rVerifiedAt = ''
+    rVerifiedStatus = 0
+    rDynamicParams = []
+    rDetectedSigParams = []
 
     rTlsProfile = 'go_default'
     rMtlsCertPath = ''
@@ -1551,6 +1590,11 @@ rpc.exports = {
         rate_limit_rps: Number(rRateLimitRps) || 0,
         timeout_sec: Math.max(1, Number(rTimeoutSec) || 15),
         source_flow_id: rSourceFlowId || '',
+        restoration_mode: rSignerId ? (rRestorationMode || 'restored_signer') : rRestorationMode,
+        verified_at: rVerifiedAt || '',
+        verified_status: rVerifiedStatus || 0,
+        dynamic_params: rDynamicParams,
+        detected_sig_params: rDetectedSigParams,
       }
       const saved = await app.SaveGatewayRoute(payload)
       const list = await app.ListGatewayRoutes?.()
@@ -1587,15 +1631,93 @@ rpc.exports = {
     }
   }
 
-  // Publish from Captured Flow
+  // Guided Local-Restoration-to-Gateway Publishing Wizard
+  $: wizardHasRestorationReady = (() => {
+    if (!flowAssessment) return false
+    if (!flowAssessment.requires_restoration) return true
+    if (publishBindTab === 'bind_existing_signer') {
+      return Boolean(String(publishSignerId || '').trim())
+    }
+    if (publishBindTab === 'promote_local_script') {
+      if (publishScriptEngine === 'http') {
+        return Boolean(String(publishEndpointUrl || '').trim())
+      }
+      if (publishScriptEngine === 'unidbg') {
+        return Boolean(
+          String(publishEndpointUrl || '').trim() ||
+          String(publishWorkspaceScript || '').trim() ||
+          String(publishScriptCode || '').trim()
+        )
+      }
+      return Boolean(String(publishWorkspaceScript || '').trim() || String(publishScriptCode || '').trim())
+    }
+    return false
+  })()
+
+  $: wizardCanSubmit = Boolean(
+    selectedFlowId &&
+    !publishingFlow &&
+    !assessLoading &&
+    flowAssessment &&
+    (wizardHasRestorationReady || publishAllowDraft)
+  )
+
+  $: wizardCurrentStep = publishResult ? 3 : (wizardHasRestorationReady || publishAllowDraft ? 2 : 1)
+
+  function routeRestorationBadge(r) {
+    if (!r) return null
+    const mode = String(r.restoration_mode || '').trim()
+    const vStatus = Number(r.verified_status) || 0
+    if (mode === 'restored_signer' && vStatus >= 200 && vStatus < 300) {
+      return { variant: 'success', key: 'gateway.routes.badges.restoredVerified', icon: 'shield-check', draft: false }
+    }
+    if (mode === 'restored_signer' || r.signer_id) {
+      return { variant: 'purple', key: 'gateway.routes.badges.signerBound', icon: 'key', draft: false }
+    }
+    if (mode === 'direct_nosig') {
+      return { variant: 'info', key: 'gateway.routes.badges.directNoSig', icon: 'check-circle', draft: false }
+    }
+    if (mode === 'draft_unrestored') {
+      return { variant: 'warning', key: 'gateway.routes.badges.draftUnrestored', icon: 'alert-triangle', draft: true }
+    }
+    return null
+  }
+
+  function resetWizardDraftState() {
+    assessError = ''
+    flowAssessment = null
+    selectedDynamicParams = []
+    customDynamicParamInput = ''
+    publishSignerId = ''
+    publishScriptEngine = 'python'
+    publishWorkspaceScript = ''
+    publishScriptCode = ''
+    publishEndpointUrl = ''
+    publishSignerName = ''
+    publishInjectTarget = 'query'
+    publishTargetField = ''
+    publishAllowDraft = false
+    publishVerifyInputs = {}
+    publishResult = null
+  }
+
   async function openFlowPicker(prefill = null) {
     showFlowPicker = true
+    publishResult = null
     if (prefill) {
+      if (prefill.caseId) publishCaseId = prefill.caseId
+      else publishCaseId = $activeWorkspace?.id || $activeRECase?.id || ''
       if (prefill.flowId) selectedFlowId = prefill.flowId
       if (prefill.slug) publishSlug = prefill.slug
       if (prefill.name) publishName = prefill.name
+    } else {
+      publishCaseId = $activeWorkspace?.id || $activeRECase?.id || ''
     }
-    await loadRecentFlows()
+    const flowsPromise = loadRecentFlows()
+    if (selectedFlowId) {
+      await assessSelectedFlow(selectedFlowId, publishCaseId)
+    }
+    await flowsPromise
   }
 
   async function loadRecentFlows() {
@@ -1605,9 +1727,8 @@ rpc.exports = {
     try {
       const list = await app.GetFlows('', '', '', 50)
       capturedFlows = Array.isArray(list) ? list : []
-      if (selectedFlowId && !publishSlug) {
-        const hit = capturedFlows.find((f) => f.id === selectedFlowId)
-        if (hit) pickFlowForPublish(hit)
+      if (selectedFlowId && !flowAssessment && !assessLoading) {
+        await assessSelectedFlow(selectedFlowId, publishCaseId)
       }
     } catch (_) {
       capturedFlows = []
@@ -1616,9 +1737,10 @@ rpc.exports = {
     }
   }
 
-  function pickFlowForPublish(flow) {
+  async function pickFlowForPublish(flow) {
     if (!flow) return
     selectedFlowId = flow.id
+    publishResult = null
     const pathClean = String(flow.path || '').replace(/^\/+|\/+$/g, '').replace(/\//g, '-')
     const slugBase = (pathClean || flow.host || 'api')
       .toLowerCase()
@@ -1626,34 +1748,284 @@ rpc.exports = {
       .replace(/^[-._]+|[-._]+$/g, '')
     publishSlug = slugBase || 'api-route'
     publishName = `${String(flow.method || 'GET').toUpperCase()} ${flow.path || '/'}`
+    await assessSelectedFlow(flow.id, publishCaseId || $activeWorkspace?.id || $activeRECase?.id || '')
+  }
+
+  async function assessSelectedFlow(flowId, caseId = '') {
+    const app = api()
+    const cleanFlowId = String(flowId || '').trim()
+    if (!cleanFlowId) return
+    resetWizardDraftState()
+    if (!app?.AssessFlowForGatewayPublish) return
+
+    const seq = ++assessSeq
+    assessLoading = true
+    assessError = ''
+    try {
+      const effectiveCaseId = String(caseId || $activeWorkspace?.id || $activeRECase?.id || '').trim()
+      const res = await app.AssessFlowForGatewayPublish(cleanFlowId, effectiveCaseId)
+      if (destroyed || seq !== assessSeq) return
+      flowAssessment = res || null
+      if (res) {
+        if (res.case_id) publishCaseId = res.case_id
+        if (res.suggested_slug) publishSlug = res.suggested_slug
+        if (res.suggested_name) publishName = res.suggested_name
+
+        const dynSuggestions = Array.isArray(res.suggested_dynamic_params) ? res.suggested_dynamic_params : []
+        selectedDynamicParams = dynSuggestions.filter((p) => p.selected_default).map((p) => p.name)
+        const nextVerify = {}
+        for (const p of dynSuggestions) {
+          if (p?.name) nextVerify[p.name] = String(p.sample || '')
+        }
+        publishVerifyInputs = nextVerify
+
+        const sigs = Array.isArray(res.detected_sig_params) ? res.detected_sig_params : []
+        if (sigs.length > 0) {
+          const primarySig = sigs[0]
+          publishTargetField = primarySig.name || 'signature'
+          publishInjectTarget = primarySig.location === 'header'
+            ? 'header'
+            : primarySig.location === 'body'
+              ? 'body_json'
+              : 'query'
+        } else {
+          publishTargetField = 'sign'
+          publishInjectTarget = 'query'
+        }
+        publishSignerName = `${(res.suggested_slug || 'restored')}-signer`
+
+        const wsScripts = Array.isArray(res.workspace_scripts) ? res.workspace_scripts : []
+        const existingSigners = Array.isArray(res.existing_signers) ? res.existing_signers : []
+        if (wsScripts.length > 0) {
+          publishBindTab = 'promote_local_script'
+          publishWorkspaceScript = wsScripts[0].rel_path
+          publishScriptEngine = wsScripts[0].engine || 'python'
+        } else if (existingSigners.length > 0) {
+          publishBindTab = 'bind_existing_signer'
+          publishSignerId = existingSigners[0].id
+        } else {
+          publishBindTab = 'promote_local_script'
+        }
+      }
+    } catch (e) {
+      if (destroyed || seq !== assessSeq) return
+      assessError = e?.message || String(e)
+    } finally {
+      if (seq === assessSeq) {
+        assessLoading = false
+      }
+    }
+  }
+
+  function toggleDynamicParam(name) {
+    const clean = String(name || '').trim()
+    if (!clean) return
+    if (selectedDynamicParams.includes(clean)) {
+      selectedDynamicParams = selectedDynamicParams.filter((x) => x !== clean)
+    } else {
+      selectedDynamicParams = [...selectedDynamicParams, clean]
+    }
+  }
+
+  function addCustomDynamicParam() {
+    const clean = String(customDynamicParamInput || '').trim()
+    if (!clean) return
+    if (!selectedDynamicParams.includes(clean)) {
+      selectedDynamicParams = [...selectedDynamicParams, clean]
+    }
+    if (publishVerifyInputs[clean] === undefined) {
+      publishVerifyInputs = { ...publishVerifyInputs, [clean]: '' }
+    }
+    customDynamicParamInput = ''
+  }
+
+  function selectWorkspaceScript(relPath) {
+    publishWorkspaceScript = relPath || ''
+    if (!relPath) return
+    const hit = (flowAssessment?.workspace_scripts || []).find((s) => s.rel_path === relPath)
+    if (hit?.engine) {
+      publishScriptEngine = hit.engine
+    }
+  }
+
+  function launchAISwarmRestoration(targetFlow = null) {
+    const flowId = String(targetFlow?.flowId || flowAssessment?.flow_id || selectedFlowId || '').trim()
+    const method = String(targetFlow?.method || flowAssessment?.method || 'GET').toUpperCase()
+    const url = String(targetFlow?.url || flowAssessment?.url || '').trim()
+    const slug = String(targetFlow?.slug || publishSlug || flowAssessment?.suggested_slug || 'api-route').trim()
+    const sigNames = Array.isArray(targetFlow?.sigParams)
+      ? targetFlow.sigParams
+      : (flowAssessment?.detected_sig_params || []).map((s) => `${s.name}(${s.location})`)
+    const sigsText = sigNames.length > 0 ? sigNames.join(', ') : 'signature'
+    const goal = translate('gateway.routes.publishFlow.aiSwarmGoalTemplate', {
+      flowId: flowId || 'target',
+      method,
+      url: url || slug,
+      sigs: sigsText,
+      slug,
+    })
+    const caseId = String(publishCaseId || flowAssessment?.case_id || $activeWorkspace?.id || $activeRECase?.id || '').trim()
+    openAISwarmDrawer({ caseId, goal, focusGoalInput: true })
+  }
+
+  function restoreDraftRoute(route) {
+    if (!route) return
+    if (route.source_flow_id) {
+      openFlowPicker({
+        flowId: route.source_flow_id,
+        slug: route.slug,
+        name: route.name,
+        caseId: $activeWorkspace?.id || $activeRECase?.id || '',
+      })
+      return
+    }
+    launchAISwarmRestoration({
+      flowId: route.id,
+      method: route.upstream_method,
+      url: route.upstream_url,
+      slug: route.slug,
+      sigParams: route.detected_sig_params || [],
+    })
   }
 
   async function handlePublishFlow() {
     const app = api()
-    if (!app?.PublishFlowToGateway || publishingFlow) return
     if (!selectedFlowId) {
       toast.warning(translate('gateway.routes.publishFlow.selectFlowFirst'))
       return
     }
+    if (publishingFlow) return
+
+    // Fallback to legacy RPC only if new RPC is absent
+    if (!app?.PublishRestoredFlowToGateway) {
+      if (!app?.PublishFlowToGateway) return
+      publishingFlow = true
+      try {
+        const created = await app.PublishFlowToGateway(selectedFlowId, publishSlug.trim(), publishName.trim())
+        const list = await app.ListGatewayRoutes?.()
+        routes = Array.isArray(list) ? list : routes
+        if (created) {
+          selectRoute(routes.find((x) => x.id === created.id) || created)
+          toast.success(translate('gateway.toast.flowPublished', { slug: created.slug }))
+        }
+        showFlowPicker = false
+        await refreshStatus()
+      } catch (e) {
+        toast.error(translate('gateway.toast.flowPublishFailed', { err: e?.message || e }))
+      } finally {
+        publishingFlow = false
+      }
+      return
+    }
+
+    const requiresRestore = Boolean(flowAssessment?.requires_restoration)
+    let restorationMode = 'direct_nosig'
+    if (requiresRestore) {
+      if (wizardHasRestorationReady) {
+        restorationMode = publishBindTab
+      } else if (publishAllowDraft) {
+        restorationMode = 'draft_unrestored'
+      } else {
+        toast.warning(translate('gateway.routes.publishFlow.guardHint'))
+        return
+      }
+    } else if (
+      (publishBindTab === 'bind_existing_signer' && String(publishSignerId || '').trim()) ||
+      (publishBindTab === 'promote_local_script' && (String(publishWorkspaceScript || '').trim() || String(publishScriptCode || '').trim() || String(publishEndpointUrl || '').trim()))
+    ) {
+      restorationMode = publishBindTab
+    }
+
+    const filteredVerifyInputs = {}
+    for (const k of selectedDynamicParams) {
+      if (publishVerifyInputs[k] !== undefined && String(publishVerifyInputs[k]).trim() !== '') {
+        filteredVerifyInputs[k] = String(publishVerifyInputs[k])
+      }
+    }
+
+    const reqPayload = {
+      flow_id: selectedFlowId,
+      case_id: String(publishCaseId || flowAssessment?.case_id || $activeWorkspace?.id || $activeRECase?.id || '').trim(),
+      slug: publishSlug.trim(),
+      name: publishName.trim(),
+      dynamic_params: [...selectedDynamicParams],
+      restoration_mode: restorationMode,
+      signer_id: restorationMode === 'bind_existing_signer' ? publishSignerId.trim() : '',
+      script_engine: restorationMode === 'promote_local_script' ? publishScriptEngine : '',
+      workspace_script_path: restorationMode === 'promote_local_script' ? publishWorkspaceScript.trim() : '',
+      script_code: restorationMode === 'promote_local_script' ? publishScriptCode : '',
+      endpoint_url: restorationMode === 'promote_local_script' ? publishEndpointUrl.trim() : '',
+      signer_name: restorationMode === 'promote_local_script' ? publishSignerName.trim() : '',
+      target_field: restorationMode === 'promote_local_script' ? publishTargetField.trim() : '',
+      inject_target: restorationMode === 'promote_local_script' ? publishInjectTarget : '',
+      allow_unrestored_draft: Boolean(publishAllowDraft),
+      verify_before_publish: Boolean(publishVerifyBefore),
+      verify_inputs: filteredVerifyInputs,
+      auto_start_gateway: Boolean(publishAutoStart),
+    }
+
     publishingFlow = true
     try {
-      const created = await app.PublishFlowToGateway(selectedFlowId, publishSlug.trim(), publishName.trim())
-      const list = await app.ListGatewayRoutes?.()
-      routes = Array.isArray(list) ? list : routes
-      if (created) {
-        selectRoute(routes.find((x) => x.id === created.id) || created)
-        toast.success(translate('gateway.toast.flowPublished', { slug: created.slug }))
+      const res = await app.PublishRestoredFlowToGateway(reqPayload)
+      publishResult = res || null
+
+      const [routeList, signerList] = await Promise.all([
+        app.ListGatewayRoutes?.(),
+        app.ListGatewaySigners?.(),
+      ])
+      if (Array.isArray(routeList)) routes = routeList
+      if (Array.isArray(signerList)) signers = signerList
+      await Promise.all([refreshStatus(), refreshWorkspaces?.()])
+
+      if (res?.route) {
+        const syncedRoute = routes.find((x) => x.id === res.route.id) || res.route
+        selectRoute(syncedRoute)
+        if (res.verify_result?.status >= 200 && res.verify_result?.status < 300) {
+          toast.success(translate('gateway.toast.flowPublishedVerified', {
+            slug: syncedRoute.slug,
+            status: res.verify_result.status,
+          }))
+        } else {
+          toast.success(translate('gateway.toast.flowPublished', { slug: syncedRoute.slug }))
+        }
       }
-      showFlowPicker = false
-      selectedFlowId = ''
-      publishSlug = ''
-      publishName = ''
-      await refreshStatus()
     } catch (e) {
       toast.error(translate('gateway.toast.flowPublishFailed', { err: e?.message || e }))
     } finally {
       publishingFlow = false
     }
+  }
+
+  function openPublishedRouteTester() {
+    const route = publishResult?.route
+    if (route) {
+      const synced = routes.find((x) => x.id === route.id) || route
+      selectRoute(synced)
+      const dyn = Array.isArray(synced.dynamic_params) ? synced.dynamic_params : []
+      if (dyn.length > 0) {
+        const sampleObj = {}
+        for (const k of dyn) {
+          sampleObj[k] = publishVerifyInputs[k] ?? ''
+        }
+        testInputJson = JSON.stringify(sampleObj, null, 2)
+      }
+      if (publishResult?.verify_result) {
+        testResult = publishResult.verify_result
+      }
+    }
+    showFlowPicker = false
+    publishResult = null
+  }
+
+  function openPublishedRouteLogs() {
+    const slug = publishResult?.route?.slug || ''
+    showFlowPicker = false
+    publishResult = null
+    if (slug) {
+      logRouteFilter = slug
+    }
+    activeTab = 'logs'
+    loadGatewayLogs()
   }
 
   // Live Route Tester
@@ -3425,17 +3797,17 @@ rpc.exports = {
             {/if}
           </div>
 
-          <!-- Inline Publish from Captured Flow Picker -->
+          <!-- Compact Captured Flow Selector (pairs with 3-Step Restoration Wizard on the right) -->
           {#if showFlowPicker}
             <div class="flow-picker-panel">
               <div class="fp-head">
                 <div>
                   <div class="fp-title">{$t('gateway.routes.publishFlow.title')}</div>
-                  <div class="fp-sub">{$t('gateway.routes.publishFlow.subtitle')}</div>
+                  <div class="fp-sub">{$t('gateway.routes.publishFlow.selectFlowHint')}</div>
                 </div>
                 <div class="inline-actions">
                   <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={loadingFlows} title={$t('gateway.routes.publishFlow.refresh')} on:click={loadRecentFlows} />
-                  <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showFlowPicker = false)} />
+                  <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => { showFlowPicker = false; publishResult = null }} />
                 </div>
               </div>
 
@@ -3469,31 +3841,6 @@ rpc.exports = {
                   {/each}
                 {/if}
               </div>
-
-              <div class="fp-inputs">
-                <label class="f-block">
-                  <span class="f-label">{$t('gateway.routes.publishFlow.slugLabel')}</span>
-                  <input type="text" class="cap-input mono" bind:value={publishSlug} placeholder={$t('gateway.routes.publishFlow.slugPlaceholder')} />
-                </label>
-                <label class="f-block">
-                  <span class="f-label">{$t('gateway.routes.publishFlow.nameLabel')}</span>
-                  <input type="text" class="cap-input" bind:value={publishName} placeholder={$t('gateway.routes.publishFlow.namePlaceholder')} />
-                </label>
-              </div>
-
-              <div class="fp-foot">
-                <Button
-                  variant="primary"
-                  size="xs"
-                  icon="upload"
-                  fullWidth
-                  loading={publishingFlow}
-                  disabled={!selectedFlowId}
-                  on:click={handlePublishFlow}
-                >
-                  {publishingFlow ? $t('gateway.routes.publishFlow.publishing') : $t('gateway.routes.publishFlow.publishBtn')}
-                </Button>
-              </div>
             </div>
           {/if}
 
@@ -3514,69 +3861,594 @@ rpc.exports = {
               </EmptyState>
             {:else}
               {#each filteredRoutes as r (r.id)}
-                <button
-                  type="button"
-                  class="entity-card"
-                  class:active={selectedRoute?.id === r.id && !isNewRoute}
+                {@const restoreBadge = routeRestorationBadge(r)}
+                <div
+                  class="entity-card-wrap"
+                  class:active={selectedRoute?.id === r.id && !isNewRoute && !showFlowPicker}
                   class:disabled-card={!r.enabled}
-                  on:click={() => selectRoute(r)}
                 >
-                  <div class="ec-top">
-                    <span class="status-dot" class:on={r.enabled}></span>
-                    <Badge variant="method" method={r.upstream_method || 'GET'} size="xs" />
-                    <span class="ec-slug mono truncate">/gw/{r.slug}</span>
-                  </div>
-                  <div class="ec-name truncate">{r.name || r.slug}</div>
-                  <div class="ec-url mono truncate" title={r.upstream_url}>{r.upstream_url}</div>
-                  <div class="ec-chips">
-                    {#if r.signer_id}
-                      <Badge variant="purple" size="xs" mono>
-                        {$t('gateway.routes.badges.signer')}: {signerNameById[r.signer_id] || r.signer_id}
-                      </Badge>
-                    {/if}
-                    {#if r.require_proxy || r.proxy_tags?.length}
-                      <Badge variant="info" size="xs">
-                        {$t('gateway.routes.badges.proxy')}{r.proxy_tags?.length ? ` (${r.proxy_tags.join(',')})` : ''}
-                      </Badge>
-                    {/if}
-                    {#if r.require_device || r.device_tags?.length}
-                      <Badge variant="accent" size="xs">
-                        {$t('gateway.routes.badges.device')}{r.device_tags?.length ? ` (${r.device_tags.join(',')})` : ''}
-                      </Badge>
-                    {/if}
-                    {#if r.require_account || r.account_tags?.length}
-                      <Badge variant="success" size="xs">
-                        {$t('gateway.routes.badges.account')}{r.account_tags?.length ? ` (${r.account_tags.join(',')})` : ''}
-                      </Badge>
-                    {/if}
-                    {#if r.tls_profile && r.tls_profile !== 'go_default'}
-                      <Badge variant="neutral" size="xs" mono>{r.tls_profile}</Badge>
-                    {/if}
-                    {#if r.cache_ttl_sec > 0}
-                      <Badge variant="info" size="xs" mono>
-                        {$t('gateway.routes.badges.cache', { sec: r.cache_ttl_sec })}
-                      </Badge>
-                    {/if}
-                    {#if circuitStates[r.slug]?.state === 'open'}
-                      <Badge variant="danger" size="xs" dot mono>{$t('gateway.routes.badges.circuitOpen')}</Badge>
-                    {:else if circuitStates[r.slug]?.state === 'half_open'}
-                      <Badge variant="warning" size="xs" dot mono>{$t('gateway.routes.badges.circuitHalfOpen')}</Badge>
-                    {/if}
-                    {#if r.rate_limit_rps > 0}
-                      <Badge variant="warning" size="xs" mono>
-                        {$t('gateway.routes.badges.rps', { rps: r.rate_limit_rps })}
-                      </Badge>
-                    {/if}
-                  </div>
-                </button>
+                  <button
+                    type="button"
+                    class="entity-card-main"
+                    on:click={() => { showFlowPicker = false; publishResult = null; selectRoute(r) }}
+                  >
+                    <div class="ec-top">
+                      <span class="status-dot" class:on={r.enabled}></span>
+                      <Badge variant="method" method={r.upstream_method || 'GET'} size="xs" />
+                      <span class="ec-slug mono truncate">/gw/{r.slug}</span>
+                    </div>
+                    <div class="ec-name truncate">{r.name || r.slug}</div>
+                    <div class="ec-url mono truncate" title={r.upstream_url}>{r.upstream_url}</div>
+                    <div class="ec-chips">
+                      {#if restoreBadge}
+                        <Badge variant={restoreBadge.variant} size="xs">
+                          <Icon name={restoreBadge.icon} size={10} />
+                          {$t(restoreBadge.key)}
+                        </Badge>
+                      {/if}
+                      {#if r.signer_id}
+                        <Badge variant="purple" size="xs" mono>
+                          {$t('gateway.routes.badges.signer')}: {signerNameById[r.signer_id] || r.signer_id}
+                        </Badge>
+                      {/if}
+                      {#if r.require_proxy || r.proxy_tags?.length}
+                        <Badge variant="info" size="xs">
+                          {$t('gateway.routes.badges.proxy')}{r.proxy_tags?.length ? ` (${r.proxy_tags.join(',')})` : ''}
+                        </Badge>
+                      {/if}
+                      {#if r.require_device || r.device_tags?.length}
+                        <Badge variant="accent" size="xs">
+                          {$t('gateway.routes.badges.device')}{r.device_tags?.length ? ` (${r.device_tags.join(',')})` : ''}
+                        </Badge>
+                      {/if}
+                      {#if r.require_account || r.account_tags?.length}
+                        <Badge variant="success" size="xs">
+                          {$t('gateway.routes.badges.account')}{r.account_tags?.length ? ` (${r.account_tags.join(',')})` : ''}
+                        </Badge>
+                      {/if}
+                      {#if r.tls_profile && r.tls_profile !== 'go_default'}
+                        <Badge variant="neutral" size="xs" mono>{r.tls_profile}</Badge>
+                      {/if}
+                      {#if r.cache_ttl_sec > 0}
+                        <Badge variant="info" size="xs" mono>
+                          {$t('gateway.routes.badges.cache', { sec: r.cache_ttl_sec })}
+                        </Badge>
+                      {/if}
+                      {#if circuitStates[r.slug]?.state === 'open'}
+                        <Badge variant="danger" size="xs" dot mono>{$t('gateway.routes.badges.circuitOpen')}</Badge>
+                      {:else if circuitStates[r.slug]?.state === 'half_open'}
+                        <Badge variant="warning" size="xs" dot mono>{$t('gateway.routes.badges.circuitHalfOpen')}</Badge>
+                      {/if}
+                      {#if r.rate_limit_rps > 0}
+                        <Badge variant="warning" size="xs" mono>
+                          {$t('gateway.routes.badges.rps', { rps: r.rate_limit_rps })}
+                        </Badge>
+                      {/if}
+                    </div>
+                  </button>
+                  {#if restoreBadge?.draft}
+                    <div class="entity-card-actions">
+                      <Button
+                        variant="warning"
+                        size="xs"
+                        icon="sparkles"
+                        on:click={() => restoreDraftRoute(r)}
+                      >
+                        {$t('gateway.routes.badges.restoreNow')}
+                      </Button>
+                    </div>
+                  {/if}
+                </div>
               {/each}
             {/if}
           </div>
         </div>
 
-        <!-- Right: Route Editor + Live Test Console -->
+        <!-- Right: 3-Step Restoration Wizard OR Route Editor + Live Test Console -->
         <div slot="secondary" class="detail-pane">
-          {#if selectedRoute || isNewRoute}
+          {#if showFlowPicker}
+            <div class="restore-wizard">
+              <div class="rw-header">
+                <div class="rw-header-main">
+                  <div class="rw-title-row">
+                    <Icon name="shield-check" size={16} />
+                    <span class="rw-title">{$t('gateway.routes.publishFlow.title')}</span>
+                  </div>
+                  <div class="rw-subtitle">{$t('gateway.routes.publishFlow.subtitle')}</div>
+                </div>
+                <div class="rw-header-right">
+                  <div class="rw-steps" role="list">
+                    <span class="rw-step-pill" class:active={wizardCurrentStep === 1} class:done={wizardCurrentStep > 1}>
+                      {$t('gateway.routes.publishFlow.step1Label')}
+                    </span>
+                    <span class="rw-step-pill" class:active={wizardCurrentStep === 2} class:done={wizardCurrentStep > 2}>
+                      {$t('gateway.routes.publishFlow.step2Label')}
+                    </span>
+                    <span class="rw-step-pill" class:active={wizardCurrentStep === 3} class:done={wizardCurrentStep === 3}>
+                      {$t('gateway.routes.publishFlow.step3Label')}
+                    </span>
+                  </div>
+                  <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => { showFlowPicker = false; publishResult = null }} />
+                </div>
+              </div>
+
+              <div class="rw-scroll">
+                {#if !selectedFlowId}
+                  <EmptyState
+                    icon="activity"
+                    title={$t('gateway.routes.publishFlow.selectFlowFirst')}
+                    description={$t('gateway.routes.publishFlow.selectFlowHint')}
+                    compact
+                  />
+                {:else if publishResult}
+                  <!-- STEP 3: Callable & Monitorable Confirmation Card -->
+                  {@const vr = publishResult.verify_result}
+                  {@const verifyOk = Boolean(vr && vr.status >= 200 && vr.status < 300)}
+                  <div class="cap-card rw-card rw-result-card">
+                    <div class="rw-result-head">
+                      <div class="rw-result-title-wrap">
+                        <Icon name="check-circle" size={18} />
+                        <div>
+                          <div class="rw-card-title">{$t('gateway.routes.publishFlow.resultTitle')}</div>
+                          <div class="rw-card-sub mono">{publishResult.route?.name || publishResult.route?.slug}</div>
+                        </div>
+                      </div>
+                      <div class="inline-actions">
+                        {#if publishResult.gateway_running}
+                          <Badge variant="success" size="xs" dot>{$t('gateway.routes.publishFlow.resultGatewayLive')}</Badge>
+                        {:else}
+                          <Badge variant="warning" size="xs">{$t('gateway.routes.publishFlow.resultGatewayStopped')}</Badge>
+                        {/if}
+                        {#if vr}
+                          {#if verifyOk}
+                            <Badge variant="success" size="xs" mono>
+                              <Icon name="check" size={10} />
+                              {$t('gateway.routes.publishFlow.resultVerifiedOk', { status: vr.status, ms: vr.latency_ms || 0 })}
+                            </Badge>
+                          {:else if vr.status > 0}
+                            <Badge variant="warning" size="xs" mono>
+                              <Icon name="alert-triangle" size={10} />
+                              {$t('gateway.routes.publishFlow.resultVerifiedWarn', { status: vr.status, ms: vr.latency_ms || 0 })}
+                            </Badge>
+                          {:else}
+                            <Badge variant="danger" size="xs">
+                              <Icon name="x-circle" size={10} />
+                              {$t('gateway.routes.publishFlow.resultVerifiedErr', { err: vr.error || 'unknown' })}
+                            </Badge>
+                          {/if}
+                        {:else}
+                          <Badge variant="neutral" size="xs">{$t('gateway.routes.publishFlow.resultVerifySkipped')}</Badge>
+                        {/if}
+                      </div>
+                    </div>
+
+                    <div class="rw-endpoint-bar">
+                      <span class="f-label">{$t('gateway.routes.publishFlow.resultEndpointLabel')}</span>
+                      <div class="rw-endpoint-row">
+                        <code class="rw-endpoint-url mono truncate">{publishResult.endpoint_url}</code>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          icon="copy"
+                          on:click={() => copyToClipboard(publishResult.endpoint_url, translate('gateway.toast.endpointCopied'))}
+                        >
+                          {$t('common.copy')}
+                        </Button>
+                      </div>
+                    </div>
+
+                    {#if vr?.error && !verifyOk}
+                      <div class="rw-alert rw-alert-danger">
+                        <Icon name="x-circle" size={14} />
+                        <span class="mono">{vr.error}</span>
+                      </div>
+                    {/if}
+
+                    {#if vr?.body}
+                      <div class="rw-preview-block">
+                        <span class="f-label">{$t('gateway.routes.publishFlow.resultRespPreview')}</span>
+                        <pre class="rw-code-preview mono">{String(vr.body).slice(0, 600)}</pre>
+                      </div>
+                    {/if}
+
+                    {#if publishResult.curl_example}
+                      <div class="rw-preview-block">
+                        <div class="rw-row-between">
+                          <span class="f-label">{$t('gateway.routes.publishFlow.resultCurlLabel')}</span>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            icon="copy"
+                            on:click={() => copyToClipboard(publishResult.curl_example, translate('gateway.toast.curlCopied'))}
+                          >
+                            {$t('gateway.routes.tester.copyCurl')}
+                          </Button>
+                        </div>
+                        <pre class="rw-code-preview mono">{publishResult.curl_example}</pre>
+                      </div>
+                    {/if}
+
+                    <div class="rw-result-actions">
+                      <Button variant="primary" size="sm" icon="play" on:click={openPublishedRouteTester}>
+                        {$t('gateway.routes.publishFlow.resultOpenTester')}
+                      </Button>
+                      <Button variant="secondary" size="sm" icon="activity" on:click={openPublishedRouteLogs}>
+                        {$t('gateway.routes.publishFlow.resultViewLogs')}
+                      </Button>
+                      <Button variant="ghost" size="sm" on:click={() => (publishResult = null)}>
+                        {$t('gateway.routes.publishFlow.resultPublishAnother')}
+                      </Button>
+                    </div>
+                  </div>
+                {:else}
+                  <!-- Selected Flow Summary Bar -->
+                  <div class="rw-flow-banner">
+                    <div class="rw-flow-meta">
+                      <Badge variant="method" method={flowAssessment?.method || 'GET'} size="xs" />
+                      <span class="mono truncate rw-flow-url" title={flowAssessment?.url || ''}>
+                        {flowAssessment?.url || selectedFlowId}
+                      </span>
+                      {#if flowAssessment?.status}
+                        <Badge status={flowAssessment.status} size="xs" />
+                      {/if}
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="refresh"
+                      loading={assessLoading}
+                      on:click={() => assessSelectedFlow(selectedFlowId, publishCaseId)}
+                    >
+                      {$t('gateway.routes.publishFlow.reassess')}
+                    </Button>
+                  </div>
+
+                  {#if flowAssessment?.existing_route_slug}
+                    <div class="rw-alert rw-alert-info">
+                      <Icon name="info" size={14} />
+                      <span>{$t('gateway.routes.publishFlow.existingRouteNotice', { slug: flowAssessment.existing_route_slug })}</span>
+                    </div>
+                  {/if}
+
+                  {#if assessLoading}
+                    <div class="cap-card rw-card rw-loading">
+                      <Icon name="refresh" size={16} />
+                      <span>{$t('gateway.routes.publishFlow.assessing')}</span>
+                    </div>
+                  {:else if assessError}
+                    <div class="rw-alert rw-alert-danger">
+                      <Icon name="x-circle" size={14} />
+                      <span>{$t('gateway.routes.publishFlow.assessFailed', { err: assessError })}</span>
+                    </div>
+                  {:else if flowAssessment}
+                    <!-- STEP 1: Restoration Check -->
+                    <div class="cap-card rw-card">
+                      {#if flowAssessment.requires_restoration}
+                        <div class="rw-alert rw-alert-warning">
+                          <Icon name="alert-triangle" size={16} />
+                          <div class="rw-alert-body">
+                            <div class="rw-alert-title">
+                              {$t('gateway.routes.publishFlow.sigDetectedTitle', { count: flowAssessment.detected_sig_params?.length || 0 })}
+                            </div>
+                            <div class="rw-alert-desc">{$t('gateway.routes.publishFlow.sigDetectedDesc')}</div>
+                          </div>
+                        </div>
+
+                        <div class="rw-sig-chips">
+                          {#each flowAssessment.detected_sig_params || [] as sp (`${sp.location}:${sp.name}`)}
+                            <div class="rw-sig-chip" title={sp.sample || ''}>
+                              <Icon name="key" size={11} />
+                              <span class="mono rw-sig-name">{sp.name}</span>
+                              <span class="rw-sig-loc">{sp.location}</span>
+                              {#if sp.reason}
+                                <span class="rw-sig-reason">{sp.reason}</span>
+                              {/if}
+                            </div>
+                          {/each}
+                        </div>
+
+                        <!-- Prominent AI Swarm Local Restoration CTA -->
+                        <div class="rw-ai-cta">
+                          <div class="rw-ai-cta-text">
+                            <div class="rw-ai-cta-title">
+                              <Icon name="sparkles" size={14} />
+                              <span>{$t('gateway.routes.publishFlow.aiSwarmCtaTitle')}</span>
+                            </div>
+                            <div class="rw-ai-cta-desc">{$t('gateway.routes.publishFlow.aiSwarmCtaDesc')}</div>
+                            {#if !flowAssessment.has_active_ai}
+                              <div class="rw-ai-cta-warn">{$t('gateway.routes.publishFlow.aiNotConfiguredHint')}</div>
+                            {/if}
+                          </div>
+                          <Button variant="primary" size="sm" icon="sparkles" on:click={() => launchAISwarmRestoration()}>
+                            {$t('gateway.routes.publishFlow.aiSwarmCtaBtn')}
+                          </Button>
+                        </div>
+
+                        <!-- Inline Bind Local Restoration Strategy -->
+                        <div class="rw-bind-box">
+                          <div class="rw-row-between">
+                            <span class="rw-section-title">{$t('gateway.routes.publishFlow.bindSectionTitle')}</span>
+                            <div class="rw-seg-tabs" role="tablist">
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={publishBindTab === 'bind_existing_signer'}
+                                class="rw-seg-tab"
+                                class:active={publishBindTab === 'bind_existing_signer'}
+                                on:click={() => (publishBindTab = 'bind_existing_signer')}
+                              >
+                                {$t('gateway.routes.publishFlow.modeExistingSigner')}
+                                {#if flowAssessment.existing_signers?.length}
+                                  <span class="rw-cnt">{flowAssessment.existing_signers.length}</span>
+                                {/if}
+                              </button>
+                              <button
+                                type="button"
+                                role="tab"
+                                aria-selected={publishBindTab === 'promote_local_script'}
+                                class="rw-seg-tab"
+                                class:active={publishBindTab === 'promote_local_script'}
+                                on:click={() => (publishBindTab = 'promote_local_script')}
+                              >
+                                {$t('gateway.routes.publishFlow.modeLocalScript')}
+                                {#if flowAssessment.workspace_scripts?.length}
+                                  <span class="rw-cnt">{flowAssessment.workspace_scripts.length}</span>
+                                {/if}
+                              </button>
+                            </div>
+                          </div>
+
+                          {#if publishBindTab === 'bind_existing_signer'}
+                            {#if (flowAssessment.existing_signers || []).length === 0}
+                              <div class="rw-muted-hint">{$t('gateway.routes.publishFlow.noSignersHint')}</div>
+                            {:else}
+                              <label class="f-block">
+                                <span class="f-label">{$t('gateway.routes.publishFlow.selectSignerLabel')}</span>
+                                <select class="cap-input" bind:value={publishSignerId}>
+                                  <option value="">{$t('gateway.routes.publishFlow.selectSignerPlaceholder')}</option>
+                                  {#each flowAssessment.existing_signers as sig (sig.id)}
+                                    <option value={sig.id}>
+                                      {sig.name} ({sig.kind}{sig.inject_target ? ` -> ${sig.inject_target}:${sig.target_field || 'sign'}` : ''})
+                                    </option>
+                                  {/each}
+                                </select>
+                              </label>
+                            {/if}
+                          {:else}
+                            <div class="rw-grid-3">
+                              <label class="f-block">
+                                <span class="f-label">{$t('gateway.routes.publishFlow.engineLabel')}</span>
+                                <select class="cap-input" bind:value={publishScriptEngine}>
+                                  <option value="python">Python (python3)</option>
+                                  <option value="node">Node.js (node)</option>
+                                  <option value="shell">Shell (sh)</option>
+                                  <option value="unidbg">Unidbg HTTP / Harness</option>
+                                  <option value="http">Local HTTP Signer</option>
+                                </select>
+                              </label>
+                              <label class="f-block">
+                                <span class="f-label">{$t('gateway.routes.publishFlow.injectTargetLabel')}</span>
+                                <select class="cap-input" bind:value={publishInjectTarget}>
+                                  <option value="query">{$t('gateway.routes.publishFlow.injectTargetQuery')}</option>
+                                  <option value="header">{$t('gateway.routes.publishFlow.injectTargetHeader')}</option>
+                                  <option value="body_json">{$t('gateway.routes.publishFlow.injectTargetBodyJson')}</option>
+                                </select>
+                              </label>
+                              <label class="f-block">
+                                <span class="f-label">{$t('gateway.routes.publishFlow.targetFieldLabel')}</span>
+                                <input
+                                  type="text"
+                                  class="cap-input mono"
+                                  bind:value={publishTargetField}
+                                  placeholder={$t('gateway.routes.publishFlow.targetFieldPlaceholder')}
+                                />
+                              </label>
+                            </div>
+
+                            <label class="f-block">
+                              <span class="f-label">{$t('gateway.routes.publishFlow.signerNameLabel')}</span>
+                              <input
+                                type="text"
+                                class="cap-input mono"
+                                bind:value={publishSignerName}
+                                placeholder={$t('gateway.routes.publishFlow.signerNamePlaceholder')}
+                              />
+                            </label>
+
+                            {#if (flowAssessment.workspace_scripts || []).length > 0 && publishScriptEngine !== 'http'}
+                              <div class="f-block">
+                                <span class="f-label">{$t('gateway.routes.publishFlow.workspaceScriptsLabel')}</span>
+                                <select
+                                  class="cap-input mono"
+                                  value={publishWorkspaceScript}
+                                  on:change={(e) => selectWorkspaceScript(e.currentTarget.value)}
+                                >
+                                  <option value="">{$t('gateway.routes.publishFlow.workspaceScriptNone')}</option>
+                                  {#each flowAssessment.workspace_scripts as wsFile (wsFile.rel_path)}
+                                    <option value={wsFile.rel_path}>{wsFile.rel_path} ({wsFile.engine})</option>
+                                  {/each}
+                                </select>
+                              </div>
+                            {/if}
+
+                            {#if publishScriptEngine === 'http' || publishScriptEngine === 'unidbg'}
+                              <label class="f-block">
+                                <span class="f-label">{$t('gateway.routes.publishFlow.endpointUrlLabel')}</span>
+                                <input
+                                  type="text"
+                                  class="cap-input mono"
+                                  bind:value={publishEndpointUrl}
+                                  placeholder={$t('gateway.routes.publishFlow.endpointUrlPlaceholder')}
+                                />
+                              </label>
+                            {/if}
+
+                            {#if publishScriptEngine !== 'http' && !publishWorkspaceScript}
+                              <label class="f-block">
+                                <span class="f-label">{$t('gateway.routes.publishFlow.scriptCodeLabel')}</span>
+                                <textarea
+                                  class="cap-textarea mono rw-script-area"
+                                  rows="5"
+                                  bind:value={publishScriptCode}
+                                  placeholder={$t('gateway.routes.publishFlow.scriptCodePlaceholder')}
+                                ></textarea>
+                              </label>
+                            {/if}
+                          {/if}
+                        </div>
+                      {:else}
+                        <div class="rw-alert rw-alert-success">
+                          <Icon name="check-circle" size={16} />
+                          <div class="rw-alert-body">
+                            <div class="rw-alert-title">{$t('gateway.routes.publishFlow.noSigTitle')}</div>
+                            <div class="rw-alert-desc">{$t('gateway.routes.publishFlow.noSigDesc')}</div>
+                          </div>
+                        </div>
+                      {/if}
+                    </div>
+
+                    <!-- Dynamic Business Input Parameterization -->
+                    <div class="cap-card rw-card">
+                      <div class="rw-row-between">
+                        <div>
+                          <div class="rw-section-title">{$t('gateway.routes.publishFlow.dynamicParamsTitle')}</div>
+                          <div class="rw-card-sub">{$t('gateway.routes.publishFlow.dynamicParamsHint')}</div>
+                        </div>
+                        <div class="rw-custom-param">
+                          <input
+                            type="text"
+                            class="cap-input mono"
+                            bind:value={customDynamicParamInput}
+                            placeholder={$t('gateway.routes.publishFlow.addCustomParamPlaceholder')}
+                            on:keydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); addCustomDynamicParam() } }}
+                          />
+                          <Button variant="secondary" size="xs" icon="plus" on:click={addCustomDynamicParam}>
+                            {$t('gateway.routes.publishFlow.addCustomParamBtn')}
+                          </Button>
+                        </div>
+                      </div>
+
+                      {#if (flowAssessment.suggested_dynamic_params || []).length === 0 && selectedDynamicParams.length === 0}
+                        <div class="rw-muted-hint">{$t('gateway.routes.publishFlow.noDynamicParams')}</div>
+                      {:else}
+                        <div class="rw-param-grid">
+                          {#each flowAssessment.suggested_dynamic_params || [] as dp (`${dp.location}:${dp.name}`)}
+                            {@const checked = selectedDynamicParams.includes(dp.name)}
+                            <label class="rw-param-chip" class:checked>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                on:change={() => toggleDynamicParam(dp.name)}
+                              />
+                              <span class="mono rw-param-name">{dp.name}</span>
+                              <span class="rw-param-loc">{dp.location}</span>
+                              {#if dp.sample}
+                                <span class="rw-param-sample mono truncate" title={dp.sample}>={dp.sample}</span>
+                              {/if}
+                            </label>
+                          {/each}
+                          {#each selectedDynamicParams.filter((n) => !(flowAssessment.suggested_dynamic_params || []).some((p) => p.name === n)) as customName (customName)}
+                            <label class="rw-param-chip checked">
+                              <input
+                                type="checkbox"
+                                checked={true}
+                                on:change={() => toggleDynamicParam(customName)}
+                              />
+                              <span class="mono rw-param-name">{customName}</span>
+                              <span class="rw-param-loc">custom</span>
+                            </label>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+
+                    <!-- STEP 2: Route Config, Publish & Live Verification -->
+                    <div class="cap-card rw-card">
+                      <div class="rw-section-title">{$t('gateway.routes.publishFlow.step2Label')}</div>
+                      <div class="fp-inputs">
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.publishFlow.slugLabel')}</span>
+                          <input type="text" class="cap-input mono" bind:value={publishSlug} placeholder={$t('gateway.routes.publishFlow.slugPlaceholder')} />
+                        </label>
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.publishFlow.nameLabel')}</span>
+                          <input type="text" class="cap-input" bind:value={publishName} placeholder={$t('gateway.routes.publishFlow.namePlaceholder')} />
+                        </label>
+                      </div>
+
+                      <div class="rw-checks">
+                        <label class="rw-check-row">
+                          <input type="checkbox" bind:checked={publishAutoStart} />
+                          <span>{$t('gateway.routes.publishFlow.autoStartLabel', { slug: publishSlug || 'slug' })}</span>
+                        </label>
+                        <label class="rw-check-row">
+                          <input type="checkbox" bind:checked={publishVerifyBefore} />
+                          <span>{$t('gateway.routes.publishFlow.verifyAfterLabel')}</span>
+                        </label>
+                      </div>
+
+                      {#if publishVerifyBefore && selectedDynamicParams.length > 0}
+                        <div class="rw-verify-inputs">
+                          <span class="f-label">{$t('gateway.routes.publishFlow.verifyInputsLabel')}</span>
+                          <div class="rw-verify-grid">
+                            {#each selectedDynamicParams as dp (dp)}
+                              <label class="f-block">
+                                <span class="f-label mono">{dp}</span>
+                                <input
+                                  type="text"
+                                  class="cap-input mono"
+                                  value={publishVerifyInputs[dp] ?? ''}
+                                  placeholder={$t('gateway.routes.publishFlow.verifyInputPlaceholder', { name: dp })}
+                                  on:input={(e) => {
+                                    publishVerifyInputs = { ...publishVerifyInputs, [dp]: e.currentTarget.value }
+                                  }}
+                                />
+                              </label>
+                            {/each}
+                          </div>
+                        </div>
+                      {/if}
+
+                      {#if flowAssessment.requires_restoration && !wizardHasRestorationReady}
+                        <div class="rw-draft-box">
+                          <label class="rw-check-row rw-draft-check">
+                            <input type="checkbox" bind:checked={publishAllowDraft} />
+                            <span>{$t('gateway.routes.publishFlow.draftAckLabel')}</span>
+                          </label>
+                          <div class="rw-muted-hint">{$t('gateway.routes.publishFlow.draftAckHint')}</div>
+                        </div>
+                      {/if}
+
+                      <div class="rw-submit-row">
+                        {#if !wizardCanSubmit && flowAssessment.requires_restoration}
+                          <span class="rw-guard-hint">{$t('gateway.routes.publishFlow.guardHint')}</span>
+                        {:else}
+                          <span></span>
+                        {/if}
+                        <Button
+                          variant={flowAssessment.requires_restoration && !wizardHasRestorationReady && publishAllowDraft ? 'secondary' : 'primary'}
+                          size="sm"
+                          icon="upload"
+                          loading={publishingFlow}
+                          disabled={!wizardCanSubmit}
+                          on:click={handlePublishFlow}
+                        >
+                          {#if publishingFlow}
+                            {$t('gateway.routes.publishFlow.publishing')}
+                          {:else if flowAssessment.requires_restoration && !wizardHasRestorationReady && publishAllowDraft}
+                            {$t('gateway.routes.publishFlow.publishDraftBtn')}
+                          {:else}
+                            {$t('gateway.routes.publishFlow.publishBtn')}
+                          {/if}
+                        </Button>
+                      </div>
+                    </div>
+                  {/if}
+                {/if}
+              </div>
+            </div>
+          {:else if selectedRoute || isNewRoute}
+            {@const editorRestoreBadge = !isNewRoute ? routeRestorationBadge(selectedRoute) : null}
             <SplitPane direction="vertical" initialSize={58} minPrimary={30} minSecondary={24} storageKey="cap.gateway.routeTest.vsplit">
               <!-- Top: Route Editor -->
               <div slot="primary" class="editor-shell">
@@ -3595,6 +4467,17 @@ rpc.exports = {
                         title={$t('gateway.routes.editor.copyEndpoint', { slug: rSlug })}
                         on:click={() => copyToClipboard(`${activeBaseUrl}/gw/${rSlug}`)}
                       />
+                    {/if}
+                    {#if editorRestoreBadge}
+                      <Badge variant={editorRestoreBadge.variant} size="xs">
+                        <Icon name={editorRestoreBadge.icon} size={10} />
+                        {$t(editorRestoreBadge.key)}
+                      </Badge>
+                    {/if}
+                    {#if editorRestoreBadge?.draft}
+                      <Button variant="warning" size="xs" icon="sparkles" on:click={() => restoreDraftRoute(selectedRoute)}>
+                        {$t('gateway.routes.badges.restoreNow')}
+                      </Button>
                     {/if}
                     {#if rSourceFlowId}
                       <Badge variant="neutral" size="xs" mono>{$t('gateway.routes.editor.sourceFlow')}: {rSourceFlowId.slice(0, 8)}</Badge>
@@ -8446,5 +9329,548 @@ rpc.exports = {
     background: var(--bg-elevated);
     font-size: 10px;
     line-height: 15px;
+  }
+
+  /* ==================== Guided Restoration-to-Gateway Wizard ==================== */
+  .restore-wizard {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    background: var(--bg-app);
+  }
+
+  .rw-header {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 16px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  .rw-header-main {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+
+  .rw-title-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    color: var(--accent);
+  }
+
+  .rw-title {
+    font-size: var(--text-md);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .rw-subtitle {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .rw-header-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .rw-steps {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .rw-step-pill {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+  }
+
+  .rw-step-pill.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .rw-step-pill.done {
+    border-color: var(--status-success-border);
+    background: var(--status-success-bg);
+    color: var(--status-success);
+  }
+
+  .rw-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 14px 16px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .rw-flow-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+  }
+
+  .rw-flow-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .rw-flow-url {
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+    flex: 1;
+    min-width: 0;
+  }
+
+  .rw-card {
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .rw-card-title {
+    font-size: var(--text-base);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .rw-card-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  .rw-section-title {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .rw-loading {
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    color: var(--text-secondary);
+    font-size: var(--text-sm);
+  }
+
+  .rw-alert {
+    display: flex;
+    align-items: flex-start;
+    gap: 9px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+  }
+
+  .rw-alert-warning {
+    background: var(--status-warning-bg);
+    border: 1px solid var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .rw-alert-success {
+    background: var(--status-success-bg);
+    border: 1px solid var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .rw-alert-info {
+    background: var(--status-info-bg);
+    border: 1px solid var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .rw-alert-danger {
+    background: var(--status-danger-bg);
+    border: 1px solid var(--status-danger-border);
+    color: var(--status-danger);
+  }
+
+  .rw-alert-body {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .rw-alert-title {
+    font-weight: 600;
+    font-size: var(--text-sm);
+  }
+
+  .rw-alert-desc {
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+  }
+
+  .rw-sig-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .rw-sig-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--status-warning-bg);
+    border: 1px solid var(--status-warning-border);
+    color: var(--status-warning);
+    font-size: 11px;
+  }
+
+  .rw-sig-name {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .rw-sig-loc {
+    font-size: 10px;
+    text-transform: uppercase;
+    padding: 1px 5px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+
+  .rw-sig-reason {
+    color: var(--text-muted);
+    font-size: 10px;
+  }
+
+  .rw-ai-cta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    flex-wrap: wrap;
+  }
+
+  .rw-ai-cta-text {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 1;
+    min-width: 220px;
+  }
+
+  .rw-ai-cta-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .rw-ai-cta-desc {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+  }
+
+  .rw-ai-cta-warn {
+    font-size: 11px;
+    color: var(--status-warning);
+    margin-top: 2px;
+  }
+
+  .rw-bind-box {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .rw-row-between {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .rw-seg-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .rw-seg-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: var(--radius-xs);
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .rw-seg-tab:hover {
+    color: var(--text-primary);
+  }
+
+  .rw-seg-tab.active {
+    background: var(--bg-elevated);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .rw-cnt {
+    font-size: 10px;
+    padding: 0 5px;
+    border-radius: var(--radius-full);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .rw-grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .rw-script-area {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 11px;
+    line-height: 1.45;
+    resize: vertical;
+  }
+
+  .rw-custom-param {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .rw-param-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .rw-param-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 5px 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast);
+  }
+
+  .rw-param-chip.checked {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .rw-param-name {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .rw-param-loc {
+    font-size: 10px;
+    color: var(--text-muted);
+    padding: 0 4px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface);
+  }
+
+  .rw-param-sample {
+    max-width: 140px;
+    color: var(--text-muted);
+    font-size: 10px;
+  }
+
+  .rw-checks {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .rw-check-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .rw-verify-inputs {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .rw-verify-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 8px;
+  }
+
+  .rw-draft-box {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--border-strong);
+    background: var(--bg-subtle);
+  }
+
+  .rw-draft-check {
+    color: var(--text-secondary);
+  }
+
+  .rw-muted-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .rw-submit-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .rw-guard-hint {
+    font-size: 11px;
+    color: var(--status-warning);
+  }
+
+  .rw-result-card {
+    border-color: var(--status-success-border);
+  }
+
+  .rw-result-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .rw-result-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--status-success);
+  }
+
+  .rw-endpoint-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .rw-endpoint-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+  }
+
+  .rw-endpoint-url {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--text-sm);
+    color: var(--accent);
+  }
+
+  .rw-preview-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .rw-code-preview {
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: 11px;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+
+  .rw-result-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
   }
 </style>

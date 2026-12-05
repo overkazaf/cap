@@ -2521,7 +2521,17 @@
                   <Button variant="subtle" size="xs" icon="shield-check" on:click={() => openParityCheck(selectedFlow)}>
                     {$t('core.flows.parityBtn')}
                   </Button>
-                  <Button variant="subtle" size="xs" icon="globe" on:click={() => openGatewayPublishFlow(selectedFlow)}>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    icon="globe"
+                    title={$t('core.flows.publishGatewayTitle')}
+                    on:click={() => openGatewayPublishFlow({
+                      ...selectedFlow,
+                      sig_count: selectedFlow?.sign_params?.length || 0,
+                      caseId: $activeWorkspace?.id || $activeRECase?.id || '',
+                    })}
+                  >
                     {$t('core.flows.publishGatewayBtn')}
                   </Button>
                   <Button variant="subtle" size="xs" on:click={() => openFlowInRecon(selectedFlow)}>
@@ -2999,7 +3009,20 @@
     <button class="ctx-item" type="button" on:click={() => { const f = ctxMenu.flow; hideContextMenu(); selectFlow(f, { openPlugins: true }) }}>
       <Icon name="puzzle" size={13} /> <span>{$t('core.flows.ctx.debugInPlugins')}</span>
     </button>
-    <button class="ctx-item" type="button" on:click={() => { const f = ctxMenu.flow; hideContextMenu(); openGatewayPublishFlow(f) }}>
+    <button
+      class="ctx-item"
+      type="button"
+      title={$t('core.flows.publishGatewayTitle')}
+      on:click={() => {
+        const f = ctxMenu.flow
+        hideContextMenu()
+        openGatewayPublishFlow({
+          ...f,
+          sig_count: f?.sign_params?.length || 0,
+          caseId: $activeWorkspace?.id || $activeRECase?.id || '',
+        })
+      }}
+    >
       <Icon name="globe" size={13} /> <span>{$t('core.flows.ctx.publishGateway')}</span>
     </button>
 

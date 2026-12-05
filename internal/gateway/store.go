@@ -684,6 +684,10 @@ func (m *Manager) SaveRoute(r ServiceRoute) (*ServiceRoute, error) {
 		return nil, errors.New("both mtls_cert_path and mtls_key_path must be specified together")
 	}
 	r.CacheKeyFields = normalizePreserveCaseList(r.CacheKeyFields)
+	r.DynamicParams = normalizePreserveCaseList(r.DynamicParams)
+	r.DetectedSigParams = normalizePreserveCaseList(r.DetectedSigParams)
+	r.RestorationMode = strings.TrimSpace(r.RestorationMode)
+	r.VerifiedAt = strings.TrimSpace(r.VerifiedAt)
 
 	now := nowRFC3339()
 	var prevSlug string
@@ -773,6 +777,16 @@ func (m *Manager) DeleteRoute(id string) error {
 // gateway ServiceRoute, extracting query parameters, clean request headers,
 // body template, and source flow lineage.
 func (m *Manager) PublishFlowAsRoute(flow *types.Flow, slug, name string) (*ServiceRoute, error) {
+	return m.PublishFlowAsRouteWithOptions(flow, PublishFlowOptions{
+		Slug: slug,
+		Name: name,
+	})
+}
+
+// PublishFlowAsRouteWithOptions converts a captured cap Flow into a ServiceRoute
+// with optional dynamic input parameterization ({{input.<name>}}), signer binding,
+// restoration metadata, and slug-based upsert semantics.
+func (m *Manager) PublishFlowAsRouteWithOptions(flow *types.Flow, opts PublishFlowOptions) (*ServiceRoute, error) {
 	if flow == nil {
 		return nil, errors.New("flow is nil")
 	}
@@ -793,8 +807,18 @@ func (m *Manager) PublishFlowAsRoute(flow *types.Flow, slug, name string) (*Serv
 		return nil, fmt.Errorf("parse flow URL: %w", err)
 	}
 
+	dynamicParams := normalizePreserveCaseList(opts.DynamicParams)
+	dynamicSet := make(map[string]struct{}, len(dynamicParams))
+	for _, p := range dynamicParams {
+		dynamicSet[p] = struct{}{}
+	}
+
 	staticQuery := make(map[string]string)
 	for k, vals := range parsed.Query() {
+		if _, isDyn := dynamicSet[k]; isDyn {
+			staticQuery[k] = "{{input." + k + "}}"
+			continue
+		}
 		if len(vals) > 0 {
 			staticQuery[k] = vals[0]
 		} else {
@@ -817,7 +841,7 @@ func (m *Manager) PublishFlowAsRoute(flow *types.Flow, slug, name string) (*Serv
 		staticHeaders[k] = v
 	}
 
-	derivedSlug := normalizeSlug(slug)
+	derivedSlug := normalizeSlug(opts.Slug)
 	if derivedSlug == "" {
 		pathClean := strings.Trim(parsed.Path, "/")
 		if pathClean != "" {
@@ -828,13 +852,22 @@ func (m *Manager) PublishFlowAsRoute(flow *types.Flow, slug, name string) (*Serv
 		if derivedSlug == "" {
 			derivedSlug = "api-" + randomHex(3)
 		}
-		// Ensure uniqueness if auto-derived slug collides.
-		if _, exists := m.GetRouteBySlug(derivedSlug); exists {
-			derivedSlug = derivedSlug + "-" + randomHex(2)
+		// Ensure uniqueness if auto-derived slug collides and overwrite is not requested.
+		if !opts.OverwriteBySlug {
+			if _, exists := m.GetRouteBySlug(derivedSlug); exists {
+				derivedSlug = derivedSlug + "-" + randomHex(2)
+			}
 		}
 	}
 
-	routeName := strings.TrimSpace(name)
+	routeID := strings.TrimSpace(opts.RouteID)
+	if routeID == "" && opts.OverwriteBySlug {
+		if existing, ok := m.GetRouteBySlug(derivedSlug); ok && existing != nil {
+			routeID = existing.ID
+		}
+	}
+
+	routeName := strings.TrimSpace(opts.Name)
 	if routeName == "" {
 		p := parsed.Path
 		if p == "" {
@@ -843,18 +876,33 @@ func (m *Manager) PublishFlowAsRoute(flow *types.Flow, slug, name string) (*Serv
 		routeName = fmt.Sprintf("%s %s", method, p)
 	}
 
+	description := strings.TrimSpace(opts.Description)
+	if description == "" {
+		description = fmt.Sprintf("Published from captured flow %s (%s %s)", flow.ID, method, parsed.Host+parsed.Path)
+	}
+
+	bodyTemplate := parameterizeJSONBodyTemplate(string(flow.ReqBody), dynamicParams)
+
 	route := ServiceRoute{
-		Slug:           derivedSlug,
-		Name:           routeName,
-		Description:    fmt.Sprintf("Published from captured flow %s (%s %s)", flow.ID, method, parsed.Host+parsed.Path),
-		Enabled:        true,
-		UpstreamMethod: method,
-		UpstreamURL:    cleanURL,
-		StaticHeaders:  staticHeaders,
-		StaticQuery:    staticQuery,
-		BodyTemplate:   string(flow.ReqBody),
-		TimeoutSec:     DefaultTimeoutSec,
-		SourceFlowID:   flow.ID,
+		ID:                routeID,
+		Slug:              derivedSlug,
+		Name:              routeName,
+		Description:       description,
+		Enabled:           true,
+		UpstreamMethod:    method,
+		UpstreamURL:       cleanURL,
+		StaticHeaders:     staticHeaders,
+		StaticQuery:       staticQuery,
+		BodyTemplate:      bodyTemplate,
+		SignerID:          strings.TrimSpace(opts.SignerID),
+		RequireProxy:      opts.RequireProxy,
+		RequireDevice:     opts.RequireDevice,
+		RequireAccount:    opts.RequireAccount,
+		TimeoutSec:        DefaultTimeoutSec,
+		SourceFlowID:      flow.ID,
+		RestorationMode:   strings.TrimSpace(opts.RestorationMode),
+		DynamicParams:     dynamicParams,
+		DetectedSigParams: normalizePreserveCaseList(opts.DetectedSigParams),
 	}
 	if len(route.StaticQuery) == 0 {
 		route.StaticQuery = nil
@@ -863,6 +911,73 @@ func (m *Manager) PublishFlowAsRoute(flow *types.Flow, slug, name string) (*Serv
 		route.StaticHeaders = nil
 	}
 	return m.SaveRoute(route)
+}
+
+func parameterizeJSONBodyTemplate(body string, dynamicParams []string) string {
+	if len(dynamicParams) == 0 {
+		return body
+	}
+	trimmed := strings.TrimSpace(body)
+	if !strings.HasPrefix(trimmed, "{") || !strings.HasSuffix(trimmed, "}") {
+		return body
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil || len(obj) == 0 {
+		return body
+	}
+
+	sentinelPrefix := "__CAP_TPL_" + randomHex(8) + "_"
+	for strings.Contains(body, sentinelPrefix) {
+		sentinelPrefix = "__CAP_TPL_" + randomHex(8) + "_"
+	}
+
+	changed := false
+	rawReplacements := make(map[string]string)
+	for i, k := range dynamicParams {
+		rawVal, ok := obj[k]
+		if !ok {
+			continue
+		}
+		vTrim := strings.TrimSpace(string(rawVal))
+		if vTrim == "" {
+			continue
+		}
+		if strings.HasPrefix(vTrim, "\"") {
+			obj[k] = json.RawMessage(jsonStringLiteral("{{input." + k + "}}"))
+			changed = true
+		} else if vTrim == "true" || vTrim == "false" || isJSONScalarNumber(vTrim) {
+			tok := fmt.Sprintf("%s%d__", sentinelPrefix, i)
+			quotedTok := jsonStringLiteral(tok)
+			obj[k] = json.RawMessage(quotedTok)
+			rawReplacements[quotedTok] = "{{input." + k + "}}"
+			changed = true
+		}
+	}
+	if !changed {
+		return body
+	}
+	encoded, err := json.Marshal(obj)
+	if err != nil {
+		return body
+	}
+	out := string(encoded)
+	for quotedTok, expr := range rawReplacements {
+		out = strings.ReplaceAll(out, quotedTok, expr)
+	}
+	return out
+}
+
+func isJSONScalarNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	var n json.Number
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	if err := dec.Decode(&n); err != nil {
+		return false
+	}
+	return jsonNumberRe.MatchString(strings.TrimSpace(s))
 }
 
 func normalizeSlug(raw string) string {

@@ -41,6 +41,7 @@
     aiSwarmPhase,
     aiSwarmLaneActivity,
     aiSwarmArchive,
+    aiSwarmPrefillGoal,
     aiDrawerFullscreen,
     aiSwarmExpandedPane,
     openSwarmExpandedPane,
@@ -99,6 +100,7 @@
   let setupExpanded = true
   let wasRunning = false
   let goal = ''
+  let hasExternalPrefillGoal = false
   let infiniteMode = true
   let executionMode = 'adaptive' // 'adaptive' | 'staged' | 'concurrent'
   let maxConcurrency = 4
@@ -432,10 +434,18 @@
       if (typeof loaded.reporter_profile_id === 'string') {
         reporterProfileId = loaded.reporter_profile_id
       }
-      if (loaded.lanes?.length > 0 || loaded.blackboard?.length > 0 || loaded.synthesis) {
+      if ((loaded.lanes?.length > 0 || loaded.blackboard?.length > 0 || loaded.synthesis) && !hasExternalPrefillGoal) {
         setupExpanded = false
       }
     })
+  }
+
+  // Apply external prefill goal handed off from Gateway Restoration Wizard or other modules
+  $: if ($aiSwarmPrefillGoal) {
+    goal = $aiSwarmPrefillGoal
+    hasExternalPrefillGoal = true
+    setupExpanded = true
+    aiSwarmPrefillGoal.set('')
   }
 
   $: activeDisplayMode =

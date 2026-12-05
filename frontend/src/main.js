@@ -13,6 +13,7 @@ import './lib/locales/pipeline.js'
 import './lib/locales/onboarding.js'
 import './lib/locales/workspace.js'
 import './lib/locales/captureDoctor.js'
+import './lib/locales/copilot.js'
 import { applyTheme } from './lib/theme.js'
 import App from './App.svelte'
 

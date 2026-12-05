@@ -2,8 +2,13 @@
   import { createEventDispatcher } from 'svelte'
   import '../lib/locales/pipeline.js'
   import '../lib/locales/onboarding.js'
+  import '../lib/locales/copilot.js'
   import { t } from '../lib/i18n.js'
   import { navigate } from '../lib/navigation.js'
+  import { MOD_LABEL } from '../lib/shortcuts.js'
+  import { activeRECase } from '../lib/notebookState.js'
+  import { openAICopilot } from '../lib/aiAgentState.js'
+  import { copilotRunning, normalizeCopilotModule } from '../lib/copilotState.js'
   import {
     onboardingState,
     STAGE_GUIDES,
@@ -104,6 +109,23 @@
     </div>
 
     <div class="stage-bar-right">
+      <button
+        type="button"
+        class="copilot-ask-pill"
+        class:running={$copilotRunning}
+        title={$t('copilot.summon.tooltip', {
+          module: $t(`copilot.modules.${normalizeCopilotModule(activeTab)}`),
+          mod: MOD_LABEL,
+        })}
+        on:click={() => openAICopilot({ caseId: $activeRECase?.id || '', module: activeTab })}
+      >
+        <Icon name="sparkles" size={12} />
+        <span>{$t('copilot.summon.label')}</span>
+        {#if $copilotRunning}
+          <span class="copilot-pill-dot" aria-hidden="true"></span>
+        {/if}
+      </button>
+
       {#if stageGuide}
         <button
           type="button"
@@ -313,6 +335,49 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+  }
+
+  .copilot-ask-pill {
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .copilot-ask-pill:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--text-inverse);
+  }
+
+  .copilot-ask-pill.running {
+    border-color: var(--accent);
+  }
+
+  .copilot-pill-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: cap-pulse 1.5s ease-in-out infinite;
+    flex-shrink: 0;
+  }
+
+  .copilot-ask-pill:hover .copilot-pill-dot {
+    background: var(--text-inverse);
   }
 
   .guide-icon-btn {

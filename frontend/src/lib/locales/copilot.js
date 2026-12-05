@@ -144,6 +144,23 @@ registerMessages('copilot', {
       prefix: 'AI Copilot Filter:',
       clear: 'Clear AI filter',
     },
+    drawer: {
+      tab: 'Copilot',
+      running: 'Copilot Active',
+    },
+    summon: {
+      label: 'Ask Copilot',
+      tooltip: 'Ask context-aware Copilot about {module} ({mod}/)',
+    },
+    palette: {
+      open: 'Ask Context Copilot (Current Module)',
+    },
+    flowBanner: {
+      prefix: 'AI Copilot Filter:',
+      matched: '{count} matched',
+      askMore: 'Ask Copilot',
+      clear: 'Clear Filter',
+    },
     toast: {
       filterApplied: 'Copilot filtered Flows: {reason}',
       filterAppliedCount: 'Copilot filtered {count} matching packets in Flows',
@@ -307,6 +324,23 @@ registerMessages('copilot', {
     flowChip: {
       prefix: 'AI 助手筛选：',
       clear: '清除 AI 筛选',
+    },
+    drawer: {
+      tab: '随行助手',
+      running: '随行助手分析中',
+    },
+    summon: {
+      label: '问助手',
+      tooltip: '向随行助手提问当前「{module}」模块 ({mod}/)',
+    },
+    palette: {
+      open: '唤起随行 AI 助手（当前模块上下文）',
+    },
+    flowBanner: {
+      prefix: 'AI 助手筛选：',
+      matched: '命中 {count} 条',
+      askMore: '继续问助手',
+      clear: '清除筛选',
     },
     toast: {
       filterApplied: 'AI 助手已筛选 Flows：{reason}',

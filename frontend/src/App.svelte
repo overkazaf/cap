@@ -53,11 +53,13 @@
   import {
     openAIAgentDrawer,
     openAISwarmDrawer,
+    openAICopilot,
     closeAIAgentDrawer,
     aiAgentDrawerOpen,
     aiAgentRunning,
   } from './lib/aiAgentState.js'
   import { aiSwarmRunning } from './lib/aiSwarmState.js'
+  import { copilotRunning } from './lib/copilotState.js'
   import {
     activeRECase,
     refreshRECases,
@@ -315,6 +317,24 @@
     return RE_MODULES.includes(mod) ? mod : 'general'
   }
 
+  function resolveCopilotModule(pageId) {
+    if (pageId === 'capture-hub') return $stageSubTabs?.['capture-hub'] || 'flows'
+    if (pageId === 'reverse-hub') return $stageSubTabs?.['reverse-hub'] || 're-static'
+    if (pageId === 'publish-hub') return $stageSubTabs?.['publish-hub'] || 'gateway'
+    if (pageId === 'pipeline' || pageId === 'terminal' || pageId === 'rules' || pageId === 'plugins' || pageId === 'settings') {
+      return pageId
+    }
+    const noteMod = resolveNoteModule(pageId)
+    return noteMod === 'general' ? 'pipeline' : noteMod
+  }
+
+  function openCurrentModuleCopilot() {
+    openAICopilot({
+      caseId: $activeRECase?.id || '',
+      module: resolveCopilotModule($currentPage),
+    })
+  }
+
   function toggleQuickNoteDrawer() {
     if ($noteDrawerOpen) {
       closeNoteDrawer()
@@ -343,6 +363,11 @@
       if (key === 'k') {
         e.preventDefault()
         togglePalette()
+        return
+      }
+      if ((e.key === '/' || e.code === 'Slash') && !e.shiftKey && !e.altKey && !isEditableTarget(e.target)) {
+        e.preventDefault()
+        openCurrentModuleCopilot()
         return
       }
       if (key === 'i' && !e.shiftKey && !e.altKey) {
@@ -583,6 +608,16 @@
       icon: 'sparkles',
       keywords: 'capture ai doctor diagnose self heal android phone usb proxy ca pinning 抓包 诊断 修复 手机 代理 证书',
       run: () => navigate('capture'),
+    },
+    {
+      id: 'ai-copilot:open',
+      label: $t('copilot.palette.open'),
+      category: $t('common.palette.categories.actions'),
+      icon: 'sparkles',
+      shortcut: ['Mod', '/'],
+      keywords: 'ai copilot assistant ask module flows filter audio capture doctor frida swarm 随行 助手 提问 筛选 诊断 阻塞',
+      badge: $copilotRunning ? $t('copilot.drawer.running') : ($activeRECase?.name || ''),
+      run: openCurrentModuleCopilot,
     },
     {
       id: 'ai-agent:open',
@@ -893,18 +928,18 @@
       </div>
 
       <div class="topbar-right">
-        <!-- 1. Autonomous AI Agent Trigger Pill (Single / Swarm) -->
+        <!-- 1. Autonomous AI Agent Trigger Pill (Copilot / Single / Swarm) -->
         <button
           class="ai-agent-pill"
           data-tour="topbar-ai"
           class:active={$aiAgentDrawerOpen}
-          class:running={$aiAgentRunning || $aiSwarmRunning}
+          class:running={$aiAgentRunning || $aiSwarmRunning || $copilotRunning}
           title={$t('aiAgent.topbar.tooltip')}
           on:click={toggleAIAgentDrawer}
         >
           <Icon name="sparkles" size={14} />
           <span class="ai-agent-label">{$t('aiAgent.topbar.label')}</span>
-          {#if $aiAgentRunning || $aiSwarmRunning}
+          {#if $aiAgentRunning || $aiSwarmRunning || $copilotRunning}
             <span class="agent-live-dot" aria-hidden="true"></span>
           {/if}
           <Kbd keys={['Mod', 'I']} size="xs" />

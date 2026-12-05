@@ -3,6 +3,7 @@
   import { fade, fly } from 'svelte/transition'
   import '../lib/locales/aiAgent.js'
   import '../lib/locales/aiSwarm.js'
+  import '../lib/locales/copilot.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { navigate, pipelineHubTab } from '../lib/navigation.js'
   import { toast } from '../lib/toast.js'
@@ -48,8 +49,16 @@
     aiSwarmRunning,
     applySwarmEvent,
     closeSwarmExpandedPane,
+    startAISwarm,
   } from '../lib/aiSwarmState.js'
+  import {
+    EVENT_AI_COPILOT,
+    copilotRunning,
+    copilotContextModule,
+    applyCopilotEvent,
+  } from '../lib/copilotState.js'
   import AISwarmPanel from './AISwarmPanel.svelte'
+  import AICopilotPanel from './AICopilotPanel.svelte'
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
   import Button from './Button.svelte'
@@ -60,6 +69,7 @@
   let destroyed = false
   let unsubAgentEvent = null
   let unsubSwarmEvent = null
+  let unsubCopilotEvent = null
 
   // Local form & UI state
   let mode = 'auto' // 'auto' | 'step'
@@ -1003,6 +1013,24 @@
     }
   }
 
+  async function handleCopilotResumeSwarm(payload = {}) {
+    const cid = String(payload?.case_id || currentCaseId || '').trim()
+    aiDrawerMode.set('swarm')
+    await tick()
+    try {
+      await startAISwarm({
+        case_id: cid,
+        resume: true,
+        target_roles: Array.isArray(payload?.target_roles) ? payload.target_roles : [],
+        follow_up: String(payload?.follow_up || '').trim(),
+      })
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('copilot.toast.actionFailed', { error: err?.message || err }))
+      }
+    }
+  }
+
   onMount(() => {
     refreshAIConfig()
     const rt = runtimeApi()
@@ -1012,6 +1040,16 @@
         if (destroyed) return
         if (!($aiAgentDrawerOpen && $aiDrawerMode === 'swarm')) {
           applySwarmEvent(ev)
+        }
+      })
+      unsubCopilotEvent = rt.EventsOn(EVENT_AI_COPILOT, (ev) => {
+        if (destroyed) return
+        if (!($aiAgentDrawerOpen && $aiDrawerMode === 'copilot')) {
+          applyCopilotEvent(ev, {
+            caseId: currentCaseId,
+            onSwitchToSwarm: () => aiDrawerMode.set('swarm'),
+            onResumeSwarm: handleCopilotResumeSwarm,
+          })
         }
       })
     }
@@ -1042,6 +1080,12 @@
       } catch (_) {}
       unsubSwarmEvent = null
     }
+    if (typeof unsubCopilotEvent === 'function') {
+      try {
+        unsubCopilotEvent()
+      } catch (_) {}
+      unsubCopilotEvent = null
+    }
   })
 </script>
 
@@ -1069,13 +1113,20 @@
         <div class="header-left">
           <div class="header-title-row">
             <span class="agent-emblem" aria-hidden="true">
-              <Icon name={$aiDrawerMode === 'swarm' ? 'zap' : 'sparkles'} size={14} />
+              <Icon
+                name={$aiDrawerMode === 'swarm' ? 'zap' : $aiDrawerMode === 'copilot' ? 'sparkles' : 'cpu'}
+                size={14}
+              />
             </span>
             <h2 class="drawer-title truncate">
-              {$aiDrawerMode === 'swarm' ? $t('aiSwarm.header.title') : $t('aiAgent.header.title')}
+              {$aiDrawerMode === 'swarm'
+                ? $t('aiSwarm.header.title')
+                : $aiDrawerMode === 'copilot'
+                  ? $t('copilot.title')
+                  : $t('aiAgent.header.title')}
             </h2>
 
-            <!-- Segmented Single Agent | Concurrent Swarm Switcher -->
+            <!-- Segmented Copilot | Single Agent | Concurrent Swarm Switcher -->
             <div
               class="drawer-mode-switcher"
               role="tablist"
@@ -1084,12 +1135,26 @@
               <button
                 type="button"
                 role="tab"
-                aria-selected={$aiDrawerMode !== 'swarm'}
+                aria-selected={$aiDrawerMode === 'copilot'}
                 class="drawer-mode-btn"
-                class:active={$aiDrawerMode !== 'swarm'}
-                on:click={() => aiDrawerMode.set('single')}
+                class:active={$aiDrawerMode === 'copilot'}
+                on:click={() => aiDrawerMode.set('copilot')}
               >
                 <Icon name="sparkles" size={11} />
+                <span>{$t('copilot.drawer.tab')}</span>
+                {#if $copilotRunning}
+                  <span class="mode-live-dot copilot" aria-hidden="true"></span>
+                {/if}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={$aiDrawerMode === 'single'}
+                class="drawer-mode-btn"
+                class:active={$aiDrawerMode === 'single'}
+                on:click={() => aiDrawerMode.set('single')}
+              >
+                <Icon name="cpu" size={11} />
                 <span>{$t('aiSwarm.drawer.singleTab')}</span>
                 {#if $aiAgentRunning}
                   <span class="mode-live-dot" aria-hidden="true"></span>
@@ -1111,7 +1176,7 @@
               </button>
             </div>
 
-            {#if $aiDrawerMode !== 'swarm' && sessionStatus}
+            {#if $aiDrawerMode === 'single' && sessionStatus}
               <Badge
                 variant={statusVariant(sessionStatus)}
                 size="xs"
@@ -1123,7 +1188,7 @@
             {/if}
           </div>
 
-          {#if $aiDrawerMode !== 'swarm'}
+          {#if $aiDrawerMode === 'single'}
             <div class="header-meta-row">
               <span class="case-chip truncate" title={currentCaseName || $t('aiAgent.header.noCase')}>
                 <Icon name="folder" size={11} />
@@ -1154,7 +1219,7 @@
         </div>
 
         <div class="header-actions">
-          {#if $aiDrawerMode !== 'swarm'}
+          {#if $aiDrawerMode === 'single'}
             <Button
               variant="ghost"
               size="xs"
@@ -1197,7 +1262,17 @@
         </div>
       </header>
 
-      {#if $aiDrawerMode === 'swarm'}
+      {#if $aiDrawerMode === 'copilot'}
+        <div class="copilot-drawer-host">
+          <AICopilotPanel
+            caseId={currentCaseId}
+            activeModule={$copilotContextModule}
+            compact={!$aiDrawerFullscreen}
+            onSwitchToSwarm={() => aiDrawerMode.set('swarm')}
+            onResumeSwarm={handleCopilotResumeSwarm}
+          />
+        </div>
+      {:else if $aiDrawerMode === 'swarm'}
         <div class="swarm-drawer-host">
           <AISwarmPanel
             compact={true}
@@ -2399,12 +2474,17 @@
     background: var(--status-success);
   }
 
+  .mode-live-dot.copilot {
+    background: var(--accent);
+  }
+
   @keyframes drawerModePulse {
     0%, 100% { opacity: 1; transform: scale(1); }
     50% { opacity: 0.4; transform: scale(0.82); }
   }
 
-  .swarm-drawer-host {
+  .swarm-drawer-host,
+  .copilot-drawer-host {
     flex: 1 1 0;
     min-height: 0;
     width: 100%;

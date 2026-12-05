@@ -27,6 +27,7 @@ const (
 	EventAIAgent             = "ai:agent"
 	EventAISwarm             = "ai:agent-swarm"
 	EventAIHarness           = "ai:harness"
+	EventAICopilot           = "ai:copilot"
 	EventPipelineProgress    = "pipeline:progress"
 )
 

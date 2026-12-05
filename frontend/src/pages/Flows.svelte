@@ -1,6 +1,12 @@
+<script context="module">
+  let lastHandledCopilotSelectSeq = 0
+  let lastHandledCopilotFilterAt = 0
+</script>
+
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/core.js'
+  import '../lib/locales/copilot.js'
   import { t, translate } from '../lib/i18n.js'
   import { flowsState as FS } from '../lib/captureState.js'
   import { formatBytes, formatDuration, copyToClipboard } from '../lib/format.js'
@@ -8,9 +14,16 @@
   import { navigate } from '../lib/navigation.js'
   import { openGatewayPublishFlow } from '../lib/gatewayState.js'
   import { openRecon } from '../lib/reconState.js'
-  import { openNoteDrawer } from '../lib/notebookState.js'
+  import { openNoteDrawer, activeRECase } from '../lib/notebookState.js'
   import { openParityCheck } from '../lib/pipelineState.js'
   import { activeWorkspace, workspaceScopeFlows } from '../lib/workspaceState.js'
+  import { openAICopilot } from '../lib/aiAgentState.js'
+  import {
+    copilotFlowFilter,
+    copilotFlowSelectRequest,
+    copilotSelectedFlowId,
+    clearCopilotFlowFilter,
+  } from '../lib/copilotState.js'
   import { toast } from '../lib/toast.js'
   import { registerCommands } from '../lib/commandPalette.js'
 
@@ -293,16 +306,103 @@
         ? $t('workspace.scope.flowsTooltipActive', { domains: wsScopedDomains.join(', ') })
         : $t('workspace.scope.flowsTooltipOff', { domains: wsScopedDomains.join(', ') })
 
+  function matchesCopilotFilter(f, filter, idSet) {
+    if (!filter) return true
+    if (idSet && idSet.size > 0) {
+      return idSet.has(String(f?.id || '').trim())
+    }
+    const hostTerm = String(filter.host || '').trim().toLowerCase()
+    if (hostTerm && !String(f?.host || '').toLowerCase().includes(hostTerm)) {
+      return false
+    }
+    const methodTerm = String(filter.method || '').trim().toUpperCase()
+    if (methodTerm && String(f?.method || '').toUpperCase() !== methodTerm) {
+      return false
+    }
+    const queryTerm = String(filter.query || '').trim()
+    if (queryTerm) {
+      const haystack = [
+        f?.method || '',
+        f?.host || '',
+        f?.path || '',
+        f?.url || '',
+        f?.body_type || '',
+        Array.isArray(f?.sign_params) ? f.sign_params.join(' ') : '',
+      ].join(' ')
+      let matched = false
+      try {
+        const re = new RegExp(queryTerm, 'i')
+        matched = re.test(haystack)
+      } catch (_) {
+        matched = haystack.toLowerCase().includes(queryTerm.toLowerCase())
+      }
+      if (!matched) {
+        const tokens = queryTerm.toLowerCase().split(/[\s,|]+/).filter(Boolean)
+        if (tokens.length > 1) {
+          const lower = haystack.toLowerCase()
+          matched = tokens.some((tok) => lower.includes(tok))
+        }
+      }
+      if (!matched) return false
+    }
+    return true
+  }
+
+  $: copilotFilterIdSet =
+    $copilotFlowFilter && Array.isArray($copilotFlowFilter.flow_ids) && $copilotFlowFilter.flow_ids.length > 0
+      ? new Set($copilotFlowFilter.flow_ids.map((id) => String(id || '').trim()).filter(Boolean))
+      : null
+
+  $: copilotFilterActive = Boolean(
+    $copilotFlowFilter &&
+    (copilotFilterIdSet?.size > 0 ||
+      $copilotFlowFilter.query ||
+      $copilotFlowFilter.host ||
+      $copilotFlowFilter.method)
+  )
+
+  // When Copilot applies a fresh flow filter, switch to list view and clear conflicting backend search filters
+  $: if ($copilotFlowFilter && ($copilotFlowFilter.appliedAt || 0) > lastHandledCopilotFilterAt) {
+    lastHandledCopilotFilterAt = $copilotFlowFilter.appliedAt || Date.now()
+    if (viewMode !== 'list') {
+      viewMode = 'list'
+    }
+    if (filterHost || filterMethod || filterSearch) {
+      filterHost = ''
+      filterMethod = ''
+      filterSearch = ''
+      void loadFlows()
+    } else if (flows.length === 0) {
+      void loadFlows()
+    }
+  }
+
+  // Handle cross-module flow selection requests from Copilot
+  $: if ($copilotFlowSelectRequest && $copilotFlowSelectRequest.seq > lastHandledCopilotSelectSeq) {
+    lastHandledCopilotSelectSeq = $copilotFlowSelectRequest.seq
+    const targetFlowId = String($copilotFlowSelectRequest.flow_id || '').trim()
+    if (targetFlowId) {
+      if (viewMode !== 'list') viewMode = 'list'
+      void selectFlowById(targetFlowId)
+    }
+  }
+
+  // Keep Copilot aware of whichever flow is currently inspected
+  $: copilotSelectedFlowId.set(selectedFlow?.id || '')
+
   // Client-side facet filtering on top of backend GetFlows results
   $: filteredFlows = flows.filter((f) => {
     if (wsDomainFilterActive && !matchesWorkspaceDomains(f, wsScopedDomains)) return false
+    if (copilotFilterActive && !matchesCopilotFilter(f, $copilotFlowFilter, copilotFilterIdSet)) return false
     if (!matchStatusFilter(f.status, filterStatus)) return false
     if (filterType && classifyContentType(f.body_type) !== filterType) return false
     return true
   })
 
   $: maxLatency = filteredFlows.reduce((max, f) => Math.max(max, Number(f.latency_ms) || 0), 1)
-  $: hasActiveFilters = Boolean(filterHost || filterMethod || filterStatus || filterType || filterSearch)
+  $: hasActiveFilters = Boolean(
+    filterHost || filterMethod || filterStatus || filterType || filterSearch || copilotFilterActive
+  )
 
   function latencyTone(ms) {
     const n = Number(ms) || 0
@@ -317,6 +417,7 @@
     filterStatus = ''
     filterType = ''
     filterSearch = ''
+    clearCopilotFlowFilter()
     loadFlows()
   }
 
@@ -440,7 +541,7 @@
   async function selectFlowById(flowId) {
     if (!flowId) return
     const match = flows.find((item) => item.id === flowId) || { id: flowId }
-    await selectFlow(match)
+    await selectFlow(match, { forceDetail: true })
     await tick()
     const row = listBodyEl?.querySelector(`[data-flow-id="${CSS.escape(String(flowId))}"]`)
     row?.scrollIntoView({ block: 'nearest' })
@@ -1941,6 +2042,49 @@
     >
       <!-- PRIMARY PANE: Flow List / API Groups -->
       <div slot="primary" class="list-pane">
+        {#if copilotFilterActive}
+          <div class="copilot-filter-banner" role="status">
+            <div class="cfb-left">
+              <span class="cfb-icon" aria-hidden="true">
+                <Icon name="sparkles" size={13} />
+              </span>
+              <span class="cfb-prefix">{$t('copilot.flowBanner.prefix')}</span>
+              <span
+                class="cfb-reason truncate"
+                title={$copilotFlowFilter?.reason || $copilotFlowFilter?.query || $copilotFlowFilter?.host || ''}
+              >
+                {$copilotFlowFilter?.reason || $copilotFlowFilter?.query || $copilotFlowFilter?.host || $copilotFlowFilter?.method || 'Flows'}
+              </span>
+              <span class="cfb-sep">·</span>
+              <span class="cfb-count mono tabular-nums">
+                {$t('copilot.flowBanner.matched', { count: filteredFlows.length })}
+              </span>
+            </div>
+            <div class="cfb-actions">
+              <button
+                type="button"
+                class="cfb-ask-btn"
+                on:click={() => openAICopilot({
+                  caseId: $activeRECase?.id || '',
+                  module: 'flows',
+                  selectedFlowId: selectedFlow?.id || '',
+                })}
+              >
+                <Icon name="sparkles" size={11} />
+                <span>{$t('copilot.flowBanner.askMore')}</span>
+              </button>
+              <button
+                type="button"
+                class="cfb-clear-btn"
+                on:click={clearCopilotFlowFilter}
+              >
+                <Icon name="x" size={11} />
+                <span>{$t('copilot.flowBanner.clear')}</span>
+              </button>
+            </div>
+          </div>
+        {/if}
+
         {#if viewMode === 'list'}
           <div class="table-head mono">
             <span class="c-rule" title={$t('core.flows.colRuleTitle')}></span>
@@ -3237,6 +3381,109 @@
     height: 100%;
     min-height: 0;
     background: var(--bg-app);
+  }
+
+  .copilot-filter-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 10px;
+    background: var(--accent-soft);
+    border-bottom: 1px solid var(--accent-border);
+    flex-shrink: 0;
+  }
+
+  .cfb-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    font-size: var(--text-xs);
+  }
+
+  .cfb-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .cfb-prefix {
+    font-weight: 600;
+    color: var(--accent);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .cfb-reason {
+    color: var(--text-primary);
+    font-weight: 500;
+    min-width: 0;
+  }
+
+  .cfb-sep {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .cfb-count {
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    color: var(--accent);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .cfb-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .cfb-ask-btn,
+  .cfb-clear-btn {
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .cfb-ask-btn {
+    border: 1px solid var(--accent-border);
+    background: var(--bg-surface);
+    color: var(--accent);
+  }
+
+  .cfb-ask-btn:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--text-inverse);
+  }
+
+  .cfb-clear-btn {
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+  }
+
+  .cfb-clear-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
   }
 
   .table-head {

@@ -25,8 +25,8 @@ var (
 
 // Manager coordinates AI profile storage, provider calls, single-shot diagnosis,
 // the bounded self-healing auto-fix loop, persistent usage tracking, configurable
-// RE skills, the persistent ReAct agent runner, the multi-model RE harness, and
-// the concurrent 4-phase multi-agent RE swarm.
+// RE skills, the persistent ReAct agent runner, the multi-model RE harness,
+// the concurrent 4-phase multi-agent RE swarm, and the context-aware module Copilot.
 type Manager struct {
 	store   *ConfigStore
 	usage   *UsageStore
@@ -35,11 +35,12 @@ type Manager struct {
 	agent   *AgentRunner
 	harness *HarnessRunner
 	swarm   *SwarmRunner
+	copilot *CopilotRunner
 }
 
 // NewManager initializes a Manager backed by <capDir>/ai.json, <capDir>/ai-usage.json,
 // <capDir>/ai-skills/, <capDir>/ai-agent/, <capDir>/ai-harness/, <capDir>/ai-swarm/,
-// and a pure-Go HTTP client.
+// <capDir>/ai-copilot/, and a pure-Go HTTP client.
 func NewManager(capDir string) (*Manager, error) {
 	store, err := NewConfigStore(capDir)
 	if err != nil {
@@ -64,6 +65,8 @@ func NewManager(capDir string) (*Manager, error) {
 	swarm := NewSwarmRunner(baseDir, store, client)
 	swarm.SetUsageStore(usage)
 	swarm.SetSkillStore(skills)
+	copilot := NewCopilotRunner(baseDir, store, client)
+	copilot.SetUsageStore(usage)
 	return &Manager{
 		store:   store,
 		usage:   usage,
@@ -72,6 +75,7 @@ func NewManager(capDir string) (*Manager, error) {
 		agent:   agent,
 		harness: harness,
 		swarm:   swarm,
+		copilot: copilot,
 	}, nil
 }
 
@@ -101,6 +105,22 @@ func (m *Manager) Swarm() *SwarmRunner {
 		return nil
 	}
 	return m.swarm
+}
+
+// Copilot returns the underlying context-aware module CopilotRunner.
+func (m *Manager) Copilot() *CopilotRunner {
+	if m == nil {
+		return nil
+	}
+	return m.copilot
+}
+
+// CancelAllCopilots cancels all in-flight Copilot turns gracefully.
+func (m *Manager) CancelAllCopilots() {
+	if m == nil || m.copilot == nil {
+		return
+	}
+	m.copilot.CancelAll()
 }
 
 // SetWorkspaceDirResolver attaches an optional pluggable resolver mapping a

@@ -1,8 +1,13 @@
+<script context="module">
+  let lastConsumedCopilotDoctorSeq = 0
+</script>
+
 <script>
   import { onMount, onDestroy } from 'svelte'
   import '../lib/locales/captureDoctor.js'
   import { t, locale } from '../lib/i18n.js'
   import { isAIConfigured, activeAIProfile, refreshAIConfig } from '../lib/aiState.js'
+  import { copilotCaptureDoctorTrigger } from '../lib/copilotState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
   import Badge from './Badge.svelte'
@@ -177,7 +182,7 @@
     }
   }
 
-  async function runDoctor(forceAutoFix = null) {
+  async function runDoctor(forceAutoFix = null, overrideSerial = '') {
     const api = appApi()
     if (!api?.AutoDiagnoseAndHealCapture) {
       errorText = $t('captureDoctor.errors.apiUnavailable')
@@ -194,10 +199,11 @@
     result = null
 
     const shouldFix = typeof forceAutoFix === 'boolean' ? forceAutoFix : autoFix
+    const targetSerial = String(overrideSerial || selectedSerial || '').trim()
 
     try {
       const res = await api.AutoDiagnoseAndHealCapture({
-        device_serial: selectedSerial || '',
+        device_serial: targetSerial,
         target_package: targetPackage || '',
         auto_fix: shouldFix,
         max_rounds: 3,
@@ -239,6 +245,17 @@
   function handleOpenFrida() {
     if (typeof onOpenFrida === 'function') {
       onOpenFrida(targetPackage || '')
+    }
+  }
+
+  // Automatically kick off Capture AI Doctor once per trigger when requested by Module Copilot
+  $: if ($copilotCaptureDoctorTrigger && $copilotCaptureDoctorTrigger.seq > lastConsumedCopilotDoctorSeq) {
+    lastConsumedCopilotDoctorSeq = $copilotCaptureDoctorTrigger.seq
+    const trig = $copilotCaptureDoctorTrigger
+    const forceFix = trig.auto_fix === undefined ? true : Boolean(trig.auto_fix)
+    autoFix = forceFix
+    if (!running) {
+      void runDoctor(forceFix, trig.device_serial || '')
     }
   }
 

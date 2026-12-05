@@ -3,9 +3,14 @@ import './locales/aiAgent.js'
 import { isAIConfigured, activeAIProfile } from './aiState.js'
 import { activeRECase } from './notebookState.js'
 import { locale, translate } from './i18n.js'
+import {
+  setCopilotContextModule,
+  setCopilotSelectedFlowId,
+  loadAICopilotSession,
+} from './copilotState.js'
 
 export const aiAgentDrawerOpen = writable(false)
-export const aiDrawerMode = writable('single') // 'single' | 'swarm'
+export const aiDrawerMode = writable('single') // 'copilot' | 'single' | 'swarm'
 export const aiAgentSession = writable(null)
 export const aiAgentRunning = writable(false)
 export const aiAgentPhase = writable('')
@@ -220,10 +225,10 @@ export async function listAIAgentSessions() {
  * @param {string} [opts.caseId]
  * @param {string} [opts.goal]
  * @param {boolean} [opts.focusGoalInput]
- * @param {'single'|'swarm'} [opts.mode]
+ * @param {'copilot'|'single'|'swarm'} [opts.mode]
  */
 export function openAIAgentDrawer({ caseId = '', goal = '', focusGoalInput = false, mode = '' } = {}) {
-  if (mode === 'swarm' || mode === 'single') {
+  if (mode === 'copilot' || mode === 'swarm' || mode === 'single') {
     aiDrawerMode.set(mode)
   }
   const cleanGoal = typeof goal === 'string' ? goal.trim() : ''
@@ -245,6 +250,26 @@ export function openAIAgentDrawer({ caseId = '', goal = '', focusGoalInput = fal
  */
 export function openAISwarmDrawer({ caseId = '' } = {}) {
   openAIAgentDrawer({ caseId, mode: 'swarm' })
+}
+
+/**
+ * Open the AI Agent drawer directly in Context-Aware Module Copilot mode.
+ *
+ * @param {object} [opts]
+ * @param {string} [opts.caseId]
+ * @param {string} [opts.module]
+ * @param {string} [opts.selectedFlowId]
+ */
+export function openAICopilot({ caseId = '', module = '', selectedFlowId = undefined } = {}) {
+  if (module) {
+    setCopilotContextModule(module)
+  }
+  if (selectedFlowId !== undefined) {
+    setCopilotSelectedFlowId(selectedFlowId)
+  }
+  aiDrawerMode.set('copilot')
+  aiAgentDrawerOpen.set(true)
+  void loadAICopilotSession(caseId)
 }
 
 /**

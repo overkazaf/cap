@@ -222,7 +222,9 @@ func (a *App) Shutdown(ctx context.Context) {
 		aiMgr.CancelAllAgents()
 		aiMgr.CancelAllSwarms()
 		aiMgr.CancelAllHarnesses()
+		aiMgr.CancelAllCopilots()
 	}
+	a.releaseCopilotRunner()
 	if pipelineMgr != nil {
 		pipelineMgr.CancelIntake()
 	}

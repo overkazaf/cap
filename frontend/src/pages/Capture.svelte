@@ -1,8 +1,13 @@
+<script context="module">
+  let lastSyncedCopilotDoctorSeq = 0
+</script>
+
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/core.js'
   import { t, translate } from '../lib/i18n.js'
   import { state as S, flowsState as FS, appendCaptureLog } from '../lib/captureState.js'
+  import { copilotCaptureDoctorTrigger } from '../lib/copilotState.js'
   import { formatBytes, formatDuration, formatCount, copyToClipboard } from '../lib/format.js'
   import { navigate } from '../lib/navigation.js'
   import { openFridaStudio } from '../lib/fridaState.js'
@@ -31,6 +36,16 @@
 
   let devices = S.devices
   let selectedDevice = S.selectedDevice
+
+  // Sync device selector if Copilot triggered Capture Doctor targeting a specific serial
+  $: if ($copilotCaptureDoctorTrigger && $copilotCaptureDoctorTrigger.seq > lastSyncedCopilotDoctorSeq) {
+    lastSyncedCopilotDoctorSeq = $copilotCaptureDoctorTrigger.seq
+    const trigSerial = String($copilotCaptureDoctorTrigger.device_serial || '').trim()
+    if (trigSerial) {
+      selectedDevice = trigSerial
+      S.selectedDevice = trigSerial
+    }
+  }
   let deviceConnected = S.deviceConnected
   let connStatus = S.connStatus
   let caCertInfo = S.caCertInfo

@@ -1,7 +1,9 @@
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/pipeline.js'
+  import '../lib/locales/copilot.js'
   import { t, translate, locale } from '../lib/i18n.js'
+  import { MOD_LABEL } from '../lib/shortcuts.js'
   import {
     pipelineSnapshot,
     pipelineIntakeRunning,
@@ -20,7 +22,8 @@
     selectRECase,
   } from '../lib/notebookState.js'
   import { isAIConfigured } from '../lib/aiState.js'
-  import { promptGoalAfterAPKImport, openAISwarmDrawer } from '../lib/aiAgentState.js'
+  import { promptGoalAfterAPKImport, openAISwarmDrawer, openAICopilot } from '../lib/aiAgentState.js'
+  import { copilotRunning } from '../lib/copilotState.js'
   import { reHarnessRunning } from '../lib/reHarnessState.js'
   import { navigate } from '../lib/navigation.js'
   import { workspacesList, refreshWorkspaces } from '../lib/workspaceState.js'
@@ -1117,6 +1120,23 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                 })}
           </Badge>
         {/if}
+
+        <button
+          type="button"
+          class="hub-copilot-btn"
+          class:running={$copilotRunning}
+          title={$t('copilot.summon.tooltip', {
+            module: $t('copilot.modules.pipeline'),
+            mod: MOD_LABEL,
+          })}
+          on:click={() => openAICopilot({ caseId: $activeRECase?.id || '', module: 'pipeline' })}
+        >
+          <Icon name="sparkles" size={13} />
+          <span>{$t('copilot.summon.label')}</span>
+          {#if $copilotRunning}
+            <span class="hub-copilot-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
 
         <Button
           variant="primary"
@@ -2342,6 +2362,49 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     display: flex;
     align-items: center;
     gap: 8px;
+  }
+
+  .hub-copilot-btn {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .hub-copilot-btn:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--text-inverse);
+  }
+
+  .hub-copilot-btn.running {
+    border-color: var(--accent);
+  }
+
+  .hub-copilot-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    animation: cap-pulse 1.5s ease-in-out infinite;
+    flex-shrink: 0;
+  }
+
+  .hub-copilot-btn:hover .hub-copilot-dot {
+    background: var(--text-inverse);
   }
 
   .hub-tab-row {

@@ -20,9 +20,6 @@ import (
 	"github.com/overkazaf/cap/internal/types"
 )
 
-// EventAICopilot mirrors ai.EventAICopilot ("ai:copilot") for frontend live streaming.
-const EventAICopilot = ai.EventAICopilot
-
 const (
 	copilotContextMaxFlows      = 40
 	copilotContextMaxBlackboard = 12
@@ -68,12 +65,15 @@ func getCopilotTestHooks(a *App) *copilotTestHooks {
 	return copilotHooksMap[a]
 }
 
-// ensureCopilotRunner lazily creates and caches a per-App ai.CopilotRunner
-// backed by <capDir>/ai-copilot/, sharing the App's AI ConfigStore & UsageStore.
+// ensureCopilotRunner returns the Manager-owned ai.CopilotRunner (or lazily creates
+// a fallback per-App runner backed by <capDir>/ai-copilot/) sharing ConfigStore & UsageStore.
 func (a *App) ensureCopilotRunner() (*ai.CopilotRunner, error) {
 	mgr, err := a.ensureAIManager()
 	if err != nil {
 		return nil, err
+	}
+	if runner := mgr.Copilot(); runner != nil {
+		return runner, nil
 	}
 
 	copilotRunnersMu.Lock()
@@ -92,6 +92,13 @@ func (a *App) ensureCopilotRunner() (*ai.CopilotRunner, error) {
 
 // cancelAllCopilotRuns cancels any in-flight Copilot requests on this App instance.
 func (a *App) cancelAllCopilotRuns() {
+	a.mu.Lock()
+	aiMgr := a.aiMgr
+	a.mu.Unlock()
+	if aiMgr != nil {
+		aiMgr.CancelAllCopilots()
+	}
+
 	copilotRunnersMu.Lock()
 	runner := copilotRunners[a]
 	copilotRunnersMu.Unlock()
@@ -102,6 +109,13 @@ func (a *App) cancelAllCopilotRuns() {
 
 // releaseCopilotRunner cancels active runs and removes the per-App CopilotRunner entry.
 func (a *App) releaseCopilotRunner() {
+	a.mu.Lock()
+	aiMgr := a.aiMgr
+	a.mu.Unlock()
+	if aiMgr != nil {
+		aiMgr.CancelAllCopilots()
+	}
+
 	copilotRunnersMu.Lock()
 	runner := copilotRunners[a]
 	delete(copilotRunners, a)

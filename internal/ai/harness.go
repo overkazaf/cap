@@ -362,11 +362,12 @@ type HarnessRunner struct {
 	harnessDir string
 	reportsDir string
 
-	fileMu  sync.Mutex // lock order: always acquire fileMu before mu
-	mu      sync.Mutex
-	usage   *UsageStore
-	onUsage func(UsageRecord)
-	active  map[string]*activeHarnessRun
+	fileMu            sync.Mutex // lock order: always acquire fileMu before mu
+	mu                sync.Mutex
+	usage             *UsageStore
+	onUsage           func(UsageRecord)
+	workspaceResolver WorkspaceDirResolver
+	active            map[string]*activeHarnessRun
 }
 
 // NewHarnessRunner constructs a HarnessRunner storing runs in <capDir>/ai-harness
@@ -415,6 +416,43 @@ func (r *HarnessRunner) SetUsageStore(u *UsageStore) {
 	r.mu.Lock()
 	r.usage = u
 	r.mu.Unlock()
+}
+
+// SetWorkspaceDirResolver attaches an optional thread-safe resolver mapping a
+// caseID to its unified local workspace root directory. Passing nil restores
+// legacy <capDir>/reports writeup output.
+func (r *HarnessRunner) SetWorkspaceDirResolver(fn WorkspaceDirResolver) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.workspaceResolver = fn
+	r.mu.Unlock()
+}
+
+func (r *HarnessRunner) getWorkspaceDirResolver() WorkspaceDirResolver {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	fn := r.workspaceResolver
+	r.mu.Unlock()
+	return fn
+}
+
+func (r *HarnessRunner) allowedWriteupReportDirs(caseID string) []string {
+	var dirs []string
+	if legacy := strings.TrimSpace(r.reportsDir); legacy != "" {
+		dirs = append(dirs, legacy)
+	}
+	if resolver := r.getWorkspaceDirResolver(); resolver != nil {
+		if paths, err := resolveCasePaths(r.capDir, caseID, resolver); err == nil && paths.Unified && strings.TrimSpace(paths.ReportsDir) != "" {
+			if confinedDir, cerr := ensureConfinedWorkspaceSubdir(paths.WorkspaceRoot, "reports", false); cerr == nil {
+				dirs = append(dirs, confinedDir)
+			}
+		}
+	}
+	return dirs
 }
 
 // HarnessDir returns the directory where per-case harness JSON files are stored.
@@ -586,6 +624,10 @@ func (r *HarnessRunner) DeleteWriteup(caseID, writeupID string) (*HarnessRun, er
 		return nil, errors.New("writeup_id is required")
 	}
 
+	// Resolve allowed managed reports directories BEFORE acquiring any runner lock
+	// (never invoke WorkspaceDirResolver while holding fileMu or mu).
+	allowedReportDirs := r.allowedWriteupReportDirs(cleanCaseID)
+
 	// Lock order: always acquire fileMu before mu.
 	r.fileMu.Lock()
 	defer r.fileMu.Unlock()
@@ -697,7 +739,7 @@ func (r *HarnessRunner) DeleteWriteup(caseID, writeupID string) (*HarnessRun, er
 	}
 
 	if savedPath != "" && !stillReferenced {
-		r.removeManagedWriteupFile(savedPath)
+		r.removeManagedWriteupFile(savedPath, allowedReportDirs...)
 	}
 	return snap, nil
 }
@@ -2077,13 +2119,25 @@ func isMaxTokensLimitError(err error) bool {
 }
 
 func (r *HarnessRunner) saveWriteupToDisk(caseID, skillID, format, content string) (string, error) {
-	if strings.TrimSpace(r.reportsDir) == "" {
-		return "", errors.New("reports directory is not configured")
-	}
 	safeCase, err := safeCaseIDFilename(caseID)
 	if err != nil {
 		return "", err
 	}
+
+	targetDir := strings.TrimSpace(r.reportsDir)
+	if resolver := r.getWorkspaceDirResolver(); resolver != nil {
+		if paths, rerr := resolveCasePaths(r.capDir, caseID, resolver); rerr == nil && paths.Unified && strings.TrimSpace(paths.ReportsDir) != "" {
+			confinedDir, cerr := ensureConfinedWorkspaceSubdir(paths.WorkspaceRoot, "reports", true)
+			if cerr != nil {
+				return "", cerr
+			}
+			targetDir = confinedDir
+		}
+	}
+	if targetDir == "" {
+		return "", errors.New("reports directory is not configured")
+	}
+
 	safeSkill := sanitizeSlugToken(skillID, "writeup")
 	ext := ".md"
 	if format == WriteupFormatHTMLArxiv {
@@ -2093,7 +2147,7 @@ func (r *HarnessRunner) saveWriteupToDisk(caseID, skillID, format, content strin
 	suffix := randomHexBytes(3)
 	fileName := fmt.Sprintf("%s-%s-%s-%s%s", safeCase, safeSkill, stamp, suffix, ext)
 
-	cleanDir := filepath.Clean(r.reportsDir)
+	cleanDir := filepath.Clean(targetDir)
 	fullPath := filepath.Clean(filepath.Join(cleanDir, fileName))
 	prefix := cleanDir + string(os.PathSeparator)
 	if !strings.HasPrefix(fullPath, prefix) {
@@ -2104,6 +2158,11 @@ func (r *HarnessRunner) saveWriteupToDisk(caseID, skillID, format, content strin
 		return "", fmt.Errorf("create reports directory: %w", err)
 	}
 	_ = os.Chmod(cleanDir, 0o700)
+	if isLink, lerr := isPathSymlink(fullPath); lerr != nil {
+		return "", fmt.Errorf("lstat report file: %w", lerr)
+	} else if isLink {
+		return "", fmt.Errorf("report target %q must not be a symlink", fileName)
+	}
 
 	data := []byte(content)
 	if len(data) == 0 || data[len(data)-1] != '\n' {
@@ -3455,21 +3514,36 @@ func (r *HarnessRunner) writeHarnessRunSnapshot(path string, snap *HarnessRun) e
 }
 
 // removeManagedWriteupFile deletes savedPath ONLY if its resolved parent directory
-// and canonical path reside strictly inside r.reportsDir and it is a regular file.
-// Any path outside the managed reports directory (e.g. tampered run JSON or symlink
-// escape) is silently skipped; os.ErrNotExist is ignored.
-func (r *HarnessRunner) removeManagedWriteupFile(savedPath string) {
+// and canonical path reside strictly inside r.reportsDir or one of the caller-
+// supplied allowed managed reports directories (e.g. a case's unified workspace
+// <WorkspaceRoot>/reports) and it is a regular file. Any path outside those
+// directories (e.g. tampered run JSON or symlink escape) is silently skipped;
+// os.ErrNotExist is ignored.
+func (r *HarnessRunner) removeManagedWriteupFile(savedPath string, allowedDirs ...string) {
 	cleanSaved := strings.TrimSpace(savedPath)
-	if cleanSaved == "" || strings.TrimSpace(r.reportsDir) == "" {
+	if cleanSaved == "" {
 		return
 	}
 
-	absReportsDir, err := filepath.Abs(filepath.Clean(r.reportsDir))
-	if err != nil {
-		return
+	candidateDirs := make([]string, 0, len(allowedDirs)+1)
+	seenDirs := make(map[string]struct{}, len(allowedDirs)+1)
+	addCandidate := func(dir string) {
+		d := strings.TrimSpace(dir)
+		if d == "" {
+			return
+		}
+		clean := filepath.Clean(d)
+		if _, dup := seenDirs[clean]; dup {
+			return
+		}
+		seenDirs[clean] = struct{}{}
+		candidateDirs = append(candidateDirs, clean)
 	}
-	realReportsDir, err := filepath.EvalSymlinks(absReportsDir)
-	if err != nil {
+	addCandidate(r.reportsDir)
+	for _, d := range allowedDirs {
+		addCandidate(d)
+	}
+	if len(candidateDirs) == 0 {
 		return
 	}
 
@@ -3487,9 +3561,25 @@ func (r *HarnessRunner) removeManagedWriteupFile(savedPath string) {
 	}
 	resolvedTarget := filepath.Clean(filepath.Join(realParent, base))
 
-	rel, err := filepath.Rel(realReportsDir, resolvedTarget)
-	if err != nil || rel == "" || rel == "." || rel == ".." ||
-		strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+	confined := false
+	for _, dir := range candidateDirs {
+		absDir, aerr := filepath.Abs(dir)
+		if aerr != nil {
+			continue
+		}
+		realDir, rerr := filepath.EvalSymlinks(absDir)
+		if rerr != nil {
+			continue
+		}
+		rel, relErr := filepath.Rel(realDir, resolvedTarget)
+		if relErr != nil || rel == "" || rel == "." || rel == ".." ||
+			strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		confined = true
+		break
+	}
+	if !confined {
 		return
 	}
 

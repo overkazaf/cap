@@ -37,24 +37,28 @@ const (
 )
 
 // Case represents a complete reverse-engineering investigation case, including
-// target metadata, the 6-step guided APK workflow, key artifacts, and notes.
+// target metadata, unified local workspace scoping, the 6-step guided APK
+// workflow, key artifacts, and notes.
 type Case struct {
-	ID           string      `json:"id"`
-	Name         string      `json:"name"`
-	Description  string      `json:"description,omitempty"`
-	TargetAPK    string      `json:"target_apk,omitempty"`
-	PackageName  string      `json:"package_name,omitempty"`
-	TargetSO     string      `json:"target_so,omitempty"`
-	TargetDomain string      `json:"target_domain,omitempty"`
-	APKSHA256    string      `json:"apk_sha256,omitempty"`
-	APKSizeBytes int64       `json:"apk_size_bytes,omitempty"`
-	NativeLibs   []string    `json:"native_libs,omitempty"`
-	Status       string      `json:"status"`
-	Steps        []CaseStep  `json:"steps"`
-	Artifacts    []Artifact  `json:"artifacts"`
-	Notes        []NoteEntry `json:"notes"`
-	CreatedAt    string      `json:"created_at"`
-	UpdatedAt    string      `json:"updated_at"`
+	ID              string      `json:"id"`
+	Name            string      `json:"name"`
+	Description     string      `json:"description,omitempty"`
+	TargetAPK       string      `json:"target_apk,omitempty"`
+	PackageName     string      `json:"package_name,omitempty"`
+	TargetSO        string      `json:"target_so,omitempty"`
+	TargetDomain    string      `json:"target_domain,omitempty"`
+	APKSHA256       string      `json:"apk_sha256,omitempty"`
+	APKSizeBytes    int64       `json:"apk_size_bytes,omitempty"`
+	NativeLibs      []string    `json:"native_libs,omitempty"`
+	WorkspaceDir    string      `json:"workspace_dir,omitempty"`
+	ScopedDomains   []string    `json:"scoped_domains,omitempty"`
+	GatewayRouteIDs []string    `json:"gateway_route_ids,omitempty"`
+	Status          string      `json:"status"`
+	Steps           []CaseStep  `json:"steps"`
+	Artifacts       []Artifact  `json:"artifacts"`
+	Notes           []NoteEntry `json:"notes"`
+	CreatedAt       string      `json:"created_at"`
+	UpdatedAt       string      `json:"updated_at"`
 }
 
 // CaseStep represents one step in the guided APK reverse-engineering checklist.
@@ -105,6 +109,7 @@ type CaseSummary struct {
 	PackageName   string `json:"package_name,omitempty"`
 	TargetAPK     string `json:"target_apk,omitempty"`
 	TargetDomain  string `json:"target_domain,omitempty"`
+	WorkspaceDir  string `json:"workspace_dir,omitempty"`
 	Status        string `json:"status"`
 	StepsDone     int    `json:"steps_done"`
 	StepsTotal    int    `json:"steps_total"`
@@ -117,17 +122,19 @@ type CaseSummary struct {
 
 // UpsertCaseRequest creates a new case (when ID is empty) or updates an existing case.
 type UpsertCaseRequest struct {
-	ID           string   `json:"id,omitempty"`
-	Name         string   `json:"name"`
-	Description  string   `json:"description,omitempty"`
-	TargetAPK    string   `json:"target_apk,omitempty"`
-	PackageName  string   `json:"package_name,omitempty"`
-	TargetSO     string   `json:"target_so,omitempty"`
-	TargetDomain string   `json:"target_domain,omitempty"`
-	APKSHA256    string   `json:"apk_sha256,omitempty"`
-	APKSizeBytes int64    `json:"apk_size_bytes,omitempty"`
-	NativeLibs   []string `json:"native_libs,omitempty"`
-	Status       string   `json:"status,omitempty"`
+	ID            string   `json:"id,omitempty"`
+	Name          string   `json:"name"`
+	Description   string   `json:"description,omitempty"`
+	TargetAPK     string   `json:"target_apk,omitempty"`
+	PackageName   string   `json:"package_name,omitempty"`
+	TargetSO      string   `json:"target_so,omitempty"`
+	TargetDomain  string   `json:"target_domain,omitempty"`
+	APKSHA256     string   `json:"apk_sha256,omitempty"`
+	APKSizeBytes  int64    `json:"apk_size_bytes,omitempty"`
+	NativeLibs    []string `json:"native_libs,omitempty"`
+	WorkspaceDir  string   `json:"workspace_dir,omitempty"`
+	ScopedDomains []string `json:"scoped_domains,omitempty"`
+	Status        string   `json:"status,omitempty"`
 }
 
 // UpsertNoteRequest creates or updates a NoteEntry inside a case.

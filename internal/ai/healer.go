@@ -103,6 +103,23 @@ func (m *Manager) Swarm() *SwarmRunner {
 	return m.swarm
 }
 
+// SetWorkspaceDirResolver attaches an optional pluggable resolver mapping a
+// caseID to its unified local workspace root directory, forwarding cleanly to
+// both SwarmRunner (archive vault & 4D artifact checks) and HarnessRunner
+// (writeup output & confined deletion). Passing nil restores legacy <capDir>
+// routing.
+func (m *Manager) SetWorkspaceDirResolver(fn WorkspaceDirResolver) {
+	if m == nil {
+		return
+	}
+	if m.swarm != nil {
+		m.swarm.SetWorkspaceDirResolver(fn)
+	}
+	if m.harness != nil {
+		m.harness.SetWorkspaceDirResolver(fn)
+	}
+}
+
 // GetSwarmSession loads the persisted or live active swarm session for caseID.
 func (m *Manager) GetSwarmSession(caseID string) (*SwarmSession, error) {
 	if m == nil || m.swarm == nil {

@@ -260,7 +260,7 @@ export function openAISwarmDrawer({ caseId = '' } = {}) {
  * @param {string} [opts.module]
  * @param {string} [opts.selectedFlowId]
  */
-export function openAICopilot({ caseId = '', module = '', selectedFlowId = undefined } = {}) {
+export function openAICopilot({ caseId = undefined, module = '', selectedFlowId = undefined } = {}) {
   if (module) {
     setCopilotContextModule(module)
   }

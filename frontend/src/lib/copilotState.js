@@ -189,11 +189,10 @@ function appApi() {
   return window?.go?.wailsgui?.App || null
 }
 
-function resolveCaseId(explicitCaseId = '') {
-  const clean = String(explicitCaseId || '').trim()
-  if (clean) return clean
-  const sessionCase = String(get(copilotSession)?.case_id || '').trim()
-  if (sessionCase) return sessionCase
+function resolveCaseId(explicitCaseId) {
+  if (explicitCaseId !== undefined && explicitCaseId !== null) {
+    return String(explicitCaseId).trim()
+  }
   return String(get(activeRECase)?.id || '').trim()
 }
 
@@ -503,9 +502,14 @@ export async function executeCopilotUIAction(rawAction, callbacks = {}) {
       case 'steer_swarm': {
         const role = String(params.role || '').trim()
         const message = String(params.message || '').trim()
-        const caseId = resolveCaseId(callbacks.caseId || params.case_id)
-        if (message && typeof appApi()?.SteerAISwarm === 'function') {
-          await steerAISwarm(caseId, role, message)
+        if (!message) {
+          throw new Error(translate('aiSwarm.steering.emptyHint'))
+        }
+        const explicitActionCase = String(params.case_id || '').trim()
+        const caseId = explicitActionCase ? explicitActionCase : resolveCaseId(callbacks.caseId)
+        const ok = await steerAISwarm(caseId, role, message)
+        if (ok === false) {
+          throw new Error(translate('aiSwarm.toast.steeringUnavailable'))
         }
         if (typeof callbacks.onSwitchToSwarm === 'function') {
           await callbacks.onSwitchToSwarm({
@@ -525,7 +529,8 @@ export async function executeCopilotUIAction(rawAction, callbacks = {}) {
       case 'resume_swarm': {
         const targetRoles = normalizeStringArray(params.target_roles)
         const followUp = String(params.follow_up || '').trim()
-        const caseId = resolveCaseId(callbacks.caseId || params.case_id)
+        const explicitActionCase = String(params.case_id || '').trim()
+        const caseId = explicitActionCase ? explicitActionCase : resolveCaseId(callbacks.caseId)
         const resumePayload = {
           target_roles: targetRoles,
           follow_up: followUp,
@@ -571,7 +576,8 @@ export async function executeCopilotUIAction(rawAction, callbacks = {}) {
 
       case 'run_archive_4d': {
         const runLLMCritic = params.run_llm_critic === undefined ? true : Boolean(params.run_llm_critic)
-        const caseId = resolveCaseId(callbacks.caseId || params.case_id)
+        const explicitActionCase = String(params.case_id || '').trim()
+        const caseId = explicitActionCase ? explicitActionCase : resolveCaseId(callbacks.caseId)
         openSwarmExpandedPane({ type: 'audit' })
         if (typeof callbacks.onSwitchToSwarm === 'function') {
           await callbacks.onSwitchToSwarm({
@@ -641,7 +647,7 @@ export async function autoApplySafeMessageActions(msg, callbacks = {}) {
 /**
  * Loads the persisted Copilot conversation for a case (generation-guarded).
  */
-export async function loadAICopilotSession(caseId = '') {
+export async function loadAICopilotSession(caseId) {
   const gen = ++loadSessionGen
   const targetId = resolveCaseId(caseId)
   const api = appApi()
@@ -769,7 +775,7 @@ export async function sendAICopilotMessage(req = {}, callbacks = {}) {
 /**
  * Cancels an in-flight Copilot turn for the active case.
  */
-export async function cancelAICopilot(caseId = '') {
+export async function cancelAICopilot(caseId) {
   const api = appApi()
   if (!api?.CancelAICopilot) {
     copilotRunning.set(false)
@@ -795,7 +801,7 @@ export async function cancelAICopilot(caseId = '') {
 /**
  * Clears persisted Copilot conversation history for the active case.
  */
-export async function clearAICopilotSession(caseId = '') {
+export async function clearAICopilotSession(caseId) {
   const api = appApi()
   if (!api?.ClearAICopilotSession) {
     throw new Error(translate('copilot.toast.backendUnavailable'))

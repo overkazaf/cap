@@ -16,9 +16,6 @@ import (
 )
 
 const (
-	// EventAICopilot is emitted during live Copilot reasoning, tool calls, and completion.
-	EventAICopilot = "ai:copilot"
-
 	// ScopeCopilot and UsageKindCopilot tag Copilot LLM telemetry in UsageStore.
 	ScopeCopilot     = "copilot"
 	UsageKindCopilot = "copilot"

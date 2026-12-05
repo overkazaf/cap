@@ -1017,18 +1017,12 @@
     const cid = String(payload?.case_id || currentCaseId || '').trim()
     aiDrawerMode.set('swarm')
     await tick()
-    try {
-      await startAISwarm({
-        case_id: cid,
-        resume: true,
-        target_roles: Array.isArray(payload?.target_roles) ? payload.target_roles : [],
-        follow_up: String(payload?.follow_up || '').trim(),
-      })
-    } catch (err) {
-      if (!destroyed) {
-        toast.error(translate('copilot.toast.actionFailed', { error: err?.message || err }))
-      }
-    }
+    await startAISwarm({
+      case_id: cid,
+      resume: true,
+      target_roles: Array.isArray(payload?.target_roles) ? payload.target_roles : [],
+      follow_up: String(payload?.follow_up || '').trim(),
+    })
   }
 
   onMount(() => {
@@ -1046,7 +1040,7 @@
         if (destroyed) return
         if (!($aiAgentDrawerOpen && $aiDrawerMode === 'copilot')) {
           applyCopilotEvent(ev, {
-            caseId: currentCaseId,
+            caseId: String($activeRECase?.id || '').trim(),
             onSwitchToSwarm: () => aiDrawerMode.set('swarm'),
             onResumeSwarm: handleCopilotResumeSwarm,
           })
@@ -1265,7 +1259,7 @@
       {#if $aiDrawerMode === 'copilot'}
         <div class="copilot-drawer-host">
           <AICopilotPanel
-            caseId={currentCaseId}
+            caseId={String($activeRECase?.id || '').trim()}
             activeModule={$copilotContextModule}
             compact={!$aiDrawerFullscreen}
             onSwitchToSwarm={() => aiDrawerMode.set('swarm')}

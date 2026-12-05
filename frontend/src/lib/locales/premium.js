@@ -3,38 +3,26 @@ import { registerMessages } from '../i18n.js'
 registerMessages('premium', {
   en: {
     badge: {
-      proComingSoon: 'PRO · Coming Soon',
-      architecturePreview: 'Architecture Preview',
-      planned: 'Planned',
-      noBilling: 'Preview Placeholder · No Billing Active',
+      proComingSoon: 'CAP Pro · Coming Soon',
+      architecturePreview: 'Early Access',
+      planned: 'CAP Pro',
+      noBilling: 'Coming Soon · Early Access',
     },
     actions: {
       unlockCta: 'Unlock CAP Pro (Coming Soon)',
-      unlockTooltip: 'CAP Pro licensing is not yet open. Join Discord to help shape early access.',
-      discordCta: 'Join Discord Community for Early Access',
+      unlockTooltip: 'CAP Pro subscriptions are opening soon. Join our Discord community for early access.',
+      discordCta: 'Join Discord for Early Access',
       copyDiscord: 'Copy Discord Link',
       copiedDiscord: 'Discord community invite copied',
       copyFailed: 'Failed to copy invite link',
     },
     sections: {
-      capabilitiesTitle: 'Planned Core Capabilities',
-      capabilitiesSubtitle: 'Architectural preview — no backend execution or license billing is active yet.',
-      pipelineTitle: 'Planned CAP Integration Pipeline',
-      roadmapTitle: 'Release Milestones',
-      communityTitle: 'Shape CAP Pro with the Community',
+      capabilitiesTitle: 'Core Capabilities',
+      capabilitiesSubtitle: 'Built for high-complexity reverse engineering and team-scale workflows.',
+      pipelineTitle: 'Workflow Integration',
+      communityTitle: 'Get Early Access to CAP Pro',
       communityDesc:
-        'All core capture, reverse engineering, local emulation, and gateway publishing workflows stay open in CAP. Join our official Discord to vote on Pro capabilities and join closed beta testing.',
-    },
-    roadmap: {
-      p1Tag: 'Phase 01 · Active',
-      p1Title: 'Community RFC & Architecture',
-      p1Desc: 'Collecting real-world obfuscation samples and team deployment topologies in Discord.',
-      p2Tag: 'Phase 02 · Next',
-      p2Title: 'Discord Closed Beta',
-      p2Desc: 'Invite-only early access builds for community contributors and verified researchers.',
-      p3Tag: 'Phase 03 · Planned',
-      p3Title: 'CAP Pro General Release',
-      p3Desc: 'Commercial workstation & team edition with predictable self-hosted licensing.',
+        'All core capture, reverse engineering, local emulation, and gateway publishing workflows remain free in CAP. Join our official Discord community for CAP Pro early access and launch updates.',
     },
     modules: {
       'pro-deobf': {
@@ -48,7 +36,7 @@ registerMessages('premium', {
           m2Label: 'Output',
           m2Value: 'Clean IR, Pseudocode & Local Signer',
           m3Label: 'Status',
-          m3Value: 'Architectural Preview',
+          m3Value: 'Coming Soon',
         },
         capabilities: {
           c1Tag: 'Native & LLVM',
@@ -90,7 +78,7 @@ registerMessages('premium', {
           m2Label: 'Runtime',
           m2Value: 'Unidbg · Frida · Node Signer Farm',
           m3Label: 'Status',
-          m3Value: 'Architectural Preview',
+          m3Value: 'Coming Soon',
         },
         capabilities: {
           c1Tag: 'Zero-Knowledge Sync',
@@ -126,38 +114,26 @@ registerMessages('premium', {
 
   'zh-CN': {
     badge: {
-      proComingSoon: 'PRO · 规划占位',
-      architecturePreview: '架构预览',
-      planned: '规划中',
-      noBilling: '架构占位展示 · 暂未开启计费',
+      proComingSoon: 'CAP Pro · 即将推出',
+      architecturePreview: '抢先体验',
+      planned: 'Pro 专属',
+      noBilling: '即将推出 · 开放抢先体验',
     },
     actions: {
-      unlockCta: '解锁 CAP Pro（即将上线）',
-      unlockTooltip: 'CAP Pro 商业授权暂未开放，欢迎加入 Discord 社区参与内测规划。',
-      discordCta: '加入 Discord 社区参与内测讨论',
+      unlockCta: '解锁 CAP Pro（即将推出）',
+      unlockTooltip: 'CAP Pro 即将开放订阅，欢迎加入 Discord 社区获取抢先体验资格。',
+      discordCta: '加入 Discord 获取抢先体验',
       copyDiscord: '复制社区链接',
       copiedDiscord: '已复制 Discord 社区邀请链接',
       copyFailed: '复制邀请链接失败',
     },
     sections: {
-      capabilitiesTitle: '规划核心能力预览',
-      capabilitiesSubtitle: '当前仅为前瞻架构预览，未启用后端执行模块与任何付费订阅。',
-      pipelineTitle: '规划集成链路（与 CAP 本地工作台无缝衔接）',
-      roadmapTitle: '上线里程碑',
-      communityTitle: '与社区共同定义 CAP Pro',
+      capabilitiesTitle: '核心能力',
+      capabilitiesSubtitle: '面向复杂协议逆向与团队级协同场景打造。',
+      pipelineTitle: '工作台深度集成',
+      communityTitle: '抢先体验 CAP Pro',
       communityDesc:
-        'CAP 核心抓包、逆向分析、本地模拟与网关发布能力将持续开放。欢迎加入官方 Discord 社区，为你最急需的 Pro 模块投票并申请闭门内测资格。',
-    },
-    roadmap: {
-      p1Tag: '阶段 01 · 进行中',
-      p1Title: '社区需求 RFC 与架构设计',
-      p1Desc: '在 Discord 收集真实混淆样本形态与团队集群部署诉求。',
-      p2Tag: '阶段 02 · 下一阶段',
-      p2Title: 'Discord 闭门内测',
-      p2Desc: '面向社区贡献者与认证安全研究员开放早期内测构建。',
-      p3Tag: '阶段 03 · 规划中',
-      p3Title: 'CAP Pro 正式发布',
-      p3Desc: '提供可控自托管授权的个人专业版与企业团队集群版。',
+        'CAP 核心抓包、逆向分析、本地模拟与网关发布能力将持续免费开放。欢迎加入官方 Discord 社区，第一时间获取 CAP Pro 抢先体验资格与发布动态。',
     },
     modules: {
       'pro-deobf': {
@@ -171,7 +147,7 @@ registerMessages('premium', {
           m2Label: '输出产物',
           m2Value: '洁净 IR、可读伪代码与本地签名器',
           m3Label: '当前状态',
-          m3Value: '规划占位 · 架构预览',
+          m3Value: '即将推出',
         },
         capabilities: {
           c1Tag: 'Native 与 LLVM',
@@ -213,7 +189,7 @@ registerMessages('premium', {
           m2Label: '集群运行时',
           m2Value: 'Unidbg · Frida · Node 弹性签名池',
           m3Label: '当前状态',
-          m3Value: '规划占位 · 架构预览',
+          m3Value: '即将推出',
         },
         capabilities: {
           c1Tag: '零知识同步',

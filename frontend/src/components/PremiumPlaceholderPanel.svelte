@@ -46,12 +46,6 @@
     },
   }
 
-  const ROADMAP_PHASES = [
-    { id: 'p1', icon: 'sparkles', variant: 'accent' },
-    { id: 'p2', icon: 'shield-check', variant: 'purple' },
-    { id: 'p3', icon: 'check-circle', variant: 'neutral' },
-  ]
-
   function openExternalUrl(url) {
     if (!url) return
     try {
@@ -79,7 +73,7 @@
 
 <div class="pro-shell">
   <div class="pro-container">
-    <!-- Hero Architecture Preview Card -->
+    <!-- Hero Product Overview Card -->
     <section class="pro-hero cap-card" class:is-cluster={activeId === 'pro-cluster'}>
       <div class="hero-top">
         <div class="hero-icon-box">
@@ -90,7 +84,7 @@
             {$t('premium.badge.proComingSoon')}
           </Badge>
           <Badge variant="neutral" size="sm">
-            <Icon name="eye" size={11} />
+            <Icon name="sparkles" size={11} />
             <span>{$t('premium.badge.architecturePreview')}</span>
           </Badge>
         </div>
@@ -102,7 +96,7 @@
         <p class="hero-subtitle">{$t(`premium.modules.${activeId}.subtitle`)}</p>
       </div>
 
-      <!-- Compact Architectural Spec Strip -->
+      <!-- Compact Spec Strip -->
       <div class="hero-metrics">
         <div class="metric-item">
           <span class="metric-label">{$t(`premium.modules.${activeId}.metrics.m1Label`)}</span>
@@ -154,7 +148,7 @@
       </div>
     </section>
 
-    <!-- Architectural Pipeline Preview -->
+    <!-- Workflow Integration Pipeline -->
     <section class="pro-section cap-card">
       <div class="section-head">
         <div class="section-title-wrap">
@@ -188,7 +182,7 @@
       </div>
     </section>
 
-    <!-- 4 Architectural Capability Cards -->
+    <!-- 4 Core Capability Cards -->
     <section class="capabilities-wrap">
       <div class="capabilities-head">
         <h2 class="section-title">{$t('premium.sections.capabilitiesTitle')}</h2>
@@ -222,60 +216,33 @@
       </div>
     </section>
 
-    <!-- Release Roadmap & Community Callout -->
-    <section class="bottom-grid">
-      <div class="roadmap-card cap-card">
-        <div class="section-head">
-          <div class="section-title-wrap">
-            <Icon name="clock" size={14} />
-            <h2 class="section-title">{$t('premium.sections.roadmapTitle')}</h2>
-          </div>
-        </div>
-        <div class="roadmap-list">
-          {#each ROADMAP_PHASES as phase}
-            <div class="roadmap-row">
-              <div class="roadmap-icon">
-                <Icon name={phase.icon} size={13} />
-              </div>
-              <div class="roadmap-copy">
-                <div class="roadmap-top">
-                  <Badge variant={phase.variant} size="xs">
-                    {$t(`premium.roadmap.${phase.id}Tag`)}
-                  </Badge>
-                  <span class="roadmap-title">{$t(`premium.roadmap.${phase.id}Title`)}</span>
-                </div>
-                <p class="roadmap-desc">{$t(`premium.roadmap.${phase.id}Desc`)}</p>
-              </div>
-            </div>
-          {/each}
-        </div>
-      </div>
-
-      <div class="community-card">
+    <!-- Community Callout -->
+    <section class="community-card">
+      <div class="community-copy">
         <div class="community-badge-row">
           <Badge variant="accent" size="xs">{$t('premium.badge.noBilling')}</Badge>
           <span class="community-url mono">{DISCORD_URL}</span>
         </div>
         <h2 class="community-title">{$t('premium.sections.communityTitle')}</h2>
         <p class="community-desc">{$t('premium.sections.communityDesc')}</p>
-        <div class="community-actions">
-          <Button
-            variant="primary"
-            size="sm"
-            icon="external-link"
-            on:click={handleJoinDiscord}
-          >
-            {$t('premium.actions.discordCta')}
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon="copy"
-            on:click={handleCopyDiscord}
-          >
-            {$t('premium.actions.copyDiscord')}
-          </Button>
-        </div>
+      </div>
+      <div class="community-actions">
+        <Button
+          variant="primary"
+          size="sm"
+          icon="external-link"
+          on:click={handleJoinDiscord}
+        >
+          {$t('premium.actions.discordCta')}
+        </Button>
+        <Button
+          variant="secondary"
+          size="sm"
+          icon="copy"
+          on:click={handleCopyDiscord}
+        >
+          {$t('premium.actions.copyDiscord')}
+        </Button>
       </div>
     </section>
   </div>
@@ -615,81 +582,25 @@
     line-height: var(--leading-relaxed);
   }
 
-  /* Bottom Grid: Roadmap & Discord Community */
-  .bottom-grid {
-    display: grid;
-    grid-template-columns: 1.35fr 1fr;
-    gap: var(--space-4);
-  }
-
-  .roadmap-card {
-    padding: var(--space-4);
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
-  }
-
-  .roadmap-list {
-    display: flex;
-    flex-direction: column;
-    gap: var(--space-3);
-  }
-
-  .roadmap-row {
-    display: flex;
-    align-items: flex-start;
-    gap: var(--space-3);
-  }
-
-  .roadmap-icon {
-    width: 26px;
-    height: 26px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-default);
-    color: var(--text-secondary);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    margin-top: 2px;
-  }
-
-  .roadmap-copy {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 0;
-  }
-
-  .roadmap-top {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: var(--space-2);
-  }
-
-  .roadmap-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .roadmap-desc {
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-    line-height: var(--leading-normal);
-  }
-
+  /* Community Callout */
   .community-card {
     padding: var(--space-5);
     border-radius: var(--radius-lg);
     background: color-mix(in srgb, var(--accent) 8%, var(--bg-surface));
     border: 1px solid var(--accent-border);
     display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-4);
+  }
+
+  .community-copy {
+    flex: 1;
+    min-width: 260px;
+    display: flex;
     flex-direction: column;
-    justify-content: center;
-    gap: var(--space-3);
+    gap: var(--space-2);
   }
 
   .community-badge-row {
@@ -714,6 +625,7 @@
     font-size: var(--text-sm);
     color: var(--text-secondary);
     line-height: var(--leading-relaxed);
+    max-width: 720px;
   }
 
   .community-actions {
@@ -721,7 +633,7 @@
     align-items: center;
     flex-wrap: wrap;
     gap: var(--space-2);
-    margin-top: 2px;
+    flex-shrink: 0;
   }
 
   @media (max-width: 860px) {
@@ -734,8 +646,7 @@
     }
 
     .hero-metrics,
-    .capability-grid,
-    .bottom-grid {
+    .capability-grid {
       grid-template-columns: 1fr;
     }
 

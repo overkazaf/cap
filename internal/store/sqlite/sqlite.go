@@ -186,7 +186,7 @@ func (s *SQLiteStore) ListFlows(filter types.FlowFilter) ([]*types.Flow, error) 
 		args = append(args, filter.Method)
 	}
 	if filter.Path != "" {
-		where = append(where, "path LIKE ?")
+		where = append(where, "path LIKE ? ESCAPE '\\'")
 		args = append(args, likePattern(filter.Path))
 	}
 	if filter.StatusFrom > 0 {
@@ -201,10 +201,16 @@ func (s *SQLiteStore) ListFlows(filter types.FlowFilter) ([]*types.Flow, error) 
 		where = append(where, "tags LIKE ?")
 		args = append(args, `%"`+filter.Tag+`"%`)
 	}
-	if filter.Search != "" {
-		where = append(where, "(url LIKE ? OR CAST(req_body AS TEXT) LIKE ?)")
-		p := likePattern(filter.Search)
-		args = append(args, p, p)
+	if tokens := strings.Fields(filter.Search); len(tokens) > 0 {
+		for _, tok := range tokens {
+			tok = strings.TrimPrefix(tok, "#")
+			if tok == "" {
+				continue
+			}
+			where = append(where, "(id LIKE ? ESCAPE '\\' OR method LIKE ? ESCAPE '\\' OR host LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR CAST(status AS TEXT) LIKE ? ESCAPE '\\' OR CAST(req_body AS TEXT) LIKE ? ESCAPE '\\')")
+			p := likePattern(tok)
+			args = append(args, p, p, p, p, p, p, p)
+		}
 	}
 
 	var q strings.Builder

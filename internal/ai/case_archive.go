@@ -206,8 +206,8 @@ func findLaneByRole(sess *SwarmSession, role string) (*SwarmAgentLane, bool) {
 	return nil, false
 }
 
-func copyConfinedTreeIntoArchive(
-	srcDir string,
+func copyConfinedFilesIntoArchive(
+	files []confinedWalkFile,
 	archiveDir string,
 	destRelSubdir string,
 	category string,
@@ -218,8 +218,7 @@ func copyConfinedTreeIntoArchive(
 	if _, err := resetConfinedArchiveSubdir(archiveDir, destRelSubdir); err != nil {
 		return nil, err
 	}
-	files, err := walkConfinedRegularFiles(srcDir)
-	if err != nil || len(files) == 0 {
+	if len(files) == 0 {
 		return nil, nil
 	}
 
@@ -249,11 +248,37 @@ func copyConfinedTreeIntoArchive(
 	return archived, nil
 }
 
+func isConfinedWriteupSourcePath(cleanSaved, absCap, realCap string, paths ResolvedCasePaths) bool {
+	if link, lerr := isPathSymlink(cleanSaved); lerr != nil || link {
+		return false
+	}
+	realSaved, rerr := filepath.EvalSymlinks(cleanSaved)
+	if rerr != nil {
+		return false
+	}
+	if absCap != "" && ensureStrictSubpathAI(absCap, cleanSaved) == nil {
+		if realCap == "" || ensureStrictSubpathAI(realCap, realSaved) == nil {
+			return true
+		}
+	}
+	if paths.Unified && strings.TrimSpace(paths.ReportsDir) != "" {
+		if reportsDir, err := ensureConfinedWorkspaceSubdir(paths.WorkspaceRoot, "reports", false); err == nil {
+			if ensureStrictSubpathAI(reportsDir, cleanSaved) == nil {
+				if realReports, rerr := filepath.EvalSymlinks(reportsDir); rerr == nil && ensureStrictSubpathAI(realReports, realSaved) == nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func copyWriteupsIntoArchive(
 	capDir string,
 	caseID string,
 	safeCaseID string,
 	archiveDir string,
+	paths ResolvedCasePaths,
 	artifactCheckPassed map[string]bool,
 	archivedAt string,
 ) ([]ArchivedArtifact, error) {
@@ -263,92 +288,81 @@ func copyWriteupsIntoArchive(
 
 	var archived []ArchivedArtifact
 	seenNames := make(map[string]bool)
-	absCap, err := filepath.Abs(filepath.Clean(capDir))
-	if err != nil {
-		return nil, err
+	var absCap, realCap string
+	if strings.TrimSpace(capDir) != "" {
+		if a, err := filepath.Abs(filepath.Clean(capDir)); err == nil {
+			absCap = a
+			realCap, _ = filepath.EvalSymlinks(absCap)
+		}
 	}
-	realCap, _ := filepath.EvalSymlinks(absCap)
 
-	// 1. Copy matching files from <capDir>/ai-writeups/ and <capDir>/reports/.
-	for _, sub := range []string{"ai-writeups", "reports"} {
-		dirPath := filepath.Join(absCap, sub)
-		files, werr := walkConfinedRegularFiles(dirPath)
-		if werr != nil {
+	// 1. Copy writeups from unified <WorkspaceRoot>/reports/ and legacy <capDir>/ai-writeups/ & <capDir>/reports/.
+	for _, f := range collectCaseWriteupFiles(capDir, caseID, safeCaseID, paths) {
+		base := filepath.Base(f.RelPath)
+		if seenNames[base] || f.Size > maxArchiveCopyBytes {
 			continue
 		}
-		for _, f := range files {
-			base := filepath.Base(f.RelPath)
-			if !matchesCaseWriteupFilename(base, caseID, safeCaseID) {
-				continue
-			}
-			if seenNames[base] || f.Size > maxArchiveCopyBytes {
-				continue
-			}
-			raw, _, _, oversized, rerr := readFileBoundedAndHash(f.FullPath, maxArchiveCopyBytes)
-			if rerr != nil || oversized {
-				continue
-			}
-			verified := true
-			if passed, ok := artifactCheckPassed["writeups/"+base]; ok {
-				verified = passed
-			}
-			art, werr := writeArchiveBytes(archiveDir, "reports/writeups/"+base, "report", raw, verified, f.FullPath, archivedAt)
-			if werr != nil {
-				return archived, werr
-			}
-			seenNames[base] = true
-			archived = append(archived, art)
+		raw, _, _, oversized, rerr := readFileBoundedAndHash(f.FullPath, maxArchiveCopyBytes)
+		if rerr != nil || oversized {
+			continue
 		}
+		verified := true
+		if passed, ok := artifactCheckPassed["writeups/"+base]; ok {
+			verified = passed
+		}
+		art, werr := writeArchiveBytes(archiveDir, "reports/writeups/"+base, "report", raw, verified, f.FullPath, archivedAt)
+		if werr != nil {
+			return archived, werr
+		}
+		seenNames[base] = true
+		archived = append(archived, art)
 	}
 
 	// 2. Also inspect persisted HarnessRun writeups under <capDir>/ai-harness/<safeCaseID>.json.
-	harnessPath := filepath.Clean(filepath.Join(absCap, "ai-harness", safeCaseID+".json"))
-	if ensureStrictSubpathAI(absCap, harnessPath) == nil {
-		if isLink, lerr := isPathSymlink(harnessPath); lerr == nil && !isLink {
-			if rawHarness, rerr := os.ReadFile(harnessPath); rerr == nil && len(rawHarness) > 0 {
-				var run HarnessRun
-				if json.Unmarshal(rawHarness, &run) == nil && len(run.Writeups) > 0 {
-					for idx, wup := range run.Writeups {
-						var data []byte
-						var srcPath string
-						var fileName string
+	if absCap != "" {
+		harnessPath := filepath.Clean(filepath.Join(absCap, "ai-harness", safeCaseID+".json"))
+		if ensureStrictSubpathAI(absCap, harnessPath) == nil {
+			if isLink, lerr := isPathSymlink(harnessPath); lerr == nil && !isLink {
+				if rawHarness, rerr := os.ReadFile(harnessPath); rerr == nil && len(rawHarness) > 0 {
+					var run HarnessRun
+					if json.Unmarshal(rawHarness, &run) == nil && len(run.Writeups) > 0 {
+						for idx, wup := range run.Writeups {
+							var data []byte
+							var srcPath string
+							var fileName string
 
-						if saved := strings.TrimSpace(wup.SavedPath); saved != "" {
-							cleanSaved, aerr := filepath.Abs(filepath.Clean(saved))
-							if aerr == nil && ensureStrictSubpathAI(absCap, cleanSaved) == nil {
-								if link, lerr := isPathSymlink(cleanSaved); lerr == nil && !link {
-									realSaved, rerr := filepath.EvalSymlinks(cleanSaved)
-									if rerr == nil && (realCap == "" || ensureStrictSubpathAI(realCap, realSaved) == nil) {
-										if b, _, _, oversized, readErr := readFileBoundedAndHash(cleanSaved, maxArchiveCopyBytes); readErr == nil && !oversized {
-											data = b
-											srcPath = cleanSaved
-											fileName = filepath.Base(cleanSaved)
-										}
+							if saved := strings.TrimSpace(wup.SavedPath); saved != "" {
+								cleanSaved, aerr := filepath.Abs(filepath.Clean(saved))
+								if aerr == nil && isConfinedWriteupSourcePath(cleanSaved, absCap, realCap, paths) {
+									if b, _, _, oversized, readErr := readFileBoundedAndHash(cleanSaved, maxArchiveCopyBytes); readErr == nil && !oversized {
+										data = b
+										srcPath = cleanSaved
+										fileName = filepath.Base(cleanSaved)
 									}
 								}
 							}
-						}
-						if len(data) == 0 && strings.TrimSpace(wup.Content) != "" && int64(len(wup.Content)) <= maxArchiveCopyBytes {
-							data = []byte(wup.Content)
-							if data[len(data)-1] != '\n' {
-								data = append(data, '\n')
+							if len(data) == 0 && strings.TrimSpace(wup.Content) != "" && int64(len(wup.Content)) <= maxArchiveCopyBytes {
+								data = []byte(wup.Content)
+								if data[len(data)-1] != '\n' {
+									data = append(data, '\n')
+								}
+								ext := ".md"
+								if wup.Format == WriteupFormatHTMLArxiv {
+									ext = ".html"
+								}
+								slug := sanitizeSlugToken(wup.ID, fmt.Sprintf("writeup-%d", idx+1))
+								fileName = fmt.Sprintf("%s-%s%s", safeCaseID, slug, ext)
 							}
-							ext := ".md"
-							if wup.Format == WriteupFormatHTMLArxiv {
-								ext = ".html"
+							if len(data) == 0 || fileName == "" || seenNames[fileName] {
+								continue
 							}
-							slug := sanitizeSlugToken(wup.ID, fmt.Sprintf("writeup-%d", idx+1))
-							fileName = fmt.Sprintf("%s-%s%s", safeCaseID, slug, ext)
+							art, werr := writeArchiveBytes(archiveDir, "reports/writeups/"+fileName, "report", data, true, srcPath, archivedAt)
+							if werr != nil {
+								return archived, werr
+							}
+							seenNames[fileName] = true
+							archived = append(archived, art)
 						}
-						if len(data) == 0 || fileName == "" || seenNames[fileName] {
-							continue
-						}
-						art, werr := writeArchiveBytes(archiveDir, "reports/writeups/"+fileName, "report", data, true, srcPath, archivedAt)
-						if werr != nil {
-							return archived, werr
-						}
-						seenNames[fileName] = true
-						archived = append(archived, art)
 					}
 				}
 			}
@@ -371,18 +385,35 @@ func ArchiveCaseArtifacts(
 	if sess == nil {
 		return nil, errors.New("swarm session is required for archival")
 	}
+	paths, err := resolveCasePaths(capDir, strings.TrimSpace(sess.CaseID), nil)
+	if err != nil {
+		return nil, err
+	}
+	return archiveCaseArtifactsWithPaths(capDir, sess, audit, locale, paths)
+}
+
+func archiveCaseArtifactsWithPaths(
+	capDir string,
+	sess *SwarmSession,
+	audit *FourDimAuditReport,
+	locale string,
+	paths ResolvedCasePaths,
+) (*CaseArchiveManifest, error) {
+	if sess == nil {
+		return nil, errors.New("swarm session is required for archival")
+	}
 	caseID := strings.TrimSpace(sess.CaseID)
 	safeCaseID, err := safeCaseIDFilename(caseID)
 	if err != nil {
 		return nil, err
 	}
 
-	archiveDir, err := resolveConfinedCaseSubdir(capDir, "cases", caseID, true)
+	archiveDir, err := resolveArchiveDirForPaths(capDir, caseID, paths, true)
 	if err != nil {
 		return nil, err
 	}
 	if audit == nil {
-		audit = AuditCaseArtifacts4D(capDir, sess, locale)
+		audit = auditCaseArtifacts4DWithPaths(capDir, sess, locale, paths)
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -439,21 +470,19 @@ func ArchiveCaseArtifacts(
 		}
 	}
 
-	// Copy 03-algorithm/workspace/* safely from <capDir>/workspaces/<safeCaseID>/
-	if wsDir, err := resolveConfinedCaseSubdir(capDir, "workspaces", caseID, false); err == nil {
-		copied, cerr := copyConfinedTreeIntoArchive(wsDir, archiveDir, "03-algorithm/workspace", "algorithm", "workspace/", artifactCheckPassed, now)
-		if cerr != nil {
-			return nil, cerr
-		}
+	// Copy 03-algorithm/workspace/* safely from unified (<root>/scripts + top-level scripts) and/or legacy <capDir>/workspaces/<safeCaseID>/
+	wsFiles := collectCaseWorkspaceFiles(capDir, caseID, paths)
+	if copied, cerr := copyConfinedFilesIntoArchive(wsFiles, archiveDir, "03-algorithm/workspace", "algorithm", "workspace/", artifactCheckPassed, now); cerr != nil {
+		return nil, cerr
+	} else {
 		artifacts = append(artifacts, copied...)
 	}
 
-	// Copy 04-deployment/bundle/* safely from <capDir>/deployments/<safeCaseID>/
-	if depDir, err := resolveConfinedCaseSubdir(capDir, "deployments", caseID, false); err == nil {
-		copied, cerr := copyConfinedTreeIntoArchive(depDir, archiveDir, "04-deployment/bundle", "deployment", "deployment/", artifactCheckPassed, now)
-		if cerr != nil {
-			return nil, cerr
-		}
+	// Copy 04-deployment/bundle/* safely from unified (<root>/deploy) and/or legacy <capDir>/deployments/<safeCaseID>/
+	depFiles := collectCaseDeploymentFiles(capDir, caseID, paths)
+	if copied, cerr := copyConfinedFilesIntoArchive(depFiles, archiveDir, "04-deployment/bundle", "deployment", "deployment/", artifactCheckPassed, now); cerr != nil {
+		return nil, cerr
+	} else {
 		artifacts = append(artifacts, copied...)
 	}
 
@@ -500,8 +529,8 @@ func ArchiveCaseArtifacts(
 		return nil, err
 	}
 
-	// Copy reports/writeups/* safely from <capDir>/ai-writeups/, <capDir>/reports/, and HarnessRun writeups
-	copiedWriteups, werr := copyWriteupsIntoArchive(capDir, caseID, safeCaseID, archiveDir, artifactCheckPassed, now)
+	// Copy reports/writeups/* safely from unified <WorkspaceRoot>/reports/, legacy <capDir>/ai-writeups/, <capDir>/reports/, and HarnessRun writeups
+	copiedWriteups, werr := copyWriteupsIntoArchive(capDir, caseID, safeCaseID, archiveDir, paths, artifactCheckPassed, now)
 	if werr != nil {
 		return nil, werr
 	}
@@ -578,14 +607,18 @@ func (r *SwarmRunner) ArchiveAndVerifyCase(
 		return nil, err
 	}
 
-	// Step 2: Run 4D audit (and optional LLM Devil's-Advocate critic) WITHOUT holding any lock!
-	audit := r.AuditCaseArtifacts4D(ctx, snap, runLLMCritic, locale)
+	// Step 2: Resolve unified/legacy paths and run 4D audit WITHOUT holding any lock!
+	paths, err := resolveCasePaths(r.capDir, cleanID, r.getWorkspaceDirResolver())
+	if err != nil {
+		return nil, err
+	}
+	audit := r.auditCaseArtifacts4DWithPaths(ctx, snap, runLLMCritic, locale, paths)
 
 	// Step 3: Write structured archive vault & sync session metadata under fileMu -> mu.
 	r.fileMu.Lock()
 	defer r.fileMu.Unlock()
 
-	manifest, err := ArchiveCaseArtifacts(r.capDir, snap, audit, locale)
+	manifest, err := archiveCaseArtifactsWithPaths(r.capDir, snap, audit, locale, paths)
 	if err != nil {
 		return nil, err
 	}
@@ -637,13 +670,19 @@ func (r *SwarmRunner) ArchiveAndVerifyCase(
 }
 
 // GetCaseArchive reads the persisted manifest.json and verification/4d_audit_report.json
-// from <capDir>/cases/<safeCaseID>/ cleanly without modifying disk state.
+// from the case's resolved archive directory (<WorkspaceRoot>/archive when unified,
+// else <capDir>/cases/<safeCaseID>/) cleanly without modifying disk state.
 func (r *SwarmRunner) GetCaseArchive(caseID string) (*ArchiveCaseResult, error) {
 	if r == nil {
 		return nil, errors.New("swarm runner is not initialized")
 	}
 	cleanID := strings.TrimSpace(caseID)
-	archiveDir, err := resolveConfinedCaseSubdir(r.capDir, "cases", cleanID, false)
+	// Resolve workspace path BEFORE acquiring r.fileMu (never invoke resolver under locks).
+	paths, err := resolveCasePaths(r.capDir, cleanID, r.getWorkspaceDirResolver())
+	if err != nil {
+		return nil, err
+	}
+	archiveDir, err := resolveArchiveDirForPaths(r.capDir, cleanID, paths, false)
 	if err != nil {
 		return nil, err
 	}

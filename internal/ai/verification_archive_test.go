@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -1018,4 +1020,560 @@ func TestArchiveCaseArtifactsStructuredVaultSHA256AndPathSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestWorkspaceDirResolverPathResolutionAndSafety(t *testing.T) {
+	capDir := t.TempDir()
+	customRoot := t.TempDir()
+	const caseID = "case-ws-resolve-1"
+
+	// 1. Nil resolver returns exact legacy paths with Unified=false.
+	legacy, err := resolveCasePaths(capDir, caseID, nil)
+	if err != nil {
+		t.Fatalf("resolveCasePaths(nil): %v", err)
+	}
+	if legacy.Unified {
+		t.Fatalf("expected Unified=false when resolver is nil, got %+v", legacy)
+	}
+	if legacy.ArchiveDir != filepath.Join(capDir, "cases", caseID) ||
+		legacy.ScriptsDir != filepath.Join(capDir, "workspaces", caseID) ||
+		legacy.DeployDir != filepath.Join(capDir, "deployments", caseID) ||
+		legacy.ReportsDir != filepath.Join(capDir, "ai-writeups") {
+		t.Fatalf("unexpected legacy paths: %+v", legacy)
+	}
+
+	// 2. Traversal / invalid caseIDs are strictly rejected BEFORE invoking resolver.
+	resolverCalled := false
+	for _, badID := range []string{"", ".", "..", "../escape", "a/b", `a\b`} {
+		if _, err := resolveCasePaths(capDir, badID, func(string) (string, error) {
+			resolverCalled = true
+			return customRoot, nil
+		}); err == nil {
+			t.Errorf("resolveCasePaths(%q) should fail strict caseID validation", badID)
+		}
+	}
+	if resolverCalled {
+		t.Fatal("resolver must not be invoked for invalid/traversal caseID")
+	}
+
+	// 3. Invalid/forbidden resolver outputs fall back safely to legacy paths.
+	fileTarget := filepath.Join(t.TempDir(), "regular-file.txt")
+	_ = os.WriteFile(fileTarget, []byte("not-a-dir"), 0o600)
+	symRoot := filepath.Join(t.TempDir(), "sym-root")
+	_ = os.Symlink(customRoot, symRoot)
+
+	badRoots := []struct {
+		name string
+		fn   WorkspaceDirResolver
+	}{
+		{"empty", func(string) (string, error) { return "", nil }},
+		{"error", func(string) (string, error) { return customRoot, errors.New("lookup failed") }},
+		{"relative", func(string) (string, error) { return "relative/workspace", nil }},
+		{"fs_root", func(string) (string, error) { return string(os.PathSeparator), nil }},
+		{"tmp_root", func(string) (string, error) { return os.TempDir(), nil }},
+		{"regular_file", func(string) (string, error) { return fileTarget, nil }},
+		{"symlink_root", func(string) (string, error) { return symRoot, nil }},
+	}
+	if home, herr := os.UserHomeDir(); herr == nil && strings.TrimSpace(home) != "" {
+		badRoots = append(badRoots, struct {
+			name string
+			fn   WorkspaceDirResolver
+		}{"home_root", func(string) (string, error) { return home, nil }})
+	}
+	for _, tc := range badRoots {
+		got, rerr := resolveCasePaths(capDir, caseID, tc.fn)
+		if rerr != nil {
+			t.Errorf("fallback %s returned unexpected error: %v", tc.name, rerr)
+		}
+		if got.Unified {
+			t.Errorf("fallback %s must NOT produce Unified=true, got %+v", tc.name, got)
+		}
+		if got.ArchiveDir != filepath.Join(capDir, "cases", caseID) {
+			t.Errorf("fallback %s ArchiveDir = %q, want legacy", tc.name, got.ArchiveDir)
+		}
+	}
+
+	// 4. Valid custom workspace root resolves all unified subdirs cleanly.
+	unified, err := resolveCasePaths(capDir, caseID, func(id string) (string, error) {
+		if id != caseID {
+			t.Errorf("resolver got caseID=%q, want %q", id, caseID)
+		}
+		return customRoot, nil
+	})
+	if err != nil {
+		t.Fatalf("resolveCasePaths(valid): %v", err)
+	}
+	if !unified.Unified ||
+		unified.WorkspaceRoot != filepath.Clean(customRoot) ||
+		unified.ScriptsDir != filepath.Join(customRoot, "scripts") ||
+		unified.EvidenceDir != filepath.Join(customRoot, "evidence") ||
+		unified.ArchiveDir != filepath.Join(customRoot, "archive") ||
+		unified.DeployDir != filepath.Join(customRoot, "deploy") ||
+		unified.ReportsDir != filepath.Join(customRoot, "reports") {
+		t.Fatalf("unexpected unified paths: %+v", unified)
+	}
+}
+
+func TestWorkspaceUnifiedArchiveAnd4DHardChecks(t *testing.T) {
+	capDir := t.TempDir()
+	customRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	const caseID = "case-unified-vault"
+
+	mgr, err := NewManager(capDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Wire unified workspace resolver via Manager; also assert resolver is NEVER
+	// invoked while holding SwarmRunner locks by calling GetSession inside it.
+	var resolverCalls atomic.Int64
+	mgr.SetWorkspaceDirResolver(func(id string) (string, error) {
+		resolverCalls.Add(1)
+		if id == caseID {
+			// Safe re-entrant lock acquisition proves caller holds NO locks!
+			if _, gerr := mgr.GetSwarmSession(id); gerr != nil {
+				return "", gerr
+			}
+			return customRoot, nil
+		}
+		return "", nil
+	})
+
+	scriptsDir := filepath.Join(customRoot, "scripts")
+	deployDir := filepath.Join(customRoot, "deploy")
+	reportsDir := filepath.Join(customRoot, "reports")
+	for _, d := range []string{scriptsDir, deployDir, reportsDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	signerPy := []byte("import hashlib\n\ndef compute_sign(payload: str, salt: str) -> str:\n    return hashlib.sha256((payload + salt).encode('utf-8')).hexdigest()\n")
+	if err := os.WriteFile(filepath.Join(scriptsDir, "signer.py"), signerPy, 0o600); err != nil {
+		t.Fatalf("write scripts/signer.py: %v", err)
+	}
+	topHookJS := []byte("function hookSign() { return 'ok'; }\n")
+	if err := os.WriteFile(filepath.Join(customRoot, "top_hook.js"), topHookJS, 0o600); err != nil {
+		t.Fatalf("write top_hook.js: %v", err)
+	}
+	// Non-script top-level file should NOT be pulled into 03-algorithm/workspace.
+	if err := os.WriteFile(filepath.Join(customRoot, "scratch.bin"), []byte("ignore-me"), 0o600); err != nil {
+		t.Fatalf("write scratch.bin: %v", err)
+	}
+	openAPI := []byte(`{"openapi":"3.0.3","info":{"title":"Unified Sign GW","version":"1.0.0"},"paths":{"/gw/sign":{"post":{"responses":{"200":{"description":"ok"}}}}}}`)
+	if err := os.WriteFile(filepath.Join(deployDir, "openapi.json"), openAPI, 0o600); err != nil {
+		t.Fatalf("write deploy/openapi.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(deployDir, "Dockerfile"), []byte("FROM alpine:3.20\nCMD [\"cap\",\"gateway\"]\n"), 0o600); err != nil {
+		t.Fatalf("write deploy/Dockerfile: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(reportsDir, "unified-analysis.md"), []byte("# Unified Analysis\n\nVerified end-to-end.\n"), 0o600); err != nil {
+		t.Fatalf("write reports/unified-analysis.md: %v", err)
+	}
+
+	// Plant external symlinks inside scripts/ and top-level root; MUST be ignored!
+	outsideSecret := filepath.Join(outsideDir, "secret.py")
+	_ = os.WriteFile(outsideSecret, []byte("SECRET='do-not-leak'\n"), 0o600)
+	_ = os.Symlink(outsideSecret, filepath.Join(scriptsDir, "escape_script.py"))
+	_ = os.Symlink(outsideSecret, filepath.Join(customRoot, "escape_top.py"))
+
+	// Build a clean verified session WITHOUT populating legacy capDir/workspaces or capDir/deployments.
+	sess := &SwarmSession{
+		ID:          "swm-unified-1",
+		CaseID:      caseID,
+		CaseName:    "Unified Workspace Case",
+		TargetAPK:   "/samples/unified.apk",
+		PackageName: "com.example.unified",
+		Goal:        "Verify unified workspace routing for archive and 4D checks",
+		Status:      SwarmStatusCompleted,
+		Milestones: map[string]string{
+			SwarmMilestoneStaticMapped:    MilestoneStatusVerified,
+			SwarmMilestoneDynamicCaptured: MilestoneStatusVerified,
+			SwarmMilestoneAlgoReproduced:  MilestoneStatusVerified,
+			SwarmMilestoneParityVerified:  MilestoneStatusVerified,
+			SwarmMilestoneServiceDeployed: MilestoneStatusVerified,
+		},
+		WorkingMemory: &WorkingMemory{
+			Summary:            "Ruled out decoy RASP branch and verified SHA-256 signer.",
+			ConfirmedFacts:     []string{"libsign.so!0x4120 implements SHA-256(payload+salt)"},
+			RejectedHypotheses: []string{"Initial RASP stub guess was falsified by Frida trace"},
+		},
+		Lanes: []SwarmAgentLane{
+			{
+				Role: SwarmRoleStatic, Phase: 1, ProfileID: "p1", Model: "m1",
+				Status: SwarmLaneStatusCompleted, Verdict: HarnessVerdictConfirmed, Confidence: 0.94,
+				Conclusion: "Mapped JNI nativeSign at libsign.so!0x4120.",
+				Steps: []AgentStep{
+					{Index: 1, Status: "done", Tool: "jadx_search_source", Output: `{"matches":["com.example.Sign.nativeSign"]}`},
+					{Index: 2, Status: "done", Tool: "static_analyze_so", Output: `{"exports":["JNI_OnLoad"]}`},
+				},
+			},
+			{
+				Role: SwarmRoleDynamic, Phase: 2, ProfileID: "p1", Model: "m1",
+				Status: SwarmLaneStatusCompleted, Verdict: HarnessVerdictConfirmed, Confidence: 0.95,
+				Conclusion: "Captured live Frida hook and POST /v1/sign.",
+				Steps: []AgentStep{
+					{Index: 1, Status: "done", Tool: "frida_run_hook", Output: `{"hooked":"nativeSign","ret":"deadbeef"}`},
+					{Index: 2, Status: "done", Tool: "flows_inspect", Output: `{"total":2}`},
+				},
+			},
+			{
+				Role: SwarmRoleAlgo, Phase: 3, ProfileID: "p1", Model: "m1",
+				Status: SwarmLaneStatusCompleted, Verdict: HarnessVerdictConfirmed, Confidence: 0.98,
+				Conclusion: "Reproduced signer.py with byte-for-byte parity.",
+				Steps: []AgentStep{
+					{Index: 1, Status: "done", Tool: "workspace_run", Output: `{"exit_code":0,"stdout":"deadbeef"}`},
+					{Index: 2, Status: "done", Tool: "verify_parity", Output: `{"matched":true,"expected_len":8,"actual_len":8}`},
+				},
+			},
+			{
+				Role: SwarmRoleDeploy, Phase: 4, ProfileID: "p1", Model: "m1",
+				Status: SwarmLaneStatusCompleted, Verdict: HarnessVerdictConfirmed, Confidence: 0.97,
+				Conclusion: "Promoted /gw/sign and exported OpenAPI/Docker bundle.",
+				Steps: []AgentStep{
+					{Index: 1, Status: "done", Tool: "promote_gateway", Output: `{"slug":"sign","ok":true}`},
+					{Index: 2, Status: "done", Tool: "export_deployment", Output: `{"deploy_dir":"` + deployDir + `"}`},
+					{Index: 3, Status: "done", Tool: "http_probe", Output: `{"status_code":200,"has_assertions":true,"expect_passed":true}`},
+				},
+			},
+		},
+		Blackboard: []SwarmBlackboardEntry{
+			{ID: "bb-1", Phase: 1, Role: SwarmRoleStatic, Kind: "symbol", Title: "nativeSign", Value: "libsign.so!0x4120", Evidence: "static_analyze_so"},
+			{ID: "bb-2", Phase: 2, Role: SwarmRoleDynamic, Kind: "endpoint", Title: "Sign API", Value: "POST https://api.unified.test/v1/sign", Evidence: "flows_inspect"},
+			{ID: "bb-3", Phase: 3, Role: SwarmRoleAlgo, Kind: "parity", Title: "Parity Verified", Value: "SHA-256(payload+salt)", Evidence: "verify_parity matched=true"},
+			{ID: "bb-4", Phase: 4, Role: SwarmRoleDeploy, Kind: "deploy", Title: "Gateway Bundle", Value: filepath.Join(deployDir, "openapi.json"), Evidence: "export_deployment"},
+		},
+		Synthesis: &SwarmSynthesis{
+			ExecutiveSummary:  "All 4 phases verified in unified workspace.",
+			RecoveredAlgo:     "SHA-256(payload + salt)",
+			VerifiedEndpoints: []string{"POST https://api.unified.test/v1/sign", "/gw/sign"},
+			DeploymentReady:   true,
+			DeploymentPaths:   []string{filepath.Join(deployDir, "openapi.json")},
+			OverallVerdict:    HarnessVerdictConfirmed,
+		},
+	}
+
+	sessPath, err := mgr.Swarm().swarmFilePath(caseID)
+	if err != nil {
+		t.Fatalf("swarmFilePath: %v", err)
+	}
+	if err := mgr.Swarm().writeSwarmSessionFileLocked(sessPath, sess); err != nil {
+		t.Fatalf("writeSwarmSessionFileLocked: %v", err)
+	}
+
+	// 1. ArchiveAndVerifyCase routes vault into <customRoot>/archive/.
+	res, err := mgr.ArchiveAndVerifyCase(context.Background(), caseID, false, "en")
+	if err != nil {
+		t.Fatalf("ArchiveAndVerifyCase: %v", err)
+	}
+	wantArchiveDir := filepath.Join(customRoot, "archive")
+	if res.Manifest == nil || res.Manifest.ArchiveDir != wantArchiveDir {
+		t.Fatalf("Manifest.ArchiveDir = %q, want %q", res.Manifest.ArchiveDir, wantArchiveDir)
+	}
+	if res.Session == nil || res.Session.ArchivePath != wantArchiveDir {
+		t.Fatalf("Session.ArchivePath = %q, want %q", res.Session.ArchivePath, wantArchiveDir)
+	}
+	if res.Audit == nil || res.Audit.OverallVerdict != AuditVerdictVerified {
+		t.Fatalf("Audit.OverallVerdict = %q, want %q (checks=%+v signals=%+v)",
+			res.Audit.OverallVerdict, AuditVerdictVerified, res.Audit.ArtifactChecks, res.Audit.FixationSignals)
+	}
+
+	// Legacy <capDir>/cases/<caseID>/manifest.json MUST NOT have been created.
+	if _, err := os.Stat(filepath.Join(capDir, "cases", caseID, "manifest.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected legacy archive not to be created when unified workspace is active, stat err=%v", err)
+	}
+
+	// Verify manifest.json and copied files inside <customRoot>/archive/.
+	if _, err := os.Stat(filepath.Join(wantArchiveDir, "manifest.json")); err != nil {
+		t.Fatalf("expected <customRoot>/archive/manifest.json: %v", err)
+	}
+	artByRel := make(map[string]ArchivedArtifact, len(res.Manifest.Artifacts))
+	for _, a := range res.Manifest.Artifacts {
+		artByRel[a.RelPath] = a
+		if strings.Contains(a.RelPath, "archive/") || strings.HasSuffix(a.RelPath, "manifest.json") {
+			t.Fatalf("archive must NEVER recursively copy itself: found %q", a.RelPath)
+		}
+	}
+	for _, mustHave := range []string{
+		"03-algorithm/workspace/signer.py",
+		"03-algorithm/workspace/top_hook.js",
+		"04-deployment/bundle/openapi.json",
+		"04-deployment/bundle/Dockerfile",
+		"reports/writeups/unified-analysis.md",
+	} {
+		art, ok := artByRel[mustHave]
+		if !ok {
+			t.Errorf("missing expected unified artifact %q in manifest (got keys=%v)", mustHave, artByRel)
+			continue
+		}
+		raw, rerr := os.ReadFile(filepath.Join(wantArchiveDir, filepath.FromSlash(mustHave)))
+		if rerr != nil {
+			t.Errorf("read %s: %v", mustHave, rerr)
+			continue
+		}
+		sum := sha256.Sum256(raw)
+		if hex.EncodeToString(sum[:]) != art.SHA256 {
+			t.Errorf("SHA-256 mismatch for %s", mustHave)
+		}
+	}
+	for _, mustNotHave := range []string{
+		"03-algorithm/workspace/escape_script.py",
+		"03-algorithm/workspace/escape_top.py",
+		"03-algorithm/workspace/scratch.bin",
+	} {
+		if _, leaked := artByRel[mustNotHave]; leaked {
+			t.Errorf("unexpected file %q archived into vault", mustNotHave)
+		}
+	}
+
+	// 2. Re-archiving a second time MUST NOT copy <customRoot>/archive/ into itself, and GetCaseArchive reads it cleanly.
+	res2, err := mgr.ArchiveAndVerifyCase(context.Background(), caseID, false, "en")
+	if err != nil {
+		t.Fatalf("second ArchiveAndVerifyCase: %v", err)
+	}
+	if res2.Manifest.TotalFiles != res.Manifest.TotalFiles {
+		t.Fatalf("re-archiving changed file count from %d to %d (possible recursive copy!)",
+			res.Manifest.TotalFiles, res2.Manifest.TotalFiles)
+	}
+	loaded, err := mgr.GetCaseArchive(caseID)
+	if err != nil {
+		t.Fatalf("GetCaseArchive: %v", err)
+	}
+	if loaded.Manifest == nil || loaded.Manifest.ArchiveDir != wantArchiveDir || loaded.Manifest.TotalFiles != res.Manifest.TotalFiles {
+		t.Fatalf("GetCaseArchive mismatch: %+v", loaded.Manifest)
+	}
+
+	// 3. 4D hard checks MUST catch placeholder stubs & broken JSON inside <customRoot>/scripts & <customRoot>/deploy!
+	if err := os.WriteFile(filepath.Join(scriptsDir, "hollow_stub.py"), []byte("# TODO: replace YOUR_KEY 空槽位\ndef sign():\n    raise NotImplementedError('placeholder')\n"), 0o600); err != nil {
+		t.Fatalf("write hollow_stub.py: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(deployDir, "broken.json"), []byte(`{"openapi":"3.0.3", broken}`), 0o600); err != nil {
+		t.Fatalf("write broken.json: %v", err)
+	}
+	driftAudit := mgr.Swarm().AuditCaseArtifacts4D(context.Background(), sess, false, "en")
+	chkByPath := make(map[string]ArtifactCheck, len(driftAudit.ArtifactChecks))
+	for _, c := range driftAudit.ArtifactChecks {
+		chkByPath[c.Path] = c
+	}
+	if hollowChk, ok := chkByPath["workspace/hollow_stub.py"]; !ok || hollowChk.Passed || len(hollowChk.Placeholders) < 4 {
+		t.Fatalf("expected 4D check to catch hollow_stub.py in <customRoot>/scripts/, got %+v", hollowChk)
+	}
+	if brokenChk, ok := chkByPath["deployment/broken.json"]; !ok || brokenChk.Passed || brokenChk.SyntaxOK {
+		t.Fatalf("expected 4D check to catch broken.json in <customRoot>/deploy/, got %+v", brokenChk)
+	}
+	if !hasFixationSignal(driftAudit, FixationArtifactClaimDrift) {
+		t.Fatalf("expected FixationArtifactClaimDrift on hollow script in unified workspace, got %+v", driftAudit.FixationSignals)
+	}
+	if resolverCalls.Load() == 0 {
+		t.Fatal("expected WorkspaceDirResolver to be invoked")
+	}
+
+	// 4. Concurrent -race stress over ArchiveAndVerifyCase, GetCaseArchive, and AuditCaseArtifacts4D.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			if _, aerr := mgr.ArchiveAndVerifyCase(context.Background(), caseID, false, "en"); aerr != nil {
+				t.Errorf("concurrent ArchiveAndVerifyCase: %v", aerr)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if _, gerr := mgr.GetCaseArchive(caseID); gerr != nil {
+				t.Errorf("concurrent GetCaseArchive: %v", gerr)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			_ = mgr.Swarm().AuditCaseArtifacts4D(context.Background(), sess, false, "en")
+		}()
+	}
+	wg.Wait()
+}
+
+func TestWorkspaceUnifiedWriteupSaveAndConfinedDelete(t *testing.T) {
+	capDir := t.TempDir()
+	customRoot := t.TempDir()
+	outsideDir := t.TempDir()
+	const caseID = "case-unified-writeup"
+
+	var mode atomic.Value
+	mode.Store("md")
+	baseURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		m, _ := mode.Load().(string)
+		if m == "html" {
+			htmlDoc := `<!DOCTYPE html><html><head><title>Unified Paper</title><style>.paper{max-width:900px}</style></head><body><div class="paper"><h1>Unified Paper</h1><h2>1. Abstract</h2><p>Detailed analysis.</p><h2>2. Static</h2><table><tr><th>Sym</th><th>Addr</th></tr><tr><td>nativeSign</td><td>0x4120</td></tr></table><h2>3. Dynamic</h2><svg width="200" height="40"><rect width="200" height="40"/></svg><h2>4. Parity</h2><pre><code>sha256(payload+salt)</code></pre></div></body></html>`
+			writeOpenAIMockResp(w, htmlDoc, "", 80, 120)
+			return
+		}
+		mdDoc := "# Unified Reverse Writeup\n\n## 1. Overview\n\nComplete analysis.\n\n## 2. Static\n\n| Symbol | Address |\n|---|---|\n| nativeSign | 0x4120 |\n\n## 3. Flow\n\n```mermaid\ngraph LR\nA-->B\n```\n\n## 4. PoC\n\n```python\nprint('ok')\n```\n"
+		writeOpenAIMockResp(w, mdDoc, "", 60, 90)
+	}))
+
+	mgr, err := NewManager(capDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	attach(mgr.client)
+	if _, err := mgr.UpsertProfile(ProviderConfig{
+		ID:       "prof-uni-writer",
+		Name:     "Unified Writer",
+		Provider: ProviderOpenAICompat,
+		BaseURL:  baseURL,
+		APIKey:   "sk-unified-writer-123",
+		Model:    "gpt-4.1",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	if err := mgr.SetActiveProfile("prof-uni-writer"); err != nil {
+		t.Fatalf("SetActiveProfile: %v", err)
+	}
+
+	// Resolver also verifies lock-free invocation by calling GetHarnessRun inside it.
+	mgr.SetWorkspaceDirResolver(func(id string) (string, error) {
+		if id == caseID {
+			if _, gerr := mgr.GetHarnessRun(id); gerr != nil {
+				return "", gerr
+			}
+			return customRoot, nil
+		}
+		return "", nil
+	})
+
+	wantReportsDir := filepath.Join(customRoot, "reports")
+
+	// 1. Save Markdown writeup into <customRoot>/reports/.
+	mdW, err := mgr.GenerateWriteupStream(context.Background(), WriteupGenerateRequest{
+		CaseID:     caseID,
+		CaseName:   "Unified Case",
+		SkillID:    "reverse-writeup",
+		ProfileID:  "prof-uni-writer",
+		Locale:     "en",
+		SaveToDisk: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("GenerateWriteupStream(md): %v", err)
+	}
+	if !strings.HasPrefix(mdW.SavedPath, wantReportsDir+string(os.PathSeparator)) || !strings.HasSuffix(mdW.SavedPath, ".md") {
+		t.Fatalf("md SavedPath = %q, want under %q", mdW.SavedPath, wantReportsDir)
+	}
+	if _, err := os.Stat(mdW.SavedPath); err != nil {
+		t.Fatalf("saved md file missing: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if fi, serr := os.Stat(wantReportsDir); serr != nil || fi.Mode().Perm() != 0o700 {
+			t.Errorf("<customRoot>/reports perm = %o (err=%v), want 0700", fi.Mode().Perm(), serr)
+		}
+		if fi, serr := os.Stat(mdW.SavedPath); serr != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("saved md perm = %o (err=%v), want 0600", fi.Mode().Perm(), serr)
+		}
+	}
+
+	// 2. Save arXiv HTML writeup into <customRoot>/reports/.
+	mode.Store("html")
+	htmlW, err := mgr.GenerateWriteupStream(context.Background(), WriteupGenerateRequest{
+		CaseID:     caseID,
+		CaseName:   "Unified Case",
+		SkillID:    "arxiv-writeup",
+		ProfileID:  "prof-uni-writer",
+		Locale:     "en",
+		SaveToDisk: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("GenerateWriteupStream(html): %v", err)
+	}
+	if !strings.HasPrefix(htmlW.SavedPath, wantReportsDir+string(os.PathSeparator)) || !strings.HasSuffix(htmlW.SavedPath, ".html") {
+		t.Fatalf("html SavedPath = %q, want under %q", htmlW.SavedPath, wantReportsDir)
+	}
+
+	// 3. DeleteWriteup safely removes the managed writeup inside <customRoot>/reports/.
+	updated, err := mgr.DeleteWriteup(caseID, mdW.ID)
+	if err != nil {
+		t.Fatalf("DeleteWriteup(md): %v", err)
+	}
+	if len(updated.Writeups) != 1 || updated.Writeups[0].ID != htmlW.ID {
+		t.Fatalf("unexpected remaining writeups after delete: %+v", updated.Writeups)
+	}
+	if _, err := os.Stat(mdW.SavedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected unified md writeup to be deleted, stat err=%v", err)
+	}
+	if _, err := os.Stat(htmlW.SavedPath); err != nil {
+		t.Fatalf("unrelated html writeup must remain intact: %v", err)
+	}
+
+	// 4. Confinement: tampered SavedPath entries MUST NEVER delete outside files,
+	// sibling workspace scripts, or symlink targets!
+	outsideSentinel := filepath.Join(outsideDir, "outside-secret.txt")
+	if err := os.WriteFile(outsideSentinel, []byte("keep-outside"), 0o600); err != nil {
+		t.Fatalf("write outsideSentinel: %v", err)
+	}
+	siblingScriptDir := filepath.Join(customRoot, "scripts")
+	_ = os.MkdirAll(siblingScriptDir, 0o700)
+	siblingScript := filepath.Join(siblingScriptDir, "signer.py")
+	if err := os.WriteFile(siblingScript, []byte("def keep(): return 1\n"), 0o600); err != nil {
+		t.Fatalf("write siblingScript: %v", err)
+	}
+	symFile := filepath.Join(wantReportsDir, "sym-escape.md")
+	symSubDir := filepath.Join(wantReportsDir, "sym-escape-dir")
+	_ = os.Symlink(outsideSentinel, symFile)
+	_ = os.Symlink(outsideDir, symSubDir)
+
+	// Inject tampered entries into persisted harness JSON.
+	runPath, err := mgr.Harness().harnessFilePath(caseID)
+	if err != nil {
+		t.Fatalf("harnessFilePath: %v", err)
+	}
+	run, err := mgr.GetHarnessRun(caseID)
+	if err != nil {
+		t.Fatalf("GetHarnessRun: %v", err)
+	}
+	run.Writeups = append(run.Writeups,
+		GeneratedWriteup{ID: "wrp-tamper-outside", Format: WriteupFormatMarkdown, SavedPath: outsideSentinel},
+		GeneratedWriteup{ID: "wrp-tamper-dotdot", Format: WriteupFormatMarkdown, SavedPath: filepath.Join(wantReportsDir, "..", "scripts", "signer.py")},
+		GeneratedWriteup{ID: "wrp-tamper-symfile", Format: WriteupFormatMarkdown, SavedPath: symFile},
+		GeneratedWriteup{ID: "wrp-tamper-symdir", Format: WriteupFormatMarkdown, SavedPath: filepath.Join(symSubDir, "outside-secret.txt")},
+	)
+	rawRun, err := json.MarshalIndent(run, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal run: %v", err)
+	}
+	if err := os.WriteFile(runPath, rawRun, 0o600); err != nil {
+		t.Fatalf("write tampered run: %v", err)
+	}
+
+	for _, wid := range []string{"wrp-tamper-outside", "wrp-tamper-dotdot", "wrp-tamper-symfile", "wrp-tamper-symdir"} {
+		if _, err := mgr.DeleteWriteup(caseID, wid); err != nil {
+			t.Fatalf("DeleteWriteup(%s): %v", wid, err)
+		}
+	}
+
+	for _, mustExist := range []string{outsideSentinel, siblingScript} {
+		if _, err := os.Stat(mustExist); err != nil {
+			t.Fatalf("confinement breach! protected file %q was deleted: %v", mustExist, err)
+		}
+	}
+	if _, err := os.Lstat(symFile); err != nil {
+		t.Fatalf("symlink file inside reports/ must be skipped (non-regular), lstat err=%v", err)
+	}
+
+	// 5. Concurrent DeleteWriteup + GetHarnessRun + SetWorkspaceDirResolver under -race.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = mgr.DeleteWriteup(caseID, htmlW.ID)
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 8; i++ {
+			_, _ = mgr.GetHarnessRun(caseID)
+		}
+	}()
+	wg.Wait()
+	if _, err := os.Stat(htmlW.SavedPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected html writeup to be deleted concurrently, stat err=%v", err)
+	}
 }

@@ -647,7 +647,15 @@ func matchesCaseWriteupFilename(name, caseID, safeCaseID string) bool {
 }
 
 func inspectCaseArtifacts4D(capDir, caseID string) []ArtifactCheck {
-	if strings.TrimSpace(capDir) == "" {
+	paths, err := resolveCasePaths(capDir, caseID, nil)
+	if err != nil {
+		return nil
+	}
+	return inspectCaseArtifacts4DWithPaths(capDir, caseID, paths)
+}
+
+func inspectCaseArtifacts4DWithPaths(capDir, caseID string, paths ResolvedCasePaths) []ArtifactCheck {
+	if !paths.Unified && strings.TrimSpace(capDir) == "" {
 		return nil
 	}
 	safeCaseID, err := safeCaseIDFilename(caseID)
@@ -657,40 +665,19 @@ func inspectCaseArtifacts4D(capDir, caseID string) []ArtifactCheck {
 
 	var checks []ArtifactCheck
 
-	// 1. Workspace scripts: <capDir>/workspaces/<safeCaseID>/
-	if wsDir, err := resolveConfinedCaseSubdir(capDir, "workspaces", caseID, false); err == nil {
-		if files, werr := walkConfinedRegularFiles(wsDir); werr == nil {
-			for _, f := range files {
-				checks = append(checks, inspectSingleArtifactFile(f.FullPath, "workspace/"+f.RelPath, "workspace"))
-			}
-		}
+	// 1. Workspace scripts: unified (<root>/scripts + top-level scripts) and/or legacy <capDir>/workspaces/<safeCaseID>/
+	for _, f := range collectCaseWorkspaceFiles(capDir, caseID, paths) {
+		checks = append(checks, inspectSingleArtifactFile(f.FullPath, "workspace/"+f.RelPath, "workspace"))
 	}
 
-	// 2. Deployment bundle: <capDir>/deployments/<safeCaseID>/
-	if depDir, err := resolveConfinedCaseSubdir(capDir, "deployments", caseID, false); err == nil {
-		if files, werr := walkConfinedRegularFiles(depDir); werr == nil {
-			for _, f := range files {
-				checks = append(checks, inspectSingleArtifactFile(f.FullPath, "deployment/"+f.RelPath, "deployment"))
-			}
-		}
+	// 2. Deployment bundle: unified (<root>/deploy) and/or legacy <capDir>/deployments/<safeCaseID>/
+	for _, f := range collectCaseDeploymentFiles(capDir, caseID, paths) {
+		checks = append(checks, inspectSingleArtifactFile(f.FullPath, "deployment/"+f.RelPath, "deployment"))
 	}
 
-	// 3. Generated writeups: <capDir>/ai-writeups/ and <capDir>/reports/ matching caseID
-	seenWriteups := make(map[string]struct{})
-	for _, sub := range []string{"ai-writeups", "reports"} {
-		dirPath := filepath.Join(capDir, sub)
-		if files, werr := walkConfinedRegularFiles(dirPath); werr == nil {
-			for _, f := range files {
-				if !matchesCaseWriteupFilename(filepath.Base(f.RelPath), caseID, safeCaseID) {
-					continue
-				}
-				if _, dup := seenWriteups[f.FullPath]; dup {
-					continue
-				}
-				seenWriteups[f.FullPath] = struct{}{}
-				checks = append(checks, inspectSingleArtifactFile(f.FullPath, "writeups/"+filepath.Base(f.RelPath), "writeup"))
-			}
-		}
+	// 3. Generated writeups: unified (<root>/reports) and/or legacy <capDir>/ai-writeups/ & <capDir>/reports/
+	for _, f := range collectCaseWriteupFiles(capDir, caseID, safeCaseID, paths) {
+		checks = append(checks, inspectSingleArtifactFile(f.FullPath, "writeups/"+filepath.Base(f.RelPath), "writeup"))
 	}
 
 	sort.Slice(checks, func(i, j int) bool {
@@ -2137,6 +2124,16 @@ func buildDeterministicFalsificationPlan(report *FourDimAuditReport, locale stri
 // AuditCaseArtifacts4D runs the complete deterministic Four-Dimensional
 // Anti-Narrative-Fixation audit over sess and on-disk artifacts under capDir.
 func AuditCaseArtifacts4D(capDir string, sess *SwarmSession, locale string) *FourDimAuditReport {
+	var paths ResolvedCasePaths
+	if sess != nil {
+		if resolved, err := resolveCasePaths(capDir, strings.TrimSpace(sess.CaseID), nil); err == nil {
+			paths = resolved
+		}
+	}
+	return auditCaseArtifacts4DWithPaths(capDir, sess, locale, paths)
+}
+
+func auditCaseArtifacts4DWithPaths(capDir string, sess *SwarmSession, locale string, paths ResolvedCasePaths) *FourDimAuditReport {
 	now := time.Now().UTC().Format(time.RFC3339)
 	caseID := ""
 	if sess != nil {
@@ -2145,7 +2142,7 @@ func AuditCaseArtifacts4D(capDir string, sess *SwarmSession, locale string) *Fou
 
 	obfProfile := detectObfuscationProfile(sess)
 	hypotheses := extractAndNormalizeHypotheses(sess, now)
-	artifactChecks := inspectCaseArtifacts4D(capDir, caseID)
+	artifactChecks := inspectCaseArtifacts4DWithPaths(capDir, caseID, paths)
 	signals := detectNarrativeFixationSignals(sess, hypotheses, artifactChecks, obfProfile, locale)
 	dims := scoreFourDimensions(sess, hypotheses, artifactChecks, obfProfile, signals)
 
@@ -2511,10 +2508,32 @@ func (r *SwarmRunner) AuditCaseArtifacts4D(
 	locale string,
 ) *FourDimAuditReport {
 	capDir := ""
+	var resolver WorkspaceDirResolver
+	if r != nil {
+		capDir = r.capDir
+		resolver = r.getWorkspaceDirResolver()
+	}
+	var paths ResolvedCasePaths
+	if sess != nil {
+		if resolved, err := resolveCasePaths(capDir, strings.TrimSpace(sess.CaseID), resolver); err == nil {
+			paths = resolved
+		}
+	}
+	return r.auditCaseArtifacts4DWithPaths(ctx, sess, runLLMCritic, locale, paths)
+}
+
+func (r *SwarmRunner) auditCaseArtifacts4DWithPaths(
+	ctx context.Context,
+	sess *SwarmSession,
+	runLLMCritic bool,
+	locale string,
+	paths ResolvedCasePaths,
+) *FourDimAuditReport {
+	capDir := ""
 	if r != nil {
 		capDir = r.capDir
 	}
-	report := AuditCaseArtifacts4D(capDir, sess, locale)
+	report := auditCaseArtifacts4DWithPaths(capDir, sess, locale, paths)
 	if !runLLMCritic || r == nil || r.client == nil || sess == nil {
 		return report
 	}

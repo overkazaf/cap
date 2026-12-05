@@ -4,10 +4,12 @@ import {
   BLACKBOARD_STAGES,
   BLACKBOARD_STAGE_IDS,
   CAMERA_PRESETS,
+  MAX_BLACKBOARD_EDGES,
   normalizeSwarmRoleId,
   getDownstreamRolesForPhase,
   getDownstreamStageIds,
   projectPoint3D,
+  createCameraProjector,
   buildBlackboard3DGraph,
   buildStageGridGeometry,
 } from './blackboard3d.js'
@@ -246,4 +248,119 @@ test('projectPoint3D and CAMERA_PRESETS always yield finite screen coordinates, 
     const p2 = projectPoint3D(line.b, CAMERA_PRESETS.isometric, vp)
     assert.ok(Number.isFinite(p1.sx) && Number.isFinite(p2.sy))
   }
+})
+
+test('createCameraProjector matches projectPoint3D bit-for-bit across presets and out-buffer reuse', () => {
+  const vp = { width: 1280, height: 720 }
+  const cameras = [
+    CAMERA_PRESETS.isometric,
+    CAMERA_PRESETS.flat,
+    CAMERA_PRESETS.side,
+    CAMERA_PRESETS.focusStage('traffic'),
+    CAMERA_PRESETS.focusStage('dynamic'),
+    CAMERA_PRESETS.focusStage('synthesis'),
+    { rotX: -41.5, rotY: 53.25, panX: -120, panY: 44, zoom: 1.65, fov: 1050 },
+    { rotX: 999, rotY: -999, panX: 0, panY: 0, zoom: 10, fov: 10 },
+    { rotX: NaN, rotY: undefined, panX: null, panY: NaN, zoom: -5, fov: 0 },
+  ]
+  const points = [
+    { x: -560, y: -232, z: -90 },
+    { x: -280, y: 0, z: 42 },
+    { x: 0, y: 122, z: 0 },
+    { x: 280, y: -122, z: -52 },
+    { x: 560, y: 250, z: 120 },
+    { x: 0, y: 0, z: 5000 },
+  ]
+
+  const outBuf = { sx: 0, sy: 0, scale: 1, depth: 0 }
+  for (const cam of cameras) {
+    const proj = createCameraProjector(cam, vp)
+    for (const pt of points) {
+      const ref = projectPoint3D(pt, cam, vp)
+      const fast = proj(pt)
+      assert.deepEqual(fast, ref)
+
+      const reused = proj(pt, outBuf)
+      assert.equal(reused, outBuf)
+      assert.deepEqual(reused, ref)
+    }
+  }
+})
+
+test('buildBlackboard3DGraph & createCameraProjector handle 100 dense cards + 50KB logs in < 50ms', () => {
+  const stages = BLACKBOARD_STAGE_IDS
+  const bigFridaLog = `Interceptor.attach(Module.findExportByName("libsign.so", "Java_com_demo_Signer_nativeSign"), { onEnter() {} });\n` +
+    '0x1a40 HMAC_SHA256 /api/v2/sign payload_chunk=0123456789abcdef '.repeat(820) // > 50KB
+  assert.ok(bigFridaLog.length >= 50000)
+
+  const blackboard = []
+  const artifacts = []
+  const notes = []
+  for (let i = 0; i < 60; i++) {
+    blackboard.push({
+      id: `dense-bb-${i}`,
+      phase: stages[i % stages.length],
+      kind: i % 3 === 0 ? 'hook_finding' : 'finding',
+      title: `Dense Evidence Card #${i} Java_com_demo_Signer_nativeSign`,
+      value: i % 5 === 0 ? bigFridaLog : `libsign.so+0x${(0x1000 + i * 16).toString(16)} token_${i}`,
+      evidence: i % 4 === 0 ? bigFridaLog : `Captured in stage ${stages[i % stages.length]}`,
+      revision: i % 15 === 0 ? 1 : 0,
+    })
+  }
+  for (let i = 0; i < 20; i++) {
+    artifacts.push({
+      id: `dense-art-${i}`,
+      kind: 'hook',
+      label: `Artifact #${i}`,
+      value: i % 4 === 0 ? bigFridaLog : `scripts/hook_${i}.js`,
+      note: i % 3 === 0 ? bigFridaLog : 'pinned',
+      module: i % 2 === 0 ? 'frida' : 're-static',
+      pinned: true,
+    })
+  }
+  for (let i = 0; i < 20; i++) {
+    notes.push({
+      id: `dense-note-${i}`,
+      title: `Transcript Note #${i}`,
+      category: 'snippet',
+      module: i % 2 === 0 ? 'frida' : 're-emulate',
+      tags: ['frida', 'trace'],
+      content: i % 2 === 0 ? bigFridaLog : `Short analysis note ${i}`,
+    })
+  }
+
+  const t0 = performance.now()
+  const graph = buildBlackboard3DGraph({
+    blackboard,
+    artifacts,
+    notes,
+    revisedIds: ['dense-bb-0', 'dense-bb-15'],
+  })
+  const buildMs = performance.now() - t0
+
+  assert.equal(graph.stats.total, 100)
+  assert.ok(graph.edges.length > 0 && graph.edges.length <= MAX_BLACKBOARD_EDGES, `edges (${graph.edges.length}) must be capped at ${MAX_BLACKBOARD_EDGES}`)
+  assert.ok(buildMs < 50, `buildBlackboard3DGraph for 100 dense cards + 50KB logs took ${buildMs.toFixed(2)}ms (must be < 50ms)`)
+
+  // Also benchmark 60 full projection frames of all 100 cards + grid + edges
+  const vp = { width: 1280, height: 720 }
+  const grid = buildStageGridGeometry()
+  const scratch = { sx: 0, sy: 0, scale: 1, depth: 0 }
+  const p0 = performance.now()
+  for (let f = 0; f < 60; f++) {
+    const proj = createCameraProjector({ ...CAMERA_PRESETS.isometric, rotY: -30 + f }, vp)
+    for (let i = 0; i < grid.gridLines.length; i++) {
+      proj(grid.gridLines[i].a, scratch)
+      proj(grid.gridLines[i].b, scratch)
+    }
+    for (let i = 0; i < graph.edges.length; i++) {
+      proj(graph.edges[i].from, scratch)
+      proj(graph.edges[i].to, scratch)
+    }
+    for (let i = 0; i < graph.cards.length; i++) {
+      proj(graph.cards[i], scratch)
+    }
+  }
+  const projMs = performance.now() - p0
+  assert.ok(projMs < 50, `60 frames of projecting 100 cards + edges + grid took ${projMs.toFixed(2)}ms (must be < 50ms)`)
 })

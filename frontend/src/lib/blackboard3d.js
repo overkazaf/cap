@@ -309,6 +309,85 @@ export const CAMERA_PRESETS = {
   },
 }
 
+export const MAX_BLACKBOARD_EDGES = 60
+
+const SEMANTIC_TOKEN_RE = /(?:Java_[A-Za-z0-9_]+|sub_[0-9a-fA-F]+|lib[A-Za-z0-9_-]+\.so|0x[0-9a-fA-F]{4,}|\/api\/[A-Za-z0-9/_-]+|[A-Za-z_][A-Za-z0-9_]{5,})/g
+const SEMANTIC_TOKEN_STOP = new Set([
+  'string', 'object', 'return', 'function', 'const', 'value', 'result', 'error', 'debug',
+  'script', 'output', 'header', 'params', 'request', 'response', 'module', 'evidence',
+  'blackboard', 'finding', 'verified', 'update', 'default', 'android', 'system', 'method',
+])
+
+/**
+ * Precomputes camera trig & viewport constants ONCE per frame and returns a fast
+ * projector function `(pt, out?) => { sx, sy, scale, depth }` mathematically
+ * identical to `projectPoint3D(pt, camera, viewport)`.
+ */
+export function createCameraProjector(camera = CAMERA_PRESETS.isometric, viewport = { width: 1120, height: 640 }) {
+  const rotXDeg = clampNumber(camera?.rotX ?? 0, -85, 85, 0)
+  const rotYDeg = clampNumber(camera?.rotY ?? 0, -85, 85, 0)
+  const panX = Number.isFinite(Number(camera?.panX)) ? Number(camera.panX) : 0
+  const panY = Number.isFinite(Number(camera?.panY)) ? Number(camera.panY) : 0
+  const zoom = clampNumber(camera?.zoom ?? 1, 0.2, 4, 1)
+  const fov = clampNumber(camera?.fov ?? CAMERA_LIMITS.defaultFov, 360, 4000, CAMERA_LIMITS.defaultFov)
+
+  const width = Number.isFinite(Number(viewport?.width)) && Number(viewport.width) > 0 ? Number(viewport.width) : 1120
+  const height = Number.isFinite(Number(viewport?.height)) && Number(viewport.height) > 0 ? Number(viewport.height) : 640
+  const halfW = width * 0.5
+  const halfH = height * 0.5
+
+  const radY = (rotYDeg * Math.PI) / 180
+  const radX = (rotXDeg * Math.PI) / 180
+  const cosY = Math.cos(radY)
+  const sinY = Math.sin(radY)
+  const cosX = Math.cos(radX)
+  const sinX = Math.sin(radX)
+
+  return function project(pt, out) {
+    const x = Number.isFinite(Number(pt?.x)) ? Number(pt.x) : 0
+    const y = Number.isFinite(Number(pt?.y)) ? Number(pt.y) : 0
+    const z = Number.isFinite(Number(pt?.z)) ? Number(pt.z) : 0
+
+    // Rotate around Y (yaw)
+    const x1 = x * cosY + z * sinY
+    const z1 = -x * sinY + z * cosY
+    const y1 = y
+
+    // Rotate around X (pitch)
+    const y2 = y1 * cosX - z1 * sinX
+    const z2 = y1 * sinX + z1 * cosX
+    const x2 = x1
+
+    // Perspective projection (camera at +fov looking toward origin)
+    const denom = Math.max(180, fov - z2)
+    const persp = fov / denom
+    const scale = persp * zoom
+
+    const sx = halfW + (x2 + panX) * scale
+    const sy = halfH + (y2 + panY) * scale
+
+    const resSx = Number.isFinite(sx) ? sx : halfW
+    const resSy = Number.isFinite(sy) ? sy : halfH
+    const resScale = Number.isFinite(scale) ? scale : 1
+    const resDepth = Number.isFinite(z2) ? z2 : 0
+
+    if (out) {
+      out.sx = resSx
+      out.sy = resSy
+      out.scale = resScale
+      out.depth = resDepth
+      return out
+    }
+
+    return {
+      sx: resSx,
+      sy: resSy,
+      scale: resScale,
+      depth: resDepth,
+    }
+  }
+}
+
 /**
  * Pure 3D camera transform + perspective projection.
  * Projects world point `(x, y, z)` into screen space `{ sx, sy, scale, depth }`.
@@ -398,7 +477,7 @@ function classifyBlackboardStage(entry) {
   }
   if (role === 'static-analyst' || role === 'static_analyst' || numPhase === 1) return 'static'
 
-  const hay = `${cleanText(entry?.title)} ${cleanText(entry?.value)}`.toLowerCase()
+  const hay = `${cleanText(entry?.title).slice(0, 200)} ${cleanText(entry?.value).slice(0, 600)}`.toLowerCase()
   if (/\b(mitm|http|https|capture|flow|request|response|har|抓包|流量)\b/.test(hay)) return 'traffic'
   if (/\b(frida|hook|attach|spawn|interceptor|logcat|动态)\b/.test(hay)) return 'dynamic'
   if (/\b(aes|hmac|sha256|md5|rsa|unidbg|unicorn|emulat|sign|cipher|加密|签名|仿真)\b/.test(hay)) return 'emulate'
@@ -420,7 +499,7 @@ function classifyArtifactStage(art) {
   if (kind === 'hook') return 'dynamic'
   if (kind === 'key' || kind === 'secret') return 'emulate'
 
-  const hay = `${cleanText(art?.label)} ${cleanText(art?.value)} ${cleanText(art?.note)}`.toLowerCase()
+  const hay = `${cleanText(art?.label).slice(0, 200)} ${cleanText(art?.value).slice(0, 400)} ${cleanText(art?.note).slice(0, 240)}`.toLowerCase()
   if (hay.includes('frida') || hay.includes('.js') || hay.includes('hook')) return 'dynamic'
   if (hay.includes('gateway') || hay.includes('openapi')) return 'synthesis'
   if (hay.includes('aes') || hay.includes('hmac') || hay.includes('sign')) return 'emulate'
@@ -474,17 +553,14 @@ function isFridaEvidenceItem({ sourceType, kind, module, source, tags, title, va
 }
 
 function extractSemanticTokens(card) {
-  const raw = `${card.title} ${card.value.slice(0, 320)} ${card.evidence.slice(0, 180)}`
-  const matches = raw.match(/(?:Java_[A-Za-z0-9_]+|sub_[0-9a-fA-F]+|lib[A-Za-z0-9_-]+\.so|0x[0-9a-fA-F]{4,}|\/api\/[A-Za-z0-9/_-]+|[A-Za-z_][A-Za-z0-9_]{5,})/g) || []
-  const stop = new Set([
-    'string', 'object', 'return', 'function', 'const', 'value', 'result', 'error', 'debug',
-    'script', 'output', 'header', 'params', 'request', 'response', 'module', 'evidence',
-    'blackboard', 'finding', 'verified', 'update', 'default', 'android', 'system', 'method',
-  ])
+  // Cap scanned text to <= 1,200 chars so large saved Frida scripts & 500-line logs never stall mount
+  const raw = `${card.title.slice(0, 240)} ${card.value.slice(0, 640)} ${card.evidence.slice(0, 320)}`
   const out = new Set()
-  for (const m of matches) {
-    const low = m.toLowerCase()
-    if (low.length < 5 || stop.has(low)) continue
+  SEMANTIC_TOKEN_RE.lastIndex = 0
+  let m
+  while ((m = SEMANTIC_TOKEN_RE.exec(raw)) !== null) {
+    const low = m[0].toLowerCase()
+    if (low.length < 5 || SEMANTIC_TOKEN_STOP.has(low)) continue
     out.add(low)
     if (out.size >= 14) break
   }
@@ -820,8 +896,9 @@ export function buildBlackboard3DGraph({
   const edgeKeys = new Set()
 
   function addEdge(fromCard, toCard, kind = 'causal') {
+    if (edges.length >= MAX_BLACKBOARD_EDGES) return false
     const key = `${fromCard.id}->${toCard.id}`
-    if (edgeKeys.has(key)) return
+    if (edgeKeys.has(key)) return false
     edgeKeys.add(key)
     const revisedSource = Boolean(fromCard.justRevised || (revisedSet.size === 0 && fromCard.revision > 0))
     const impacted = Boolean(revisedSource || fromCard.impacted || impactedStageSet.has(toCard.stageId))
@@ -837,17 +914,22 @@ export function buildBlackboard3DGraph({
       revisedSource,
       impacted: Boolean(activeRevisedCards.length > 0 && impacted),
     })
+    return true
   }
 
   for (let sIdx = 0; sIdx < populatedStages.length - 1; sIdx++) {
+    if (edges.length >= MAX_BLACKBOARD_EDGES) break
     const srcCards = byStage.get(populatedStages[sIdx].id)
     const dstCards = byStage.get(populatedStages[sIdx + 1].id)
 
     // First, add high-signal semantic token matches between adjacent stages
     let semanticAdded = 0
-    for (const sc of srcCards) {
-      for (const dc of dstCards) {
-        if (semanticAdded >= 6) break
+    for (let i = 0; i < srcCards.length && semanticAdded < 6; i++) {
+      const sc = srcCards[i]
+      if (sc.tokens.size === 0) continue
+      for (let j = 0; j < dstCards.length && semanticAdded < 6; j++) {
+        const dc = dstCards[j]
+        if (dc.tokens.size === 0) continue
         let overlap = false
         for (const tok of sc.tokens) {
           if (dc.tokens.has(tok)) {
@@ -855,19 +937,22 @@ export function buildBlackboard3DGraph({
             break
           }
         }
-        if (overlap) {
-          addEdge(sc, dc, 'semantic')
+        if (overlap && addEdge(sc, dc, 'semantic')) {
           semanticAdded++
         }
       }
     }
 
-    // Ensure every revised card in src connects clearly to primary downstream cards
-    for (const sc of srcCards) {
+    // Ensure revised cards in src connect clearly to primary downstream cards (capped per stage)
+    let revisedAdded = 0
+    for (let i = 0; i < srcCards.length && revisedAdded < 6; i++) {
+      const sc = srcCards[i]
       if (sc.justRevised || sc.revision > 0) {
         const limit = Math.min(2, dstCards.length)
-        for (let k = 0; k < limit; k++) {
-          addEdge(sc, dstCards[k], 'causal')
+        for (let k = 0; k < limit && revisedAdded < 6; k++) {
+          if (addEdge(sc, dstCards[k], 'causal')) {
+            revisedAdded++
+          }
         }
       }
     }
@@ -882,15 +967,27 @@ export function buildBlackboard3DGraph({
   }
 
   // Strip internal token Sets from exported card objects to keep graph serializable
-  const cleanCards = positionedCards.map(({ tokens, ...rest }) => rest)
+  const cleanCards = new Array(positionedCards.length)
+  let statBlackboard = 0
+  let statArtifacts = 0
+  let statNotes = 0
+  let statImpacted = 0
+  for (let i = 0; i < positionedCards.length; i++) {
+    const { tokens, ...rest } = positionedCards[i]
+    cleanCards[i] = rest
+    if (rest.sourceType === 'blackboard') statBlackboard++
+    else if (rest.sourceType === 'artifact') statArtifacts++
+    else if (rest.sourceType === 'note') statNotes++
+    if (rest.impacted) statImpacted++
+  }
 
   const stats = {
     total: cleanCards.length,
-    blackboard: cleanCards.filter((c) => c.sourceType === 'blackboard').length,
-    artifacts: cleanCards.filter((c) => c.sourceType === 'artifact').length,
-    notes: cleanCards.filter((c) => c.sourceType === 'note').length,
+    blackboard: statBlackboard,
+    artifacts: statArtifacts,
+    notes: statNotes,
     revised: revisedCards.length,
-    impacted: cleanCards.filter((c) => c.impacted).length,
+    impacted: statImpacted,
   }
 
   return {

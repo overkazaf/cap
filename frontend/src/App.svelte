@@ -67,6 +67,7 @@
     refreshRECases,
     openNoteDrawer,
     closeNoteDrawer,
+    openCase3DBlackboard,
     noteDrawerOpen,
     RE_MODULES,
   } from './lib/notebookState.js'
@@ -677,6 +678,15 @@
       keywords: 'ai swarm multi agent concurrent static dynamic algo deploy blackboard gateway 并发 多智能体 蜂群 黑板 静态 动态 算法 部署',
       badge: $aiSwarmRunning ? $t('aiSwarm.drawer.swarmRunning') : ($activeRECase?.name || ''),
       run: () => openAISwarmDrawer({ caseId: $activeRECase?.id || '' }),
+    },
+    {
+      id: 'blackboard3d:open',
+      label: $t('blackboard3d.palette.openTitle'),
+      category: $t('common.palette.categories.actions'),
+      icon: 'layers',
+      keywords: '3d blackboard evidence spatial board frida swarm revise rerun notebook 3D 证据黑板 空间黑板 订正 重跑',
+      badge: $activeRECase?.name || '',
+      run: () => openCase3DBlackboard(),
     },
     {
       id: 're-harness:open',

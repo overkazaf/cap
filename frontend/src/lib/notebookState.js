@@ -27,10 +27,25 @@ export const RE_MODULES = [
 
 export const reCases = writable([])
 export const activeRECase = writable(null)
-export const notebookTab = writable('guide') // 'guide' | 'artifacts' | 'notes'
+export const notebookTab = writable('guide') // 'guide' | 'blackboard3d' | 'artifacts' | 'notes'
+export const notebookPreferredTab = writable('')
 export const noteDrawerOpen = writable(false)
 export const noteDrawerTab = writable('note') // 'note' | 'artifact'
 export const noteDrawerPrefill = writable(null)
+
+/**
+ * Open the Case Notebook directly on the 3D Evidence Blackboard tab.
+ * Optionally switches to a specific case ID first.
+ */
+export function openCase3DBlackboard(caseId = '') {
+  const cleanId = String(caseId || '').trim()
+  if (cleanId && cleanId !== String(get(activeRECase)?.id || '').trim()) {
+    void selectRECase(cleanId)
+  }
+  notebookPreferredTab.set('blackboard3d')
+  notebookTab.set('blackboard3d')
+  navigate('notebook')
+}
 
 let refreshGen = 0
 let drawerSeq = 0

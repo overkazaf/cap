@@ -57,6 +57,7 @@ registerMessages('notebook', {
     },
     tabs: {
       guide: 'APK RE Roadmap',
+      blackboard3d: '3D Blackboard',
       artifacts: 'Evidence Board',
       notes: 'Investigation Notes',
     },
@@ -314,6 +315,7 @@ registerMessages('notebook', {
       exportReport: 'Export Active Case Markdown Report',
       newNote: 'Create New Investigation Note',
       tabGuide: 'Switch to APK RE Roadmap',
+      tabBlackboard3d: 'Switch to 3D Evidence Blackboard',
       tabArtifacts: 'Switch to Evidence Board',
       tabNotes: 'Switch to Investigation Notes',
     },
@@ -374,6 +376,7 @@ registerMessages('notebook', {
     },
     tabs: {
       guide: 'APK 逆向路线图',
+      blackboard3d: '3D 证据黑板',
       artifacts: '关键证据板',
       notes: '逆向笔记',
     },
@@ -631,6 +634,7 @@ registerMessages('notebook', {
       exportReport: '导出当前案例 Markdown 报告',
       newNote: '新建逆向调查笔记',
       tabGuide: '切换到 APK 逆向路线图',
+      tabBlackboard3d: '切换到 3D 证据黑板',
       tabArtifacts: '切换到关键证据板',
       tabNotes: '切换到逆向笔记',
     },

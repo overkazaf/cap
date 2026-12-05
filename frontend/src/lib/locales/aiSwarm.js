@@ -200,6 +200,9 @@ registerMessages('aiSwarm', {
       viewModeAria: 'Blackboard display mode',
       viewGrouped: 'By Phase',
       viewTimeline: 'Timeline',
+      surfaceModeAria: 'Blackboard surface view',
+      surfaceList: 'List View',
+      surface3D: '3D Spatial Board',
       phaseGroupHeader: 'Phase {num} · {title}',
       phaseEmpty: 'No shared evidence recorded for this phase yet.',
       phaseTitles: {
@@ -859,6 +862,9 @@ registerMessages('aiSwarm', {
       viewModeAria: '黑板展示模式',
       viewGrouped: '按阶段分组',
       viewTimeline: '时间线',
+      surfaceModeAria: '黑板视图切换',
+      surfaceList: '列表视图',
+      surface3D: '3D 空间黑板',
       phaseGroupHeader: '阶段 {num} · {title}',
       phaseEmpty: '该阶段暂未记录共享证据。',
       phaseTitles: {

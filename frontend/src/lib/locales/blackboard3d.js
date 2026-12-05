@@ -9,6 +9,9 @@ export const BLACKBOARD3D_MESSAGES = {
       impactedBadge: '{count} downstream impacted',
       swarmRunning: 'Swarm Running',
     },
+    palette: {
+      openTitle: 'Open 3D Evidence Blackboard',
+    },
     stages: {
       all: 'All',
       traffic: {
@@ -222,6 +225,9 @@ export const BLACKBOARD3D_MESSAGES = {
       cardCount: '{count} 张卡片',
       impactedBadge: '{count} 项下游受影响',
       swarmRunning: 'Swarm 运行中',
+    },
+    palette: {
+      openTitle: '打开 3D 证据黑板',
     },
     stages: {
       all: '全部',

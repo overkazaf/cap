@@ -4,7 +4,8 @@
   import { t, translate, locale } from '../lib/i18n.js'
   import { fridaState as S, fridaHandoff } from '../lib/fridaState.js'
   import { openAIHealModal } from '../lib/aiState.js'
-  import { activeRECase, notebookTab, refreshRECases } from '../lib/notebookState.js'
+  import { activeRECase, openCase3DBlackboard, refreshRECases } from '../lib/notebookState.js'
+  import { loadAISwarmSession } from '../lib/aiSwarmState.js'
   import { navigate } from '../lib/navigation.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard } from '../lib/format.js'
@@ -176,7 +177,10 @@
       })
 
       lastSavedEvidence = res || null
-      await refreshRECases()
+      await Promise.all([
+        refreshRECases(),
+        loadAISwarmSession(res?.case_id || $activeRECase?.id || ''),
+      ])
 
       const detailParts = []
       if (res?.script_rel_path) {
@@ -196,8 +200,7 @@
 
       if (openBlackboardAfter) {
         studioFullscreen = false
-        notebookTab.set('blackboard')
-        navigate('notebook')
+        openCase3DBlackboard(res?.case_id || '')
       }
     } catch (e) {
       toast.error(
@@ -2712,8 +2715,7 @@
                   icon="layers"
                   on:click={() => {
                     studioFullscreen = false
-                    notebookTab.set('blackboard')
-                    navigate('notebook')
+                    openCase3DBlackboard(lastSavedEvidence?.case_id || '')
                   }}
                 >
                   {$t('frida.evidence.openBlackboardBtn')}

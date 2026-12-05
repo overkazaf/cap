@@ -20,6 +20,7 @@
   import {
     SWARM_ROLE_IDS,
     aiSwarmSession,
+    normalizeSwarmSession,
     updateAISwarmBlackboard,
     startAISwarm,
     steerAISwarm,
@@ -847,6 +848,7 @@
         value: card.value,
         detail: card.evidence || '',
         source: card.sourceType === 'note' ? 'operator_note_promoted' : 'operator_artifact_promoted',
+        artifact_path: card.artifactPath || '',
       }
       const res = await api.AddAISwarmBlackboardEntry(payload)
       if (destroyed) return
@@ -858,18 +860,20 @@
         value: payload.value,
         evidence: payload.detail,
         source: payload.source,
+        artifact_path: payload.artifact_path,
         verified: true,
         timestamp: new Date().toISOString(),
       }
       localAddedBlackboard = [...localAddedBlackboard, newEntry]
       markCardRevised(`bb:${newEntry.id}`, newEntry.id)
-      if (res?.session) {
-        aiSwarmSession.set(res.session)
+      const normalizedSess = res?.session ? normalizeSwarmSession(res.session) : null
+      if (normalizedSess) {
+        aiSwarmSession.set(normalizedSess)
       }
       onBlackboardChanged?.({
         type: 'blackboard_added',
         entry: newEntry,
-        session: res?.session || null,
+        session: normalizedSess || res?.session || null,
         recommendedRerunRoles: orderCanonicalRoles(res?.recommended_rerun_roles || getDownstreamRolesForPhase(card.stageId)),
       })
       toast.success(translate('blackboard3d.toast.promoted', { title: card.title }))
@@ -936,13 +940,14 @@
         localAddedBlackboard = [...localAddedBlackboard, entry]
         const cardId = String(entry.id).startsWith('bb:') ? entry.id : `bb:${entry.id}`
         markCardRevised(cardId, entry.id)
-        if (res?.session) {
-          aiSwarmSession.set(res.session)
+        const normalizedSess = res?.session ? normalizeSwarmSession(res.session) : null
+        if (normalizedSess) {
+          aiSwarmSession.set(normalizedSess)
         }
         onBlackboardChanged?.({
           type: 'blackboard_added',
           entry,
-          session: res?.session || null,
+          session: normalizedSess || res?.session || null,
           recommendedRerunRoles: orderCanonicalRoles(res?.recommended_rerun_roles || getDownstreamRolesForPhase(addStage)),
         })
         toast.success(translate('blackboard3d.toast.bbAdded', { title: cleanTitle }))
@@ -1035,6 +1040,7 @@
       }
       await startAISwarm({
         case_id: resolvedCaseId,
+        goal: $aiSwarmSession?.goal ? '' : cleanInstruction,
         follow_up: cleanInstruction,
         target_roles: cleanRoles,
         roles: [...SWARM_ROLE_IDS],

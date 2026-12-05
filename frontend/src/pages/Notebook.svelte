@@ -7,6 +7,7 @@
     reCases,
     activeRECase,
     notebookTab,
+    notebookPreferredTab,
     ARTIFACT_KINDS,
     NOTE_CATEGORIES,
     RE_MODULES,
@@ -16,6 +17,17 @@
     launchGuideStep,
   } from '../lib/notebookState.js'
   import { openRecon } from '../lib/reconState.js'
+  import { navigate } from '../lib/navigation.js'
+  import {
+    SWARM_ROLE_IDS,
+    aiSwarmSession,
+    aiSwarmRunning,
+    loadAISwarmSession,
+    startAISwarm,
+    steerAISwarm,
+  } from '../lib/aiSwarmState.js'
+  import { openAICopilot, openAISwarmDrawer } from '../lib/aiAgentState.js'
+  import { pendingPlatformCopilotPrompt } from '../lib/platformWorkflow.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatTime } from '../lib/format.js'
   import { hasPrimaryMod } from '../lib/shortcuts.js'
@@ -26,6 +38,7 @@
   import Button from '../components/Button.svelte'
   import EmptyState from '../components/EmptyState.svelte'
   import Kbd from '../components/Kbd.svelte'
+  import CaseBlackboard3D from '../components/CaseBlackboard3D.svelte'
 
   const api = () => window?.go?.wailsgui?.App
 
@@ -138,7 +151,19 @@
 
   // ==================== Reactive Derived Data ====================
   $: currentCase = $activeRECase
-  $: activeTab = $notebookTab || 'guide'
+  $: if ($notebookPreferredTab) {
+    const pref = $notebookPreferredTab === 'blackboard' ? 'blackboard3d' : $notebookPreferredTab
+    notebookTab.set(pref)
+    notebookPreferredTab.set('')
+  }
+  $: activeTab = $notebookTab === 'blackboard' ? 'blackboard3d' : ($notebookTab || 'guide')
+  $: caseSwarmBlackboard =
+    $aiSwarmSession &&
+    (!currentCase?.id || !$aiSwarmSession.case_id || $aiSwarmSession.case_id === currentCase.id) &&
+    Array.isArray($aiSwarmSession.blackboard)
+      ? $aiSwarmSession.blackboard
+      : []
+  $: total3DCards = caseSwarmBlackboard.length + allArtifacts.length + allNotes.length
 
   $: filteredCases = ($reCases || []).filter((c) => {
     if (!c) return false
@@ -197,7 +222,7 @@
   $: sortedNativeLibs = sortNativeLibs(caseForm.native_libs)
 
   // Reset case-scoped local selections when active case changes
-  let lastCaseId = ''
+  let lastCaseId = '__init__'
   $: if ((currentCase?.id || '') !== lastCaseId) {
     lastCaseId = currentCase?.id || ''
     confirmDeleteCase = false
@@ -206,6 +231,9 @@
     noteEditorMode = 'idle'
     confirmDeleteNote = false
     noteForm = emptyNoteForm()
+    if (lastCaseId) {
+      void loadAISwarmSession(lastCaseId)
+    }
   }
 
   // Register Command Palette entries reactively so labels update on locale change
@@ -233,6 +261,14 @@
           icon: 'target',
           keywords: 'roadmap guide apk steps',
           run: () => notebookTab.set('guide'),
+        },
+        {
+          id: 'notebook.tab-blackboard3d',
+          label: _t('notebook.commands.tabBlackboard3d'),
+          category: _t('notebook.commands.category'),
+          icon: 'layers',
+          keywords: '3d blackboard evidence spatial frida swarm revise rerun 3D 证据黑板',
+          run: () => notebookTab.set('blackboard3d'),
         },
         {
           id: 'notebook.tab-artifacts',
@@ -995,8 +1031,67 @@
     }
   }
 
+  async function handleBlackboard3DChanged(ev) {
+    const cid = currentCase?.id || ''
+    await Promise.all([
+      ev?.session ? Promise.resolve() : (cid ? loadAISwarmSession(cid) : Promise.resolve()),
+      refreshRECases(),
+    ])
+  }
+
+  async function handleBlackboard3DRerun({ roles = [], instruction = '' } = {}) {
+    const cid = currentCase?.id || ''
+    openAISwarmDrawer({ caseId: cid })
+    try {
+      if ($aiSwarmRunning) {
+        const targetRole = Array.isArray(roles) && roles.length === 1 ? roles[0] : ''
+        await steerAISwarm(cid, targetRole, instruction)
+        toast.success(translate('blackboard3d.toast.rerunSteered'))
+        return
+      }
+      await startAISwarm({
+        case_id: cid,
+        goal: $aiSwarmSession?.goal ? '' : instruction,
+        follow_up: instruction,
+        target_roles: Array.isArray(roles) ? roles : [],
+        roles: [...SWARM_ROLE_IDS],
+        resume: true,
+        locale: $locale,
+      })
+      toast.success(
+        translate('blackboard3d.toast.rerunStarted', {
+          roles: (Array.isArray(roles) ? roles : []).join(', '),
+        }),
+      )
+    } catch (err) {
+      toast.error(
+        translate('blackboard3d.toast.rerunFailed', {
+          error: err?.message || err,
+        }),
+      )
+    }
+  }
+
+  function handleBlackboard3DAskCipher(promptText) {
+    const cid = currentCase?.id || ''
+    pendingPlatformCopilotPrompt.set({
+      caseId: cid,
+      module: 'notebook',
+      prompt: String(promptText || '').trim(),
+      ts: Date.now(),
+    })
+    openAICopilot({ caseId: cid, module: 'notebook' })
+  }
+
+  function handleBlackboard3DNavigate(moduleId) {
+    if (moduleId) navigate(moduleId)
+  }
+
   onMount(() => {
     loadAllCases()
+    if (currentCase?.id) {
+      void loadAISwarmSession(currentCase.id)
+    }
   })
 
   onDestroy(() => {
@@ -1376,7 +1471,7 @@
         </div>
       </header>
 
-      <!-- 3-TAB SUB-NAVIGATION -->
+      <!-- 4-TAB SUB-NAVIGATION -->
       <nav class="subnav" aria-label={$t('notebook.page.title')}>
         <button
           type="button"
@@ -1388,6 +1483,22 @@
           <span>{$t('notebook.tabs.guide')}</span>
           <Badge variant={stepsDoneCount === stepsTotalCount ? 'success' : 'accent'} size="xs" mono>
             {stepsDoneCount}/{stepsTotalCount}
+          </Badge>
+        </button>
+
+        <button
+          type="button"
+          class="subnav-tab"
+          class:active={activeTab === 'blackboard3d'}
+          on:click={() => {
+            notebookTab.set('blackboard3d')
+            if (currentCase?.id) void loadAISwarmSession(currentCase.id)
+          }}
+        >
+          <Icon name="layers" size={14} />
+          <span>{$t('notebook.tabs.blackboard3d')}</span>
+          <Badge variant={activeTab === 'blackboard3d' ? 'accent' : 'neutral'} size="xs" mono>
+            {total3DCards}
           </Badge>
         </button>
 
@@ -1566,7 +1677,23 @@
           </div>
         </div>
 
-      <!-- TAB 2: KEY EVIDENCE BOARD (ARTIFACTS) -->
+      <!-- TAB 2: INTERACTIVE 3D EVIDENCE BLACKBOARD -->
+      {:else if activeTab === 'blackboard3d'}
+        <div class="blackboard3d-tab-wrap">
+          <CaseBlackboard3D
+            caseId={currentCase?.id || ''}
+            blackboard={caseSwarmBlackboard}
+            artifacts={allArtifacts}
+            notes={allNotes}
+            swarmRunning={$aiSwarmRunning}
+            onBlackboardChanged={handleBlackboard3DChanged}
+            onRerunPipeline={handleBlackboard3DRerun}
+            onAskCipher={handleBlackboard3DAskCipher}
+            onNavigateModule={handleBlackboard3DNavigate}
+          />
+        </div>
+
+      <!-- TAB 3: KEY EVIDENCE BOARD (ARTIFACTS) -->
       {:else if activeTab === 'artifacts'}
         <div class="tab-scroll">
           <!-- Inline Quick-Add Bar -->
@@ -2950,6 +3077,15 @@
   }
 
   /* Tab Content Containers */
+  .blackboard3d-tab-wrap {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 12px 16px 16px;
+    overflow: hidden;
+  }
+
   .tab-scroll {
     flex: 1;
     min-height: 0;

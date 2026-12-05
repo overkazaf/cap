@@ -10,6 +10,8 @@
     requestOpenAISettings,
   } from '../lib/aiState.js'
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
+  import { openAICopilot } from '../lib/aiAgentState.js'
+  import { pendingPlatformCopilotPrompt } from '../lib/platformWorkflow.js'
   import { navigate, pipelineHubTab } from '../lib/navigation.js'
   import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import {
@@ -65,6 +67,7 @@
   import AISwarmSynthesisCard from './AISwarmSynthesisCard.svelte'
   import AISwarmCallGraph from './AISwarmCallGraph.svelte'
   import AISwarmAuditArchive from './AISwarmAuditArchive.svelte'
+  import CaseBlackboard3D from './CaseBlackboard3D.svelte'
 
   export let compact = false
   export let fullscreen = false
@@ -119,6 +122,7 @@
 
   // Blackboard, milestone, memory, sidecar briefing & lane UI state
   let blackboardExpanded = true
+  let bbSurfaceMode = 'list' // 'list' | '3d'
   let bbPhaseFilter = 'all' // 'all' | 1 | 2 | 3 | 4
   let bbViewMode = 'grouped' // 'grouped' | 'timeline'
   let bbCollapsedPhases = {}
@@ -177,6 +181,8 @@
   $: currentCaseName = String(
     currentCase?.name || currentCase?.package_name || $aiSwarmSession?.case_name || '',
   ).trim()
+  $: caseArtifacts = Array.isArray(currentCase?.artifacts) ? currentCase.artifacts : []
+  $: caseNotes = Array.isArray(currentCase?.notes) ? currentCase.notes : []
 
   $: session = $aiSwarmSession
   $: lanes = Array.isArray(session?.lanes)
@@ -1009,6 +1015,60 @@
       }
     }
     return counts
+  }
+
+  function handleSwarm3DNavigateModule(mod) {
+    if (mod) navigate(mod)
+  }
+
+  function handleSwarm3DAskCipher(promptText) {
+    const cid = currentCaseId
+    pendingPlatformCopilotPrompt.set({
+      caseId: cid,
+      module: 'pipeline',
+      prompt: String(promptText || '').trim(),
+      ts: Date.now(),
+    })
+    openAICopilot({ caseId: cid, module: 'pipeline' })
+  }
+
+  async function handleSwarm3DBlackboardChanged(ev) {
+    await Promise.all([
+      ev?.session ? Promise.resolve() : (currentCaseId ? loadAISwarmSession(currentCaseId) : Promise.resolve()),
+      refreshRECases(),
+    ])
+  }
+
+  async function handleSwarm3DRerunPipeline({ roles = [], instruction = '' } = {}) {
+    const cid = currentCaseId
+    try {
+      if ($aiSwarmRunning) {
+        const targetRole = Array.isArray(roles) && roles.length === 1 ? roles[0] : ''
+        await steerAISwarm(cid, targetRole, instruction)
+        toast.success(translate('blackboard3d.toast.rerunSteered'))
+        return
+      }
+      await startAISwarm({
+        case_id: cid,
+        goal: session?.goal ? '' : instruction,
+        follow_up: instruction,
+        target_roles: Array.isArray(roles) ? roles : [],
+        roles: [...SWARM_ROLE_IDS],
+        resume: true,
+        locale: $locale,
+      })
+      toast.success(
+        translate('blackboard3d.toast.rerunStarted', {
+          roles: (Array.isArray(roles) ? roles : []).join(', '),
+        }),
+      )
+    } catch (err) {
+      toast.error(
+        translate('blackboard3d.toast.rerunFailed', {
+          error: err?.message || err,
+        }),
+      )
+    }
   }
 
   function selectBlackboardPhaseFilter(nextPhase) {
@@ -3556,6 +3616,35 @@
             <span class="count-pill mono tabular-nums">{blackboard.length}</span>
           </div>
           <div class="section-bar-right">
+            <div
+              class="bb-view-toggle bb-surface-toggle"
+              role="group"
+              aria-label={$t('aiSwarm.blackboard.surfaceModeAria')}
+            >
+              <button
+                type="button"
+                class="bb-view-btn"
+                class:active={bbSurfaceMode === 'list'}
+                aria-pressed={bbSurfaceMode === 'list'}
+                on:click={() => (bbSurfaceMode = 'list')}
+              >
+                <Icon name="list" size={10} />
+                <span>{$t('aiSwarm.blackboard.surfaceList')}</span>
+              </button>
+              <button
+                type="button"
+                class="bb-view-btn"
+                class:active={bbSurfaceMode === '3d'}
+                aria-pressed={bbSurfaceMode === '3d'}
+                on:click={() => {
+                  bbSurfaceMode = '3d'
+                  blackboardExpanded = true
+                }}
+              >
+                <Icon name="layers" size={10} />
+                <span>{$t('aiSwarm.blackboard.surface3D')}</span>
+              </button>
+            </div>
             {#if !fullscreen}
               <button
                 type="button"
@@ -3583,7 +3672,22 @@
         </div>
 
         {#if blackboardExpanded || fullscreen}
-          {#if blackboard.length === 0}
+          {#if bbSurfaceMode === '3d'}
+            <div class="bb-3d-embed-wrap" class:is-fullscreen-rail={fullscreen}>
+              <CaseBlackboard3D
+                caseId={currentCaseId}
+                {blackboard}
+                artifacts={caseArtifacts}
+                notes={caseNotes}
+                swarmRunning={$aiSwarmRunning}
+                compact={true}
+                onBlackboardChanged={handleSwarm3DBlackboardChanged}
+                onRerunPipeline={handleSwarm3DRerunPipeline}
+                onAskCipher={handleSwarm3DAskCipher}
+                onNavigateModule={handleSwarm3DNavigateModule}
+              />
+            </div>
+          {:else if blackboard.length === 0}
             <p class="blackboard-empty">{$t('aiSwarm.blackboard.empty')}</p>
           {:else}
             <!-- Phase Filter Strip + View Grouping Toggle -->
@@ -6008,7 +6112,50 @@
               <!-- 3. Zoomed Shared Evidence Blackboard View -->
               {:else if expandedPane.type === 'blackboard'}
                 <section class="surface-section blackboard-section focus-blackboard-card">
-                  {#if blackboard.length === 0}
+                  <div class="focus-bb-surface-bar">
+                    <div
+                      class="bb-view-toggle bb-surface-toggle"
+                      role="group"
+                      aria-label={$t('aiSwarm.blackboard.surfaceModeAria')}
+                    >
+                      <button
+                        type="button"
+                        class="bb-view-btn"
+                        class:active={bbSurfaceMode === 'list'}
+                        aria-pressed={bbSurfaceMode === 'list'}
+                        on:click={() => (bbSurfaceMode = 'list')}
+                      >
+                        <Icon name="list" size={10} />
+                        <span>{$t('aiSwarm.blackboard.surfaceList')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="bb-view-btn"
+                        class:active={bbSurfaceMode === '3d'}
+                        aria-pressed={bbSurfaceMode === '3d'}
+                        on:click={() => (bbSurfaceMode = '3d')}
+                      >
+                        <Icon name="layers" size={10} />
+                        <span>{$t('aiSwarm.blackboard.surface3D')}</span>
+                      </button>
+                    </div>
+                  </div>
+                  {#if bbSurfaceMode === '3d'}
+                    <div class="bb-3d-embed-wrap is-focus-zoom">
+                      <CaseBlackboard3D
+                        caseId={currentCaseId}
+                        {blackboard}
+                        artifacts={caseArtifacts}
+                        notes={caseNotes}
+                        swarmRunning={$aiSwarmRunning}
+                        compact={false}
+                        onBlackboardChanged={handleSwarm3DBlackboardChanged}
+                        onRerunPipeline={handleSwarm3DRerunPipeline}
+                        onAskCipher={handleSwarm3DAskCipher}
+                        onNavigateModule={handleSwarm3DNavigateModule}
+                      />
+                    </div>
+                  {:else if blackboard.length === 0}
                     <p class="blackboard-empty">{$t('aiSwarm.blackboard.empty')}</p>
                   {:else}
                     <div class="bb-controls-bar focus-bb-controls">
@@ -8484,6 +8631,38 @@
     color: var(--text-primary);
     font-weight: 600;
     box-shadow: var(--shadow-sm);
+  }
+
+  .bb-surface-toggle {
+    flex-shrink: 0;
+  }
+
+  .focus-bb-surface-bar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    padding: 0 0 8px;
+  }
+
+  .bb-3d-embed-wrap {
+    width: 100%;
+    height: 460px;
+    min-height: 420px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .bb-3d-embed-wrap.is-fullscreen-rail {
+    flex: 1;
+    height: 100%;
+    min-height: 480px;
+  }
+
+  .bb-3d-embed-wrap.is-focus-zoom {
+    flex: 1;
+    height: calc(100vh - 210px);
+    min-height: 540px;
   }
 
   .blackboard-feed {

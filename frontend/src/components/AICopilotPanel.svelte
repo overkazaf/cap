@@ -4,6 +4,7 @@
   import { t, translate } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
+  import { parseMarkdownBlocks, parseInlineTokens } from '../lib/markdown.js'
   import { activeAIProfile, isAIConfigured } from '../lib/aiState.js'
   import { activeRECase } from '../lib/notebookState.js'
   import { activeWorkspace } from '../lib/workspaceState.js'
@@ -290,128 +291,6 @@
     return $t('copilot.actions.autoAppliedFlows')
   }
 
-  /**
-   * Pure declarative markdown-lite block parser (no raw HTML injection).
-   * Splits fenced code blocks, headings, bullet/ordered lists, and paragraphs.
-   */
-  function parseContentBlocks(text) {
-    const raw = String(text || '').replace(/\r\n/g, '\n')
-    if (!raw.trim()) return []
-
-    const lines = raw.split('\n')
-    const blocks = []
-    let i = 0
-
-    while (i < lines.length) {
-      const line = lines[i]
-      const trimmed = line.trim()
-
-      if (!trimmed) {
-        i += 1
-        continue
-      }
-
-      // Fenced code block
-      if (trimmed.startsWith('```')) {
-        const lang = trimmed.slice(3).trim()
-        const codeLines = []
-        i += 1
-        while (i < lines.length && !lines[i].trim().startsWith('```')) {
-          codeLines.push(lines[i])
-          i += 1
-        }
-        if (i < lines.length) i += 1 // consume closing fence
-        blocks.push({ type: 'code', lang, text: codeLines.join('\n') })
-        continue
-      }
-
-      // Heading (# / ## / ###)
-      const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/)
-      if (headingMatch) {
-        blocks.push({
-          type: 'heading',
-          level: headingMatch[1].length,
-          text: headingMatch[2].trim(),
-        })
-        i += 1
-        continue
-      }
-
-      // Unordered list (- / * / •)
-      if (/^[-*•]\s+/.test(trimmed)) {
-        const items = []
-        while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
-          items.push(lines[i].trim().replace(/^[-*•]\s+/, ''))
-          i += 1
-        }
-        blocks.push({ type: 'list', ordered: false, items })
-        continue
-      }
-
-      // Ordered list (1. / 2. / 1))
-      if (/^\d+[.)]\s+/.test(trimmed)) {
-        const items = []
-        while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
-          items.push(lines[i].trim().replace(/^\d+[.)]\s+/, ''))
-          i += 1
-        }
-        blocks.push({ type: 'list', ordered: true, items })
-        continue
-      }
-
-      // Normal paragraph (group contiguous plain lines)
-      const paraLines = []
-      while (
-        i < lines.length &&
-        lines[i].trim() &&
-        !lines[i].trim().startsWith('```') &&
-        !/^(#{1,3})\s+/.test(lines[i].trim()) &&
-        !/^[-*•]\s+/.test(lines[i].trim()) &&
-        !/^\d+[.)]\s+/.test(lines[i].trim())
-      ) {
-        paraLines.push(lines[i].trim())
-        i += 1
-      }
-      if (paraLines.length > 0) {
-        blocks.push({ type: 'paragraph', lines: paraLines })
-      }
-    }
-
-    return blocks
-  }
-
-  /**
-   * Pure inline tokenizer for `inline code` and **bold** spans (no raw HTML injection).
-   */
-  function parseInlineSegments(line) {
-    const str = String(line || '')
-    if (!str) return []
-    const segments = []
-    const regex = /(`[^`]+`|\*\*[^*]+\*\*)/g
-    let lastIndex = 0
-    let match
-
-    while ((match = regex.exec(str)) !== null) {
-      if (match.index > lastIndex) {
-        segments.push({ kind: 'text', value: str.slice(lastIndex, match.index) })
-      }
-      const token = match[0]
-      if (token.startsWith('`') && token.endsWith('`')) {
-        segments.push({ kind: 'code', value: token.slice(1, -1) })
-      } else if (token.startsWith('**') && token.endsWith('**')) {
-        segments.push({ kind: 'bold', value: token.slice(2, -2) })
-      } else {
-        segments.push({ kind: 'text', value: token })
-      }
-      lastIndex = regex.lastIndex
-    }
-
-    if (lastIndex < str.length) {
-      segments.push({ kind: 'text', value: str.slice(lastIndex) })
-    }
-    return segments
-  }
-
   function toolStatusIcon(status) {
     if (status === 'error') return 'alert-circle'
     if (status === 'done') return 'check'
@@ -556,7 +435,7 @@
               </article>
             {:else}
               <!-- Assistant Readable Card -->
-              {@const contentBlocks = parseContentBlocks(msg.content)}
+              {@const contentBlocks = parseMarkdownBlocks(msg.content)}
               {@const isThinkingOpen = Boolean(expandedThinking[msg.id])}
               <article class="msg-row assistant-row">
                 <div class="assistant-card">
@@ -659,51 +538,82 @@
                     </div>
                   {/if}
 
-                  <!-- Clean Declarative Content Body (pure Svelte nodes) -->
+                  <!-- Clean Declarative Content Body (pure Svelte nodes, zero raw HTML) -->
                   {#if contentBlocks.length > 0}
                     <div class="reply-body">
-                      {#each contentBlocks as block, bIdx (`${msg.id}_b_${bIdx}`)}
+                      {#each contentBlocks as block, bIdx (`${msg.id}_${block.id || bIdx}`)}
                         {#if block.type === 'heading'}
                           <div class="md-heading lvl-{block.level}">
-                            {#each parseInlineSegments(block.text) as seg, segIdx (segIdx)}
-                              {#if seg.kind === 'code'}
-                                <code class="inline-code mono">{seg.value}</code>
-                              {:else if seg.kind === 'bold'}
-                                <strong>{seg.value}</strong>
-                              {:else}
-                                {seg.value}
-                              {/if}
+                            {#each parseInlineTokens(block.text) as tok, tokIdx (tokIdx)}
+                              {#if tok.type === 'code'}<code class="inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'strike'}<del class="md-strike">{tok.text}</del>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
                             {/each}
                           </div>
-                        {:else if block.type === 'code'}
+                        {:else if block.type === 'table'}
+                          <div class="md-table-wrap">
+                            <table class="md-table">
+                              <thead>
+                                <tr>
+                                  {#each block.headers as header, ci (ci)}
+                                    <th style="text-align: {block.alignments[ci] || 'left'}">
+                                      {#each parseInlineTokens(header) as tok, tokIdx (tokIdx)}
+                                        {#if tok.type === 'code'}<code class="inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'strike'}<del class="md-strike">{tok.text}</del>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                                      {/each}
+                                    </th>
+                                  {/each}
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {#each block.rows as row, ri (ri)}
+                                  <tr>
+                                    {#each row as cell, ci (ci)}
+                                      <td style="text-align: {block.alignments[ci] || 'left'}">
+                                        {#each parseInlineTokens(cell) as tok, tokIdx (tokIdx)}
+                                          {#if tok.type === 'code'}<code class="inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'strike'}<del class="md-strike">{tok.text}</del>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                                        {/each}
+                                      </td>
+                                    {/each}
+                                  </tr>
+                                {/each}
+                              </tbody>
+                            </table>
+                          </div>
+                        {:else if block.type === 'code' || block.type === 'mermaid'}
                           <div class="code-block">
                             <div class="code-block-head">
-                              <span class="code-lang mono">{block.lang || 'text'}</span>
+                              <span class="code-lang mono">
+                                {block.type === 'mermaid' ? 'mermaid' : block.lang || 'text'}
+                              </span>
                               <button
                                 type="button"
                                 class="icon-ghost-btn"
                                 title={$t('copilot.message.copyCode')}
                                 aria-label={$t('copilot.message.copyCode')}
-                                on:click={() => copyToClipboard(block.text, translate('copilot.message.copiedCode'))}
+                                on:click={() => copyToClipboard(block.code, translate('copilot.message.copiedCode'))}
                               >
                                 <Icon name="copy" size={11} />
                               </button>
                             </div>
-                            <pre class="code-pre mono">{block.text}</pre>
+                            <pre class="code-pre mono">{block.code}</pre>
                           </div>
+                        {:else if block.type === 'blockquote'}
+                          <blockquote class="md-blockquote">
+                            {#each block.paragraphs as para, pIdx (pIdx)}
+                              <p class="md-blockquote-p">
+                                {#each parseInlineTokens(para) as tok, tokIdx (tokIdx)}
+                                  {#if tok.type === 'code'}<code class="inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'strike'}<del class="md-strike">{tok.text}</del>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
+                                {/each}
+                              </p>
+                            {/each}
+                          </blockquote>
+                        {:else if block.type === 'hr'}
+                          <hr class="md-hr" />
                         {:else if block.type === 'list'}
                           {#if block.ordered}
                             <ol class="md-list ordered">
                               {#each block.items as item, liIdx (liIdx)}
                                 <li>
-                                  {#each parseInlineSegments(item) as seg, segIdx (segIdx)}
-                                    {#if seg.kind === 'code'}
-                                      <code class="inline-code mono">{seg.value}</code>
-                                    {:else if seg.kind === 'bold'}
-                                      <strong>{seg.value}</strong>
-                                    {:else}
-                                      {seg.value}
-                                    {/if}
+                                  {#each parseInlineTokens(item) as tok, tokIdx (tokIdx)}
+                                    {#if tok.type === 'code'}<code class="inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'strike'}<del class="md-strike">{tok.text}</del>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
                                   {/each}
                                 </li>
                               {/each}
@@ -712,14 +622,8 @@
                             <ul class="md-list">
                               {#each block.items as item, liIdx (liIdx)}
                                 <li>
-                                  {#each parseInlineSegments(item) as seg, segIdx (segIdx)}
-                                    {#if seg.kind === 'code'}
-                                      <code class="inline-code mono">{seg.value}</code>
-                                    {:else if seg.kind === 'bold'}
-                                      <strong>{seg.value}</strong>
-                                    {:else}
-                                      {seg.value}
-                                    {/if}
+                                  {#each parseInlineTokens(item) as tok, tokIdx (tokIdx)}
+                                    {#if tok.type === 'code'}<code class="inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'strike'}<del class="md-strike">{tok.text}</del>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
                                   {/each}
                                 </li>
                               {/each}
@@ -727,16 +631,10 @@
                           {/if}
                         {:else}
                           <p class="md-para">
-                            {#each block.lines as line, lIdx (lIdx)}
+                            {#each (block.lines || [block.text]) as line, lIdx (lIdx)}
                               {#if lIdx > 0}<br />{/if}
-                              {#each parseInlineSegments(line) as seg, segIdx (segIdx)}
-                                {#if seg.kind === 'code'}
-                                  <code class="inline-code mono">{seg.value}</code>
-                                {:else if seg.kind === 'bold'}
-                                  <strong>{seg.value}</strong>
-                                {:else}
-                                  {seg.value}
-                                {/if}
+                              {#each parseInlineTokens(line) as tok, tokIdx (tokIdx)}
+                                {#if tok.type === 'code'}<code class="inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'strike'}<del class="md-strike">{tok.text}</del>{:else if tok.type === 'link'}<a class="md-link" href={tok.href} target="_blank" rel="noopener noreferrer">{tok.text}</a>{:else}{tok.text}{/if}
                               {/each}
                             {/each}
                           </p>
@@ -1213,6 +1111,7 @@
   .msg-row {
     display: flex;
     flex-direction: column;
+    min-width: 0;
   }
 
   .user-row {
@@ -1274,6 +1173,7 @@
     display: flex;
     flex-direction: column;
     gap: 9px;
+    min-width: 0;
   }
 
   .assistant-head {
@@ -1493,11 +1393,12 @@
     color: var(--text-faint);
   }
 
-  /* Reply Body Markdown-Lite Blocks */
+  /* Reply Body Declarative Markdown Blocks */
   .reply-body {
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 8px;
+    min-width: 0;
     font-size: var(--text-base);
     line-height: var(--leading-relaxed);
     color: var(--text-primary);
@@ -1508,20 +1409,33 @@
     font-weight: 600;
     color: var(--text-primary);
     line-height: var(--leading-tight);
-    margin-top: 2px;
+    margin-top: 6px;
+    letter-spacing: -0.01em;
+  }
+
+  .md-heading:first-child {
+    margin-top: 0;
   }
 
   .md-heading.lvl-1 {
-    font-size: var(--text-md);
+    font-size: var(--text-lg);
+    padding-bottom: 3px;
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .md-heading.lvl-2 {
-    font-size: var(--text-base);
+    font-size: var(--text-md);
   }
 
   .md-heading.lvl-3 {
+    font-size: var(--text-base);
+    color: var(--text-primary);
+  }
+
+  .md-heading.lvl-4 {
     font-size: var(--text-sm);
-    color: var(--text-secondary);
+    font-weight: 600;
+    color: var(--text-primary);
   }
 
   .md-para {
@@ -1533,20 +1447,127 @@
     padding-left: 18px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
   }
 
   .md-list.ordered {
     list-style-type: decimal;
   }
 
+  .md-blockquote {
+    margin: 2px 0;
+    padding: 7px 11px;
+    border-left: 3px solid var(--accent);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    background: var(--accent-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .md-blockquote-p {
+    margin: 0;
+    font-size: var(--text-sm);
+    color: var(--text-primary);
+    line-height: var(--leading-normal);
+  }
+
+  .md-hr {
+    border: none;
+    border-top: 1px solid var(--border-default);
+    margin: 4px 0;
+  }
+
+  .md-table-wrap {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+  }
+
+  .md-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: var(--text-sm);
+    line-height: var(--leading-normal);
+    word-break: normal;
+    overflow-wrap: break-word;
+  }
+
+  .md-table th {
+    padding: 7px 10px;
+    font-weight: 600;
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+    border-bottom: 1px solid var(--border-strong);
+    white-space: nowrap;
+    min-width: 72px;
+  }
+
+  .md-table td {
+    padding: 6px 10px;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border-subtle);
+    vertical-align: top;
+    min-width: 84px;
+    max-width: 280px;
+    white-space: normal;
+    word-break: normal;
+    overflow-wrap: break-word;
+  }
+
+  .md-table td:first-child {
+    min-width: 72px;
+    color: var(--text-primary);
+  }
+
+  .md-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+
+  .md-table tbody tr:nth-child(even) {
+    background: var(--bg-subtle);
+  }
+
+  .md-table tbody tr:hover {
+    background: var(--bg-hover);
+  }
+
+  .md-table strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .md-table .inline-code {
+    font-size: 0.88em;
+    overflow-wrap: break-word;
+  }
+
   .inline-code {
-    font-size: 0.9em;
+    font-size: 0.88em;
     padding: 1px 5px;
     border-radius: var(--radius-xs);
-    background: var(--bg-subtle);
+    background: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
-    color: var(--text-primary);
+    color: var(--accent);
+    overflow-wrap: break-word;
+  }
+
+  .md-strike {
+    color: var(--text-muted);
+    text-decoration: line-through;
+  }
+
+  .md-link {
+    color: var(--accent);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .md-link:hover {
+    color: var(--accent-hover);
   }
 
   .code-block {
@@ -1679,7 +1700,7 @@
 
   .suggestions-label {
     font-size: var(--text-2xs);
-    color: var(--text-faint);
+    color: var(--text-muted);
     font-weight: 500;
   }
 
@@ -1693,11 +1714,11 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 4px 9px;
+    padding: 4px 10px;
     border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-primary);
     font-size: var(--text-xs);
     text-align: left;
     cursor: pointer;
@@ -1709,7 +1730,7 @@
 
   .suggestion-chip:hover:not(:disabled) {
     background: var(--bg-hover);
-    border-color: var(--border-default);
+    border-color: var(--border-strong);
     color: var(--text-primary);
   }
 

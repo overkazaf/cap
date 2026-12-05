@@ -37,6 +37,7 @@
   import NoteDrawer from './components/NoteDrawer.svelte'
   import WorkspaceSwitcher from './components/WorkspaceSwitcher.svelte'
   import StageShell from './components/StageShell.svelte'
+  import PremiumPlaceholderPanel from './components/PremiumPlaceholderPanel.svelte'
   import OnboardingWelcomeModal from './components/OnboardingWelcomeModal.svelte'
   import OnboardingTour from './components/OnboardingTour.svelte'
   import OnboardingChecklist from './components/OnboardingChecklist.svelte'
@@ -98,6 +99,7 @@
 
   const SIDEBAR_KEY = 'cap.ui.sidebarExpanded'
   const GITHUB_REPO_URL = 'https://github.com/overkazaf/cap'
+  const DISCORD_COMMUNITY_URL = 'https://discord.gg/yz6QDy4WCK'
 
   let sidebarExpanded = true
   let utilityMenuOpen = false
@@ -134,7 +136,7 @@
       rt.BrowserOpenURL(url)
       return
     }
-    window.open(url, '_blank', 'noopener')
+    window.open(url, '_blank', 'noopener,noreferrer')
   }
 
   function toggleSidebar() {
@@ -573,10 +575,12 @@
     { id: 're-emulate', label: $t('common.nav.pages.re-emulate.label'), icon: 'cpu', badge: reJobRunning },
     { id: 're-crypto', label: $t('common.nav.pages.re-crypto.label'), icon: 'key' },
     { id: 're-defense', label: $t('common.nav.pages.re-defense.label'), icon: 'shield' },
+    { id: 'pro-deobf', label: $t('common.nav.pages.pro-deobf.label'), icon: 'cpu', badge: 'PRO' },
   ]
   $: publishHubTabs = [
     { id: 'gateway', label: $t('common.nav.pages.gateway.label'), icon: 'globe', badge: gatewayRunning },
     { id: 'terminal', label: $t('common.nav.pages.terminal.label'), icon: 'terminal' },
+    { id: 'pro-cluster', label: $t('common.nav.pages.pro-cluster.label'), icon: 'globe', badge: 'PRO' },
   ]
 
   $: paletteCommands = [
@@ -848,6 +852,15 @@
       badge: 'overkazaf/cap',
       run: () => openExternal(GITHUB_REPO_URL),
     },
+    {
+      id: 'link:discord',
+      label: $t('common.palette.commands.joinDiscord'),
+      category: $t('common.palette.categories.links'),
+      icon: 'external-link',
+      keywords: 'discord community chat support help forum 社区 讨论群 交流 帮助',
+      badge: 'Discord',
+      run: () => openExternal(DISCORD_COMMUNITY_URL),
+    },
   ]
 </script>
 
@@ -933,6 +946,18 @@
     </nav>
 
     <div class="sidebar-footer">
+      <button
+        type="button"
+        class="rail-action rail-discord"
+        title={$t('common.sidebar.discordTooltip')}
+        on:click={() => openExternal(DISCORD_COMMUNITY_URL)}
+      >
+        <Icon name="send" size={15} />
+        {#if sidebarExpanded}
+          <span class="rail-action-label">{$t('common.sidebar.discord')}</span>
+          <Icon name="external-link" size={11} />
+        {/if}
+      </button>
       <button
         class="rail-action"
         class:active={$currentPage === 'settings'}
@@ -1244,6 +1269,8 @@
             <RELab section="re-crypto" />
           {:else if activeReverseTab === 're-defense'}
             <RELab section="re-defense" />
+          {:else if activeReverseTab === 'pro-deobf'}
+            <PremiumPlaceholderPanel moduleId="pro-deobf" />
           {:else}
             <RELab section="re-static" />
           {/if}
@@ -1260,6 +1287,8 @@
         >
           {#if activePublishTab === 'terminal'}
             <Terminal />
+          {:else if activePublishTab === 'pro-cluster'}
+            <PremiumPlaceholderPanel moduleId="pro-cluster" />
           {:else}
             <Gateway />
           {/if}
@@ -1690,6 +1719,12 @@
   .rail-action:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  .rail-action.rail-discord:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
   }
 
   .rail-action.active {

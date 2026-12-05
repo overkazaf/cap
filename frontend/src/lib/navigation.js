@@ -9,7 +9,7 @@ export const DEFAULT_STAGE_SUBTABS = {
 }
 
 export const stageSubTabs = writable({ ...DEFAULT_STAGE_SUBTABS })
-export const pipelineHubTab = writable('overview') // 'overview' | 'harness' | 'notebook' | 'parity'
+export const pipelineHubTab = writable('overview') // 'overview' | 'workspaces' | 'harness' | 'notebook' | 'parity' | 'marketplace'
 
 export function isRESection(pageId) {
   return RE_SECTION_IDS.includes(pageId)
@@ -19,6 +19,7 @@ export function isRESection(pageId) {
 // canonical 4-workspace hubs + sub-tabs.
 const LEGACY_ROUTES = {
   notebook: { page: 'pipeline', hubTab: 'notebook' },
+  marketplace: { page: 'pipeline', hubTab: 'marketplace' },
   'stage-intake': { page: 'capture-hub', subTab: 'capture' },
   'stage-1-intake': { page: 'capture-hub', subTab: 'capture' },
   capture: { page: 'capture-hub', subTab: 'capture' },
@@ -39,10 +40,12 @@ const LEGACY_ROUTES = {
   'stage-4-emulate': { page: 'reverse-hub', subTab: 're-emulate' },
   're-emulate': { page: 'reverse-hub', subTab: 're-emulate' },
   're-crypto': { page: 'reverse-hub', subTab: 're-crypto' },
+  'pro-deobf': { page: 'reverse-hub', subTab: 'pro-deobf' },
   'stage-gateway': { page: 'publish-hub', subTab: 'gateway' },
   'stage-5-gateway': { page: 'publish-hub', subTab: 'gateway' },
   gateway: { page: 'publish-hub', subTab: 'gateway' },
   terminal: { page: 'publish-hub', subTab: 'terminal' },
+  'pro-cluster': { page: 'publish-hub', subTab: 'pro-cluster' },
 }
 
 export function setStageSubTab(stageId, subTab) {
@@ -130,9 +133,10 @@ export const PAGE_GROUPS = [
   { id: 'footer', label: 'System', labelKey: 'common.nav.groups.tools' },
 ]
 
-// All 15 individual sub-tools for 1-keystroke Command Palette (⌘K) access
+// All individual sub-tools for 1-keystroke Command Palette (⌘K) access
 export const SUB_TOOLS = [
   { id: 'notebook', stageId: 'pipeline', hubTab: 'notebook', icon: 'bookmark', labelKey: 'common.nav.pages.notebook.label', titleKey: 'common.nav.pages.notebook.title', subtitleKey: 'common.nav.pages.notebook.subtitle', stageNum: '01' },
+  { id: 'marketplace', stageId: 'pipeline', hubTab: 'marketplace', icon: 'box', labelKey: 'common.nav.pages.marketplace.label', titleKey: 'common.nav.pages.marketplace.title', subtitleKey: 'common.nav.pages.marketplace.subtitle', stageNum: '01' },
   { id: 'flows', stageId: 'capture-hub', subTab: 'flows', icon: 'activity', labelKey: 'common.nav.pages.flows.label', titleKey: 'common.nav.pages.flows.title', subtitleKey: 'common.nav.pages.flows.subtitle', stageNum: '02' },
   { id: 'capture', stageId: 'capture-hub', subTab: 'capture', icon: 'radio', labelKey: 'common.nav.pages.capture.label', titleKey: 'common.nav.pages.capture.title', subtitleKey: 'common.nav.pages.capture.subtitle', stageNum: '02' },
   { id: 'rules', stageId: 'capture-hub', subTab: 'rules', icon: 'sliders', labelKey: 'common.nav.pages.rules.label', titleKey: 'common.nav.pages.rules.title', subtitleKey: 'common.nav.pages.rules.subtitle', stageNum: '02' },
@@ -144,8 +148,10 @@ export const SUB_TOOLS = [
   { id: 're-emulate', stageId: 'reverse-hub', subTab: 're-emulate', icon: 'cpu', labelKey: 'common.nav.pages.re-emulate.label', titleKey: 'common.nav.pages.re-emulate.title', subtitleKey: 'common.nav.pages.re-emulate.subtitle', stageNum: '03' },
   { id: 're-crypto', stageId: 'reverse-hub', subTab: 're-crypto', icon: 'key', labelKey: 'common.nav.pages.re-crypto.label', titleKey: 'common.nav.pages.re-crypto.title', subtitleKey: 'common.nav.pages.re-crypto.subtitle', stageNum: '03' },
   { id: 're-defense', stageId: 'reverse-hub', subTab: 're-defense', icon: 'shield', labelKey: 'common.nav.pages.re-defense.label', titleKey: 'common.nav.pages.re-defense.title', subtitleKey: 'common.nav.pages.re-defense.subtitle', stageNum: '03' },
+  { id: 'pro-deobf', stageId: 'reverse-hub', subTab: 'pro-deobf', icon: 'cpu', labelKey: 'common.nav.pages.pro-deobf.label', titleKey: 'common.nav.pages.pro-deobf.title', subtitleKey: 'common.nav.pages.pro-deobf.subtitle', stageNum: 'PRO' },
   { id: 'gateway', stageId: 'publish-hub', subTab: 'gateway', icon: 'globe', labelKey: 'common.nav.pages.gateway.label', titleKey: 'common.nav.pages.gateway.title', subtitleKey: 'common.nav.pages.gateway.subtitle', stageNum: '04' },
   { id: 'terminal', stageId: 'publish-hub', subTab: 'terminal', icon: 'terminal', shortcut: '0', labelKey: 'common.nav.pages.terminal.label', titleKey: 'common.nav.pages.terminal.title', subtitleKey: 'common.nav.pages.terminal.subtitle', stageNum: '04' },
+  { id: 'pro-cluster', stageId: 'publish-hub', subTab: 'pro-cluster', icon: 'globe', labelKey: 'common.nav.pages.pro-cluster.label', titleKey: 'common.nav.pages.pro-cluster.title', subtitleKey: 'common.nav.pages.pro-cluster.subtitle', stageNum: 'PRO' },
   { id: 'settings', stageId: 'settings', icon: 'settings', shortcut: ',', labelKey: 'common.nav.pages.settings.label', titleKey: 'common.nav.pages.settings.title', subtitleKey: 'common.nav.pages.settings.subtitle', stageNum: 'SYS' },
 ]
 

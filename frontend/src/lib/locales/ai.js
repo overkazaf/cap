@@ -14,6 +14,7 @@ registerMessages('ai', {
       general: 'GENERAL',
     },
     providers: {
+      cap_free_relay: 'DeepSeek Free Trial (Relay)',
       openai_compat: 'OpenAI Compatible',
       anthropic: 'Anthropic Claude',
       gemini: 'Google Gemini',
@@ -346,6 +347,7 @@ registerMessages('ai', {
       general: 'GENERAL',
     },
     providers: {
+      cap_free_relay: 'DeepSeek 免费体验（中转）',
       openai_compat: 'OpenAI 兼容接口',
       anthropic: 'Anthropic Claude',
       gemini: 'Google Gemini',

@@ -140,6 +140,24 @@ func normalizeProfileDefaults(p ProviderConfig) ProviderConfig {
 	p.APIKey = strings.TrimSpace(p.APIKey)
 	p.ClearAPIKey = false
 
+	if p.Provider == ProviderCAPFreeRelay {
+		if p.BaseURL == "" {
+			p.BaseURL = ResolveDefaultFreeRelayURL()
+		}
+		if p.Model == "" {
+			p.Model = FreeRelayDefaultModel
+		}
+		if p.Name == "" {
+			p.Name = FreeRelayProfileName
+		}
+		if p.MaxTokens <= 0 {
+			p.MaxTokens = FreeRelayDefaultMaxTokens
+		}
+		if p.TimeoutSec <= 0 {
+			p.TimeoutSec = FreeRelayDefaultTimeoutSec
+		}
+	}
+
 	if p.Name == "" && p.Provider != "" {
 		if p.Model != "" {
 			p.Name = p.Provider + " (" + p.Model + ")"

@@ -194,11 +194,33 @@ type CopilotChatRequest struct {
 	CaseID         string `json:"case_id"`
 	Module         string `json:"module"` // active module: flows | capture | re-static | frida | trace | re-emulate | re-crypto | re-defense | gateway | terminal | pipeline
 	Message        string `json:"message"`
+	TargetPlatform string `json:"target_platform,omitempty"` // optional active target platform: android | web | ios | miniapp | desktop
 	SelectedFlowID string `json:"selected_flow_id,omitempty"`
 	DeviceSerial   string `json:"device_serial,omitempty"`
 	ProfileID      string `json:"profile_id,omitempty"`
 	Locale         string `json:"locale,omitempty"`
 	MaxSteps       int    `json:"max_steps,omitempty"` // -1 = unlimited, 1..200 = finite cap, 0 = persisted store default
+}
+
+// FormatCopilotTargetPlatform formats a normalized target platform identifier
+// into a concise human-readable label for Copilot prompt context.
+func FormatCopilotTargetPlatform(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "android", "apk", "mobile_android":
+		return "android (Android APK / Native)"
+	case "web", "h5", "web/h5", "browser", "js":
+		return "web (Web/H5)"
+	case "ios", "ipa", "iphone", "ipad", "apple":
+		return "ios (iOS/IPA)"
+	case "miniapp", "miniprogram", "mini-app", "mini-program", "wxapkg", "wechat":
+		return "miniapp (Mini Program / wxapkg)"
+	case "desktop", "protocol", "desktop/protocol", "electron", "pc", "api":
+		return "desktop (Desktop/Protocol)"
+	default:
+		return strings.TrimSpace(raw)
+	}
 }
 
 // CopilotEvent streams live progress updates during a Copilot turn.
@@ -1297,6 +1319,9 @@ func buildCopilotUserPrompt(
 ) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Active Module: %s\n", module)
+	if tp := FormatCopilotTargetPlatform(req.TargetPlatform); tp != "" {
+		fmt.Fprintf(&b, "Target Platform: %s\n", tp)
+	}
 	if s := strings.TrimSpace(req.SelectedFlowID); s != "" {
 		fmt.Fprintf(&b, "Selected Flow ID: %s\n", s)
 	}

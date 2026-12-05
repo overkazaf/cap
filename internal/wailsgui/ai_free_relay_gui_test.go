@@ -54,4 +54,21 @@ func TestFreeRelayGUIStatusAndActivation(t *testing.T) {
 	if status2.CurrentRelayURL != "https://tencent-relay.example.cn/v1" {
 		t.Fatalf("CurrentRelayURL = %q, want https://tencent-relay.example.cn/v1", status2.CurrentRelayURL)
 	}
+
+	// Verify live quota snapshot surfaces via GetFreeRelayStatus.
+	ai.ResetLatestFreeRelayQuota()
+	t.Cleanup(ai.ResetLatestFreeRelayQuota)
+	ai.RecordLatestFreeRelayQuota(&ai.RelayQuotaInfo{
+		Limit:     50,
+		Remaining: 42,
+		ResetAt:   "2026-12-06T00:00:00Z",
+		Plan:      "free-trial",
+	})
+	status3, err := app.GetFreeRelayStatus()
+	if err != nil {
+		t.Fatalf("third GetFreeRelayStatus() error: %v", err)
+	}
+	if status3.Quota == nil || status3.Quota.Limit != 50 || status3.Quota.Remaining != 42 {
+		t.Fatalf("expected live Quota in GetFreeRelayStatus, got %+v", status3.Quota)
+	}
 }

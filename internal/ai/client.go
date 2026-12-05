@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/overkazaf/cap/internal/buildinfo"
 )
 
 const (
@@ -53,9 +55,13 @@ type providerHTTPError struct {
 	StatusCode int
 	Message    string        // already redacted via RedactLiteralSecrets
 	RetryAfter time.Duration // parsed Retry-After duration (> 0 when present)
+	NoRetry    bool          // true for non-retryable quota/auth errors (e.g. free relay 429)
 }
 
 func (e *providerHTTPError) Error() string {
+	if e.Provider == ProviderCAPFreeRelay && strings.TrimSpace(e.Message) != "" {
+		return e.Message
+	}
 	return fmt.Sprintf("%s HTTP %d: %s", e.Provider, e.StatusCode, e.Message)
 }
 
@@ -263,6 +269,9 @@ func IsTransientAIError(err error) (transient bool, statusCode int) {
 	}
 	var httpErr *providerHTTPError
 	if errors.As(err, &httpErr) {
+		if httpErr.NoRetry {
+			return false, httpErr.StatusCode
+		}
 		return isTransientHTTPStatus(httpErr.StatusCode), httpErr.StatusCode
 	}
 	var trErr *providerTransportError
@@ -485,7 +494,7 @@ func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseU
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	wantStream := onDelta != nil && (p.Provider == ProviderOpenAICompat || p.Provider == ProviderAnthropic || p.Provider == ProviderOllama)
+	wantStream := onDelta != nil && (p.Provider == ProviderOpenAICompat || p.Provider == ProviderCAPFreeRelay || p.Provider == ProviderAnthropic || p.Provider == ProviderOllama)
 
 	var (
 		endpoint string
@@ -495,7 +504,7 @@ func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseU
 	)
 
 	switch p.Provider {
-	case ProviderOpenAICompat:
+	case ProviderOpenAICompat, ProviderCAPFreeRelay:
 		endpoint = joinEndpoint(baseURL, "/chat/completions")
 		body := map[string]any{
 			"model": p.Model,
@@ -510,7 +519,7 @@ func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseU
 			body["stream"] = true
 		}
 		payload, err = json.Marshal(body)
-		if p.APIKey != "" {
+		if p.Provider == ProviderOpenAICompat && p.APIKey != "" {
 			headers["Authorization"] = "Bearer " + p.APIKey
 		}
 
@@ -619,6 +628,11 @@ func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseU
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	if p.Provider == ProviderCAPFreeRelay {
+		if _, signErr := AttachFreeRelayHeaders(req.Header, req.Method, req.URL.Path, p.Model, payload, buildinfo.Version()); signErr != nil {
+			return nil, sanitizeProviderError(signErr, secrets...)
+		}
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -632,6 +646,14 @@ func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseU
 	}
 	defer resp.Body.Close()
 
+	var relayQuota *RelayQuotaInfo
+	if p.Provider == ProviderCAPFreeRelay {
+		relayQuota = ParseRelayQuotaHeaders(resp.Header)
+		if relayQuota != nil {
+			RecordLatestFreeRelayQuota(relayQuota)
+		}
+	}
+
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		respBody, readErr := readBoundedBody(resp.Body, maxResponseBodyBytes)
 		if readErr != nil {
@@ -641,6 +663,20 @@ func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseU
 				Message:   RedactLiteralSecrets(fmt.Sprintf("read %s error response: %v", p.Provider, readErr), secrets...),
 				Transient: transient,
 				Timeout:   timedOut,
+			}
+		}
+		if p.Provider == ProviderCAPFreeRelay {
+			formatted := FormatFreeRelayQuotaError(resp.StatusCode, string(respBody), relayQuota)
+			redactedMsg := RedactLiteralSecrets(formatted, secrets...)
+			noRetry := resp.StatusCode == http.StatusTooManyRequests ||
+				resp.StatusCode == http.StatusUnauthorized ||
+				resp.StatusCode == http.StatusForbidden
+			return nil, &providerHTTPError{
+				Provider:   p.Provider,
+				StatusCode: resp.StatusCode,
+				Message:    redactedMsg,
+				RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+				NoRetry:    noRetry,
 			}
 		}
 		msg := extractAPIErrorMessage(respBody)
@@ -864,7 +900,7 @@ func combineThinking(parts ...string) string {
 
 func parseProviderResponse(provider string, body []byte) (*CompletionResponse, error) {
 	switch provider {
-	case ProviderOpenAICompat:
+	case ProviderOpenAICompat, ProviderCAPFreeRelay:
 		var resp struct {
 			Choices []struct {
 				Message struct {
@@ -1182,7 +1218,7 @@ func readProviderStreamResponse(provider, contentType string, body io.Reader, ma
 	sr := newBoundedStreamReader(body, maxBytes)
 
 	// Transparent fallback for servers that omit Content-Type (or send non-SSE JSON).
-	if (provider == ProviderOpenAICompat || provider == ProviderAnthropic) && !strings.Contains(contentType, "text/event-stream") {
+	if (provider == ProviderOpenAICompat || provider == ProviderCAPFreeRelay || provider == ProviderAnthropic) && !strings.Contains(contentType, "text/event-stream") {
 		first, err := peekFirstNonSpaceByte(sr.br)
 		if err != nil {
 			if errors.Is(err, io.EOF) {
@@ -1200,7 +1236,7 @@ func readProviderStreamResponse(provider, contentType string, body io.Reader, ma
 	}
 
 	switch provider {
-	case ProviderOpenAICompat:
+	case ProviderOpenAICompat, ProviderCAPFreeRelay:
 		return parseOpenAISSEStream(sr, onDelta)
 	case ProviderAnthropic:
 		return parseAnthropicSSEStream(sr, onDelta)

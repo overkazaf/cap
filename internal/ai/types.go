@@ -189,6 +189,7 @@ type ProviderPreset struct {
 // ListProviderPresets returns built-in presets for major cloud and local LLM providers.
 func ListProviderPresets() []ProviderPreset {
 	return []ProviderPreset{
+		FreeRelayPreset(),
 		{
 			ID:              "openai",
 			Name:            "OpenAI",
@@ -364,10 +365,10 @@ type TestConnectionResult struct {
 	CompletionTokens int    `json:"completion_tokens,omitempty"`
 }
 
-// IsValidProvider reports whether p is one of the 4 supported provider identifiers.
+// IsValidProvider reports whether p is one of the supported provider identifiers.
 func IsValidProvider(p string) bool {
 	switch strings.TrimSpace(p) {
-	case ProviderOpenAICompat, ProviderAnthropic, ProviderGemini, ProviderOllama:
+	case ProviderOpenAICompat, ProviderCAPFreeRelay, ProviderAnthropic, ProviderGemini, ProviderOllama:
 		return true
 	default:
 		return false

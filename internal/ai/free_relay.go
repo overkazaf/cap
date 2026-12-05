@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/overkazaf/cap/internal/ai/devicefp"
 )
@@ -62,6 +63,9 @@ var (
 		"deepseek-chat",
 		"deepseek-reasoner",
 	}
+
+	latestFreeRelayQuotaMu sync.RWMutex
+	latestFreeRelayQuota   *RelayQuotaInfo
 )
 
 // RelayQuotaInfo captures per-device quota metadata returned by the Tencent
@@ -74,6 +78,40 @@ type RelayQuotaInfo struct {
 	DeviceFP        string `json:"device_fp,omitempty"`
 	DeviceFPPreview string `json:"device_fp_preview,omitempty"`
 	AuthEngine      string `json:"auth_engine,omitempty"`
+}
+
+func cloneRelayQuotaInfo(q *RelayQuotaInfo) *RelayQuotaInfo {
+	if q == nil {
+		return nil
+	}
+	cp := *q
+	return &cp
+}
+
+// RecordLatestFreeRelayQuota stores the latest quota metadata parsed from a
+// Tencent Cloud free-relay HTTP response in a thread-safe manner.
+func RecordLatestFreeRelayQuota(q *RelayQuotaInfo) {
+	if q == nil {
+		return
+	}
+	latestFreeRelayQuotaMu.Lock()
+	latestFreeRelayQuota = cloneRelayQuotaInfo(q)
+	latestFreeRelayQuotaMu.Unlock()
+}
+
+// GetLatestFreeRelayQuota returns a copy of the most recently observed
+// free-relay quota snapshot, or nil if none has been observed yet.
+func GetLatestFreeRelayQuota() *RelayQuotaInfo {
+	latestFreeRelayQuotaMu.RLock()
+	defer latestFreeRelayQuotaMu.RUnlock()
+	return cloneRelayQuotaInfo(latestFreeRelayQuota)
+}
+
+// ResetLatestFreeRelayQuota clears the cached free-relay quota snapshot.
+func ResetLatestFreeRelayQuota() {
+	latestFreeRelayQuotaMu.Lock()
+	latestFreeRelayQuota = nil
+	latestFreeRelayQuotaMu.Unlock()
 }
 
 // ResolveDefaultFreeRelayURL returns the active default relay base URL,

@@ -15,6 +15,10 @@
   import { activeRECase } from '../lib/notebookState.js'
   import { activeWorkspace } from '../lib/workspaceState.js'
   import {
+    activeTargetPlatform,
+    pendingPlatformCopilotPrompt,
+  } from '../lib/platformWorkflow.js'
+  import {
     EVENT_AI_COPILOT,
     copilotSession,
     copilotRunning,
@@ -143,6 +147,36 @@
     const normalized = normalizeCopilotModule(activeModule)
     if (normalized !== $copilotContextModule) {
       setCopilotContextModule(normalized)
+    }
+  }
+
+  // Consume pending platform stage prompt dispatched from PlatformPipelineCard ("Ask Cipher")
+  let lastConsumedPlatformPromptTs = 0
+  $: if (
+    $pendingPlatformCopilotPrompt &&
+    $pendingPlatformCopilotPrompt.ts &&
+    $pendingPlatformCopilotPrompt.ts !== lastConsumedPlatformPromptTs
+  ) {
+    const pending = $pendingPlatformCopilotPrompt
+    lastConsumedPlatformPromptTs = pending.ts
+    pendingPlatformCopilotPrompt.set(null)
+    if (pending.module) {
+      setCopilotContextModule(pending.module)
+    }
+    if (pending.prompt) {
+      if ($copilotRunning) {
+        inputText = pending.prompt
+        void tick().then(() => {
+          resizeComposer()
+          textareaEl?.focus?.()
+        })
+      } else {
+        void submitPrompt(pending.prompt, {
+          caseId: pending.caseId || effectiveCaseId,
+          module: pending.module || effectiveModule,
+          targetPlatform: pending.platformId || $activeTargetPlatform,
+        })
+      }
     }
   }
 
@@ -330,7 +364,7 @@
     textareaEl.style.height = `${nextHeight}px`
   }
 
-  async function submitPrompt(rawText) {
+  async function submitPrompt(rawText, opts = null) {
     const clean = String(rawText ?? inputText).trim()
     if (!clean) return
 
@@ -354,8 +388,9 @@
     try {
       await sendAICopilotMessage(
         {
-          case_id: effectiveCaseId,
-          module: effectiveModule,
+          case_id: opts?.caseId || effectiveCaseId,
+          module: opts?.module || effectiveModule,
+          target_platform: opts?.targetPlatform || $activeTargetPlatform,
           message: clean,
           selected_flow_id: $copilotSelectedFlowId,
           max_steps: $copilotMaxSteps,

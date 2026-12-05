@@ -1,15 +1,20 @@
 package ai
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/overkazaf/cap/internal/ai/devicefp"
+	"github.com/overkazaf/cap/internal/buildinfo"
 )
 
 func TestFreeRelayPresetAndEnvOverrides(t *testing.T) {
@@ -215,4 +220,180 @@ func TestStoreActivateFreeTrialDeepSeekPersistenceAndRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestClientFreeRelayCompleteStreamQuotaAnd429NoRetry(t *testing.T) {
+	const testKey = "tencent-relay-integration-secret"
+	t.Setenv(EnvFreeRelayKey, testKey)
+	ResetLatestFreeRelayQuota()
+	t.Cleanup(ResetLatestFreeRelayQuota)
+
+	verifySignedRequest := func(t *testing.T, r *http.Request, body []byte, wantModel string) {
+		t.Helper()
+		fp := r.Header.Get(devicefp.HeaderDeviceFP)
+		ts := r.Header.Get(devicefp.HeaderTimestamp)
+		nonce := r.Header.Get(devicefp.HeaderNonce)
+		sig := r.Header.Get(devicefp.HeaderClientAuth)
+		engine := r.Header.Get(devicefp.HeaderAuthEngine)
+		appVer := r.Header.Get(HeaderCAPAppVersion)
+
+		if fp == "" || ts == "" || nonce == "" || sig == "" {
+			t.Errorf("missing free relay auth headers: fp=%q ts=%q nonce=%q sig=%q", fp, ts, nonce, sig)
+			return
+		}
+		if engine != devicefp.EngineName() {
+			t.Errorf("X-CAP-Auth-Engine = %q, want %q", engine, devicefp.EngineName())
+		}
+		if appVer != buildinfo.Version() {
+			t.Errorf("X-CAP-App-Version = %q, want %q", appVer, buildinfo.Version())
+		}
+		if r.Header.Get("Authorization") != "" {
+			t.Errorf("expected no Authorization header for zero-API-key free relay, got %q", r.Header.Get("Authorization"))
+		}
+
+		bodySum := sha256.Sum256(body)
+		canonical := devicefp.CanonicalRelaySigningString(
+			fp,
+			ts,
+			nonce,
+			r.Method,
+			r.URL.Path,
+			wantModel,
+			hex.EncodeToString(bodySum[:]),
+		)
+		mac := hmac.New(sha256.New, []byte(testKey))
+		_, _ = mac.Write([]byte(canonical))
+		wantSig := hex.EncodeToString(mac.Sum(nil))
+		if sig != wantSig {
+			t.Errorf("HMAC mismatch:\n got  %s\n want %s", sig, wantSig)
+		}
+	}
+
+	var mode atomic.Int32 // 0 = JSON Complete, 1 = SSE Stream, 2 = HTTP 429 Quota Exhausted
+	var hits atomic.Int32
+
+	srvURL, attach := startLocalHTTPTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		verifySignedRequest(t, r, body, "deepseek-chat")
+
+		switch mode.Load() {
+		case 0:
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(HeaderCAPQuotaLimit, "50")
+			w.Header().Set(HeaderCAPQuotaRemaining, "49")
+			w.Header().Set(HeaderCAPQuotaReset, "2026-12-06T00:00:00Z")
+			w.Header().Set(HeaderCAPQuotaPlan, "free-trial")
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"OK from Tencent Relay","reasoning_content":"verified devicefp"}}],"usage":{"prompt_tokens":12,"completion_tokens":5}}`))
+
+		case 1:
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set(HeaderCAPQuotaLimit, "50")
+			w.Header().Set(HeaderCAPQuotaRemaining, "48")
+			w.Header().Set(HeaderCAPQuotaReset, "2026-12-06T00:00:00Z")
+			w.Header().Set(HeaderCAPQuotaPlan, "free-trial")
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"step1 \"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"Relay\"}}]}\n\n"))
+			_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n"))
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+
+		case 2:
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set(HeaderCAPQuotaLimit, "50")
+			w.Header().Set(HeaderCAPQuotaRemaining, "0")
+			w.Header().Set(HeaderCAPQuotaReset, "2026-12-06T00:00:00Z")
+			w.Header().Set(HeaderCAPQuotaPlan, "free-trial")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"daily free-trial limit reached"}}`))
+		}
+	}))
+
+	client := NewClient()
+	attach(client)
+	profile := BuildFreeTrialProfile(srvURL+"/v1", "deepseek-chat")
+
+	// 1. Non-streaming Client.Complete
+	mode.Store(0)
+	resp, err := client.Complete(context.Background(), profile, "sys", "hello")
+	if err != nil {
+		t.Fatalf("Client.Complete() error: %v", err)
+	}
+	if resp.Content != "OK from Tencent Relay" || resp.Thinking != "verified devicefp" {
+		t.Fatalf("unexpected Complete response: %+v", resp)
+	}
+	q1 := GetLatestFreeRelayQuota()
+	if q1 == nil || q1.Limit != 50 || q1.Remaining != 49 || q1.Plan != "free-trial" {
+		t.Fatalf("unexpected quota snapshot after Complete: %+v", q1)
+	}
+
+	// 2. Streaming Client.CompleteResilientStream
+	mode.Store(1)
+	var streamedThink, streamedContent strings.Builder
+	streamResp, err := client.CompleteResilientStream(
+		context.Background(),
+		profile,
+		"sys",
+		"stream hello",
+		RetryPolicy{MaxRetries: 2, BaseDelay: 5 * time.Millisecond, MaxDelay: 20 * time.Millisecond},
+		func(th, ct string) {
+			streamedThink.WriteString(th)
+			streamedContent.WriteString(ct)
+		},
+	)
+	if err != nil {
+		t.Fatalf("Client.CompleteResilientStream() error: %v", err)
+	}
+	if streamResp.Content != "Hello Relay!" || !strings.Contains(streamedThink.String(), "step1") || streamedContent.String() != "Hello Relay!" {
+		t.Fatalf("unexpected stream output: resp=%+v think=%q content=%q", streamResp, streamedThink.String(), streamedContent.String())
+	}
+	q2 := GetLatestFreeRelayQuota()
+	if q2 == nil || q2.Remaining != 48 {
+		t.Fatalf("unexpected quota snapshot after stream: %+v", q2)
+	}
+
+	// 3. HTTP 429 quota exhausted -> formatted cleanly AND NoRetry (must hit server exactly once!)
+	mode.Store(2)
+	hitsBefore := hits.Load()
+	retriesCalled := 0
+	_, err = client.CompleteResilient(
+		context.Background(),
+		profile,
+		"sys",
+		"over quota",
+		RetryPolicy{
+			MaxRetries: 3,
+			BaseDelay:  5 * time.Millisecond,
+			MaxDelay:   20 * time.Millisecond,
+			OnRetry: func(int, int, string, time.Duration) {
+				retriesCalled++
+			},
+		},
+	)
+	if err == nil {
+		t.Fatalf("expected error on HTTP 429 quota exhaustion")
+	}
+	if gotHits := hits.Load() - hitsBefore; gotHits != 1 {
+		t.Fatalf("expected exactly 1 request on HTTP 429 (NoRetry), got %d hits", gotHits)
+	}
+	if retriesCalled != 0 {
+		t.Fatalf("expected 0 retries on free-relay HTTP 429, got %d", retriesCalled)
+	}
+	if transient, code := IsTransientAIError(err); transient || code != http.StatusTooManyRequests {
+		t.Fatalf("IsTransientAIError(429 free relay) = (%v, %d), want (false, 429)", transient, code)
+	}
+	for _, needle := range []string{"HTTP 429", "0/50", "2026-12-06T00:00:00Z", "daily free-trial limit reached", "AI Settings"} {
+		if !strings.Contains(err.Error(), needle) {
+			t.Errorf("expected %q in formatted 429 error, got: %s", needle, err.Error())
+		}
+	}
+	q3 := GetLatestFreeRelayQuota()
+	if q3 == nil || q3.Remaining != 0 || q3.Limit != 50 {
+		t.Fatalf("expected quota snapshot updated on 429, got %+v", q3)
+	}
 }

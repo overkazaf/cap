@@ -18,6 +18,7 @@
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
   import Button from './Button.svelte'
+  import AIFreeTrialCard from './AIFreeTrialCard.svelte'
   import RESkillsPanel from './RESkillsPanel.svelte'
 
   const api = () => window?.go?.wailsgui?.App
@@ -487,6 +488,20 @@
     return val === key ? providerId : val
   }
 
+  async function handleFreeTrialActivated(pubCfg) {
+    if (pubCfg && typeof pubCfg === 'object') {
+      setAIConfigSnapshot(pubCfg)
+    }
+    const cfg = await refreshAIConfig()
+    if (destroyed) return
+    if (editorOpen && isEditingExisting && form.id === 'cap_free_deepseek') {
+      const updated = cfg?.profiles?.find((p) => p.id === 'cap_free_deepseek')
+      if (updated) {
+        loadProfileIntoEditor(updated)
+      }
+    }
+  }
+
   onMount(loadInitialData)
   onDestroy(() => {
     destroyed = true
@@ -511,6 +526,9 @@
       {/if}
     </div>
   </header>
+
+  <!-- Zero-API-Key Free Trial DeepSeek (Tencent Cloud Relay) -->
+  <AIFreeTrialCard onActivated={handleFreeTrialActivated} />
 
   <!-- Quick Provider Presets Strip -->
   <div class="pref-card cap-card">

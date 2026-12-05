@@ -270,6 +270,7 @@
   const GITHUB_PROFILE_URL = 'https://github.com/overkazaf'
   const GITHUB_REPO_URL = 'https://github.com/overkazaf/cap'
   const DOCS_URL = 'https://overkazaf.github.io/cap/'
+  const DISCORD_COMMUNITY_URL = 'https://discord.gg/yz6QDy4WCK'
 
   function openExternal(url) {
     if (!url) return
@@ -279,7 +280,7 @@
         return
       }
     } catch (_) {}
-    window.open(url, '_blank', 'noopener')
+    window.open(url, '_blank', 'noopener,noreferrer')
   }
 
   function copyDiagnostics() {
@@ -1168,6 +1169,18 @@
               </button>
             </div>
             <div class="meta-kv">
+              <span class="stat-k">{$t('tools.settings.about.discord')}</span>
+              <button
+                type="button"
+                class="about-link mono"
+                title={$t('tools.settings.about.openLinkTitle', { url: DISCORD_COMMUNITY_URL })}
+                on:click={() => openExternal(DISCORD_COMMUNITY_URL)}
+              >
+                <span>discord.gg/yz6QDy4WCK</span>
+                <Icon name="external-link" size={11} />
+              </button>
+            </div>
+            <div class="meta-kv">
               <span class="stat-k">{$t('tools.settings.about.license')}</span>
               <span class="stat-v">{$t('tools.settings.about.copyrightNotice')}</span>
             </div>
@@ -1187,9 +1200,28 @@
 
           <div class="pref-divider"></div>
 
+          <div class="about-community-card">
+            <div class="about-community-copy">
+              <div class="about-community-title">
+                <Icon name="send" size={14} />
+                <span>{$t('tools.settings.about.discordLabel')}</span>
+                <Badge variant="accent" size="xs" mono>discord.gg/yz6QDy4WCK</Badge>
+              </div>
+              <div class="pref-desc">{$t('tools.settings.about.discordDesc')}</div>
+            </div>
+            <Button variant="primary" size="sm" icon="external-link" on:click={() => openExternal(DISCORD_COMMUNITY_URL)}>
+              {$t('tools.settings.about.joinDiscord')}
+            </Button>
+          </div>
+
+          <div class="pref-divider"></div>
+
           <div class="about-footer">
             <Button variant="secondary" size="sm" icon="external-link" on:click={() => openExternal(GITHUB_REPO_URL)}>
               {$t('tools.settings.about.openGithub')}
+            </Button>
+            <Button variant="secondary" size="sm" icon="send" on:click={() => openExternal(DISCORD_COMMUNITY_URL)}>
+              {$t('tools.settings.about.joinDiscord')}
             </Button>
             <Button variant="secondary" size="sm" icon="copy" on:click={copyDiagnostics}>
               {$t('tools.settings.about.copyDiagnostics')}
@@ -1845,6 +1877,36 @@
   .about-link:hover {
     color: var(--accent-hover);
     text-decoration: underline;
+  }
+
+  .about-community-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+  }
+
+  .about-community-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .about-community-title {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
   }
 
   .about-footer {

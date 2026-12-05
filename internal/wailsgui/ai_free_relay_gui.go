@@ -11,14 +11,15 @@ import (
 // FreeRelayStatusInfo describes the client's hardware device fingerprint
 // authentication status and current Free Trial DeepSeek (Tencent Relay) state.
 type FreeRelayStatusInfo struct {
-	DeviceFPPreview  string   `json:"device_fp_preview"`
-	AuthEngine       string   `json:"auth_engine"`
-	DefaultRelayURL  string   `json:"default_relay_url"`
-	Active           bool     `json:"active"`
-	CurrentProfileID string   `json:"current_profile_id"`
-	CurrentModel     string   `json:"current_model"`
-	CurrentRelayURL  string   `json:"current_relay_url"`
-	SuggestedModels  []string `json:"suggested_models"`
+	DeviceFPPreview  string             `json:"device_fp_preview"`
+	AuthEngine       string             `json:"auth_engine"`
+	DefaultRelayURL  string             `json:"default_relay_url"`
+	Active           bool               `json:"active"`
+	CurrentProfileID string             `json:"current_profile_id"`
+	CurrentModel     string             `json:"current_model"`
+	CurrentRelayURL  string             `json:"current_relay_url"`
+	SuggestedModels  []string           `json:"suggested_models"`
+	Quota            *ai.RelayQuotaInfo `json:"quota,omitempty"`
 }
 
 // GetFreeRelayStatus returns the masked hardware device fingerprint preview,
@@ -39,6 +40,7 @@ func (a *App) GetFreeRelayStatus() (*FreeRelayStatusInfo, error) {
 		CurrentModel:    ai.FreeRelayDefaultModel,
 		CurrentRelayURL: defaultURL,
 		SuggestedModels: ai.FreeRelaySuggestedModels(),
+		Quota:           ai.GetLatestFreeRelayQuota(),
 	}
 
 	mgr, mgrErr := a.ensureAIManager()

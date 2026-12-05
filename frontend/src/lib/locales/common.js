@@ -145,6 +145,21 @@ registerMessages('common', {
           title: 'Workbench Shell',
           subtitle: 'Execute CLI, ADB & reverse-engineering commands',
         },
+        marketplace: {
+          label: 'Marketplace',
+          title: 'Case Marketplace',
+          subtitle: 'Anonymized reverse-engineering case deliverables preview & community showcase',
+        },
+        'pro-deobf': {
+          label: 'VMP/Deobf PRO',
+          title: 'VMP & Native Deobfuscation (PRO)',
+          subtitle: 'Enterprise LLVM/VMP lifting & automated deobfuscation architecture preview',
+        },
+        'pro-cluster': {
+          label: 'Cluster/Team PRO',
+          title: 'Cluster & Team Collaboration (PRO)',
+          subtitle: 'Multi-node signer cluster, device farm scheduling & RBAC architecture preview',
+        },
         settings: {
           label: 'Settings',
           title: 'Settings',
@@ -156,6 +171,8 @@ registerMessages('common', {
     sidebar: {
       commands: 'Commands',
       commandsTooltip: 'Command Palette ({mod}K)',
+      discord: 'Discord',
+      discordTooltip: 'Join official CAP Discord community (discord.gg/yz6QDy4WCK)',
       collapse: 'Collapse',
       collapseTooltip: 'Collapse sidebar ({mod}B)',
       expandTooltip: 'Expand sidebar ({mod}B)',
@@ -253,6 +270,7 @@ registerMessages('common', {
         toggleLanguage: 'Switch Language ({next})',
         setLanguage: 'Language: {lang}',
         openGithub: 'Open GitHub Repository',
+        joinDiscord: 'Join Discord Community',
       },
       badges: {
         active: 'Active',
@@ -481,6 +499,21 @@ registerMessages('common', {
           title: '工作台终端',
           subtitle: '执行 CLI、ADB 与逆向诊断命令',
         },
+        marketplace: {
+          label: '案例市场',
+          title: '逆向案例市场',
+          subtitle: '脱敏逆向案例交付件预览与社区展示',
+        },
+        'pro-deobf': {
+          label: 'VMP/反混淆 PRO',
+          title: 'VMP 与 Native 反混淆（PRO）',
+          subtitle: '企业级 LLVM/VMP 指令提升与自动化反混淆架构预览',
+        },
+        'pro-cluster': {
+          label: '集群/团队 PRO',
+          title: '集群调度与团队协作（PRO）',
+          subtitle: '多节点签名集群、真机群控与 RBAC 协作架构预览',
+        },
         settings: {
           label: '设置',
           title: '设置',
@@ -492,6 +525,8 @@ registerMessages('common', {
     sidebar: {
       commands: '命令面板',
       commandsTooltip: '打开命令面板 ({mod}K)',
+      discord: 'Discord 社区',
+      discordTooltip: '加入 CAP 官方 Discord 讨论社区 (discord.gg/yz6QDy4WCK)',
       collapse: '收起侧栏',
       collapseTooltip: '收起侧边栏 ({mod}B)',
       expandTooltip: '展开侧边栏 ({mod}B)',
@@ -589,6 +624,7 @@ registerMessages('common', {
         toggleLanguage: '切换界面语言（{next}）',
         setLanguage: '界面语言：{lang}',
         openGithub: '打开 GitHub 仓库',
+        joinDiscord: '加入 Discord 社区',
       },
       badges: {
         active: '当前页',

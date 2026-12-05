@@ -24,6 +24,8 @@ registerMessages('pipeline', {
       parity: 'Parity',
       notebook: 'Notebook',
       harness: 'AI Harness & Writeup',
+      marketplace: 'Marketplace',
+      previewPill: 'Preview',
     },
     status: {
       pending: 'Pending',
@@ -225,6 +227,7 @@ registerMessages('pipeline', {
       tabParity: 'Pipeline: Signature Parity & Promote',
       tabNotebook: 'Pipeline: Case Guide & Notes',
       tabHarness: 'Pipeline: Multi-Model Harness & Writeup',
+      tabMarketplace: 'Pipeline: Case Marketplace (Preview)',
       runIntake: 'Pipeline: Run APK Auto-Intake',
       importApk: 'Pipeline: New / Import APK Case',
     },
@@ -279,6 +282,8 @@ registerMessages('pipeline', {
       parity: '签名校验',
       notebook: '案例笔记',
       harness: 'AI 协同与报告',
+      marketplace: '案例市场',
+      previewPill: 'Preview',
     },
     status: {
       pending: '待开始',
@@ -480,6 +485,7 @@ registerMessages('pipeline', {
       tabParity: '流水线：签名校验与一键服务化',
       tabNotebook: '流水线：案例向导与笔记',
       tabHarness: '流水线：多模型逆向与报告工作室',
+      tabMarketplace: '流水线：逆向案例市场（预览）',
       runIntake: '流水线：一键运行 APK 自动初筛',
       importApk: '流水线：新建 / 导入 APK 案例',
     },

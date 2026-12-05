@@ -261,6 +261,9 @@ func (a *App) buildCopilotLiveContext(req ai.CopilotChatRequest, c *notes.Case) 
 	b.WriteString("### Active Workspace & Case\n")
 	fmt.Fprintf(&b, "- case_id: %s\n", req.CaseID)
 	fmt.Fprintf(&b, "- active_module: %s\n", firstNonEmpty(strings.TrimSpace(req.Module), "general"))
+	if tp := ai.FormatCopilotTargetPlatform(req.TargetPlatform); tp != "" {
+		fmt.Fprintf(&b, "- Target Platform: %s\n", tp)
+	}
 	if c != nil {
 		fmt.Fprintf(&b, "- name: %s\n", c.Name)
 		if c.PackageName != "" {

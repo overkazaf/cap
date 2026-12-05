@@ -17,6 +17,7 @@ export const DEFAULT_AI_CONFIG = {
 }
 
 export const AI_PROVIDER_PROTOCOLS = [
+  { id: 'cap_free_relay', label: 'DeepSeek Free Trial (Relay)' },
   { id: 'openai_compat', label: 'OpenAI Compatible' },
   { id: 'anthropic', label: 'Anthropic Claude' },
   { id: 'gemini', label: 'Google Gemini' },

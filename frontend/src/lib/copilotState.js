@@ -12,6 +12,7 @@ import {
   AI_COPILOT_DEFAULT_MAX_STEPS,
 } from './aiState.js'
 import { state as captureState } from './captureState.js'
+import { activeTargetPlatform } from './platformWorkflow.js'
 import {
   openSwarmExpandedPane,
   steerAISwarm,
@@ -1033,6 +1034,9 @@ export async function sendAICopilotMessage(req = {}, callbacks = {}) {
     req.profile_id !== undefined ? req.profile_id : get(activeAIProfile)?.id || ''
   ).trim()
   const activeLoc = String(req.locale || get(locale) || 'en').trim()
+  const targetPlatform = String(
+    req.target_platform !== undefined ? req.target_platform : get(activeTargetPlatform) || ''
+  ).trim()
   const maxSteps =
     req.max_steps !== undefined && req.max_steps !== 0
       ? normalizeCopilotMaxSteps(req.max_steps)
@@ -1042,6 +1046,7 @@ export async function sendAICopilotMessage(req = {}, callbacks = {}) {
     case_id: targetCaseId,
     module: mod,
     message: cleanMessage,
+    target_platform: targetPlatform,
     selected_flow_id: selectedFlowId,
     device_serial: deviceSerial,
     profile_id: profileId,

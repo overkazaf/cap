@@ -26,7 +26,7 @@
   import { copilotRunning } from '../lib/copilotState.js'
   import { reHarnessRunning } from '../lib/reHarnessState.js'
   import { navigate } from '../lib/navigation.js'
-  import { workspacesList, refreshWorkspaces } from '../lib/workspaceState.js'
+  import { workspacesList, activeWorkspace, refreshWorkspaces } from '../lib/workspaceState.js'
   import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatDuration, formatTime } from '../lib/format.js'
@@ -37,6 +37,8 @@
   import Button from '../components/Button.svelte'
   import REHarnessPanel from '../components/REHarnessPanel.svelte'
   import WorkspaceHubPanel from '../components/WorkspaceHubPanel.svelte'
+  import PlatformPipelineCard from '../components/PlatformPipelineCard.svelte'
+  import MarketplacePanel from '../components/MarketplacePanel.svelte'
   import Notebook from './Notebook.svelte'
 
   const api = () => window?.go?.wailsgui?.App
@@ -298,6 +300,14 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           icon: 'columns',
           keywords: 'harness multi model compare writeup arxiv consensus',
           run: () => pipelineHubTab.set('harness'),
+        },
+        {
+          id: 'pipeline.tab-marketplace',
+          label: _t('pipeline.commands.tabMarketplace'),
+          category: _t('pipeline.commands.category'),
+          icon: 'box',
+          keywords: 'marketplace cases showcase deliverables preview 案例 市场 预览',
+          run: () => pipelineHubTab.set('marketplace'),
         },
         {
           id: 'pipeline.run-intake',
@@ -1236,12 +1246,31 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           <span class="tab-ok-dot" aria-hidden="true"></span>
         {/if}
       </button>
+
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'marketplace'}
+        class="hub-tab"
+        class:active={activeTab === 'marketplace'}
+        on:click={() => pipelineHubTab.set('marketplace')}
+      >
+        <Icon name="box" size={13} />
+        <span>{$t('pipeline.tabs.marketplace')}</span>
+        <span class="tab-preview-pill">{$t('pipeline.tabs.previewPill')}</span>
+      </button>
     </div>
   </header>
 
   <!-- ==================== Tab 1: Pipeline Overview ==================== -->
   {#if activeTab === 'overview'}
     <div class="hub-scroll">
+      <!-- 0. Multi-Platform Adaptive RE Workflow Selector -->
+      <PlatformPipelineCard
+        workspaceId={$activeWorkspace?.id || ''}
+        caseId={$activeRECase?.id || ''}
+      />
+
       <!-- 1. Interactive 5-Stage Horizontal Visual Pipeline DAG -->
       <section class="panel-section" data-tour="pipeline-dag">
         <div class="section-head">
@@ -2159,6 +2188,12 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         onSelectOverview={() => pipelineHubTab.set('overview')}
       />
     </div>
+
+  <!-- ==================== Tab 6: Case Marketplace Preview ==================== -->
+  {:else if activeTab === 'marketplace'}
+    <div class="hub-scroll">
+      <MarketplacePanel />
+    </div>
   {/if}
 </div>
 
@@ -2469,6 +2504,21 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     border: 1px solid var(--border-default);
     font-size: 10px;
     color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .tab-preview-pill {
+    height: 15px;
+    padding: 0 5px;
+    border-radius: var(--radius-full);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
     display: inline-flex;
     align-items: center;
     justify-content: center;

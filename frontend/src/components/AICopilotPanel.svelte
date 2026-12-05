@@ -1,0 +1,1981 @@
+<script>
+  import { onMount, onDestroy, tick } from 'svelte'
+  import '../lib/locales/copilot.js'
+  import { t, translate } from '../lib/i18n.js'
+  import { toast } from '../lib/toast.js'
+  import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
+  import { activeAIProfile, isAIConfigured } from '../lib/aiState.js'
+  import { activeRECase } from '../lib/notebookState.js'
+  import { activeWorkspace } from '../lib/workspaceState.js'
+  import {
+    EVENT_AI_COPILOT,
+    copilotSession,
+    copilotRunning,
+    copilotLiveStatus,
+    copilotLiveToolSteps,
+    copilotContextModule,
+    copilotSelectedFlowId,
+    copilotAppliedActionIds,
+    normalizeCopilotModule,
+    getModulePromptGroup,
+    getQuickPromptsForModule,
+    getModuleIcon,
+    getActionIcon,
+    buildActionKey,
+    isSafeAutoApplyAction,
+    setCopilotContextModule,
+    setCopilotSelectedFlowId,
+    loadAICopilotSession,
+    sendAICopilotMessage,
+    cancelAICopilot,
+    clearAICopilotSession,
+    applyCopilotEvent,
+    executeCopilotUIAction,
+  } from '../lib/copilotState.js'
+  import Icon from './Icon.svelte'
+  import Button from './Button.svelte'
+
+  export let caseId = ''
+  export let activeModule = ''
+  export let compact = true
+  export let onSwitchToSwarm = null
+  export let onResumeSwarm = null
+
+  let destroyed = false
+  let unsubCopilotEvent = null
+
+  // Local UI state
+  let inputText = ''
+  let textareaEl = null
+  let feedEl = null
+  let confirmingClear = false
+  let clearing = false
+  let stopping = false
+  let showQuickPromptsTray = false
+  let expandedThinking = {}
+  let expandedTools = {}
+  let runningActions = {}
+
+  // Smart sticky-bottom auto-scroll
+  let autoFollow = true
+  let hasUnread = false
+  let programmaticScroll = false
+  let lastScrollSig = ''
+  let lastLoadedCaseId = '__init__'
+
+  // Resolve active case & module reactively
+  $: effectiveCaseId = String(caseId || $activeWorkspace?.case_id || $activeRECase?.id || '').trim()
+  $: effectiveWorkspaceName = String(
+    $activeWorkspace?.name || $activeRECase?.name || ''
+  ).trim()
+  $: effectiveModule = normalizeCopilotModule(activeModule || $copilotContextModule || 'flows')
+  $: moduleIcon = getModuleIcon(effectiveModule)
+  $: moduleLabel = $t(`copilot.modules.${effectiveModule}`)
+  $: quickPrompts = getQuickPromptsForModule(effectiveModule)
+  $: promptGroup = getModulePromptGroup(effectiveModule)
+  $: composerPlaceholder = resolvePlaceholder(effectiveModule, promptGroup, $t)
+
+  $: messages = Array.isArray($copilotSession?.messages) ? $copilotSession.messages : []
+  $: totalTokens =
+    (Number($copilotSession?.total_prompt_tokens) || 0) +
+    (Number($copilotSession?.total_completion_tokens) || 0)
+  $: hasMessages = messages.length > 0
+
+  // Keep shared module store synced when parent passes activeModule
+  $: if (activeModule) {
+    const normalized = normalizeCopilotModule(activeModule)
+    if (normalized !== $copilotContextModule) {
+      setCopilotContextModule(normalized)
+    }
+  }
+
+  // Load persisted session whenever active case changes
+  $: if (effectiveCaseId !== lastLoadedCaseId) {
+    const changed = lastLoadedCaseId !== '__init__'
+    lastLoadedCaseId = effectiveCaseId
+    if (changed) {
+      confirmingClear = false
+      expandedThinking = {}
+      expandedTools = {}
+    }
+    void loadAICopilotSession(effectiveCaseId)
+  }
+
+  // Auto-scroll signature tracks new messages, live status & live tool steps
+  $: scrollSig = [
+    messages.length,
+    messages.length > 0 ? messages[messages.length - 1]?.id || '' : '',
+    $copilotRunning ? 1 : 0,
+    $copilotLiveStatus || '',
+    $copilotLiveToolSteps.length,
+  ].join('|')
+
+  $: if (scrollSig !== lastScrollSig) {
+    lastScrollSig = scrollSig
+    if (autoFollow) {
+      void scrollToBottom()
+    } else if (hasMessages) {
+      hasUnread = true
+    }
+  }
+
+  function resolvePlaceholder(mod, group, tr) {
+    if (mod === 'flows') return tr('copilot.composer.placeholders.flows')
+    if (mod === 'capture') return tr('copilot.composer.placeholders.capture')
+    if (group === 'reverse') return tr('copilot.composer.placeholders.reverse')
+    if (group === 'publish') return tr('copilot.composer.placeholders.publish')
+    return tr('copilot.composer.placeholders.default')
+  }
+
+  function getActionCallbacks() {
+    return {
+      caseId: effectiveCaseId,
+      onSwitchToSwarm,
+      onResumeSwarm,
+    }
+  }
+
+  function handleCopilotEvent(ev) {
+    if (destroyed) return
+    applyCopilotEvent(ev, getActionCallbacks())
+  }
+
+  onMount(() => {
+    const rt = typeof window !== 'undefined' ? window?.runtime : null
+    if (rt?.EventsOn) {
+      unsubCopilotEvent = rt.EventsOn(EVENT_AI_COPILOT, handleCopilotEvent)
+    }
+  })
+
+  onDestroy(() => {
+    destroyed = true
+    if (typeof unsubCopilotEvent === 'function') {
+      try {
+        unsubCopilotEvent()
+      } catch (_) {}
+      unsubCopilotEvent = null
+    }
+  })
+
+  async function scrollToBottom() {
+    await tick()
+    if (!feedEl) return
+    programmaticScroll = true
+    feedEl.scrollTop = feedEl.scrollHeight
+    hasUnread = false
+    requestAnimationFrame(() => {
+      programmaticScroll = false
+    })
+  }
+
+  function handleFeedScroll() {
+    if (!feedEl || programmaticScroll) return
+    const distance = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight
+    const nearBottom = distance < 48
+    autoFollow = nearBottom
+    if (nearBottom) {
+      hasUnread = false
+    }
+  }
+
+  function resizeComposer() {
+    if (!textareaEl) return
+    textareaEl.style.height = 'auto'
+    const nextHeight = Math.min(132, Math.max(36, textareaEl.scrollHeight))
+    textareaEl.style.height = `${nextHeight}px`
+  }
+
+  async function submitPrompt(rawText) {
+    const clean = String(rawText ?? inputText).trim()
+    if (!clean || $copilotRunning) return
+
+    if (rawText === undefined) {
+      inputText = ''
+      await tick()
+      resizeComposer()
+    }
+    showQuickPromptsTray = false
+    confirmingClear = false
+    autoFollow = true
+
+    try {
+      await sendAICopilotMessage(
+        {
+          case_id: effectiveCaseId,
+          module: effectiveModule,
+          message: clean,
+          selected_flow_id: $copilotSelectedFlowId,
+        },
+        getActionCallbacks()
+      )
+    } catch (err) {
+      const msg = err?.message || String(err)
+      toast.error(translate('copilot.toast.sendFailed', { error: msg }))
+    }
+  }
+
+  function handleComposerKeydown(e) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault()
+      void submitPrompt()
+    }
+  }
+
+  async function handleStop() {
+    if (stopping || !$copilotRunning) return
+    stopping = true
+    try {
+      await cancelAICopilot(effectiveCaseId)
+      toast.info(translate('copilot.toast.cancelled'))
+    } finally {
+      stopping = false
+    }
+  }
+
+  async function handleConfirmClear() {
+    if (clearing) return
+    clearing = true
+    try {
+      await clearAICopilotSession(effectiveCaseId)
+      confirmingClear = false
+      expandedThinking = {}
+      expandedTools = {}
+      toast.success(translate('copilot.toast.cleared'))
+    } catch (err) {
+      toast.error(translate('copilot.toast.clearFailed', { error: err?.message || err }))
+    } finally {
+      clearing = false
+    }
+  }
+
+  function toggleThinking(msgId) {
+    expandedThinking = {
+      ...expandedThinking,
+      [msgId]: !expandedThinking[msgId],
+    }
+  }
+
+  function toggleToolStep(msgId, idx) {
+    const key = `${msgId}::${idx}`
+    expandedTools = {
+      ...expandedTools,
+      [key]: !expandedTools[key],
+    }
+  }
+
+  async function handleRunAction(msgId, action, idx) {
+    const key = buildActionKey(msgId, action, idx)
+    if (runningActions[key]) return
+    runningActions = { ...runningActions, [key]: true }
+    try {
+      await executeCopilotUIAction(action, {
+        ...getActionCallbacks(),
+        actionKey: key,
+      })
+    } finally {
+      const next = { ...runningActions }
+      delete next[key]
+      runningActions = next
+    }
+  }
+
+  function formatAutoAppliedLabel(action) {
+    if (action.kind === 'select_flow') {
+      return $t('copilot.actions.autoAppliedSelectFlow')
+    }
+    const flowIds = Array.isArray(action.params?.flow_ids) ? action.params.flow_ids : []
+    if (flowIds.length > 0) {
+      return $t('copilot.actions.autoAppliedFlowsCount', { count: flowIds.length })
+    }
+    return $t('copilot.actions.autoAppliedFlows')
+  }
+
+  /**
+   * Pure declarative markdown-lite block parser (no raw HTML injection).
+   * Splits fenced code blocks, headings, bullet/ordered lists, and paragraphs.
+   */
+  function parseContentBlocks(text) {
+    const raw = String(text || '').replace(/\r\n/g, '\n')
+    if (!raw.trim()) return []
+
+    const lines = raw.split('\n')
+    const blocks = []
+    let i = 0
+
+    while (i < lines.length) {
+      const line = lines[i]
+      const trimmed = line.trim()
+
+      if (!trimmed) {
+        i += 1
+        continue
+      }
+
+      // Fenced code block
+      if (trimmed.startsWith('```')) {
+        const lang = trimmed.slice(3).trim()
+        const codeLines = []
+        i += 1
+        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+          codeLines.push(lines[i])
+          i += 1
+        }
+        if (i < lines.length) i += 1 // consume closing fence
+        blocks.push({ type: 'code', lang, text: codeLines.join('\n') })
+        continue
+      }
+
+      // Heading (# / ## / ###)
+      const headingMatch = trimmed.match(/^(#{1,3})\s+(.+)$/)
+      if (headingMatch) {
+        blocks.push({
+          type: 'heading',
+          level: headingMatch[1].length,
+          text: headingMatch[2].trim(),
+        })
+        i += 1
+        continue
+      }
+
+      // Unordered list (- / * / •)
+      if (/^[-*•]\s+/.test(trimmed)) {
+        const items = []
+        while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+          items.push(lines[i].trim().replace(/^[-*•]\s+/, ''))
+          i += 1
+        }
+        blocks.push({ type: 'list', ordered: false, items })
+        continue
+      }
+
+      // Ordered list (1. / 2. / 1))
+      if (/^\d+[.)]\s+/.test(trimmed)) {
+        const items = []
+        while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
+          items.push(lines[i].trim().replace(/^\d+[.)]\s+/, ''))
+          i += 1
+        }
+        blocks.push({ type: 'list', ordered: true, items })
+        continue
+      }
+
+      // Normal paragraph (group contiguous plain lines)
+      const paraLines = []
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        !lines[i].trim().startsWith('```') &&
+        !/^(#{1,3})\s+/.test(lines[i].trim()) &&
+        !/^[-*•]\s+/.test(lines[i].trim()) &&
+        !/^\d+[.)]\s+/.test(lines[i].trim())
+      ) {
+        paraLines.push(lines[i].trim())
+        i += 1
+      }
+      if (paraLines.length > 0) {
+        blocks.push({ type: 'paragraph', lines: paraLines })
+      }
+    }
+
+    return blocks
+  }
+
+  /**
+   * Pure inline tokenizer for `inline code` and **bold** spans (no raw HTML injection).
+   */
+  function parseInlineSegments(line) {
+    const str = String(line || '')
+    if (!str) return []
+    const segments = []
+    const regex = /(`[^`]+`|\*\*[^*]+\*\*)/g
+    let lastIndex = 0
+    let match
+
+    while ((match = regex.exec(str)) !== null) {
+      if (match.index > lastIndex) {
+        segments.push({ kind: 'text', value: str.slice(lastIndex, match.index) })
+      }
+      const token = match[0]
+      if (token.startsWith('`') && token.endsWith('`')) {
+        segments.push({ kind: 'code', value: token.slice(1, -1) })
+      } else if (token.startsWith('**') && token.endsWith('**')) {
+        segments.push({ kind: 'bold', value: token.slice(2, -2) })
+      } else {
+        segments.push({ kind: 'text', value: token })
+      }
+      lastIndex = regex.lastIndex
+    }
+
+    if (lastIndex < str.length) {
+      segments.push({ kind: 'text', value: str.slice(lastIndex) })
+    }
+    return segments
+  }
+
+  function toolStatusIcon(status) {
+    if (status === 'error') return 'alert-circle'
+    if (status === 'done') return 'check'
+    return 'activity'
+  }
+</script>
+
+<section class="copilot-panel" class:compact aria-label={$t('copilot.title')}>
+  <!-- Top Contextual Strip -->
+  <header class="context-strip">
+    <div class="context-pills">
+      <span class="ctx-pill module-pill" title="{$t('copilot.header.modulePrefix')}{moduleLabel}">
+        <Icon name={moduleIcon} size={12} />
+        <span class="ctx-prefix">{$t('copilot.header.modulePrefix')}</span>
+        <span class="ctx-strong">{moduleLabel}</span>
+      </span>
+
+      <span class="ctx-pill workspace-pill truncate" title={effectiveWorkspaceName || $t('copilot.header.workspaceFallback')}>
+        <Icon name="folder" size={11} />
+        <span class="truncate">{effectiveWorkspaceName || $t('copilot.header.workspaceFallback')}</span>
+      </span>
+
+      {#if totalTokens > 0}
+        <span class="ctx-pill token-pill mono tabular-nums">
+          {$t('copilot.header.tokensMeta', { total: formatCount(totalTokens) })}
+        </span>
+      {/if}
+
+      <span class="ctx-pill mode-pill" class:ai-ready={$isAIConfigured}>
+        <span class="mode-dot" aria-hidden="true"></span>
+        <span>
+          {$isAIConfigured
+            ? ($activeAIProfile?.model
+                ? $t('copilot.header.aiReadyModel', { model: $activeAIProfile.model })
+                : $t('copilot.header.aiReady'))
+            : $t('copilot.header.offlineMode')}
+        </span>
+      </span>
+    </div>
+
+    <div class="context-actions">
+      {#if hasMessages}
+        {#if confirmingClear}
+          <div class="clear-confirm-group">
+            <Button
+              variant="danger"
+              size="xs"
+              loading={clearing}
+              on:click={handleConfirmClear}
+            >
+              {clearing ? $t('copilot.header.clearing') : $t('copilot.header.clearConfirm')}
+            </Button>
+            <Button
+              variant="ghost"
+              size="xs"
+              disabled={clearing}
+              on:click={() => (confirmingClear = false)}
+            >
+              {$t('copilot.header.clearCancel')}
+            </Button>
+          </div>
+        {:else}
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="trash"
+            disabled={$copilotRunning}
+            title={$t('copilot.header.clear')}
+            on:click={() => (confirmingClear = true)}
+          >
+            {$t('copilot.header.clear')}
+          </Button>
+        {/if}
+      {/if}
+    </div>
+  </header>
+
+  <!-- Multi-Turn Conversational Feed -->
+  <div class="feed-wrap">
+    <div
+      class="feed-scroll"
+      bind:this={feedEl}
+      on:scroll={handleFeedScroll}
+      role="log"
+      aria-live="polite"
+    >
+      {#if !hasMessages && !$copilotRunning}
+        <!-- Calm Welcoming Empty State with Contextual Quick-Prompt Chips -->
+        <div class="empty-state">
+          <div class="empty-medallion" aria-hidden="true">
+            <Icon name="sparkles" size={18} />
+          </div>
+          <h3 class="empty-title">{$t('copilot.empty.title')}</h3>
+          <p class="empty-subtitle">{$t('copilot.empty.subtitle')}</p>
+
+          <div class="prompts-section">
+            <div class="prompts-heading">
+              {$t('copilot.empty.promptsHeading', { module: moduleLabel })}
+            </div>
+            <div class="prompts-list">
+              {#each quickPrompts as prompt (prompt.id)}
+                {@const promptText = $t(prompt.labelKey)}
+                <button
+                  type="button"
+                  class="prompt-card"
+                  disabled={$copilotRunning}
+                  on:click={() => submitPrompt(promptText)}
+                >
+                  <span class="prompt-icon">
+                    <Icon name={prompt.icon} size={13} />
+                  </span>
+                  <span class="prompt-text">{promptText}</span>
+                  <span class="prompt-arrow" aria-hidden="true">
+                    <Icon name="arrow-right" size={12} />
+                  </span>
+                </button>
+              {/each}
+            </div>
+          </div>
+        </div>
+      {:else}
+        <div class="messages-list">
+          {#each messages as msg, msgIdx (msg.id || msgIdx)}
+            {#if msg.role === 'user'}
+              <!-- User Message Bubble -->
+              <article class="msg-row user-row">
+                <div class="user-bubble">
+                  <div class="user-meta">
+                    {#if msg.module}
+                      {@const msgMod = normalizeCopilotModule(msg.module)}
+                      <span class="msg-mod-tag">
+                        <Icon name={getModuleIcon(msgMod)} size={10} />
+                        <span>{$t(`copilot.modules.${msgMod}`)}</span>
+                      </span>
+                    {/if}
+                    {#if msg.timestamp}
+                      <span class="msg-time mono tabular-nums">{formatTime(msg.timestamp)}</span>
+                    {/if}
+                  </div>
+                  <p class="user-text">{msg.content}</p>
+                </div>
+              </article>
+            {:else}
+              <!-- Assistant Readable Card -->
+              {@const contentBlocks = parseContentBlocks(msg.content)}
+              {@const isThinkingOpen = Boolean(expandedThinking[msg.id])}
+              <article class="msg-row assistant-row">
+                <div class="assistant-card">
+                  <header class="assistant-head">
+                    <div class="assistant-id">
+                      <span class="assistant-avatar" aria-hidden="true">
+                        <Icon name="sparkles" size={12} />
+                      </span>
+                      <span class="assistant-name">{$t('copilot.message.assistantLabel')}</span>
+                      {#if msg.fallback}
+                        <span class="meta-tag warn-tag">{$t('copilot.message.fallbackBadge')}</span>
+                      {:else if msg.model}
+                        <span class="meta-tag mono">{msg.model}</span>
+                      {/if}
+                      {#if msg.latency_ms > 0}
+                        <span class="meta-dim mono tabular-nums">{formatDuration(msg.latency_ms)}</span>
+                      {/if}
+                    </div>
+                    <div class="assistant-head-actions">
+                      {#if msg.timestamp}
+                        <span class="msg-time mono tabular-nums">{formatTime(msg.timestamp)}</span>
+                      {/if}
+                      <button
+                        type="button"
+                        class="icon-ghost-btn"
+                        title={$t('copilot.message.copy')}
+                        aria-label={$t('copilot.message.copy')}
+                        on:click={() => copyToClipboard(msg.content, translate('copilot.message.copied'))}
+                      >
+                        <Icon name="copy" size={12} />
+                      </button>
+                    </div>
+                  </header>
+
+                  <!-- Collapsible AI Thinking Pill -->
+                  {#if msg.thinking}
+                    <div class="thinking-block">
+                      <button
+                        type="button"
+                        class="thinking-toggle"
+                        aria-expanded={isThinkingOpen}
+                        on:click={() => toggleThinking(msg.id)}
+                      >
+                        <Icon name={isThinkingOpen ? 'chevron-down' : 'chevron-right'} size={12} />
+                        <span>
+                          {isThinkingOpen
+                            ? $t('copilot.message.thinkingHide')
+                            : $t('copilot.message.thinkingToggle')}
+                        </span>
+                      </button>
+                      {#if isThinkingOpen}
+                        <div class="thinking-body">{msg.thinking}</div>
+                      {/if}
+                    </div>
+                  {/if}
+
+                  <!-- Compact Live Tool Query Chips -->
+                  {#if msg.tool_steps && msg.tool_steps.length > 0}
+                    <div class="tool-chips-block">
+                      <div class="tool-chips-row">
+                        {#each msg.tool_steps as step, sIdx (`${msg.id}_tool_${sIdx}`)}
+                          {@const tKey = `${msg.id}::${sIdx}`}
+                          {@const isExpanded = Boolean(expandedTools[tKey])}
+                          <button
+                            type="button"
+                            class="tool-chip st-{step.status}"
+                            class:expanded={isExpanded}
+                            aria-expanded={isExpanded}
+                            title={step.summary || step.tool}
+                            on:click={() => toggleToolStep(msg.id, sIdx)}
+                          >
+                            <Icon name={toolStatusIcon(step.status)} size={11} />
+                            <span class="mono">{step.tool}</span>
+                            {#if step.duration_ms > 0}
+                              <span class="tool-dur mono tabular-nums">{formatDuration(step.duration_ms)}</span>
+                            {/if}
+                            <Icon name={isExpanded ? 'chevron-down' : 'chevron-right'} size={10} />
+                          </button>
+                        {/each}
+                      </div>
+
+                      {#each msg.tool_steps as step, sIdx (`${msg.id}_tooldetail_${sIdx}`)}
+                        {@const tKey = `${msg.id}::${sIdx}`}
+                        {#if expandedTools[tKey]}
+                          <div class="tool-detail-box">
+                            <div class="tool-detail-head">
+                              <span class="mono tool-detail-name">{step.tool}</span>
+                              {#if step.summary}
+                                <span class="tool-detail-summary">{step.summary}</span>
+                              {/if}
+                            </div>
+                            {#if step.output}
+                              <pre class="tool-detail-output mono">{step.output}</pre>
+                            {:else if !step.summary}
+                              <p class="tool-detail-empty">{$t('copilot.message.toolNoOutput')}</p>
+                            {/if}
+                          </div>
+                        {/if}
+                      {/each}
+                    </div>
+                  {/if}
+
+                  <!-- Clean Declarative Content Body (pure Svelte nodes) -->
+                  {#if contentBlocks.length > 0}
+                    <div class="reply-body">
+                      {#each contentBlocks as block, bIdx (`${msg.id}_b_${bIdx}`)}
+                        {#if block.type === 'heading'}
+                          <div class="md-heading lvl-{block.level}">
+                            {#each parseInlineSegments(block.text) as seg, segIdx (segIdx)}
+                              {#if seg.kind === 'code'}
+                                <code class="inline-code mono">{seg.value}</code>
+                              {:else if seg.kind === 'bold'}
+                                <strong>{seg.value}</strong>
+                              {:else}
+                                {seg.value}
+                              {/if}
+                            {/each}
+                          </div>
+                        {:else if block.type === 'code'}
+                          <div class="code-block">
+                            <div class="code-block-head">
+                              <span class="code-lang mono">{block.lang || 'text'}</span>
+                              <button
+                                type="button"
+                                class="icon-ghost-btn"
+                                title={$t('copilot.message.copyCode')}
+                                aria-label={$t('copilot.message.copyCode')}
+                                on:click={() => copyToClipboard(block.text, translate('copilot.message.copiedCode'))}
+                              >
+                                <Icon name="copy" size={11} />
+                              </button>
+                            </div>
+                            <pre class="code-pre mono">{block.text}</pre>
+                          </div>
+                        {:else if block.type === 'list'}
+                          {#if block.ordered}
+                            <ol class="md-list ordered">
+                              {#each block.items as item, liIdx (liIdx)}
+                                <li>
+                                  {#each parseInlineSegments(item) as seg, segIdx (segIdx)}
+                                    {#if seg.kind === 'code'}
+                                      <code class="inline-code mono">{seg.value}</code>
+                                    {:else if seg.kind === 'bold'}
+                                      <strong>{seg.value}</strong>
+                                    {:else}
+                                      {seg.value}
+                                    {/if}
+                                  {/each}
+                                </li>
+                              {/each}
+                            </ol>
+                          {:else}
+                            <ul class="md-list">
+                              {#each block.items as item, liIdx (liIdx)}
+                                <li>
+                                  {#each parseInlineSegments(item) as seg, segIdx (segIdx)}
+                                    {#if seg.kind === 'code'}
+                                      <code class="inline-code mono">{seg.value}</code>
+                                    {:else if seg.kind === 'bold'}
+                                      <strong>{seg.value}</strong>
+                                    {:else}
+                                      {seg.value}
+                                    {/if}
+                                  {/each}
+                                </li>
+                              {/each}
+                            </ul>
+                          {/if}
+                        {:else}
+                          <p class="md-para">
+                            {#each block.lines as line, lIdx (lIdx)}
+                              {#if lIdx > 0}<br />{/if}
+                              {#each parseInlineSegments(line) as seg, segIdx (segIdx)}
+                                {#if seg.kind === 'code'}
+                                  <code class="inline-code mono">{seg.value}</code>
+                                {:else if seg.kind === 'bold'}
+                                  <strong>{seg.value}</strong>
+                                {:else}
+                                  {seg.value}
+                                {/if}
+                              {/each}
+                            {/each}
+                          </p>
+                        {/if}
+                      {/each}
+                    </div>
+                  {/if}
+
+                  <!-- Inline Executable Action Bar -->
+                  {#if msg.actions && msg.actions.length > 0}
+                    <div class="actions-bar">
+                      {#each msg.actions as action, aIdx (`${msg.id}_act_${action.id || aIdx}`)}
+                        {@const aKey = buildActionKey(msg.id, action, aIdx)}
+                        {@const isApplied = Boolean($copilotAppliedActionIds[aKey])}
+                        {@const isRunning = Boolean(runningActions[aKey])}
+                        {@const isAutoSafeView = isSafeAutoApplyAction(action)}
+
+                        {#if isAutoSafeView && isApplied}
+                          <div class="auto-applied-pill" title={action.description || action.label}>
+                            <span class="auto-applied-status">
+                              <Icon name="check-circle" size={13} />
+                              <span>{formatAutoAppliedLabel(action)}</span>
+                            </span>
+                            <button
+                              type="button"
+                              class="auto-applied-view-btn"
+                              disabled={isRunning}
+                              on:click={() => handleRunAction(msg.id, action, aIdx)}
+                            >
+                              <span>{$t('copilot.actions.viewInFlows')}</span>
+                              <Icon name="arrow-right" size={11} />
+                            </button>
+                          </div>
+                        {:else}
+                          <button
+                            type="button"
+                            class="action-cta"
+                            class:applied={isApplied}
+                            disabled={isRunning}
+                            title={action.description || action.label}
+                            on:click={() => handleRunAction(msg.id, action, aIdx)}
+                          >
+                            <Icon name={isApplied ? 'check' : getActionIcon(action.kind)} size={12} />
+                            <span>{action.label}</span>
+                            {#if isRunning}
+                              <span class="action-state">{$t('copilot.actions.runningBadge')}</span>
+                            {:else if isApplied}
+                              <span class="action-state">{$t('copilot.actions.appliedBadge')}</span>
+                            {/if}
+                          </button>
+                        {/if}
+                      {/each}
+                    </div>
+                  {/if}
+
+                  <!-- Follow-Up Suggestion Chips -->
+                  {#if msg.next_suggestions && msg.next_suggestions.length > 0}
+                    <div class="suggestions-bar">
+                      <span class="suggestions-label">{$t('copilot.message.nextSuggestionsTitle')}</span>
+                      <div class="suggestions-row">
+                        {#each msg.next_suggestions as suggestion, sugIdx (`${msg.id}_sug_${sugIdx}`)}
+                          <button
+                            type="button"
+                            class="suggestion-chip"
+                            disabled={$copilotRunning}
+                            on:click={() => submitPrompt(suggestion)}
+                          >
+                            <span>{suggestion}</span>
+                            <Icon name="arrow-right" size={11} />
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+                  {/if}
+                </div>
+              </article>
+            {/if}
+          {/each}
+
+          <!-- Live Streaming / Thinking Card -->
+          {#if $copilotRunning}
+            <article class="msg-row assistant-row">
+              <div class="live-card" role="status" aria-live="polite">
+                <div class="live-top">
+                  <div class="live-indicator">
+                    <span class="live-pulse-dot" aria-hidden="true"></span>
+                    <span class="live-status-text">
+                      {$copilotLiveStatus || $t('copilot.live.thinking')}
+                    </span>
+                  </div>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    icon="square"
+                    loading={stopping}
+                    on:click={handleStop}
+                  >
+                    {stopping ? $t('copilot.live.stopping') : $t('copilot.live.stop')}
+                  </Button>
+                </div>
+
+                {#if $copilotLiveToolSteps.length > 0}
+                  <div class="live-tools-row">
+                    {#each $copilotLiveToolSteps as lStep, lsIdx (`live_tool_${lsIdx}_${lStep.tool}`)}
+                      <span class="live-tool-pill st-{lStep.status}">
+                        {#if lStep.status === 'running'}
+                          <span class="mini-spinner" aria-hidden="true"></span>
+                        {:else}
+                          <Icon name={toolStatusIcon(lStep.status)} size={11} />
+                        {/if}
+                        <span class="mono">{lStep.tool}</span>
+                        {#if lStep.duration_ms > 0}
+                          <span class="tool-dur mono tabular-nums">{formatDuration(lStep.duration_ms)}</span>
+                        {/if}
+                      </span>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            </article>
+          {/if}
+        </div>
+      {/if}
+    </div>
+
+    {#if !autoFollow && hasUnread}
+      <button type="button" class="jump-latest-btn" on:click={scrollToBottom}>
+        <Icon name="arrow-down" size={12} />
+        <span>{$t('copilot.live.jumpLatest')}</span>
+      </button>
+    {/if}
+  </div>
+
+  <!-- Docked Bottom Composer -->
+  <footer class="composer-dock">
+    {#if showQuickPromptsTray && hasMessages}
+      <div class="quick-tray">
+        {#each quickPrompts as prompt (prompt.id)}
+          {@const promptText = $t(prompt.labelKey)}
+          <button
+            type="button"
+            class="quick-tray-chip"
+            disabled={$copilotRunning}
+            on:click={() => submitPrompt(promptText)}
+          >
+            <Icon name={prompt.icon} size={11} />
+            <span class="truncate">{promptText}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if $copilotSelectedFlowId || hasMessages}
+      <div class="composer-meta-row">
+        {#if $copilotSelectedFlowId}
+          <span class="selected-flow-pill mono">
+            <Icon name="activity" size={10} />
+            <span>{$t('copilot.composer.selectedFlowChip', { id: $copilotSelectedFlowId })}</span>
+            <button
+              type="button"
+              class="pill-clear-btn"
+              title={$t('copilot.composer.clearSelectedFlow')}
+              aria-label={$t('copilot.composer.clearSelectedFlow')}
+              on:click={() => setCopilotSelectedFlowId('')}
+            >
+              <Icon name="x" size={10} />
+            </button>
+          </span>
+        {/if}
+
+        {#if hasMessages}
+          <button
+            type="button"
+            class="prompts-toggle-btn"
+            class:active={showQuickPromptsTray}
+            aria-expanded={showQuickPromptsTray}
+            on:click={() => (showQuickPromptsTray = !showQuickPromptsTray)}
+          >
+            <Icon name="sparkles" size={11} />
+            <span>{$t('copilot.prompts.toggle')}</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
+
+    <div class="composer-shell">
+      <textarea
+        bind:this={textareaEl}
+        bind:value={inputText}
+        rows="1"
+        class="composer-input"
+        placeholder={composerPlaceholder}
+        disabled={$copilotRunning}
+        on:input={resizeComposer}
+        on:keydown={handleComposerKeydown}
+      ></textarea>
+
+      <div class="composer-send">
+        {#if $copilotRunning}
+          <Button
+            variant="danger"
+            size="sm"
+            icon="square"
+            loading={stopping}
+            on:click={handleStop}
+          >
+            {$t('copilot.live.stop')}
+          </Button>
+        {:else}
+          <Button
+            variant="primary"
+            size="sm"
+            icon="send"
+            disabled={!inputText.trim()}
+            on:click={() => submitPrompt()}
+          >
+            {$t('copilot.composer.send')}
+          </Button>
+        {/if}
+      </div>
+    </div>
+
+    <div class="composer-hint">{$t('copilot.composer.hint')}</div>
+  </footer>
+</section>
+
+<style>
+  .copilot-panel {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    background: var(--bg-app);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+  }
+
+  /* Top Contextual Strip */
+  .context-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-2);
+    padding: 8px 12px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  .context-pills {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .ctx-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    line-height: 1;
+    max-width: 210px;
+  }
+
+  .module-pill {
+    background: var(--bg-elevated);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+  }
+
+  .ctx-prefix {
+    color: var(--text-muted);
+  }
+
+  .ctx-strong {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .workspace-pill {
+    max-width: 150px;
+  }
+
+  .token-pill {
+    color: var(--text-muted);
+  }
+
+  .mode-pill {
+    color: var(--text-muted);
+  }
+
+  .mode-pill.ai-ready {
+    color: var(--text-secondary);
+  }
+
+  .mode-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-faint);
+    flex-shrink: 0;
+  }
+
+  .mode-pill.ai-ready .mode-dot {
+    background: var(--status-success);
+  }
+
+  .context-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .clear-confirm-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  /* Feed Area */
+  .feed-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .feed-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 14px 12px 18px;
+  }
+
+  .copilot-panel:not(.compact) .feed-scroll {
+    padding: 18px 20px 24px;
+  }
+
+  /* Welcoming Empty State */
+  .empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+    max-width: 580px;
+    margin: 12px auto 0;
+    padding: 4px 2px;
+  }
+
+  .empty-medallion {
+    width: 34px;
+    height: 34px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-secondary);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .empty-title {
+    font-size: var(--text-md);
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: var(--leading-tight);
+  }
+
+  .empty-subtitle {
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+    line-height: var(--leading-relaxed);
+  }
+
+  .prompts-section {
+    width: 100%;
+    margin-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .prompts-heading {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-muted);
+    letter-spacing: 0.02em;
+  }
+
+  .prompts-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .prompt-card {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 10px 12px;
+    text-align: left;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    color: var(--text-primary);
+    font-size: var(--text-sm);
+    line-height: var(--leading-normal);
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .prompt-card:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-default);
+  }
+
+  .prompt-card:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .prompt-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .prompt-text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .prompt-arrow {
+    color: var(--text-faint);
+    flex-shrink: 0;
+    transition: color var(--transition-fast), transform var(--transition-fast);
+  }
+
+  .prompt-card:hover:not(:disabled) .prompt-arrow {
+    color: var(--text-secondary);
+    transform: translateX(2px);
+  }
+
+  /* Message Stream */
+  .messages-list {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    max-width: 780px;
+    margin: 0 auto;
+  }
+
+  .msg-row {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .user-row {
+    align-items: flex-end;
+  }
+
+  .user-bubble {
+    max-width: 88%;
+    padding: 9px 12px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .user-meta {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .msg-mod-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    background: var(--bg-subtle);
+    padding: 1px 6px;
+    border-radius: var(--radius-full);
+  }
+
+  .msg-time {
+    font-size: var(--text-2xs);
+    color: var(--text-faint);
+  }
+
+  .user-text {
+    font-size: var(--text-base);
+    line-height: var(--leading-normal);
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* Assistant Card */
+  .assistant-row {
+    align-items: stretch;
+  }
+
+  .assistant-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .assistant-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .assistant-id {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .assistant-avatar {
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .assistant-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .meta-tag {
+    font-size: var(--text-2xs);
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .warn-tag {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .meta-dim {
+    font-size: var(--text-2xs);
+    color: var(--text-faint);
+  }
+
+  .assistant-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .icon-ghost-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: var(--radius-xs);
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .icon-ghost-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  /* Collapsible Thinking */
+  .thinking-block {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .thinking-toggle {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .thinking-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--text-secondary);
+  }
+
+  .thinking-body {
+    padding: 8px 10px;
+    background: var(--bg-subtle);
+    border-left: 2px solid var(--border-strong);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    line-height: var(--leading-relaxed);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* Live Tool Query Chips */
+  .tool-chips-block {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .tool-chips-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .tool-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .tool-chip:hover,
+  .tool-chip.expanded {
+    background: var(--bg-hover);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+  }
+
+  .tool-chip.st-done {
+    color: var(--text-secondary);
+  }
+
+  .tool-chip.st-error {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+  }
+
+  .tool-dur {
+    color: var(--text-faint);
+    font-size: var(--text-2xs);
+  }
+
+  .tool-detail-box {
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .tool-detail-head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .tool-detail-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .tool-detail-summary {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .tool-detail-output {
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+    color: var(--text-secondary);
+    max-height: 180px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .tool-detail-empty {
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+  }
+
+  /* Reply Body Markdown-Lite Blocks */
+  .reply-body {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: var(--text-base);
+    line-height: var(--leading-relaxed);
+    color: var(--text-primary);
+    word-break: break-word;
+  }
+
+  .md-heading {
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: var(--leading-tight);
+    margin-top: 2px;
+  }
+
+  .md-heading.lvl-1 {
+    font-size: var(--text-md);
+  }
+
+  .md-heading.lvl-2 {
+    font-size: var(--text-base);
+  }
+
+  .md-heading.lvl-3 {
+    font-size: var(--text-sm);
+    color: var(--text-secondary);
+  }
+
+  .md-para {
+    margin: 0;
+  }
+
+  .md-list {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .md-list.ordered {
+    list-style-type: decimal;
+  }
+
+  .inline-code {
+    font-size: 0.9em;
+    padding: 1px 5px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+  }
+
+  .code-block {
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+  }
+
+  .code-block-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 4px 8px;
+    background: var(--bg-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .code-lang {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    text-transform: lowercase;
+  }
+
+  .code-pre {
+    padding: 8px 10px;
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+    color: var(--text-primary);
+    overflow-x: auto;
+    white-space: pre;
+  }
+
+  /* Executable Actions Bar */
+  .actions-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .auto-applied-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px 4px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--status-success-bg);
+    border: 1px solid var(--status-success-border);
+    color: var(--status-success);
+    font-size: var(--text-xs);
+    font-weight: 500;
+  }
+
+  .auto-applied-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .auto-applied-view-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--status-success-border);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--transition-fast);
+  }
+
+  .auto-applied-view-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .action-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .action-cta:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+
+  .action-cta:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .action-cta.applied {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .action-state {
+    font-size: var(--text-2xs);
+    opacity: 0.85;
+  }
+
+  /* Follow-Up Suggestions */
+  .suggestions-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 4px;
+  }
+
+  .suggestions-label {
+    font-size: var(--text-2xs);
+    color: var(--text-faint);
+    font-weight: 500;
+  }
+
+  .suggestions-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .suggestion-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    text-align: left;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .suggestion-chip:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+  }
+
+  .suggestion-chip:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  /* Live Thinking Card */
+  .live-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .live-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .live-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .live-pulse-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+    animation: cap-pulse 1.5s ease-in-out infinite;
+  }
+
+  .live-status-text {
+    font-size: var(--text-sm);
+    color: var(--text-secondary);
+    line-height: var(--leading-tight);
+  }
+
+  .live-tools-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .live-tool-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+  }
+
+  .live-tool-pill.st-done {
+    color: var(--status-success);
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+  }
+
+  .live-tool-pill.st-error {
+    color: var(--status-danger);
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+  }
+
+  .mini-spinner {
+    width: 10px;
+    height: 10px;
+    border: 1.5px solid var(--text-muted);
+    border-top-color: transparent;
+    border-radius: 50%;
+    animation: cap-spin 0.7s linear infinite;
+  }
+
+  /* Jump to Latest Floating Pill */
+  .jump-latest-btn {
+    position: absolute;
+    left: 50%;
+    bottom: 12px;
+    transform: translateX(-50%);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 11px;
+    border-radius: var(--radius-full);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    box-shadow: var(--shadow-md);
+    cursor: pointer;
+    transition: background var(--transition-fast);
+  }
+
+  .jump-latest-btn:hover {
+    background: var(--bg-hover);
+  }
+
+  /* Docked Bottom Composer */
+  .composer-dock {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 9px 12px 10px;
+    background: var(--bg-surface);
+    border-top: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .quick-tray {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding-bottom: 4px;
+  }
+
+  .quick-tray-chip {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    padding: 6px 9px;
+    text-align: left;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .quick-tray-chip:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .composer-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .selected-flow-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+  }
+
+  .pill-clear-btn {
+    width: 14px;
+    height: 14px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    border-radius: var(--radius-xs);
+  }
+
+  .pill-clear-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+
+  .prompts-toggle-btn {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--radius-full);
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .prompts-toggle-btn:hover,
+  .prompts-toggle-btn.active {
+    background: var(--bg-subtle);
+    border-color: var(--border-subtle);
+    color: var(--text-secondary);
+  }
+
+  .composer-shell {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    padding: 6px 8px 6px 10px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    transition: border-color var(--transition-fast);
+  }
+
+  .composer-shell:focus-within {
+    border-color: var(--border-strong);
+  }
+
+  .composer-input {
+    flex: 1;
+    min-width: 0;
+    min-height: 28px;
+    max-height: 132px;
+    padding: 4px 0;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: var(--text-sm);
+    line-height: var(--leading-normal);
+    resize: none;
+    outline: none;
+  }
+
+  .composer-input:focus-visible {
+    box-shadow: none;
+  }
+
+  .composer-input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .composer-input:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+
+  .composer-send {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+  }
+
+  .composer-hint {
+    font-size: var(--text-2xs);
+    color: var(--text-faint);
+    padding: 0 2px;
+  }
+</style>

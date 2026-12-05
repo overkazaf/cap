@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+
+	"github.com/overkazaf/cap/internal/workspace"
 )
 
 const (
@@ -138,6 +140,13 @@ func normalizeCase(c *Case) {
 	if _, ok := validCaseStatuses[c.Status]; !ok {
 		c.Status = CaseStatusActive
 	}
+	c.WorkspaceDir = strings.TrimSpace(c.WorkspaceDir)
+	if len(c.ScopedDomains) > 0 {
+		c.ScopedDomains = workspace.NormalizeDomains(c.ScopedDomains)
+	}
+	if len(c.GatewayRouteIDs) > 0 {
+		c.GatewayRouteIDs = cleanStringSlice(c.GatewayRouteIDs)
+	}
 	if len(c.Steps) == 0 {
 		c.Steps = DefaultAPKSteps()
 	}
@@ -204,6 +213,7 @@ func (m *Manager) ListCases() []CaseSummary {
 			PackageName:   c.PackageName,
 			TargetAPK:     c.TargetAPK,
 			TargetDomain:  c.TargetDomain,
+			WorkspaceDir:  c.WorkspaceDir,
 			Status:        c.Status,
 			StepsDone:     done,
 			StepsTotal:    len(c.Steps),
@@ -300,6 +310,15 @@ func (m *Manager) UpsertCase(req UpsertCaseRequest) (*Case, error) {
 		}
 	}
 
+	customWorkspaceDir := strings.TrimSpace(req.WorkspaceDir)
+	if customWorkspaceDir != "" {
+		validatedDir, err := workspace.ValidateCustomDir(customWorkspaceDir)
+		if err != nil {
+			return nil, fmt.Errorf("notes: invalid workspace_dir: %w", err)
+		}
+		customWorkspaceDir = validatedDir
+	}
+
 	if id == "" {
 		name := strings.TrimSpace(req.Name)
 		if name == "" {
@@ -316,22 +335,24 @@ func (m *Manager) UpsertCase(req UpsertCaseRequest) (*Case, error) {
 			status = CaseStatusActive
 		}
 		c := &Case{
-			ID:           m.nextID("case"),
-			Name:         name,
-			Description:  strings.TrimSpace(req.Description),
-			TargetAPK:    strings.TrimSpace(req.TargetAPK),
-			PackageName:  strings.TrimSpace(req.PackageName),
-			TargetSO:     strings.TrimSpace(req.TargetSO),
-			TargetDomain: strings.TrimSpace(req.TargetDomain),
-			APKSHA256:    strings.ToLower(strings.TrimSpace(req.APKSHA256)),
-			APKSizeBytes: req.APKSizeBytes,
-			NativeLibs:   cleanStringSlice(req.NativeLibs),
-			Status:       status,
-			Steps:        DefaultAPKSteps(),
-			Artifacts:    []Artifact{},
-			Notes:        []NoteEntry{},
-			CreatedAt:    now,
-			UpdatedAt:    now,
+			ID:            m.nextID("case"),
+			Name:          name,
+			Description:   strings.TrimSpace(req.Description),
+			TargetAPK:     strings.TrimSpace(req.TargetAPK),
+			PackageName:   strings.TrimSpace(req.PackageName),
+			TargetSO:      strings.TrimSpace(req.TargetSO),
+			TargetDomain:  strings.TrimSpace(req.TargetDomain),
+			APKSHA256:     strings.ToLower(strings.TrimSpace(req.APKSHA256)),
+			APKSizeBytes:  req.APKSizeBytes,
+			NativeLibs:    cleanStringSlice(req.NativeLibs),
+			WorkspaceDir:  customWorkspaceDir,
+			ScopedDomains: workspace.NormalizeDomains(req.ScopedDomains),
+			Status:        status,
+			Steps:         DefaultAPKSteps(),
+			Artifacts:     []Artifact{},
+			Notes:         []NoteEntry{},
+			CreatedAt:     now,
+			UpdatedAt:     now,
 		}
 		prevActive := m.activeCaseID
 		m.cases[c.ID] = c
@@ -365,6 +386,12 @@ func (m *Manager) UpsertCase(req UpsertCaseRequest) (*Case, error) {
 	if req.NativeLibs != nil {
 		existing.NativeLibs = cleanStringSlice(req.NativeLibs)
 	}
+	if customWorkspaceDir != "" {
+		existing.WorkspaceDir = customWorkspaceDir
+	}
+	if req.ScopedDomains != nil {
+		existing.ScopedDomains = workspace.NormalizeDomains(req.ScopedDomains)
+	}
 	if status != "" {
 		existing.Status = status
 	}
@@ -375,6 +402,124 @@ func (m *Manager) UpsertCase(req UpsertCaseRequest) (*Case, error) {
 		return nil, err
 	}
 	return cloneCase(existing), nil
+}
+
+// UpdateCaseWorkspace updates a case's custom local workspace directory and/or
+// scoped domains atomically while preserving all other fields. An empty
+// workspaceDir resets the binding to the default ~/.cap/workspaces/<safeCaseID>.
+// A nil scopedDomains slice preserves existing scoped domains; a non-nil slice
+// replaces them with normalized, deduplicated hostnames.
+func (m *Manager) UpdateCaseWorkspace(caseID string, workspaceDir string, scopedDomains []string) (*Case, error) {
+	cleanDir := strings.TrimSpace(workspaceDir)
+	if cleanDir != "" {
+		validated, err := workspace.ValidateCustomDir(cleanDir)
+		if err != nil {
+			return nil, fmt.Errorf("notes: invalid workspace_dir: %w", err)
+		}
+		cleanDir = validated
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	c, err := m.resolveExistingCaseLocked(caseID)
+	if err != nil {
+		return nil, err
+	}
+
+	backup := cloneCase(c)
+	c.WorkspaceDir = cleanDir
+	if scopedDomains != nil {
+		c.ScopedDomains = workspace.NormalizeDomains(scopedDomains)
+	}
+	c.UpdatedAt = nowRFC3339()
+
+	if err := m.persistLocked(); err != nil {
+		m.cases[c.ID] = backup
+		return nil, err
+	}
+	return cloneCase(c), nil
+}
+
+// AddCaseScopedDomains idempotently merges normalized hostnames/domain suffixes
+// into a case's ScopedDomains list, skipping empty or invalid inputs.
+func (m *Manager) AddCaseScopedDomains(caseID string, domains ...string) (*Case, error) {
+	normalized := workspace.NormalizeDomains(domains)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	c, err := m.resolveExistingCaseLocked(caseID)
+	if err != nil {
+		return nil, err
+	}
+	if len(normalized) == 0 {
+		return cloneCase(c), nil
+	}
+
+	seen := make(map[string]struct{}, len(c.ScopedDomains)+len(normalized))
+	merged := make([]string, 0, len(c.ScopedDomains)+len(normalized))
+	for _, existing := range workspace.NormalizeDomains(c.ScopedDomains) {
+		if _, ok := seen[existing]; !ok {
+			seen[existing] = struct{}{}
+			merged = append(merged, existing)
+		}
+	}
+	added := false
+	for _, d := range normalized {
+		if _, ok := seen[d]; ok {
+			continue
+		}
+		seen[d] = struct{}{}
+		merged = append(merged, d)
+		added = true
+	}
+	if !added {
+		return cloneCase(c), nil
+	}
+
+	backup := cloneCase(c)
+	c.ScopedDomains = merged
+	c.UpdatedAt = nowRFC3339()
+
+	if err := m.persistLocked(); err != nil {
+		m.cases[c.ID] = backup
+		return nil, err
+	}
+	return cloneCase(c), nil
+}
+
+// LinkCaseGatewayRoute idempotently associates a promoted Gateway route ID/slug
+// with a case and persists atomically.
+func (m *Manager) LinkCaseGatewayRoute(caseID string, routeID string) (*Case, error) {
+	rid := strings.TrimSpace(routeID)
+	if rid == "" {
+		return nil, errors.New("notes: gateway route id is required")
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	c, err := m.resolveExistingCaseLocked(caseID)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, existing := range c.GatewayRouteIDs {
+		if existing == rid {
+			return cloneCase(c), nil
+		}
+	}
+
+	backup := cloneCase(c)
+	c.GatewayRouteIDs = append(c.GatewayRouteIDs, rid)
+	c.UpdatedAt = nowRFC3339()
+
+	if err := m.persistLocked(); err != nil {
+		m.cases[c.ID] = backup
+		return nil, err
+	}
+	return cloneCase(c), nil
 }
 
 // DeleteCase removes a case by ID and updates the active case selection if needed.
@@ -972,6 +1117,12 @@ func cloneCase(c *Case) *Case {
 	cp := *c
 	if c.NativeLibs != nil {
 		cp.NativeLibs = append([]string(nil), c.NativeLibs...)
+	}
+	if c.ScopedDomains != nil {
+		cp.ScopedDomains = append([]string(nil), c.ScopedDomains...)
+	}
+	if c.GatewayRouteIDs != nil {
+		cp.GatewayRouteIDs = append([]string(nil), c.GatewayRouteIDs...)
 	}
 	cp.Steps = make([]CaseStep, len(c.Steps))
 	copy(cp.Steps, c.Steps)

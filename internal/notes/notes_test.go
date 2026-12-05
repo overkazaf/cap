@@ -10,10 +10,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"unicode/utf16"
+
+	"github.com/overkazaf/cap/internal/workspace"
 )
 
 func TestCaseCRUDAndPersistenceReload(t *testing.T) {
@@ -1133,5 +1136,261 @@ func TestInspectAPKQuick_SkipsZIPDisguisedSOContainers(t *testing.T) {
 	ranked := RankNativeLibs(filtered)
 	if len(ranked) < 3 || ranked[0] != "lib/armeabi/libsgmainso-6.4.193.so" {
 		t.Fatalf("unexpected ranked ELF candidates: %v", ranked)
+	}
+}
+
+func TestLegacyCasesReloadBackwardCompatibleWorkspaceDefaults(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "notes")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir notes: %v", err)
+	}
+
+	// Legacy store.json written before workspace_dir / scoped_domains / gateway_route_ids existed.
+	legacyJSON := `{
+  "version": 1,
+  "active_case_id": "case-legacy-01",
+  "cases": [
+    {
+      "id": "case-legacy-01",
+      "name": "Legacy APK Audit",
+      "package_name": "com.legacy.app",
+      "target_domain": "api.legacy.dev",
+      "status": "active",
+      "steps": [],
+      "artifacts": [],
+      "notes": [],
+      "created_at": "2026-01-01T00:00:00Z",
+      "updated_at": "2026-01-01T00:00:00Z"
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(dir, "store.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy store.json: %v", err)
+	}
+
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager legacy reload: %v", err)
+	}
+	got, err := mgr.GetCase("case-legacy-01")
+	if err != nil {
+		t.Fatalf("GetCase legacy: %v", err)
+	}
+	if got.WorkspaceDir != "" || len(got.ScopedDomains) != 0 || len(got.GatewayRouteIDs) != 0 {
+		t.Fatalf("expected empty workspace fields on legacy case, got dir=%q domains=%v routes=%v",
+			got.WorkspaceDir, got.ScopedDomains, got.GatewayRouteIDs)
+	}
+
+	// Empty workspace_dir resolves cleanly to default <capDir>/workspaces/<safeCaseID>.
+	capDir := filepath.Dir(dir)
+	resolved, err := workspace.ResolveDir(capDir, got.ID, got.WorkspaceDir)
+	if err != nil {
+		t.Fatalf("ResolveDir legacy: %v", err)
+	}
+	wantDir := filepath.Join(capDir, "workspaces", "case-legacy-01")
+	if resolved != wantDir {
+		t.Fatalf("ResolveDir legacy = %q, want %q", resolved, wantDir)
+	}
+
+	// Empty optional fields must remain omitted from JSON.
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal legacy case: %v", err)
+	}
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	for _, omitemptyKey := range []string{"workspace_dir", "scoped_domains", "gateway_route_ids"} {
+		if _, exists := m[omitemptyKey]; exists {
+			t.Errorf("expected empty %q to be omitted from JSON", omitemptyKey)
+		}
+	}
+}
+
+func TestCaseWorkspaceMutatorsPersistenceAndDeepCopy(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "notes")
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	created, err := mgr.UpsertCase(UpsertCaseRequest{
+		Name:         "NovaPay Workspace",
+		PackageName:  "com.novapay.client",
+		TargetDomain: "api.novapay.dev",
+	})
+	if err != nil {
+		t.Fatalf("UpsertCase: %v", err)
+	}
+	_, _ = mgr.UpsertNote(created.ID, UpsertNoteRequest{Title: "Keep Me", Content: "preserved"})
+	_, _ = mgr.UpsertArtifact(created.ID, UpsertArtifactRequest{Kind: ArtifactKindAPI, Label: "Sign", Value: "/v1/sign"})
+
+	// UpdateCaseWorkspace rejects dangerous system directories without mutating state.
+	if _, err := mgr.UpdateCaseWorkspace(created.ID, "/etc", []string{"api.novapay.dev"}); err == nil {
+		t.Fatalf("expected error for /etc workspace_dir")
+	}
+
+	customDir := filepath.Join(t.TempDir(), "novapay-local")
+	updated, err := mgr.UpdateCaseWorkspace(created.ID, customDir, []string{
+		"HTTPS://API.NovaPay.dev:443/v1",
+		"api.novapay.dev",
+		"*.gateway.novapay.dev",
+		"   ",
+		"invalid domain with spaces",
+	})
+	if err != nil {
+		t.Fatalf("UpdateCaseWorkspace: %v", err)
+	}
+	if updated.WorkspaceDir != filepath.Clean(customDir) {
+		t.Fatalf("WorkspaceDir = %q, want %q", updated.WorkspaceDir, filepath.Clean(customDir))
+	}
+	wantDomains := []string{"api.novapay.dev", "gateway.novapay.dev"}
+	if !reflect.DeepEqual(updated.ScopedDomains, wantDomains) {
+		t.Fatalf("ScopedDomains = %v, want %v", updated.ScopedDomains, wantDomains)
+	}
+	if len(updated.Notes) != 1 || len(updated.Artifacts) != 1 || updated.CreatedAt != created.CreatedAt {
+		t.Fatalf("UpdateCaseWorkspace failed to preserve existing case data: %+v", updated)
+	}
+
+	// AddCaseScopedDomains is idempotent and skips invalid/empty strings.
+	merged, err := mgr.AddCaseScopedDomains(created.ID, "", "https://", "API.NOVAPAY.DEV", "https://ups.novapay.dev:8443/sign")
+	if err != nil {
+		t.Fatalf("AddCaseScopedDomains: %v", err)
+	}
+	wantMerged := []string{"api.novapay.dev", "gateway.novapay.dev", "ups.novapay.dev"}
+	if !reflect.DeepEqual(merged.ScopedDomains, wantMerged) {
+		t.Fatalf("ScopedDomains after add = %v, want %v", merged.ScopedDomains, wantMerged)
+	}
+
+	// LinkCaseGatewayRoute is idempotent and rejects empty route IDs.
+	if _, err := mgr.LinkCaseGatewayRoute(created.ID, "   "); err == nil {
+		t.Fatalf("expected error for empty routeID")
+	}
+	linked1, err := mgr.LinkCaseGatewayRoute(created.ID, "novapay-sign")
+	if err != nil {
+		t.Fatalf("LinkCaseGatewayRoute 1: %v", err)
+	}
+	linked2, err := mgr.LinkCaseGatewayRoute(created.ID, "novapay-sign")
+	if err != nil {
+		t.Fatalf("LinkCaseGatewayRoute duplicate: %v", err)
+	}
+	linked3, err := mgr.LinkCaseGatewayRoute(created.ID, "novapay-token")
+	if err != nil {
+		t.Fatalf("LinkCaseGatewayRoute 2: %v", err)
+	}
+	if len(linked1.GatewayRouteIDs) != 1 || len(linked2.GatewayRouteIDs) != 1 ||
+		!reflect.DeepEqual(linked3.GatewayRouteIDs, []string{"novapay-sign", "novapay-token"}) {
+		t.Fatalf("unexpected GatewayRouteIDs: %v", linked3.GatewayRouteIDs)
+	}
+
+	// UpsertCase metadata update without workspace fields preserves workspace binding, domains, and routes.
+	metaUpdated, err := mgr.UpsertCase(UpsertCaseRequest{
+		ID:          created.ID,
+		Name:        "NovaPay Workspace v2",
+		PackageName: created.PackageName,
+	})
+	if err != nil {
+		t.Fatalf("UpsertCase metadata update: %v", err)
+	}
+	if metaUpdated.WorkspaceDir != filepath.Clean(customDir) ||
+		!reflect.DeepEqual(metaUpdated.ScopedDomains, wantMerged) ||
+		!reflect.DeepEqual(metaUpdated.GatewayRouteIDs, []string{"novapay-sign", "novapay-token"}) {
+		t.Fatalf("UpsertCase clobbered workspace fields: %+v", metaUpdated)
+	}
+
+	// Deep-copy isolation for ScopedDomains and GatewayRouteIDs.
+	metaUpdated.ScopedDomains[0] = "MUTATED.EXAMPLE"
+	metaUpdated.GatewayRouteIDs[0] = "MUTATED-ROUTE"
+	fresh, err := mgr.GetCase(created.ID)
+	if err != nil {
+		t.Fatalf("GetCase fresh: %v", err)
+	}
+	if fresh.ScopedDomains[0] != "api.novapay.dev" || fresh.GatewayRouteIDs[0] != "novapay-sign" {
+		t.Fatalf("deep copy broken for workspace slices: domains=%v routes=%v", fresh.ScopedDomains, fresh.GatewayRouteIDs)
+	}
+
+	// Reload from disk verifies atomic persistence.
+	reloaded, err := NewManager(dir)
+	if err != nil {
+		t.Fatalf("NewManager reload: %v", err)
+	}
+	gotReload, err := reloaded.GetCase(created.ID)
+	if err != nil {
+		t.Fatalf("GetCase after reload: %v", err)
+	}
+	if gotReload.WorkspaceDir != filepath.Clean(customDir) ||
+		!reflect.DeepEqual(gotReload.ScopedDomains, wantMerged) ||
+		!reflect.DeepEqual(gotReload.GatewayRouteIDs, []string{"novapay-sign", "novapay-token"}) {
+		t.Fatalf("reloaded workspace fields mismatch: %+v", gotReload)
+	}
+
+	// UpdateCaseWorkspace with nil scopedDomains preserves existing domains; empty workspaceDir resets to default.
+	resetDir, err := reloaded.UpdateCaseWorkspace(created.ID, "", nil)
+	if err != nil {
+		t.Fatalf("UpdateCaseWorkspace reset dir: %v", err)
+	}
+	if resetDir.WorkspaceDir != "" || !reflect.DeepEqual(resetDir.ScopedDomains, wantMerged) {
+		t.Fatalf("expected cleared WorkspaceDir and preserved ScopedDomains, got dir=%q domains=%v",
+			resetDir.WorkspaceDir, resetDir.ScopedDomains)
+	}
+
+	// Passing non-nil empty slice clears ScopedDomains.
+	clearedDomains, err := reloaded.UpdateCaseWorkspace(created.ID, "", []string{})
+	if err != nil {
+		t.Fatalf("UpdateCaseWorkspace clear domains: %v", err)
+	}
+	if len(clearedDomains.ScopedDomains) != 0 {
+		t.Fatalf("expected cleared ScopedDomains, got %v", clearedDomains.ScopedDomains)
+	}
+}
+
+func TestCaseWorkspaceConcurrentMutators(t *testing.T) {
+	mgr, err := NewManager(filepath.Join(t.TempDir(), "notes"))
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	c, err := mgr.UpsertCase(UpsertCaseRequest{Name: "Concurrent Workspace"})
+	if err != nil {
+		t.Fatalf("UpsertCase: %v", err)
+	}
+	wsBase := t.TempDir()
+
+	const workers = 6
+	const iters = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*iters*3)
+
+	for w := 0; w < workers; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if _, err := mgr.AddCaseScopedDomains(c.ID, fmt.Sprintf("https://w%d-%d.example.com:443/v1", w, i)); err != nil {
+					errCh <- err
+				}
+				if _, err := mgr.LinkCaseGatewayRoute(c.ID, fmt.Sprintf("route-%d-%d", w, i)); err != nil {
+					errCh <- err
+				}
+				if i%3 == 0 {
+					if _, err := mgr.UpdateCaseWorkspace(c.ID, filepath.Join(wsBase, fmt.Sprintf("ws-%d", w)), nil); err != nil {
+						errCh <- err
+					}
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent workspace mutator error: %v", err)
+	}
+
+	got, err := mgr.GetCase(c.ID)
+	if err != nil {
+		t.Fatalf("GetCase after concurrency: %v", err)
+	}
+	if len(got.ScopedDomains) != workers*iters || len(got.GatewayRouteIDs) != workers*iters {
+		t.Fatalf("expected %d domains & routes, got %d / %d", workers*iters, len(got.ScopedDomains), len(got.GatewayRouteIDs))
 	}
 }

@@ -83,4 +83,12 @@ func TestFridaGUIScriptsAndTraceCodegen(t *testing.T) {
 	if len(focused.JavaTargets) != 1 {
 		t.Fatalf("expected 1 java target, got %d", len(focused.JavaTargets))
 	}
+
+	// Stability fix allowlist & strict host version sync validation
+	if _, err := app.ApplyFridaStabilityFix("emulator-5554", "rm -rf /"); err == nil {
+		t.Fatalf("expected ApplyFridaStabilityFix to reject non-allowlisted action")
+	}
+	if _, err := app.SyncHostFridaVersion("16.5.9; whoami"); err == nil {
+		t.Fatalf("expected SyncHostFridaVersion to reject malformed version")
+	}
 }

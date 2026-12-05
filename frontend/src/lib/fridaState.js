@@ -5,7 +5,7 @@ import { navigate } from './navigation.js'
 export const fridaState = {
   selectedDevice: '',
   target: '',
-  mode: 'attach', // 'spawn' | 'attach'
+  mode: 'attach', // 'spawn' | 'launch_attach' | 'attach'
   noPause: true,
   port: 27042,
   remoteHost: '',
@@ -66,7 +66,7 @@ export function openFridaStudio({
 } = {}) {
   if (serial) fridaState.selectedDevice = serial
   if (target) fridaState.target = target
-  if (mode === 'spawn' || mode === 'attach') fridaState.mode = mode
+  if (mode === 'spawn' || mode === 'attach' || mode === 'launch_attach') fridaState.mode = mode
   if (leftTab) fridaState.leftTab = leftTab
   if (scriptCode) {
     fridaState.scriptId = ''

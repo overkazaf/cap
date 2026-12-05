@@ -22,9 +22,15 @@ import (
 const (
 	githubLatestReleaseURL = "https://api.github.com/repos/frida/frida/releases/latest"
 	githubDownloadBaseURL  = "https://github.com/frida/frida/releases/download"
+	defaultListenHost      = "127.0.0.1"
+	serverStartLogPath     = "/data/local/tmp/.cap-frida-start.log"
 )
 
-var safeRemoteNameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+var (
+	safeRemoteNameRe  = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	safeListenHostRe  = regexp.MustCompile(`^[a-zA-Z0-9.:-]+$`)
+	zygiskKeywords    = []string{"zygisk", "frida", "florida", "shamiko", "lsposed", "hide", "playintegrity", "tricky", "rezygisk", "neozygisk", "riru", "susfs"}
+)
 
 // MapABIToFridaArch translates Android `ro.product.cpu.abi` to Frida's release arch token.
 func MapABIToFridaArch(abi string) string {
@@ -76,7 +82,19 @@ func CheckServer(serial string, port int, hostVersion string) (*ServerStatus, er
 
 	probeScript := strings.Join([]string{
 		`echo "ABI=$(getprop ro.product.cpu.abi)"`,
+		`echo "MODEL=$(getprop ro.product.model)"`,
+		`echo "DEVICE=$(getprop ro.product.device)"`,
+		`_SOC=$(getprop ro.soc.model 2>/dev/null); [ -n "$_SOC" ] || _SOC=$(getprop ro.hardware 2>/dev/null); echo "SOC=$_SOC"`,
+		`echo "SDK=$(getprop ro.build.version.sdk)"`,
+		`echo "RELEASE=$(getprop ro.build.version.release)"`,
+		`echo "SELINUX=$(getenforce 2>/dev/null || true)"`,
+		`echo "USAP=$(getprop persist.device_config.runtime_native.usap_pool_enabled 2>/dev/null)|$(device_config get runtime_native usap_pool_enabled 2>/dev/null || true)"`,
 		`echo "ROOT=$(su -c id 2>/dev/null || true)"`,
+		`echo "ROOT_FW=$(su -c 'o=""; if command -v magisk >/dev/null 2>&1; then o="Magisk $(magisk -v 2>/dev/null | head -n 1)"; fi; if [ -e /data/adb/ksud ]; then o="${o:+$o, }KernelSU"; fi; if [ -e /data/adb/apd ]; then o="${o:+$o, }APatch"; fi; echo "$o"' 2>/dev/null || (command -v magisk >/dev/null 2>&1 && echo "Magisk $(magisk -v 2>/dev/null | head -n 1)") || true)"`,
+		`echo "ZYGISK_MODS_START"`,
+		`su -c 'ls -1 /data/adb/modules 2>/dev/null' 2>/dev/null || true`,
+		`echo "ZYGISK_MODS_END"`,
+		`echo "STALE_TMP=$( (ls -d /data/local/tmp/re.frida.server* 2>/dev/null || su -c 'ls -d /data/local/tmp/re.frida.server* 2>/dev/null' 2>/dev/null || true) | tr '\n' ' ' )"`,
 		`echo "PS_START"`,
 		`ps -A -o PID,NAME,ARGS 2>/dev/null | grep -E "frida|hluda|florida" | grep -v grep || ps 2>/dev/null | grep -E "frida|hluda|florida" | grep -v grep || true`,
 		`echo "PS_END"`,
@@ -119,6 +137,22 @@ func parseServerProbeOutput(serial, out string, port int, hostVersion string) *S
 		Port:         port,
 		HostVersion:  hostVersion,
 		VersionMatch: VersionMatchUnknown,
+		USAPEnabled:  "unknown",
+	}
+
+	seenZygisk := make(map[string]bool)
+	addZygiskMod := func(raw string) {
+		mod := strings.TrimSpace(raw)
+		if mod == "" || strings.Contains(mod, "No such") || strings.Contains(mod, "Permission denied") {
+			return
+		}
+		if !isRelevantZygiskModule(mod) {
+			return
+		}
+		if !seenZygisk[mod] {
+			seenZygisk[mod] = true
+			st.ZygiskModules = append(st.ZygiskModules, mod)
+		}
 	}
 
 	section := ""
@@ -131,8 +165,42 @@ func parseServerProbeOutput(serial, out string, port int, hostVersion string) *S
 		case strings.HasPrefix(line, "ABI="):
 			st.DeviceABI = strings.TrimSpace(strings.TrimPrefix(line, "ABI="))
 			st.FridaArch = MapABIToFridaArch(st.DeviceABI)
+		case strings.HasPrefix(line, "MODEL="):
+			st.DeviceModel = strings.TrimSpace(strings.TrimPrefix(line, "MODEL="))
+		case strings.HasPrefix(line, "DEVICE="):
+			st.DeviceCodename = strings.TrimSpace(strings.TrimPrefix(line, "DEVICE="))
+		case strings.HasPrefix(line, "SOC="):
+			st.SoC = strings.TrimSpace(strings.TrimPrefix(line, "SOC="))
+		case strings.HasPrefix(line, "SDK="):
+			if sdk, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "SDK="))); err == nil && sdk > 0 {
+				st.AndroidSDK = sdk
+			}
+		case strings.HasPrefix(line, "RELEASE="):
+			st.AndroidRelease = strings.TrimSpace(strings.TrimPrefix(line, "RELEASE="))
+		case strings.HasPrefix(line, "SELINUX="):
+			st.SELinuxMode = normalizeSELinuxMode(strings.TrimPrefix(line, "SELINUX="))
+		case strings.HasPrefix(line, "USAP="):
+			st.USAPEnabled = parseUSAPProbeValue(strings.TrimPrefix(line, "USAP="))
 		case strings.HasPrefix(line, "ROOT="):
 			st.Rooted = strings.Contains(line, "uid=0")
+		case strings.HasPrefix(line, "ROOT_FW="):
+			st.RootFramework = strings.TrimSpace(strings.TrimPrefix(line, "ROOT_FW="))
+		case strings.HasPrefix(line, "ZYGISK_MODS="):
+			val := strings.TrimSpace(strings.TrimPrefix(line, "ZYGISK_MODS="))
+			for _, part := range strings.FieldsFunc(val, func(r rune) bool {
+				return r == ',' || r == ';' || r == ' ' || r == '\t'
+			}) {
+				addZygiskMod(part)
+			}
+		case line == "ZYGISK_MODS_START":
+			section = "zygisk_mods"
+		case line == "ZYGISK_MODS_END":
+			section = ""
+		case strings.HasPrefix(line, "STALE_TMP="):
+			val := strings.TrimSpace(strings.TrimPrefix(line, "STALE_TMP="))
+			if val != "" && strings.Contains(val, "re.frida.server") && !strings.Contains(val, "No such") {
+				st.StaleTempFound = true
+			}
 		case line == "PS_START":
 			section = "ps"
 		case line == "PS_END":
@@ -148,6 +216,8 @@ func parseServerProbeOutput(serial, out string, port int, hostVersion string) *S
 				st.Running = true
 				st.ListenAddr = fmt.Sprintf("127.0.0.1:%d", port)
 			}
+		case section == "zygisk_mods":
+			addZygiskMod(line)
 		case section == "ps":
 			if strings.Contains(line, "grep") || strings.Contains(line, "sh -c") {
 				continue
@@ -204,8 +274,141 @@ func parseServerProbeOutput(serial, out string, port int, hostVersion string) *S
 	return st
 }
 
-// StartServer launches frida-server on a rooted Android device with optional
-// custom port and adb forward setup.
+func isRelevantZygiskModule(mod string) bool {
+	low := strings.ToLower(strings.TrimSpace(mod))
+	if low == "" {
+		return false
+	}
+	for _, kw := range zygiskKeywords {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeSELinuxMode(raw string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case strings.Contains(low, "enforcing"):
+		return "Enforcing"
+	case strings.Contains(low, "permissive"):
+		return "Permissive"
+	case strings.Contains(low, "disabled"):
+		return "Disabled"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+func parseUSAPProbeValue(raw string) string {
+	parts := strings.Split(raw, "|")
+	norm := func(s string) string {
+		v := strings.ToLower(strings.TrimSpace(s))
+		switch v {
+		case "true", "1", "on", "yes":
+			return "true"
+		case "false", "0", "off", "no":
+			return "false"
+		default:
+			return ""
+		}
+	}
+	propVal := ""
+	dcVal := ""
+	if len(parts) >= 1 {
+		propVal = norm(parts[0])
+	}
+	if len(parts) >= 2 {
+		dcVal = norm(parts[1])
+	}
+	if propVal == "false" && dcVal != "true" {
+		return "false"
+	}
+	if dcVal == "false" && propVal != "true" {
+		return "false"
+	}
+	if propVal == "true" || dcVal == "true" {
+		return "true"
+	}
+	return "unknown"
+}
+
+// buildGracefulStopCommand constructs a shell script that sends SIGTERM first,
+// polls up to 1.5s for clean zygote64 detach before escalating to SIGKILL, and
+// removes stale /data/local/tmp/re.frida.server* agent cache directories.
+func buildGracefulStopCommand(names []string) string {
+	var quoted []string
+	seen := make(map[string]bool)
+	for _, n := range names {
+		clean, err := SanitizeRemoteName(n)
+		if err != nil || clean == "" || seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		quoted = append(quoted, shellSingleQuote(clean))
+	}
+	if len(quoted) == 0 {
+		quoted = []string{shellSingleQuote(DefaultRemoteName)}
+	}
+	list := strings.Join(quoted, " ")
+	return strings.Join([]string{
+		fmt.Sprintf(`for _n in %s; do pkill -TERM -x "$_n" 2>/dev/null || pkill -TERM -f "/$_n" 2>/dev/null || killall -TERM "$_n" 2>/dev/null || true; for _p in $(pidof "$_n" 2>/dev/null); do kill -TERM "$_p" 2>/dev/null || true; done; done`, list),
+		`_i=0`,
+		fmt.Sprintf(`while [ $_i -lt 6 ]; do _alive=""; for _n in %s; do _pids=$(pidof "$_n" 2>/dev/null || pgrep -x "$_n" 2>/dev/null || true); [ -n "$_pids" ] && _alive="$_alive $_pids"; done; [ -z "$_alive" ] && break; sleep 0.25 2>/dev/null || sleep 1; _i=$((_i + 1)); done`, list),
+		fmt.Sprintf(`for _n in %s; do _pids=$(pidof "$_n" 2>/dev/null || pgrep -x "$_n" 2>/dev/null || true); for _p in $_pids; do kill -9 "$_p" 2>/dev/null || true; done; done`, list),
+		`rm -rf /data/local/tmp/re.frida.server* 2>/dev/null || true`,
+	}, "; ")
+}
+
+// buildSafeStartCommand constructs a single-daemon startup command bound to
+// listenHost:port (default 127.0.0.1), without double-daemon `-D`, capturing
+// stdout/stderr to /data/local/tmp/.cap-frida-start.log and cleaning stale cache.
+func buildSafeStartCommand(binPath, listenHost string, port int, disableUSAP bool) string {
+	host := strings.TrimSpace(listenHost)
+	if host == "" || !safeListenHostRe.MatchString(host) {
+		host = defaultListenHost
+	}
+	if port <= 0 || port > 65535 {
+		port = DefaultPort
+	}
+	qBin := shellSingleQuote(binPath)
+	qLog := shellSingleQuote(serverStartLogPath)
+	listenSpec := fmt.Sprintf("%s:%d", host, port)
+
+	var steps []string
+	if disableUSAP {
+		steps = append(steps,
+			`setprop persist.device_config.runtime_native.usap_pool_enabled false 2>/dev/null || true`,
+			`device_config put runtime_native usap_pool_enabled false 2>/dev/null || true`,
+		)
+	}
+	steps = append(steps,
+		fmt.Sprintf(`rm -rf /data/local/tmp/re.frida.server* %s 2>/dev/null || true`, qLog),
+		fmt.Sprintf(
+			`chmod 755 %s && if command -v setsid >/dev/null 2>&1; then setsid %s -l %s </dev/null >%s 2>&1 & else nohup %s -l %s </dev/null >%s 2>&1 & fi`,
+			qBin, qBin, listenSpec, qLog, qBin, listenSpec, qLog,
+		),
+	)
+	return strings.Join(steps, "; ")
+}
+
+func collectStartupCrashDiagnostics(serial string) string {
+	script := fmt.Sprintf(
+		`echo "=== STARTUP_LOG ==="; cat %s 2>/dev/null | tail -n 40 || true; echo "=== LOGCAT_CRASH ==="; logcat -b crash -d -t 25 2>/dev/null | grep -iE "frida|zygote|signal|fatal|backtrace|abort|selinux|avc" | tail -n 25 || true`,
+		shellSingleQuote(serverStartLogPath),
+	)
+	out, _ := android.SuShell(serial, script)
+	cleaned := strings.TrimSpace(out)
+	if len(cleaned) > 3000 {
+		cleaned = cleaned[len(cleaned)-3000:]
+	}
+	return cleaned
+}
+
+// StartServer launches frida-server on a rooted Android device with safe loopback
+// binding (default 127.0.0.1 + adb forward), stale cache cleanup, optional USAP
+// disabling, single-daemon startup log capture, and 2-stage stability verification.
 func StartServer(opts StartServerOptions) (*ServerStatus, error) {
 	resolved, err := android.GetDeviceSerial(opts.Serial)
 	if err != nil {
@@ -217,16 +420,22 @@ func StartServer(opts StartServerOptions) (*ServerStatus, error) {
 	}
 	listenHost := strings.TrimSpace(opts.ListenHost)
 	if listenHost == "" {
-		listenHost = "0.0.0.0"
+		listenHost = defaultListenHost
+	}
+	if !safeListenHostRe.MatchString(listenHost) {
+		return nil, fmt.Errorf("invalid listen host %q", listenHost)
 	}
 
+	var preStatus *ServerStatus
 	binPath := strings.TrimSpace(opts.BinaryPath)
-	if binPath == "" {
-		st, _ := CheckServer(resolved, port, opts.HostVersion)
-		if st != nil && st.BinaryPath != "" {
-			binPath = st.BinaryPath
-		} else {
-			binPath = DefaultRemoteDir + "/" + DefaultRemoteName
+	if binPath == "" || opts.SafeMode {
+		preStatus, _ = CheckServer(resolved, port, opts.HostVersion)
+		if binPath == "" {
+			if preStatus != nil && preStatus.BinaryPath != "" {
+				binPath = preStatus.BinaryPath
+			} else {
+				binPath = DefaultRemoteDir + "/" + DefaultRemoteName
+			}
 		}
 	}
 
@@ -236,28 +445,54 @@ func StartServer(opts StartServerOptions) (*ServerStatus, error) {
 		return nil, fmt.Errorf("frida-server binary not found on device at %s — deploy it first", binPath)
 	}
 
-	// Ensure executable permission & launch detached as root
-	listenArg := ""
-	if port != DefaultPort || listenHost != "127.0.0.1" {
-		listenArg = fmt.Sprintf(" -l %s:%d", listenHost, port)
+	disableUSAP := opts.DisableUSAP
+	if opts.SafeMode && preStatus != nil && preStatus.AndroidSDK >= 33 {
+		disableUSAP = true
 	}
-	cmd := fmt.Sprintf("chmod 755 %s && nohup %s%s -D </dev/null >/dev/null 2>&1 &",
-		shellSingleQuote(binPath), shellSingleQuote(binPath), listenArg)
 
+	cmd := buildSafeStartCommand(binPath, listenHost, port, disableUSAP)
 	if _, err := android.SuShell(resolved, cmd); err != nil {
 		return nil, fmt.Errorf("start frida-server via su: %w", err)
 	}
 
-	if opts.ForwardPort || port != DefaultPort {
+	if opts.ForwardPort || port != DefaultPort || listenHost == defaultListenHost {
 		_, _ = android.AdbCmd(resolved, "forward", fmt.Sprintf("tcp:%d", port), fmt.Sprintf("tcp:%d", port))
 	}
 
-	// Wait briefly for daemon startup
-	time.Sleep(600 * time.Millisecond)
-	return CheckServer(resolved, port, opts.HostVersion)
+	// 2-stage stability verification to catch immediate crash-on-boot
+	time.Sleep(400 * time.Millisecond)
+	st, checkErr := CheckServer(resolved, port, opts.HostVersion)
+	if checkErr == nil && st != nil && st.Running {
+		time.Sleep(800 * time.Millisecond)
+		st, checkErr = CheckServer(resolved, port, opts.HostVersion)
+	}
+	if checkErr != nil {
+		return st, checkErr
+	}
+	if st == nil || !st.Running {
+		diag := collectStartupCrashDiagnostics(resolved)
+		if st != nil {
+			st.StartupLog = diag
+		}
+		summary := "process exited immediately after launch"
+		if diag != "" {
+			// Extract first meaningful non-header line for concise error summary
+			for _, ln := range strings.Split(diag, "\n") {
+				t := strings.TrimSpace(ln)
+				if t != "" && !strings.HasPrefix(t, "===") {
+					summary = t
+					break
+				}
+			}
+		}
+		return st, fmt.Errorf("frida-server failed to stay running on %s: %s", resolved, summary)
+	}
+	return st, nil
 }
 
-// StopServer terminates any running frida-server (or stealth-renamed server) on device.
+// StopServer gracefully terminates any running frida-server (SIGTERM first,
+// waiting up to 1.5s for clean zygote64 detach before SIGKILL fallback) and
+// cleans stale /data/local/tmp/re.frida.server* cache.
 func StopServer(serial, binaryName string, port int, hostVersion string) (*ServerStatus, error) {
 	resolved, err := android.GetDeviceSerial(serial)
 	if err != nil {
@@ -267,24 +502,17 @@ func StopServer(serial, binaryName string, port int, hostVersion string) (*Serve
 		port = DefaultPort
 	}
 
-	names := []string{"frida-server"}
-	if clean, err := SanitizeRemoteName(binaryName); err == nil && clean != "" && clean != "frida-server" {
+	names := []string{DefaultRemoteName}
+	if clean, err := SanitizeRemoteName(binaryName); err == nil && clean != "" && clean != DefaultRemoteName {
 		names = append(names, clean)
 	}
 
-	var killCmds []string
-	for _, n := range names {
-		q := shellSingleQuote(n)
-		killCmds = append(killCmds, fmt.Sprintf("pkill -9 -f %s 2>/dev/null || killall -9 %s 2>/dev/null || true", q, q))
-	}
-	// Also catch any process with frida-server in cmdline
-	killCmds = append(killCmds, `for p in $(pidof frida-server 2>/dev/null); do kill -9 $p 2>/dev/null || true; done`)
-	_, _ = android.SuShell(resolved, strings.Join(killCmds, "; "))
+	_, _ = android.SuShell(resolved, buildGracefulStopCommand(names))
 
 	// Clean up port forwarding for non-default or forwarded port
 	_, _ = android.AdbCmd(resolved, "forward", "--remove", fmt.Sprintf("tcp:%d", port))
 
-	time.Sleep(300 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
 	return CheckServer(resolved, port, hostVersion)
 }
 
@@ -411,9 +639,13 @@ func DeployServer(ctx context.Context, opts DeployOptions) (*DeployResult, error
 		}
 	}
 
-	// Stop existing running instance with same name before overwriting binary
-	emit("push", fmt.Sprintf("Pushing binary to %s...", remotePath), 75)
-	_, _ = android.SuShell(resolved, fmt.Sprintf("pkill -9 -f %s 2>/dev/null || true", shellSingleQuote(remoteName)))
+	// Gracefully stop existing running instance and clean stale agent cache before overwriting binary
+	emit("push", fmt.Sprintf("Stopping old server & pushing binary to %s...", remotePath), 75)
+	stopNames := []string{DefaultRemoteName}
+	if remoteName != DefaultRemoteName {
+		stopNames = append(stopNames, remoteName)
+	}
+	_, _ = android.SuShell(resolved, buildGracefulStopCommand(stopNames))
 	if _, err := android.AdbCmd(resolved, "push", localBinary, remotePath); err != nil {
 		emit("error", err.Error(), 75)
 		return nil, fmt.Errorf("adb push %s -> %s: %w", localBinary, remotePath, err)
@@ -438,10 +670,13 @@ func DeployServer(ctx context.Context, opts DeployOptions) (*DeployResult, error
 			Serial:      resolved,
 			BinaryPath:  remotePath,
 			Port:        port,
+			ListenHost:  defaultListenHost,
 			ForwardPort: opts.ForwardPort,
 			HostVersion: version,
+			SafeMode:    opts.SafeMode,
 		})
 		if startErr != nil {
+			res.Status = st
 			res.Message = fmt.Sprintf("Deployed to %s, but failed to start: %v", remotePath, startErr)
 			emit("done", res.Message, 100)
 			return res, nil

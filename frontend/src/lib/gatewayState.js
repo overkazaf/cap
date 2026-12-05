@@ -97,14 +97,20 @@ export function openGatewayPublishFlow(flow) {
     : (flow?.flow && typeof flow.flow === 'object' ? { ...flow.flow, ...flow } : (flow || {}))
 
   const flowId = String(src.id || src.flowId || src.flowID || src.flow_id || '').trim()
+  const signParams = Array.isArray(src.sign_params) ? src.sign_params.filter(Boolean) : []
+  const rawSigCount = Number(src.sig_count ?? src.sigCount ?? signParams.length)
   const payload = {
     ts: Date.now(),
     type: 'publish_flow',
     flowId,
+    caseId: String(src.caseId || src.case_id || '').trim(),
     method: String(src.method || 'GET').toUpperCase(),
     url: String(src.url || ''),
     host: String(src.host || ''),
     path: String(src.path || ''),
+    status: Number(src.status) || 0,
+    sigCount: Number.isFinite(rawSigCount) && rawSigCount > 0 ? rawSigCount : 0,
+    signParams,
     slug: deriveRouteSlug(src),
     name: deriveRouteName(src),
   }

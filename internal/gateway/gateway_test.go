@@ -1444,3 +1444,137 @@ func TestSignerHeaderCaseOverrideFridaEscapingOpenAPIAndAutoRefreshRace(t *testi
 	wg.Wait()
 	pool.StopAutoRefresh()
 }
+
+func TestPublishFlowAsRouteWithOptions_DynamicParamsTemplateExpansion(t *testing.T) {
+	var (
+		gotMu    sync.Mutex
+		gotQuery url.Values
+		gotBody  map[string]any
+		gotHdr   string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		var parsed map[string]any
+		_ = json.Unmarshal(bodyBytes, &parsed)
+		gotMu.Lock()
+		gotQuery = r.URL.Query()
+		gotBody = parsed
+		gotHdr = r.Header.Get("X-Track-ID")
+		gotMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"hash":   r.URL.Query().Get("hash"),
+			"song":   parsed["song_id"],
+			"br":     parsed["bitrate"],
+			"vip":    parsed["vip"],
+			"nested": parsed["meta"],
+		})
+	}))
+	defer upstream.Close()
+
+	mgr, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+
+	flow := &types.Flow{
+		ID:     "flow-kugou-01",
+		Method: http.MethodPost,
+		URL:    upstream.URL + "/v5/url?hash=oldhash&appid=1005&signature=stale",
+		ReqHeaders: map[string]string{
+			"Content-Type": "application/json",
+			"X-Track-ID":   "{{input.track_id}}",
+		},
+		ReqBody: []byte(`{"song_id":"old-song","bitrate":128,"vip":false,"meta":{"keep":1}}`),
+	}
+
+	route, err := mgr.PublishFlowAsRouteWithOptions(flow, PublishFlowOptions{
+		Slug:              "kugou-url",
+		Name:              "Kugou URL",
+		DynamicParams:     []string{"hash", "song_id", "bitrate", "vip", "meta"},
+		DetectedSigParams: []string{"signature"},
+		RestorationMode:   RestorationModeRestoredSigner,
+		OverwriteBySlug:   true,
+	})
+	if err != nil {
+		t.Fatalf("PublishFlowAsRouteWithOptions: %v", err)
+	}
+
+	if route.StaticQuery["hash"] != "{{input.hash}}" {
+		t.Fatalf("StaticQuery[hash] = %q, want {{input.hash}}", route.StaticQuery["hash"])
+	}
+	if route.StaticQuery["appid"] != "1005" {
+		t.Fatalf("StaticQuery[appid] = %q, want 1005", route.StaticQuery["appid"])
+	}
+	if route.RestorationMode != RestorationModeRestoredSigner {
+		t.Fatalf("RestorationMode = %q, want %q", route.RestorationMode, RestorationModeRestoredSigner)
+	}
+	if len(route.DetectedSigParams) != 1 || route.DetectedSigParams[0] != "signature" {
+		t.Fatalf("DetectedSigParams = %v, want [signature]", route.DetectedSigParams)
+	}
+
+	// Verify direct InvokeRoute expands StaticQuery, StaticHeaders, and JSON BodyTemplate.
+	res, err := mgr.InvokeRoute(context.Background(), "kugou-url", TestInvokeRequest{
+		Input: map[string]string{
+			"hash":     "FRESH_HASH_999",
+			"song_id":  "new-song-42",
+			"bitrate":  "320",
+			"vip":      "true",
+			"track_id": "trk-777",
+		},
+	})
+	if err != nil {
+		t.Fatalf("InvokeRoute: %v", err)
+	}
+	if res.Status != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.Status)
+	}
+
+	gotMu.Lock()
+	qHash := gotQuery.Get("hash")
+	qAppID := gotQuery.Get("appid")
+	bSong := gotBody["song_id"]
+	bBitrate := gotBody["bitrate"]
+	bVip := gotBody["vip"]
+	bMeta := gotBody["meta"]
+	hdr := gotHdr
+	gotMu.Unlock()
+
+	if qHash != "FRESH_HASH_999" || qAppID != "1005" {
+		t.Fatalf("upstream query hash=%q appid=%q, want FRESH_HASH_999 / 1005", qHash, qAppID)
+	}
+	if bSong != "new-song-42" || bBitrate != float64(320) || bVip != true {
+		t.Fatalf("upstream body = %#v, want song_id=new-song-42 bitrate=320 vip=true", gotBody)
+	}
+	if bMetaMap, ok := bMeta.(map[string]any); !ok || bMetaMap["keep"] != float64(1) {
+		t.Fatalf("nested object meta should remain untouched, got %#v", bMeta)
+	}
+	if hdr != "trk-777" {
+		t.Fatalf("X-Track-ID = %q, want trk-777", hdr)
+	}
+
+	// Verify HTTP /gw/kugou-url expands query params without duplicating them.
+	gwSrv := httptest.NewServer(mgr.Handler())
+	defer gwSrv.Close()
+	httpResp, err := http.Post(
+		gwSrv.URL+"/gw/kugou-url?hash=HTTP_HASH_123",
+		"application/json",
+		strings.NewReader(`{"song_id":"http-song","bitrate":192,"vip":false,"track_id":"trk-http"}`),
+	)
+	if err != nil {
+		t.Fatalf("POST /gw/kugou-url: %v", err)
+	}
+	defer httpResp.Body.Close()
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTP status = %d, want 200", httpResp.StatusCode)
+	}
+	gotMu.Lock()
+	qHash2 := gotQuery.Get("hash")
+	bSong2 := gotBody["song_id"]
+	gotMu.Unlock()
+	if qHash2 != "HTTP_HASH_123" || bSong2 != "http-song" {
+		t.Fatalf("HTTP /gw expansion mismatch: hash=%q song_id=%v", qHash2, bSong2)
+	}
+}

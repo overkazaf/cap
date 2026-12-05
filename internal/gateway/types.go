@@ -72,6 +72,11 @@ const (
 	InjectTargetHeader   = "header"
 	InjectTargetBodyJSON = "body_json"
 
+	// ServiceRoute restoration modes.
+	RestorationModeRestoredSigner  = "restored_signer"
+	RestorationModeDirectNoSig     = "direct_nosig"
+	RestorationModeDraftUnrestored = "draft_unrestored"
+
 	// Operational defaults.
 	DefaultListenAddr             = "127.0.0.1:9090"
 	DefaultMaxLogs                = 500
@@ -382,8 +387,29 @@ type ServiceRoute struct {
 	RateLimitRPS         float64           `json:"rate_limit_rps,omitempty"`
 	TimeoutSec           int               `json:"timeout_sec,omitempty"`
 	SourceFlowID         string            `json:"source_flow_id,omitempty"`
+	RestorationMode      string            `json:"restoration_mode,omitempty"` // "restored_signer"|"direct_nosig"|"draft_unrestored"
+	VerifiedAt           string            `json:"verified_at,omitempty"`      // RFC3339 timestamp of last live verification
+	VerifiedStatus       int               `json:"verified_status,omitempty"`  // HTTP status code from live verification (e.g. 200)
+	DynamicParams        []string          `json:"dynamic_params,omitempty"`   // business params parameterized via {{input.<name>}}
+	DetectedSigParams    []string          `json:"detected_sig_params,omitempty"`
 	CreatedAt            string            `json:"created_at,omitempty"`
 	UpdatedAt            string            `json:"updated_at,omitempty"`
+}
+
+// PublishFlowOptions customizes how a captured flow is converted into a ServiceRoute.
+type PublishFlowOptions struct {
+	RouteID           string   `json:"route_id,omitempty"`
+	Slug              string   `json:"slug,omitempty"`
+	Name              string   `json:"name,omitempty"`
+	Description       string   `json:"description,omitempty"`
+	SignerID          string   `json:"signer_id,omitempty"`
+	DynamicParams     []string `json:"dynamic_params,omitempty"`
+	DetectedSigParams []string `json:"detected_sig_params,omitempty"`
+	RestorationMode   string   `json:"restoration_mode,omitempty"`
+	RequireProxy      bool     `json:"require_proxy,omitempty"`
+	RequireDevice     bool     `json:"require_device,omitempty"`
+	RequireAccount    bool     `json:"require_account,omitempty"`
+	OverwriteBySlug   bool     `json:"overwrite_by_slug,omitempty"`
 }
 
 // GatewayConfig holds runtime settings for the embedded Open API Gateway.
@@ -737,6 +763,8 @@ func cloneServiceRoute(r ServiceRoute) ServiceRoute {
 	r.AccountTags = cloneStringSlice(r.AccountTags)
 	r.RefreshOnStatuses = cloneIntSlice(r.RefreshOnStatuses)
 	r.CacheKeyFields = cloneStringSlice(r.CacheKeyFields)
+	r.DynamicParams = cloneStringSlice(r.DynamicParams)
+	r.DetectedSigParams = cloneStringSlice(r.DetectedSigParams)
 	return r
 }
 

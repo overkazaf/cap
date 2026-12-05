@@ -332,6 +332,7 @@ export const aiSwarmActiveCaseId = writable('')
 export const aiSwarmSessionsList = writable([])
 export const aiSwarmLaneActivity = writable({})
 export const aiSwarmArchive = writable(null)
+export const aiSwarmPrefillGoal = writable('')
 
 const VALID_EXPANDED_PANE_TYPES = new Set([
   'lane',

@@ -281,7 +281,7 @@ func TestSetupAndTeardownWithMockADB(t *testing.T) {
 			case strings.Contains(sh, "===CAP_PKG==="):
 				pkgSection := "Unable to find package: " + CompanionPackage
 				if companionInstalled {
-					pkgSection = "Package [" + CompanionPackage + "]\n  versionCode=7\n  versionName=1.3.2\n  android.permission.WRITE_SECURE_SETTINGS: granted=true"
+					pkgSection = "Package [" + CompanionPackage + "]\n  versionCode=8\n  versionName=1.3.3\n  android.permission.WRITE_SECURE_SETTINGS: granted=true"
 				}
 				svcSection := "  (nothing)"
 				if watchdogStarted {
@@ -410,7 +410,7 @@ func TestInstallCACertNonRootedCompanionFlow(t *testing.T) {
 				return "su: not found", os.ErrNotExist
 			}
 			if strings.HasPrefix(sh, "dumpsys package "+CompanionPackage) {
-				return "Package [" + CompanionPackage + "]\n  versionCode=7\n  versionName=1.3.2\n  android.permission.WRITE_SECURE_SETTINGS: granted=true\n", nil
+				return "Package [" + CompanionPackage + "]\n  versionCode=8\n  versionName=1.3.3\n  android.permission.WRITE_SECURE_SETTINGS: granted=true\n", nil
 			}
 			if strings.Contains(sh, CompanionActivity) && strings.Contains(sh, "--ez install_cert true") {
 				launchedCompanion = true
@@ -922,8 +922,8 @@ func TestParseProxySettingEdgeCases(t *testing.T) {
 }
 
 func TestCompanionVersionAndAPITokenSync(t *testing.T) {
-	if CompanionVersionCode != 7 || CompanionVersionName != "1.3.2" {
-		t.Fatalf("CompanionVersion = (%d, %q), want (7, \"1.3.2\")", CompanionVersionCode, CompanionVersionName)
+	if CompanionVersionCode != 8 || CompanionVersionName != "1.3.3" {
+		t.Fatalf("CompanionVersion = (%d, %q), want (8, \"1.3.3\")", CompanionVersionCode, CompanionVersionName)
 	}
 
 	certPath := filepath.Join("testdata", "test-ca.crt")
@@ -955,7 +955,7 @@ func TestCompanionVersionAndAPITokenSync(t *testing.T) {
 			sh := strings.Join(cmdArgs[1:], " ")
 			switch {
 			case strings.Contains(sh, "===CAP_PKG==="):
-				return "===CAP_PKG===\nPackage [" + CompanionPackage + "]\n  versionCode=7\n  versionName=1.3.2\n  android.permission.WRITE_SECURE_SETTINGS: granted=true\n===CAP_SVC===\n===CAP_WL===\n", nil
+				return "===CAP_PKG===\nPackage [" + CompanionPackage + "]\n  versionCode=8\n  versionName=1.3.3\n  android.permission.WRITE_SECURE_SETTINGS: granted=true\n===CAP_SVC===\n===CAP_WL===\n", nil
 			case strings.Contains(sh, companionActionStart):
 				startCmd = sh
 				return "Starting service", nil

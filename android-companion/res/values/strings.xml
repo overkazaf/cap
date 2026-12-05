@@ -132,6 +132,7 @@
     <string name="toast_cert_already_installed">Cap MITM CA is already trusted on this device</string>
     <string name="toast_cert_verified">Cap MITM CA verified in Android trust store</string>
     <string name="toast_cert_launched">Follow system prompt to install Cap MITM CA</string>
+    <string name="toast_cert_settings_android11">Saved to Download/%1$s. In Settings, tap \"Install anyway\" (or Install a certificate → CA certificate) and pick %1$s</string>
     <string name="toast_cert_failed">Failed to open certificate installer: %1$s</string>
 
     <string name="footer_hint">Cap Guard monitors desktop proxy reachability and automatically clears Android proxy settings if USB unplugs, Wi-Fi drops, or Cap exits unexpectedly.</string>

@@ -729,7 +729,7 @@ func (a *App) GetDeviceEnv(serial string) (*DeviceEnv, error) {
 		`echo "WM_SIZE=$(wm size 2>/dev/null | tail -n 1)"`,
 		`echo "MEMTOTAL=$(head -n 1 /proc/meminfo 2>/dev/null)"`,
 		`echo "BATTERY=$(dumpsys battery 2>/dev/null | grep -m1 level)"`,
-		`echo "ROOT=$(su -c id 2>/dev/null || true)"`,
+		`_ID=$(id 2>/dev/null || true); case "$_ID" in *uid=0*) echo "ROOT=$_ID" ;; *) echo "ROOT=$(su -c id 2>/dev/null || su 0 id 2>/dev/null || true)" ;; esac`,
 		`echo "KSUD=$(ksud --version 2>/dev/null || true)"`,
 		`echo "KSU_MOD=$(ls /data/adb/modules/.kernelsu 2>/dev/null || true)"`,
 		`echo "ZYGISK_PROP=$(getprop persist.magisk.zygisk)"`,

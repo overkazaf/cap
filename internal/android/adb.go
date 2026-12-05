@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // Device is a single entry reported by `adb devices`.
@@ -146,34 +147,152 @@ func AdbShell(serial, cmd string) (string, error) {
 	return AdbCmd(serial, "shell", cmd)
 }
 
-// SuShell runs a command via `su -c` on the device.
-func SuShell(serial, cmd string) (string, error) {
-	return AdbShell(serial, fmt.Sprintf("su -c '%s'", strings.ReplaceAll(cmd, "'", "'\\''")))
+// adbRootWaitTimeout and adbRootPollInterval bound how long TryEnableAdbRoot
+// waits for adbd to restart as uid=0. Overridden in unit tests when needed.
+var (
+	adbRootWaitTimeout  = 3 * time.Second
+	adbRootPollInterval = 250 * time.Millisecond
+)
+
+// isEmulatorSerial reports whether serial refers to a local Android Emulator
+// instance (`emulator-<port>`).
+func isEmulatorSerial(serial string) bool {
+	return strings.HasPrefix(strings.TrimSpace(serial), "emulator-")
 }
 
-// SuShellMountMaster runs a command via Magisk's `su --mount-master -c`
-// so the command operates in the global mount namespace rather than an
-// isolated one. Falls back to plain SuShell if --mount-master isn't
-// supported.
+// IsAdbRoot reports whether `adb shell` itself already runs as uid=0(root)
+// (e.g. rootable Android Emulators or userdebug builds after `adb root`).
+func IsAdbRoot(serial string) bool {
+	out, err := AdbShell(serial, "id")
+	return err == nil && strings.Contains(out, "uid=0")
+}
+
+// TryEnableAdbRoot runs `adb root` on the target device and waits briefly for
+// `adb shell id` to report uid=0. If the device is a production/Play Store
+// build that refuses `adb root`, prodBuild is returned as true.
+func TryEnableAdbRoot(serial string) (enabled bool, prodBuild bool) {
+	if IsAdbRoot(serial) {
+		return true, false
+	}
+	out, err := AdbCmd(serial, "root")
+	lower := strings.ToLower(out)
+	if strings.Contains(lower, "cannot run as root in production") {
+		return false, true
+	}
+	if err != nil && !strings.Contains(lower, "already running as root") {
+		return false, false
+	}
+	// Fast check first so unit tests and already-elevated adbd return immediately.
+	if IsAdbRoot(serial) {
+		return true, false
+	}
+	_, _ = AdbCmd(serial, "wait-for-device")
+	deadline := time.Now().Add(adbRootWaitTimeout)
+	for {
+		if IsAdbRoot(serial) {
+			return true, false
+		}
+		if time.Now().After(deadline) {
+			return false, false
+		}
+		time.Sleep(adbRootPollInterval)
+	}
+}
+
+func isSuSyntaxError(out string) bool {
+	lower := strings.ToLower(out)
+	return strings.Contains(lower, "unknown option") ||
+		strings.Contains(lower, "invalid option") ||
+		strings.Contains(lower, "unrecognized option") ||
+		strings.Contains(lower, "invalid uid/gid") ||
+		strings.Contains(lower, "usage:")
+}
+
+func isSuMissingError(out string) bool {
+	lower := strings.ToLower(out)
+	return strings.Contains(lower, "su: inaccessible") ||
+		strings.Contains(lower, "su: not found") ||
+		strings.Contains(lower, "su: no such file") ||
+		(strings.Contains(lower, "inaccessible or not found") && strings.Contains(lower, "su"))
+}
+
+// SuShell runs a command as root on the device. It executes directly when
+// `adb shell` is already uid=0 (e.g. `adb root` emulators), otherwise runs
+// `su -c '...'` with automatic fallback to AOSP `su 0 sh -c '...'` and
+// emulator `adb root` elevation.
+func SuShell(serial, cmd string) (string, error) {
+	if IsAdbRoot(serial) {
+		return AdbShell(serial, cmd)
+	}
+	escaped := strings.ReplaceAll(cmd, "'", "'\\''")
+	out, err := AdbShell(serial, fmt.Sprintf("su -c '%s'", escaped))
+	if err == nil {
+		return out, nil
+	}
+	if isSuSyntaxError(out) {
+		out2, err2 := AdbShell(serial, fmt.Sprintf("su 0 sh -c '%s'", escaped))
+		if err2 == nil {
+			return out2, nil
+		}
+		if isEmulatorSerial(serial) {
+			if enabled, _ := TryEnableAdbRoot(serial); enabled {
+				return AdbShell(serial, cmd)
+			}
+		}
+		return out2, err2
+	}
+	if isSuMissingError(out) && isEmulatorSerial(serial) {
+		if enabled, _ := TryEnableAdbRoot(serial); enabled {
+			return AdbShell(serial, cmd)
+		}
+	}
+	return out, err
+}
+
+// SuShellMountMaster runs a command in the global mount namespace: directly
+// when `adb shell` is already uid=0 (`adb root` emulators), otherwise via
+// Magisk's `su --mount-master -c` with automatic fallback to SuShell when
+// `--mount-master` or `su` syntax isn't supported.
 func SuShellMountMaster(serial, cmd string) (string, error) {
+	if IsAdbRoot(serial) {
+		return AdbShell(serial, cmd)
+	}
 	escaped := strings.ReplaceAll(cmd, "'", "'\\''")
 	out, err := AdbShell(serial, fmt.Sprintf("su --mount-master -c '%s'", escaped))
 	if err != nil {
-		lower := strings.ToLower(out)
-		if strings.Contains(lower, "unknown option") ||
-			strings.Contains(lower, "invalid option") ||
-			strings.Contains(lower, "unrecognized option") ||
-			strings.Contains(lower, "usage:") {
+		if isSuSyntaxError(out) || isSuMissingError(out) {
 			return SuShell(serial, cmd)
 		}
 	}
 	return out, err
 }
 
-// IsRooted checks whether the device has a working su binary.
+// ensureRootAccess verifies root availability via direct `adb root` (uid=0),
+// standard `su -c id`, AOSP `su 0 id`, or (for emulators) `adb root`.
+// When an emulator rejects `adb root` as a production Play Store build,
+// emulatorProdBuild is returned as true.
+func ensureRootAccess(serial string) (rooted bool, emulatorProdBuild bool) {
+	if IsAdbRoot(serial) {
+		return true, false
+	}
+	if out, err := AdbShell(serial, "su -c id"); err == nil && strings.Contains(out, "uid=0") {
+		return true, false
+	}
+	if out, err := AdbShell(serial, "su 0 id"); err == nil && strings.Contains(out, "uid=0") {
+		return true, false
+	}
+	if isEmulatorSerial(serial) {
+		return TryEnableAdbRoot(serial)
+	}
+	return false, false
+}
+
+// IsRooted checks whether the device has a working root shell via `adb root`
+// (uid=0), `su -c id`, AOSP `su 0 id`, or automatic `adb root` on rootable
+// Android Emulators.
 func IsRooted(serial string) bool {
-	out, err := AdbShell(serial, "su -c id")
-	return err == nil && strings.Contains(out, "uid=0")
+	rooted, _ := ensureRootAccess(serial)
+	return rooted
 }
 
 // HasMagisk checks whether Magisk is installed on the device.

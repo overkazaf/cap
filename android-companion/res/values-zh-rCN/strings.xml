@@ -132,6 +132,7 @@
     <string name="toast_cert_already_installed">Cap MITM CA 证书已在信任库生效</string>
     <string name="toast_cert_verified">已检测到 Cap MITM CA 证书生效</string>
     <string name="toast_cert_launched">请按系统提示完成 Cap MITM CA 证书安装</string>
+    <string name="toast_cert_settings_android11">已保存至 Download/%1$s。请在系统设置中点击“仍要安装”（或“安装证书 → CA 证书”）并选择 %1$s</string>
     <string name="toast_cert_failed">打开证书安装界面失败：%1$s</string>
 
     <string name="footer_hint">Cap 代理守护持续监测桌面端代理连通性。当 USB 拔出、Wi-Fi 断开或桌面端异常退出时，将自动清理手机代理，防止断网。</string>

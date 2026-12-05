@@ -1487,6 +1487,9 @@ func installEmulatorCACert(serial, certPath string, adbdIsRoot bool) (bool, stri
 	if certRes.Success && certRes.Store == "system" {
 		return true, fmt.Sprintf("%s (%s)", certRes.Message, certRes.Hash)
 	}
+	if certRes.Message != "" {
+		return false, fmt.Sprintf("%s (%s/%s)", certRes.Message, certRes.Store, certRes.Method)
+	}
 	return false, fmt.Sprintf("CA installed to %s store (%s) — system trust requires root", certRes.Store, certRes.Method)
 }
 

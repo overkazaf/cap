@@ -5,12 +5,16 @@ import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ComponentName;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
 import android.content.res.Configuration;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -18,8 +22,10 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.security.KeyChain;
 import android.text.Editable;
@@ -51,6 +57,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.security.cert.X509Certificate;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -2114,7 +2121,7 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable ignored) {
         }
-        return "1.3.2";
+        return "1.3.3";
     }
 
     private void runIo(Runnable task) {
@@ -2762,14 +2769,41 @@ public class MainActivity extends Activity {
     }
 
     private void openCredentialSettings() {
-        try {
-            startActivity(new Intent(Settings.ACTION_SECURITY_SETTINGS));
-        } catch (Throwable t) {
+        Intent[] intents = new Intent[]{
+                new Intent().setComponent(new ComponentName(
+                        "com.android.settings",
+                        "com.android.settings.Settings$EncryptionAndCredentialActivity")),
+                new Intent(Settings.ACTION_SECURITY_SETTINGS),
+                new Intent(Settings.ACTION_SETTINGS)
+        };
+        for (Intent intent : intents) {
             try {
-                startActivity(new Intent(Settings.ACTION_SETTINGS));
+                startActivity(intent);
+                return;
             } catch (Throwable ignored) {
             }
         }
+    }
+
+    private boolean openSettingsCaInstaller() {
+        Intent[] intents = new Intent[]{
+                new Intent().setComponent(new ComponentName(
+                        "com.android.settings",
+                        "com.android.settings.security.InstallCaCertificateWarning")),
+                new Intent().setComponent(new ComponentName(
+                        "com.android.settings",
+                        "com.android.settings.Settings$EncryptionAndCredentialActivity")),
+                new Intent(Settings.ACTION_SECURITY_SETTINGS),
+                new Intent(Settings.ACTION_SETTINGS)
+        };
+        for (Intent intent : intents) {
+            try {
+                startActivity(intent);
+                return true;
+            } catch (Throwable ignored) {
+            }
+        }
+        return false;
     }
 
     // ==================== Permissions & Environment Actions ====================
@@ -3038,7 +3072,41 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void launchCertInstallBytes(byte[] certBytes) {
+    private void launchCertInstallBytes(final byte[] certBytes) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            // Android 11+ (API 30+) hard-blocks KeyChain.createInstallIntent() for CA certificates
+            // with a dead-end "Install CA certificates in Settings" dialog. Save the cert to public
+            // Downloads via MediaStore (zero permission required) and open Settings directly.
+            final byte[] bytesCopy = certBytes;
+            runIo(new Runnable() {
+                @Override
+                public void run() {
+                    final String savedName = saveCertToPublicDownloads(bytesCopy);
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            if (openSettingsCaInstaller()) {
+                                Toast.makeText(
+                                        MainActivity.this,
+                                        getString(R.string.toast_cert_settings_android11, savedName),
+                                        Toast.LENGTH_LONG
+                                ).show();
+                            } else {
+                                Toast.makeText(
+                                        MainActivity.this,
+                                        getString(R.string.toast_cert_failed, "Settings activity unavailable"),
+                                        Toast.LENGTH_LONG
+                                ).show();
+                            }
+                        }
+                    });
+                }
+            });
+            return;
+        }
         try {
             Intent installIntent = KeyChain.createInstallIntent();
             installIntent.putExtra(KeyChain.EXTRA_CERTIFICATE, certBytes);
@@ -3049,6 +3117,72 @@ public class MainActivity extends Activity {
             String errMsg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
             Toast.makeText(this, getString(R.string.toast_cert_failed, errMsg), Toast.LENGTH_LONG).show();
         }
+    }
+
+    private String saveCertToPublicDownloads(byte[] certBytes) {
+        String displayName = "cap-ca.crt";
+        if (certBytes == null || certBytes.length == 0 || Build.VERSION.SDK_INT < 29) {
+            return displayName;
+        }
+        ContentResolver resolver = getContentResolver();
+        Uri collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+        try {
+            // Remove any previous copy owned by this app so Downloads stays clean.
+            resolver.delete(
+                    collection,
+                    MediaStore.Downloads.DISPLAY_NAME + " = ?",
+                    new String[]{displayName}
+            );
+        } catch (Throwable ignored) {
+        }
+        Uri inserted = null;
+        try {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.Downloads.DISPLAY_NAME, displayName);
+            values.put(MediaStore.Downloads.MIME_TYPE, "application/x-x509-ca-cert");
+            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+            values.put(MediaStore.Downloads.IS_PENDING, 1);
+            inserted = resolver.insert(collection, values);
+            if (inserted != null) {
+                OutputStream out = resolver.openOutputStream(inserted, "w");
+                if (out != null) {
+                    try {
+                        out.write(certBytes);
+                        out.flush();
+                    } finally {
+                        out.close();
+                    }
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Downloads.IS_PENDING, 0);
+                resolver.update(inserted, done, null, null);
+                Cursor cursor = resolver.query(
+                        inserted,
+                        new String[]{MediaStore.Downloads.DISPLAY_NAME},
+                        null, null, null
+                );
+                if (cursor != null) {
+                    try {
+                        if (cursor.moveToFirst()) {
+                            String actual = cursor.getString(0);
+                            if (actual != null && !actual.trim().isEmpty()) {
+                                displayName = actual.trim();
+                            }
+                        }
+                    } finally {
+                        cursor.close();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+            if (inserted != null) {
+                try {
+                    resolver.delete(inserted, null, null);
+                } catch (Throwable ignored2) {
+                }
+            }
+        }
+        return displayName;
     }
 
     private static byte[] readAllBytes(File file) throws Exception {

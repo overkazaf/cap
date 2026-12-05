@@ -89,7 +89,7 @@ func CheckServer(serial string, port int, hostVersion string) (*ServerStatus, er
 		`echo "RELEASE=$(getprop ro.build.version.release)"`,
 		`echo "SELINUX=$(getenforce 2>/dev/null || true)"`,
 		`echo "USAP=$(getprop persist.device_config.runtime_native.usap_pool_enabled 2>/dev/null)|$(device_config get runtime_native usap_pool_enabled 2>/dev/null || true)"`,
-		`echo "ROOT=$(su -c id 2>/dev/null || true)"`,
+		`_ID=$(id 2>/dev/null || true); case "$_ID" in *uid=0*) echo "ROOT=$_ID" ;; *) echo "ROOT=$(su -c id 2>/dev/null || su 0 id 2>/dev/null || true)" ;; esac`,
 		`echo "ROOT_FW=$(su -c 'o=""; if command -v magisk >/dev/null 2>&1; then o="Magisk $(magisk -v 2>/dev/null | head -n 1)"; fi; if [ -e /data/adb/ksud ]; then o="${o:+$o, }KernelSU"; fi; if [ -e /data/adb/apd ]; then o="${o:+$o, }APatch"; fi; echo "$o"' 2>/dev/null || (command -v magisk >/dev/null 2>&1 && echo "Magisk $(magisk -v 2>/dev/null | head -n 1)") || true)"`,
 		`echo "ZYGISK_MODS_START"`,
 		`su -c 'ls -1 /data/adb/modules 2>/dev/null' 2>/dev/null || true`,

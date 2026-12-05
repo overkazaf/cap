@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -26,7 +27,7 @@ type CertStatus struct {
 type CertInstallResult struct {
 	Success     bool   `json:"success"`
 	Store       string `json:"store"`        // "system", "user", "none"
-	Method      string `json:"method"`       // "already_installed", "bind_mount", "magisk", "legacy_remount", "companion_keychain", "system_intent"
+	Method      string `json:"method"`       // "already_installed", "bind_mount", "magisk", "legacy_remount", "settings_ca_installer", "companion_keychain", "system_intent"
 	Hash        string `json:"hash"`         // "<hash>.0"
 	NeedsReboot bool   `json:"needs_reboot"` // true for Magisk module installation
 	NeedsManual bool   `json:"needs_manual"` // true when user must confirm on device screen
@@ -317,10 +318,11 @@ func InstallCACert(serial, certPath string) (CertInstallResult, error) {
 		}, nil
 	}
 
-	if IsRooted(serial) {
+	rooted, emulatorProdBuild := ensureRootAccess(serial)
+	if rooted {
 		return installCACertRootedDetailed(serial, certPath, hashName)
 	}
-	return installCACertUserDetailed(serial, certPath, hashName)
+	return installCACertUserDetailed(serial, certPath, hashName, emulatorProdBuild)
 }
 
 func installCACert(serial, certPath string) error {
@@ -636,19 +638,81 @@ func installLegacyRemount(serial, hashName, remoteCertPath string) error {
 	return nil
 }
 
+func deviceSDKLevel(serial string) int {
+	out, err := AdbShell(serial, "getprop ro.build.version.sdk")
+	if err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+func emulatorProdBuildTip(emulatorProdBuild bool) string {
+	if !emulatorProdBuild {
+		return ""
+	}
+	return " Tip: this emulator is a Play Store production build (adb root disabled); switch to a Rootable 'google_apis' AVD preset in Emulator Manager for zero-click System/APEX CA injection."
+}
+
 // installCACertUserDetailed handles non-rooted devices by pushing the CA cert
-// to /sdcard/Download/cap-ca.crt and opening the Cap Guard KeyChain installer
-// (falling back to Android's credentials/security intent).
-func installCACertUserDetailed(serial, certPath, hashName string) (CertInstallResult, error) {
-	// Preferred path: push to /sdcard/Download/cap-ca.crt and launch Cap Guard KeyChain prompt
+// to /sdcard/Download/cap-ca.crt. On Android 11+ (SDK >= 30), where AOSP blocks
+// KeyChain.createInstallIntent() for CA certs, it syncs metadata silently to
+// Cap Guard and opens Android's Settings CA certificate installer directly.
+// On Android <= 10 (or legacy environments where SDK is unavailable), it uses
+// Cap Guard's KeyChain prompt with system intent fallback.
+func installCACertUserDetailed(serial, certPath, hashName string, emulatorProdBuild bool) (CertInstallResult, error) {
+	sdk := deviceSDKLevel(serial)
+	tip := emulatorProdBuildTip(emulatorProdBuild)
+
+	if sdk >= 30 {
+		if _, err := AdbCmd(serial, "push", certPath, CompanionCertPath); err != nil {
+			return CertInstallResult{Hash: hashName, Store: "none"}, fmt.Errorf("push cert: %w", err)
+		}
+		// Trigger media scan so Android's Settings file picker immediately lists Download/cap-ca.crt.
+		_, _ = AdbShell(serial, "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://"+CompanionCertPath+" 2>/dev/null || true")
+		// Sync cert metadata & PEM bytes silently to Cap Guard (do NOT pass install_cert=true,
+		// because Android 11+ hard-blocks KeyChain.createInstallIntent() for CA certificates).
+		_ = SyncCompanionCert(serial, certPath)
+
+		settingsCmds := []string{
+			"am start -n com.android.settings/.security.InstallCaCertificateWarning",
+			"am start -n 'com.android.settings/.Settings$EncryptionAndCredentialActivity'",
+			"am start -a android.settings.SECURITY_SETTINGS",
+		}
+		for _, cmd := range settingsCmds {
+			out, err := AdbShell(serial, cmd)
+			if err == nil &&
+				!strings.Contains(out, "Error:") &&
+				!strings.Contains(out, "Error type") &&
+				!strings.Contains(out, "Exception") &&
+				!strings.Contains(out, "Permission Denial") {
+				break
+			}
+		}
+
+		return CertInstallResult{
+			Success:     true,
+			Store:       "user",
+			Method:      "settings_ca_installer",
+			Hash:        hashName,
+			NeedsManual: true,
+			Message:     "CA cert pushed to Download/cap-ca.crt and Android Settings CA installer opened (Android 11+ blocks KeyChain CA prompts). Tap 'Install anyway' (or Install a certificate -> CA certificate) and select cap-ca.crt." + tip,
+		}, nil
+	}
+
+	// Android <= 10 (or unknown SDK): push to /sdcard/Download/cap-ca.crt and launch Cap Guard KeyChain prompt
 	if err := TriggerCompanionCertInstall(serial, certPath); err == nil {
+		_, _ = AdbShell(serial, "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://"+CompanionCertPath+" 2>/dev/null || true")
 		return CertInstallResult{
 			Success:     true,
 			Store:       "user",
 			Method:      "companion_keychain",
 			Hash:        hashName,
 			NeedsManual: true,
-			Message:     "CA cert pushed to /sdcard/Download/cap-ca.crt and KeyChain installer opened on device; tap OK to install",
+			Message:     "CA cert pushed to /sdcard/Download/cap-ca.crt and KeyChain installer opened on device; tap OK to install" + tip,
 		}, nil
 	}
 
@@ -656,6 +720,7 @@ func installCACertUserDetailed(serial, certPath, hashName string) (CertInstallRe
 	if _, err := AdbCmd(serial, "push", certPath, CompanionCertPath); err != nil {
 		return CertInstallResult{Hash: hashName, Store: "none"}, fmt.Errorf("push cert: %w", err)
 	}
+	_, _ = AdbShell(serial, "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d file://"+CompanionCertPath+" 2>/dev/null || true")
 
 	if out, err := AdbShell(serial, "am start -a android.credentials.INSTALL"); err == nil && !strings.Contains(out, "Error:") {
 		return CertInstallResult{
@@ -664,7 +729,7 @@ func installCACertUserDetailed(serial, certPath, hashName string) (CertInstallRe
 			Method:      "system_intent",
 			Hash:        hashName,
 			NeedsManual: true,
-			Message:     "CA cert pushed to /sdcard/Download/cap-ca.crt; select it in the system certificate installer",
+			Message:     "CA cert pushed to /sdcard/Download/cap-ca.crt; select it in the system certificate installer" + tip,
 		}, nil
 	}
 
@@ -675,7 +740,7 @@ func installCACertUserDetailed(serial, certPath, hashName string) (CertInstallRe
 		Method:      "system_intent",
 		Hash:        hashName,
 		NeedsManual: true,
-		Message:     "CA cert pushed to /sdcard/Download/cap-ca.crt; install manually via Settings > Security > Encryption & credentials > Install a certificate > CA certificate",
+		Message:     "CA cert pushed to /sdcard/Download/cap-ca.crt; install manually via Settings > Security > Encryption & credentials > Install a certificate > CA certificate" + tip,
 	}, nil
 }
 

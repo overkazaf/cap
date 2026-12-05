@@ -412,7 +412,7 @@ func buildCaptureDoctorShellProbe(caHash string) string {
 	b.WriteString(`echo "RELEASE=$(getprop ro.build.version.release 2>/dev/null)"; `)
 	b.WriteString(`echo "SDK=$(getprop ro.build.version.sdk 2>/dev/null)"; `)
 	b.WriteString(`echo "ABI=$(getprop ro.product.cpu.abi 2>/dev/null)"; `)
-	b.WriteString(`echo "ROOT=$(su -c id 2>/dev/null || id 2>/dev/null || true)"; `)
+	b.WriteString(`_ID=$(id 2>/dev/null || true); case "$_ID" in *uid=0*) echo "ROOT=$_ID" ;; *) echo "ROOT=$(su -c id 2>/dev/null || su 0 id 2>/dev/null || true)" ;; esac; `)
 	b.WriteString(`echo "PROXY=$(settings get global http_proxy 2>/dev/null)"; `)
 	b.WriteString(`echo "===DOC_NET==="; `)
 	b.WriteString(`ip -4 addr show wlan0 2>/dev/null || ip addr show wlan0 2>/dev/null || true; `)

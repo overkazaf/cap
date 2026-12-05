@@ -336,7 +336,7 @@ func GetDeviceStatus(serial, certPath string) (*DeviceStatus, error) {
 	b.WriteString(`echo "RELEASE=$(getprop ro.build.version.release)"; `)
 	b.WriteString(`echo "SDK=$(getprop ro.build.version.sdk)"; `)
 	b.WriteString(`echo "PROXY=$(settings get global http_proxy 2>/dev/null)"; `)
-	b.WriteString(`echo "ROOT=$(su -c id 2>/dev/null || true)"; `)
+	b.WriteString(`_ID=$(id 2>/dev/null || true); case "$_ID" in *uid=0*) echo "ROOT=$_ID" ;; *) echo "ROOT=$(su -c id 2>/dev/null || su 0 id 2>/dev/null || true)" ;; esac; `)
 	b.WriteString(`echo "REDIR_PID=$(pidof cap-redir 2>/dev/null || (ps -A 2>/dev/null | grep cap-redir | grep -v grep) || true)"; `)
 	b.WriteString(`echo "REDIR_PORT=$(cat ` + redirPortStateFile + ` 2>/dev/null || true)"; `)
 	b.WriteString(`echo "===CAP_CERT==="; `)

@@ -1244,6 +1244,7 @@ func buildCopilotSystemPrompt(module, locale string, tools []AgentToolSpec, maxS
 	} else {
 		b.WriteString("Respond in clear, concise English with exact technical identifiers preserved.\n")
 	}
+	b.WriteString("STYLE RULE: Do not use decorative emojis in headings, lists, or summaries — write clean, concise technical prose.\n")
 	fmt.Fprintf(&b, "Active CAP Module: %s\n", module)
 	budgetDesc := fmt.Sprintf("%d tool turns", maxSteps)
 	if maxSteps == CopilotMaxStepsUnlimited {

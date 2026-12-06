@@ -91,6 +91,11 @@ func TestFeishuHMACAndInteractiveCard(t *testing.T) {
 	if header["template"] != "green" {
 		t.Fatalf("expected green card header for success, got %v", header["template"])
 	}
+	titleObj, _ := header["title"].(map[string]any)
+	titleText, _ := titleObj["content"].(string)
+	if !strings.HasPrefix(titleText, "[OK] ") {
+		t.Fatalf("expected [OK] status tag prefix in feishu card title, got %q", titleText)
+	}
 }
 
 func TestDingTalkHMACQueryAndMarkdown(t *testing.T) {
@@ -218,11 +223,12 @@ func TestWeComTelegramDiscordSlackAndGenericWebhook(t *testing.T) {
 		cases := []struct {
 			sev       string
 			wantColor float64
+			wantTag   string
 		}{
-			{SeveritySuccess, float64(0x10B981)},
-			{SeverityWarning, float64(0xF59E0B)},
-			{SeverityError, float64(0xEF4444)},
-			{SeverityInfo, float64(0x3B82F6)},
+			{SeveritySuccess, float64(0x10B981), "[OK] "},
+			{SeverityWarning, float64(0xF59E0B), "[WARN] "},
+			{SeverityError, float64(0xEF4444), "[ERROR] "},
+			{SeverityInfo, float64(0x3B82F6), "[INFO] "},
 		}
 		for _, tc := range cases {
 			var payload map[string]any
@@ -252,6 +258,10 @@ func TestWeComTelegramDiscordSlackAndGenericWebhook(t *testing.T) {
 			embed, _ := embeds[0].(map[string]any)
 			if embed["color"] != tc.wantColor {
 				t.Fatalf("severity %s: got color %v want %v", tc.sev, embed["color"], tc.wantColor)
+			}
+			embedTitle, _ := embed["title"].(string)
+			if !strings.HasPrefix(embedTitle, tc.wantTag) {
+				t.Fatalf("severity %s: expected title prefix %q, got %q", tc.sev, tc.wantTag, embedTitle)
 			}
 		}
 	})

@@ -1325,6 +1325,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
       <section class="bt-hub-card" class:locked={Boolean(lockedBreakthroughDossier)}>
         <div class="bt-hub-head">
           <div class="bt-hub-title-row">
+            <Icon name="target" size={14} />
             <span class="bt-hub-title">{$t('breakthrough.hubCard.title')}</span>
             {#if lockedBreakthroughDossier}
               <Badge variant="success" size="xs" dot={true}>
@@ -1391,6 +1392,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
               <Button
                 variant="secondary"
                 size="xs"
+                icon="code"
                 on:click={() => advanceToStaticWorkspace(lockedBreakthroughDossier)}
               >
                 {$t('breakthrough.hubCard.staticBtn')}
@@ -1398,6 +1400,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
               <Button
                 variant="secondary"
                 size="xs"
+                icon="zap"
                 on:click={() => advanceToDynamicDebug(lockedBreakthroughDossier)}
               >
                 {$t('breakthrough.hubCard.dynamicBtn')}
@@ -1405,6 +1408,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
               <Button
                 variant="secondary"
                 size="xs"
+                icon="pin"
                 on:click={() =>
                   advanceTo3DBlackboard(lockedBreakthroughDossier, $activeRECase?.id || '')}
               >
@@ -1413,6 +1417,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
               <Button
                 variant="subtle"
                 size="xs"
+                icon="cpu"
                 on:click={() => advanceToSwarmAutomation(lockedBreakthroughDossier)}
               >
                 {$t('breakthrough.hubCard.swarmBtn')}
@@ -1432,7 +1437,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                   on:keydown={handleBtHubKeydown}
                 />
               </div>
-              <Button variant="primary" size="sm" on:click={handleBtHubDiscover}>
+              <Button variant="primary" size="sm" icon="target" on:click={handleBtHubDiscover}>
                 {$t('breakthrough.hubCard.discoverCta')}
               </Button>
             </div>

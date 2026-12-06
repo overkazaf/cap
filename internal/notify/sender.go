@@ -811,13 +811,13 @@ func inferSeverity(event string) string {
 func severityEmoji(severity string) string {
 	switch severity {
 	case SeveritySuccess:
-		return "✅"
+		return "[OK]"
 	case SeverityWarning:
-		return "⚠️"
+		return "[WARN]"
 	case SeverityError:
-		return "❌"
+		return "[ERROR]"
 	default:
-		return "ℹ️"
+		return "[INFO]"
 	}
 }
 

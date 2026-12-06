@@ -988,6 +988,7 @@
                                 title={$t('copilot.actions.breakthroughDissectTitle')}
                                 on:click={() => openBreakthroughForFlow(action.params.flow_id)}
                               >
+                                <Icon name="target" size={11} />
                                 <span>{$t('copilot.actions.breakthroughDissect')}</span>
                               </button>
                             {/if}
@@ -1249,7 +1250,8 @@
                     disabled={nudging}
                     on:click={() => sendNudgeNote($t('copilot.live.quickWrapUpPrompt'))}
                   >
-                    {$t('copilot.live.quickWrapUp')}
+                    <Icon name="zap" size={11} />
+                    <span>{$t('copilot.live.quickWrapUp')}</span>
                   </button>
                   <button
                     type="button"
@@ -1257,7 +1259,8 @@
                     disabled={nudging}
                     on:click={() => sendNudgeNote(contextFocusChip.prompt)}
                   >
-                    {contextFocusChip.label}
+                    <Icon name="target" size={11} />
+                    <span>{contextFocusChip.label}</span>
                   </button>
                   <button
                     type="button"
@@ -1265,7 +1268,8 @@
                     disabled={nudging}
                     on:click={() => sendNudgeNote($t('copilot.live.quickDigDeeperPrompt'))}
                   >
-                    {$t('copilot.live.quickDigDeeper')}
+                    <Icon name="search" size={11} />
+                    <span>{$t('copilot.live.quickDigDeeper')}</span>
                   </button>
                 </div>
               </div>

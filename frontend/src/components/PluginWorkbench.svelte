@@ -759,14 +759,14 @@
           on:change={handlePluginSelect}
         >
           {#if isNew}
-            <option value="__new__">★ {editName || $t('pluginBench.header.newDraftOption')}</option>
+            <option value="__new__">[New] {editName || $t('pluginBench.header.newDraftOption')}</option>
           {/if}
           {#if plugins.length === 0 && !isNew}
             <option value="">{$t('pluginBench.header.noPluginsOption')}</option>
           {/if}
           {#each plugins as p (p.name)}
             <option value={p.name}>
-              {p.enabled ? '●' : '○'} {p.name} ({p.runtime || 'builtin'}){p.auto_run ? ' ⚡' : ''}
+              {p.enabled ? '●' : '○'} {p.name} ({p.runtime || 'builtin'}){p.auto_run ? ' [auto]' : ''}
             </option>
           {/each}
         </select>

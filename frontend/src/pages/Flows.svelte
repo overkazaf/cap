@@ -1876,6 +1876,7 @@
         title={$t('core.flows.breakthroughToolbarTitle')}
         on:click={() => openBreakthroughDiscover()}
       >
+        <Icon name="target" size={12} />
         <span>{$t('core.flows.breakthroughToolbarBtn')}</span>
         {#if hasActiveBreakthroughDossier}
           <span class="bt-active-dot" aria-hidden="true"></span>
@@ -2539,6 +2540,7 @@
                   <Button
                     variant="primary"
                     size="xs"
+                    icon="target"
                     title={$t('core.flows.breakthroughAnalyzeTitle')}
                     on:click={() => openBreakthroughForFlow(selectedFlow.id)}
                   >

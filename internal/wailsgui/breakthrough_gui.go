@@ -1094,7 +1094,8 @@ STRICT RULES:
    {"summary":"...","chain_narrative":"...","candidates":[{"flow_id":"...","role":"primary|prerequisite|followup|telemetry","confidence":92,"reason":"...","matched_signals":["..."]}]}
 2. Every flow_id MUST appear verbatim in the provided catalog. NEVER invent, alter, or hallucinate a flow_id.
 3. Rank primary business/signed API endpoints above noisy telemetry, static assets, and 4xx/5xx failures.
-4. ` + langHint)
+4. ` + langHint + `
+5. Do not use decorative emojis in headings, lists, or summaries — write clean, concise technical prose.`)
 
 	userPrompt := fmt.Sprintf("Goal: %s\nTarget Platform: %s\nMax Candidates: %d\n\nCaptured Flow Catalog (JSONL, redacted):\n%s",
 		redactBreakthroughText(goal, cfg.RedactSecrets, profileSecrets),
@@ -2211,7 +2212,8 @@ STRICT RULES:
   "swarm_goal_prompt": "..."
 }
 2. Preserve real parameter names and locations exactly as supplied; never invent fake flow IDs or endpoints.
-3. ` + langHint)
+3. ` + langHint + `
+4. Do not use decorative emojis in headings, lists, or summaries — write clean, concise technical prose.`)
 
 	// Build compact redacted anatomy snapshot for the LLM.
 	snap := map[string]any{

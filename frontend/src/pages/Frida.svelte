@@ -2302,8 +2302,8 @@
                   <div class="cs-title truncate">{entry.title}</div>
                   <div class="cs-meta mono">
                     <span>{entry.author || entry.slug}</span>
-                    {#if entry.likes}<span>♥ {entry.likes}</span>{/if}
-                    {#if entry.views}<span>👁 {entry.views}</span>{/if}
+                    {#if entry.likes}<span class="cs-stat"><Icon name="flame" size={11} /> {entry.likes}</span>{/if}
+                    {#if entry.views}<span class="cs-stat"><Icon name="eye" size={11} /> {entry.views}</span>{/if}
                   </div>
                   {#if entry.description}
                     <div class="sc-desc">{entry.description}</div>
@@ -3542,9 +3542,16 @@
 
   .cs-meta {
     display: flex;
+    align-items: center;
     gap: 10px;
     font-size: 10px;
     color: var(--text-muted);
+  }
+
+  .cs-stat {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
   }
 
   .cs-btns {

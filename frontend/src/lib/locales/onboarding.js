@@ -23,7 +23,7 @@ registerMessages('onboarding', {
         subtitle: 'Drag in an APK and let Concurrent AI Swarm drive static, dynamic, algo restoration, parity & deployment.',
         steps: {
           s1: 'Drop APK to auto-create Case & detect package / DEX / security .so',
-          s2: 'Launch ⚡ Concurrent Swarm + ∞ Infinite Session with live steering',
+          s2: 'Launch Concurrent Swarm + ∞ Infinite Session with live steering',
           s3: 'Verify scripts, publish Open API Gateway & generate Markdown / arXiv report',
         },
         cta: 'Start AI Swarm Guide',
@@ -102,7 +102,7 @@ registerMessages('onboarding', {
         s02: {
           num: '02',
           tag: 'Swarm · ⌘I',
-          title: 'Launch ⚡ Concurrent Swarm + ∞ Infinite Session',
+          title: 'Launch Concurrent Swarm + ∞ Infinite Session',
           desc: 'Open AI Drawer (⌘I) -> switch to Concurrent Swarm, enable ∞ Infinite Session (auto context compaction, 429 retry, multi-round convergence), and bind models per role (glm-5.3 / deepseek / glm-5.3-flash).',
         },
         s03: {
@@ -125,7 +125,7 @@ registerMessages('onboarding', {
       cliCopiedBtn: 'Copied',
       cliCopiedToast: 'CLI command copied to clipboard',
       ctaImportApk: 'Import APK Now',
-      ctaOpenSwarm: 'Open ⚡ Concurrent Swarm',
+      ctaOpenSwarm: 'Open Concurrent Swarm',
       ctaStartTour: 'Start Interactive Tour',
     },
     tour: {
@@ -154,8 +154,8 @@ registerMessages('onboarding', {
           output: 'Live MITM proxy listening and connected Android device ready for dynamic verification.',
         },
         swarmLaunch: {
-          title: '3/6 · Launch ⚡ Concurrent Swarm + ∞ Infinite Session',
-          what: 'Click the AI Agent pill (or press ⌘I), switch to ⚡ Concurrent Swarm, enable ∞ Infinite Session, bind models per role (glm-5.3 / deepseek / glm-5.3-flash), and launch.',
+          title: '3/6 · Launch Concurrent Swarm + ∞ Infinite Session',
+          what: 'Click the AI Agent pill (or press ⌘I), switch to Concurrent Swarm, enable ∞ Infinite Session, bind models per role (glm-5.3 / deepseek / glm-5.3-flash), and launch.',
           why: 'Infinite Session enables automatic context compaction, 429 retry resilience, and multi-round convergence across 4 specialist lanes.',
           output: 'Static, Dynamic, Algo, and Deploy agents collaborating asynchronously on one shared Case.',
         },
@@ -421,7 +421,7 @@ registerMessages('onboarding', {
         subtitle: '拖入 APK，由并发蜂群自动串联静态、动态、算法还原、校验与服务部署。',
         steps: {
           s1: '拖入 APK 自动建案并解析包名、DEX 与核心安全 .so',
-          s2: '开启 ⚡ 并发蜂群 + ∞ 无限会话，按角色绑模型并支持实时指引',
+          s2: '开启并发蜂群 + ∞ 无限会话，按角色绑模型并支持实时指引',
           s3: '实测校验脚本、发布开放 API 网关并生成 Markdown / arXiv 报告',
         },
         cta: '开始 AI 蜂群引导',
@@ -500,7 +500,7 @@ registerMessages('onboarding', {
         s02: {
           num: '02',
           tag: '蜂群 · ⌘I',
-          title: '启动 ⚡ 并发蜂群 + ∞ 无限会话',
+          title: '启动并发蜂群 + ∞ 无限会话',
           desc: '按 ⌘I 打开 AI 抽屉切至「并发蜂群」，开启 ∞ 无限会话（自动压缩记忆、429 自动重试、多轮收敛），按角色绑定 glm-5.3 / deepseek / glm-5.3-flash。',
         },
         s03: {
@@ -523,7 +523,7 @@ registerMessages('onboarding', {
       cliCopiedBtn: '已复制',
       cliCopiedToast: 'CLI 启动命令已复制到剪贴板',
       ctaImportApk: '立即导入 APK',
-      ctaOpenSwarm: '打开 ⚡ 并发蜂群',
+      ctaOpenSwarm: '打开并发蜂群',
       ctaStartTour: '开始交互导览',
     },
     tour: {
@@ -552,8 +552,8 @@ registerMessages('onboarding', {
           output: '运行中的 MITM 抓包代理与可用于动态校验的在线 Android 设备。',
         },
         swarmLaunch: {
-          title: '3/6 · 启动 ⚡ 并发蜂群 + ∞ 无限会话',
-          what: '点击顶栏 AI 智能体按钮（或按 ⌘I），切到 ⚡ 并发蜂群，开启 ∞ 无限会话并按角色绑定模型（glm-5.3 / deepseek / glm-5.3-flash）后启动。',
+          title: '3/6 · 启动并发蜂群 + ∞ 无限会话',
+          what: '点击顶栏 AI 智能体按钮（或按 ⌘I），切到并发蜂群，开启 ∞ 无限会话并按角色绑定模型（glm-5.3 / deepseek / glm-5.3-flash）后启动。',
           why: '无限会话支持自动上下文压缩、429 限流重试与多轮收敛，4 条专职泳道协同推进复杂逆向任务。',
           output: '静态、动态、算法与部署四个智能体在同一案例下自动并发协作。',
         },

@@ -480,6 +480,27 @@ test('computeBlackboardInputSignature is stable across cloned arrays and sensiti
   const revisedChanged = makeInput()
   revisedChanged.revisedIds = ['bb-1']
   assert.notEqual(computeBlackboardInputSignature(revisedChanged), sig1)
+
+  // Mid-string 1-char edit in a 32-char AES key (same timestamp & same length) changes signature
+  const keyBase = makeInput()
+  keyBase.blackboard[0].value = '00112233445566778899aabbccddeeff'
+  const keyBaseSig = computeBlackboardInputSignature(keyBase)
+  const keyMidEdit = makeInput()
+  keyMidEdit.blackboard[0].value = '00112233445566778898aabbccddeeff' // byte 19 flipped 9 -> 8
+  assert.equal(keyBase.blackboard[0].value.length, keyMidEdit.blackboard[0].value.length)
+  assert.notEqual(computeBlackboardInputSignature(keyMidEdit), keyBaseSig)
+
+  // Same-length edit to blackboard evidence changes signature
+  const evSameLen = makeInput()
+  evSameLen.blackboard[0].evidence = 'Captured in device'
+  assert.equal(evSameLen.blackboard[0].evidence.length, makeInput().blackboard[0].evidence.length)
+  assert.notEqual(computeBlackboardInputSignature(evSameLen), sig1)
+
+  // Same-length edit to artifact note changes signature
+  const noteSameLen = makeInput()
+  noteSameLen.artifacts[0].note = 'paused hook'
+  assert.equal(noteSameLen.artifacts[0].note.length, makeInput().artifacts[0].note.length)
+  assert.notEqual(computeBlackboardInputSignature(noteSameLen), sig1)
 })
 
 test('120-card projection + back-to-front sort + hit-test completes in < 10ms', () => {

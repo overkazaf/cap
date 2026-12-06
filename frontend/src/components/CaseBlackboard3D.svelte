@@ -625,23 +625,22 @@
 
   function acquireOpaqueCanvasContext(canvas) {
     if (!canvas) return null
-    return (
-      canvas.getContext('2d', { alpha: false, desynchronized: true }) ||
-      canvas.getContext('2d', { alpha: false }) ||
-      canvas.getContext('2d')
-    )
+    return canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d')
   }
 
   function syncCanvasSize() {
     if (!canvasEl) return
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
+    if (dpr !== canvasDpr) {
+      canvasDpr = dpr
+      clearSpriteCaches()
+    }
     const targetW = Math.max(1, Math.round(viewport.width * dpr))
     const targetH = Math.max(1, Math.round(viewport.height * dpr))
     if (canvasEl.width !== targetW || canvasEl.height !== targetH) {
       canvasEl.width = targetW
       canvasEl.height = targetH
     }
-    canvasDpr = dpr
     if (!canvasCtx) {
       canvasCtx = acquireOpaqueCanvasContext(canvasEl)
     }
@@ -718,15 +717,22 @@
     return Math.min(Math.max(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.5), 2)
   }
 
-  function drawPillBadge(ctx, x, y, text, style, { mono = false, dot = false, maxW = 120 } = {}) {
+  function measurePillBadge(ctx, text, { mono = false, dot = false, maxW = 120 } = {}) {
     const padX = 5.5
     const dotSpace = dot ? 9 : 0
-    const h = 16
     ctx.font = `600 10px ${mono ? palette.fontMono : palette.fontSans}`
     const availTextW = Math.max(12, maxW - padX * 2 - dotSpace)
     const label = truncateCanvasText(ctx, text, availTextW)
     const textW = ctx.measureText(label).width
     const pillW = Math.min(maxW, Math.ceil(padX * 2 + dotSpace + textW))
+    return { label, pillW }
+  }
+
+  function drawPillBadge(ctx, x, y, label, style, { mono = false, dot = false, pillW = 48 } = {}) {
+    const padX = 5.5
+    const dotSpace = dot ? 9 : 0
+    const h = 16
+    ctx.font = `600 10px ${mono ? palette.fontMono : palette.fontSans}`
 
     traceRoundedRect(ctx, x + 0.5, y + 0.5, pillW - 1, h - 1, 3.5)
     ctx.fillStyle = style.bg
@@ -796,19 +802,22 @@
     let statusPillW = 0
     if (dc.statusLabel) {
       const stStyle = palette.badgeStyles[dc.statusVariant] || palette.badgeStyles.accent
-      ctx.font = `600 10px ${dc.statusMono ? palette.fontMono : palette.fontSans}`
-      const stDotSpace = dc.statusDot ? 9 : 0
-      const rawStW = Math.ceil(11 + stDotSpace + ctx.measureText(dc.statusLabel).width)
-      const clampedStW = Math.min(96, rawStW)
-      statusPillW = drawPillBadge(ctx, contentRight - clampedStW, 7, dc.statusLabel, stStyle, {
+      const stMeasured = measurePillBadge(ctx, dc.statusLabel, {
         mono: dc.statusMono,
         dot: dc.statusDot,
-        maxW: clampedStW,
+        maxW: 96,
+      })
+      statusPillW = stMeasured.pillW
+      drawPillBadge(ctx, contentRight - statusPillW, 7, stMeasured.label, stStyle, {
+        mono: dc.statusMono,
+        dot: dc.statusDot,
+        pillW: statusPillW,
       })
     }
 
     const maxSrcW = statusPillW > 0 ? Math.max(48, contentW - statusPillW - 6) : contentW
-    drawPillBadge(ctx, contentX, 7, dc.sourceLabel, srcStyle, { maxW: maxSrcW })
+    const srcMeasured = measurePillBadge(ctx, dc.sourceLabel, { maxW: maxSrcW })
+    drawPillBadge(ctx, contentX, 7, srcMeasured.label, srcStyle, { pillW: srcMeasured.pillW })
 
     // Bold 1-line title
     ctx.font = `600 12px ${palette.fontSans}`
@@ -1007,7 +1016,7 @@
 
   function renderFrame() {
     if (destroyed || !canvasEl) return
-    if (!canvasCtx) canvasCtx = acquireOpaqueCanvasContext(canvasEl)
+    syncCanvasSize()
     const ctx = canvasCtx
     if (!ctx) return
 
@@ -1491,7 +1500,6 @@
     const h = Math.round(rect.height)
     if (w > 40 && h > 40 && (w !== viewport.width || h !== viewport.height)) {
       viewport = { width: w, height: h }
-      syncCanvasSize()
       scheduleFrame()
     }
   }
@@ -2272,7 +2280,6 @@
     mounted = true
     resolvePalette()
     measureViewport()
-    syncCanvasSize()
     renderFrame()
     if (typeof ResizeObserver !== 'undefined' && stageEl) {
       resizeObserver = new ResizeObserver(() => measureViewport())

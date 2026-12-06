@@ -1071,19 +1071,36 @@ export function hitTestProjectedRects(rects, px, py) {
   return null
 }
 
-function textEdgeSignature(raw) {
+function fnv1aSlice(hash, str, start, end) {
+  let h = hash
+  for (let i = start; i < end; i++) {
+    h = Math.imul(h ^ str.charCodeAt(i), 0x01000193)
+  }
+  return h
+}
+
+function textContentSignature(raw) {
   if (raw === null || raw === undefined) return '0'
   const str = typeof raw === 'string' ? raw : String(raw)
   const len = str.length
   if (len === 0) return '0'
-  if (len <= 24) return `${len}:${str}`
-  return `${len}:${str.slice(0, 16)}|${str.slice(-8)}`
+  let h = 0x811c9dc5
+  if (len <= 512) {
+    h = fnv1aSlice(h, str, 0, len)
+  } else {
+    h = fnv1aSlice(h, str, 0, 256)
+    const mid = (len - 128) >> 1
+    h = fnv1aSlice(h, str, mid, mid + 128)
+    h = fnv1aSlice(h, str, len - 128, len)
+  }
+  return `${len}:${(h >>> 0).toString(36)}`
 }
 
 /**
  * Fast O(N) structural signature for Blackboard 3D inputs.
  * Produces an identical string for structurally unchanged cloned arrays so
- * high-frequency Swarm token stream ticks do not rebuild the 3D scene graph.
+ * high-frequency Swarm token stream ticks do not rebuild the 3D scene graph,
+ * while bounded FNV-1a hashing catches mid-string and same-length edits.
  */
 export function computeBlackboardInputSignature({
   blackboard = [],
@@ -1101,7 +1118,7 @@ export function computeBlackboardInputSignature({
       : []
   if (revList.length > 1) revList.sort()
 
-  const parts = [`v1|${bbList.length}|${artList.length}|${noteList.length}|${revList.length}`]
+  const parts = [`v2|${bbList.length}|${artList.length}|${noteList.length}|${revList.length}`]
 
   for (let i = 0; i < bbList.length; i++) {
     const e = bbList[i]
@@ -1114,12 +1131,11 @@ export function computeBlackboardInputSignature({
       : Array.isArray(e.revisions)
         ? e.revisions.length
         : 0
-    const ev = e.evidence ?? e.detail ?? ''
-    const evLen = typeof ev === 'string' ? ev.length : String(ev).length
     parts.push(
       `b:${e.id ?? ''};${e.revision ?? 0};${histLen};${e.updated_at ?? e.updatedAt ?? e.timestamp ?? ''};` +
         `${e.phase ?? ''};${e.role ?? ''};${e.kind ?? ''};${e.source ?? ''};${e.verified ? 1 : 0};` +
-        `${textEdgeSignature(e.title)};${textEdgeSignature(e.value)};${evLen};${textEdgeSignature(e.update_reason)};${textEdgeSignature(e.artifact_path)}`,
+        `${textContentSignature(e.title)};${textContentSignature(e.value)};${textContentSignature(e.evidence ?? e.detail)};` +
+        `${textContentSignature(e.update_reason)};${textContentSignature(e.artifact_path)}`,
     )
   }
 
@@ -1129,11 +1145,9 @@ export function computeBlackboardInputSignature({
       parts.push('a:null')
       continue
     }
-    const noteStr = a.note ?? ''
-    const noteLen = typeof noteStr === 'string' ? noteStr.length : String(noteStr).length
     parts.push(
       `a:${a.id ?? ''};${a.updated_at ?? a.updatedAt ?? a.created_at ?? ''};${a.module ?? ''};${a.kind ?? ''};` +
-        `${a.pinned ? 1 : 0};${textEdgeSignature(a.label)};${textEdgeSignature(a.value)};${noteLen}`,
+        `${a.pinned ? 1 : 0};${textContentSignature(a.label)};${textContentSignature(a.value)};${textContentSignature(a.note)}`,
     )
   }
 
@@ -1146,7 +1160,7 @@ export function computeBlackboardInputSignature({
     const tagsSig = Array.isArray(n.tags) ? n.tags.join(',') : ''
     parts.push(
       `n:${n.id ?? ''};${n.updated_at ?? n.updatedAt ?? n.created_at ?? ''};${n.module ?? ''};${n.category ?? ''};` +
-        `${n.pinned ? 1 : 0};${tagsSig};${textEdgeSignature(n.title)};${textEdgeSignature(n.content)}`,
+        `${n.pinned ? 1 : 0};${tagsSig};${textContentSignature(n.title)};${textContentSignature(n.content)}`,
     )
   }
 

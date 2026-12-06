@@ -12,6 +12,8 @@ import {
   createCameraProjector,
   buildBlackboard3DGraph,
   buildStageGridGeometry,
+  hitTestProjectedRects,
+  computeBlackboardInputSignature,
 } from './blackboard3d.js'
 
 test('BLACKBOARD_STAGES defines 5 canonical reverse-engineering planes in order', () => {
@@ -363,4 +365,181 @@ test('buildBlackboard3DGraph & createCameraProjector handle 100 dense cards + 50
   }
   const projMs = performance.now() - p0
   assert.ok(projMs < 50, `60 frames of projecting 100 cards + edges + grid took ${projMs.toFixed(2)}ms (must be < 50ms)`)
+})
+
+test('hitTestProjectedRects resolves front-to-back overlaps, boundaries, misses, and empty inputs', () => {
+  assert.equal(hitTestProjectedRects([], 50, 50), null)
+  assert.equal(hitTestProjectedRects(null, 50, 50), null)
+
+  const back = { id: 'card-back', x: 100, y: 100, w: 224, h: 96, depth: -40 }
+  const mid = { id: 'card-mid', x: 150, y: 120, w: 224, h: 96, depth: 0 }
+  const front = { id: 'card-front', x: 180, y: 130, w: 224, h: 96, depth: 60 }
+  const invalid = { id: 'card-zero', x: 180, y: 130, w: 0, h: 96, depth: 99 }
+  const rects = [back, mid, front, invalid]
+
+  // Overlapping point hits topmost valid rect (front, ignoring invalid zero-width rect)
+  assert.equal(hitTestProjectedRects(rects, 200, 150)?.id, 'card-front')
+  // Region covered only by mid and back hits mid
+  assert.equal(hitTestProjectedRects(rects, 160, 125)?.id, 'card-mid')
+  // Region covered only by back hits back
+  assert.equal(hitTestProjectedRects(rects, 110, 110)?.id, 'card-back')
+
+  // Inclusive boundary edges
+  assert.equal(hitTestProjectedRects(rects, 100, 100)?.id, 'card-back')
+  assert.equal(hitTestProjectedRects(rects, 180 + 224, 130 + 96)?.id, 'card-front')
+
+  // Misses & non-finite coordinates
+  assert.equal(hitTestProjectedRects(rects, 99.9, 100), null)
+  assert.equal(hitTestProjectedRects(rects, 500, 500), null)
+  assert.equal(hitTestProjectedRects(rects, NaN, 150), null)
+  assert.equal(hitTestProjectedRects(rects, 200, Infinity), null)
+})
+
+test('computeBlackboardInputSignature is stable across cloned arrays and sensitive to edits/revisions/additions', () => {
+  const makeInput = () => ({
+    blackboard: [
+      {
+        id: 'bb-1',
+        phase: 'traffic',
+        kind: 'endpoint',
+        title: 'POST /api/v2/sign',
+        value: 'Requires X-Sign header with HMAC-SHA256 signature payload',
+        evidence: 'Captured on device',
+        revision: 1,
+        updated_at: '2026-04-01T12:00:00Z',
+        verified: true,
+      },
+    ],
+    artifacts: [
+      {
+        id: 'art-1',
+        kind: 'hook',
+        label: 'sign-hook.js',
+        value: 'scripts/sign-hook.js',
+        module: 'frida',
+        note: 'active hook',
+        pinned: true,
+        updated_at: '2026-04-01T12:01:00Z',
+      },
+    ],
+    notes: [
+      {
+        id: 'note-1',
+        title: 'Dynamic Trace Summary',
+        category: 'snippet',
+        module: 'frida',
+        tags: ['frida', 'hmac'],
+        content: 'Observed key derivation inside libsign.so',
+        pinned: false,
+        updated_at: '2026-04-01T12:02:00Z',
+      },
+    ],
+    revisedIds: ['bb-1', 'art-1'],
+  })
+
+  const sig1 = computeBlackboardInputSignature(makeInput())
+  const sig2 = computeBlackboardInputSignature(makeInput())
+  assert.equal(sig1, sig2, 'cloned unchanged inputs must yield identical signatures')
+
+  // Set / order-normalized revisedIds should match
+  const reorderedRev = makeInput()
+  reorderedRev.revisedIds = new Set(['art-1', 'bb-1'])
+  assert.equal(computeBlackboardInputSignature(reorderedRev), sig1)
+
+  // Revision bump changes signature
+  const revChanged = makeInput()
+  revChanged.blackboard[0].revision = 2
+  assert.notEqual(computeBlackboardInputSignature(revChanged), sig1)
+
+  // Title edit changes signature
+  const titleChanged = makeInput()
+  titleChanged.blackboard[0].title = 'POST /api/v3/sign'
+  assert.notEqual(computeBlackboardInputSignature(titleChanged), sig1)
+
+  // Value suffix edit changes signature
+  const valChanged = makeInput()
+  valChanged.blackboard[0].value += '!'
+  assert.notEqual(computeBlackboardInputSignature(valChanged), sig1)
+
+  // Artifact pinned toggle changes signature
+  const artChanged = makeInput()
+  artChanged.artifacts[0].pinned = false
+  assert.notEqual(computeBlackboardInputSignature(artChanged), sig1)
+
+  // Note tag/content edit changes signature
+  const noteChanged = makeInput()
+  noteChanged.notes[0].content = 'Updated key derivation trace'
+  assert.notEqual(computeBlackboardInputSignature(noteChanged), sig1)
+
+  // Addition changes signature
+  const added = makeInput()
+  added.blackboard.push({ id: 'bb-2', phase: 'static', title: 'New finding', value: '0x1a40' })
+  assert.notEqual(computeBlackboardInputSignature(added), sig1)
+
+  // revisedIds change changes signature
+  const revisedChanged = makeInput()
+  revisedChanged.revisedIds = ['bb-1']
+  assert.notEqual(computeBlackboardInputSignature(revisedChanged), sig1)
+})
+
+test('120-card projection + back-to-front sort + hit-test completes in < 10ms', () => {
+  const stages = BLACKBOARD_STAGE_IDS
+  const blackboard = Array.from({ length: 80 }, (_, i) => ({
+    id: `perf-bb-${i}`,
+    phase: stages[i % stages.length],
+    kind: i % 2 === 0 ? 'hook_finding' : 'finding',
+    title: `Evidence Node #${i}`,
+    value: `libsign.so+0x${(0x2000 + i * 32).toString(16)} payload_${i}`,
+    revision: i % 10 === 0 ? 1 : 0,
+  }))
+  const artifacts = Array.from({ length: 20 }, (_, i) => ({
+    id: `perf-art-${i}`,
+    kind: 'hook',
+    label: `Artifact #${i}`,
+    value: `scripts/hook_${i}.js`,
+    module: 'frida',
+    pinned: true,
+  }))
+  const notes = Array.from({ length: 20 }, (_, i) => ({
+    id: `perf-note-${i}`,
+    title: `Note #${i}`,
+    category: 'finding',
+    module: 're-emulate',
+    content: `Analysis summary #${i}`,
+  }))
+
+  const graph = buildBlackboard3DGraph({ blackboard, artifacts, notes })
+  assert.equal(graph.cards.length, 120)
+
+  const vp = { width: 1280, height: 720 }
+  const scratch = { sx: 0, sy: 0, scale: 1, depth: 0 }
+
+  const t0 = performance.now()
+  const proj = createCameraProjector(CAMERA_PRESETS.isometric, vp)
+  const drawList = []
+  for (let i = 0; i < graph.cards.length; i++) {
+    const card = graph.cards[i]
+    proj(card, scratch)
+    const scale = Math.min(1.42, Math.max(0.5, scratch.scale))
+    const w = 224 * scale
+    const h = 96 * scale
+    const x = scratch.sx - w * 0.5
+    const y = scratch.sy - h * 0.5
+    if (x + w < -24 || x > vp.width + 24 || y + h < -24 || y > vp.height + 24) continue
+    drawList.push({ id: card.id, x, y, w, h, depth: scratch.depth })
+  }
+  drawList.sort((a, b) => a.depth - b.depth)
+
+  // Hit-test 50 sample points across viewport
+  let hitCount = 0
+  for (let i = 0; i < 50; i++) {
+    const target = drawList[i % drawList.length]
+    const hit = hitTestProjectedRects(drawList, target.x + target.w * 0.5, target.y + target.h * 0.5)
+    if (hit) hitCount++
+  }
+  const elapsedMs = performance.now() - t0
+
+  assert.ok(drawList.length > 0, 'expected visible projected cards')
+  assert.equal(hitCount, 50, 'expected all center-point hit tests to resolve')
+  assert.ok(elapsedMs < 10, `120-card project+sort+50 hit-tests took ${elapsedMs.toFixed(3)}ms (must be < 10ms)`)
 })

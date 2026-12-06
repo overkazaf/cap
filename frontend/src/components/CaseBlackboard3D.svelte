@@ -36,6 +36,8 @@
     createCameraProjector,
     buildBlackboard3DGraph,
     buildStageGridGeometry,
+    hitTestProjectedRects,
+    computeBlackboardInputSignature,
   } from '../lib/blackboard3d.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
@@ -60,8 +62,12 @@
   /** @type {((moduleId: string) => void) | null} */
   export let onNavigateModule = null
 
+  const CARD_W = 224
+  const CARD_H = 96
+  const MAX_CARD_SPRITES = 240
+  const MAX_HEADER_SPRITES = 32
+
   const stageGridGeom = buildStageGridGeometry()
-  const stageRailById = new Map(stageGridGeom.stageRails.map((r) => [r.stageId, r]))
   const SOURCE_FILTERS = ['all', 'blackboard', 'artifact', 'note']
 
   let mounted = false
@@ -78,25 +84,53 @@
   let themeObserver = null
   let viewport = { width: 960, height: 560 }
 
-  // Imperative DOM registries & zero-allocation projection scratch buffers
-  const headerEls = new Map()
-  const cardEls = new Map()
+  // Offscreen sprite caches (zero per-frame text layout or DOM layer churn)
+  const cardSpriteCache = new Map()
+  const headerSpriteCache = new Map()
+  let measureCanvas = null
+  let measureCtx = null
+  let themeVersion = 0
+  let lastPaletteSig = ''
+
+  // Zero-allocation projection scratch buffers & per-frame hit-test registries
   const tmpA = { sx: 0, sy: 0, scale: 1, depth: 0 }
   const tmpB = { sx: 0, sy: 0, scale: 1, depth: 0 }
   const tmpC = { sx: 0, sy: 0, scale: 1, depth: 0 }
   const tmpD = { sx: 0, sy: 0, scale: 1, depth: 0 }
+  const projectedCardDrawList = []
+  const hitCards = []
+  const hitStageHeaders = []
 
-  // Cached theme colors for HiDPI Canvas 2D rendering (refreshed on mount & data-theme changes)
+  // Cached theme colors for opaque HiDPI Canvas 2D + offscreen sprite rendering
   let palette = {
+    bgApp: '#0b0c10',
+    bgSurface: '#13151c',
+    bgElevated: '#191c25',
+    bgActive: '#1e2536',
     borderSubtle: 'rgba(255, 255, 255, 0.06)',
     borderDefault: 'rgba(255, 255, 255, 0.10)',
     borderStrong: 'rgba(255, 255, 255, 0.18)',
+    textPrimary: '#eceef4',
+    textSecondary: '#a8b0c0',
+    textMuted: '#767f92',
+    textFaint: '#4d5566',
+    fontSans: '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif',
+    fontMono: '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace',
     accent: '#38bdf8',
+    accentSoft: 'rgba(56, 189, 248, 0.14)',
     accentBorder: 'rgba(56, 189, 248, 0.36)',
     statusWarning: '#fbbf24',
+    statusWarningBg: 'rgba(251, 191, 36, 0.13)',
+    statusWarningBorder: 'rgba(251, 191, 36, 0.32)',
     statusSuccess: '#34d399',
+    statusSuccessBg: 'rgba(52, 211, 153, 0.13)',
+    statusSuccessBorder: 'rgba(52, 211, 153, 0.32)',
     statusInfo: '#60a5fa',
+    statusInfoBg: 'rgba(96, 165, 250, 0.13)',
+    statusInfoBorder: 'rgba(96, 165, 250, 0.32)',
     statusPurple: '#c084fc',
+    statusPurpleBg: 'rgba(192, 132, 252, 0.13)',
+    statusPurpleBorder: 'rgba(192, 132, 252, 0.32)',
     stageColors: {
       traffic: '#38bdf8',
       static: '#60a5fa',
@@ -104,20 +138,33 @@
       emulate: '#c084fc',
       synthesis: '#34d399',
     },
+    badgeStyles: {
+      accent: { fg: '#38bdf8', bg: 'rgba(56, 189, 248, 0.14)', border: 'rgba(56, 189, 248, 0.36)' },
+      success: { fg: '#34d399', bg: 'rgba(52, 211, 153, 0.13)', border: 'rgba(52, 211, 153, 0.32)' },
+      info: { fg: '#60a5fa', bg: 'rgba(96, 165, 250, 0.13)', border: 'rgba(96, 165, 250, 0.32)' },
+      warning: { fg: '#fbbf24', bg: 'rgba(251, 191, 36, 0.13)', border: 'rgba(251, 191, 36, 0.32)' },
+      purple: { fg: '#c084fc', bg: 'rgba(192, 132, 252, 0.13)', border: 'rgba(192, 132, 252, 0.32)' },
+    },
   }
 
   // Plain mutable 3D camera & hover state — completely decoupled from Svelte reactivity (0 re-renders on orbit/pan/zoom/hover)
   const cam = { ...CAMERA_PRESETS.isometric }
   let activePreset = 'isometric'
   let hoveredCardId = ''
+  let hoveredStageId = ''
   let rafId = null
+  let hoverRafId = null
+  let pendingHoverPt = null
   let cameraAnim = null
   let needsFullRender = true
+  let wheelActive = false
+  let wheelSettleTimer = null
 
-  // WKWebView-safe lazy pointer drag state (no pointer capture on pointerdown; >5px drag threshold)
+  // WKWebView-safe lazy pointer drag state (no pointer capture; >5px drag threshold)
   const pointerState = {
     active: false,
     moved: false,
+    button: 0,
     mode: 'orbit',
     startX: 0,
     startY: 0,
@@ -141,11 +188,16 @@
 
   // Session revision tracking & local optimistic overlays
   let lastTrackedCaseId = ''
+  let lastSpriteEnvKey = ''
   let revisedIds = []
   let localAddedBlackboard = []
   let localUpdatedBlackboard = {}
   let localUpdatedNotes = {}
   let localUpdatedArtifacts = {}
+
+  // Zero-churn graph signature cache
+  let lastGraphSig = ''
+  let graph = buildBlackboard3DGraph()
 
   // Inspector edit form state (for Blackboard / Note / Artifact)
   let editKind = 'finding'
@@ -185,7 +237,7 @@
 
   $: resolvedCaseId = String(caseId || $activeRECase?.id || $aiSwarmSession?.case_id || '').trim()
 
-  // Reset local overlays when switching cases
+  // Reset local overlays & flush offscreen sprites when switching cases
   $: if (resolvedCaseId !== lastTrackedCaseId) {
     lastTrackedCaseId = resolvedCaseId
     revisedIds = []
@@ -195,10 +247,21 @@
     localUpdatedArtifacts = {}
     selectedCardId = ''
     hoveredCardId = ''
+    hoveredStageId = ''
     quickAddOpen = false
     rerunPopoverOpen = false
     editValidationFeedback = null
     editLocalHint = ''
+    clearSpriteCaches()
+  }
+
+  // Flush sprites cleanly when locale or privacy masking settings change
+  $: {
+    const envKey = `${$locale}|${JSON.stringify($privacyConfig || {})}`
+    if (lastSpriteEnvKey && envKey !== lastSpriteEnvKey) {
+      clearSpriteCaches()
+    }
+    lastSpriteEnvKey = envKey
   }
 
   // Merge props with optimistic local overlays so updates reflect immediately in 3D space
@@ -236,13 +299,24 @@
     return id && localUpdatedNotes[id] ? localUpdatedNotes[id] : n
   })
 
-  // Build unified 3D spatial graph
-  $: graph = buildBlackboard3DGraph({
-    blackboard: mergedBlackboard,
-    artifacts: mergedArtifacts,
-    notes: mergedNotes,
-    revisedIds,
-  })
+  // Zero-churn prop fingerprinting: only rebuild 3D spatial graph when actual inputs changed
+  $: {
+    const sig = computeBlackboardInputSignature({
+      blackboard: mergedBlackboard,
+      artifacts: mergedArtifacts,
+      notes: mergedNotes,
+      revisedIds,
+    })
+    if (sig !== lastGraphSig) {
+      lastGraphSig = sig
+      graph = buildBlackboard3DGraph({
+        blackboard: mergedBlackboard,
+        artifacts: mergedArtifacts,
+        notes: mergedNotes,
+        revisedIds,
+      })
+    }
+  }
 
   $: cardById = new Map(graph.cards.map((c) => [c.id, c]))
 
@@ -279,23 +353,30 @@
   $: visibleCardIdSet = new Set(visibleCards.map((c) => c.id))
   $: impactedStageSet = new Set(graph.impactedStageIds)
 
-  // Stable-order stage headers (NEVER re-sorted on camera move)
-  $: stageHeaderModels = stageGridGeom.stageRails.map((rail) => ({
-    stageId: rail.stageId,
-    accentVar: rail.accentVar,
-    stageMeta: getStageMeta(rail.stageId),
-    count: graph.stageCounts[rail.stageId] || 0,
-    isImpacted: impactedStageSet.has(rail.stageId),
-    isFocusedStage: stageFilter === rail.stageId,
-  }))
+  // Stable-order stage header models for Canvas 2D pill sprite blits
+  $: stageHeaderModels = (() => {
+    const tr = $t
+    void $locale
+    return stageGridGeom.stageRails.map((rail) => {
+      const stageMeta = getStageMeta(rail.stageId)
+      return {
+        rail,
+        stageId: rail.stageId,
+        stageMeta,
+        labelText: tr(stageMeta.labelKey),
+        count: graph.stageCounts[rail.stageId] || 0,
+        isImpacted: impactedStageSet.has(rail.stageId),
+        isFocusedStage: stageFilter === rail.stageId,
+      }
+    })
+  })()
 
   // Visible causal edges between currently visible cards
   $: visibleEdges = graph.edges.filter(
     (edge) => visibleCardIdSet.has(edge.fromId) && visibleCardIdSet.has(edge.toId),
   )
-  $: hasVisibleImpactedEdges = visibleEdges.some((edge) => edge.impacted)
 
-  // Pre-compute display models ONCE when visibleCards / privacy / locale changes (NEVER per frame!)
+  // Pre-compute display models & deterministic sprite keys ONCE when visibleCards / privacy / locale change
   $: displayCards = (() => {
     const priv = $privacyConfig
     const tr = $t
@@ -305,35 +386,62 @@
       const sourceVariant = sourceBadgeVariant(card)
       const sourceLabel = sourceBadgeLabel(card, tr)
       let statusLabel = ''
-      let statusClass = ''
+      let statusVariant = ''
+      let statusMono = false
       let statusDot = false
       if (card.revision > 0) {
         statusLabel = tr('blackboard3d.badges.revised', { rev: card.revision })
-        statusClass = 'v-accent mono'
+        statusVariant = 'accent'
+        statusMono = true
       } else if (card.justRevised) {
         statusLabel = tr('blackboard3d.badges.revisedShort')
-        statusClass = 'v-accent'
+        statusVariant = 'accent'
       } else if (card.impacted) {
         statusLabel = tr('blackboard3d.badges.impacted')
-        statusClass = 'v-warning'
+        statusVariant = 'warning'
         statusDot = true
       } else if (card.verified) {
         statusLabel = tr('blackboard3d.badges.verified')
-        statusClass = 'v-success'
+        statusVariant = 'success'
       }
+      const displayTitle = maskPathsInText(String(card.title ?? ''), priv)
+      const displayPreview = previewSnippet(card.value, 96, priv)
+      const kindLabel = kindDisplayLabel(card.kind, tr)
+      const displayTime = card.updatedAt ? formatTime(card.updatedAt) : ''
+      const spriteBaseKey = [
+        card.id,
+        card.stageId,
+        card.revision,
+        card.impacted ? 1 : 0,
+        card.justRevised ? 1 : 0,
+        card.verified ? 1 : 0,
+        card.isFridaEvidence ? 1 : 0,
+        sourceVariant,
+        sourceLabel,
+        statusVariant,
+        statusMono ? 1 : 0,
+        statusLabel,
+        statusDot ? 1 : 0,
+        displayTitle,
+        displayPreview,
+        kindLabel,
+        displayTime,
+      ].join('\x1f')
       return {
         id: card.id,
         card,
         stageMeta,
-        sourceClass: `v-${sourceVariant}`,
+        sourceVariant,
         sourceLabel,
+        statusVariant,
+        statusMono,
         statusLabel,
-        statusClass,
         statusDot,
-        displayTitle: maskPathsInText(String(card.title ?? ''), priv),
-        displayPreview: previewSnippet(card.value, 96, priv),
-        kindLabel: kindDisplayLabel(card.kind, tr),
-        displayTime: card.updatedAt ? formatTime(card.updatedAt) : '',
+        displayTitle,
+        displayPreview,
+        kindLabel,
+        displayTime,
+        spriteBaseKey,
       }
     })
   })()
@@ -341,9 +449,10 @@
   $: hasActiveFilters = Boolean(stageFilter !== 'all' || sourceFilter !== 'all' || normalizedQuery)
   $: impactedCount = graph.stats.impacted + graph.stats.revised
 
-  // Coalesce a single imperative repaint whenever graph, filters, selection, or viewport change
+  // Coalesce a single imperative repaint whenever graph, filters, selection, headers, or viewport change
   $: {
     displayCards
+    stageHeaderModels
     visibleEdges
     selectedCardId
     stageFilter
@@ -399,24 +508,104 @@
     return val || fallback
   }
 
+  function clearSpriteCaches() {
+    for (const c of cardSpriteCache.values()) {
+      c.width = 0
+      c.height = 0
+    }
+    cardSpriteCache.clear()
+    for (const item of headerSpriteCache.values()) {
+      item.canvas.width = 0
+      item.canvas.height = 0
+    }
+    headerSpriteCache.clear()
+  }
+
   function resolvePalette() {
     if (typeof window === 'undefined' || !document?.documentElement) return
     const cs = getComputedStyle(document.documentElement)
+    const bgApp = readCssVar(cs, '--bg-app', '#0b0c10')
+    const bgSurface = readCssVar(cs, '--bg-surface', '#13151c')
+    const bgElevated = readCssVar(cs, '--bg-elevated', '#191c25')
+    const bgActive = readCssVar(cs, '--bg-active', '#1e2536')
+    const borderSubtle = readCssVar(cs, '--border-subtle', 'rgba(255, 255, 255, 0.06)')
+    const borderDefault = readCssVar(cs, '--border-default', 'rgba(255, 255, 255, 0.10)')
+    const borderStrong = readCssVar(cs, '--border-strong', 'rgba(255, 255, 255, 0.18)')
+    const textPrimary = readCssVar(cs, '--text-primary', '#eceef4')
+    const textSecondary = readCssVar(cs, '--text-secondary', '#a8b0c0')
+    const textMuted = readCssVar(cs, '--text-muted', '#767f92')
+    const textFaint = readCssVar(cs, '--text-faint', '#4d5566')
+    const fontSans = readCssVar(
+      cs,
+      '--font-sans',
+      '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif',
+    )
+    const fontMono = readCssVar(
+      cs,
+      '--font-mono',
+      '"JetBrains Mono", "SF Mono", ui-monospace, Menlo, monospace',
+    )
     const accent = readCssVar(cs, '--accent', '#38bdf8')
+    const accentSoft = readCssVar(cs, '--accent-soft', 'rgba(56, 189, 248, 0.14)')
+    const accentBorder = readCssVar(cs, '--accent-border', 'rgba(56, 189, 248, 0.36)')
     const info = readCssVar(cs, '--status-info', '#60a5fa')
+    const infoBg = readCssVar(cs, '--status-info-bg', 'rgba(96, 165, 250, 0.13)')
+    const infoBorder = readCssVar(cs, '--status-info-border', 'rgba(96, 165, 250, 0.32)')
     const warning = readCssVar(cs, '--status-warning', '#fbbf24')
+    const warningBg = readCssVar(cs, '--status-warning-bg', 'rgba(251, 191, 36, 0.13)')
+    const warningBorder = readCssVar(cs, '--status-warning-border', 'rgba(251, 191, 36, 0.32)')
     const purple = readCssVar(cs, '--status-purple', '#c084fc')
+    const purpleBg = readCssVar(cs, '--status-purple-bg', 'rgba(192, 132, 252, 0.13)')
+    const purpleBorder = readCssVar(cs, '--status-purple-border', 'rgba(192, 132, 252, 0.32)')
     const success = readCssVar(cs, '--status-success', '#34d399')
+    const successBg = readCssVar(cs, '--status-success-bg', 'rgba(52, 211, 153, 0.13)')
+    const successBorder = readCssVar(cs, '--status-success-border', 'rgba(52, 211, 153, 0.32)')
+
+    const nextSig = [
+      bgApp, bgSurface, bgElevated, bgActive,
+      borderSubtle, borderDefault, borderStrong,
+      textPrimary, textSecondary, textMuted, textFaint,
+      accent, accentSoft, accentBorder,
+      info, infoBg, infoBorder,
+      warning, warningBg, warningBorder,
+      purple, purpleBg, purpleBorder,
+      success, successBg, successBorder,
+    ].join('|')
+
+    if (nextSig === lastPaletteSig) return
+    lastPaletteSig = nextSig
+    themeVersion++
+    clearSpriteCaches()
+
     palette = {
-      borderSubtle: readCssVar(cs, '--border-subtle', 'rgba(255, 255, 255, 0.06)'),
-      borderDefault: readCssVar(cs, '--border-default', 'rgba(255, 255, 255, 0.10)'),
-      borderStrong: readCssVar(cs, '--border-strong', 'rgba(255, 255, 255, 0.18)'),
+      bgApp,
+      bgSurface,
+      bgElevated,
+      bgActive,
+      borderSubtle,
+      borderDefault,
+      borderStrong,
+      textPrimary,
+      textSecondary,
+      textMuted,
+      textFaint,
+      fontSans,
+      fontMono,
       accent,
-      accentBorder: readCssVar(cs, '--accent-border', 'rgba(56, 189, 248, 0.36)'),
+      accentSoft,
+      accentBorder,
       statusWarning: warning,
+      statusWarningBg: warningBg,
+      statusWarningBorder: warningBorder,
       statusSuccess: success,
+      statusSuccessBg: successBg,
+      statusSuccessBorder: successBorder,
       statusInfo: info,
+      statusInfoBg: infoBg,
+      statusInfoBorder: infoBorder,
       statusPurple: purple,
+      statusPurpleBg: purpleBg,
+      statusPurpleBorder: purpleBorder,
       stageColors: {
         traffic: accent,
         static: info,
@@ -424,7 +613,23 @@
         emulate: purple,
         synthesis: success,
       },
+      badgeStyles: {
+        accent: { fg: accent, bg: accentSoft, border: accentBorder },
+        success: { fg: success, bg: successBg, border: successBorder },
+        info: { fg: info, bg: infoBg, border: infoBorder },
+        warning: { fg: warning, bg: warningBg, border: warningBorder },
+        purple: { fg: purple, bg: purpleBg, border: purpleBorder },
+      },
     }
+  }
+
+  function acquireOpaqueCanvasContext(canvas) {
+    if (!canvas) return null
+    return (
+      canvas.getContext('2d', { alpha: false, desynchronized: true }) ||
+      canvas.getContext('2d', { alpha: false }) ||
+      canvas.getContext('2d')
+    )
   }
 
   function syncCanvasSize() {
@@ -438,26 +643,392 @@
     }
     canvasDpr = dpr
     if (!canvasCtx) {
-      canvasCtx = canvasEl.getContext('2d')
+      canvasCtx = acquireOpaqueCanvasContext(canvasEl)
     }
   }
 
-  function drawCanvas(proj, now, activeFocusId) {
-    if (!canvasEl) return
-    if (!canvasCtx) canvasCtx = canvasEl.getContext('2d')
+  function traceRoundedRect(ctx, x, y, w, h, r) {
+    const rad = Math.max(0, Math.min(r, w * 0.5, h * 0.5))
+    ctx.beginPath()
+    ctx.moveTo(x + rad, y)
+    ctx.arcTo(x + w, y, x + w, y + h, rad)
+    ctx.arcTo(x + w, y + h, x, y + h, rad)
+    ctx.arcTo(x, y + h, x, y, rad)
+    ctx.arcTo(x, y, x + w, y, rad)
+    ctx.closePath()
+  }
+
+  function truncateCanvasText(ctx, text, maxW) {
+    const str = String(text ?? '')
+    if (!str || maxW <= 0) return ''
+    if (ctx.measureText(str).width <= maxW) return str
+    const ellipsis = '…'
+    const ellW = ctx.measureText(ellipsis).width
+    if (ellW >= maxW) return ''
+    const limit = maxW - ellW
+    let lo = 0
+    let hi = str.length
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (ctx.measureText(str.slice(0, mid)).width <= limit) {
+        lo = mid
+      } else {
+        hi = mid - 1
+      }
+    }
+    return `${str.slice(0, lo).trimEnd()}${ellipsis}`
+  }
+
+  function wrapCanvasTwoLines(ctx, text, maxW) {
+    const str = String(text ?? '').trim()
+    if (!str || maxW <= 0) return []
+    if (ctx.measureText(str).width <= maxW) return [str]
+
+    let lo = 1
+    let hi = str.length
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1
+      if (ctx.measureText(str.slice(0, mid)).width <= maxW) {
+        lo = mid
+      } else {
+        hi = mid - 1
+      }
+    }
+
+    let splitAt = lo
+    if (splitAt < str.length) {
+      const nextCh = str.charCodeAt(splitAt)
+      const prevCh = str.charCodeAt(splitAt - 1)
+      const isAsciiWord = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95
+      if (isAsciiWord(prevCh) && isAsciiWord(nextCh)) {
+        const lastSpace = str.lastIndexOf(' ', splitAt)
+        if (lastSpace > Math.floor(splitAt * 0.55)) {
+          splitAt = lastSpace
+        }
+      }
+    }
+
+    const line1 = str.slice(0, splitAt).trimEnd()
+    const rest = str.slice(splitAt).trimStart()
+    if (!rest) return [line1]
+    return [line1, truncateCanvasText(ctx, rest, maxW)]
+  }
+
+  function getSpriteDpr() {
+    return Math.min(Math.max(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 1.5), 2)
+  }
+
+  function drawPillBadge(ctx, x, y, text, style, { mono = false, dot = false, maxW = 120 } = {}) {
+    const padX = 5.5
+    const dotSpace = dot ? 9 : 0
+    const h = 16
+    ctx.font = `600 10px ${mono ? palette.fontMono : palette.fontSans}`
+    const availTextW = Math.max(12, maxW - padX * 2 - dotSpace)
+    const label = truncateCanvasText(ctx, text, availTextW)
+    const textW = ctx.measureText(label).width
+    const pillW = Math.min(maxW, Math.ceil(padX * 2 + dotSpace + textW))
+
+    traceRoundedRect(ctx, x + 0.5, y + 0.5, pillW - 1, h - 1, 3.5)
+    ctx.fillStyle = style.bg
+    ctx.fill()
+    ctx.strokeStyle = style.border
+    ctx.lineWidth = 1
+    ctx.stroke()
+
+    let tx = x + padX
+    if (dot) {
+      ctx.beginPath()
+      ctx.arc(tx + 2.5, y + h * 0.5, 2.3, 0, Math.PI * 2)
+      ctx.fillStyle = style.fg
+      ctx.fill()
+      tx += dotSpace
+    }
+
+    ctx.fillStyle = style.fg
+    ctx.textBaseline = 'middle'
+    ctx.textAlign = 'left'
+    ctx.fillText(label, tx, y + h * 0.5 + 0.4)
+    return pillW
+  }
+
+  function rasterizeCardSprite(dc, spriteDpr) {
+    const off = document.createElement('canvas')
+    off.width = Math.round(CARD_W * spriteDpr)
+    off.height = Math.round(CARD_H * spriteDpr)
+    const ctx = off.getContext('2d')
+    if (!ctx) return off
+
+    ctx.scale(spriteDpr, spriteDpr)
+
+    const card = dc.card
+    const stageColor = palette.stageColors[card.stageId] || palette.accent
+
+    // Rounded obsidian card body + crisp 4px left stage accent rail
+    ctx.save()
+    traceRoundedRect(ctx, 0.5, 0.5, CARD_W - 1, CARD_H - 1, 8)
+    ctx.clip()
+    ctx.fillStyle = palette.bgSurface
+    ctx.fillRect(0, 0, CARD_W, CARD_H)
+    ctx.fillStyle = stageColor
+    ctx.fillRect(0, 0, 4.5, CARD_H)
+    ctx.restore()
+
+    // Crisp 1px card border tinted by card semantic state
+    traceRoundedRect(ctx, 0.5, 0.5, CARD_W - 1, CARD_H - 1, 8)
+    ctx.lineWidth = 1
+    if (card.impacted) {
+      ctx.strokeStyle = palette.statusWarningBorder
+    } else if (card.isRevised || card.justRevised) {
+      ctx.strokeStyle = palette.accentBorder
+    } else if (card.isFridaEvidence) {
+      ctx.strokeStyle = palette.statusWarningBorder
+    } else {
+      ctx.strokeStyle = palette.borderDefault
+    }
+    ctx.stroke()
+
+    // Top metadata row: source pill (left) + optional status pill (right-aligned)
+    const contentX = 12
+    const contentRight = CARD_W - 10
+    const contentW = contentRight - contentX
+    const srcStyle = palette.badgeStyles[dc.sourceVariant] || palette.badgeStyles.accent
+
+    let statusPillW = 0
+    if (dc.statusLabel) {
+      const stStyle = palette.badgeStyles[dc.statusVariant] || palette.badgeStyles.accent
+      ctx.font = `600 10px ${dc.statusMono ? palette.fontMono : palette.fontSans}`
+      const stDotSpace = dc.statusDot ? 9 : 0
+      const rawStW = Math.ceil(11 + stDotSpace + ctx.measureText(dc.statusLabel).width)
+      const clampedStW = Math.min(96, rawStW)
+      statusPillW = drawPillBadge(ctx, contentRight - clampedStW, 7, dc.statusLabel, stStyle, {
+        mono: dc.statusMono,
+        dot: dc.statusDot,
+        maxW: clampedStW,
+      })
+    }
+
+    const maxSrcW = statusPillW > 0 ? Math.max(48, contentW - statusPillW - 6) : contentW
+    drawPillBadge(ctx, contentX, 7, dc.sourceLabel, srcStyle, { maxW: maxSrcW })
+
+    // Bold 1-line title
+    ctx.font = `600 12px ${palette.fontSans}`
+    ctx.fillStyle = palette.textPrimary
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'top'
+    const titleStr = truncateCanvasText(ctx, dc.displayTitle, contentW)
+    ctx.fillText(titleStr, contentX, 29)
+
+    // 2-line wrapped preview text
+    ctx.font = `400 11px ${palette.fontSans}`
+    ctx.fillStyle = palette.textSecondary
+    const previewLines = wrapCanvasTwoLines(ctx, dc.displayPreview, contentW)
+    if (previewLines.length > 0) {
+      ctx.fillText(previewLines[0], contentX, 46)
+    }
+    if (previewLines.length > 1) {
+      ctx.fillText(previewLines[1], contentX, 60.5)
+    }
+
+    // Bottom monospace footer: kind (left) + timestamp (right)
+    ctx.font = `400 10px ${palette.fontMono}`
+    ctx.textBaseline = 'top'
+    let timeW = 0
+    if (dc.displayTime) {
+      ctx.fillStyle = palette.textFaint
+      ctx.textAlign = 'right'
+      timeW = Math.ceil(ctx.measureText(dc.displayTime).width)
+      ctx.fillText(dc.displayTime, contentRight, 79.5)
+    }
+    ctx.fillStyle = palette.textMuted
+    ctx.textAlign = 'left'
+    const kindMaxW = timeW > 0 ? Math.max(36, contentW - timeW - 8) : contentW
+    const kindStr = truncateCanvasText(ctx, dc.kindLabel, kindMaxW)
+    ctx.fillText(kindStr, contentX, 79.5)
+
+    return off
+  }
+
+  function getCardSprite(dc) {
+    const spriteDpr = getSpriteDpr()
+    const key = `${dc.spriteBaseKey}\x1f${themeVersion}\x1f${spriteDpr}`
+    const cached = cardSpriteCache.get(key)
+    if (cached) {
+      // Refresh LRU recency
+      cardSpriteCache.delete(key)
+      cardSpriteCache.set(key, cached)
+      return cached
+    }
+    if (cardSpriteCache.size >= MAX_CARD_SPRITES) {
+      const oldestKey = cardSpriteCache.keys().next().value
+      if (oldestKey !== undefined) {
+        const evicted = cardSpriteCache.get(oldestKey)
+        if (evicted) {
+          evicted.width = 0
+          evicted.height = 0
+        }
+        cardSpriteCache.delete(oldestKey)
+      }
+    }
+    const sprite = rasterizeCardSprite(dc, spriteDpr)
+    cardSpriteCache.set(key, sprite)
+    return sprite
+  }
+
+  function getMeasureCtx() {
+    if (!measureCtx && typeof document !== 'undefined') {
+      measureCanvas = document.createElement('canvas')
+      measureCanvas.width = 1
+      measureCanvas.height = 1
+      measureCtx = measureCanvas.getContext('2d')
+    }
+    return measureCtx
+  }
+
+  function rasterizeHeaderSprite(model, spriteDpr) {
+    const mctx = getMeasureCtx()
+    const stageColor = palette.stageColors[model.stageId] || palette.accent
+    const countStr = String(model.count)
+
+    let labelW = 64
+    let countW = 14
+    if (mctx) {
+      mctx.font = `600 11px ${palette.fontSans}`
+      labelW = Math.ceil(mctx.measureText(model.labelText).width)
+      mctx.font = `500 10px ${palette.fontMono}`
+      countW = Math.ceil(mctx.measureText(countStr).width)
+    }
+
+    const impactDotSpace = model.isImpacted ? 11 : 0
+    const logicalH = 26
+    const logicalW = Math.max(88, Math.min(248, 22 + labelW + 7 + countW + impactDotSpace + 11))
+
+    const off = document.createElement('canvas')
+    off.width = Math.round(logicalW * spriteDpr)
+    off.height = Math.round(logicalH * spriteDpr)
+    const ctx = off.getContext('2d')
+    if (!ctx) return { canvas: off, w: logicalW, h: logicalH }
+
+    ctx.scale(spriteDpr, spriteDpr)
+
+    const r = logicalH * 0.5
+    ctx.save()
+    traceRoundedRect(ctx, 0.5, 0.5, logicalW - 1, logicalH - 1, r)
+    ctx.clip()
+    ctx.fillStyle = model.isFocusedStage ? palette.bgActive : palette.bgSurface
+    ctx.fillRect(0, 0, logicalW, logicalH)
+    if (model.isFocusedStage) {
+      ctx.globalAlpha = 0.16
+      ctx.fillStyle = stageColor
+      ctx.fillRect(0, 0, logicalW, logicalH)
+      ctx.globalAlpha = 1
+    }
+    ctx.restore()
+
+    // Pill border
+    traceRoundedRect(ctx, 0.5, 0.5, logicalW - 1, logicalH - 1, r)
+    ctx.lineWidth = 1
+    if (model.isImpacted) {
+      ctx.strokeStyle = palette.statusWarning
+    } else if (model.isFocusedStage) {
+      ctx.strokeStyle = stageColor
+    } else {
+      ctx.strokeStyle = palette.borderStrong
+    }
+    ctx.stroke()
+
+    if (!model.isImpacted && !model.isFocusedStage) {
+      ctx.save()
+      ctx.globalAlpha = 0.4
+      ctx.strokeStyle = stageColor
+      ctx.stroke()
+      ctx.restore()
+    }
+
+    // Left stage indicator dot
+    ctx.beginPath()
+    ctx.arc(12, logicalH * 0.5, 3.2, 0, Math.PI * 2)
+    ctx.fillStyle = stageColor
+    ctx.fill()
+
+    // Stage label
+    ctx.font = `600 11px ${palette.fontSans}`
+    ctx.fillStyle = palette.textPrimary
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'middle'
+    const maxLabelW = logicalW - 22 - 7 - countW - impactDotSpace - 11
+    const labelStr = truncateCanvasText(ctx, model.labelText, Math.max(24, maxLabelW))
+    ctx.fillText(labelStr, 20, logicalH * 0.5 + 0.4)
+
+    // Card count
+    const drawnLabelW = ctx.measureText(labelStr).width
+    ctx.font = `500 10px ${palette.fontMono}`
+    ctx.fillStyle = palette.textMuted
+    ctx.fillText(countStr, 20 + drawnLabelW + 7, logicalH * 0.5 + 0.5)
+
+    // Impacted warning dot (static — 0 idle animation wakeups)
+    if (model.isImpacted) {
+      ctx.beginPath()
+      ctx.arc(logicalW - 11, logicalH * 0.5, 3, 0, Math.PI * 2)
+      ctx.fillStyle = palette.statusWarning
+      ctx.fill()
+    }
+
+    return { canvas: off, w: logicalW, h: logicalH }
+  }
+
+  function getHeaderSprite(model) {
+    const spriteDpr = getSpriteDpr()
+    const key = [
+      model.stageId,
+      model.labelText,
+      model.count,
+      model.isFocusedStage ? 1 : 0,
+      model.isImpacted ? 1 : 0,
+      themeVersion,
+      spriteDpr,
+    ].join('\x1f')
+    const cached = headerSpriteCache.get(key)
+    if (cached) return cached
+    if (headerSpriteCache.size >= MAX_HEADER_SPRITES) {
+      const oldestKey = headerSpriteCache.keys().next().value
+      if (oldestKey !== undefined) {
+        const evicted = headerSpriteCache.get(oldestKey)
+        if (evicted) {
+          evicted.canvas.width = 0
+          evicted.canvas.height = 0
+        }
+        headerSpriteCache.delete(oldestKey)
+      }
+    }
+    const item = rasterizeHeaderSprite(model, spriteDpr)
+    headerSpriteCache.set(key, item)
+    return item
+  }
+
+  function renderFrame() {
+    if (destroyed || !canvasEl) return
+    if (!canvasCtx) canvasCtx = acquireOpaqueCanvasContext(canvasEl)
     const ctx = canvasCtx
     if (!ctx) return
 
     const w = viewport.width
     const h = viewport.height
-    ctx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0)
-    ctx.clearRect(0, 0, w, h)
+    const isInteracting = Boolean((pointerState.active && pointerState.moved) || cameraAnim !== null || wheelActive)
+    const proj = createCameraProjector(cam, viewport)
+    const activeFocusId = hoveredCardId || selectedCardId
 
-    // 1. 3D Perspective Floor Grid (batched into 2 draw calls)
+    ctx.setTransform(canvasDpr, 0, 0, canvasDpr, 0, 0)
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = isInteracting ? 'low' : 'high'
+
+    // 1. Solid opaque obsidian background fill (zero alpha compositing with layers beneath)
+    ctx.globalAlpha = 1
     ctx.setLineDash([])
     ctx.lineDashOffset = 0
-    ctx.globalAlpha = 1
+    ctx.fillStyle = palette.bgApp
+    ctx.fillRect(0, 0, w, h)
 
+    // 2. 3D Perspective Floor Grid (batched into 2 draw calls)
     ctx.beginPath()
     const gridLines = stageGridGeom.gridLines
     for (let i = 0; i < gridLines.length; i++) {
@@ -485,7 +1056,7 @@
     ctx.lineWidth = 1.1
     ctx.stroke()
 
-    // 2. 5 Translucent Stage Planes, Vertical Stage Rails & Base Dots
+    // 3. 5 Translucent Stage Planes, Vertical Stage Rails & Base Dots
     const rails = stageGridGeom.stageRails
     for (let i = 0; i < rails.length; i++) {
       const rail = rails[i]
@@ -543,14 +1114,12 @@
       ctx.fill()
     }
 
-    // 3. Bezier Causal Cables + Fast Double-Stroke Highlight Glow + Crisp Arrowheads
-    const dashOffset = -((now * 0.022) % 24)
+    // 4. Causal & Semantic Bezier Cables + Arrowheads (NO shadowBlur, NO animated dash loop)
     for (let i = 0; i < visibleEdges.length; i++) {
       const edge = visibleEdges[i]
       proj(edge.from, tmpA)
       proj(edge.to, tmpB)
 
-      // Quick frustum cull if both endpoints are outside same edge of viewport
       if (
         (tmpA.sx < -200 && tmpB.sx < -200) ||
         (tmpA.sx > w + 200 && tmpB.sx > w + 200) ||
@@ -569,10 +1138,9 @@
       const highlighted = Boolean(activeFocusId && (edge.fromId === activeFocusId || edge.toId === activeFocusId))
       const dimmed = Boolean(activeFocusId && !highlighted && !edge.impacted)
 
-      // Fast crisp double-stroke outer halo on impacted/highlighted cables (zero software blur)
+      // Outer halo stroke on impacted / highlighted cables (zero software blur)
       if (edge.impacted || highlighted) {
         ctx.setLineDash([])
-        ctx.lineDashOffset = 0
         ctx.lineCap = 'round'
         ctx.beginPath()
         ctx.moveTo(tmpA.sx, tmpA.sy)
@@ -592,32 +1160,27 @@
         ctx.lineWidth = 2.2
         ctx.globalAlpha = 0.96
         ctx.setLineDash([7, 5])
-        ctx.lineDashOffset = dashOffset
       } else if (highlighted) {
         ctx.strokeStyle = palette.accent
         ctx.lineWidth = 2.1
         ctx.globalAlpha = 1
         ctx.setLineDash([])
-        ctx.lineDashOffset = 0
       } else if (edge.kind === 'semantic') {
         ctx.strokeStyle = palette.accentBorder
         ctx.lineWidth = 1.4
         ctx.globalAlpha = dimmed ? 0.16 : 0.72
         ctx.setLineDash([])
-        ctx.lineDashOffset = 0
       } else {
         ctx.strokeStyle = palette.borderStrong
         ctx.lineWidth = 1.4
         ctx.globalAlpha = dimmed ? 0.16 : 0.58
         ctx.setLineDash([])
-        ctx.lineDashOffset = 0
       }
       ctx.stroke()
 
       // Arrowhead (bezier end tangent is strictly horizontal right)
       const ah = edge.impacted ? 6.4 : highlighted ? 5.8 : 5.0
       ctx.setLineDash([])
-      ctx.lineDashOffset = 0
       ctx.beginPath()
       ctx.moveTo(tmpB.sx, tmpB.sy)
       ctx.lineTo(tmpB.sx - ah * 1.45, tmpB.sy - ah * 0.56)
@@ -632,23 +1195,49 @@
       ctx.fill()
     }
 
-    ctx.globalAlpha = 1
     ctx.setLineDash([])
-    ctx.lineDashOffset = 0
-  }
+    ctx.globalAlpha = 1
 
-  function renderFrame(now, updateDom = true) {
-    if (destroyed) return
-    const proj = createCameraProjector(cam, viewport)
-    const activeFocusId = hoveredCardId || selectedCardId
+    // 5. 5 Projected Stage Header Pills (single-blit offscreen sprites, frustum-culled)
+    hitStageHeaders.length = 0
+    for (let i = 0; i < stageHeaderModels.length; i++) {
+      const model = stageHeaderModels[i]
+      proj(model.rail.headerAnchor, tmpA)
+      const hScale = clampNumber(tmpA.scale, 0.72, 1.16, 1)
+      const sprite = getHeaderSprite(model)
+      const drawW = sprite.w * hScale
+      const drawH = sprite.h * hScale
+      const dx = tmpA.sx - drawW * 0.5
+      const dy = tmpA.sy - drawH * 0.5
 
-    drawCanvas(proj, now, activeFocusId)
-    if (!updateDom) return
+      if (dx + drawW < -24 || dx > w + 24 || dy + drawH < -24 || dy > h + 24) {
+        continue
+      }
 
-    const w = viewport.width
-    const h = viewport.height
+      ctx.globalAlpha = 1
+      ctx.drawImage(sprite.canvas, dx, dy, drawW, drawH)
 
-    // Connected card lookup only when a card is hovered or selected
+      if (hoveredStageId === model.stageId) {
+        const stageColor = palette.stageColors[model.stageId] || palette.accent
+        traceRoundedRect(ctx, dx, dy, drawW, drawH, drawH * 0.5)
+        ctx.strokeStyle = stageColor
+        ctx.lineWidth = 1.6
+        ctx.globalAlpha = 0.95
+        ctx.stroke()
+      }
+
+      hitStageHeaders.push({
+        id: model.stageId,
+        stageId: model.stageId,
+        x: dx,
+        y: dy,
+        w: drawW,
+        h: drawH,
+        depth: tmpA.depth,
+      })
+    }
+
+    // 6. Visible Evidence Cards Sorted Back-to-Front by Projected Depth (hover & selection LAST on top)
     let connectedSet = null
     if (activeFocusId) {
       connectedSet = new Set([activeFocusId])
@@ -659,54 +1248,94 @@
       }
     }
 
-    // Imperatively position 5 stage headers via GPU-only translate3d
-    const rails = stageGridGeom.stageRails
-    for (let i = 0; i < rails.length; i++) {
-      const rail = rails[i]
-      const el = headerEls.get(rail.stageId)
-      if (!el) continue
-      proj(rail.headerAnchor, tmpA)
-      if (tmpA.sx < -220 || tmpA.sx > w + 220 || tmpA.sy < -120 || tmpA.sy > h + 120) {
-        if (el.style.visibility !== 'hidden') el.style.visibility = 'hidden'
-        continue
-      }
-      if (el.style.visibility === 'hidden') el.style.visibility = ''
-      const hScale = clampNumber(tmpA.scale, 0.72, 1.16, 1)
-      el.style.transform = `translate3d(${tmpA.sx.toFixed(1)}px, ${tmpA.sy.toFixed(1)}px, 0) translate(-50%, -50%) scale(${hScale.toFixed(3)})`
-    }
-
-    // Imperatively position cards in stable DOM order via GPU translate3d + integer depth z-index + frustum culling
+    projectedCardDrawList.length = 0
     for (let i = 0; i < displayCards.length; i++) {
       const dc = displayCards[i]
-      const el = cardEls.get(dc.id)
-      if (!el) continue
-      const card = dc.card
-      proj(card, tmpA)
+      proj(dc.card, tmpA)
+      const cardScale = clampNumber(tmpA.scale, 0.5, 1.42, 1)
+      const drawW = CARD_W * cardScale
+      const drawH = CARD_H * cardScale
+      const dx = tmpA.sx - drawW * 0.5
+      const dy = tmpA.sy - drawH * 0.5
 
-      if (tmpA.sx < -280 || tmpA.sx > w + 280 || tmpA.sy < -180 || tmpA.sy > h + 180) {
-        if (el.style.visibility !== 'hidden') el.style.visibility = 'hidden'
+      // Frustum cull BEFORE sprite lookup/rasterization
+      if (dx + drawW < -24 || dx > w + 24 || dy + drawH < -24 || dy > h + 24) {
         continue
       }
-      if (el.style.visibility === 'hidden') el.style.visibility = ''
 
-      const depthNorm = clampNumber((tmpA.depth + 360) / 720, 0, 1, 0.5)
-      const cardScale = clampNumber(tmpA.scale, 0.5, 1.42, 1)
+      projectedCardDrawList.push({
+        dc,
+        x: dx,
+        y: dy,
+        w: drawW,
+        h: drawH,
+        scale: cardScale,
+        depth: tmpA.depth,
+        priority: dc.id === selectedCardId ? 2 : dc.id === hoveredCardId ? 1 : 0,
+      })
+    }
+
+    projectedCardDrawList.sort((a, b) => {
+      if (a.priority !== b.priority) return a.priority - b.priority
+      return a.depth - b.depth
+    })
+
+    hitCards.length = 0
+    for (let i = 0; i < projectedCardDrawList.length; i++) {
+      const item = projectedCardDrawList[i]
+      const dc = item.dc
+      const card = dc.card
+      const sprite = getCardSprite(dc)
+
+      const depthNorm = clampNumber((item.depth + 360) / 720, 0, 1, 0.5)
       const depthOpacity = clampNumber(0.76 + depthNorm * 0.24, 0.72, 1, 1)
       const isSelected = dc.id === selectedCardId
       const isHovered = dc.id === hoveredCardId
       const isConnected = connectedSet ? connectedSet.has(dc.id) : false
       const isDimmed = Boolean(activeFocusId && !isConnected && !card.impacted && !card.justRevised)
-      const finalOpacity = isDimmed ? depthOpacity * 0.52 : depthOpacity
-      const zIdx = isSelected ? 520 : isHovered ? 500 : 20 + Math.round(depthNorm * 400)
+      const finalOpacity = isSelected || isHovered ? 1 : isDimmed ? depthOpacity * 0.48 : depthOpacity
 
-      el.style.transform = `translate3d(${tmpA.sx.toFixed(1)}px, ${tmpA.sy.toFixed(1)}px, 0) translate(-50%, -50%) scale(${cardScale.toFixed(3)})`
-      el.style.opacity = finalOpacity.toFixed(3)
-      el.style.zIndex = String(zIdx)
-      el.classList.toggle('is-hovered', isHovered)
-      el.classList.toggle('is-dimmed', isDimmed)
+      ctx.globalAlpha = finalOpacity
+      ctx.drawImage(sprite, item.x, item.y, item.w, item.h)
+
+      // Crisp selection / hover highlight ring drawn directly on main canvas (zero sprite invalidation)
+      if (isSelected) {
+        const rad = 8 * item.scale + 1
+        traceRoundedRect(ctx, item.x - 1, item.y - 1, item.w + 2, item.h + 2, rad)
+        ctx.strokeStyle = palette.accentBorder
+        ctx.lineWidth = 4
+        ctx.globalAlpha = 0.5
+        ctx.stroke()
+
+        traceRoundedRect(ctx, item.x - 0.5, item.y - 0.5, item.w + 1, item.h + 1, rad)
+        ctx.strokeStyle = palette.accent
+        ctx.lineWidth = 2
+        ctx.globalAlpha = 1
+        ctx.stroke()
+      } else if (isHovered) {
+        const stageColor = palette.stageColors[card.stageId] || palette.accent
+        const rad = 8 * item.scale + 1
+        traceRoundedRect(ctx, item.x - 0.5, item.y - 0.5, item.w + 1, item.h + 1, rad)
+        ctx.strokeStyle = stageColor
+        ctx.lineWidth = 1.75
+        ctx.globalAlpha = 0.95
+        ctx.stroke()
+      }
+
+      hitCards.push({
+        id: dc.id,
+        card,
+        x: item.x,
+        y: item.y,
+        w: item.w,
+        h: item.h,
+        depth: item.depth,
+      })
     }
 
-    // Imperative HUD & zoom readouts (zero Svelte re-renders)
+    ctx.globalAlpha = 1
+
+    // 7. Imperative HUD & zoom readouts (zero Svelte re-renders)
     const zoomPct = Math.round(cam.zoom * 100)
     const zoomStr = `${zoomPct}%`
     if (zoomValEl && zoomStr !== lastZoomText) {
@@ -717,71 +1346,6 @@
     if (hudAnglesEl && hudStr !== lastHudText) {
       hudAnglesEl.textContent = hudStr
       lastHudText = hudStr
-    }
-  }
-
-  function positionHeaderNode(node, stageId) {
-    const rail = stageRailById.get(stageId)
-    if (!rail) return
-    const proj = createCameraProjector(cam, viewport)
-    proj(rail.headerAnchor, tmpA)
-    const hScale = clampNumber(tmpA.scale, 0.72, 1.16, 1)
-    node.style.transform = `translate3d(${tmpA.sx.toFixed(1)}px, ${tmpA.sy.toFixed(1)}px, 0) translate(-50%, -50%) scale(${hScale.toFixed(3)})`
-  }
-
-  function positionCardNode(node, cardId) {
-    const card = cardById.get(cardId)
-    if (!card) return
-    const proj = createCameraProjector(cam, viewport)
-    proj(card, tmpA)
-    const depthNorm = clampNumber((tmpA.depth + 360) / 720, 0, 1, 0.5)
-    const cardScale = clampNumber(tmpA.scale, 0.5, 1.42, 1)
-    const depthOpacity = clampNumber(0.76 + depthNorm * 0.24, 0.72, 1, 1)
-    const zIdx = cardId === selectedCardId ? 520 : cardId === hoveredCardId ? 500 : 20 + Math.round(depthNorm * 400)
-    node.style.transform = `translate3d(${tmpA.sx.toFixed(1)}px, ${tmpA.sy.toFixed(1)}px, 0) translate(-50%, -50%) scale(${cardScale.toFixed(3)})`
-    node.style.opacity = depthOpacity.toFixed(3)
-    node.style.zIndex = String(zIdx)
-  }
-
-  function bindHeaderEl(node, stageId) {
-    let currentId = stageId
-    headerEls.set(currentId, node)
-    positionHeaderNode(node, currentId)
-    if (mounted) scheduleFrame()
-    return {
-      update(nextId) {
-        if (nextId !== currentId) {
-          if (headerEls.get(currentId) === node) headerEls.delete(currentId)
-          currentId = nextId
-          headerEls.set(currentId, node)
-          positionHeaderNode(node, currentId)
-          if (mounted) scheduleFrame()
-        }
-      },
-      destroy() {
-        if (headerEls.get(currentId) === node) headerEls.delete(currentId)
-      },
-    }
-  }
-
-  function bindCardEl(node, cardId) {
-    let currentId = cardId
-    cardEls.set(currentId, node)
-    positionCardNode(node, currentId)
-    if (mounted) scheduleFrame()
-    return {
-      update(nextId) {
-        if (nextId !== currentId) {
-          if (cardEls.get(currentId) === node) cardEls.delete(currentId)
-          currentId = nextId
-          cardEls.set(currentId, node)
-          positionCardNode(node, currentId)
-          if (mounted) scheduleFrame()
-        }
-      },
-      destroy() {
-        if (cardEls.get(currentId) === node) cardEls.delete(currentId)
-      },
     }
   }
 
@@ -818,13 +1382,11 @@
 
     if (needsFullRender) {
       needsFullRender = false
-      renderFrame(now, true)
-    } else if (hasVisibleImpactedEdges) {
-      renderFrame(now, false)
+      renderFrame()
     }
 
-    // Stop RAF immediately when idle and no impacted edges exist
-    if (keepGoing || hasVisibleImpactedEdges) {
+    // Strict zero idle RAF loop: stop immediately when settled
+    if (keepGoing || needsFullRender) {
       rafId = requestAnimationFrame(onFrame)
     }
   }
@@ -836,7 +1398,11 @@
         cancelAnimationFrame(rafId)
         rafId = null
       }
-    } else if (cameraAnim || hasVisibleImpactedEdges || needsFullRender) {
+      if (hoverRafId !== null) {
+        cancelAnimationFrame(hoverRafId)
+        hoverRafId = null
+      }
+    } else if (cameraAnim || needsFullRender) {
       scheduleFrame()
     }
   }
@@ -851,18 +1417,15 @@
       cancelAnimationFrame(rafId)
       rafId = null
     }
-  }
-
-  function onCardEnter(cardId) {
-    if (hoveredCardId === cardId) return
-    hoveredCardId = cardId
-    scheduleFrame()
-  }
-
-  function onCardLeave(cardId) {
-    if (hoveredCardId !== cardId) return
-    hoveredCardId = ''
-    scheduleFrame()
+    if (hoverRafId !== null) {
+      cancelAnimationFrame(hoverRafId)
+      hoverRafId = null
+    }
+    if (wheelSettleTimer !== null) {
+      clearTimeout(wheelSettleTimer)
+      wheelSettleTimer = null
+    }
+    wheelActive = false
   }
 
   function animateCameraTo(target, presetName = '') {
@@ -882,7 +1445,7 @@
       start,
       dest,
       t0: performance.now(),
-      duration: 260,
+      duration: 240,
     }
     scheduleFrame()
   }
@@ -933,20 +1496,57 @@
     }
   }
 
-  // WKWebView-Safe Camera Gesture Handlers (lazy >5px drag without pointer capture)
+  function getStagePoint(clientX, clientY) {
+    if (!stageEl) return null
+    const rect = stageEl.getBoundingClientRect()
+    const x = clientX - rect.left
+    const y = clientY - rect.top
+    const inside = x >= 0 && x <= rect.width && y >= 0 && y <= rect.height
+    return { x, y, inside }
+  }
+
+  function flushHoverHitTest() {
+    hoverRafId = null
+    if (destroyed || !mounted || pointerState.active || !stageEl) return
+
+    let nextCardId = ''
+    let nextStageId = ''
+    if (pendingHoverPt) {
+      const pt = getStagePoint(pendingHoverPt.clientX, pendingHoverPt.clientY)
+      if (pt && pt.inside) {
+        const hitCard = hitTestProjectedRects(hitCards, pt.x, pt.y)
+        if (hitCard) {
+          nextCardId = hitCard.id
+        } else {
+          const hitHeader = hitTestProjectedRects(hitStageHeaders, pt.x, pt.y)
+          if (hitHeader) nextStageId = hitHeader.stageId
+        }
+      }
+    }
+
+    stageEl.style.cursor = nextCardId || nextStageId ? 'pointer' : 'grab'
+    if (nextCardId !== hoveredCardId || nextStageId !== hoveredStageId) {
+      hoveredCardId = nextCardId
+      hoveredStageId = nextStageId
+      scheduleFrame()
+    }
+  }
+
+  // WKWebView-Safe Camera & Canvas Hit-Test Handlers (no pointer capture; >5px drag threshold)
   function onStagePointerDown(e) {
     if (e.button !== 0 && e.button !== 2) return
     const target = e.target
     if (
       target &&
       typeof target.closest === 'function' &&
-      target.closest('button, input, textarea, select, a, label, [data-bb-card], [data-bb-ui]')
+      target.closest('[data-bb-ui], button, input, textarea, select, a, label')
     ) {
       return
     }
     cancelCameraAnim()
     pointerState.active = true
     pointerState.moved = false
+    pointerState.button = e.button
     pointerState.mode = e.shiftKey || e.button === 2 ? 'pan' : 'orbit'
     pointerState.startX = e.clientX
     pointerState.startY = e.clientY
@@ -957,44 +1557,144 @@
   }
 
   function onWindowPointerMove(e) {
-    if (!pointerState.active) return
-    const dx = e.clientX - pointerState.startX
-    const dy = e.clientY - pointerState.startY
-    if (!pointerState.moved) {
-      if (Math.hypot(dx, dy) <= 5) return
-      pointerState.moved = true
-      if (stageEl) stageEl.classList.add('is-dragging')
-      if (activePreset !== 'custom') activePreset = 'custom'
+    if (pointerState.active) {
+      const dx = e.clientX - pointerState.startX
+      const dy = e.clientY - pointerState.startY
+      if (!pointerState.moved) {
+        if (Math.hypot(dx, dy) <= 5) return
+        pointerState.moved = true
+        if (stageEl) {
+          stageEl.classList.add('is-dragging')
+          stageEl.style.cursor = 'grabbing'
+        }
+        if (activePreset !== 'custom') activePreset = 'custom'
+      }
+
+      if (pointerState.mode === 'pan') {
+        const invZoom = 1 / Math.max(0.45, cam.zoom)
+        cam.panX = clampNumber(pointerState.originPanX + dx * invZoom, -1200, 1200, 0)
+        cam.panY = clampNumber(pointerState.originPanY + dy * invZoom, -700, 700, 0)
+      } else {
+        cam.rotY = clampNumber(pointerState.originRotY + dx * 0.28, CAMERA_LIMITS.minRotY, CAMERA_LIMITS.maxRotY, 0)
+        cam.rotX = clampNumber(pointerState.originRotX - dy * 0.24, CAMERA_LIMITS.minRotX, CAMERA_LIMITS.maxRotX, 0)
+      }
+      scheduleFrame()
+      return
     }
 
-    if (pointerState.mode === 'pan') {
-      const invZoom = 1 / Math.max(0.45, cam.zoom)
-      cam.panX = clampNumber(pointerState.originPanX + dx * invZoom, -1200, 1200, 0)
-      cam.panY = clampNumber(pointerState.originPanY + dy * invZoom, -700, 700, 0)
-    } else {
-      cam.rotY = clampNumber(pointerState.originRotY + dx * 0.28, CAMERA_LIMITS.minRotY, CAMERA_LIMITS.maxRotY, 0)
-      cam.rotX = clampNumber(pointerState.originRotX - dy * 0.24, CAMERA_LIMITS.minRotX, CAMERA_LIMITS.maxRotX, 0)
+    if (!stageEl || !mounted || destroyed) return
+    const target = e.target
+    const overOverlayUi = Boolean(
+      target && typeof target.closest === 'function' && target.closest('[data-bb-ui]'),
+    )
+    const insideStage = !overOverlayUi && Boolean(stageEl === target || stageEl.contains(target))
+    if (!insideStage) {
+      if (hoveredCardId || hoveredStageId) {
+        pendingHoverPt = null
+        if (hoverRafId === null) {
+          hoverRafId = requestAnimationFrame(flushHoverHitTest)
+        }
+      }
+      return
     }
-    scheduleFrame()
+
+    pendingHoverPt = { clientX: e.clientX, clientY: e.clientY }
+    if (hoverRafId === null) {
+      hoverRafId = requestAnimationFrame(flushHoverHitTest)
+    }
   }
 
-  function onWindowPointerUp() {
+  function onWindowPointerUp(e) {
     if (!pointerState.active) return
-    const wasClick = !pointerState.moved
+    const wasClick = e?.type !== 'pointercancel' && !pointerState.moved && pointerState.button === 0
+    const wasMoved = pointerState.moved
     pointerState.active = false
     pointerState.moved = false
-    if (stageEl) stageEl.classList.remove('is-dragging')
+    if (stageEl) {
+      stageEl.classList.remove('is-dragging')
+      stageEl.style.cursor = hoveredCardId || hoveredStageId ? 'pointer' : 'grab'
+    }
+
+    if (wasMoved) {
+      // Repaint once at crisp high smoothing quality after drag settles
+      scheduleFrame()
+      return
+    }
+
     if (wasClick) {
+      const pt = getStagePoint(e.clientX, e.clientY)
+      if (pt && pt.inside) {
+        const hitCard = hitTestProjectedRects(hitCards, pt.x, pt.y)
+        if (hitCard) {
+          selectCard(hitCard.card, 'view')
+          return
+        }
+        const hitHeader = hitTestProjectedRects(hitStageHeaders, pt.x, pt.y)
+        if (hitHeader) {
+          focusStagePlane(hitHeader.stageId)
+          return
+        }
+      }
       if (quickAddOpen) quickAddOpen = false
       if (rerunPopoverOpen) rerunPopoverOpen = false
     }
   }
 
+  function onStageDblClick(e) {
+    const target = e.target
+    if (
+      target &&
+      typeof target.closest === 'function' &&
+      target.closest('[data-bb-ui], button, input, textarea, select, a, label')
+    ) {
+      return
+    }
+    const pt = getStagePoint(e.clientX, e.clientY)
+    if (!pt || !pt.inside) return
+    const hitCard = hitTestProjectedRects(hitCards, pt.x, pt.y)
+    if (hitCard) {
+      selectCard(hitCard.card, 'edit')
+    }
+  }
+
+  function onStagePointerLeave() {
+    if (pointerState.active) return
+    pendingHoverPt = null
+    if (hoverRafId !== null) {
+      cancelAnimationFrame(hoverRafId)
+      hoverRafId = null
+    }
+    if (stageEl) {
+      stageEl.style.cursor = 'grab'
+    }
+    if (hoveredCardId || hoveredStageId) {
+      hoveredCardId = ''
+      hoveredStageId = ''
+      scheduleFrame()
+    }
+  }
+
   function onStageWheel(e) {
+    const target = e.target
+    if (target && typeof target.closest === 'function' && target.closest('[data-bb-ui]')) {
+      return
+    }
+    e.preventDefault()
     cancelCameraAnim()
-    const factor = e.deltaY < 0 ? 1.09 : 0.92
-    const nextZoom = clampNumber(cam.zoom * factor, CAMERA_LIMITS.minZoom, CAMERA_LIMITS.maxZoom, 1)
-    cam.zoom = Math.round(nextZoom * 100) / 100
+    const clampedDelta = clampNumber(e.deltaY, -120, 120, 0)
+    cam.zoom = clampNumber(
+      cam.zoom * Math.exp(-clampedDelta * 0.0022),
+      CAMERA_LIMITS.minZoom,
+      CAMERA_LIMITS.maxZoom,
+      1,
+    )
+    wheelActive = true
+    if (wheelSettleTimer !== null) clearTimeout(wheelSettleTimer)
+    wheelSettleTimer = setTimeout(() => {
+      wheelSettleTimer = null
+      wheelActive = false
+      if (!destroyed && mounted) scheduleFrame()
+    }, 140)
     scheduleFrame()
   }
 
@@ -1573,18 +2273,18 @@
     resolvePalette()
     measureViewport()
     syncCanvasSize()
-    renderFrame(performance.now(), true)
-    if (hasVisibleImpactedEdges) {
-      scheduleFrame()
-    }
+    renderFrame()
     if (typeof ResizeObserver !== 'undefined' && stageEl) {
       resizeObserver = new ResizeObserver(() => measureViewport())
       resizeObserver.observe(stageEl)
     }
     if (typeof MutationObserver !== 'undefined' && document?.documentElement) {
       themeObserver = new MutationObserver(() => {
+        const prevVer = themeVersion
         resolvePalette()
-        scheduleFrame()
+        if (themeVersion !== prevVer) {
+          scheduleFrame()
+        }
       })
       themeObserver.observe(document.documentElement, {
         attributes: true,
@@ -1611,8 +2311,16 @@
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-    headerEls.clear()
-    cardEls.clear()
+    clearSpriteCaches()
+    if (measureCanvas) {
+      measureCanvas.width = 0
+      measureCanvas.height = 0
+      measureCanvas = null
+      measureCtx = null
+    }
+    projectedCardDrawList.length = 0
+    hitCards.length = 0
+    hitStageHeaders.length = 0
     canvasCtx = null
   })
 </script>
@@ -1641,12 +2349,12 @@
           {$t('blackboard3d.header.cardCount', { count: graph.stats.total })}
         </Badge>
         {#if graph.stats.impacted > 0}
-          <Badge variant="warning" size="xs" dot pulse>
+          <Badge variant="warning" size="xs" dot>
             {$t('blackboard3d.header.impactedBadge', { count: graph.stats.impacted })}
           </Badge>
         {/if}
         {#if swarmRunning}
-          <Badge variant="accent" size="xs" dot pulse>
+          <Badge variant="accent" size="xs" dot>
             {$t('blackboard3d.header.swarmRunning')}
           </Badge>
         {/if}
@@ -1818,81 +2526,13 @@
       aria-label={$t('blackboard3d.header.title')}
       bind:this={stageEl}
       on:pointerdown={onStagePointerDown}
-      on:wheel|preventDefault={onStageWheel}
+      on:pointerleave={onStagePointerLeave}
+      on:dblclick={onStageDblClick}
+      on:wheel={onStageWheel}
       on:contextmenu|preventDefault
     >
-      <!-- HiDPI Canvas 2D Layer: 3D Floor Grid, 5 Illuminated Stage Planes & Bezier Causal Cables -->
+      <!-- Pure Single-Canvas 2D Engine: Opaque Obsidian Surface, 3D Grid, Stage Planes, Bezier Cables, Stage Header Sprites & Card Sprites -->
       <canvas class="bb3d-canvas" bind:this={canvasEl} aria-hidden="true"></canvas>
-
-      <!-- Projected 3D Stage Plane Headers (stable DOM order, GPU translate3d positioning) -->
-      <div class="bb3d-headers-layer">
-        {#each stageHeaderModels as rail (rail.stageId)}
-          <button
-            type="button"
-            class="bb3d-stage-header"
-            class:focused={rail.isFocusedStage}
-            class:impacted={rail.isImpacted}
-            data-bb-ui="true"
-            style="--rail-accent: var({rail.accentVar});"
-            use:bindHeaderEl={rail.stageId}
-            on:click={() => focusStagePlane(rail.stageId)}
-          >
-            <Icon name={rail.stageMeta.icon} size={12} />
-            <span class="bb3d-stage-header-label">{$t(rail.stageMeta.labelKey)}</span>
-            <span class="bb3d-stage-header-count tabular-nums">{rail.count}</span>
-            {#if rail.isImpacted}
-              <span class="bb3d-stage-impact-dot" title={$t('blackboard3d.badges.impacted')}></span>
-            {/if}
-          </button>
-        {/each}
-      </div>
-
-      <!-- Projected 3D Evidence Cards Layer (stable DOM order, GPU translate3d + depth z-index) -->
-      <div class="bb3d-cards-layer">
-        {#each displayCards as dc (dc.id)}
-          <button
-            type="button"
-            class="bb3d-card"
-            class:selected={dc.id === selectedCardId}
-            class:revised={dc.card.isRevised}
-            class:impacted={dc.card.impacted}
-            class:frida={dc.card.isFridaEvidence}
-            data-bb-card="true"
-            style="--card-accent: var({dc.stageMeta.accentVar});"
-            use:bindCardEl={dc.id}
-            on:click={() => selectCard(dc.card, 'view')}
-            on:mouseenter={() => onCardEnter(dc.id)}
-            on:mouseleave={() => onCardLeave(dc.id)}
-          >
-            <div class="bb3d-card-rail"></div>
-            <div class="bb3d-card-body">
-              <div class="bb3d-card-meta">
-                <span class="bb3d-mini-badge {dc.sourceClass}">{dc.sourceLabel}</span>
-                {#if dc.statusLabel}
-                  <div class="bb3d-card-status-badges">
-                    <span class="bb3d-mini-badge {dc.statusClass}">
-                      {#if dc.statusDot}
-                        <span class="bb3d-mini-dot"></span>
-                      {/if}
-                      {dc.statusLabel}
-                    </span>
-                  </div>
-                {/if}
-              </div>
-
-              <div class="bb3d-card-title">{dc.displayTitle}</div>
-              <div class="bb3d-card-preview">{dc.displayPreview}</div>
-
-              <div class="bb3d-card-footer">
-                <span class="bb3d-card-kind mono">{dc.kindLabel}</span>
-                {#if dc.displayTime}
-                  <span class="bb3d-card-time tabular-nums">{dc.displayTime}</span>
-                {/if}
-              </div>
-            </div>
-          </button>
-        {/each}
-      </div>
 
       <!-- Empty / No-Match Overlay -->
       {#if graph.cards.length === 0}
@@ -2604,11 +3244,7 @@
     width: 100%;
     height: 100%;
     min-height: 540px;
-    background: radial-gradient(
-      ellipse at 50% 20%,
-      color-mix(in srgb, var(--accent) 8%, var(--bg-surface)) 0%,
-      var(--bg-app) 76%
-    );
+    background: var(--bg-app);
     border: 1px solid var(--border-default);
     border-radius: var(--radius-lg);
     overflow: hidden;
@@ -2857,11 +3493,6 @@
     cursor: grabbing;
   }
 
-  .bb3d-stage:global(.is-dragging) .bb3d-card {
-    box-shadow: none;
-    transition: none;
-  }
-
   .bb3d-canvas {
     position: absolute;
     inset: 0;
@@ -2869,242 +3500,6 @@
     height: 100%;
     pointer-events: none;
     display: block;
-  }
-
-  /* Projected Stage Plane Headers */
-  .bb3d-headers-layer,
-  .bb3d-cards-layer {
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-  }
-
-  .bb3d-stage-header {
-    position: absolute;
-    left: 0;
-    top: 0;
-    pointer-events: auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: var(--radius-full);
-    border: 1px solid color-mix(in srgb, var(--rail-accent) 42%, var(--border-default));
-    background: var(--bg-surface);
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    white-space: nowrap;
-    cursor: pointer;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
-    contain: layout style paint;
-    will-change: transform;
-    z-index: 8;
-    transition: border-color var(--transition-fast), background var(--transition-fast);
-  }
-
-  .bb3d-stage-header:hover,
-  .bb3d-stage-header.focused {
-    border-color: var(--rail-accent);
-    background: color-mix(in srgb, var(--rail-accent) 18%, var(--bg-surface));
-  }
-
-  .bb3d-stage-header.impacted {
-    border-color: var(--status-warning);
-  }
-
-  .bb3d-stage-header-label {
-    letter-spacing: 0.01em;
-  }
-
-  .bb3d-stage-header-count {
-    font-size: var(--text-2xs);
-    font-family: var(--font-mono);
-    color: var(--text-muted);
-  }
-
-  .bb3d-stage-impact-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--status-warning);
-    animation: cap-pulse 1.6s ease-in-out infinite;
-  }
-
-  /* 3D Obsidian Evidence Cards (GPU-composited translate3d, zero offscreen blur) */
-  .bb3d-card {
-    position: absolute;
-    left: 0;
-    top: 0;
-    pointer-events: auto;
-    display: flex;
-    width: 224px;
-    min-height: 92px;
-    padding: 0;
-    text-align: left;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border-default);
-    background: var(--bg-surface);
-    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
-    contain: layout style paint;
-    will-change: transform;
-    overflow: hidden;
-    cursor: pointer;
-    transition: border-color var(--transition-fast), background var(--transition-fast);
-  }
-
-  .bb3d-card:hover,
-  .bb3d-card:global(.is-hovered) {
-    border-color: var(--card-accent, var(--accent));
-    background: var(--bg-elevated);
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45), 0 0 0 1px var(--card-accent, var(--accent));
-  }
-
-  .bb3d-card.selected {
-    border-color: var(--accent);
-    background: var(--bg-active);
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.48), 0 0 0 2px var(--accent-border);
-  }
-
-  .bb3d-card.revised {
-    border-color: var(--accent-border);
-  }
-
-  .bb3d-card.impacted {
-    border-color: var(--status-warning-border);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.38), 0 0 0 1px var(--status-warning-border);
-  }
-
-  .bb3d-card.frida {
-    border-color: color-mix(in srgb, var(--status-warning) 36%, var(--border-default));
-  }
-
-  /* Lightweight native badge pills inside 3D cards (zero nested Svelte components) */
-  .bb3d-mini-badge {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 4px;
-    height: 18px;
-    padding: 0 5px;
-    font-size: 10px;
-    font-weight: 600;
-    line-height: 1;
-    white-space: nowrap;
-    border-radius: var(--radius-xs);
-    border: 1px solid transparent;
-    letter-spacing: 0.01em;
-    user-select: none;
-  }
-
-  .bb3d-mini-badge.v-accent {
-    color: var(--accent);
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-  }
-
-  .bb3d-mini-badge.v-success {
-    color: var(--status-success);
-    background: var(--status-success-bg);
-    border-color: var(--status-success-border);
-  }
-
-  .bb3d-mini-badge.v-info {
-    color: var(--status-info);
-    background: var(--status-info-bg);
-    border-color: var(--status-info-border);
-  }
-
-  .bb3d-mini-badge.v-warning {
-    color: var(--status-warning);
-    background: var(--status-warning-bg);
-    border-color: var(--status-warning-border);
-  }
-
-  .bb3d-mini-badge.v-purple {
-    color: var(--status-purple);
-    background: var(--status-purple-bg);
-    border-color: var(--status-purple-border);
-  }
-
-  .bb3d-mini-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: currentColor;
-    flex-shrink: 0;
-  }
-
-  .bb3d-card-rail {
-    width: 4px;
-    flex-shrink: 0;
-    background: var(--card-accent, var(--accent));
-  }
-
-  .bb3d-card-body {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    padding: 8px 10px;
-  }
-
-  .bb3d-card-meta {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 4px;
-  }
-
-  .bb3d-card-status-badges {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .bb3d-card-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-    line-height: var(--leading-tight);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .bb3d-card-preview {
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-    line-height: 1.35;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-    word-break: break-word;
-  }
-
-  .bb3d-card-footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    margin-top: auto;
-    padding-top: 2px;
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-  }
-
-  .bb3d-card-kind {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .bb3d-card-time {
-    flex-shrink: 0;
-    color: var(--text-faint);
   }
 
   /* Empty State */

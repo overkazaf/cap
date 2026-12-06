@@ -4237,20 +4237,27 @@
 
         {#if blackboardExpanded || fullscreen}
           {#if bbSurfaceMode === '3d'}
-            <div class="bb-3d-embed-wrap" class:is-fullscreen-rail={fullscreen}>
-              <CaseBlackboard3D
-                caseId={currentCaseId}
-                {blackboard}
-                artifacts={caseArtifacts}
-                notes={caseNotes}
-                swarmRunning={$aiSwarmRunning}
-                compact={true}
-                onBlackboardChanged={handleSwarm3DBlackboardChanged}
-                onRerunPipeline={handleSwarm3DRerunPipeline}
-                onAskCipher={handleSwarm3DAskCipher}
-                onNavigateModule={handleSwarm3DNavigateModule}
-              />
-            </div>
+            {#if expandedPane?.type === 'blackboard'}
+              <div class="bb-3d-embed-wrap bb-3d-zoomed-placeholder" class:is-fullscreen-rail={fullscreen}>
+                <Icon name="layers" size={18} />
+                <span>{$t('aiSwarm.zoom.switcher.blackboard')}</span>
+              </div>
+            {:else}
+              <div class="bb-3d-embed-wrap" class:is-fullscreen-rail={fullscreen}>
+                <CaseBlackboard3D
+                  caseId={currentCaseId}
+                  {blackboard}
+                  artifacts={caseArtifacts}
+                  notes={caseNotes}
+                  swarmRunning={$aiSwarmRunning}
+                  compact={true}
+                  onBlackboardChanged={handleSwarm3DBlackboardChanged}
+                  onRerunPipeline={handleSwarm3DRerunPipeline}
+                  onAskCipher={handleSwarm3DAskCipher}
+                  onNavigateModule={handleSwarm3DNavigateModule}
+                />
+              </div>
+            {/if}
           {:else if blackboard.length === 0}
             <p class="blackboard-empty">{$t('aiSwarm.blackboard.empty')}</p>
           {:else}
@@ -9319,6 +9326,17 @@
     min-height: 540px;
   }
 
+  .bb-3d-zoomed-placeholder {
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    background: var(--bg-app);
+    border: 1px dashed var(--border-default);
+    border-radius: var(--radius-lg);
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+  }
+
   .blackboard-feed {
     display: flex;
     flex-direction: column;
@@ -12029,9 +12047,7 @@
     inset: 0;
     z-index: 120;
     padding: 10px;
-    background: rgba(6, 10, 18, 0.72);
-    backdrop-filter: blur(6px);
-    -webkit-backdrop-filter: blur(6px);
+    background: rgba(6, 10, 18, 0.84);
     display: flex;
     align-items: stretch;
     justify-content: stretch;

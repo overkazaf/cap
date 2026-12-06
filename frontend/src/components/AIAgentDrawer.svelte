@@ -2348,8 +2348,7 @@
     position: fixed;
     inset: 0;
     z-index: var(--z-modal);
-    background: rgba(8, 10, 16, 0.56);
-    backdrop-filter: blur(5px);
+    background: rgba(8, 10, 16, 0.72);
     display: flex;
     justify-content: flex-end;
   }
@@ -2649,12 +2648,11 @@
     padding: 6px 13px;
     border-radius: var(--radius-full);
     border: 1px solid var(--accent-border);
-    background: color-mix(in srgb, var(--bg-elevated) 92%, var(--accent));
+    background: var(--bg-elevated);
     color: var(--text-primary);
     font-size: var(--text-xs);
     font-weight: 600;
     box-shadow: var(--shadow-md);
-    backdrop-filter: blur(8px);
     cursor: pointer;
     transition:
       transform var(--transition-fast),

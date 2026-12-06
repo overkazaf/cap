@@ -1053,3 +1053,106 @@ export function buildStageGridGeometry() {
     stageRails,
   }
 }
+
+/**
+ * Front-to-back hit-testing over projected screen-space rects.
+ * Scans `rects` in reverse draw order and returns the topmost matching rect, or `null`.
+ */
+export function hitTestProjectedRects(rects, px, py) {
+  if (!Array.isArray(rects) || rects.length === 0) return null
+  if (!Number.isFinite(px) || !Number.isFinite(py)) return null
+  for (let i = rects.length - 1; i >= 0; i--) {
+    const r = rects[i]
+    if (!r || !(r.w > 0) || !(r.h > 0)) continue
+    if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) {
+      return r
+    }
+  }
+  return null
+}
+
+function textEdgeSignature(raw) {
+  if (raw === null || raw === undefined) return '0'
+  const str = typeof raw === 'string' ? raw : String(raw)
+  const len = str.length
+  if (len === 0) return '0'
+  if (len <= 24) return `${len}:${str}`
+  return `${len}:${str.slice(0, 16)}|${str.slice(-8)}`
+}
+
+/**
+ * Fast O(N) structural signature for Blackboard 3D inputs.
+ * Produces an identical string for structurally unchanged cloned arrays so
+ * high-frequency Swarm token stream ticks do not rebuild the 3D scene graph.
+ */
+export function computeBlackboardInputSignature({
+  blackboard = [],
+  artifacts = [],
+  notes = [],
+  revisedIds = [],
+} = {}) {
+  const bbList = Array.isArray(blackboard) ? blackboard : []
+  const artList = Array.isArray(artifacts) ? artifacts : []
+  const noteList = Array.isArray(notes) ? notes : []
+  const revList = revisedIds instanceof Set
+    ? Array.from(revisedIds)
+    : Array.isArray(revisedIds)
+      ? revisedIds.slice()
+      : []
+  if (revList.length > 1) revList.sort()
+
+  const parts = [`v1|${bbList.length}|${artList.length}|${noteList.length}|${revList.length}`]
+
+  for (let i = 0; i < bbList.length; i++) {
+    const e = bbList[i]
+    if (!e || typeof e !== 'object') {
+      parts.push('b:null')
+      continue
+    }
+    const histLen = Array.isArray(e.history)
+      ? e.history.length
+      : Array.isArray(e.revisions)
+        ? e.revisions.length
+        : 0
+    const ev = e.evidence ?? e.detail ?? ''
+    const evLen = typeof ev === 'string' ? ev.length : String(ev).length
+    parts.push(
+      `b:${e.id ?? ''};${e.revision ?? 0};${histLen};${e.updated_at ?? e.updatedAt ?? e.timestamp ?? ''};` +
+        `${e.phase ?? ''};${e.role ?? ''};${e.kind ?? ''};${e.source ?? ''};${e.verified ? 1 : 0};` +
+        `${textEdgeSignature(e.title)};${textEdgeSignature(e.value)};${evLen};${textEdgeSignature(e.update_reason)};${textEdgeSignature(e.artifact_path)}`,
+    )
+  }
+
+  for (let i = 0; i < artList.length; i++) {
+    const a = artList[i]
+    if (!a || typeof a !== 'object') {
+      parts.push('a:null')
+      continue
+    }
+    const noteStr = a.note ?? ''
+    const noteLen = typeof noteStr === 'string' ? noteStr.length : String(noteStr).length
+    parts.push(
+      `a:${a.id ?? ''};${a.updated_at ?? a.updatedAt ?? a.created_at ?? ''};${a.module ?? ''};${a.kind ?? ''};` +
+        `${a.pinned ? 1 : 0};${textEdgeSignature(a.label)};${textEdgeSignature(a.value)};${noteLen}`,
+    )
+  }
+
+  for (let i = 0; i < noteList.length; i++) {
+    const n = noteList[i]
+    if (!n || typeof n !== 'object') {
+      parts.push('n:null')
+      continue
+    }
+    const tagsSig = Array.isArray(n.tags) ? n.tags.join(',') : ''
+    parts.push(
+      `n:${n.id ?? ''};${n.updated_at ?? n.updatedAt ?? n.created_at ?? ''};${n.module ?? ''};${n.category ?? ''};` +
+        `${n.pinned ? 1 : 0};${tagsSig};${textEdgeSignature(n.title)};${textEdgeSignature(n.content)}`,
+    )
+  }
+
+  for (let i = 0; i < revList.length; i++) {
+    parts.push(`r:${revList[i] ?? ''}`)
+  }
+
+  return parts.join('\x1e')
+}

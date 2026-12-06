@@ -1,7 +1,14 @@
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/aiSwarm.js'
+  import '../lib/locales/swarmMaster.js'
   import { t, translate, locale } from '../lib/i18n.js'
+  import {
+    resolveModulePhaseState,
+    hasResumableSwarmProgress,
+    formatModulePhaseBadge,
+    formatModulePhaseHandoff,
+  } from '../lib/swarmPhaseState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
   import {
@@ -171,6 +178,7 @@
 
   // Action busy flags & live steering state
   let launching = false
+  let phaseDispatchingRole = ''
   let resuming = false
   let stopping = false
   let refreshing = false
@@ -255,6 +263,9 @@
 
   $: activeLaneCount = lanes.filter((lane) => lane.status === 'running').length
   $: laneByRole = new Map(lanes.map((lane) => [lane.role, lane]))
+  $: lanePhaseByRole = new Map(
+    SWARM_ROLE_IDS.map((roleId) => [roleId, resolveModulePhaseState(roleId, lanes, session)]),
+  )
 
   $: totalPromptTokens = Number(session?.total_prompt_tokens) || 0
   $: totalCompletionTokens = Number(session?.total_completion_tokens) || 0
@@ -565,6 +576,10 @@
   $: expandedLane =
     expandedPane?.type === 'lane' ? laneByRole.get(expandedPane.role) || null : null
   $: expandedLaneMeta = expandedPane?.type === 'lane' ? getSwarmRoleMeta(expandedPane.role) : null
+  $: expandedLanePhase = expandedLane
+    ? lanePhaseByRole.get(expandedLane.role) ||
+      resolveModulePhaseState(expandedLane.role, lanes, session)
+    : null
   $: expandedLaneLiveStatus = expandedLane
     ? laneLiveStatusInfo(expandedLane, $aiSwarmLaneActivity)
     : null
@@ -2027,6 +2042,26 @@
     }
   }
 
+  function roleTitleById(roleId, tr) {
+    const meta = getSwarmRoleMeta(roleId)
+    return tr(meta.titleKey)
+  }
+
+  function roleShortById(roleId, tr) {
+    const meta = getSwarmRoleMeta(roleId)
+    return tr(meta.shortKey)
+  }
+
+  async function handlePhaseQuickDispatch(roleId) {
+    if (!roleId || phaseDispatchingRole || launching) return
+    phaseDispatchingRole = roleId
+    try {
+      await handleDispatchRole(roleId)
+    } finally {
+      phaseDispatchingRole = ''
+    }
+  }
+
   async function handleDispatchRole(roleId, taskText = '') {
     const cleanRole = String(roleId || '').trim()
     if (!cleanRole || !SWARM_ROLE_IDS.includes(cleanRole)) return
@@ -2249,7 +2284,7 @@
     await handleFillRecommendedAction(clean)
   }
 
-  async function handleLaunchSwarm() {
+  async function handleLaunchSwarm(forceFresh = false) {
     if (launching || $aiSwarmRunning) return
     if (enabledProfiles.length === 0) {
       toast.error(translate('aiSwarm.validation.noEnabledProfile'))
@@ -2264,6 +2299,9 @@
       toast.error(translate('aiSwarm.validation.goalRequired'))
       return
     }
+
+    const isForceFresh = forceFresh === true
+    const shouldResume = !isForceFresh && hasResumableSwarmProgress(session)
 
     launching = true
     confirmClear = false
@@ -2296,11 +2334,15 @@
         target_so: currentCase?.target_so || '',
         device_serial: overrideDevice || '',
         locale: $locale,
-        resume: false,
+        resume: shouldResume,
       })
       if (destroyed) return
       const laneCount = Array.isArray(res?.lanes) ? res.lanes.length : selectedRoles.length
-      toast.success(translate('aiSwarm.toast.started', { count: laneCount }))
+      toast.success(
+        shouldResume
+          ? translate('aiSwarm.toast.resumed')
+          : translate('aiSwarm.toast.started', { count: laneCount }),
+      )
     } catch (err) {
       if (!destroyed) {
         toast.error(translate('aiSwarm.toast.startFailed', { error: err?.message || err }))
@@ -3238,6 +3280,7 @@
             targetAPKName={effectiveTargetAPKName}
             deviceSerial={effectiveDeviceSerial}
             onLaunchAll={handleLaunchSwarm}
+            onLaunchFresh={() => handleLaunchSwarm(true)}
             onCancelAll={handleStopAll}
             onPlanTasks={handlePlanSwarmTasks}
             onDispatchRole={handleDispatchRole}
@@ -3651,7 +3694,7 @@
                   icon="zap"
                   loading={launching}
                   disabled={!canLaunch}
-                  on:click={handleLaunchSwarm}
+                  on:click={() => handleLaunchSwarm(false)}
                 >
                   {launching ? $t('aiSwarm.setup.launching') : $t('aiSwarm.setup.launchBtn')}
                 </Button>
@@ -3741,6 +3784,7 @@
             targetAPKName={effectiveTargetAPKName}
             deviceSerial={effectiveDeviceSerial}
             onLaunchAll={handleLaunchSwarm}
+            onLaunchFresh={() => handleLaunchSwarm(true)}
             onCancelAll={handleStopAll}
             onPlanTasks={handlePlanSwarmTasks}
             onDispatchRole={handleDispatchRole}
@@ -4847,17 +4891,21 @@
           {#each SWARM_ROLES as roleMeta (roleMeta.id)}
             {@const lane = laneByRole.get(roleMeta.id)}
             {#if lane}
-              {@const laneRunning = lane.status === 'running'}
+              {@const tabPhase =
+                lanePhaseByRole.get(roleMeta.id) ||
+                resolveModulePhaseState(roleMeta.id, lanes, session)}
+              {@const laneRunning = tabPhase.state === 'running'}
               <button
                 type="button"
                 role="tab"
                 aria-selected={activeFilter === roleMeta.id}
                 class="lane-tab"
                 class:active={activeFilter === roleMeta.id}
+                title={formatModulePhaseHandoff(tabPhase, $t, (id) => roleTitleById(id, $t))}
                 on:click={() => aiSwarmActiveRoleFilter.set(roleMeta.id)}
               >
                 <span
-                  class="status-dot v-{statusBadgeVariant(lane.status)}"
+                  class="status-dot v-{tabPhase.tone}"
                   class:pulse={laneRunning}
                 ></span>
                 <span>{$t(roleMeta.shortKey)}</span>
@@ -4894,6 +4942,7 @@
             targetAPKName={effectiveTargetAPKName}
             deviceSerial={effectiveDeviceSerial}
             onLaunchAll={handleLaunchSwarm}
+            onLaunchFresh={() => handleLaunchSwarm(true)}
             onCancelAll={handleStopAll}
             onPlanTasks={handlePlanSwarmTasks}
             onDispatchRole={handleDispatchRole}
@@ -4935,6 +4984,12 @@
           {#each renderedLanes as lane (lane.role)}
             {@const meta = getSwarmRoleMeta(lane.role)}
             {@const liveStatus = laneLiveStatusInfo(lane, $aiSwarmLaneActivity)}
+            {@const lanePhase =
+              lanePhaseByRole.get(lane.role) || resolveModulePhaseState(lane.role, lanes, session)}
+            {@const phaseBadgeText = formatModulePhaseBadge(lanePhase, $t)}
+            {@const phaseHandoffText = formatModulePhaseHandoff(lanePhase, $t, (id) =>
+              roleTitleById(id, $t),
+            )}
             {@const stepsOpen = isLaneStepsOpen(lane)}
             {@const gateKind = laneGateKind(lane)}
             {@const showGateEmptyCard = Boolean(gateKind) && lane.steps.length === 0}
@@ -4950,6 +5005,8 @@
               data-swarm-lane={lane.role}
               class="surface-section lane-card"
               class:warroom-pane={fullscreen && (warroomLayout !== 'focus' || renderedLanes.length === 1)}
+              class:phase-stage-paused={lanePhase.isStagePaused}
+              class:phase-ready-advance={lanePhase.canAdvanceNext || lanePhase.canStartNow}
             >
               <!-- Lane Header -->
               <div class="lane-head">
@@ -4999,20 +5056,91 @@
                     </button>
                   {/if}
 
-                  <span
-                    class="lane-status-chip v-{liveStatus.variant}"
-                    class:mono={liveStatus.isTool}
-                    title={liveStatus.text}
-                  >
-                    {#if liveStatus.pulse}
-                      <span class="mini-spinner" aria-hidden="true"></span>
-                    {:else if liveStatus.icon}
-                      <Icon name={liveStatus.icon} size={11} />
-                    {:else}
-                      <span class="pill-dot"></span>
-                    {/if}
-                    <span class="truncate">{liveStatus.chipText}</span>
-                  </span>
+                  {#if lanePhase.state === 'running'}
+                    <span
+                      class="lane-status-chip v-{liveStatus.variant}"
+                      class:mono={liveStatus.isTool}
+                      title={liveStatus.text}
+                    >
+                      {#if liveStatus.pulse}
+                        <span class="mini-spinner" aria-hidden="true"></span>
+                      {:else if liveStatus.icon}
+                        <Icon name={liveStatus.icon} size={11} />
+                      {:else}
+                        <span class="pill-dot"></span>
+                      {/if}
+                      <span class="truncate">{liveStatus.chipText}</span>
+                    </span>
+                  {:else}
+                    <span
+                      class="lane-phase-pill v-{lanePhase.tone}"
+                      title={phaseHandoffText}
+                    >
+                      {#if lanePhase.state !== 'standby'}
+                        <Icon name={lanePhase.icon} size={11} />
+                      {:else}
+                        <span class="pill-dot"></span>
+                      {/if}
+                      <span class="truncate">{phaseBadgeText}</span>
+                    </span>
+                  {/if}
+
+                  {#if lanePhase.canAdvanceNext && lanePhase.nextRoleId}
+                    <button
+                      type="button"
+                      class="lane-phase-cta v-advance"
+                      disabled={Boolean(phaseDispatchingRole) || launching}
+                      title={$t('aiSwarm.lanes.phaseAdvanceTitle', {
+                        next: roleTitleById(lanePhase.nextRoleId, $t),
+                      })}
+                      on:click={() => handlePhaseQuickDispatch(lanePhase.nextRoleId)}
+                    >
+                      {#if phaseDispatchingRole === lanePhase.nextRoleId}
+                        <span class="mini-spinner" aria-hidden="true"></span>
+                      {:else}
+                        <Icon name="arrow-right" size={10} />
+                      {/if}
+                      <span>
+                        {$t('aiSwarm.lanes.phaseAdvanceBtn', {
+                          next: roleShortById(lanePhase.nextRoleId, $t),
+                        })}
+                      </span>
+                    </button>
+                  {:else if lanePhase.canStartNow}
+                    <button
+                      type="button"
+                      class="lane-phase-cta v-advance"
+                      disabled={Boolean(phaseDispatchingRole) || launching}
+                      title={$t('aiSwarm.lanes.phaseStartNowTitle', {
+                        role: roleTitleById(lane.role, $t),
+                      })}
+                      on:click={() => handlePhaseQuickDispatch(lane.role)}
+                    >
+                      {#if phaseDispatchingRole === lane.role}
+                        <span class="mini-spinner" aria-hidden="true"></span>
+                      {:else}
+                        <Icon name="play" size={10} />
+                      {/if}
+                      <span>{$t('aiSwarm.lanes.phaseStartNowBtn')}</span>
+                    </button>
+                  {:else if lanePhase.isStagePaused && !$aiSwarmRunning}
+                    <button
+                      type="button"
+                      class="lane-phase-cta v-resume"
+                      disabled={Boolean(phaseDispatchingRole) || launching}
+                      title={$t('aiSwarm.lanes.phaseResumeTitle', {
+                        role: roleTitleById(lane.role, $t),
+                      })}
+                      on:click={() => handlePhaseQuickDispatch(lane.role)}
+                    >
+                      {#if phaseDispatchingRole === lane.role}
+                        <span class="mini-spinner" aria-hidden="true"></span>
+                      {:else}
+                        <Icon name="play" size={10} />
+                      {/if}
+                      <span>{$t('aiSwarm.lanes.phaseResumeBtn')}</span>
+                    </button>
+                  {/if}
 
                   <button
                     type="button"
@@ -5047,6 +5175,13 @@
                       : '—'}
                 </span>
               </div>
+
+              {#if lanePhase.isStagePaused || lanePhase.canAdvanceNext || lanePhase.canStartNow}
+                <div class="lane-phase-cue v-{lanePhase.tone}" title={phaseHandoffText}>
+                  <Icon name={lanePhase.icon} size={11} />
+                  <span class="truncate">{phaseHandoffText}</span>
+                </div>
+              {/if}
 
               <div
                 class="lane-scroll-area"
@@ -5873,6 +6008,9 @@
           {#each SWARM_ROLES as roleMeta (roleMeta.id)}
             {@const swLane = laneByRole.get(roleMeta.id)}
             {#if swLane}
+              {@const swPhase =
+                lanePhaseByRole.get(roleMeta.id) ||
+                resolveModulePhaseState(roleMeta.id, lanes, session)}
               {@const swActive = isSwarmPaneExpanded(expandedPane, { type: 'lane', role: roleMeta.id })}
               <button
                 type="button"
@@ -5880,11 +6018,12 @@
                 aria-selected={swActive}
                 class="focus-switch-pill"
                 class:active={swActive}
+                title={formatModulePhaseHandoff(swPhase, $t, (id) => roleTitleById(id, $t))}
                 on:click={() => openSwarmExpandedPane({ type: 'lane', role: roleMeta.id })}
               >
                 <span
-                  class="status-dot v-{statusBadgeVariant(swLane.status)}"
-                  class:pulse={swLane.status === 'running'}
+                  class="status-dot v-{swPhase.tone}"
+                  class:pulse={swPhase.state === 'running'}
                 ></span>
                 <span>{$t(roleMeta.shortKey)}</span>
               </button>
@@ -6037,8 +6176,19 @@
             <div class="focus-content-container">
               <!-- 1. Zoomed Specialist Lane View -->
               {#if expandedPane.type === 'lane'}
-                {#if expandedLane && expandedLaneMeta && expandedLaneLiveStatus}
-                  <article class="surface-section lane-card focus-lane-card">
+                {#if expandedLane && expandedLaneMeta && expandedLaneLiveStatus && expandedLanePhase}
+                  {@const expandedPhaseBadge = formatModulePhaseBadge(expandedLanePhase, $t)}
+                  {@const expandedPhaseHandoff = formatModulePhaseHandoff(
+                    expandedLanePhase,
+                    $t,
+                    (id) => roleTitleById(id, $t),
+                  )}
+                  <article
+                    class="surface-section lane-card focus-lane-card"
+                    class:phase-stage-paused={expandedLanePhase.isStagePaused}
+                    class:phase-ready-advance={expandedLanePhase.canAdvanceNext ||
+                      expandedLanePhase.canStartNow}
+                  >
                     <div class="lane-head">
                       <div class="lane-identity">
                         <span class="role-badge tone-{expandedLaneMeta.tone}">
@@ -6093,20 +6243,91 @@
                           </button>
                         {/if}
 
-                        <span
-                          class="lane-status-chip v-{expandedLaneLiveStatus.variant}"
-                          class:mono={expandedLaneLiveStatus.isTool}
-                          title={expandedLaneLiveStatus.text}
-                        >
-                          {#if expandedLaneLiveStatus.pulse}
-                            <span class="mini-spinner" aria-hidden="true"></span>
-                          {:else if expandedLaneLiveStatus.icon}
-                            <Icon name={expandedLaneLiveStatus.icon} size={11} />
-                          {:else}
-                            <span class="pill-dot"></span>
-                          {/if}
-                          <span class="truncate">{expandedLaneLiveStatus.chipText}</span>
-                        </span>
+                        {#if expandedLanePhase.state === 'running'}
+                          <span
+                            class="lane-status-chip v-{expandedLaneLiveStatus.variant}"
+                            class:mono={expandedLaneLiveStatus.isTool}
+                            title={expandedLaneLiveStatus.text}
+                          >
+                            {#if expandedLaneLiveStatus.pulse}
+                              <span class="mini-spinner" aria-hidden="true"></span>
+                            {:else if expandedLaneLiveStatus.icon}
+                              <Icon name={expandedLaneLiveStatus.icon} size={11} />
+                            {:else}
+                              <span class="pill-dot"></span>
+                            {/if}
+                            <span class="truncate">{expandedLaneLiveStatus.chipText}</span>
+                          </span>
+                        {:else}
+                          <span
+                            class="lane-phase-pill v-{expandedLanePhase.tone}"
+                            title={expandedPhaseHandoff}
+                          >
+                            {#if expandedLanePhase.state !== 'standby'}
+                              <Icon name={expandedLanePhase.icon} size={11} />
+                            {:else}
+                              <span class="pill-dot"></span>
+                            {/if}
+                            <span class="truncate">{expandedPhaseBadge}</span>
+                          </span>
+                        {/if}
+
+                        {#if expandedLanePhase.canAdvanceNext && expandedLanePhase.nextRoleId}
+                          <button
+                            type="button"
+                            class="lane-phase-cta v-advance"
+                            disabled={Boolean(phaseDispatchingRole) || launching}
+                            title={$t('aiSwarm.lanes.phaseAdvanceTitle', {
+                              next: roleTitleById(expandedLanePhase.nextRoleId, $t),
+                            })}
+                            on:click={() => handlePhaseQuickDispatch(expandedLanePhase.nextRoleId)}
+                          >
+                            {#if phaseDispatchingRole === expandedLanePhase.nextRoleId}
+                              <span class="mini-spinner" aria-hidden="true"></span>
+                            {:else}
+                              <Icon name="arrow-right" size={10} />
+                            {/if}
+                            <span>
+                              {$t('aiSwarm.lanes.phaseAdvanceBtn', {
+                                next: roleShortById(expandedLanePhase.nextRoleId, $t),
+                              })}
+                            </span>
+                          </button>
+                        {:else if expandedLanePhase.canStartNow}
+                          <button
+                            type="button"
+                            class="lane-phase-cta v-advance"
+                            disabled={Boolean(phaseDispatchingRole) || launching}
+                            title={$t('aiSwarm.lanes.phaseStartNowTitle', {
+                              role: roleTitleById(expandedLane.role, $t),
+                            })}
+                            on:click={() => handlePhaseQuickDispatch(expandedLane.role)}
+                          >
+                            {#if phaseDispatchingRole === expandedLane.role}
+                              <span class="mini-spinner" aria-hidden="true"></span>
+                            {:else}
+                              <Icon name="play" size={10} />
+                            {/if}
+                            <span>{$t('aiSwarm.lanes.phaseStartNowBtn')}</span>
+                          </button>
+                        {:else if expandedLanePhase.isStagePaused && !$aiSwarmRunning}
+                          <button
+                            type="button"
+                            class="lane-phase-cta v-resume"
+                            disabled={Boolean(phaseDispatchingRole) || launching}
+                            title={$t('aiSwarm.lanes.phaseResumeTitle', {
+                              role: roleTitleById(expandedLane.role, $t),
+                            })}
+                            on:click={() => handlePhaseQuickDispatch(expandedLane.role)}
+                          >
+                            {#if phaseDispatchingRole === expandedLane.role}
+                              <span class="mini-spinner" aria-hidden="true"></span>
+                            {:else}
+                              <Icon name="play" size={10} />
+                            {/if}
+                            <span>{$t('aiSwarm.lanes.phaseResumeBtn')}</span>
+                          </button>
+                        {/if}
                       </div>
                     </div>
 
@@ -6134,6 +6355,16 @@
                             : '—'}
                       </span>
                     </div>
+
+                    {#if expandedLanePhase.isStagePaused || expandedLanePhase.canAdvanceNext || expandedLanePhase.canStartNow}
+                      <div
+                        class="lane-phase-cue v-{expandedLanePhase.tone}"
+                        title={expandedPhaseHandoff}
+                      >
+                        <Icon name={expandedLanePhase.icon} size={11} />
+                        <span class="truncate">{expandedPhaseHandoff}</span>
+                      </div>
+                    {/if}
 
                     <div class="focus-lane-content">
                       {#if expandedLane.error}
@@ -10096,6 +10327,16 @@
     gap: 0;
   }
 
+  .lane-card.phase-stage-paused {
+    border-color: var(--status-warning-border);
+    box-shadow: inset 3px 0 0 var(--status-warning);
+  }
+
+  .lane-card.phase-ready-advance {
+    border-color: var(--status-success-border);
+    box-shadow: inset 3px 0 0 var(--status-success);
+  }
+
   .lane-head {
     display: flex;
     align-items: center;
@@ -10210,6 +10451,131 @@
   .lane-status-chip.v-neutral {
     background: color-mix(in srgb, var(--text-primary) 6%, transparent);
     color: var(--text-muted);
+  }
+
+  .lane-phase-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    max-width: 220px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-subtle);
+    font-size: 11px;
+    font-weight: 600;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .lane-phase-pill.v-accent {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .lane-phase-pill.v-info {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .lane-phase-pill.v-success {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .lane-phase-pill.v-warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .lane-phase-pill.v-danger {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+  }
+
+  .lane-phase-pill.v-neutral {
+    background: color-mix(in srgb, var(--text-primary) 6%, transparent);
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
+  }
+
+  .lane-phase-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      filter var(--transition-fast);
+  }
+
+  .lane-phase-cta:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .lane-phase-cta.v-advance {
+    background: var(--status-success);
+    border-color: var(--status-success);
+    color: var(--text-inverse);
+  }
+
+  .lane-phase-cta.v-advance:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+
+  .lane-phase-cta.v-resume {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .lane-phase-cta.v-resume:hover:not(:disabled) {
+    border-color: var(--status-warning);
+  }
+
+  .lane-phase-cue {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0 12px 8px;
+    padding: 5px 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 500;
+    min-width: 0;
+    flex-shrink: 0;
+  }
+
+  .lane-phase-cue.v-success {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+    font-weight: 600;
+  }
+
+  .lane-phase-cue.v-warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+    font-weight: 600;
   }
 
   .mini-spinner {

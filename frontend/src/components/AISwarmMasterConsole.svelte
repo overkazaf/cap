@@ -1,9 +1,16 @@
 <script>
-  import { tick } from 'svelte'
+  import { tick, onDestroy } from 'svelte'
   import '../lib/locales/swarmMaster.js'
   import { t } from '../lib/i18n.js'
   import { formatTime } from '../lib/format.js'
   import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
+  import {
+    resolveModulePhaseState,
+    resolvePipelineConnectors,
+    summarizeSwarmCheckpoint,
+    formatModulePhaseBadge,
+    formatModulePhaseHandoff,
+  } from '../lib/swarmPhaseState.js'
   import Icon from './Icon.svelte'
 
   export let compact = false
@@ -30,6 +37,7 @@
   export let deviceSerial = ''
 
   export let onLaunchAll = null
+  export let onLaunchFresh = null
   export let onCancelAll = null
   export let onPlanTasks = null
   export let onDispatchRole = null
@@ -102,6 +110,23 @@
   let logExpanded = false
   let localDispatchLog = []
 
+  let roleCardEls = {}
+  let focusedRailRole = ''
+  let railFocusTimer = null
+  let confirmFreshRun = false
+  let confirmFreshTimer = null
+
+  onDestroy(() => {
+    if (railFocusTimer) {
+      clearTimeout(railFocusTimer)
+      railFocusTimer = null
+    }
+    if (confirmFreshTimer) {
+      clearTimeout(confirmFreshTimer)
+      confirmFreshTimer = null
+    }
+  })
+
   export async function prefillCommand(text, scope = 'all') {
     const clean = String(text || '').trim()
     if (!clean) return
@@ -127,11 +152,30 @@
       quickSteerRole = ''
       quickSteerText = ''
       localDispatchLog = []
+      confirmFreshRun = false
     }
+  }
+
+  $: if (running || launching) {
+    confirmFreshRun = false
   }
 
   $: safeLanes = Array.isArray(lanes) ? lanes : []
   $: laneByRole = new Map(safeLanes.filter((l) => l && l.role).map((l) => [l.role, l]))
+  $: effectiveSessionForPhase =
+    session || (String(goal || '').trim() ? { goal: String(goal).trim(), status: 'idle' } : null)
+  $: phaseByRole = new Map(
+    MASTER_ROLES.map((r) => [
+      r.id,
+      resolveModulePhaseState(r.id, safeLanes, effectiveSessionForPhase),
+    ]),
+  )
+  $: pipelineConnectors = resolvePipelineConnectors(safeLanes, effectiveSessionForPhase)
+  $: checkpointInfo = summarizeSwarmCheckpoint(session, safeLanes)
+  $: hasResumableCheckpoint = checkpointInfo.resumable
+  $: if (!hasResumableCheckpoint && confirmFreshRun) {
+    confirmFreshRun = false
+  }
   $: safeSelectedRoles = Array.isArray(selectedRoles)
     ? selectedRoles.filter((id) => ROLE_BY_ID.has(id))
     : []
@@ -140,7 +184,7 @@
   $: activeLaneCount = safeLanes.filter((l) => l && l.status === 'running').length
   $: totalTrackedLanes = safeLanes.length > 0 ? safeLanes.length : MASTER_ROLES.length
 
-  $: masterStatus = computeMasterStatus(running, activeLaneCount, safeLanes, session)
+  $: masterStatus = computeMasterStatus(running, activeLaneCount, safeLanes, session, phaseByRole)
   $: maskedCaseName = caseName ? maskPathsInText(String(caseName).trim(), $privacyConfig) : ''
   $: breakthroughInfo = extractBreakthroughSummary(activeBreakthrough, $privacyConfig)
   $: maskedAPKName = targetAPKName ? maskPathsInText(String(targetAPKName).trim(), $privacyConfig) : ''
@@ -193,7 +237,7 @@
     return tr(`swarmMaster.roles.${meta.localeKey}.short`)
   }
 
-  function computeMasterStatus(isRunning, activeCount, laneList, sess) {
+  function computeMasterStatus(isRunning, activeCount, laneList, sess, phaseMap) {
     if (isRunning || activeCount > 0) {
       return {
         tone: 'running',
@@ -201,18 +245,24 @@
         total: laneList.length > 0 ? laneList.length : MASTER_ROLES.length,
       }
     }
-    const hasBlockedLane = laneList.some(
-      (l) => l && (l.status === 'blocked_deps' || l.status === 'error'),
+    const phases = phaseMap ? Array.from(phaseMap.values()) : []
+    const hasPausedOrErrorPhase = phases.some(
+      (p) => p && (p.isStagePaused || p.state === 'error'),
     )
     const hasPendingQuestions =
       Array.isArray(sess?.pending_questions) && sess.pending_questions.length > 0
-    if (hasBlockedLane || hasPendingQuestions || sess?.status === 'error') {
+    if (hasPausedOrErrorPhase || hasPendingQuestions || sess?.status === 'error') {
       return { tone: 'blocked', active: 0, total: MASTER_ROLES.length }
     }
     if (
-      sess?.status === 'completed' ||
-      (laneList.length > 0 && laneList.every((l) => l && l.status === 'completed'))
+      laneList.length > 0 &&
+      laneList.every(
+        (l) => l && l.status === 'completed' && String(l.verdict || '').trim().toLowerCase() !== 'unproven',
+      )
     ) {
+      return { tone: 'completed', active: 0, total: MASTER_ROLES.length }
+    }
+    if (sess?.status === 'completed') {
       return { tone: 'completed', active: 0, total: MASTER_ROLES.length }
     }
     if (sess?.status === 'cancelled' || sess?.status === 'paused') {
@@ -255,31 +305,45 @@
     return model || name || String(profile.id || '')
   }
 
-  function resolveLaneBadge(lane, tr) {
-    const status = String(lane?.status || '').trim().toLowerCase()
-    const stepCount = Array.isArray(lane?.steps) ? lane.steps.length : 0
-    switch (status) {
-      case 'running':
-        return { tone: 'running', text: tr('swarmMaster.laneStatus.running', { steps: stepCount }) }
-      case 'waiting_deps':
-        return { tone: 'waiting', text: tr('swarmMaster.laneStatus.waiting_deps') }
-      case 'blocked_deps':
-        return { tone: 'blocked', text: tr('swarmMaster.laneStatus.blocked_deps') }
-      case 'completed':
-      case 'done':
-        return { tone: 'completed', text: tr('swarmMaster.laneStatus.completed') }
-      case 'cancelled':
-      case 'paused':
-      case 'stopped':
-        return { tone: 'stopped', text: tr('swarmMaster.laneStatus.cancelled') }
-      case 'error':
-      case 'failed':
-        return { tone: 'error', text: tr('swarmMaster.laneStatus.error') }
-      case 'pending':
-      case 'queued':
-        return { tone: 'pending', text: tr('swarmMaster.laneStatus.pending') }
-      default:
-        return { tone: 'standby', text: tr('swarmMaster.laneStatus.standby') }
+  function railStageShortKey(phase) {
+    if (!phase) return 'swarmMaster.phaseRail.stageShort.standby'
+    if (phase.state === 'running') return 'swarmMaster.phaseRail.stageShort.running'
+    if (phase.isStagePaused) return 'swarmMaster.phaseRail.stageShort.paused'
+    if (phase.canAdvanceNext) return 'swarmMaster.phaseRail.stageShort.advance'
+    if (phase.canStartNow) return 'swarmMaster.phaseRail.stageShort.ready'
+    if (phase.category === 'advance') return 'swarmMaster.phaseRail.stageShort.passed'
+    if (phase.state === 'waiting_upstream') return 'swarmMaster.phaseRail.stageShort.waiting'
+    if (phase.state === 'error') return 'swarmMaster.phaseRail.stageShort.error'
+    return 'swarmMaster.phaseRail.stageShort.standby'
+  }
+
+  function connectorIconName(connStatus) {
+    if (connStatus === 'unlocked') return 'check'
+    if (connStatus === 'paused') return 'pause'
+    if (connStatus === 'running') return 'arrow-right'
+    return 'chevron-right'
+  }
+
+  function handleRailStageClick(roleId, phase) {
+    const cardEl = roleCardEls[roleId]
+    if (cardEl && typeof cardEl.scrollIntoView === 'function') {
+      cardEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+    }
+    focusedRailRole = roleId
+    if (railFocusTimer) clearTimeout(railFocusTimer)
+    railFocusTimer = setTimeout(() => {
+      focusedRailRole = ''
+      railFocusTimer = null
+    }, 1600)
+
+    if (
+      phase?.canStartNow &&
+      !running &&
+      !launching &&
+      !dispatchingRole &&
+      typeof onDispatchRole === 'function'
+    ) {
+      handleDispatchRole(roleId)
     }
   }
 
@@ -621,7 +685,39 @@
 
   function handleLaunchAll() {
     if (!canLaunchBatch) return
-    onLaunchAll()
+    confirmFreshRun = false
+    onLaunchAll(false)
+  }
+
+  function handleRequestFreshRun() {
+    if (!canLaunchBatch) return
+    if (!confirmFreshRun) {
+      confirmFreshRun = true
+      if (confirmFreshTimer) clearTimeout(confirmFreshTimer)
+      confirmFreshTimer = setTimeout(() => {
+        confirmFreshRun = false
+        confirmFreshTimer = null
+      }, 5000)
+      return
+    }
+    confirmFreshRun = false
+    if (confirmFreshTimer) {
+      clearTimeout(confirmFreshTimer)
+      confirmFreshTimer = null
+    }
+    if (typeof onLaunchFresh === 'function') {
+      onLaunchFresh()
+    } else if (typeof onLaunchAll === 'function') {
+      onLaunchAll(true)
+    }
+  }
+
+  function cancelFreshConfirm() {
+    confirmFreshRun = false
+    if (confirmFreshTimer) {
+      clearTimeout(confirmFreshTimer)
+      confirmFreshTimer = null
+    }
   }
 
   function handleCancelAll() {
@@ -932,6 +1028,20 @@
       </div>
     {/if}
 
+    {#if hasResumableCheckpoint && !running}
+      <div class="mc-checkpoint-strip">
+        <span class="mc-checkpoint-badge tabular-nums">
+          <Icon name="bookmark" size={11} />
+          <span>
+            {$t('swarmMaster.mission.checkpointBadge', {
+              done: checkpointInfo.passedCount,
+              total: checkpointInfo.totalCount,
+            })}
+          </span>
+        </span>
+      </div>
+    {/if}
+
     <div class="mc-action-row">
       <button
         type="button"
@@ -976,10 +1086,48 @@
           {:else}
             <Icon name="play" size={12} />
             <span>
-              {$t('swarmMaster.mission.dispatchSelectedBtn', { count: safeSelectedRoles.length })}
+              {hasResumableCheckpoint
+                ? $t('swarmMaster.mission.resumeCheckpointBtn', {
+                    count: safeSelectedRoles.length,
+                  })
+                : $t('swarmMaster.mission.dispatchSelectedBtn', {
+                    count: safeSelectedRoles.length,
+                  })}
             </span>
           {/if}
         </button>
+
+        {#if hasResumableCheckpoint}
+          <div class="mc-fresh-group">
+            <button
+              type="button"
+              class="mc-btn"
+              class:mc-btn-ghost={!confirmFreshRun}
+              class:mc-btn-danger-outline={confirmFreshRun}
+              disabled={!canLaunchBatch}
+              title={$t('swarmMaster.mission.freshRunTitle')}
+              on:click={handleRequestFreshRun}
+            >
+              <Icon name="refresh" size={11} />
+              <span>
+                {confirmFreshRun
+                  ? $t('swarmMaster.mission.freshRunConfirmBtn')
+                  : $t('swarmMaster.mission.freshRunBtn')}
+              </span>
+            </button>
+            {#if confirmFreshRun}
+              <button
+                type="button"
+                class="mc-btn mc-btn-icon-cancel"
+                aria-label={$t('swarmMaster.mission.freshRunCancelAria')}
+                title={$t('swarmMaster.mission.freshRunCancelAria')}
+                on:click={cancelFreshConfirm}
+              >
+                <Icon name="x" size={11} />
+              </button>
+            {/if}
+          </div>
+        {/if}
       {/if}
     </div>
 
@@ -1035,6 +1183,86 @@
     {/if}
   </div>
 
+  <!-- Horizontal 4-Stage Progression & Handoff Rail -->
+  <div class="mc-phase-rail-wrap" role="region" aria-label={$t('swarmMaster.phaseRail.ariaLabel')}>
+    <div class="mc-phase-rail-head">
+      <span class="mc-phase-rail-title">
+        <Icon name="git-branch" size={11} />
+        <span>{$t('swarmMaster.phaseRail.title')}</span>
+      </span>
+      <div class="mc-phase-legend">
+        <span class="mc-legend-item">
+          <span class="mc-legend-dot tone-warning" aria-hidden="true"></span>
+          <span>{$t('swarmMaster.phaseRail.legendPaused')}</span>
+        </span>
+        <span class="mc-legend-item">
+          <span class="mc-legend-dot tone-success" aria-hidden="true"></span>
+          <span>{$t('swarmMaster.phaseRail.legendAdvance')}</span>
+        </span>
+        <span class="mc-legend-item">
+          <span class="mc-legend-dot tone-accent" aria-hidden="true"></span>
+          <span>{$t('swarmMaster.phaseRail.legendRunning')}</span>
+        </span>
+      </div>
+    </div>
+
+    <div class="mc-phase-rail-track">
+      {#each MASTER_ROLES as role, idx (role.id)}
+        {@const railPhase = phaseByRole.get(role.id)}
+        {@const railRoleTitle = $t(`swarmMaster.roles.${role.localeKey}.title`)}
+        {@const railRoleShort = $t(`swarmMaster.roles.${role.localeKey}.short`)}
+        {@const railHandoff = formatModulePhaseHandoff(railPhase, $t, (id) => roleTitle(id, $t))}
+        {@const railActionHint = railPhase.canStartNow
+          ? $t('swarmMaster.phaseRail.clickStartHint', { role: railRoleTitle })
+          : $t('swarmMaster.phaseRail.clickFocusHint', { role: railRoleTitle })}
+
+        <button
+          type="button"
+          class="mc-rail-stage tone-{railPhase.tone}"
+          class:is-running={railPhase.state === 'running'}
+          class:is-stage-paused={railPhase.isStagePaused}
+          class:is-ready-advance={railPhase.canAdvanceNext || railPhase.canStartNow}
+          title={`${role.phaseLabel} ${railRoleTitle} — ${railHandoff} (${railActionHint})`}
+          on:click={() => handleRailStageClick(role.id, railPhase)}
+        >
+          <span class="mc-rail-stage-top">
+            <span class="mc-rail-num tabular-nums">{role.phaseLabel}</span>
+            <span class="mc-rail-name truncate">{railRoleShort}</span>
+          </span>
+          <span class="mc-rail-state">
+            {#if railPhase.state === 'running'}
+              <span class="mc-live-dot" aria-hidden="true"></span>
+            {:else if railPhase.state !== 'standby'}
+              <Icon name={railPhase.icon} size={9} />
+            {:else}
+              <span class="mc-rail-idle-dot" aria-hidden="true"></span>
+            {/if}
+            <span class="truncate">{$t(railStageShortKey(railPhase))}</span>
+          </span>
+        </button>
+
+        {#if idx < pipelineConnectors.length}
+          {@const conn = pipelineConnectors[idx]}
+          {@const connTitle = $t(`swarmMaster.phaseRail.connectorTitle.${conn.status}`, {
+            from: roleTitle(conn.fromRole, $t),
+            to: roleTitle(conn.toRole, $t),
+          })}
+          <span
+            class="mc-rail-connector conn-{conn.status}"
+            title={connTitle}
+            aria-label={connTitle}
+          >
+            <span class="mc-rail-line" aria-hidden="true"></span>
+            <span class="mc-rail-conn-badge" aria-hidden="true">
+              <Icon name={connectorIconName(conn.status)} size={9} strokeWidth={2.2} />
+            </span>
+            <span class="mc-rail-line" aria-hidden="true"></span>
+          </span>
+        {/if}
+      {/each}
+    </div>
+  </div>
+
   <!-- Section B: Sub-Module Dispatch Matrix -->
   <div class="mc-section mc-matrix-section">
     <div class="mc-section-head">
@@ -1060,19 +1288,26 @@
     <div class="mc-matrix">
       {#each MASTER_ROLES as role (role.id)}
         {@const lane = laneByRole.get(role.id) || null}
-        {@const badge = resolveLaneBadge(lane, $t)}
+        {@const phase = phaseByRole.get(role.id)}
+        {@const badgeText = formatModulePhaseBadge(phase, $t)}
+        {@const handoffText = formatModulePhaseHandoff(phase, $t, (id) => roleTitle(id, $t))}
         {@const liveLine = resolveLaneLiveLine(lane, $t, $privacyConfig)}
         {@const isSelected = selectedRoleSet.has(role.id)}
-        {@const isLaneRunning = badge.tone === 'running'}
+        {@const isLaneRunning = phase.state === 'running'}
         {@const rTitle = $t(`swarmMaster.roles.${role.localeKey}.title`)}
         {@const rPlaceholder = $t(`swarmMaster.roles.${role.localeKey}.taskPlaceholder`)}
         {@const rationale = planRationales[role.id] || ''}
 
         <article
+          bind:this={roleCardEls[role.id]}
           class="mc-role-card tone-{role.tone}"
           class:selected={isSelected}
           class:is-running={isLaneRunning}
-          class:is-blocked={badge.tone === 'blocked' || badge.tone === 'error'}
+          class:is-stage-paused={phase.isStagePaused}
+          class:is-ready-advance={phase.canAdvanceNext || phase.canStartNow}
+          class:is-passed={phase.category === 'advance' && !phase.canAdvanceNext && !phase.canStartNow}
+          class:is-error={phase.state === 'error'}
+          class:is-rail-focused={focusedRailRole === role.id}
         >
           <!-- Card Top Row -->
           <div class="mc-role-top">
@@ -1101,11 +1336,13 @@
             </div>
 
             <div class="mc-role-controls">
-              <span class="mc-lane-badge status-{badge.tone} tabular-nums">
+              <span class="mc-lane-badge tone-{phase.tone} tabular-nums" title={handoffText}>
                 {#if isLaneRunning}
                   <span class="mc-live-dot" aria-hidden="true"></span>
+                {:else if phase.state !== 'standby'}
+                  <Icon name={phase.icon} size={10} />
                 {/if}
-                {badge.text}
+                <span>{badgeText}</span>
               </span>
 
               <select
@@ -1149,6 +1386,12 @@
               <span class="truncate privacy-blur-target">{liveLine.text}</span>
             </div>
           {/if}
+
+          <!-- 1-Line Stage Handoff / Progression Cue -->
+          <div class="mc-handoff-banner tone-{phase.tone}" title={handoffText}>
+            <Icon name={phase.icon} size={11} />
+            <span class="truncate">{handoffText}</span>
+          </div>
 
           <!-- Inline Quick-Steer Input (when toggled on a running module) -->
           {#if isLaneRunning && quickSteerRole === role.id}
@@ -1201,6 +1444,80 @@
               >
                 <Icon name="square" size={10} />
                 <span>{$t('swarmMaster.matrix.stopRoleBtn')}</span>
+              </button>
+            {:else if phase.canAdvanceNext && phase.nextRoleId}
+              <button
+                type="button"
+                class="mc-mini-btn success-solid"
+                disabled={Boolean(dispatchingRole) || launching || typeof onDispatchRole !== 'function'}
+                on:click={() => handleDispatchRole(phase.nextRoleId)}
+              >
+                {#if dispatchingRole === phase.nextRoleId}
+                  <span class="mc-spinner sm dark" aria-hidden="true"></span>
+                  <span>{$t('swarmMaster.matrix.dispatchingRoleBtn')}</span>
+                {:else}
+                  <Icon name="arrow-right" size={11} />
+                  <span>
+                    {$t('swarmMaster.matrix.advanceNextBtn', {
+                      next: roleShort(phase.nextRoleId, $t),
+                    })}
+                  </span>
+                {/if}
+              </button>
+
+              <button
+                type="button"
+                class="mc-mini-btn"
+                disabled={Boolean(dispatchingRole) || launching || typeof onDispatchRole !== 'function'}
+                on:click={() => handleDispatchRole(role.id)}
+              >
+                <Icon name="refresh" size={10} />
+                <span>{$t('swarmMaster.matrix.rerunRoleBtn')}</span>
+              </button>
+            {:else if phase.canStartNow}
+              <button
+                type="button"
+                class="mc-mini-btn success-solid"
+                disabled={dispatchingRole === role.id || launching || typeof onDispatchRole !== 'function'}
+                on:click={() => handleDispatchRole(role.id)}
+              >
+                {#if dispatchingRole === role.id}
+                  <span class="mc-spinner sm dark" aria-hidden="true"></span>
+                  <span>{$t('swarmMaster.matrix.dispatchingRoleBtn')}</span>
+                {:else}
+                  <Icon name="play" size={10} />
+                  <span>{$t('swarmMaster.matrix.startStageBtn')}</span>
+                {/if}
+              </button>
+            {:else if phase.isStagePaused}
+              <button
+                type="button"
+                class="mc-mini-btn warning"
+                disabled={dispatchingRole === role.id || launching || typeof onDispatchRole !== 'function'}
+                on:click={() => handleDispatchRole(role.id)}
+              >
+                {#if dispatchingRole === role.id}
+                  <span class="mc-spinner sm" aria-hidden="true"></span>
+                  <span>{$t('swarmMaster.matrix.dispatchingRoleBtn')}</span>
+                {:else}
+                  <Icon name="play" size={10} />
+                  <span>{$t('swarmMaster.matrix.resumeRoleBtn')}</span>
+                {/if}
+              </button>
+            {:else if phase.state === 'error'}
+              <button
+                type="button"
+                class="mc-mini-btn danger"
+                disabled={dispatchingRole === role.id || launching || typeof onDispatchRole !== 'function'}
+                on:click={() => handleDispatchRole(role.id)}
+              >
+                {#if dispatchingRole === role.id}
+                  <span class="mc-spinner sm" aria-hidden="true"></span>
+                  <span>{$t('swarmMaster.matrix.dispatchingRoleBtn')}</span>
+                {:else}
+                  <Icon name="refresh" size={10} />
+                  <span>{$t('swarmMaster.matrix.retryRoleBtn')}</span>
+                {/if}
               </button>
             {:else}
               <button
@@ -1780,6 +2097,69 @@
     flex-wrap: wrap;
   }
 
+  .mc-checkpoint-strip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .mc-checkpoint-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 20px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    background: var(--status-success-bg);
+    border: 1px solid var(--status-success-border);
+    color: var(--status-success);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+  }
+
+  .mc-fresh-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+
+  .mc-btn-ghost {
+    background: transparent;
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
+    padding: 0 8px;
+  }
+
+  .mc-btn-ghost:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+  }
+
+  .mc-btn-danger-outline {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+    padding: 0 8px;
+  }
+
+  .mc-btn-danger-outline:hover:not(:disabled) {
+    border-color: var(--status-danger);
+  }
+
+  .mc-btn-icon-cancel {
+    width: 24px;
+    padding: 0;
+    background: transparent;
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
+  }
+
+  .mc-btn-icon-cancel:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
   .mc-btn {
     display: inline-flex;
     align-items: center;
@@ -1931,6 +2311,266 @@
     background: var(--bg-subtle);
   }
 
+  /* ==================== 4-Stage Progression & Handoff Rail ==================== */
+  .mc-phase-rail-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 7px 9px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    min-width: 0;
+  }
+
+  .mc-console.compact .mc-phase-rail-wrap {
+    padding: 6px 7px;
+    gap: 5px;
+  }
+
+  .mc-phase-rail-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .mc-phase-rail-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+    letter-spacing: 0.01em;
+  }
+
+  .mc-phase-legend {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .mc-legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .mc-legend-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-full);
+    flex-shrink: 0;
+  }
+
+  .mc-legend-dot.tone-warning {
+    background: var(--status-warning);
+  }
+
+  .mc-legend-dot.tone-success {
+    background: var(--status-success);
+  }
+
+  .mc-legend-dot.tone-accent {
+    background: var(--accent);
+  }
+
+  .mc-phase-rail-track {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .mc-rail-stage {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 5px 7px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    cursor: pointer;
+    text-align: left;
+    transition:
+      border-color var(--transition-fast),
+      background var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .mc-console.compact .mc-rail-stage {
+    padding: 4px 5px;
+  }
+
+  .mc-rail-stage:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .mc-rail-stage.tone-accent {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .mc-rail-stage.tone-warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .mc-rail-stage.tone-success {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .mc-rail-stage.tone-info {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .mc-rail-stage.tone-danger {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+  }
+
+  .mc-rail-stage.is-stage-paused {
+    border-style: dashed;
+  }
+
+  .mc-rail-stage.is-ready-advance {
+    border-color: var(--status-success);
+  }
+
+  .mc-rail-stage-top {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .mc-rail-num {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 700;
+    opacity: 0.85;
+    flex-shrink: 0;
+  }
+
+  .mc-rail-name {
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .mc-rail-state {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 9.5px;
+    font-weight: 600;
+    width: 100%;
+    min-width: 0;
+    color: inherit;
+  }
+
+  .mc-rail-stage.tone-neutral .mc-rail-state {
+    color: var(--text-muted);
+  }
+
+  .mc-rail-idle-dot {
+    width: 4px;
+    height: 4px;
+    border-radius: var(--radius-full);
+    background: var(--text-faint);
+    flex-shrink: 0;
+  }
+
+  .mc-rail-connector {
+    display: inline-flex;
+    align-items: center;
+    width: 24px;
+    flex-shrink: 0;
+    color: var(--text-faint);
+  }
+
+  .mc-console.compact .mc-rail-connector {
+    width: 18px;
+  }
+
+  .mc-rail-line {
+    flex: 1 1 auto;
+    height: 0;
+    border-top: 1.5px solid var(--border-default);
+  }
+
+  .mc-rail-conn-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    border-radius: var(--radius-full);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    flex-shrink: 0;
+  }
+
+  .mc-rail-connector.conn-unlocked {
+    color: var(--status-success);
+  }
+
+  .mc-rail-connector.conn-unlocked .mc-rail-line {
+    border-top-color: var(--status-success);
+  }
+
+  .mc-rail-connector.conn-unlocked .mc-rail-conn-badge {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+  }
+
+  .mc-rail-connector.conn-paused {
+    color: var(--status-warning);
+  }
+
+  .mc-rail-connector.conn-paused .mc-rail-line {
+    border-top-style: dashed;
+    border-top-color: var(--status-warning);
+  }
+
+  .mc-rail-connector.conn-paused .mc-rail-conn-badge {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+  }
+
+  .mc-rail-connector.conn-running {
+    color: var(--accent);
+  }
+
+  .mc-rail-connector.conn-running .mc-rail-line {
+    border-top-color: var(--accent);
+  }
+
+  .mc-rail-connector.conn-running .mc-rail-conn-badge {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
   /* ==================== Section B: Sub-Module Matrix ==================== */
   .mc-matrix-meta {
     display: inline-flex;
@@ -1983,7 +2623,8 @@
     min-width: 0;
     transition:
       border-color var(--transition-fast),
-      background var(--transition-fast);
+      background var(--transition-fast),
+      box-shadow var(--transition-fast);
   }
 
   .mc-role-card.selected {
@@ -2009,10 +2650,32 @@
   .mc-role-card.is-running {
     background: var(--bg-active);
     border-color: var(--accent-border);
+    border-left-color: var(--accent);
   }
 
-  .mc-role-card.is-blocked {
+  .mc-role-card.is-stage-paused {
     border-color: var(--status-warning-border);
+    border-left: 3px solid var(--status-warning);
+    background: color-mix(in srgb, var(--status-warning) 5%, var(--bg-elevated));
+  }
+
+  .mc-role-card.is-ready-advance {
+    border-color: var(--status-success-border);
+    border-left: 3px solid var(--status-success);
+    background: color-mix(in srgb, var(--status-success) 5%, var(--bg-elevated));
+  }
+
+  .mc-role-card.is-passed {
+    border-left-color: var(--status-success);
+  }
+
+  .mc-role-card.is-error {
+    border-color: var(--status-danger-border);
+    border-left: 3px solid var(--status-danger);
+  }
+
+  .mc-role-card.is-rail-focused {
+    box-shadow: var(--focus-ring);
   }
 
   .mc-role-top {
@@ -2141,36 +2804,40 @@
     color: var(--text-muted);
   }
 
-  .mc-lane-badge.status-running {
+  .mc-lane-badge.tone-accent {
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--accent);
   }
 
-  .mc-lane-badge.status-waiting,
-  .mc-lane-badge.status-pending {
+  .mc-lane-badge.tone-info {
     background: var(--status-info-bg);
     border-color: var(--status-info-border);
     color: var(--status-info);
   }
 
-  .mc-lane-badge.status-blocked {
+  .mc-lane-badge.tone-warning {
     background: var(--status-warning-bg);
     border-color: var(--status-warning-border);
     color: var(--status-warning);
   }
 
-  .mc-lane-badge.status-completed {
+  .mc-lane-badge.tone-success {
     background: var(--status-success-bg);
     border-color: var(--status-success-border);
     color: var(--status-success);
   }
 
-  .mc-lane-badge.status-error,
-  .mc-lane-badge.status-stopped {
+  .mc-lane-badge.tone-danger {
     background: var(--status-danger-bg);
     border-color: var(--status-danger-border);
     color: var(--status-danger);
+  }
+
+  .mc-lane-badge.tone-neutral {
+    background: var(--bg-input);
+    border-color: var(--border-subtle);
+    color: var(--text-muted);
   }
 
   .mc-live-dot {
@@ -2284,6 +2951,53 @@
     color: var(--status-info);
   }
 
+  .mc-handoff-banner {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    min-width: 0;
+  }
+
+  .mc-handoff-banner.tone-success {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+    font-weight: 600;
+  }
+
+  .mc-handoff-banner.tone-warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+    font-weight: 600;
+  }
+
+  .mc-handoff-banner.tone-accent {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .mc-handoff-banner.tone-info {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .mc-handoff-banner.tone-danger {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+    font-weight: 600;
+  }
+
   .mc-quick-steer {
     display: flex;
     align-items: center;
@@ -2352,6 +3066,28 @@
   .mc-mini-btn.accent.active {
     background: var(--bg-active);
     border-color: var(--accent);
+  }
+
+  .mc-mini-btn.success-solid {
+    background: var(--status-success);
+    border-color: var(--status-success);
+    color: var(--text-inverse);
+    font-weight: 600;
+  }
+
+  .mc-mini-btn.success-solid:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+
+  .mc-mini-btn.warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+    font-weight: 600;
+  }
+
+  .mc-mini-btn.warning:hover:not(:disabled) {
+    border-color: var(--status-warning);
   }
 
   .mc-mini-btn.danger {

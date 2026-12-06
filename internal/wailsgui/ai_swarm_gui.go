@@ -96,7 +96,7 @@ func (a *App) hydrateSwarmRequest(req ai.SwarmRunRequest, existing *ai.SwarmSess
 	req.TargetSO = strings.TrimSpace(req.TargetSO)
 	req.DeviceSerial = strings.TrimSpace(req.DeviceSerial)
 
-	if existing != nil && (req.Resume || strings.TrimSpace(req.FollowUp) != "") {
+	if existing != nil && (req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0) {
 		if strings.TrimSpace(req.CaseName) == "" {
 			req.CaseName = strings.TrimSpace(existing.CaseName)
 		}
@@ -187,7 +187,7 @@ func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
 		return nil, err
 	}
 	var existing *ai.SwarmSession
-	if req.Resume || strings.TrimSpace(req.FollowUp) != "" {
+	if req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0 {
 		if prev, pErr := mgr.GetSwarmSession(a.resolveAgentCaseID(req.CaseID)); pErr == nil && prev != nil {
 			existing = prev
 		}
@@ -240,6 +240,147 @@ func (a *App) CancelAISwarm(caseID string) (bool, error) {
 		return false, err
 	}
 	return mgr.CancelSwarm(a.resolveAgentCaseID(caseID)), nil
+}
+
+// CancelAISwarmRole cancels a single specialist role lane inside an active concurrent
+// RE swarm run for caseID without interrupting sibling lanes or overall synthesis.
+func (a *App) CancelAISwarmRole(caseID, role string) (bool, error) {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return false, err
+	}
+	return mgr.CancelRole(a.resolveAgentCaseID(caseID), role), nil
+}
+
+// PlanAISwarmTasks decomposes a high-level operator mission into per-module specialist
+// tasks, auto-hydrating Case metadata, connected device serial, and any persisted
+// Breakthrough Dossier evidence so the task split is grounded in real captured packets.
+func (a *App) PlanAISwarmTasks(req ai.SwarmTaskPlanRequest) (*ai.SwarmTaskPlanResult, error) {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return nil, err
+	}
+	req = a.hydrateSwarmTaskPlanRequest(req)
+	return mgr.PlanSwarmTasks(a.appBaseContext(), req)
+}
+
+func (a *App) hydrateSwarmTaskPlanRequest(req ai.SwarmTaskPlanRequest) ai.SwarmTaskPlanRequest {
+	req.CaseID = a.resolveAgentCaseID(req.CaseID)
+	if strings.TrimSpace(req.Locale) == "" {
+		req.Locale = a.GetSetting("locale")
+	}
+	req.Goal = strings.TrimSpace(req.Goal)
+	req.TargetPlatform = strings.TrimSpace(req.TargetPlatform)
+	req.TargetAPK = strings.TrimSpace(req.TargetAPK)
+	req.PackageName = strings.TrimSpace(req.PackageName)
+	req.DeviceSerial = strings.TrimSpace(req.DeviceSerial)
+
+	c := a.lookupCaseForHarness(req.CaseID)
+	if c != nil {
+		if req.TargetAPK == "" {
+			req.TargetAPK = strings.TrimSpace(c.TargetAPK)
+		}
+		if req.PackageName == "" {
+			req.PackageName = strings.TrimSpace(c.PackageName)
+		}
+	}
+
+	if req.DeviceSerial == "" {
+		a.deviceMu.Lock()
+		if len(a.connectedDevices) == 1 {
+			for serial := range a.connectedDevices {
+				req.DeviceSerial = strings.TrimSpace(serial)
+			}
+		}
+		a.deviceMu.Unlock()
+	}
+
+	var dossier *BreakthroughDossier
+	if d, err := a.GetActiveBreakthroughDossier(req.CaseID); err == nil && d != nil {
+		dossier = d
+		if req.TargetPlatform == "" && strings.TrimSpace(d.TargetPlatform) != "" {
+			req.TargetPlatform = strings.TrimSpace(d.TargetPlatform)
+		}
+		if req.Goal == "" {
+			if g := strings.TrimSpace(d.Goal); g != "" {
+				req.Goal = g
+			} else if sp := strings.TrimSpace(d.SwarmGoalPrompt); sp != "" {
+				req.Goal = sp
+			}
+		}
+	}
+
+	var ctxParts []string
+	if existingCtx := strings.TrimSpace(req.CaseContextSummary); existingCtx != "" {
+		ctxParts = append(ctxParts, existingCtx)
+	} else if c != nil {
+		if caseSummary := strings.TrimSpace(buildHarnessCaseContextSummary(c, nil, nil)); caseSummary != "" {
+			ctxParts = append(ctxParts, caseSummary)
+		}
+	}
+	if dossier != nil {
+		if dossierSummary := formatBreakthroughDossierForSwarmPlanner(dossier); dossierSummary != "" {
+			ctxParts = append(ctxParts, dossierSummary)
+		}
+	}
+	if len(ctxParts) > 0 {
+		req.CaseContextSummary = strings.Join(ctxParts, "\n\n")
+	}
+	return req
+}
+
+func formatBreakthroughDossierForSwarmPlanner(d *BreakthroughDossier) string {
+	if d == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Active Breakthrough Dossier Evidence\n")
+	if strings.TrimSpace(d.Method) != "" || strings.TrimSpace(d.URL) != "" {
+		fmt.Fprintf(&b, "- Target Endpoint: %s %s (HTTP %d)\n", strings.TrimSpace(d.Method), strings.TrimSpace(d.URL), d.Status)
+	}
+	if strings.TrimSpace(d.TargetPlatform) != "" {
+		fmt.Fprintf(&b, "- Target Platform: %s\n", strings.TrimSpace(d.TargetPlatform))
+	}
+	if strings.TrimSpace(d.BusinessSummary) != "" {
+		fmt.Fprintf(&b, "- Business Summary: %s\n", strings.TrimSpace(d.BusinessSummary))
+	}
+	if len(d.Params) > 0 {
+		b.WriteString("- Key Request Parameters:\n")
+		limit := len(d.Params)
+		if limit > 12 {
+			limit = 12
+		}
+		for _, p := range d.Params[:limit] {
+			line := fmt.Sprintf("  - [%s | %s] %s", strings.TrimSpace(p.Location), strings.TrimSpace(p.Category), strings.TrimSpace(p.Name))
+			if algo := strings.TrimSpace(p.SuspectedAlgo); algo != "" {
+				line += fmt.Sprintf(" (suspected: %s)", algo)
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+	if len(d.PrerequisiteHints) > 0 {
+		b.WriteString("- Prerequisite Chain Hints:\n")
+		limit := len(d.PrerequisiteHints)
+		if limit > 6 {
+			limit = 6
+		}
+		for _, h := range d.PrerequisiteHints[:limit] {
+			fmt.Fprintf(&b, "  - %s field %s -> %s\n", strings.TrimSpace(h.Endpoint), strings.TrimSpace(h.Field), strings.TrimSpace(h.FeedsInto))
+		}
+	}
+	if len(d.StaticBlueprint.SearchKeywords) > 0 {
+		fmt.Fprintf(&b, "- Static Search Keywords: %s\n", strings.Join(d.StaticBlueprint.SearchKeywords, ", "))
+	}
+	if len(d.StaticBlueprint.NativeHints) > 0 {
+		fmt.Fprintf(&b, "- Native Binary Hints: %s\n", strings.Join(d.StaticBlueprint.NativeHints, ", "))
+	}
+	if len(d.DynamicBlueprint.HookTargets) > 0 {
+		fmt.Fprintf(&b, "- Dynamic Hook Targets: %s\n", strings.Join(d.DynamicBlueprint.HookTargets, ", "))
+	}
+	if strings.TrimSpace(d.ResponseAnalysis.SuccessOracle) != "" {
+		fmt.Fprintf(&b, "- Success Oracle: %s\n", strings.TrimSpace(d.ResponseAnalysis.SuccessOracle))
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // SteerAISwarm injects a live mid-flight operator guidance note into the active

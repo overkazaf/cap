@@ -1693,3 +1693,321 @@ func TestAISwarmArchiveOfflineDeterministicRPC(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestAISwarmPlanTasksAndCancelRoleRPCs(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer func() {
+		if app.aiMgr != nil {
+			app.aiMgr.CancelAllSwarms()
+			app.aiMgr.CancelAllAgents()
+			app.aiMgr.CancelAllHarnesses()
+		}
+	}()
+
+	// 1. Create an RE Case with APK/package metadata, attach 1 connected device, and persist an active Breakthrough Dossier.
+	createdCase, err := app.UpsertRECase(notes.UpsertCaseRequest{
+		Name:        "Master Orchestrator Case",
+		PackageName: "com.example.masterapp",
+		TargetAPK:   "/tmp/masterapp.apk",
+		TargetSO:    "libmaster.so",
+	})
+	if err != nil {
+		t.Fatalf("UpsertRECase: %v", err)
+	}
+	app.deviceMu.Lock()
+	app.connectedDevices["emu-master-5554"] = &connectedDeviceSession{}
+	app.deviceMu.Unlock()
+
+	if _, err := app.persistBreakthroughDossier(createdCase.ID, &BreakthroughDossier{
+		ID:              "dos-master-1",
+		CaseID:          createdCase.ID,
+		FlowID:          "flow-order-sign",
+		Goal:            "Recover X-Master-Sign on /api/v3/checkout",
+		TargetPlatform:  "android",
+		Method:          "POST",
+		Host:            "api.masterapp.test",
+		Path:            "/api/v3/checkout",
+		URL:             "https://api.masterapp.test/api/v3/checkout",
+		Status:          200,
+		BusinessSummary: "Checkout submission protected by X-Master-Sign header",
+		Params: []BreakthroughParam{
+			{Name: "X-Master-Sign", Location: "header", Category: "signature", SuspectedAlgo: "HMAC-SHA256"},
+		},
+		StaticBlueprint: BreakthroughStaticBlueprint{
+			SearchKeywords: []string{"/api/v3/checkout", "X-Master-Sign"},
+			NativeHints:    []string{"libmaster.so"},
+		},
+		DynamicBlueprint: BreakthroughDynamicBlueprint{
+			HookTargets: []string{"com.example.masterapp.NetSigner.sign"},
+		},
+		ResponseAnalysis: BreakthroughResponseAnalysis{
+			SuccessOracle: "HTTP 200 with code == 0",
+		},
+	}); err != nil {
+		t.Fatalf("persistBreakthroughDossier: %v", err)
+	}
+
+	// 2. Verify offline deterministic PlanAISwarmTasks BEFORE any AI profile is configured.
+	offlinePlan, err := app.PlanAISwarmTasks(ai.SwarmTaskPlanRequest{
+		CaseID: createdCase.ID,
+		Locale: "zh-CN",
+	})
+	if err != nil {
+		t.Fatalf("offline PlanAISwarmTasks: %v", err)
+	}
+	if !offlinePlan.Fallback || len(offlinePlan.RoleTasks) != 4 {
+		t.Fatalf("expected offline fallback with 4 role tasks, got %+v", offlinePlan)
+	}
+	if !strings.Contains(offlinePlan.Goal, "X-Master-Sign") {
+		t.Fatalf("expected goal auto-hydrated from persisted Breakthrough Dossier, got %q", offlinePlan.Goal)
+	}
+	if !strings.Contains(offlinePlan.RoleTasks[ai.SwarmRoleDynamic], "emu-master-5554") {
+		t.Fatalf("expected connected device serial hydrated into dynamic task, got %q", offlinePlan.RoleTasks[ai.SwarmRoleDynamic])
+	}
+
+	// 3. Configure live mock LLM server to verify PlanAISwarmTasks hydration + StartAISwarm + CancelAISwarmRole.
+	var plannerPromptMu sync.Mutex
+	var plannerUserPrompt string
+	dynInFlight := make(chan struct{})
+	staticRelease := make(chan struct{})
+	var dynOnce sync.Once
+	var staticCalls, dynCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var sysPrompt, userPrompt string
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				sysPrompt += m.Content + "\n"
+			} else if m.Role == "user" {
+				userPrompt += m.Content + "\n"
+			}
+		}
+
+		var content string
+		switch {
+		case strings.Contains(sysPrompt, "Swarm Master Commander"):
+			plannerPromptMu.Lock()
+			plannerUserPrompt = userPrompt
+			plannerPromptMu.Unlock()
+			raw, _ := json.Marshal(map[string]any{
+				"summary":          "Split checkout X-Master-Sign across static JNI and dynamic OkHttp hooks.",
+				"recommended_mode": "concurrent",
+				"role_tasks": map[string]string{
+					ai.SwarmRoleStatic:  "Locate NetSigner.sign and libmaster.so JNI offsets for X-Master-Sign",
+					ai.SwarmRoleDynamic: "Hook com.example.masterapp.NetSigner.sign on emu-master-5554",
+					ai.SwarmRoleAlgo:    "Reconstruct X-Master-Sign HMAC-SHA256 signer and verify parity",
+					ai.SwarmRoleDeploy:  "Promote verified checkout signer to /gw/master-checkout",
+				},
+				"role_rationales": map[string]string{
+					ai.SwarmRoleStatic:  "Maps static JNI entry",
+					ai.SwarmRoleDynamic: "Captures live checkout payload",
+					ai.SwarmRoleAlgo:    "Proves exact parity",
+					ai.SwarmRoleDeploy:  "Publishes gateway route",
+				},
+			})
+			content = string(raw)
+
+		case strings.Contains(sysPrompt, "Swarm Lead Synthesizer"):
+			raw, _ := json.Marshal(map[string]any{
+				"executive_summary": "Static lane finished; dynamic lane handled independently.",
+				"overall_verdict":   "conditional",
+			})
+			content = string(raw)
+
+		case strings.Contains(sysPrompt, ai.SwarmRoleDynamic):
+			if dynCalls.Add(1) == 1 {
+				dynOnce.Do(func() { close(dynInFlight) })
+				<-r.Context().Done()
+				return
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"thought":      "Re-run dynamic lane cleanly",
+				"plan":         "Finish dynamic",
+				"action":       "finish",
+				"summary":      "Dynamic lane completed on targeted single-role dispatch.",
+				"key_findings": []string{"Captured live X-Master-Sign sample"},
+				"verdict":      "confirmed",
+				"confidence":   0.92,
+				"blackboard":   []map[string]any{{"kind": "hook", "title": "NetSigner.sign", "value": "captured"}},
+			})
+			content = string(raw)
+
+		case strings.Contains(sysPrompt, ai.SwarmRoleStatic):
+			staticCalls.Add(1)
+			select {
+			case <-staticRelease:
+			case <-r.Context().Done():
+				return
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"thought":      "Finish static lane",
+				"plan":         "Finish",
+				"action":       "finish",
+				"summary":      "Static lane located libmaster.so!0x5510.",
+				"key_findings": []string{"libmaster.so!0x5510"},
+				"verdict":      "confirmed",
+				"confidence":   0.94,
+				"blackboard":   []map[string]any{{"kind": "symbol", "title": "NetSigner", "value": "libmaster.so!0x5510"}},
+			})
+			content = string(raw)
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "chatcmpl-wails-master",
+			"model":   body.Model,
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": content}}},
+			"usage":   map[string]any{"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50},
+		})
+	}))
+	defer srv.Close()
+
+	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
+		ID:       "p-wails-master",
+		Name:     "Wails Master LLM",
+		Provider: ai.ProviderOpenAICompat,
+		BaseURL:  srv.URL + "/v1",
+		APIKey:   "sk-wails-master-123456",
+		Model:    "gpt-4.1",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertAIProfile: %v", err)
+	}
+	if err := app.SetActiveAIProfile("p-wails-master"); err != nil {
+		t.Fatalf("SetActiveAIProfile: %v", err)
+	}
+
+	// 4. Live PlanAISwarmTasks RPC: verify Breakthrough Dossier + Case metadata hydration!
+	livePlan, err := app.PlanAISwarmTasks(ai.SwarmTaskPlanRequest{
+		CaseID: createdCase.ID,
+		Goal:   "Recover X-Master-Sign for POST /api/v3/checkout",
+		Locale: "en",
+	})
+	if err != nil {
+		t.Fatalf("live PlanAISwarmTasks: %v", err)
+	}
+	if livePlan.Fallback || livePlan.Model != "gpt-4.1" {
+		t.Fatalf("expected live LLM plan, got %+v", livePlan)
+	}
+	plannerPromptMu.Lock()
+	gotPlannerPrompt := plannerUserPrompt
+	plannerPromptMu.Unlock()
+	for _, want := range []string{
+		"com.example.masterapp",
+		"/tmp/masterapp.apk",
+		"emu-master-5554",
+		"Active Breakthrough Dossier Evidence",
+		"https://api.masterapp.test/api/v3/checkout",
+		"X-Master-Sign",
+		"com.example.masterapp.NetSigner.sign",
+	} {
+		if !strings.Contains(gotPlannerPrompt, want) {
+			t.Errorf("PlanAISwarmTasks prompt missing hydrated context %q:\n%s", want, gotPlannerPrompt)
+		}
+	}
+
+	// 5. Launch StartAISwarm with RoleTasks and cancel ONLY dynamic-debugger via CancelAISwarmRole RPC.
+	reporterOff := false
+	type swarmOut struct {
+		sess *ai.SwarmSession
+		err  error
+	}
+	doneCh := make(chan swarmOut, 1)
+	go func() {
+		s, runErr := app.StartAISwarm(ai.SwarmRunRequest{
+			CaseID:           createdCase.ID,
+			Goal:             livePlan.Goal,
+			ExecutionMode:    ai.SwarmExecConcurrent,
+			Roles:            []string{ai.SwarmRoleStatic, ai.SwarmRoleDynamic},
+			RoleTasks:        livePlan.RoleTasks,
+			MaxConcurrency:   2,
+			MaxStepsPerAgent: 2,
+			ReporterEnabled:  &reporterOff,
+		})
+		doneCh <- swarmOut{sess: s, err: runErr}
+	}()
+
+	select {
+	case <-dynInFlight:
+	case <-time.After(3 * time.Second):
+		close(staticRelease)
+		t.Fatal("timed out waiting for dynamic-debugger lane to start")
+	}
+
+	stopped, err := app.CancelAISwarmRole(createdCase.ID, ai.SwarmRoleDynamic)
+	if err != nil || !stopped {
+		close(staticRelease)
+		t.Fatalf("CancelAISwarmRole = (%v, %v), want (true, nil)", stopped, err)
+	}
+	close(staticRelease)
+
+	var out swarmOut
+	select {
+	case out = <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for StartAISwarm to finish after CancelAISwarmRole")
+	}
+	if out.err != nil || out.sess == nil || out.sess.Status != ai.SwarmStatusCompleted {
+		t.Fatalf("expected completed swarm after isolated role cancel, got err=%v sess=%+v", out.err, out.sess)
+	}
+	lanesByRole := make(map[string]ai.SwarmAgentLane)
+	for _, ln := range out.sess.Lanes {
+		lanesByRole[ln.Role] = ln
+	}
+	if lanesByRole[ai.SwarmRoleStatic].Status != ai.SwarmLaneStatusCompleted {
+		t.Fatalf("static-analyst status = %q, want completed", lanesByRole[ai.SwarmRoleStatic].Status)
+	}
+	if lanesByRole[ai.SwarmRoleDynamic].Status != ai.SwarmLaneStatusCancelled {
+		t.Fatalf("dynamic-debugger status = %q, want cancelled", lanesByRole[ai.SwarmRoleDynamic].Status)
+	}
+	if lanesByRole[ai.SwarmRoleStatic].AssignedTask != livePlan.RoleTasks[ai.SwarmRoleStatic] {
+		t.Fatalf("static AssignedTask mismatch: got %q", lanesByRole[ai.SwarmRoleStatic].AssignedTask)
+	}
+
+	// CancelAISwarmRole when idle returns (false, nil).
+	idleStopped, err := app.CancelAISwarmRole(createdCase.ID, ai.SwarmRoleDynamic)
+	if err != nil || idleStopped {
+		t.Fatalf("idle CancelAISwarmRole = (%v, %v), want (false, nil)", idleStopped, err)
+	}
+
+	// 6. Single-role StartAISwarm dispatch with TargetRoles=[dynamic-debugger] & RoleTasks preserves static lane!
+	staticBeforeRun2 := staticCalls.Load()
+	dynBeforeRun2 := dynCalls.Load()
+	sess2, err := app.StartAISwarm(ai.SwarmRunRequest{
+		CaseID:           createdCase.ID,
+		TargetRoles:      []string{ai.SwarmRoleDynamic},
+		RoleTasks:        map[string]string{ai.SwarmRoleDynamic: "Re-hook NetSigner.sign after Frida server restart"},
+		MaxStepsPerAgent: 2,
+		ReporterEnabled:  &reporterOff,
+	})
+	if err != nil {
+		t.Fatalf("targeted StartAISwarm: %v", err)
+	}
+	if sess2.Status != ai.SwarmStatusCompleted {
+		t.Fatalf("targeted StartAISwarm status = %q, want completed", sess2.Status)
+	}
+	if staticCalls.Load() != staticBeforeRun2 {
+		t.Fatalf("static-analyst must NOT re-run on TargetRoles=[dynamic-debugger]: before=%d after=%d", staticBeforeRun2, staticCalls.Load())
+	}
+	if dynCalls.Load() <= dynBeforeRun2 {
+		t.Fatalf("expected dynamic-debugger to execute on targeted dispatch: before=%d after=%d", dynBeforeRun2, dynCalls.Load())
+	}
+	lanes2 := make(map[string]ai.SwarmAgentLane)
+	for _, ln := range sess2.Lanes {
+		lanes2[ln.Role] = ln
+	}
+	if lanes2[ai.SwarmRoleStatic].Status != ai.SwarmLaneStatusCompleted || lanes2[ai.SwarmRoleStatic].Conclusion != "Static lane located libmaster.so!0x5510." {
+		t.Fatalf("expected static-analyst lane preserved untouched, got %+v", lanes2[ai.SwarmRoleStatic])
+	}
+	if lanes2[ai.SwarmRoleDynamic].Status != ai.SwarmLaneStatusCompleted || lanes2[ai.SwarmRoleDynamic].AssignedTask != "Re-hook NetSigner.sign after Frida server restart" {
+		t.Fatalf("expected dynamic-debugger completed with updated AssignedTask, got %+v", lanes2[ai.SwarmRoleDynamic])
+	}
+}

@@ -616,6 +616,7 @@ func (r *SwarmRunner) runRoundDAG(
 	execMode string,
 	roundIndices []int,
 	activeRoleSet map[string]bool,
+	gateRoleSet map[string]bool,
 	maxConcurrency int,
 	sem chan struct{},
 	roundDirectives map[string]string,
@@ -632,6 +633,9 @@ func (r *SwarmRunner) runRoundDAG(
 ) {
 	if len(roundIndices) == 0 {
 		return
+	}
+	if gateRoleSet == nil {
+		gateRoleSet = activeRoleSet
 	}
 
 	maxInFlight := maxConcurrency
@@ -663,6 +667,10 @@ func (r *SwarmRunner) runRoundDAG(
 		ln := &active.session.Lanes[i]
 		ln.DependsOn = DependenciesForRole(ln.Role, activeRoleSet)
 		if remaining[i] {
+			if active.isRoleCancelledLocked(ln.Role) {
+				delete(remaining, i)
+				continue
+			}
 			ln.Status = SwarmLaneStatusPending
 			ln.Error = ""
 			ln.GateStatus = ""
@@ -677,8 +685,8 @@ func (r *SwarmRunner) runRoundDAG(
 				continue
 			}
 			ln := &active.session.Lanes[idx]
-			res := EvaluateLaneGate(ln.Role, active.session, activeRoleSet, locale)
-			ln.DependsOn = res.DependsOn
+			res := EvaluateLaneGate(ln.Role, active.session, gateRoleSet, locale)
+			ln.DependsOn = DependenciesForRole(ln.Role, activeRoleSet)
 			ln.GateStatus = res.GateStatus
 			ln.GateReason = res.GateReason
 			switch res.GateStatus {
@@ -764,8 +772,13 @@ func (r *SwarmRunner) runRoundDAG(
 					continue
 				}
 				ln := &active.session.Lanes[idx]
-				res := EvaluateLaneGate(ln.Role, active.session, activeRoleSet, locale)
-				ln.DependsOn = res.DependsOn
+				if active.isRoleCancelledLocked(ln.Role) {
+					delete(remaining, idx)
+					blockedChanged = true
+					continue
+				}
+				res := EvaluateLaneGate(ln.Role, active.session, gateRoleSet, locale)
+				ln.DependsOn = DependenciesForRole(ln.Role, activeRoleSet)
 				ln.GateStatus = res.GateStatus
 				ln.GateReason = res.GateReason
 				switch res.GateStatus {
@@ -844,27 +857,33 @@ func (r *SwarmRunner) runRoundDAG(
 		}
 
 		for _, laneIdx := range newlyReady {
+			r.mu.Lock()
+			roleName := active.session.Lanes[laneIdx].Role
+			if active.isRoleCancelledLocked(roleName) {
+				r.mu.Unlock()
+				continue
+			}
+			r.mu.Unlock()
 			inFlight++
-			go func(idx int) {
+			go func(idx int, role string) {
 				defer func() { doneCh <- idx }()
+				laneCtx, cleanupLane := r.startLaneContext(runCtx, active, role)
+				defer cleanupLane()
 				select {
 				case sem <- struct{}{}:
 					defer func() { <-sem }()
-				case <-runCtx.Done():
-					r.markLaneCancelled(active, idx)
+				case <-laneCtx.Done():
+					r.handleQueuedLaneCancelled(runCtx, active, path, idx, round, role, emit)
 					return
 				}
-				r.mu.Lock()
-				roleName := active.session.Lanes[idx].Role
-				r.mu.Unlock()
-				spec := roleSpecMap[roleName]
-				prof := roleProfiles[roleName]
+				spec := roleSpecMap[role]
+				prof := roleProfiles[role]
 				directive := ""
 				if roundDirectives != nil {
-					directive = roundDirectives[roleName]
+					directive = roundDirectives[role]
 				}
-				r.executeLane(runCtx, active, path, idx, round, directive, spec, prof, req, followUp, updatedAPK, updatedDevice, activeSkills, locale, toolProvider, emit)
-			}(laneIdx)
+				r.executeLane(runCtx, laneCtx, active, path, idx, round, directive, spec, prof, req, followUp, updatedAPK, updatedDevice, activeSkills, locale, toolProvider, emit)
+			}(laneIdx, roleName)
 		}
 
 		if inFlight == 0 {

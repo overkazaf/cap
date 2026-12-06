@@ -210,12 +210,30 @@ func (m *Manager) CancelSwarm(caseID string) bool {
 	return m.swarm.CancelSwarm(caseID)
 }
 
+// CancelRole cancels a single specialist role lane within an active swarm run for caseID
+// without stopping sibling lanes or overall swarm synthesis.
+func (m *Manager) CancelRole(caseID, role string) bool {
+	if m == nil || m.swarm == nil {
+		return false
+	}
+	return m.swarm.CancelRole(caseID, role)
+}
+
 // CancelAllSwarms cancels all active multi-agent swarm runs.
 func (m *Manager) CancelAllSwarms() {
 	if m == nil || m.swarm == nil {
 		return
 	}
 	m.swarm.CancelAll()
+}
+
+// PlanSwarmTasks decomposes a high-level reverse engineering goal into concrete per-role
+// sub-module assignments using the active AI profile with a deterministic platform fallback.
+func (m *Manager) PlanSwarmTasks(ctx context.Context, req SwarmTaskPlanRequest) (*SwarmTaskPlanResult, error) {
+	if m == nil || m.swarm == nil {
+		return nil, errors.New("swarm runner is not initialized")
+	}
+	return m.swarm.PlanTasks(ctx, req)
 }
 
 // RunSwarm executes a 4-phase concurrent multi-agent RE swarm campaign.

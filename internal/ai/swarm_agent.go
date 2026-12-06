@@ -98,6 +98,9 @@ const (
 	maxSwarmWorkingMemoryPromptBytes = 10000
 	maxSwarmJSONRepairTurns          = 2
 	maxSwarmZeroProgressRounds       = 2
+	maxSwarmRoleTaskBytes            = 4000
+
+	swarmRoleStoppedReason = "Stopped individually by Master Console"
 )
 
 // SwarmRoleSpec describes one specialist agent role in the 4-phase RE swarm.
@@ -169,6 +172,7 @@ type SwarmAgentLane struct {
 	ProfileName      string         `json:"profile_name,omitempty"`
 	Provider         string         `json:"provider,omitempty"`
 	Model            string         `json:"model"`
+	AssignedTask     string         `json:"assigned_task,omitempty"`
 	Status           string         `json:"status"` // pending | waiting_deps | blocked_deps | running | completed | paused | error | cancelled
 	DependsOn        []string       `json:"depends_on,omitempty"`
 	GateStatus       string         `json:"gate_status,omitempty"` // ready | waiting | satisfied | blocked
@@ -280,6 +284,7 @@ type SwarmSession struct {
 	CaseID                string                 `json:"case_id"`
 	CaseName              string                 `json:"case_name,omitempty"`
 	Goal                  string                 `json:"goal"`
+	RoleTasks             map[string]string      `json:"role_tasks,omitempty"`
 	ExecutionMode         string                 `json:"execution_mode"`      // "adaptive" | "staged" | "concurrent"
 	MaxConcurrency        int                    `json:"max_concurrency"`     // 1..6 (default 4)
 	MaxStepsPerAgent      int                    `json:"max_steps_per_agent"` // 1..200 or -1 (unlimited)
@@ -324,6 +329,12 @@ func (s *SwarmSession) Clone() *SwarmSession {
 		return nil
 	}
 	cp := *s
+	if len(s.RoleTasks) > 0 {
+		cp.RoleTasks = make(map[string]string, len(s.RoleTasks))
+		for k, v := range s.RoleTasks {
+			cp.RoleTasks[k] = v
+		}
+	}
 	if s.SkillIDs != nil {
 		cp.SkillIDs = append([]string(nil), s.SkillIDs...)
 	}
@@ -361,6 +372,7 @@ type SwarmRunRequest struct {
 	MaxRounds           int               `json:"max_rounds,omitempty"` // 0 = auto, <0 = unlimited, >0 = cap
 	Roles               []string          `json:"roles,omitempty"`      // subset of 4 roles (defaults to all 4)
 	RoleModels          map[string]string `json:"role_models,omitempty"`
+	RoleTasks           map[string]string `json:"role_tasks,omitempty"`
 	SynthesisProfileID  string            `json:"synthesis_profile_id,omitempty"`
 	ReporterEnabled     *bool             `json:"reporter_enabled,omitempty"`
 	ReporterIntervalSec int               `json:"reporter_interval_sec,omitempty"`
@@ -444,6 +456,8 @@ func DefaultSwarmRoles() []SwarmRoleSpec {
 
 type activeSwarmRun struct {
 	cancel                 context.CancelFunc
+	roleCancels            map[string]context.CancelFunc // protected by SwarmRunner.mu
+	cancelledRoles         map[string]bool               // roles stopped individually via CancelRole; protected by SwarmRunner.mu
 	session                *SwarmSession
 	discard                bool
 	finished               bool
@@ -782,6 +796,102 @@ func (r *SwarmRunner) CancelSwarm(caseID string) bool {
 	return false
 }
 
+// CancelRole cancels a single specialist role lane inside an active swarm run
+// for caseID without canceling sibling lanes or the overall swarm session.
+// Returns true if the target role was actively running or queued and was stopped.
+func (r *SwarmRunner) CancelRole(caseID, role string) bool {
+	if r == nil {
+		return false
+	}
+	cleanID := strings.TrimSpace(caseID)
+	normRole := canonicalizeSwarmRole(role)
+	if cleanID == "" || normRole == "" {
+		return false
+	}
+
+	var (
+		roleCancel   context.CancelFunc
+		act          *activeSwarmRun
+		emitFn       func(SwarmEvent)
+		persistPath  string
+		stoppedQueue bool
+		sessionID    string
+		modelName    string
+		stepCount    int
+		round        int
+	)
+
+	r.mu.Lock()
+	cur, ok := r.active[cleanID]
+	if !ok || cur == nil || cur.discard || cur.finished {
+		r.mu.Unlock()
+		return false
+	}
+	act = cur
+	if act.roleCancels != nil {
+		if fn, exists := act.roleCancels[normRole]; exists && fn != nil {
+			roleCancel = fn
+			delete(act.roleCancels, normRole)
+			if act.cancelledRoles == nil {
+				act.cancelledRoles = make(map[string]bool)
+			}
+			act.cancelledRoles[normRole] = true
+		}
+	}
+	if roleCancel == nil && act.session != nil {
+		// Handle lanes waiting on upstream deps or pending dispatch before their goroutine starts.
+		for i := range act.session.Lanes {
+			ln := &act.session.Lanes[i]
+			if ln.Role != normRole {
+				continue
+			}
+			if ln.Status == SwarmLaneStatusPending || ln.Status == SwarmLaneStatusWaitingDeps {
+				ln.Status = SwarmLaneStatusCancelled
+				ln.Error = swarmRoleStoppedReason
+				ln.Conclusion = swarmRoleStoppedReason
+				ln.CompletedAt = time.Now().UTC().Format(time.RFC3339Nano)
+				if act.cancelledRoles == nil {
+					act.cancelledRoles = make(map[string]bool)
+				}
+				act.cancelledRoles[normRole] = true
+				stoppedQueue = true
+				emitFn = act.emitFn
+				persistPath = act.path
+				sessionID = act.session.ID
+				modelName = ln.Model
+				stepCount = len(ln.Steps)
+				round = act.session.CurrentRound
+			}
+			break
+		}
+	}
+	r.mu.Unlock()
+
+	if roleCancel != nil {
+		roleCancel()
+		return true
+	}
+	if stoppedQueue {
+		if persistPath != "" {
+			_ = r.persistSession(act, persistPath)
+		}
+		act.emit(emitFn, SwarmEvent{
+			SessionID: sessionID,
+			CaseID:    cleanID,
+			Phase:     SwarmEventAgentDone,
+			Role:      normRole,
+			Model:     modelName,
+			StepIndex: stepCount,
+			Round:     round,
+			Message:   fmt.Sprintf("Specialist %s stopped: %s", normRole, swarmRoleStoppedReason),
+			Session:   r.snapshotActive(act),
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+		})
+		return true
+	}
+	return false
+}
+
 // CancelAll cancels all currently active swarm runs across all cases.
 func (r *SwarmRunner) CancelAll() {
 	r.mu.Lock()
@@ -929,16 +1039,21 @@ func (r *SwarmRunner) RunSwarm(
 
 	goal := strings.TrimSpace(req.Goal)
 	followUp := strings.TrimSpace(req.FollowUp)
-	if !req.Resume && followUp == "" && goal == "" {
+	targetRoleList := normalizeSwarmTargetRoles(req.TargetRoles)
+	cfg := r.getConfigSafe()
+	reqRoleTasks, reqRoleTaskKeys := normalizeSwarmRoleTasksInput(req.RoleTasks, cfg.RedactSecrets)
+	if !req.Resume && followUp == "" && goal == "" && len(targetRoleList) == 0 && len(reqRoleTasks) == 0 {
 		return nil, errors.New("goal is required")
 	}
 
 	// Register active slot early so concurrent launches for the same case are rejected cleanly.
 	runCtx, cancel := context.WithCancel(ctx)
 	active := &activeSwarmRun{
-		cancel: cancel,
-		emitFn: emit,
-		path:   path,
+		cancel:         cancel,
+		roleCancels:    make(map[string]context.CancelFunc),
+		cancelledRoles: make(map[string]bool),
+		emitFn:         emit,
+		path:           path,
 	}
 	if err := r.registerActiveRun(caseID, active); err != nil {
 		cancel()
@@ -946,12 +1061,13 @@ func (r *SwarmRunner) RunSwarm(
 	}
 	defer r.unregisterActiveRun(caseID, active, cancel)
 
-	// Load existing session when resuming or sending a follow-up.
+	// Load existing session when resuming, sending a follow-up, or dispatching
+	// targeted sub-module(s) so other lanes' persisted state is preserved cleanly.
 	// Also preserve pre-pinned operator Blackboard entries from an idle shell session
 	// created prior to launching the first Swarm run.
 	var existing *SwarmSession
 	var preSeededBlackboard []SwarmBlackboardEntry
-	if req.Resume || followUp != "" {
+	if req.Resume || followUp != "" || len(targetRoleList) > 0 {
 		r.fileMu.Lock()
 		loaded, exists, loadErr := readSwarmSessionFile(path)
 		r.fileMu.Unlock()
@@ -1058,7 +1174,6 @@ func (r *SwarmRunner) RunSwarm(
 	runStart := time.Now()
 	priorElapsedMs := int64(0)
 
-	targetRoleList := normalizeSwarmTargetRoles(req.TargetRoles)
 	targetRoleSet := make(map[string]bool, len(targetRoleList))
 	for _, tr := range targetRoleList {
 		targetRoleSet[tr] = true
@@ -1236,6 +1351,9 @@ func (r *SwarmRunner) RunSwarm(
 			effectiveGoal = followUp
 		}
 		if effectiveGoal == "" {
+			effectiveGoal = firstSwarmRoleTask(reqRoleTasks)
+		}
+		if effectiveGoal == "" {
 			return nil, errors.New("goal is required")
 		}
 		lanes := make([]SwarmAgentLane, 0, len(roleSpecs))
@@ -1281,6 +1399,9 @@ func (r *SwarmRunner) RunSwarm(
 			UpdatedAt:           now,
 		}
 	}
+
+	// Merge normalized per-module RoleTasks into session.RoleTasks and each lane's AssignedTask.
+	applySwarmRoleTasks(session, reqRoleTasks, reqRoleTaskKeys)
 
 	// Enqueue any unapplied persisted steering notes so resumed lanes immediately receive them.
 	for _, note := range session.SteeringHistory {
@@ -1398,7 +1519,7 @@ func (r *SwarmRunner) RunSwarm(
 				}
 			} else {
 				if _, wake := roundDirectives[lane.Role]; wake {
-					if len(targetRoleSet) == 0 || targetRoleSet[lane.Role] {
+					if !active.isRoleCancelledLocked(lane.Role) && (len(targetRoleSet) == 0 || targetRoleSet[lane.Role]) {
 						runnable[i] = true
 						lane.Status = SwarmLaneStatusPending
 						lane.Error = ""
@@ -1409,11 +1530,13 @@ func (r *SwarmRunner) RunSwarm(
 		execMode := active.session.ExecutionMode
 		maxConc := active.session.MaxConcurrency
 		activeRoleSet := make(map[string]bool, len(active.session.Lanes))
+		roundRoleSet := make(map[string]bool, len(active.session.Lanes))
 		roundIndices := make([]int, 0, len(active.session.Lanes))
 		for i, ln := range active.session.Lanes {
 			activeRoleSet[ln.Role] = true
 			if runnable[i] {
 				roundIndices = append(roundIndices, i)
+				roundRoleSet[ln.Role] = true
 			}
 		}
 		r.mu.Unlock()
@@ -1458,33 +1581,45 @@ func (r *SwarmRunner) RunSwarm(
 					r.markPendingLanesCancelled(active)
 					break
 				}
+				r.mu.Lock()
+				roleName := active.session.Lanes[laneIdx].Role
+				if active.isRoleCancelledLocked(roleName) {
+					r.mu.Unlock()
+					continue
+				}
+				r.mu.Unlock()
 				wg.Add(1)
-				go func(idx int) {
+				go func(idx int, role string) {
 					defer wg.Done()
+					laneCtx, cleanupLane := r.startLaneContext(runCtx, active, role)
+					defer cleanupLane()
 					select {
 					case sem <- struct{}{}:
 						defer func() { <-sem }()
-					case <-runCtx.Done():
-						r.markLaneCancelled(active, idx)
+					case <-laneCtx.Done():
+						r.handleQueuedLaneCancelled(runCtx, active, path, idx, round, role, emit)
 						return
 					}
-					r.mu.Lock()
-					roleName := active.session.Lanes[idx].Role
-					r.mu.Unlock()
-					spec := roleSpecMap[roleName]
-					prof := roleProfiles[roleName]
+					spec := roleSpecMap[role]
+					prof := roleProfiles[role]
 					directive := ""
 					if roundDirectives != nil {
-						directive = roundDirectives[roleName]
+						directive = roundDirectives[role]
 					}
-					r.executeLane(runCtx, active, path, idx, round, directive, spec, prof, req, followUp, updatedAPK, updatedDevice, activeSkills, locale, toolProvider, emit)
-				}(laneIdx)
+					r.executeLane(runCtx, laneCtx, active, path, idx, round, directive, spec, prof, req, followUp, updatedAPK, updatedDevice, activeSkills, locale, toolProvider, emit)
+				}(laneIdx, roleName)
 			}
 			wg.Wait()
 		} else {
 			// Adaptive or Staged mode: event-driven dependency DAG & evidence precondition gate scheduler.
+			// When explicit TargetRoles are specified, evaluate dependency gates strictly within
+			// the targeted subset so single-module dispatch is never blocked by unselected lanes.
+			gateRoleSet := activeRoleSet
+			if len(targetRoleSet) > 0 {
+				gateRoleSet = roundRoleSet
+			}
 			r.runRoundDAG(
-				runCtx, active, path, round, execMode, roundIndices, activeRoleSet, maxConc, sem,
+				runCtx, active, path, round, execMode, roundIndices, activeRoleSet, gateRoleSet, maxConc, sem,
 				roundDirectives, roleSpecMap, roleProfiles, req, followUp, updatedAPK, updatedDevice,
 				activeSkills, locale, toolProvider, emit,
 			)
@@ -1514,13 +1649,19 @@ func (r *SwarmRunner) RunSwarm(
 			break
 		}
 
-		if len(targetRoleSet) > 0 && len(nextDirectives) > 0 {
+		if len(nextDirectives) > 0 {
+			r.mu.Lock()
 			filtered := make(map[string]string, len(nextDirectives))
 			for roleKey, dir := range nextDirectives {
-				if targetRoleSet[roleKey] {
-					filtered[roleKey] = dir
+				if active.isRoleCancelledLocked(roleKey) {
+					continue
 				}
+				if len(targetRoleSet) > 0 && !targetRoleSet[roleKey] {
+					continue
+				}
+				filtered[roleKey] = dir
 			}
+			r.mu.Unlock()
 			nextDirectives = filtered
 		}
 
@@ -1587,6 +1728,7 @@ func (r *SwarmRunner) RunSwarm(
 	usableCount := 0
 	pausedCount := 0
 	blockedCount := 0
+	cancelledCount := 0
 	hasAskUserQuestion := false
 	for _, pq := range active.session.PendingQuestions {
 		if pq.Kind == "ask_user" {
@@ -1606,6 +1748,8 @@ func (r *SwarmRunner) RunSwarm(
 			}
 		case SwarmLaneStatusBlockedDeps:
 			blockedCount++
+		case SwarmLaneStatusCancelled:
+			cancelledCount++
 		case SwarmLaneStatusError:
 			if firstLaneErr == "" && strings.TrimSpace(lane.Error) != "" {
 				firstLaneErr = fmt.Sprintf("%s: %s", lane.Role, lane.Error)
@@ -1615,6 +1759,25 @@ func (r *SwarmRunner) RunSwarm(
 	r.mu.Unlock()
 
 	if usableCount == 0 {
+		if cancelledCount > 0 && firstLaneErr == "" {
+			r.mu.Lock()
+			active.session.Status = SwarmStatusCancelled
+			active.session.ElapsedMs = priorElapsedMs + time.Since(runStart).Milliseconds()
+			recomputeSwarmTotalsLocked(active.session)
+			r.mu.Unlock()
+
+			_ = r.persistSession(active, path)
+			snap := r.snapshotActive(active)
+			active.emit(emit, SwarmEvent{
+				SessionID: snap.ID,
+				CaseID:    caseID,
+				Phase:     SwarmEventCancelled,
+				Message:   "All active specialist lanes were stopped.",
+				Session:   snap,
+				Timestamp: time.Now().UTC().Format(time.RFC3339),
+			})
+			return snap, nil
+		}
 		errMsg := "all specialist swarm lanes failed"
 		if firstLaneErr != "" {
 			errMsg = fmt.Sprintf("all specialist swarm lanes failed (%s)", firstLaneErr)
@@ -1724,7 +1887,8 @@ func (r *SwarmRunner) RunSwarm(
 
 // executeLane runs one specialist agent ReAct loop and updates active.session.Lanes[laneIdx].
 func (r *SwarmRunner) executeLane(
-	ctx context.Context,
+	parentCtx context.Context,
+	laneCtx context.Context,
 	active *activeSwarmRun,
 	path string,
 	laneIdx int,
@@ -1902,7 +2066,11 @@ func (r *SwarmRunner) executeLane(
 		_ = r.persistSession(active, path)
 		msg := fmt.Sprintf("Specialist %s finished (%s)", spec.Role, status)
 		if errMsg != "" {
-			msg = fmt.Sprintf("Specialist %s failed: %s", spec.Role, errMsg)
+			if status == SwarmLaneStatusCancelled {
+				msg = fmt.Sprintf("Specialist %s stopped: %s", spec.Role, errMsg)
+			} else {
+				msg = fmt.Sprintf("Specialist %s failed: %s", spec.Role, errMsg)
+			}
 		}
 		var stepCopy *AgentStep
 		if lastStep != nil {
@@ -1923,10 +2091,18 @@ func (r *SwarmRunner) executeLane(
 		})
 	}
 
+	finishLaneCancelled := func(lastStep *AgentStep) {
+		if parentCtx.Err() == nil {
+			finishLane(SwarmLaneStatusCancelled, swarmRoleStoppedReason, nil, "", 0, swarmRoleStoppedReason, lastStep)
+			return
+		}
+		finishLane(SwarmLaneStatusCancelled, "", nil, "", 0, "", lastStep)
+	}
+
 	stepBudget := maxSteps
 	for iter := 0; stepBudget < 0 || iter < stepBudget; iter++ {
-		if ctx.Err() != nil {
-			finishLane(SwarmLaneStatusCancelled, "", nil, "", 0, "", nil)
+		if laneCtx.Err() != nil {
+			finishLaneCancelled(nil)
 			return
 		}
 
@@ -1937,10 +2113,10 @@ func (r *SwarmRunner) executeLane(
 		}
 		if NeedsCompaction(steps, compactedUpTo, keepRecent, charThreshold) {
 			newMem, _, cPromptTok, cCompTok, didCompact := CompactStepsWithLLM(
-				ctx, r.client, profile, laneWM, steps, keepRecent, locale, cfg.RedactSecrets,
+				laneCtx, r.client, profile, laneWM, steps, keepRecent, locale, cfg.RedactSecrets,
 			)
-			if ctx.Err() != nil {
-				finishLane(SwarmLaneStatusCancelled, "", nil, "", 0, "", nil)
+			if laneCtx.Err() != nil {
+				finishLaneCancelled(nil)
 				return
 			}
 			if didCompact && newMem != nil {
@@ -2066,11 +2242,11 @@ func (r *SwarmRunner) executeLane(
 
 		turnProfile := effectiveSwarmTurnProfile(profile, 0)
 		llmStart := time.Now()
-		comp, err := r.client.CompleteResilient(ctx, turnProfile, systemPrompt, userPrompt, retryPolicy)
+		comp, err := r.client.CompleteResilient(laneCtx, turnProfile, systemPrompt, userPrompt, retryPolicy)
 		llmLatencyMs := time.Since(llmStart).Milliseconds()
 
-		if ctx.Err() != nil {
-			finishLane(SwarmLaneStatusCancelled, "", nil, "", 0, "", nil)
+		if laneCtx.Err() != nil {
+			finishLaneCancelled(nil)
 			return
 		}
 		if err != nil {
@@ -2098,7 +2274,7 @@ func (r *SwarmRunner) executeLane(
 		decision, parsedOK := parseSwarmAgentDecisionStrict(lastRawContent)
 		if !parsedOK {
 			for repairTurn := 1; repairTurn <= maxSwarmJSONRepairTurns; repairTurn++ {
-				if ctx.Err() != nil {
+				if laneCtx.Err() != nil {
 					break
 				}
 				active.emit(emit, SwarmEvent{
@@ -2117,10 +2293,10 @@ func (r *SwarmRunner) executeLane(
 				repairPrompt := userPrompt + "\n\n" + BuildJSONRepairPrompt(lastRawContent, locale) +
 					"\nKeep reasoning ultra-brief (<=3 sentences) so the JSON object is never truncated, and output ONLY the complete valid JSON object."
 				repairStart := time.Now()
-				repairComp, repairErr := r.client.CompleteResilient(ctx, repairProfile, systemPrompt, repairPrompt, retryPolicy)
+				repairComp, repairErr := r.client.CompleteResilient(laneCtx, repairProfile, systemPrompt, repairPrompt, retryPolicy)
 				llmLatencyMs += time.Since(repairStart).Milliseconds()
-				if ctx.Err() != nil {
-					finishLane(SwarmLaneStatusCancelled, "", nil, "", 0, "", nil)
+				if laneCtx.Err() != nil {
+					finishLaneCancelled(nil)
 					return
 				}
 				if repairErr != nil {
@@ -2315,17 +2491,17 @@ func (r *SwarmRunner) executeLane(
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		})
 
-		toolOut, toolErr := invokeAgentTool(ctx, execTool, AgentToolCall{
+		toolOut, toolErr := invokeAgentTool(laneCtx, execTool, AgentToolCall{
 			Tool: step.Tool,
 			Args: cloneAnyMap(step.ToolArgs),
 		})
 		step.DurationMs = time.Since(stepStart).Milliseconds()
 
-		if ctx.Err() != nil {
+		if laneCtx.Err() != nil {
 			step.Status = "skipped"
 			step.Error = "cancelled during tool execution"
 			steps = append(steps, step)
-			finishLane(SwarmLaneStatusCancelled, "", nil, "", 0, "", &step)
+			finishLaneCancelled(&step)
 			return
 		}
 
@@ -2396,6 +2572,91 @@ func (r *SwarmRunner) syncLaneStepsLocked(
 	ln.TotalTokens = promptTokens + completionTokens
 	recomputeSwarmTotalsLocked(active.session)
 	r.mu.Unlock()
+}
+
+func (a *activeSwarmRun) isRoleCancelledLocked(role string) bool {
+	if a == nil || len(a.cancelledRoles) == 0 {
+		return false
+	}
+	return a.cancelledRoles[canonicalizeSwarmRole(role)]
+}
+
+func (r *SwarmRunner) startLaneContext(parentCtx context.Context, active *activeSwarmRun, role string) (context.Context, func()) {
+	laneCtx, laneCancel := context.WithCancel(parentCtx)
+	normRole := canonicalizeSwarmRole(role)
+	r.mu.Lock()
+	alreadyCancelled := false
+	if active != nil && normRole != "" {
+		if active.isRoleCancelledLocked(normRole) {
+			alreadyCancelled = true
+		} else {
+			if active.roleCancels == nil {
+				active.roleCancels = make(map[string]context.CancelFunc)
+			}
+			active.roleCancels[normRole] = laneCancel
+		}
+	}
+	r.mu.Unlock()
+	if alreadyCancelled {
+		laneCancel()
+	}
+	cleanup := func() {
+		r.mu.Lock()
+		if active != nil && active.roleCancels != nil && normRole != "" {
+			delete(active.roleCancels, normRole)
+		}
+		r.mu.Unlock()
+		laneCancel()
+	}
+	return laneCtx, cleanup
+}
+
+func (r *SwarmRunner) handleQueuedLaneCancelled(
+	parentCtx context.Context,
+	active *activeSwarmRun,
+	path string,
+	laneIdx int,
+	round int,
+	role string,
+	emit func(SwarmEvent),
+) {
+	if parentCtx.Err() != nil {
+		r.markLaneCancelled(active, laneIdx)
+		return
+	}
+	var sessionID, caseID, modelName string
+	var stepCount int
+	r.mu.Lock()
+	if active != nil && active.session != nil && laneIdx >= 0 && laneIdx < len(active.session.Lanes) {
+		ln := &active.session.Lanes[laneIdx]
+		st := ln.Status
+		if st == SwarmLaneStatusPending || st == SwarmLaneStatusWaitingDeps || st == SwarmLaneStatusRunning {
+			ln.Status = SwarmLaneStatusCancelled
+			ln.Error = swarmRoleStoppedReason
+			ln.Conclusion = swarmRoleStoppedReason
+			ln.CompletedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		}
+		sessionID = active.session.ID
+		caseID = active.session.CaseID
+		modelName = ln.Model
+		stepCount = len(ln.Steps)
+	}
+	r.mu.Unlock()
+	if path != "" {
+		_ = r.persistSession(active, path)
+	}
+	active.emit(emit, SwarmEvent{
+		SessionID: sessionID,
+		CaseID:    caseID,
+		Phase:     SwarmEventAgentDone,
+		Role:      role,
+		Model:     modelName,
+		StepIndex: stepCount,
+		Round:     round,
+		Message:   fmt.Sprintf("Specialist %s stopped: %s", role, swarmRoleStoppedReason),
+		Session:   r.snapshotActive(active),
+		Timestamp: time.Now().UTC().Format(time.RFC3339),
+	})
 }
 
 func (r *SwarmRunner) markLaneCancelled(active *activeSwarmRun, laneIdx int) {
@@ -3395,6 +3656,20 @@ func buildSwarmLaneUserPromptWithChallenge(
 		fmt.Fprintf(&b, "Step Budget: %d of %d in current run\n", currentIter, stepBudget)
 	}
 
+	assignedTask := ""
+	for _, ln := range sess.Lanes {
+		if ln.Role == spec.Role && strings.TrimSpace(ln.AssignedTask) != "" {
+			assignedTask = strings.TrimSpace(ln.AssignedTask)
+			break
+		}
+	}
+	if assignedTask == "" && sess.RoleTasks != nil {
+		assignedTask = strings.TrimSpace(sess.RoleTasks[spec.Role])
+	}
+	if assignedTask != "" {
+		fmt.Fprintf(&b, "\n[MASTER COMMANDER ASSIGNED TASK FOR THIS SUB-MODULE]\n%s\nFocus primarily on delivering this assigned sub-task and reporting structured evidence to the Shared Blackboard.\n", clean(assignedTask))
+	}
+
 	if ctxSum := strings.TrimSpace(caseContextSummary); ctxSum != "" {
 		c := clean(ctxSum)
 		if len(c) > maxSwarmContextBytes {
@@ -3988,19 +4263,106 @@ func clearSwarmPendingQuestionsLocked(sess *SwarmSession, roles map[string]bool)
 	sess.PendingQuestions = kept
 }
 
+func canonicalizeSwarmRole(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case SwarmRoleStatic, "static", "static_analyst", "phase1", "1":
+		return SwarmRoleStatic
+	case SwarmRoleDynamic, "dynamic", "dynamic_debugger", "phase2", "2":
+		return SwarmRoleDynamic
+	case SwarmRoleAlgo, "algo", "algo_restorer", "algorithm", "phase3", "3":
+		return SwarmRoleAlgo
+	case SwarmRoleDeploy, "deploy", "service_deployer", "service", "gateway", "phase4", "4":
+		return SwarmRoleDeploy
+	default:
+		return ""
+	}
+}
+
+func normalizeSwarmRoleTasksInput(raw map[string]string, redact bool) (map[string]string, map[string]bool) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	cleaned := make(map[string]string, len(raw))
+	present := make(map[string]bool, len(raw))
+	for k, v := range raw {
+		role := canonicalizeSwarmRole(k)
+		if role == "" {
+			continue
+		}
+		present[role] = true
+		val := strings.TrimSpace(v)
+		if val == "" {
+			delete(cleaned, role)
+			continue
+		}
+		if redact {
+			val, _ = RedactSecrets(val)
+		}
+		if len(val) > maxSwarmRoleTaskBytes {
+			val = truncatePrefixUTF8(val, maxSwarmRoleTaskBytes) + "..."
+		}
+		cleaned[role] = val
+	}
+	return cleaned, present
+}
+
+func applySwarmRoleTasks(sess *SwarmSession, incoming map[string]string, incomingKeys map[string]bool) {
+	if sess == nil {
+		return
+	}
+	merged := make(map[string]string, 4)
+	for k, v := range sess.RoleTasks {
+		role := canonicalizeSwarmRole(k)
+		val := strings.TrimSpace(v)
+		if role != "" && val != "" {
+			merged[role] = val
+		}
+	}
+	for _, ln := range sess.Lanes {
+		role := canonicalizeSwarmRole(ln.Role)
+		val := strings.TrimSpace(ln.AssignedTask)
+		if role != "" && val != "" {
+			if _, exists := merged[role]; !exists {
+				merged[role] = val
+			}
+		}
+	}
+	for role := range incomingKeys {
+		if val := strings.TrimSpace(incoming[role]); val != "" {
+			merged[role] = val
+		} else {
+			delete(merged, role)
+		}
+	}
+	if len(merged) == 0 {
+		sess.RoleTasks = nil
+	} else {
+		sess.RoleTasks = merged
+	}
+	for i := range sess.Lanes {
+		role := canonicalizeSwarmRole(sess.Lanes[i].Role)
+		sess.Lanes[i].AssignedTask = merged[role]
+	}
+}
+
+func firstSwarmRoleTask(tasks map[string]string) string {
+	for _, spec := range DefaultSwarmRoles() {
+		if t := strings.TrimSpace(tasks[spec.Role]); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
 func normalizeSwarmTargetRoles(raw []string) []string {
 	if len(raw) == 0 {
 		return nil
 	}
-	valid := make(map[string]bool, 4)
-	for _, spec := range DefaultSwarmRoles() {
-		valid[spec.Role] = true
-	}
 	seen := make(map[string]bool, len(raw))
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
-		clean := strings.TrimSpace(item)
-		if clean == "" || !valid[clean] || seen[clean] {
+		clean := canonicalizeSwarmRole(item)
+		if clean == "" || seen[clean] {
 			continue
 		}
 		seen[clean] = true

@@ -14,6 +14,7 @@
   } from '../lib/aiState.js'
   import { activeRECase } from '../lib/notebookState.js'
   import { activeWorkspace } from '../lib/workspaceState.js'
+  import { openBreakthroughForFlow } from '../lib/breakthroughState.js'
   import {
     activeTargetPlatform,
     pendingPlatformCopilotPrompt,
@@ -980,6 +981,16 @@
                               <span>{$t('copilot.actions.viewInFlows')}</span>
                               <Icon name="arrow-right" size={11} />
                             </button>
+                            {#if action.kind === 'select_flow' && action.params?.flow_id}
+                              <button
+                                type="button"
+                                class="auto-applied-bt-btn"
+                                title={$t('copilot.actions.breakthroughDissectTitle')}
+                                on:click={() => openBreakthroughForFlow(action.params.flow_id)}
+                              >
+                                <span>{$t('copilot.actions.breakthroughDissect')}</span>
+                              </button>
+                            {/if}
                           </div>
                         {:else}
                           <button
@@ -2384,6 +2395,28 @@
 
   .auto-applied-view-btn:hover:not(:disabled) {
     background: var(--bg-hover);
+  }
+
+  .auto-applied-bt-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .auto-applied-bt-btn:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--text-inverse);
   }
 
   .action-cta {

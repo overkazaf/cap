@@ -35,6 +35,7 @@
   import AIHealDrawer from './components/AIHealDrawer.svelte'
   import AIAgentDrawer from './components/AIAgentDrawer.svelte'
   import NoteDrawer from './components/NoteDrawer.svelte'
+  import TargetBreakthroughDrawer from './components/TargetBreakthroughDrawer.svelte'
   import WorkspaceSwitcher from './components/WorkspaceSwitcher.svelte'
   import StageShell from './components/StageShell.svelte'
   import PremiumPlaceholderPanel from './components/PremiumPlaceholderPanel.svelte'
@@ -62,6 +63,11 @@
   } from './lib/aiAgentState.js'
   import { aiSwarmRunning } from './lib/aiSwarmState.js'
   import { copilotRunning } from './lib/copilotState.js'
+  import {
+    breakthroughDossier,
+    openBreakthroughDiscover,
+    loadActiveBreakthroughDossier,
+  } from './lib/breakthroughState.js'
   import {
     activeRECase,
     refreshRECases,
@@ -534,6 +540,9 @@
     refreshRECases().then(({ cases, activeCase }) => {
       const hasExistingCases = Boolean(activeCase?.id) || (Array.isArray(cases) && cases.length > 0)
       maybeAutoOpenWelcome(hasExistingCases)
+      if (!activeCase?.id) {
+        loadActiveBreakthroughDossier('').catch(() => {})
+      }
     })
     pollTimer = setInterval(syncShellState, 2500)
   })
@@ -548,10 +557,17 @@
 
   $: activeMeta = getPageMeta($currentPage)
   let lastSyncedCaseId = ''
-  $: if ($activeRECase?.id && $activeRECase.id !== lastSyncedCaseId) {
-    lastSyncedCaseId = $activeRECase.id
-    if ($activeWorkspace?.id !== $activeRECase.id) {
-      refreshWorkspaces().catch(() => {})
+  $: {
+    const nextCaseId = String($activeRECase?.id || '').trim()
+    if (nextCaseId && nextCaseId !== lastSyncedCaseId) {
+      lastSyncedCaseId = nextCaseId
+      if ($activeWorkspace?.id !== nextCaseId) {
+        refreshWorkspaces().catch(() => {})
+      }
+      loadActiveBreakthroughDossier(nextCaseId).catch(() => {})
+    } else if (!nextCaseId && lastSyncedCaseId) {
+      lastSyncedCaseId = ''
+      loadActiveBreakthroughDossier('').catch(() => {})
     }
   }
   $: activeLocaleMeta = getLocaleMeta($locale)
@@ -649,6 +665,17 @@
         notifySettingsFocusRequest.update((n) => n + 1)
         navigate('settings')
       },
+    },
+    {
+      id: 'breakthrough:open',
+      label: $t('breakthrough.palette.openTitle'),
+      category: $t('common.palette.categories.actions'),
+      icon: 'target',
+      keywords: 'target breakthrough locate packet flow sign dissect 3d blackboard frida swarm 目标 破局 定位 找包 解剖 签名 黑板 蜂群',
+      badge: $breakthroughDossier?.path
+        ? `${$breakthroughDossier.method || 'GET'} ${$breakthroughDossier.path}`.slice(0, 32)
+        : ($activeRECase?.name || ''),
+      run: () => openBreakthroughDiscover(),
     },
     {
       id: 'ai-copilot:open',
@@ -1455,6 +1482,7 @@
 <AIHealDrawer />
 <AIAgentDrawer />
 <NoteDrawer />
+<TargetBreakthroughDrawer />
 <OnboardingWelcomeModal />
 <OnboardingTour />
 <OnboardingChecklist {proxyRunning} {flowCount} />

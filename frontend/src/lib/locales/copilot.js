@@ -113,6 +113,8 @@ registerMessages('copilot', {
       autoAppliedFlowsCount: 'Auto-filtered {count} matching packets in Flows',
       autoAppliedSelectFlow: 'Auto-selected target packet in Flows',
       viewInFlows: 'View in Flows',
+      breakthroughDissect: '🎯 Dissect',
+      breakthroughDissectTitle: 'Escalate this target flow into AI Target Breakthrough workbench',
       appliedBadge: 'Applied',
       runningBadge: 'Running…',
       kinds: {
@@ -348,6 +350,8 @@ registerMessages('copilot', {
       autoAppliedFlowsCount: '已自动在 Flows 筛选出 {count} 个匹配包',
       autoAppliedSelectFlow: '已自动在 Flows 选中目标包',
       viewInFlows: '前往查看',
+      breakthroughDissect: '🎯 破局解剖',
+      breakthroughDissectTitle: '将此目标包升级送入 AI 目标破局工作台进行全维解剖',
       appliedBadge: '已应用',
       runningBadge: '执行中…',
       kinds: {

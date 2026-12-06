@@ -2,6 +2,7 @@
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/pipeline.js'
   import '../lib/locales/copilot.js'
+  import '../lib/locales/breakthrough.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { MOD_LABEL } from '../lib/shortcuts.js'
   import {
@@ -27,7 +28,17 @@
   import { reHarnessRunning } from '../lib/reHarnessState.js'
   import { navigate } from '../lib/navigation.js'
   import { workspacesList, activeWorkspace, refreshWorkspaces } from '../lib/workspaceState.js'
-  import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
+  import { privacyConfig, maskLocalPath, maskTooltipPath, maskPathsInText } from '../lib/privacyState.js'
+  import {
+    BREAKTHROUGH_SCENARIOS,
+    breakthroughDossier,
+    openBreakthroughDiscover,
+    openBreakthroughForFlow,
+    advanceToStaticWorkspace,
+    advanceToDynamicDebug,
+    advanceTo3DBlackboard,
+    advanceToSwarmAutomation,
+  } from '../lib/breakthroughState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatDuration, formatTime } from '../lib/format.js'
   import { registerCommands } from '../lib/commandPalette.js'
@@ -43,6 +54,51 @@
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
+
+  const QUICK_BT_SCENARIOS = BREAKTHROUGH_SCENARIOS.slice(0, 3)
+  let btHubGoal = ''
+
+  $: lockedBreakthroughDossier =
+    $breakthroughDossier?.flow_id &&
+    (!$activeRECase?.id ||
+      !$breakthroughDossier.case_id ||
+      $breakthroughDossier.case_id === $activeRECase.id ||
+      $breakthroughDossier.case_id === 'default')
+      ? $breakthroughDossier
+      : null
+
+  $: lockedBreakthroughSignCount = Array.isArray(lockedBreakthroughDossier?.params)
+    ? lockedBreakthroughDossier.params.filter((p) => p?.category === 'signature').length
+    : 0
+
+  $: lockedBreakthroughUrl = lockedBreakthroughDossier
+    ? maskPathsInText(
+        lockedBreakthroughDossier.url ||
+          `${lockedBreakthroughDossier.host || ''}${lockedBreakthroughDossier.path || ''}`,
+        $privacyConfig
+      )
+    : ''
+
+  $: lockedBreakthroughOracle = lockedBreakthroughDossier?.response_analysis?.success_oracle
+    ? maskPathsInText(lockedBreakthroughDossier.response_analysis.success_oracle, $privacyConfig)
+    : ''
+
+  function handleBtHubDiscover() {
+    openBreakthroughDiscover(btHubGoal, { autoRun: true })
+  }
+
+  function handleBtHubScenario(sc) {
+    const prompt = translate(sc.promptKey)
+    btHubGoal = prompt
+    openBreakthroughDiscover(prompt, { autoRun: true })
+  }
+
+  function handleBtHubKeydown(e) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault()
+      handleBtHubDiscover()
+    }
+  }
 
   const INTAKE_STEP_ORDER = [
     'inspect_apk',
@@ -1265,6 +1321,138 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   <!-- ==================== Tab 1: Pipeline Overview ==================== -->
   {#if activeTab === 'overview'}
     <div class="hub-scroll">
+      <!-- 0a. AI Target Breakthrough Anchor Card -->
+      <section class="bt-hub-card" class:locked={Boolean(lockedBreakthroughDossier)}>
+        <div class="bt-hub-head">
+          <div class="bt-hub-title-row">
+            <span class="bt-hub-title">{$t('breakthrough.hubCard.title')}</span>
+            {#if lockedBreakthroughDossier}
+              <Badge variant="success" size="xs" dot={true}>
+                {$t('breakthrough.hubCard.lockedBadge')}
+              </Badge>
+            {:else}
+              <Badge variant="accent" size="xs">
+                {$t('breakthrough.hubCard.badge')}
+              </Badge>
+            {/if}
+          </div>
+
+          {#if lockedBreakthroughDossier}
+            <Button
+              variant="ghost"
+              size="xs"
+              icon="search"
+              on:click={() => openBreakthroughDiscover()}
+            >
+              {$t('breakthrough.hubCard.rediscoverBtn')}
+            </Button>
+          {/if}
+        </div>
+
+        {#if lockedBreakthroughDossier}
+          <div class="bt-locked-strip">
+            <div class="bt-locked-meta">
+              <div class="bt-locked-endpoint">
+                <Badge variant="accent" size="xs" mono={true}>
+                  {lockedBreakthroughDossier.method || 'GET'}
+                </Badge>
+                <span class="bt-locked-url mono truncate" title={lockedBreakthroughUrl}>
+                  {lockedBreakthroughUrl}
+                </span>
+                <Badge variant={lockedBreakthroughSignCount > 0 ? 'warning' : 'neutral'} size="xs">
+                  <Icon name="key" size={10} />
+                  <span>
+                    {lockedBreakthroughSignCount > 0
+                      ? $t('breakthrough.hubCard.signCount', { count: lockedBreakthroughSignCount })
+                      : $t('breakthrough.hubCard.noSignParams')}
+                  </span>
+                </Badge>
+              </div>
+
+              {#if lockedBreakthroughOracle}
+                <div class="bt-locked-oracle truncate" title={lockedBreakthroughOracle}>
+                  <Icon name="check-circle" size={12} />
+                  <span class="bt-oracle-label">{$t('breakthrough.hubCard.oraclePrefix')}:</span>
+                  <span class="bt-oracle-val mono truncate">{lockedBreakthroughOracle}</span>
+                </div>
+              {/if}
+            </div>
+
+            <div class="bt-locked-actions">
+              <Button
+                variant="primary"
+                size="xs"
+                icon="layers"
+                on:click={() =>
+                  openBreakthroughForFlow(lockedBreakthroughDossier.flow_id, { autoAnalyze: false })}
+              >
+                {$t('breakthrough.hubCard.viewDossierBtn')}
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                on:click={() => advanceToStaticWorkspace(lockedBreakthroughDossier)}
+              >
+                {$t('breakthrough.hubCard.staticBtn')}
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                on:click={() => advanceToDynamicDebug(lockedBreakthroughDossier)}
+              >
+                {$t('breakthrough.hubCard.dynamicBtn')}
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                on:click={() =>
+                  advanceTo3DBlackboard(lockedBreakthroughDossier, $activeRECase?.id || '')}
+              >
+                {$t('breakthrough.hubCard.blackboardBtn')}
+              </Button>
+              <Button
+                variant="subtle"
+                size="xs"
+                on:click={() => advanceToSwarmAutomation(lockedBreakthroughDossier)}
+              >
+                {$t('breakthrough.hubCard.swarmBtn')}
+              </Button>
+            </div>
+          </div>
+        {:else}
+          <div class="bt-hub-composer">
+            <div class="bt-hub-input-row">
+              <div class="bt-hub-input-wrap">
+                <Icon name="search" size={13} />
+                <input
+                  type="text"
+                  class="bt-hub-input"
+                  placeholder={$t('breakthrough.hubCard.goalPlaceholder')}
+                  bind:value={btHubGoal}
+                  on:keydown={handleBtHubKeydown}
+                />
+              </div>
+              <Button variant="primary" size="sm" on:click={handleBtHubDiscover}>
+                {$t('breakthrough.hubCard.discoverCta')}
+              </Button>
+            </div>
+
+            <div class="bt-hub-chips">
+              {#each QUICK_BT_SCENARIOS as sc (sc.id)}
+                <button
+                  type="button"
+                  class="bt-hub-chip"
+                  on:click={() => handleBtHubScenario(sc)}
+                >
+                  <Icon name={sc.icon} size={11} />
+                  <span>{$t(sc.labelKey)}</span>
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </section>
+
       <!-- 0. Multi-Platform Adaptive RE Workflow Selector -->
       <PlatformPipelineCard
         workspaceId={$activeWorkspace?.id || ''}
@@ -3484,6 +3672,174 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     gap: 8px;
     padding-top: 6px;
     border-top: 1px solid var(--border-subtle);
+  }
+
+  /* ==================== Target Breakthrough Overview Card ==================== */
+  .bt-hub-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: var(--radius-lg);
+    background: var(--bg-surface);
+    border: 1px solid var(--accent-border);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .bt-hub-card.locked {
+    border-color: var(--status-success-border);
+  }
+
+  .bt-hub-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .bt-hub-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .bt-hub-title {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .bt-hub-composer {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .bt-hub-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .bt-hub-input-wrap {
+    flex: 1 1 280px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    color: var(--text-muted);
+    transition: border-color var(--transition-fast);
+  }
+
+  .bt-hub-input-wrap:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .bt-hub-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: var(--text-sm);
+    outline: none;
+  }
+
+  .bt-hub-input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .bt-hub-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .bt-hub-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    transition: border-color var(--transition-fast), color var(--transition-fast), background var(--transition-fast);
+  }
+
+  .bt-hub-chip:hover {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .bt-locked-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .bt-locked-meta {
+    flex: 1 1 320px;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .bt-locked-endpoint {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .bt-locked-url {
+    flex: 1 1 180px;
+    min-width: 0;
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+  }
+
+  .bt-locked-oracle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: var(--text-xs);
+    color: var(--status-success);
+  }
+
+  .bt-oracle-label {
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .bt-oracle-val {
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+
+  .bt-locked-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
   /* ==================== Responsive Breakpoints ==================== */

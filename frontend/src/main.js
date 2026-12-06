@@ -22,6 +22,7 @@ import './lib/locales/freeRelay.js'
 import './lib/locales/marketplace.js'
 import './lib/locales/premium.js'
 import './lib/locales/platform.js'
+import './lib/locales/breakthrough.js'
 import { applyTheme } from './lib/theme.js'
 import App from './App.svelte'
 

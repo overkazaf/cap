@@ -352,6 +352,10 @@ registerMessages('core', {
       replayBtn: 'Replay',
       modifyBtn: 'Modify',
       signBtn: 'Sign',
+      breakthroughToolbarBtn: '🎯 AI Breakthrough',
+      breakthroughToolbarTitle: 'Open AI Target Breakthrough — locate target packets, dissect signatures & launch reverse stages',
+      breakthroughAnalyzeBtn: '✨ AI Breakthrough',
+      breakthroughAnalyzeTitle: 'Dissect this flow with AI Target Breakthrough (params, prerequisites, oracle & hook blueprints)',
       codeBtn: 'Code',
       publishGatewayBtn: 'Restore & Publish',
       publishGatewayTitle: 'Restore signatures locally, parameterize dynamic inputs, verify live HTTP 200, and publish as a callable & monitorable Gateway API',
@@ -452,6 +456,7 @@ registerMessages('core', {
       hintClose: 'Close',
 
       ctx: {
+        breakthroughAnalyze: '✨ AI Breakthrough Dissect',
         copyUrl: 'Copy URL',
         copyCurl: 'Copy as cURL',
         replay: 'Replay Request',
@@ -861,6 +866,10 @@ registerMessages('core', {
       replayBtn: '重放',
       modifyBtn: '编辑重放',
       signBtn: '签名分析',
+      breakthroughToolbarBtn: '🎯 AI 破局',
+      breakthroughToolbarTitle: '打开 AI 目标破局工作台 — 语义定位目标包、解剖签名参数并一键推进逆向阶段',
+      breakthroughAnalyzeBtn: '✨ AI 破局分析',
+      breakthroughAnalyzeTitle: '使用 AI 目标破局深度解剖此请求包（参数矩阵、前置依赖、复现判据与 Hook 作战图）',
       codeBtn: '导出代码',
       publishGatewayBtn: '本地化并发布',
       publishGatewayTitle: '先本地化还原签名/加密与动态入参并实测校验 HTTP 200，再发布为可调用、可监控的网关接口',
@@ -961,6 +970,7 @@ registerMessages('core', {
       hintClose: '关闭面板',
 
       ctx: {
+        breakthroughAnalyze: '✨ AI 破局分析',
         copyUrl: '复制 URL',
         copyCurl: '复制为 cURL',
         replay: '重放该请求',

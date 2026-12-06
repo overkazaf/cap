@@ -269,6 +269,7 @@ registerMessages('tools', {
       },
       toast: {
         loadedFlows: 'Loaded {count} captured flow(s)',
+        handoffSelected: 'Selected breakthrough target flow: {target}',
         loadFlowsFailed: 'Failed to load flows: {error}',
         noDevice: 'No connected Android device detected',
         noApps: 'No third-party packages found on device',
@@ -1060,6 +1061,7 @@ registerMessages('tools', {
       },
       toast: {
         loadedFlows: '已刷新 {count} 条已捕获请求流',
+        handoffSelected: '已自动载入破局目标包：{target}',
         loadFlowsFailed: '加载请求流失败：{error}',
         noDevice: '未检测到已连接的 Android 设备',
         noApps: '设备上未找到第三方应用包',

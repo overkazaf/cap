@@ -472,9 +472,7 @@ export async function loadActiveBreakthroughDossier(caseId = '') {
     const raw = await api.GetActiveBreakthroughDossier(targetCaseId)
     if (gen !== loadDossierGen) return get(breakthroughDossier)
     const normalized = normalizeDossier(raw)
-    if (normalized) {
-      breakthroughDossier.set(normalized)
-    }
+    breakthroughDossier.set(normalized)
     return normalized
   } catch (err) {
     if (gen === loadDossierGen) {

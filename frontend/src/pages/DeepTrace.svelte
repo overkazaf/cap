@@ -11,6 +11,7 @@
   import { toast } from '../lib/toast.js'
   import { openFridaStudio } from '../lib/fridaState.js'
   import { openRELab } from '../lib/reLabState.js'
+  import { deepTraceHandoff } from '../lib/breakthroughState.js'
   import { activeRECase, openNoteDrawer } from '../lib/notebookState.js'
   import { copyToClipboard, formatBytes, formatDuration } from '../lib/format.js'
   import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
@@ -47,6 +48,8 @@
   let flowSearchSeq = 0
   let selectedFlowDetailSeq = 0
   let lastHydratedFlowId = ''
+  let lastHandledBreakthroughHandoffTs = 0
+  let handoffLockedFlowId = ''
   let packageName = ''
   let apkPath = ''
   let showLocalApk = false
@@ -122,6 +125,39 @@
     loadSignHints(selectedFlowId)
   } else {
     signHints = []
+  }
+
+  $: if (
+    $deepTraceHandoff &&
+    $deepTraceHandoff.ts &&
+    $deepTraceHandoff.ts !== lastHandledBreakthroughHandoffTs
+  ) {
+    lastHandledBreakthroughHandoffTs = $deepTraceHandoff.ts
+    void consumeDeepTraceHandoff($deepTraceHandoff)
+  }
+
+  async function consumeDeepTraceHandoff(handoff) {
+    const fid = String(handoff?.flowId || '').trim()
+    deepTraceHandoff.set(null)
+    if (!fid) return
+    handoffLockedFlowId = fid
+    lastHydratedFlowId = ''
+    selectedFlowId = fid
+    const hit = flows.find((f) => f.id === fid)
+    if (hit) {
+      selectedFlowObj = hit
+    } else {
+      await hydrateSelectedFlow(fid)
+    }
+    if (!packageName.trim() && $activeRECase?.package_name) {
+      packageName = String($activeRECase.package_name).trim()
+    }
+    if (!apkPath.trim() && $activeRECase?.target_apk) {
+      apkPath = String($activeRECase.target_apk).trim()
+      showLocalApk = true
+    }
+    const label = handoff.path || handoff.host || selectedFlowObj?.path || fid
+    toast.info(translate('tools.deepTrace.toast.handoffSelected', { target: label }))
   }
 
   function formatElapsedClock(ms) {
@@ -310,7 +346,7 @@
       if (!st || st.status === 'idle') return
 
       runId = st.run_id || ''
-      if (st.flow_id) selectedFlowId = st.flow_id
+      if (st.flow_id && !handoffLockedFlowId) selectedFlowId = st.flow_id
       if (st.package) packageName = st.package
       if (st.apk_path) {
         apkPath = st.apk_path

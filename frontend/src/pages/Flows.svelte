@@ -20,6 +20,11 @@
   import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import { openAICopilot } from '../lib/aiAgentState.js'
   import {
+    breakthroughDossier,
+    openBreakthroughDiscover,
+    openBreakthroughForFlow,
+  } from '../lib/breakthroughState.js'
+  import {
     copilotFlowFilter,
     copilotFlowSelectRequest,
     copilotSelectedFlowId,
@@ -37,6 +42,14 @@
   import PluginWorkbench from '../components/PluginWorkbench.svelte'
 
   const appApi = () => window?.go?.wailsgui?.App
+
+  $: hasActiveBreakthroughDossier = Boolean(
+    $breakthroughDossier?.flow_id &&
+    (!$activeRECase?.id ||
+      !$breakthroughDossier.case_id ||
+      $breakthroughDossier.case_id === $activeRECase.id ||
+      $breakthroughDossier.case_id === 'default')
+  )
 
   function extractFlowReconHost(flow) {
     if (!flow) return ''
@@ -1856,6 +1869,19 @@
     </div>
 
     <div class="toolbar-actions">
+      <button
+        type="button"
+        class="bt-toolbar-btn"
+        class:has-dossier={hasActiveBreakthroughDossier}
+        title={$t('core.flows.breakthroughToolbarTitle')}
+        on:click={() => openBreakthroughDiscover()}
+      >
+        <span>{$t('core.flows.breakthroughToolbarBtn')}</span>
+        {#if hasActiveBreakthroughDossier}
+          <span class="bt-active-dot" aria-hidden="true"></span>
+        {/if}
+      </button>
+
       <div class="seg-group" role="group" aria-label={$t('core.flows.viewModeAria')}>
         <button
           class="seg-btn"
@@ -2510,6 +2536,14 @@
                 </div>
 
                 <div class="summary-actions">
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    title={$t('core.flows.breakthroughAnalyzeTitle')}
+                    on:click={() => openBreakthroughForFlow(selectedFlow.id)}
+                  >
+                    {$t('core.flows.breakthroughAnalyzeBtn')}
+                  </Button>
                   <Button variant="secondary" size="xs" icon="play" loading={replaying} on:click={() => replayFlow()}>
                     {$t('core.flows.replayBtn')}
                   </Button>
@@ -2998,6 +3032,20 @@
   <div class="ctx-menu" style="left:{ctxMenu.x}px; top:{ctxMenu.y}px" role="menu">
     <div class="ctx-title mono truncate">{ctxMenu.flow.method} {ctxMenu.flow.host}{ctxMenu.flow.path}</div>
 
+    <button
+      class="ctx-item accent"
+      type="button"
+      title={$t('core.flows.breakthroughAnalyzeTitle')}
+      on:click={() => {
+        const fid = ctxMenu.flow.id
+        hideContextMenu()
+        openBreakthroughForFlow(fid)
+      }}
+    >
+      <Icon name="target" size={13} /> <span>{$t('core.flows.ctx.breakthroughAnalyze')}</span>
+    </button>
+    <div class="ctx-sep"></div>
+
     <button class="ctx-item" type="button" on:click={() => { copyToClipboard(ctxMenu.flow.url, translate('core.flows.copiedUrl')); hideContextMenu() }}>
       <Icon name="copy" size={13} /> <span>{$t('core.flows.ctx.copyUrl')}</span>
     </button>
@@ -3211,6 +3259,39 @@
     align-items: center;
     gap: 5px;
     flex-wrap: wrap;
+  }
+
+  .bt-toolbar-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .bt-toolbar-btn:hover {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--text-inverse);
+  }
+
+  .bt-active-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-full);
+    background: var(--status-success);
+    box-shadow: 0 0 0 2px var(--bg-surface);
+    flex-shrink: 0;
   }
 
   .seg-group {
@@ -4780,6 +4861,11 @@
   .ctx-item:hover {
     background: var(--accent-soft);
     color: var(--accent);
+  }
+
+  .ctx-item.accent {
+    color: var(--accent);
+    font-weight: 600;
   }
 
   .ctx-item.danger:hover {

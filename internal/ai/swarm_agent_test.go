@@ -1976,3 +1976,309 @@ func TestSwarmMilestonesRoleScopedMalformedJSONAndReasoningTokens(t *testing.T) 
 		t.Fatalf("expected repairTurn=1 floor 8192, got %d", eff.MaxTokens)
 	}
 }
+
+func TestSwarmCancelAllFlushesResumableCheckpoint(t *testing.T) {
+	const caseID = "case-swarm-cancelall-checkpoint"
+	const steeringMsg = "Focus dynamic step 3 on X-Sign header validation"
+
+	var staticCalls atomic.Int32
+	var dynamicCalls atomic.Int32
+	var resumedSawSteering atomic.Bool
+	var resumedSawPriorSteps atomic.Bool
+	var resumedSawBlackboard atomic.Bool
+
+	dynamicStep3Entered := make(chan struct{})
+	var dynamicStep3Once sync.Once
+	allowDynamicUnwind := make(chan struct{})
+	var allowUnwindOnce sync.Once
+	t.Cleanup(func() {
+		allowUnwindOnce.Do(func() { close(allowDynamicUnwind) })
+	})
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, sysPrompt, userPrompt, err := decodeOpenAIRequest(r)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		role := detectSwarmPromptRole(sysPrompt)
+
+		switch role {
+		case "synthesis":
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"executive_summary":  "Resumed swarm completed dynamic phase without redoing static.",
+				"phase_progress":     map[string]string{"static": "done", "dynamic": "done"},
+				"verified_endpoints": []string{"POST https://api.checkpoint.test/v1/sign"},
+				"recovered_algo":     "HMAC-SHA256",
+				"deployment_ready":   false,
+				"overall_verdict":    "confirmed",
+			}), "", 40, 20)
+			return
+
+		case SwarmRoleStatic:
+			staticCalls.Add(1)
+			writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+				"thought":      "Static analysis located libsign.so and JNI_OnLoad",
+				"plan":         "Complete static phase",
+				"action":       "finish",
+				"summary":      "Static confirmed JNI_OnLoad @ 0x401200 in libsign.so",
+				"key_findings": []string{"JNI_OnLoad @ 0x401200 in libsign.so"},
+				"verdict":      "confirmed",
+				"confidence":   0.95,
+				"blackboard": []map[string]any{
+					{
+						"kind":     "symbol",
+						"title":    "JNI_OnLoad offset",
+						"value":    "libsign.so+0x401200",
+						"evidence": "static-disasm",
+					},
+				},
+			}), "", 100, 50)
+			return
+
+		case SwarmRoleDynamic:
+			turn := dynamicCalls.Add(1)
+			switch turn {
+			case 1:
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought": "Run dynamic tool step 1",
+					"plan":    "Attach Frida hook to signRequest",
+					"action":  "tool",
+					"tool":    "frida_hook",
+					"args":    map[string]any{"target": "signRequest"},
+					"blackboard": []map[string]any{
+						{
+							"kind":     "hook",
+							"title":    "Frida hook attached",
+							"value":    "ApiSigner.signRequest intercepted",
+							"evidence": "frida-step-1",
+						},
+					},
+				}), "", 80, 40)
+				return
+			case 2:
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought": "Run dynamic tool step 2",
+					"plan":    "Capture signed API request flow",
+					"action":  "tool",
+					"tool":    "capture_flow",
+					"args":    map[string]any{"endpoint": "/v1/sign"},
+					"blackboard": []map[string]any{
+						{
+							"kind":     "endpoint",
+							"title":    "Captured sign flow",
+							"value":    "POST https://api.checkpoint.test/v1/sign X-Sign=cafe1234",
+							"evidence": "flow-step-2",
+						},
+					},
+				}), "", 90, 45)
+				return
+			case 3:
+				// Simulate abrupt app quit mid-LLM-turn right after 2 completed dynamic steps.
+				dynamicStep3Once.Do(func() { close(dynamicStep3Entered) })
+				select {
+				case <-r.Context().Done():
+				case <-allowDynamicUnwind:
+				case <-time.After(5 * time.Second):
+				}
+				return
+			default:
+				// Resumed turn after simulated app restart!
+				if strings.Contains(userPrompt, steeringMsg) {
+					resumedSawSteering.Store(true)
+				}
+				if strings.Contains(userPrompt, "frida_hook") && strings.Contains(userPrompt, "capture_flow") {
+					resumedSawPriorSteps.Store(true)
+				}
+				if strings.Contains(userPrompt, "POST https://api.checkpoint.test/v1/sign") {
+					resumedSawBlackboard.Store(true)
+				}
+				writeOpenAIMockResp(w, mustJSON(t, map[string]any{
+					"thought":      "Resumed cleanly from step 2 checkpoint with steering applied",
+					"plan":         "Finish dynamic phase",
+					"action":       "finish",
+					"summary":      "Dynamic verified live X-Sign header after crash resume",
+					"key_findings": []string{"Verified live X-Sign=cafe1234 on resume"},
+					"verdict":      "confirmed",
+					"confidence":   0.94,
+				}), "", 70, 35)
+				return
+			}
+		}
+		http.Error(w, "unexpected role: "+role, http.StatusBadRequest)
+	})
+
+	runner, store, _, baseURL, capDir := setupSwarmTestEnv(t, handler)
+	addSwarmTestProfile(t, store, "p-ckpt", "CheckpointModel", baseURL, "glm-5.3", "sk-ckpt-secret", true)
+
+	toolProvider := func(role string) ([]AgentToolSpec, AgentToolHandler) {
+		return []AgentToolSpec{
+				{Name: "frida_hook", Description: "Attach Frida hook"},
+				{Name: "capture_flow", Description: "Capture HTTP flow"},
+			}, func(ctx context.Context, call AgentToolCall) (string, error) {
+				return "ok:" + call.Tool, nil
+			}
+	}
+
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_, _ = runner.RunSwarm(context.Background(), SwarmRunRequest{
+			CaseID:           caseID,
+			CaseName:         "Crash Resume Guard Case",
+			Goal:             "Analyze static and dynamic signing chain",
+			ExecutionMode:    SwarmExecStaged,
+			MaxConcurrency:   1,
+			MaxStepsPerAgent: 6,
+			Roles:            []string{SwarmRoleStatic, SwarmRoleDynamic},
+			RoleTasks: map[string]string{
+				SwarmRoleStatic:  "Map libsign.so JNI exports",
+				SwarmRoleDynamic: "Hook signRequest and capture live X-Sign",
+			},
+			ReporterEnabled: func() *bool { b := false; return &b }(),
+		}, toolProvider, nil)
+	}()
+
+	select {
+	case <-dynamicStep3Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for 02 Dynamic to enter step 3 LLM turn")
+	}
+
+	// Inject a live steering note and in-memory WorkingMemory right before simulated Cmd+Q.
+	if !runner.SteerSwarm(caseID, SwarmRoleDynamic, steeringMsg) {
+		t.Fatal("expected SteerSwarm to succeed on active swarm run")
+	}
+	runner.mu.Lock()
+	if act := runner.active[caseID]; act != nil && act.session != nil {
+		act.session.WorkingMemory = &WorkingMemory{
+			CompactedUpToStep: 1,
+			Summary:           "In-memory working memory snapshot before abrupt quit",
+		}
+		// Ensure elapsed time is measurable (>0ms) on fast machines.
+		act.reporterRunStart = time.Now().Add(-250 * time.Millisecond)
+	}
+	runner.mu.Unlock()
+
+	// Remove the prior on-disk JSON file right before CancelAll() to PROVE that
+	// CancelAll() itself synchronously persists the checkpoint atomically before returning!
+	sessPath, err := runner.swarmFilePath(caseID)
+	if err != nil {
+		t.Fatalf("swarmFilePath: %v", err)
+	}
+	if err := os.Remove(sessPath); err != nil {
+		t.Fatalf("remove pre-existing session file: %v", err)
+	}
+
+	// Simulate App.Shutdown() on abrupt window close / Cmd+Q.
+	runner.CancelAll()
+
+	// Immediately open a brand-new SwarmRunner pointing to the exact same capDir/swarmDir
+	// (simulating fresh app launch after quit) and verify the checkpoint is already on disk.
+	client2 := NewClient()
+	client2.httpClient = runner.client.httpClient
+	freshRunner := NewSwarmRunner(capDir, store, client2)
+
+	reloaded, err := freshRunner.GetSession(caseID)
+	if err != nil {
+		t.Fatalf("freshRunner.GetSession failed: %v", err)
+	}
+	if reloaded.Status != SwarmStatusPaused {
+		t.Fatalf("reloaded.Status = %q, want %q", reloaded.Status, SwarmStatusPaused)
+	}
+	if reloaded.ElapsedMs <= 0 {
+		t.Fatalf("expected reloaded.ElapsedMs > 0 after CancelAll flush, got %d", reloaded.ElapsedMs)
+	}
+	if reloaded.WorkingMemory == nil || !strings.Contains(reloaded.WorkingMemory.Summary, "before abrupt quit") {
+		t.Fatalf("expected WorkingMemory preserved across CancelAll flush, got %+v", reloaded.WorkingMemory)
+	}
+	if reloaded.RoleTasks[SwarmRoleDynamic] != "Hook signRequest and capture live X-Sign" {
+		t.Fatalf("expected RoleTasks preserved, got %+v", reloaded.RoleTasks)
+	}
+	if reloaded.Milestones[SwarmMilestoneStaticMapped] != MilestoneStatusVerified {
+		t.Fatalf("expected static_mapped milestone verified, got %+v", reloaded.Milestones)
+	}
+	if len(reloaded.SteeringHistory) != 1 || reloaded.SteeringHistory[0].Message != steeringMsg || reloaded.SteeringHistory[0].Applied {
+		t.Fatalf("expected unapplied steering note preserved on disk, got %+v", reloaded.SteeringHistory)
+	}
+	if len(reloaded.Blackboard) < 3 {
+		t.Fatalf("expected >= 3 Blackboard findings preserved, got %+v", reloaded.Blackboard)
+	}
+	if reloaded.TotalTokens <= 0 {
+		t.Fatalf("expected non-zero TotalTokens preserved, got %d", reloaded.TotalTokens)
+	}
+
+	var staticLane, dynamicLane *SwarmAgentLane
+	for i := range reloaded.Lanes {
+		switch reloaded.Lanes[i].Role {
+		case SwarmRoleStatic:
+			staticLane = &reloaded.Lanes[i]
+		case SwarmRoleDynamic:
+			dynamicLane = &reloaded.Lanes[i]
+		}
+	}
+	if staticLane == nil || staticLane.Status != SwarmLaneStatusCompleted || staticLane.Verdict != HarnessVerdictConfirmed {
+		t.Fatalf("01 Static lane = %+v, want completed+confirmed", staticLane)
+	}
+	if dynamicLane == nil || dynamicLane.Status != SwarmLaneStatusPaused {
+		t.Fatalf("02 Dynamic lane = %+v, want paused", dynamicLane)
+	}
+	if len(dynamicLane.Steps) != 2 {
+		t.Fatalf("02 Dynamic lane steps = %d, want 2 preserved steps", len(dynamicLane.Steps))
+	}
+	for i, st := range dynamicLane.Steps {
+		if !st.Cached {
+			t.Errorf("02 Dynamic reloaded step[%d].Cached = false, want true", i)
+		}
+	}
+
+	// Wait for the original cancelled goroutine to finish unwinding and confirm it did NOT
+	// clobber the clean "paused" checkpoint on disk.
+	allowUnwindOnce.Do(func() { close(allowDynamicUnwind) })
+	select {
+	case <-runDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for cancelled RunSwarm goroutine to unwind")
+	}
+	afterUnwind, err := freshRunner.GetSession(caseID)
+	if err != nil {
+		t.Fatalf("freshRunner.GetSession after unwind: %v", err)
+	}
+	if afterUnwind.Status != SwarmStatusPaused {
+		t.Fatalf("status after background goroutine unwind = %q, want %q (unwinding must not clobber shutdown checkpoint)", afterUnwind.Status, SwarmStatusPaused)
+	}
+
+	// Now resume on the fresh SwarmRunner: 01 Static MUST be skipped, 02 Dynamic MUST continue!
+	resumed, err := freshRunner.RunSwarm(context.Background(), SwarmRunRequest{
+		CaseID:          caseID,
+		Resume:          true,
+		ExecutionMode:   SwarmExecStaged,
+		MaxConcurrency:  1,
+		Roles:           []string{SwarmRoleStatic, SwarmRoleDynamic},
+		ReporterEnabled: func() *bool { b := false; return &b }(),
+	}, toolProvider, nil)
+	if err != nil {
+		t.Fatalf("freshRunner.RunSwarm(Resume=true) failed: %v", err)
+	}
+	if resumed.Status != SwarmStatusCompleted {
+		t.Fatalf("resumed.Status = %q, want %q", resumed.Status, SwarmStatusCompleted)
+	}
+	if got := staticCalls.Load(); got != 1 {
+		t.Fatalf("01 Static LLM calls = %d, want 1 (must be skipped on resume)", got)
+	}
+	if got := dynamicCalls.Load(); got != 4 {
+		t.Fatalf("02 Dynamic LLM calls = %d, want 4 (3 before quit + 1 resumed finish)", got)
+	}
+	if !resumedSawPriorSteps.Load() {
+		t.Error("expected resumed 02 Dynamic prompt to include both prior steps (frida_hook + capture_flow)")
+	}
+	if !resumedSawBlackboard.Load() {
+		t.Error("expected resumed 02 Dynamic prompt to include prior Blackboard capture finding")
+	}
+	if !resumedSawSteering.Load() {
+		t.Error("expected resumed 02 Dynamic prompt to receive preserved live steering note")
+	}
+	if len(resumed.SteeringHistory) != 1 || !resumed.SteeringHistory[0].Applied {
+		t.Fatalf("expected steering note marked Applied=true after resume, got %+v", resumed.SteeringHistory)
+	}
+}

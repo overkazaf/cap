@@ -461,6 +461,7 @@ type activeSwarmRun struct {
 	cancelledRoles         map[string]bool               // roles stopped individually via CancelRole; protected by SwarmRunner.mu
 	session                *SwarmSession
 	discard                bool
+	checkpointFlushed      bool // set by CancelAll after flushing shutdown checkpoint; protected by SwarmRunner.mu
 	finished               bool
 	emitMu                 sync.Mutex
 	emitFn                 func(SwarmEvent)
@@ -484,6 +485,20 @@ func (a *activeSwarmRun) enqueueSteering(note SwarmSteeringNote) {
 	a.steeringMu.Lock()
 	a.steering = append(a.steering, note)
 	a.steeringMu.Unlock()
+}
+
+func (a *activeSwarmRun) peekSteering() []SwarmSteeringNote {
+	if a == nil {
+		return nil
+	}
+	a.steeringMu.Lock()
+	if len(a.steering) == 0 {
+		a.steeringMu.Unlock()
+		return nil
+	}
+	cp := append([]SwarmSteeringNote(nil), a.steering...)
+	a.steeringMu.Unlock()
+	return cp
 }
 
 // consumeSteeringForRole returns all newly applicable steering notes for role
@@ -896,19 +911,95 @@ func (r *SwarmRunner) CancelRole(caseID, role string) bool {
 	return false
 }
 
-// CancelAll cancels all currently active swarm runs across all cases.
+// CancelAll cancels all currently active swarm runs across all cases and
+// synchronously flushes a clean resumable "paused" checkpoint for each active
+// session to disk before returning so abrupt app shutdown (Cmd+Q / window close)
+// never drops in-flight progress, Blackboard findings, WorkingMemory, or
+// queued steering notes before background goroutines finish unwinding.
 func (r *SwarmRunner) CancelAll() {
+	if r == nil {
+		return
+	}
+
+	type activeEntry struct {
+		caseID string
+		act    *activeSwarmRun
+		cancel context.CancelFunc
+	}
+	type flushedPayload struct {
+		path string
+		snap *SwarmSession
+	}
+
+	// Lock order strictly matches persistSession: fileMu -> mu (-> steeringMu).
+	r.fileMu.Lock()
 	r.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(r.active))
-	for _, act := range r.active {
-		if act != nil && act.cancel != nil {
-			cancels = append(cancels, act.cancel)
+	entries := make([]activeEntry, 0, len(r.active))
+	for caseID, act := range r.active {
+		if act == nil {
+			continue
 		}
+		entries = append(entries, activeEntry{
+			caseID: caseID,
+			act:    act,
+			cancel: act.cancel,
+		})
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	flushes := make([]flushedPayload, 0, len(entries))
+	for _, item := range entries {
+		act := item.act
+		if act == nil || act.discard || act.session == nil {
+			continue
+		}
+		persistPath := act.path
+		if persistPath == "" {
+			if resolved, err := r.swarmFilePath(item.caseID); err == nil {
+				persistPath = resolved
+			}
+		}
+		if persistPath == "" {
+			continue
+		}
+		snap := act.session.Clone()
+		mergeUnrecordedSwarmSteeringNotes(snap, act.peekSteering())
+		snap.UpdatedAt = now
+		if snap.CreatedAt == "" {
+			snap.CreatedAt = now
+		}
+		if !act.reporterRunStart.IsZero() {
+			elapsed := act.reporterPriorElapsedMs + time.Since(act.reporterRunStart).Milliseconds()
+			if elapsed > snap.ElapsedMs {
+				snap.ElapsedMs = elapsed
+			}
+		}
+		recomputeSwarmTotalsLocked(snap)
+		normalizeDetachedSwarmStatus(snap)
+		act.checkpointFlushed = true
+		flushes = append(flushes, flushedPayload{path: persistPath, snap: snap})
 	}
 	r.mu.Unlock()
 
-	for _, cancel := range cancels {
-		cancel()
+	for _, f := range flushes {
+		dir := filepath.Dir(f.path)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			continue
+		}
+		_ = os.Chmod(dir, 0o700)
+		data, err := json.MarshalIndent(f.snap, "", "  ")
+		if err != nil {
+			continue
+		}
+		data = append(data, '\n')
+		_ = writeFileAtomicPrivate(f.path, data)
+	}
+	r.fileMu.Unlock()
+
+	for _, item := range entries {
+		if item.cancel != nil {
+			item.cancel()
+		}
 	}
 }
 
@@ -4078,7 +4169,7 @@ func (r *SwarmRunner) persistSession(act *activeSwarmRun, path string) error {
 	defer r.fileMu.Unlock()
 
 	r.mu.Lock()
-	if act != nil && act.discard {
+	if act != nil && (act.discard || act.checkpointFlushed) {
 		r.mu.Unlock()
 		return nil
 	}
@@ -4398,6 +4489,28 @@ func markSwarmSessionCached(sess *SwarmSession) {
 		for j := range sess.Lanes[i].Steps {
 			sess.Lanes[i].Steps[j].Cached = true
 		}
+	}
+}
+
+func mergeUnrecordedSwarmSteeringNotes(session *SwarmSession, pending []SwarmSteeringNote) {
+	if session == nil || len(pending) == 0 {
+		return
+	}
+	seenIDs := make(map[string]struct{}, len(session.SteeringHistory))
+	for _, n := range session.SteeringHistory {
+		if n.ID != "" {
+			seenIDs[n.ID] = struct{}{}
+		}
+	}
+	for _, note := range pending {
+		if note.ID != "" {
+			if _, exists := seenIDs[note.ID]; exists {
+				continue
+			}
+			seenIDs[note.ID] = struct{}{}
+		}
+		note.Applied = false
+		session.SteeringHistory = append(session.SteeringHistory, note)
 	}
 }
 

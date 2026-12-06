@@ -178,12 +178,14 @@ type AgentEvent struct {
 type AgentToolHandler func(ctx context.Context, call AgentToolCall) (string, error)
 
 type activeAgentRun struct {
-	cancel     context.CancelFunc
-	session    *AgentSession
-	discard    bool
-	emit       func(AgentEvent)
-	steeringMu sync.Mutex
-	steering   []SwarmSteeringNote
+	cancel            context.CancelFunc
+	path              string
+	session           *AgentSession
+	discard           bool
+	checkpointFlushed bool // set by CancelAllAgents after flushing shutdown checkpoint; protected by AgentRunner.mu
+	emit              func(AgentEvent)
+	steeringMu        sync.Mutex
+	steering          []SwarmSteeringNote
 }
 
 func (a *activeAgentRun) enqueueSteering(note SwarmSteeringNote) {
@@ -406,9 +408,7 @@ func (r *AgentRunner) GetAgentSession(caseID string) (*AgentSession, error) {
 		return newIdleAgentSession(cleanID), nil
 	}
 	markSessionCached(sess)
-	if sess.Status == AgentStatusRunning {
-		sess.Status = AgentStatusPaused
-	}
+	normalizeDetachedAgentStatus(sess)
 	return sess, nil
 }
 
@@ -436,9 +436,7 @@ func (r *AgentRunner) ListAgentSessions() ([]*AgentSession, error) {
 			continue
 		}
 		markSessionCached(sess)
-		if sess.Status == AgentStatusRunning {
-			sess.Status = AgentStatusPaused
-		}
+		normalizeDetachedAgentStatus(sess)
 		byID[sess.CaseID] = sess
 	}
 
@@ -519,19 +517,87 @@ func (r *AgentRunner) CancelAgent(caseID string) bool {
 	return false
 }
 
-// CancelAllAgents cancels all currently active agent runs.
+// CancelAllAgents cancels all currently active agent runs and synchronously
+// flushes a clean resumable "paused" checkpoint for each active session to
+// disk before returning so abrupt app shutdown (Cmd+Q / window close) never
+// loses in-progress steps, token totals, WorkingMemory, or queued steering notes.
 func (r *AgentRunner) CancelAllAgents() {
+	if r == nil {
+		return
+	}
+
+	type activeEntry struct {
+		caseID string
+		run    *activeAgentRun
+		cancel context.CancelFunc
+	}
+	type flushedPayload struct {
+		path string
+		snap *AgentSession
+	}
+
+	// Lock order strictly matches persistSession: fileMu -> mu (-> steeringMu).
+	r.fileMu.Lock()
 	r.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(r.active))
-	for _, run := range r.active {
-		if run != nil && run.cancel != nil {
-			cancels = append(cancels, run.cancel)
+	entries := make([]activeEntry, 0, len(r.active))
+	for caseID, run := range r.active {
+		if run == nil {
+			continue
 		}
+		entries = append(entries, activeEntry{
+			caseID: caseID,
+			run:    run,
+			cancel: run.cancel,
+		})
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	flushes := make([]flushedPayload, 0, len(entries))
+	for _, item := range entries {
+		run := item.run
+		if run == nil || run.discard || run.session == nil {
+			continue
+		}
+		persistPath := run.path
+		if persistPath == "" {
+			if resolved, err := r.sessionFilePath(item.caseID); err == nil {
+				persistPath = resolved
+			}
+		}
+		if persistPath == "" {
+			continue
+		}
+		snap := run.session.Clone()
+		mergeUnrecordedSteeringNotes(snap, run.peekSteering())
+		snap.UpdatedAt = now
+		if snap.CreatedAt == "" {
+			snap.CreatedAt = now
+		}
+		normalizeDetachedAgentStatus(snap)
+		run.checkpointFlushed = true
+		flushes = append(flushes, flushedPayload{path: persistPath, snap: snap})
 	}
 	r.mu.Unlock()
 
-	for _, cancel := range cancels {
-		cancel()
+	for _, f := range flushes {
+		dir := filepath.Dir(f.path)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			continue
+		}
+		_ = os.Chmod(dir, 0o700)
+		data, err := json.MarshalIndent(f.snap, "", "  ")
+		if err != nil {
+			continue
+		}
+		data = append(data, '\n')
+		_ = writeFileAtomicPrivate(f.path, data)
+	}
+	r.fileMu.Unlock()
+
+	for _, item := range entries {
+		if item.cancel != nil {
+			item.cancel()
+		}
 	}
 }
 
@@ -700,7 +766,7 @@ func (r *AgentRunner) RunAgent(
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
-	run := &activeAgentRun{cancel: cancel, emit: emit}
+	run := &activeAgentRun{cancel: cancel, path: path, emit: emit}
 	if err := r.registerActiveRun(caseID, run, req.Locale); err != nil {
 		cancel()
 		return nil, err
@@ -718,6 +784,7 @@ func (r *AgentRunner) RunAgent(
 		}
 		if exists {
 			markSessionCached(loaded)
+			normalizeDetachedAgentStatus(loaded)
 			existing = loaded
 		}
 	}
@@ -863,7 +930,7 @@ func (r *AgentRunner) ApproveAgentStep(
 	r.mu.Unlock()
 
 	runCtx, cancel := context.WithCancel(ctx)
-	run := &activeAgentRun{cancel: cancel, emit: emit}
+	run := &activeAgentRun{cancel: cancel, path: path, emit: emit}
 	if err := r.registerActiveRun(cleanID, run, savedLocale); err != nil {
 		cancel()
 		return nil, err
@@ -1880,7 +1947,7 @@ func (r *AgentRunner) persistSession(run *activeAgentRun, path string, session *
 	}
 
 	r.mu.Lock()
-	if run != nil && run.discard {
+	if run != nil && (run.discard || run.checkpointFlushed) {
 		r.mu.Unlock()
 		return nil
 	}
@@ -2000,6 +2067,15 @@ func markSessionCached(sess *AgentSession) {
 	}
 	if sess.PendingApproval != nil {
 		sess.PendingApproval.Cached = true
+	}
+}
+
+func normalizeDetachedAgentStatus(sess *AgentSession) {
+	if sess == nil {
+		return
+	}
+	if sess.Status == AgentStatusRunning {
+		sess.Status = AgentStatusPaused
 	}
 }
 

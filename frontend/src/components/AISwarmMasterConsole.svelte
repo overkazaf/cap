@@ -1,0 +1,2621 @@
+<script>
+  import { tick } from 'svelte'
+  import '../lib/locales/swarmMaster.js'
+  import { t } from '../lib/i18n.js'
+  import { formatTime } from '../lib/format.js'
+  import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
+  import Icon from './Icon.svelte'
+
+  export let compact = false
+  export let fullscreen = false
+  export let caseId = ''
+  export let caseName = ''
+  export let session = null
+  export let lanes = []
+  export let running = false
+  export let launching = false
+  export let stopping = false
+
+  export let goal = ''
+  export let executionMode = 'adaptive'
+  export let infiniteMode = true
+  export let maxConcurrency = 4
+  export let selectedRoles = []
+  export let roleModels = {}
+  export let roleTasks = {}
+
+  export let enabledProfiles = []
+  export let activeBreakthrough = null
+  export let targetAPKName = ''
+  export let deviceSerial = ''
+
+  export let onLaunchAll = null
+  export let onCancelAll = null
+  export let onPlanTasks = null
+  export let onDispatchRole = null
+  export let onCancelRole = null
+  export let onBroadcastCommand = null
+  export let onFocusRole = null
+  export let onOpenFullscreen = null
+  export let onPickAPK = null
+  export let onToggleDevicePicker = null
+
+  const MASTER_ROLES = [
+    {
+      id: 'static-analyst',
+      phaseLabel: '01',
+      icon: 'file-code',
+      tone: 'info',
+      localeKey: 'staticAnalyst',
+    },
+    {
+      id: 'dynamic-debugger',
+      phaseLabel: '02',
+      icon: 'smartphone',
+      tone: 'warning',
+      localeKey: 'dynamicDebugger',
+    },
+    {
+      id: 'algo-restorer',
+      phaseLabel: '03',
+      icon: 'cpu',
+      tone: 'purple',
+      localeKey: 'algoRestorer',
+    },
+    {
+      id: 'service-deployer',
+      phaseLabel: '04',
+      icon: 'globe',
+      tone: 'success',
+      localeKey: 'serviceDeployer',
+    },
+  ]
+
+  const ROLE_IDS = MASTER_ROLES.map((r) => r.id)
+  const ROLE_BY_ID = new Map(MASTER_ROLES.map((r) => [r.id, r]))
+  const EXEC_MODES = [
+    { id: 'adaptive', labelKey: 'swarmMaster.header.modeAdaptive', titleKey: 'swarmMaster.header.modeAdaptiveTitle' },
+    { id: 'staged', labelKey: 'swarmMaster.header.modeStaged', titleKey: 'swarmMaster.header.modeStagedTitle' },
+    { id: 'concurrent', labelKey: 'swarmMaster.header.modeConcurrent', titleKey: 'swarmMaster.header.modeConcurrentTitle' },
+  ]
+  const CONCURRENCY_STEPS = [2, 3, 4]
+
+  // Local transient state (reset when active case changes)
+  let lastCaseKey = '__init__'
+  let planning = false
+  let planSummary = ''
+  let planRecommendedMode = ''
+  let planRationales = {}
+  let planError = ''
+
+  let dispatchingRole = ''
+  let cancellingRole = ''
+  let quickSteerRole = ''
+  let quickSteerText = ''
+  let quickSteerBusy = false
+  let quickSteerInputEl = null
+
+  let commandScope = 'all'
+  let commandText = ''
+  let commandBusy = false
+  let logExpanded = false
+  let localDispatchLog = []
+
+  $: {
+    const cleanCaseKey = String(caseId || '').trim()
+    if (lastCaseKey !== cleanCaseKey) {
+      lastCaseKey = cleanCaseKey
+      planSummary = ''
+      planRecommendedMode = ''
+      planRationales = {}
+      planError = ''
+      quickSteerRole = ''
+      quickSteerText = ''
+      localDispatchLog = []
+    }
+  }
+
+  $: safeLanes = Array.isArray(lanes) ? lanes : []
+  $: laneByRole = new Map(safeLanes.filter((l) => l && l.role).map((l) => [l.role, l]))
+  $: safeSelectedRoles = Array.isArray(selectedRoles)
+    ? selectedRoles.filter((id) => ROLE_BY_ID.has(id))
+    : []
+  $: selectedRoleSet = new Set(safeSelectedRoles)
+  $: safeProfiles = Array.isArray(enabledProfiles) ? enabledProfiles.filter(Boolean) : []
+  $: activeLaneCount = safeLanes.filter((l) => l && l.status === 'running').length
+  $: totalTrackedLanes = safeLanes.length > 0 ? safeLanes.length : MASTER_ROLES.length
+
+  $: masterStatus = computeMasterStatus(running, activeLaneCount, safeLanes, session)
+  $: maskedCaseName = caseName ? maskPathsInText(String(caseName).trim(), $privacyConfig) : ''
+  $: breakthroughInfo = extractBreakthroughSummary(activeBreakthrough, $privacyConfig)
+  $: maskedAPKName = targetAPKName ? maskPathsInText(String(targetAPKName).trim(), $privacyConfig) : ''
+  $: maskedDeviceSerial = deviceSerial ? maskPathsInText(String(deviceSerial).trim(), $privacyConfig) : ''
+  $: showContextRow = Boolean(
+    breakthroughInfo ||
+      maskedAPKName ||
+      maskedDeviceSerial ||
+      typeof onPickAPK === 'function' ||
+      typeof onToggleDevicePicker === 'function',
+  )
+
+  $: dispatchLogEntries = buildDispatchLog(
+    localDispatchLog,
+    session,
+    safeLanes,
+    $t,
+    $privacyConfig,
+  )
+
+  $: canLaunchBatch = Boolean(
+    !running &&
+      !launching &&
+      safeSelectedRoles.length > 0 &&
+      typeof onLaunchAll === 'function',
+  )
+
+  function normalizeMode(raw) {
+    const clean = String(raw || '').trim().toLowerCase()
+    if (clean === 'adaptive' || clean === 'staged' || clean === 'concurrent') return clean
+    return ''
+  }
+
+  function modeLabel(mode, tr) {
+    const norm = normalizeMode(mode)
+    if (norm === 'staged') return tr('swarmMaster.header.modeStaged')
+    if (norm === 'concurrent') return tr('swarmMaster.header.modeConcurrent')
+    return tr('swarmMaster.header.modeAdaptive')
+  }
+
+  function roleTitle(roleId, tr) {
+    const meta = ROLE_BY_ID.get(roleId)
+    if (!meta) return roleId || tr('swarmMaster.command.scopeAll')
+    return tr(`swarmMaster.roles.${meta.localeKey}.title`)
+  }
+
+  function roleShort(roleId, tr) {
+    const meta = ROLE_BY_ID.get(roleId)
+    if (!meta) return tr('swarmMaster.command.scopeAll')
+    return tr(`swarmMaster.roles.${meta.localeKey}.short`)
+  }
+
+  function computeMasterStatus(isRunning, activeCount, laneList, sess) {
+    if (isRunning || activeCount > 0) {
+      return {
+        tone: 'running',
+        active: Math.max(activeCount, isRunning ? 1 : 0),
+        total: laneList.length > 0 ? laneList.length : MASTER_ROLES.length,
+      }
+    }
+    const hasBlockedLane = laneList.some(
+      (l) => l && (l.status === 'blocked_deps' || l.status === 'error'),
+    )
+    const hasPendingQuestions =
+      Array.isArray(sess?.pending_questions) && sess.pending_questions.length > 0
+    if (hasBlockedLane || hasPendingQuestions || sess?.status === 'error') {
+      return { tone: 'blocked', active: 0, total: MASTER_ROLES.length }
+    }
+    if (
+      sess?.status === 'completed' ||
+      (laneList.length > 0 && laneList.every((l) => l && l.status === 'completed'))
+    ) {
+      return { tone: 'completed', active: 0, total: MASTER_ROLES.length }
+    }
+    if (sess?.status === 'cancelled' || sess?.status === 'paused') {
+      return { tone: 'stopped', active: 0, total: MASTER_ROLES.length }
+    }
+    return { tone: 'idle', active: 0, total: MASTER_ROLES.length }
+  }
+
+  function extractBreakthroughSummary(bt, privCfg) {
+    if (!bt || typeof bt !== 'object') return null
+    const method = String(bt.method || '').trim().toUpperCase()
+    const host = String(bt.host || '').trim()
+    const path = String(bt.path || '').trim()
+    let rawEndpoint = ''
+    if (host || path) {
+      rawEndpoint = `${method ? `${method} ` : ''}${host}${path}`.trim()
+    } else {
+      rawEndpoint = String(bt.endpoint || bt.url || bt.title || bt.goal || '').trim()
+    }
+    if (!rawEndpoint) return null
+    let sigCount = 0
+    if (Array.isArray(bt.params)) {
+      sigCount = bt.params.filter((p) => p && p.category === 'signature').length
+    } else if (Array.isArray(bt.sign_params)) {
+      sigCount = bt.sign_params.length
+    }
+    return {
+      label: maskPathsInText(rawEndpoint, privCfg),
+      sigCount,
+    }
+  }
+
+  function profileOptionLabel(profile) {
+    if (!profile) return ''
+    const name = String(profile.name || '').trim()
+    const model = String(profile.model || '').trim()
+    if (name && model && name.toLowerCase() !== model.toLowerCase()) {
+      return `${name} · ${model}`
+    }
+    return model || name || String(profile.id || '')
+  }
+
+  function resolveLaneBadge(lane, tr) {
+    const status = String(lane?.status || '').trim().toLowerCase()
+    const stepCount = Array.isArray(lane?.steps) ? lane.steps.length : 0
+    switch (status) {
+      case 'running':
+        return { tone: 'running', text: tr('swarmMaster.laneStatus.running', { steps: stepCount }) }
+      case 'waiting_deps':
+        return { tone: 'waiting', text: tr('swarmMaster.laneStatus.waiting_deps') }
+      case 'blocked_deps':
+        return { tone: 'blocked', text: tr('swarmMaster.laneStatus.blocked_deps') }
+      case 'completed':
+      case 'done':
+        return { tone: 'completed', text: tr('swarmMaster.laneStatus.completed') }
+      case 'cancelled':
+      case 'paused':
+      case 'stopped':
+        return { tone: 'stopped', text: tr('swarmMaster.laneStatus.cancelled') }
+      case 'error':
+      case 'failed':
+        return { tone: 'error', text: tr('swarmMaster.laneStatus.error') }
+      case 'pending':
+      case 'queued':
+        return { tone: 'pending', text: tr('swarmMaster.laneStatus.pending') }
+      default:
+        return { tone: 'standby', text: tr('swarmMaster.laneStatus.standby') }
+    }
+  }
+
+  function resolveLaneLiveLine(lane, tr, privCfg) {
+    if (!lane) return null
+    const status = String(lane.status || '').trim().toLowerCase()
+    const steps = Array.isArray(lane.steps) ? lane.steps : []
+    const lastStep = steps.length > 0 ? steps[steps.length - 1] : null
+
+    if (lane.error) {
+      return {
+        tone: 'error',
+        icon: 'alert-circle',
+        text: maskPathsInText(String(lane.error).trim(), privCfg),
+      }
+    }
+    if (status === 'running' && lastStep) {
+      if (lastStep.tool) {
+        const toolText = tr('swarmMaster.matrix.runningTool', { tool: String(lastStep.tool).trim() })
+        return { tone: 'running', icon: 'terminal', text: maskPathsInText(toolText, privCfg) }
+      }
+      const snippet = String(lastStep.plan || lastStep.thinking || '').trim()
+      if (snippet) {
+        return { tone: 'running', icon: 'activity', text: maskPathsInText(snippet, privCfg) }
+      }
+    }
+    if ((status === 'waiting_deps' || status === 'blocked_deps') && lane.gate_reason) {
+      return {
+        tone: status === 'blocked_deps' ? 'blocked' : 'waiting',
+        icon: status === 'blocked_deps' ? 'alert-triangle' : 'clock',
+        text: maskPathsInText(String(lane.gate_reason).trim(), privCfg),
+      }
+    }
+    if (lane.conclusion) {
+      return {
+        tone: 'completed',
+        icon: 'check-circle',
+        text: maskPathsInText(String(lane.conclusion).trim(), privCfg),
+      }
+    }
+    if (Array.isArray(lane.key_findings) && lane.key_findings.length > 0) {
+      return {
+        tone: 'info',
+        icon: 'info',
+        text: maskPathsInText(String(lane.key_findings[0]).trim(), privCfg),
+      }
+    }
+    if (lastStep) {
+      const fallback = lastStep.tool
+        ? tr('swarmMaster.matrix.runningTool', { tool: String(lastStep.tool).trim() })
+        : String(lastStep.plan || lastStep.output || '').trim()
+      if (fallback) {
+        return { tone: 'muted', icon: 'activity', text: maskPathsInText(fallback, privCfg) }
+      }
+    }
+    return null
+  }
+
+  function parseTimestampMs(ts, fallbackOrder = 0) {
+    if (!ts) return fallbackOrder
+    const ms = Date.parse(ts)
+    return Number.isFinite(ms) ? ms : fallbackOrder
+  }
+
+  function buildDispatchLog(localItems, sess, laneList, tr, privCfg) {
+    const entries = []
+    const seen = new Set()
+
+    const pushEntry = (entry) => {
+      if (!entry || !entry.text) return
+      const dedupeKey = entry.dedupeKey || `${entry.kind}|${entry.scope}|${entry.text}`
+      if (seen.has(dedupeKey)) return
+      seen.add(dedupeKey)
+      entries.push({
+        ...entry,
+        text: maskPathsInText(entry.text, privCfg),
+      })
+    }
+
+    // 1. Local commander dispatches
+    for (let i = 0; i < localItems.length; i += 1) {
+      const item = localItems[i]
+      if (!item) continue
+      pushEntry({
+        id: item.id || `local-${i}`,
+        kind: item.kind || 'dispatch',
+        scope: item.scope || 'all',
+        text: item.text,
+        timestamp: item.timestamp || '',
+        sortMs: parseTimestampMs(item.timestamp, 100000 + i),
+        dedupeKey: `${item.kind}|${item.scope}|${item.text}|${item.timestamp || ''}`,
+      })
+    }
+
+    // 2. Steering notes / steering history from session (supports both field names)
+    const rawSteering = [
+      ...(Array.isArray(sess?.steering_notes) ? sess.steering_notes : []),
+      ...(Array.isArray(sess?.steering_history) ? sess.steering_history : []),
+    ]
+    for (let i = 0; i < rawSteering.length; i += 1) {
+      const note = rawSteering[i]
+      if (!note) continue
+      const msg =
+        typeof note === 'string'
+          ? note.trim()
+          : String(note.message || note.content || note.text || '').trim()
+      if (!msg) continue
+      const scope = typeof note === 'object' ? String(note.role || 'all').trim() || 'all' : 'all'
+      const ts = typeof note === 'object' ? String(note.timestamp || '') : ''
+      pushEntry({
+        id: (typeof note === 'object' && note.id) || `steer-${i}`,
+        kind: 'steer',
+        scope,
+        text: msg,
+        timestamp: ts,
+        sortMs: parseTimestampMs(ts, 1000 + i),
+        dedupeKey: `steer|${scope}|${msg}`,
+      })
+    }
+
+    // 3. Session conversation prompts
+    const conversation = Array.isArray(sess?.conversation) ? sess.conversation : []
+    for (let i = 0; i < conversation.length; i += 1) {
+      const msg = conversation[i]
+      if (!msg) continue
+      const content = String(msg.content || '').trim()
+      if (!content) continue
+      const targetRoles = Array.isArray(msg.target_roles) ? msg.target_roles : []
+      const scope =
+        targetRoles.length === 1
+          ? targetRoles[0]
+          : String(msg.role || 'all').trim() || 'all'
+      const ts = String(msg.timestamp || '')
+      pushEntry({
+        id: msg.id || `chat-${i}`,
+        kind: 'chat',
+        scope,
+        text: content,
+        timestamp: ts,
+        sortMs: parseTimestampMs(ts, 2000 + i),
+        dedupeKey: `chat|${scope}|${content}`,
+      })
+    }
+
+    // 4. Lane status milestones
+    for (let i = 0; i < laneList.length; i += 1) {
+      const lane = laneList[i]
+      if (!lane || !lane.role) continue
+      const rName = roleTitle(lane.role, tr)
+      const stepCount = Array.isArray(lane.steps) ? lane.steps.length : 0
+      const status = String(lane.status || '').trim().toLowerCase()
+
+      if (lane.started_at && (status === 'running' || status === 'completed')) {
+        pushEntry({
+          id: `lane-start-${lane.role}`,
+          kind: 'milestone',
+          scope: lane.role,
+          text: tr('swarmMaster.log.laneStarted', { role: rName }),
+          timestamp: lane.started_at,
+          sortMs: parseTimestampMs(lane.started_at, 3000 + i * 2),
+          dedupeKey: `milestone-start|${lane.role}|${lane.started_at}`,
+        })
+      }
+
+      if (status === 'completed') {
+        const ts = lane.completed_at || lane.started_at || ''
+        pushEntry({
+          id: `lane-done-${lane.role}`,
+          kind: 'milestone',
+          scope: lane.role,
+          text: tr('swarmMaster.log.laneCompleted', { role: rName, steps: stepCount }),
+          timestamp: ts,
+          sortMs: parseTimestampMs(ts, 3001 + i * 2),
+          dedupeKey: `milestone-done|${lane.role}|${stepCount}`,
+        })
+      } else if (status === 'blocked_deps') {
+        pushEntry({
+          id: `lane-blocked-${lane.role}`,
+          kind: 'milestone',
+          scope: lane.role,
+          text: tr('swarmMaster.log.laneBlocked', { role: rName }),
+          timestamp: lane.completed_at || lane.started_at || '',
+          sortMs: parseTimestampMs(lane.completed_at || lane.started_at, 3001 + i * 2),
+          dedupeKey: `milestone-blocked|${lane.role}`,
+        })
+      } else if (status === 'error') {
+        pushEntry({
+          id: `lane-err-${lane.role}`,
+          kind: 'milestone',
+          scope: lane.role,
+          text: tr('swarmMaster.log.laneError', {
+            role: rName,
+            error: String(lane.error || 'unknown').trim(),
+          }),
+          timestamp: lane.completed_at || lane.started_at || '',
+          sortMs: parseTimestampMs(lane.completed_at || lane.started_at, 3001 + i * 2),
+          dedupeKey: `milestone-err|${lane.role}|${lane.error || ''}`,
+        })
+      } else if (status === 'cancelled' || status === 'paused') {
+        pushEntry({
+          id: `lane-stop-${lane.role}`,
+          kind: 'milestone',
+          scope: lane.role,
+          text: tr('swarmMaster.log.laneStopped', { role: rName }),
+          timestamp: lane.completed_at || lane.started_at || '',
+          sortMs: parseTimestampMs(lane.completed_at || lane.started_at, 3001 + i * 2),
+          dedupeKey: `milestone-stop|${lane.role}`,
+        })
+      }
+    }
+
+    entries.sort((a, b) => a.sortMs - b.sortMs)
+    return entries.slice(-40)
+  }
+
+  function appendLocalLog(kind, scope, text) {
+    const cleanText = String(text || '').trim()
+    if (!cleanText) return
+    const nowIso = new Date().toISOString()
+    localDispatchLog = [
+      ...localDispatchLog.slice(-29),
+      {
+        id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind,
+        scope: scope || 'all',
+        text: cleanText,
+        timestamp: nowIso,
+      },
+    ]
+  }
+
+  function logKindLabel(kind, tr) {
+    switch (kind) {
+      case 'plan':
+        return tr('swarmMaster.log.kindPlan')
+      case 'steer':
+        return tr('swarmMaster.log.kindSteer')
+      case 'stop':
+        return tr('swarmMaster.log.kindStop')
+      case 'chat':
+        return tr('swarmMaster.log.kindChat')
+      case 'milestone':
+        return tr('swarmMaster.log.kindMilestone')
+      default:
+        return tr('swarmMaster.log.kindDispatch')
+    }
+  }
+
+  function toggleRoleSelection(roleId) {
+    const next = new Set(safeSelectedRoles)
+    if (next.has(roleId)) {
+      next.delete(roleId)
+    } else {
+      next.add(roleId)
+    }
+    selectedRoles = ROLE_IDS.filter((id) => next.has(id))
+  }
+
+  function selectAllRoles() {
+    selectedRoles = [...ROLE_IDS]
+  }
+
+  function setRoleModel(roleId, profileId) {
+    roleModels = { ...(roleModels || {}), [roleId]: String(profileId || '') }
+  }
+
+  function setRoleTask(roleId, value) {
+    roleTasks = { ...(roleTasks || {}), [roleId]: value }
+  }
+
+  function cycleConcurrency() {
+    const current = Number(maxConcurrency) || 4
+    const idx = CONCURRENCY_STEPS.indexOf(current)
+    maxConcurrency = CONCURRENCY_STEPS[(idx + 1) % CONCURRENCY_STEPS.length]
+  }
+
+  function selectExecutionMode(modeId) {
+    if (running || launching) return
+    executionMode = modeId
+  }
+
+  async function handlePlanTasks() {
+    if (planning || typeof onPlanTasks !== 'function') return
+    planning = true
+    planError = ''
+    try {
+      const res = await onPlanTasks()
+      if (res && typeof res === 'object') {
+        const nextSummary = String(res.summary || '').trim()
+        const recMode = normalizeMode(res.recommended_mode)
+        const nextTasks = { ...(roleTasks || {}) }
+        let populatedCount = 0
+
+        if (res.role_tasks && typeof res.role_tasks === 'object') {
+          for (const roleId of ROLE_IDS) {
+            const planned = res.role_tasks[roleId]
+            if (typeof planned === 'string' && planned.trim()) {
+              nextTasks[roleId] = planned.trim()
+              populatedCount += 1
+            }
+          }
+        }
+        if (populatedCount > 0) {
+          roleTasks = nextTasks
+        }
+
+        const nextRationales = {}
+        if (res.role_rationales && typeof res.role_rationales === 'object') {
+          for (const roleId of ROLE_IDS) {
+            const rat = res.role_rationales[roleId]
+            if (typeof rat === 'string' && rat.trim()) {
+              nextRationales[roleId] = rat.trim()
+            }
+          }
+        }
+        planRationales = nextRationales
+        planSummary = nextSummary
+        planRecommendedMode = recMode
+        if (recMode && !running) {
+          executionMode = recMode
+        }
+
+        appendLocalLog(
+          'plan',
+          'all',
+          $t('swarmMaster.log.planEntry', {
+            mode: modeLabel(recMode || executionMode, $t),
+          }),
+        )
+      }
+    } catch (err) {
+      planError = $t('swarmMaster.mission.planFallbackError', {
+        error: err?.message || String(err || 'unknown'),
+      })
+    } finally {
+      planning = false
+    }
+  }
+
+  function handleLaunchAll() {
+    if (!canLaunchBatch) return
+    onLaunchAll()
+  }
+
+  function handleCancelAll() {
+    if (stopping || typeof onCancelAll !== 'function') return
+    onCancelAll()
+  }
+
+  async function handleDispatchRole(roleId) {
+    if (dispatchingRole || typeof onDispatchRole !== 'function') return
+    const taskText = String(roleTasks?.[roleId] || '').trim()
+    dispatchingRole = roleId
+    try {
+      await onDispatchRole(roleId, taskText)
+      const rName = roleTitle(roleId, $t)
+      appendLocalLog(
+        'dispatch',
+        roleId,
+        taskText
+          ? $t('swarmMaster.log.dispatchRoleEntry', { role: rName, task: taskText })
+          : $t('swarmMaster.log.dispatchRoleDefault', { role: rName }),
+      )
+    } finally {
+      dispatchingRole = ''
+    }
+  }
+
+  async function handleCancelRole(roleId) {
+    if (cancellingRole || typeof onCancelRole !== 'function') return
+    cancellingRole = roleId
+    try {
+      await onCancelRole(roleId)
+      appendLocalLog('stop', roleId, $t('swarmMaster.log.stopRoleEntry', { role: roleTitle(roleId, $t) }))
+    } finally {
+      cancellingRole = ''
+    }
+  }
+
+  async function toggleQuickSteer(roleId) {
+    if (quickSteerRole === roleId) {
+      quickSteerRole = ''
+      quickSteerText = ''
+      return
+    }
+    quickSteerRole = roleId
+    quickSteerText = ''
+    await tick()
+    if (quickSteerInputEl) {
+      quickSteerInputEl.focus()
+    }
+  }
+
+  async function submitQuickSteer(roleId) {
+    const clean = String(quickSteerText || '').trim()
+    if (!clean || quickSteerBusy) return
+    const handler =
+      typeof onDispatchRole === 'function'
+        ? onDispatchRole
+        : typeof onBroadcastCommand === 'function'
+          ? onBroadcastCommand
+          : null
+    if (!handler) return
+    quickSteerBusy = true
+    try {
+      await handler(roleId, clean)
+      appendLocalLog('steer', roleId, clean)
+      quickSteerText = ''
+      quickSteerRole = ''
+    } finally {
+      quickSteerBusy = false
+    }
+  }
+
+  async function handleBroadcastCommand() {
+    const clean = String(commandText || '').trim()
+    if (!clean || commandBusy || typeof onBroadcastCommand !== 'function') return
+    commandBusy = true
+    try {
+      await onBroadcastCommand(commandScope, clean)
+      appendLocalLog('steer', commandScope, clean)
+      commandText = ''
+    } finally {
+      commandBusy = false
+    }
+  }
+
+  function handleGoalKeydown(e) {
+    if (e.isComposing || e.keyCode === 229) return
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault()
+      handleLaunchAll()
+    }
+  }
+
+  function handleRolePromptKeydown(e, roleId, isRunning) {
+    if (e.isComposing || e.keyCode === 229) return
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault()
+      if (!isRunning) {
+        handleDispatchRole(roleId)
+      }
+    }
+  }
+
+  function handleQuickSteerKeydown(e, roleId) {
+    if (e.isComposing || e.keyCode === 229) return
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      submitQuickSteer(roleId)
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      quickSteerRole = ''
+      quickSteerText = ''
+    }
+  }
+
+  function handleCommandKeydown(e) {
+    if (e.isComposing || e.keyCode === 229) return
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      handleBroadcastCommand()
+    }
+  }
+</script>
+
+<section
+  class="mc-console"
+  class:compact
+  class:fullscreen
+  aria-label={$t('swarmMaster.header.title')}
+>
+  <!-- Header Strip -->
+  <header class="mc-header">
+    <div class="mc-header-left">
+      <span class="mc-brand-icon" aria-hidden="true">
+        <Icon name="command" size={14} />
+      </span>
+      <div class="mc-title-group">
+        <h2 class="mc-title">{$t('swarmMaster.header.title')}</h2>
+        {#if maskedCaseName && !compact}
+          <span class="mc-case-tag truncate privacy-blur-target" title={maskedCaseName}>
+            {maskedCaseName}
+          </span>
+        {/if}
+      </div>
+
+      <span class="mc-status-pill tone-{masterStatus.tone}">
+        <span class="mc-status-dot" aria-hidden="true"></span>
+        {#if masterStatus.tone === 'running'}
+          {$t('swarmMaster.header.statusRunning', {
+            active: masterStatus.active,
+            total: totalTrackedLanes,
+          })}
+        {:else if masterStatus.tone === 'blocked'}
+          {$t('swarmMaster.header.statusBlocked')}
+        {:else if masterStatus.tone === 'completed'}
+          {$t('swarmMaster.header.statusCompleted')}
+        {:else if masterStatus.tone === 'stopped'}
+          {$t('swarmMaster.header.statusStopped')}
+        {:else}
+          {$t('swarmMaster.header.statusIdle')}
+        {/if}
+      </span>
+    </div>
+
+    <div class="mc-header-controls">
+      <div class="mc-mode-seg" role="group" aria-label={$t('swarmMaster.header.modeAdaptive')}>
+        {#each EXEC_MODES as mode}
+          <button
+            type="button"
+            class="mc-seg-btn"
+            class:active={executionMode === mode.id}
+            disabled={running || launching}
+            title={$t(mode.titleKey)}
+            on:click={() => selectExecutionMode(mode.id)}
+          >
+            {$t(mode.labelKey)}
+          </button>
+        {/each}
+      </div>
+
+      {#if !compact && executionMode !== 'staged'}
+        <button
+          type="button"
+          class="mc-chip-btn tabular-nums"
+          disabled={running || launching}
+          title={$t('swarmMaster.header.concurrencyTitle', { n: maxConcurrency })}
+          on:click={cycleConcurrency}
+        >
+          <Icon name="sliders" size={11} />
+          <span>{$t('swarmMaster.header.concurrencyBadge', { n: maxConcurrency })}</span>
+        </button>
+      {/if}
+
+      <button
+        type="button"
+        class="mc-inf-btn"
+        class:active={infiniteMode}
+        disabled={running || launching}
+        title={$t('swarmMaster.header.infiniteTitle')}
+        aria-pressed={infiniteMode}
+        on:click={() => (infiniteMode = !infiniteMode)}
+      >
+        {$t('swarmMaster.header.infiniteLabel')}
+      </button>
+
+      {#if typeof onOpenFullscreen === 'function'}
+        <button
+          type="button"
+          class="mc-icon-btn"
+          title={fullscreen
+            ? $t('swarmMaster.header.fullscreenExit')
+            : $t('swarmMaster.header.fullscreenOpen')}
+          aria-label={fullscreen
+            ? $t('swarmMaster.header.fullscreenExit')
+            : $t('swarmMaster.header.fullscreenOpen')}
+          on:click={() => onOpenFullscreen()}
+        >
+          <Icon name={fullscreen ? 'minimize' : 'maximize'} size={13} />
+        </button>
+      {/if}
+    </div>
+  </header>
+
+  <!-- Section A: Mission & Commander Task Split -->
+  <div class="mc-section mc-mission">
+    <div class="mc-section-head">
+      <div class="mc-section-title">
+        <span class="mc-section-code">A</span>
+        <span>{$t('swarmMaster.mission.sectionTitle')}</span>
+      </div>
+      {#if !compact && !running}
+        <span class="mc-shortcut-hint">{$t('swarmMaster.mission.goalShortcutHint')}</span>
+      {/if}
+    </div>
+
+    <textarea
+      class="mc-goal-input"
+      rows={compact ? 2 : 3}
+      bind:value={goal}
+      disabled={launching}
+      placeholder={$t('swarmMaster.mission.goalPlaceholder')}
+      aria-label={$t('swarmMaster.mission.sectionTitle')}
+      on:keydown={handleGoalKeydown}
+    ></textarea>
+
+    {#if showContextRow}
+      <div class="mc-context-row">
+        {#if breakthroughInfo}
+          <span class="mc-ctx-chip tone-accent" title={breakthroughInfo.label}>
+            <Icon name="target" size={12} />
+            <span class="mc-ctx-key">{$t('swarmMaster.mission.breakthroughLabel')}</span>
+            <span class="mc-ctx-val truncate privacy-blur-target">{breakthroughInfo.label}</span>
+            {#if breakthroughInfo.sigCount > 0}
+              <span class="mc-ctx-sub">
+                {$t('swarmMaster.mission.breakthroughSigs', { count: breakthroughInfo.sigCount })}
+              </span>
+            {/if}
+          </span>
+        {/if}
+
+        {#if maskedAPKName || typeof onPickAPK === 'function'}
+          {#if typeof onPickAPK === 'function'}
+            <button
+              type="button"
+              class="mc-ctx-chip interactive"
+              class:has-val={Boolean(maskedAPKName)}
+              title={maskedAPKName || $t('swarmMaster.mission.pickApk')}
+              on:click={() => onPickAPK()}
+            >
+              <Icon name="box" size={12} />
+              <span class="mc-ctx-key">{$t('swarmMaster.mission.apkLabel')}</span>
+              <span class="mc-ctx-val truncate" class:privacy-blur-target={Boolean(maskedAPKName)}>
+                {maskedAPKName || $t('swarmMaster.mission.pickApk')}
+              </span>
+            </button>
+          {:else}
+            <span class="mc-ctx-chip has-val" title={maskedAPKName}>
+              <Icon name="box" size={12} />
+              <span class="mc-ctx-key">{$t('swarmMaster.mission.apkLabel')}</span>
+              <span class="mc-ctx-val truncate privacy-blur-target">{maskedAPKName}</span>
+            </span>
+          {/if}
+        {/if}
+
+        {#if maskedDeviceSerial || typeof onToggleDevicePicker === 'function'}
+          {#if typeof onToggleDevicePicker === 'function'}
+            <button
+              type="button"
+              class="mc-ctx-chip interactive"
+              class:has-val={Boolean(maskedDeviceSerial)}
+              title={maskedDeviceSerial || $t('swarmMaster.mission.pickDevice')}
+              on:click={() => onToggleDevicePicker()}
+            >
+              <Icon name="smartphone" size={12} />
+              <span class="mc-ctx-key">{$t('swarmMaster.mission.deviceLabel')}</span>
+              <span class="mc-ctx-val truncate" class:privacy-blur-target={Boolean(maskedDeviceSerial)}>
+                {maskedDeviceSerial || $t('swarmMaster.mission.pickDevice')}
+              </span>
+            </button>
+          {:else}
+            <span class="mc-ctx-chip has-val" title={maskedDeviceSerial}>
+              <Icon name="smartphone" size={12} />
+              <span class="mc-ctx-key">{$t('swarmMaster.mission.deviceLabel')}</span>
+              <span class="mc-ctx-val truncate privacy-blur-target">{maskedDeviceSerial}</span>
+            </span>
+          {/if}
+        {/if}
+      </div>
+    {/if}
+
+    <div class="mc-action-row">
+      <button
+        type="button"
+        class="mc-btn mc-btn-secondary"
+        disabled={planning || typeof onPlanTasks !== 'function'}
+        on:click={handlePlanTasks}
+      >
+        {#if planning}
+          <span class="mc-spinner" aria-hidden="true"></span>
+          <span>{$t('swarmMaster.mission.planningBtn')}</span>
+        {:else}
+          <Icon name="sparkles" size={13} />
+          <span>{$t('swarmMaster.mission.planBtn')}</span>
+        {/if}
+      </button>
+
+      {#if running}
+        <button
+          type="button"
+          class="mc-btn mc-btn-danger"
+          disabled={stopping || typeof onCancelAll !== 'function'}
+          on:click={handleCancelAll}
+        >
+          {#if stopping}
+            <span class="mc-spinner" aria-hidden="true"></span>
+            <span>{$t('swarmMaster.mission.stoppingBtn')}</span>
+          {:else}
+            <Icon name="square" size={12} />
+            <span>{$t('swarmMaster.mission.stopAllBtn')}</span>
+          {/if}
+        </button>
+      {:else}
+        <button
+          type="button"
+          class="mc-btn mc-btn-primary"
+          disabled={!canLaunchBatch}
+          on:click={handleLaunchAll}
+        >
+          {#if launching}
+            <span class="mc-spinner dark" aria-hidden="true"></span>
+            <span>{$t('swarmMaster.mission.launchingBtn')}</span>
+          {:else}
+            <Icon name="play" size={12} />
+            <span>
+              {$t('swarmMaster.mission.dispatchSelectedBtn', { count: safeSelectedRoles.length })}
+            </span>
+          {/if}
+        </button>
+      {/if}
+    </div>
+
+    {#if planSummary || planRecommendedMode}
+      <div class="mc-plan-banner">
+        <div class="mc-plan-banner-head">
+          <span class="mc-plan-label">
+            <Icon name="sparkles" size={12} />
+            <span>{$t('swarmMaster.mission.planBannerLabel')}</span>
+          </span>
+          <div class="mc-plan-banner-meta">
+            {#if planRecommendedMode}
+              <span class="mc-plan-mode-pill">
+                {$t('swarmMaster.mission.planRecommendedMode', {
+                  mode: modeLabel(planRecommendedMode, $t),
+                })}
+              </span>
+            {/if}
+            <button
+              type="button"
+              class="mc-dismiss-btn"
+              title={$t('swarmMaster.mission.dismiss')}
+              aria-label={$t('swarmMaster.mission.dismiss')}
+              on:click={() => {
+                planSummary = ''
+                planRecommendedMode = ''
+              }}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          </div>
+        </div>
+        {#if planSummary}
+          <p class="mc-plan-text">{maskPathsInText(planSummary, $privacyConfig)}</p>
+        {/if}
+      </div>
+    {/if}
+
+    {#if planError}
+      <div class="mc-error-banner" role="alert">
+        <Icon name="alert-circle" size={13} />
+        <span class="mc-error-text">{maskPathsInText(planError, $privacyConfig)}</span>
+        <button
+          type="button"
+          class="mc-dismiss-btn"
+          title={$t('swarmMaster.mission.dismiss')}
+          aria-label={$t('swarmMaster.mission.dismiss')}
+          on:click={() => (planError = '')}
+        >
+          <Icon name="x" size={12} />
+        </button>
+      </div>
+    {/if}
+  </div>
+
+  <!-- Section B: Sub-Module Dispatch Matrix -->
+  <div class="mc-section mc-matrix-section">
+    <div class="mc-section-head">
+      <div class="mc-section-title">
+        <span class="mc-section-code">B</span>
+        <span>{$t('swarmMaster.matrix.sectionTitle')}</span>
+      </div>
+      <div class="mc-matrix-meta">
+        <span class="mc-count-pill tabular-nums">
+          {$t('swarmMaster.matrix.selectedCount', {
+            selected: safeSelectedRoles.length,
+            total: MASTER_ROLES.length,
+          })}
+        </span>
+        {#if safeSelectedRoles.length < MASTER_ROLES.length && !running}
+          <button type="button" class="mc-link-btn" on:click={selectAllRoles}>
+            {$t('swarmMaster.matrix.selectAll')}
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    <div class="mc-matrix">
+      {#each MASTER_ROLES as role (role.id)}
+        {@const lane = laneByRole.get(role.id) || null}
+        {@const badge = resolveLaneBadge(lane, $t)}
+        {@const liveLine = resolveLaneLiveLine(lane, $t, $privacyConfig)}
+        {@const isSelected = selectedRoleSet.has(role.id)}
+        {@const isLaneRunning = badge.tone === 'running'}
+        {@const rTitle = $t(`swarmMaster.roles.${role.localeKey}.title`)}
+        {@const rPlaceholder = $t(`swarmMaster.roles.${role.localeKey}.taskPlaceholder`)}
+        {@const rationale = planRationales[role.id] || ''}
+
+        <article
+          class="mc-role-card tone-{role.tone}"
+          class:selected={isSelected}
+          class:is-running={isLaneRunning}
+          class:is-blocked={badge.tone === 'blocked' || badge.tone === 'error'}
+        >
+          <!-- Card Top Row -->
+          <div class="mc-role-top">
+            <div class="mc-role-id">
+              <label class="mc-check-wrap" title={$t('swarmMaster.matrix.enableRoleAria', { role: rTitle })}>
+                <input
+                  type="checkbox"
+                  class="mc-checkbox"
+                  checked={isSelected}
+                  disabled={launching || isLaneRunning}
+                  aria-label={$t('swarmMaster.matrix.enableRoleAria', { role: rTitle })}
+                  on:change={() => toggleRoleSelection(role.id)}
+                />
+                <span class="mc-check-box" aria-hidden="true">
+                  {#if isSelected}
+                    <Icon name="check" size={10} strokeWidth={2.5} />
+                  {/if}
+                </span>
+              </label>
+
+              <span class="mc-phase-badge tabular-nums">{role.phaseLabel}</span>
+              <span class="mc-role-icon" aria-hidden="true">
+                <Icon name={role.icon} size={13} />
+              </span>
+              <span class="mc-role-name truncate">{rTitle}</span>
+            </div>
+
+            <div class="mc-role-controls">
+              <span class="mc-lane-badge status-{badge.tone} tabular-nums">
+                {#if isLaneRunning}
+                  <span class="mc-live-dot" aria-hidden="true"></span>
+                {/if}
+                {badge.text}
+              </span>
+
+              <select
+                class="mc-model-select"
+                value={roleModels?.[role.id] || ''}
+                disabled={isLaneRunning || launching}
+                aria-label={$t('swarmMaster.matrix.modelAria', { role: rTitle })}
+                on:change={(e) => setRoleModel(role.id, e.currentTarget.value)}
+              >
+                <option value="">{$t('swarmMaster.matrix.defaultModel')}</option>
+                {#each safeProfiles as profile (profile.id)}
+                  <option value={profile.id}>{profileOptionLabel(profile)}</option>
+                {/each}
+              </select>
+            </div>
+          </div>
+
+          {#if rationale}
+            <div class="mc-rationale-line truncate" title={maskPathsInText(rationale, $privacyConfig)}>
+              <Icon name="sparkles" size={11} />
+              <span class="truncate">{maskPathsInText(rationale, $privacyConfig)}</span>
+            </div>
+          {/if}
+
+          <!-- Sub-Task Prompt Textarea -->
+          <textarea
+            class="mc-role-textarea"
+            rows="2"
+            value={roleTasks?.[role.id] || ''}
+            disabled={launching}
+            placeholder={rPlaceholder}
+            aria-label={$t('swarmMaster.matrix.taskPromptAria', { role: rTitle })}
+            on:input={(e) => setRoleTask(role.id, e.currentTarget.value)}
+            on:keydown={(e) => handleRolePromptKeydown(e, role.id, isLaneRunning)}
+          ></textarea>
+
+          <!-- Live Mini Status Line -->
+          {#if liveLine}
+            <div class="mc-role-live live-{liveLine.tone}" title={liveLine.text}>
+              <Icon name={liveLine.icon} size={11} />
+              <span class="truncate privacy-blur-target">{liveLine.text}</span>
+            </div>
+          {/if}
+
+          <!-- Inline Quick-Steer Input (when toggled on a running module) -->
+          {#if isLaneRunning && quickSteerRole === role.id}
+            <div class="mc-quick-steer">
+              <input
+                bind:this={quickSteerInputEl}
+                type="text"
+                class="mc-steer-input"
+                bind:value={quickSteerText}
+                disabled={quickSteerBusy}
+                placeholder={$t('swarmMaster.matrix.steerPlaceholder', { role: rTitle })}
+                aria-label={$t('swarmMaster.matrix.steerPlaceholder', { role: rTitle })}
+                on:keydown={(e) => handleQuickSteerKeydown(e, role.id)}
+              />
+              <button
+                type="button"
+                class="mc-mini-btn accent"
+                disabled={quickSteerBusy || !quickSteerText.trim()}
+                on:click={() => submitQuickSteer(role.id)}
+              >
+                <Icon name="send" size={11} />
+                <span>{$t('swarmMaster.matrix.steerSend')}</span>
+              </button>
+            </div>
+          {/if}
+
+          <!-- Per-Module Action Row -->
+          <div class="mc-role-actions">
+            {#if isLaneRunning}
+              <button
+                type="button"
+                class="mc-mini-btn accent"
+                class:active={quickSteerRole === role.id}
+                disabled={typeof onDispatchRole !== 'function' && typeof onBroadcastCommand !== 'function'}
+                on:click={() => toggleQuickSteer(role.id)}
+              >
+                <Icon name={quickSteerRole === role.id ? 'x' : 'send'} size={11} />
+                <span>
+                  {quickSteerRole === role.id
+                    ? $t('swarmMaster.matrix.steerClose')
+                    : $t('swarmMaster.matrix.steerBtn')}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="mc-mini-btn danger"
+                disabled={cancellingRole === role.id || typeof onCancelRole !== 'function'}
+                on:click={() => handleCancelRole(role.id)}
+              >
+                <Icon name="square" size={10} />
+                <span>{$t('swarmMaster.matrix.stopRoleBtn')}</span>
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="mc-mini-btn accent"
+                disabled={dispatchingRole === role.id || launching || typeof onDispatchRole !== 'function'}
+                on:click={() => handleDispatchRole(role.id)}
+              >
+                {#if dispatchingRole === role.id}
+                  <span class="mc-spinner sm" aria-hidden="true"></span>
+                  <span>{$t('swarmMaster.matrix.dispatchingRoleBtn')}</span>
+                {:else}
+                  <Icon name="play" size={10} />
+                  <span>{$t('swarmMaster.matrix.dispatchRoleBtn')}</span>
+                {/if}
+              </button>
+            {/if}
+
+            <button
+              type="button"
+              class="mc-mini-btn ghost mc-logs-btn"
+              disabled={typeof onFocusRole !== 'function'}
+              on:click={() => onFocusRole && onFocusRole(role.id)}
+            >
+              <Icon name="terminal" size={11} />
+              <span>{$t('swarmMaster.matrix.viewLogsBtn')}</span>
+            </button>
+          </div>
+        </article>
+      {/each}
+    </div>
+  </div>
+
+  <!-- Section C: Commander Command Bar & Collapsible Dispatch Log -->
+  <div class="mc-section mc-command-section">
+    <div class="mc-section-head">
+      <div class="mc-section-title">
+        <span class="mc-section-code">C</span>
+        <span>{$t('swarmMaster.command.sectionTitle')}</span>
+      </div>
+    </div>
+
+    <div class="mc-scope-pills" role="group" aria-label={$t('swarmMaster.command.sectionTitle')}>
+      <button
+        type="button"
+        class="mc-scope-pill"
+        class:active={commandScope === 'all'}
+        on:click={() => (commandScope = 'all')}
+      >
+        <Icon name="radio" size={11} />
+        <span>{$t('swarmMaster.command.scopeAll')}</span>
+      </button>
+      {#each MASTER_ROLES as role (role.id)}
+        <button
+          type="button"
+          class="mc-scope-pill tone-{role.tone}"
+          class:active={commandScope === role.id}
+          on:click={() => (commandScope = role.id)}
+        >
+          <span>{$t(`swarmMaster.roles.${role.localeKey}.short`)}</span>
+        </button>
+      {/each}
+    </div>
+
+    <div class="mc-cmd-input-row">
+      <input
+        type="text"
+        class="mc-cmd-input"
+        bind:value={commandText}
+        disabled={commandBusy || typeof onBroadcastCommand !== 'function'}
+        placeholder={commandScope === 'all'
+          ? $t('swarmMaster.command.inputPlaceholderAll')
+          : $t('swarmMaster.command.inputPlaceholderRole', {
+              role: roleTitle(commandScope, $t),
+            })}
+        aria-label={$t('swarmMaster.command.sectionTitle')}
+        on:keydown={handleCommandKeydown}
+      />
+      <button
+        type="button"
+        class="mc-btn mc-btn-accent mc-cmd-send"
+        disabled={commandBusy || !commandText.trim() || typeof onBroadcastCommand !== 'function'}
+        on:click={handleBroadcastCommand}
+      >
+        {#if commandBusy}
+          <span class="mc-spinner sm" aria-hidden="true"></span>
+          <span>{$t('swarmMaster.command.sendingBtn')}</span>
+        {:else}
+          <Icon name="send" size={12} />
+          <span>{$t('swarmMaster.command.sendBtn')}</span>
+        {/if}
+      </button>
+    </div>
+
+    <!-- Collapsible Dispatch Log -->
+    <div class="mc-log-box">
+      <button
+        type="button"
+        class="mc-log-toggle"
+        aria-expanded={logExpanded}
+        on:click={() => (logExpanded = !logExpanded)}
+      >
+        <span class="mc-log-toggle-left">
+          <Icon name="list" size={12} />
+          <span>{$t('swarmMaster.log.title')}</span>
+          <span class="mc-log-count tabular-nums">{dispatchLogEntries.length}</span>
+        </span>
+        <Icon name={logExpanded ? 'chevron-up' : 'chevron-down'} size={13} />
+      </button>
+
+      {#if logExpanded}
+        <div class="mc-log-body">
+          {#if dispatchLogEntries.length === 0}
+            <div class="mc-log-empty">{$t('swarmMaster.log.empty')}</div>
+          {:else}
+            <ul class="mc-log-list">
+              {#each dispatchLogEntries as item (item.id)}
+                <li class="mc-log-item">
+                  <span class="mc-log-time tabular-nums">
+                    {item.timestamp ? formatTime(item.timestamp) : '--:--:--'}
+                  </span>
+                  <span class="mc-log-kind kind-{item.kind}">
+                    {logKindLabel(item.kind, $t)}
+                  </span>
+                  <span class="mc-log-scope">
+                    {item.scope === 'all'
+                      ? $t('swarmMaster.command.scopeAll')
+                      : roleShort(item.scope, $t)}
+                  </span>
+                  <span class="mc-log-msg truncate privacy-blur-target" title={item.text}>
+                    {item.text}
+                  </span>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  </div>
+</section>
+
+<style>
+  .mc-console {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    padding: 12px;
+    color: var(--text-primary);
+    min-width: 0;
+  }
+
+  .mc-console.compact {
+    gap: 8px;
+    padding: 9px;
+    border-radius: var(--radius-md);
+  }
+
+  .mc-console.fullscreen {
+    height: 100%;
+    overflow-y: auto;
+    border-radius: var(--radius-md);
+  }
+
+  /* ==================== Header Strip ==================== */
+  .mc-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-bottom: 9px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .mc-header-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+  }
+
+  .mc-brand-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .mc-title-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .mc-title {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+  }
+
+  .mc-case-tag {
+    max-width: 140px;
+    font-size: var(--text-2xs);
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-full);
+    padding: 1px 7px;
+  }
+
+  .mc-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 20px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    white-space: nowrap;
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+
+  .mc-status-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-full);
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .mc-status-pill.tone-running {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .mc-status-pill.tone-running .mc-status-dot {
+    background: var(--accent);
+    animation: cap-pulse 1.4s ease-in-out infinite;
+  }
+
+  .mc-status-pill.tone-blocked {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .mc-status-pill.tone-blocked .mc-status-dot {
+    background: var(--status-warning);
+  }
+
+  .mc-status-pill.tone-completed {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .mc-status-pill.tone-completed .mc-status-dot {
+    background: var(--status-success);
+  }
+
+  .mc-status-pill.tone-stopped {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+  }
+
+  .mc-status-pill.tone-stopped .mc-status-dot {
+    background: var(--status-danger);
+  }
+
+  .mc-header-controls {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .mc-mode-seg {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    padding: 2px;
+    gap: 2px;
+  }
+
+  .mc-seg-btn {
+    height: 20px;
+    padding: 0 7px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .mc-seg-btn:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+
+  .mc-seg-btn.active {
+    background: var(--bg-active);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .mc-seg-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .mc-chip-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .mc-chip-btn:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .mc-chip-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .mc-inf-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    font-size: var(--text-md);
+    line-height: 1;
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .mc-inf-btn:hover:not(:disabled) {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+
+  .mc-inf-btn.active {
+    background: var(--status-purple-bg);
+    border-color: var(--status-purple-border);
+    color: var(--status-purple);
+  }
+
+  .mc-inf-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .mc-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .mc-icon-btn:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  /* ==================== Sections ==================== */
+  .mc-section {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .mc-section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .mc-section-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+    letter-spacing: 0.01em;
+  }
+
+  .mc-section-code {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 16px;
+    height: 16px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    font-weight: 700;
+    color: var(--text-muted);
+  }
+
+  .mc-shortcut-hint {
+    font-size: var(--text-2xs);
+    color: var(--text-faint);
+    font-family: var(--font-mono);
+  }
+
+  /* ==================== Section A: Mission ==================== */
+  .mc-goal-input {
+    width: 100%;
+    padding: 8px 10px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    color: var(--text-primary);
+    font-size: var(--text-sm);
+    line-height: var(--leading-normal);
+    resize: vertical;
+    min-height: 54px;
+    outline: none;
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  }
+
+  .mc-console.compact .mc-goal-input {
+    min-height: 44px;
+    padding: 6px 8px;
+    font-size: var(--text-xs);
+  }
+
+  .mc-goal-input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .mc-goal-input:hover:not(:disabled) {
+    border-color: var(--border-strong);
+  }
+
+  .mc-goal-input:focus {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .mc-context-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .mc-ctx-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    min-width: 0;
+  }
+
+  .mc-ctx-chip.interactive {
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast);
+  }
+
+  .mc-ctx-chip.interactive:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .mc-ctx-chip.has-val {
+    color: var(--text-secondary);
+    border-color: var(--border-strong);
+  }
+
+  .mc-ctx-chip.tone-accent {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .mc-ctx-key {
+    font-weight: 600;
+    opacity: 0.85;
+    flex-shrink: 0;
+  }
+
+  .mc-ctx-val {
+    font-family: var(--font-mono);
+    max-width: 180px;
+  }
+
+  .mc-ctx-sub {
+    padding: 0 4px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    flex-shrink: 0;
+  }
+
+  .mc-action-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+
+  .mc-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast),
+      opacity var(--transition-fast);
+  }
+
+  .mc-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .mc-btn-primary {
+    background: var(--accent);
+    color: var(--text-inverse);
+    flex: 1 1 auto;
+  }
+
+  .mc-btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
+  .mc-btn-secondary {
+    background: var(--bg-elevated);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+  }
+
+  .mc-btn-secondary:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+  }
+
+  .mc-btn-accent {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .mc-btn-accent:hover:not(:disabled) {
+    background: var(--bg-active);
+  }
+
+  .mc-btn-danger {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+    flex: 1 1 auto;
+  }
+
+  .mc-btn-danger:hover:not(:disabled) {
+    border-color: var(--status-danger);
+  }
+
+  .mc-plan-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--status-purple-bg);
+    border: 1px solid var(--status-purple-border);
+  }
+
+  .mc-plan-banner-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .mc-plan-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    color: var(--status-purple);
+  }
+
+  .mc-plan-banner-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .mc-plan-mode-pill {
+    padding: 1px 6px;
+    border-radius: var(--radius-full);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    font-size: var(--text-2xs);
+    color: var(--text-secondary);
+  }
+
+  .mc-plan-text {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    line-height: var(--leading-normal);
+  }
+
+  .mc-error-banner {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--status-danger-bg);
+    border: 1px solid var(--status-danger-border);
+    color: var(--status-danger);
+    font-size: var(--text-xs);
+  }
+
+  .mc-error-text {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .mc-dismiss-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: inherit;
+    opacity: 0.7;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .mc-dismiss-btn:hover {
+    opacity: 1;
+    background: var(--bg-subtle);
+  }
+
+  /* ==================== Section B: Sub-Module Matrix ==================== */
+  .mc-matrix-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .mc-count-pill {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-full);
+    padding: 1px 7px;
+  }
+
+  .mc-link-btn {
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .mc-link-btn:hover {
+    text-decoration: underline;
+  }
+
+  .mc-matrix {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 7px;
+  }
+
+  .mc-console.fullscreen:not(.compact) .mc-matrix {
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+  }
+
+  .mc-role-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 9px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    border-left: 2px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    min-width: 0;
+    transition:
+      border-color var(--transition-fast),
+      background var(--transition-fast);
+  }
+
+  .mc-role-card.selected {
+    border-color: var(--border-default);
+  }
+
+  .mc-role-card.tone-info.selected {
+    border-left-color: var(--status-info);
+  }
+
+  .mc-role-card.tone-warning.selected {
+    border-left-color: var(--status-warning);
+  }
+
+  .mc-role-card.tone-purple.selected {
+    border-left-color: var(--status-purple);
+  }
+
+  .mc-role-card.tone-success.selected {
+    border-left-color: var(--status-success);
+  }
+
+  .mc-role-card.is-running {
+    background: var(--bg-active);
+    border-color: var(--accent-border);
+  }
+
+  .mc-role-card.is-blocked {
+    border-color: var(--status-warning-border);
+  }
+
+  .mc-role-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .mc-role-id {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .mc-check-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+
+  .mc-checkbox {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    margin: 0;
+    cursor: pointer;
+  }
+
+  .mc-checkbox:disabled {
+    cursor: not-allowed;
+  }
+
+  .mc-check-box {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 14px;
+    height: 14px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-input);
+    color: var(--text-inverse);
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .mc-role-card.selected .mc-check-box {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+
+  .mc-phase-badge {
+    font-family: var(--font-mono);
+    font-size: var(--text-2xs);
+    font-weight: 700;
+    padding: 0 4px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .mc-role-card.tone-info .mc-phase-badge,
+  .mc-role-card.tone-info .mc-role-icon {
+    color: var(--status-info);
+  }
+
+  .mc-role-card.tone-warning .mc-phase-badge,
+  .mc-role-card.tone-warning .mc-role-icon {
+    color: var(--status-warning);
+  }
+
+  .mc-role-card.tone-purple .mc-phase-badge,
+  .mc-role-card.tone-purple .mc-role-icon {
+    color: var(--status-purple);
+  }
+
+  .mc-role-card.tone-success .mc-phase-badge,
+  .mc-role-card.tone-success .mc-role-icon {
+    color: var(--status-success);
+  }
+
+  .mc-role-icon {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .mc-role-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .mc-role-controls {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+
+  .mc-lane-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--radius-full);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    white-space: nowrap;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+  }
+
+  .mc-lane-badge.status-running {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .mc-lane-badge.status-waiting,
+  .mc-lane-badge.status-pending {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .mc-lane-badge.status-blocked {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .mc-lane-badge.status-completed {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .mc-lane-badge.status-error,
+  .mc-lane-badge.status-stopped {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+  }
+
+  .mc-live-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: var(--radius-full);
+    background: currentColor;
+    animation: cap-pulse 1.3s ease-in-out infinite;
+  }
+
+  .mc-model-select {
+    height: 20px;
+    max-width: 126px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    outline: none;
+    cursor: pointer;
+  }
+
+  .mc-console.compact .mc-model-select {
+    max-width: 102px;
+  }
+
+  .mc-model-select:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .mc-model-select:focus {
+    border-color: var(--accent);
+  }
+
+  .mc-model-select:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  .mc-rationale-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-2xs);
+    color: var(--status-purple);
+    min-width: 0;
+  }
+
+  .mc-role-textarea {
+    width: 100%;
+    padding: 6px 8px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+    resize: none;
+    min-height: 44px;
+    outline: none;
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  }
+
+  .mc-role-textarea::placeholder {
+    color: var(--text-faint);
+  }
+
+  .mc-role-textarea:hover:not(:disabled) {
+    border-color: var(--border-default);
+  }
+
+  .mc-role-textarea:focus {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .mc-role-live {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    font-size: var(--text-2xs);
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+    min-width: 0;
+  }
+
+  .mc-role-live.live-running {
+    color: var(--accent);
+  }
+
+  .mc-role-live.live-completed {
+    color: var(--status-success);
+  }
+
+  .mc-role-live.live-blocked,
+  .mc-role-live.live-waiting {
+    color: var(--status-warning);
+  }
+
+  .mc-role-live.live-error {
+    color: var(--status-danger);
+    background: var(--status-danger-bg);
+  }
+
+  .mc-role-live.live-info {
+    color: var(--status-info);
+  }
+
+  .mc-quick-steer {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .mc-steer-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--accent-border);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    outline: none;
+  }
+
+  .mc-steer-input:focus {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .mc-role-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .mc-mini-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .mc-mini-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .mc-mini-btn.accent {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .mc-mini-btn.accent:hover:not(:disabled),
+  .mc-mini-btn.accent.active {
+    background: var(--bg-active);
+    border-color: var(--accent);
+  }
+
+  .mc-mini-btn.danger {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+  }
+
+  .mc-mini-btn.danger:hover:not(:disabled) {
+    border-color: var(--status-danger);
+  }
+
+  .mc-mini-btn.ghost {
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-muted);
+  }
+
+  .mc-mini-btn.ghost:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .mc-logs-btn {
+    margin-left: auto;
+  }
+
+  /* ==================== Section C: Command Bar & Dispatch Log ==================== */
+  .mc-command-section {
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .mc-scope-pills {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .mc-scope-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 21px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .mc-scope-pill:hover {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+
+  .mc-scope-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .mc-scope-pill.tone-info.active {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .mc-scope-pill.tone-warning.active {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .mc-scope-pill.tone-purple.active {
+    background: var(--status-purple-bg);
+    border-color: var(--status-purple-border);
+    color: var(--status-purple);
+  }
+
+  .mc-scope-pill.tone-success.active {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .mc-cmd-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .mc-cmd-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    outline: none;
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  }
+
+  .mc-cmd-input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .mc-cmd-input:hover:not(:disabled) {
+    border-color: var(--border-strong);
+  }
+
+  .mc-cmd-input:focus {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .mc-cmd-send {
+    flex-shrink: 0;
+  }
+
+  .mc-log-box {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    overflow: hidden;
+  }
+
+  .mc-log-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    width: 100%;
+    height: 26px;
+    padding: 0 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .mc-log-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .mc-log-toggle-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .mc-log-count {
+    padding: 0 5px;
+    border-radius: var(--radius-full);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: var(--text-2xs);
+  }
+
+  .mc-log-body {
+    border-top: 1px solid var(--border-subtle);
+    max-height: 170px;
+    overflow-y: auto;
+    padding: 5px 7px;
+  }
+
+  .mc-console.compact .mc-log-body {
+    max-height: 130px;
+  }
+
+  .mc-log-empty {
+    font-size: var(--text-2xs);
+    color: var(--text-faint);
+    padding: 6px 2px;
+    text-align: center;
+  }
+
+  .mc-log-list {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .mc-log-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-2xs);
+    min-width: 0;
+    line-height: var(--leading-tight);
+  }
+
+  .mc-log-time {
+    font-family: var(--font-mono);
+    color: var(--text-faint);
+    flex-shrink: 0;
+  }
+
+  .mc-log-kind {
+    padding: 0 4px;
+    border-radius: var(--radius-xs);
+    font-weight: 600;
+    flex-shrink: 0;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+  }
+
+  .mc-log-kind.kind-plan {
+    background: var(--status-purple-bg);
+    color: var(--status-purple);
+  }
+
+  .mc-log-kind.kind-dispatch {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .mc-log-kind.kind-steer,
+  .mc-log-kind.kind-chat {
+    background: var(--status-info-bg);
+    color: var(--status-info);
+  }
+
+  .mc-log-kind.kind-stop {
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+  }
+
+  .mc-log-kind.kind-milestone {
+    background: var(--status-success-bg);
+    color: var(--status-success);
+  }
+
+  .mc-log-scope {
+    color: var(--text-muted);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+
+  .mc-log-msg {
+    color: var(--text-secondary);
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  /* ==================== Spinner ==================== */
+  .mc-spinner {
+    width: 12px;
+    height: 12px;
+    border-radius: var(--radius-full);
+    border: 1.75px solid currentColor;
+    border-top-color: transparent;
+    animation: cap-spin 0.7s linear infinite;
+    flex-shrink: 0;
+  }
+
+  .mc-spinner.sm {
+    width: 10px;
+    height: 10px;
+  }
+
+  .mc-spinner.dark {
+    border-color: var(--text-inverse);
+    border-top-color: transparent;
+  }
+</style>

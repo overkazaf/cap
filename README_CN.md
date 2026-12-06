@@ -11,12 +11,13 @@
 
 <p align="center">
   <strong>Capture（捕获）· Analyze（剖析）· Publish（发布）—— 自主多智能体移动逆向与 HTTP(S) MITM 工作台</strong><br>
-  极简 4 工作区原生桌面 GUI · 4 专家 AI 逆向蜂群（22 工具）· 四维防叙事固着审计保险库 · 全屏 TUI · Android 守护 APK v1.3.2 · 中英双语
+  极简 4 工作区原生桌面 GUI · 4 专家 AI 逆向蜂群与总控台（22 工具）· 60fps 3D 证据黑板 · AI 靶标突破 · Cipher 模块副驾驶 · 四维防叙事固着审计保险库 · 全屏 TUI · Android 守护 APK v1.3.3 · 中英双语
 </p>
 
 <p align="center">
   <a href="README.md">English</a> ·
   <a href="https://overkazaf.github.io/cap/">文档与预览站</a> ·
+  <a href="https://discord.gg/yz6QDy4WCK">Discord 社区</a> ·
   <a href="#设计理念">设计理念</a> ·
   <a href="#产品界面预览">界面预览</a> ·
   <a href="#安装与构建">安装与构建</a> ·
@@ -34,9 +35,9 @@
 
 | 阶段 | 工作区范围 | 闭环职责 |
 | :--- | :--- | :--- |
-| **C · Capture（捕获）** | `总览 (⌘1)` · `抓包 (⌘2)` | 采集一手现场事实——实时 HTTPS 流量（`MITM 代理` + `Android 守护 APK v1.3.2`）、静态 APK 与原生二进制（`一键 APK 自动初筛`，内置 ELF 校验主 `.so` 排序与纯 Go `PT_DYNAMIC` 无节头恢复）及授权站点资产侦察（`Site Recon & Nmap`）。 |
-| **A · Analyze（剖析）** | `逆向 (⌘3)` · `AI 蜂群 (⌘I)` | 将黑盒流量与二进制转化为实证白盒逻辑——**自主 4 专家多智能体逆向蜂群**（22 全生命周期工具、自适应依赖门控 DAG、交互式调用链图谱、**四维防叙事固着审计**）、`DeepTrace`、`r2` / `JADX↔JNI`、`Frida Studio`、`Unidbg / Qiling / angr`、`CryptoLab / DFA` 以及逐字节 `签名一致性校验`。 |
-| **P · Publish（发布）** | `发布 (⌘4)` · `归档保险库` | 交付长期可复现的工程资产——将验通的算法晋升为生产级 `/gw/<slug>` Open API 服务（`服务网关 Pro` 含代理/设备/账号/托管签名 Worker 池、OpenAPI 3.0.3 与 Docker/Compose），封存带 SHA-256 清单的案例归档保险库（`~/.cap/cases/<id>/`），并一键产出 Markdown 或单文件学术级 `arXiv HTML` 逆向技术报告。 |
+| **C · Capture（捕获）** | `总览 (⌘1)` · `抓包 (⌘2)` | 在**统一本地目录 RE 工作区**中面向 **5 大目标平台**（Android / iOS / Web H5 / 小程序 / 桌面端）采集一手现场事实——实时 HTTPS 流量（`MITM 代理` + **8 项 AI 抓包医生** + **预置逆向 AVD 管理器** + `Android 守护 APK v1.3.3`）、**AI 靶标突破**定位、静态 APK/二进制（`一键 APK 自动初筛`，含 ELF 校验主 `.so` 排序与纯 Go `PT_DYNAMIC` 恢复）及授权站点侦察（`Site Recon & Nmap`）。 |
+| **A · Analyze（剖析）** | `逆向 (⌘3)` · `AI 蜂群 (⌘I)` · `Cipher 副驾驶 (⌘/)` | 将黑盒流量与二进制转化为实证白盒逻辑——**自主 4 专家多智能体逆向蜂群与总控台**（22 工具、自适应门控 DAG、阶段进度交接轨道、崩溃安全断点续跑、`<= 5` 关键结论简报蒸馏、**60fps 3D 证据黑板**、交互式调用链图谱、**四维防叙事固着审计**）、侧停 **Cipher 模块副驾驶**、`DeepTrace`、`r2` / `JADX↔JNI`、`Frida Studio`（AI 脚本共写与 Android 14–15 顾问）、`Unidbg / Qiling / angr`、`CryptoLab / DFA` 及逐字节 `签名一致性校验`。 |
+| **P · Publish（发布）** | `发布 (⌘4)` · `归档保险库` | 交付长期可复现的工程资产——通过**先还原后发布网关向导**（本地还原评估 + 真实 HTTP 200 实测验证）将验通算法晋升为 `/gw/<slug>` Open API 服务（`服务网关 Pro` 含代理/设备/账号/托管 Worker 池、OpenAPI 3.0.3 与 Docker/Compose），触发 **8 渠道机器人通知**，封存带 SHA-256 清单的案例归档保险库（`~/.cap/cases/<id>/`），并一键产出 Markdown 或单文件学术 `arXiv HTML` 报告。 |
 
 **为什么是递归闭环？**
 - **宏观递归（`P ↺ C` 跨版本演进）**：线上协议会不断变更——当目标 App 轮换盐值、升级 Native 签名库或返回 `401/403` 风控挑战时，**已发布**网关的遥测告警与新抓流量直接回流至 **Capture**，触发差分 **Analyze**（`签名一致性比对`、`ExecTrace Diff`、**双层理由校验黑板修正** + 下游定向重跑、`AI 自动自愈`），并在不中断下游业务的前提下热替换签名器。
@@ -48,13 +49,27 @@
 
 > 以下 `@2x` Retina 截图均采集自内置 **Nordic Aurora（北欧极光）** 暗色主题（支持 `EN ↔ 简体中文` 与 4 套主题实时热切换）。全部演示数据均使用脱敏合成靶标（`com.novapay.client` / `novapay-release.apk` / `api.novapay.dev` / `libnovasign.so`）。
 
-### 自主多智能体逆向蜂群、交互式调用链图谱、四维审计保险库与技术报告工坊
+### 自主多智能体逆向蜂群、3D 证据黑板、AI 靶标突破、调用链图谱与四维审计保险库
 
 <p align="center">
-  <img src="docs/screenshots/ai-swarm-warroom.png" alt="全屏多智能体逆向蜂群作战室 — 4 专家泳道、自适应 DAG、3D 旁路简报与实时指挥" width="100%">
+  <img src="docs/screenshots/ai-swarm-warroom.png" alt="全屏多智能体逆向蜂群作战室 — 总控编排台、4 阶段进度交接轨道、崩溃安全断点续跑与 <= 5 关键结论简报蒸馏" width="100%">
   <br>
-  <strong>全屏多智能体逆向蜂群作战室（<code>⌘I</code>）—— 4 专家并行泳道、自适应 DAG 与 3D 旁路进度简报</strong><br>
-  <em>支持 <code>2×2 网格 | 4 列 | 聚焦 | 调用链图谱</code> 多布局切换，4 位专家（<code>01 Static Analyst</code>、<code>02 Dynamic Debugger</code>、<code>03 Algo Restorer</code>、<code>04 Service Deployer</code>）各自独立绑定最优模型（如 <code>glm-5.3</code>、<code>deepseek-v4-flash</code>、<code>glm-5.3-flash</code>），基于实证前置条件的<strong>自适应 DAG</strong> 调度、5/5 实证里程碑、自动滚动<strong>上下文记忆压缩</strong>、非阻塞 <strong>3D 旁路进度简报</strong>右栏，以及底部<strong>运行中实时纠偏</strong> / 对话续跑（内联 <code>Swap APK</code> 与 <code>Switch Device</code>）。</em>
+  <strong>全屏多智能体逆向蜂群作战室（<code>⌘I</code>）—— 总控编排台、4 阶段进度交接轨道与 <code>&lt;= 5</code> 关键结论简报蒸馏</strong><br>
+  <em>全屏作战室协同调度 4 位专家（<code>01 Static Analyst</code>、<code>02 Dynamic Debugger</code>、<code>03 Algo Restorer</code>、<code>04 Service Deployer</code>），左侧集成 <strong>Swarm 总控编排台</strong>（自定义分模块 <code>RoleTasks</code>、AI 一键拆解任务、单角色隔离取消与广播/定向指挥栏），内置清晰的 <strong>4 阶段进度与交接轨道</strong>（显式区分 <code>阶段暂停</code> 与 <code>门禁通过 / 可推进</code> 并提供一键 <code>推进 →</code> 按钮）、退出同步落盘的<strong>崩溃安全断点续跑</strong>（默认恢复检查点，重置需二次确认 <code>全新重跑</code>），右侧由<strong>旁路简报蒸馏器</strong>将高频汇报收敛为 <code>&lt;= 5</code> 条核心结论。</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/blackboard-3d.png" alt="交互式 3D 证据黑板 — 60fps 单 Canvas 2D 离屏精灵引擎、5 空间阶段平面与实时证据修订" width="100%">
+  <br>
+  <strong>交互式 3D 证据黑板（<code>笔记本 / 蜂群 → 3D 黑板</code>）</strong><br>
+  <em>纯单画布 2D 离屏精灵空间引擎，在 macOS WKWebView 中锁定 <strong>60fps 流畅交互</strong>且<strong>空闲 0% CPU/GPU 占用</strong>。将抓包、静态、Frida 动态转储与算法结论组织在 <strong>5 大空间阶段平面</strong>（<code>01 流量 → 02 静态 → 03 动态 → 04 仿真 → 05 综合</code>），支持点击审阅、带审计留痕的 <code>[USER-VERIFIED vN]</code> 实时证据修订及一键触发下游流水线重跑。</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/ai-target-breakthrough.png" alt="AI 靶标突破工作台 — AI 关键包发现、请求/参数/签名/鉴权链解剖档案与零拷贝流水线派发" width="100%">
+  <br>
+  <strong>AI 靶标突破工作台（<code>抓包 → Flows → AI 突破</code>）</strong><br>
+  <em>以自然语言目标在抓包流量中智能锁定核心接口，生成结构化<strong>请求 / 参数 / 签名 / 鉴权链解剖档案</strong>与前置 Token 血缘关系，支持一键钉选至 <strong>3D 证据黑板</strong>并零拷贝派发至 <code>DeepTrace</code>、<code>Frida Studio</code>、<code>算法仿真</code>、<code>服务网关</code> 或 <code>AI 蜂群</code>。</em>
 </p>
 
 <p align="center">
@@ -78,13 +93,34 @@
   <em>横向并行对比多个模型配置（如 <code>deepseek-v4-flash</code> / <code>glm-5.3</code> / <code>glm-5.3-flash</code>）的步数、耗时、Token 消耗与结论共识，注入自定义 <code>SKILL.md</code> 逆向技能，并一键生成发布级 <code>reverse-writeup</code>（Markdown + Mermaid + 证据表）或单文件学术 <code>arxiv-writeup</code> HTML 预印本，支持沙盒预览、Format PASS 格式校验与安全二步确认删除。</em>
 </p>
 
-### 极简 4 工作区桌面壳、一键 APK 自动初筛与三层新手引导
+### 5 平台总览中枢、统一 RE 工作区、Cipher 副驾驶、Frida AI 工作室与 8 项抓包医生
 
 <p align="center">
-  <img src="docs/screenshots/pipeline-hub.png" alt="总览工作区 (⌘1) — 极简 4 工作区侧边栏、5 阶段可视化 DAG 与一键 APK 自动初筛" width="100%">
+  <img src="docs/screenshots/pipeline-hub.png" alt="总览工作区 (⌘1) — 全局工作区切换器、录屏路径隐私脱敏、5 平台自适应逆向流水线与 5 阶段 DAG" width="100%">
   <br>
-  <strong>总览中心（<code>⌘1</code>）—— 极简 4 工作区架构、5 阶段 DAG 与一键 APK 自动初筛</strong><br>
-  <em>全面收束为 4 大核心工作区（<code>总览 ⌘1</code> · <code>抓包 ⌘2</code> · <code>逆向 ⌘3</code> · <code>发布 ⌘4</code>，底栏仅保留 <code>偏好设置 ⌘,</code> 与 <code>折叠 ⌘B</code>），搭配极简 4 控件顶栏（<code>AI Agent ⌘I</code>、一键代理开关、快捷笔记 <code>⌘J</code>、<code>⋮</code> 菜单）。集成 5 阶段可视化 DAG、一键 6 步 APK 自动初筛（含 ELF 校验主 <code>.so</code> 排序与纯 Go <code>PT_DYNAMIC</code> 恢复）、案例笔记本、签名一致性校验与智能下一步推荐。</em>
+  <strong>总览中心（<code>⌘1</code>）—— 全局工作区切换、录屏路径脱敏与 5 平台自适应逆向流水线</strong><br>
+  <em>极简 4 工作区侧边栏（<code>总览 ⌘1</code> · <code>抓包 ⌘2</code> · <code>逆向 ⌘3</code> · <code>发布 ⌘4</code>）搭配全局<strong>工作区切换器</strong>、一键<strong>录屏本地路径脱敏</strong>（<code>Redact</code> / <code>Blur</code> / <code>Strict</code>）、<strong>5 平台自适应逆向工作流</strong>（Android / iOS / Web H5 / 小程序 / 桌面端）、AI 靶标突破入口、5 阶段可视化 DAG 与一键 APK 自动初筛。</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/workspace-cipher-copilot.png" alt="统一本地目录 RE 工作区与侧停 Cipher 上下文感知模块副驾驶" width="100%">
+  <br>
+  <strong>统一本地目录 RE 工作区与 Cipher 模块副驾驶（<code>⌘/</code>）</strong><br>
+  <em>多项目逆向进度看板与本地目录绑定（<code>cap workspace</code>），内置文件浏览器与工作区级隔离的 Flows / 网关 / 终端 / 归档；右侧停靠 <strong>Cipher 上下文感知副驾驶</strong>，支持实时 SSE 思考流、零 HTML 安全 GFM 表格渲染、运行中实时轻推（Nudge）、可配/无限循环轮次及一键可执行动作卡片。</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/frida-studio-ai.png" alt="Frida 工作室 — 全屏模式、AI 脚本共写器、一键沉淀 3D 黑板与 Android 14-15 稳定性顾问" width="100%">
+  <br>
+  <strong>Frida 动态工作室（<code>逆向 · ⌘3</code>）—— AI 脚本共写、3D 黑板沉淀与 Android 14–15 顾问</strong><br>
+  <em>支持全屏编辑模式、侧停 <strong>AI 脚本共写器</strong>、一键将 <strong>脚本 + 结构化日志</strong>沉淀至笔记与 <strong>3D 证据黑板</strong>，并内置 <strong>Android 14–15 稳定性与兼容性顾问</strong>（免 Zygote 的 Launch-Attach 启动附加、优雅进程回收及宿主/服务端版本对齐）。</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/capture-doctor-avd.png" alt="8 项 AI 抓包医生与预置逆向 AVD 管理器（Android 守护 APK v1.3.3）" width="100%">
+  <br>
+  <strong>8 项 AI 抓包医生与预置逆向 AVD 管理器（<code>抓包 · ⌘2</code>）</strong><br>
+  <em>自动化 <strong>8 项抓包链路实时探测与自愈引擎</strong>（代理监听、ADB、设备网络、设备代理、ADB Reverse、APEX 证书、守护 APK <code>v1.3.3</code>、TLS 流量），联动一键<strong>预置逆向 AVD 管理器</strong>（可 Root Pixel Android 13/14/15 镜像，支持模拟器 <code>adb root</code> / AOSP <code>su 0</code> 与 Android 11+ 设置页 CA 安装）。</em>
 </p>
 
 <p align="center">
@@ -147,22 +183,22 @@
   </tr>
 </table>
 
-### 手机端 Cap 代理守护伴侣 APK（`v1.3.2`）—— 断网守护与端内实时抓包
+### 手机端 Cap 代理守护伴侣 APK（`v1.3.3`）—— 断网守护与端内实时抓包
 
 <table>
   <tr>
     <td width="33.3%" valign="top" align="center">
-      <img src="docs/screenshots/android-companion-guard.png" alt="Cap 代理守护 APK v1.3.2 守护总览页" width="100%"><br>
+      <img src="docs/screenshots/android-companion-guard.png" alt="Cap 代理守护 APK v1.3.3 守护总览页" width="100%"><br>
       <strong>守护看门狗与 CA 信任审计</strong><br>
-      <sub>免 Root <code>WRITE_SECURE_SETTINGS</code> 与 Root VPN/iptables 双路径断网清理、USB <code>adb reverse</code> + <code>127.0.0.1</code> 回环兜底、一键连通性预检重连代理，以及零 Root <code>AndroidCAStore</code> + Android 14+ APEX Conscrypt 证书校验。</sub>
+      <sub>免 Root <code>WRITE_SECURE_SETTINGS</code> 与 Root VPN/iptables 双路径断网清理、模拟器 <code>adb root</code> / AOSP <code>su 0</code> 适配、USB <code>adb reverse</code> + <code>127.0.0.1</code> 回环兜底、一键连通性预检重连代理，以及零 Root <code>AndroidCAStore</code> + Android 11+ 设置页 CA 安装与 Android 14+ APEX Conscrypt 校验。</sub>
     </td>
     <td width="33.3%" valign="top" align="center">
-      <img src="docs/screenshots/android-companion-traffic.png" alt="Cap 代理守护 APK v1.3.2 实时流量页" width="100%"><br>
+      <img src="docs/screenshots/android-companion-traffic.png" alt="Cap 代理守护 APK v1.3.3 实时流量页" width="100%"><br>
       <strong>手机端实时流量查看器</strong><br>
       <sub>通过 <code>X-Cap-Token</code> 鉴权直连桌面代理回环接口，在手机端直接查看实时 <code>总流量 / Req/s / 流量大小</code> 指标、暂停/清空/配置端点，支持关键词检索与 <code>全部 / GET / POST / 4xx/5xx / HTTPS</code> 快速筛选。</sub>
     </td>
     <td width="33.3%" valign="top" align="center">
-      <img src="docs/screenshots/android-companion-detail.png" alt="Cap 代理守护 APK v1.3.2 流量详情弹窗" width="100%"><br>
+      <img src="docs/screenshots/android-companion-detail.png" alt="Cap 代理守护 APK v1.3.3 流量详情弹窗" width="100%"><br>
       <strong>三栏结构化请求详情弹窗</strong><br>
       <sub>内置 <code>概览 / 请求 / 响应</code> 三段式检查器，完整展示请求/响应头、Pretty JSON 高亮排版、二进制与截断标识，以及一键 <strong>复制 URL</strong> 与 <strong>复制 cURL</strong>。</sub>
     </td>
@@ -173,15 +209,18 @@
 
 ## 为什么选择 cap？
 
-现有抓包工具（Burp Suite、mitmproxy、HTTP Toolkit）主要服务于 Web 安全测试，而非**自动化移动端 App 逆向工程与接口服务化还原**。`cap` 将高性能 Go MITM 内核、极简 4 工作区 Wails 原生桌面工作台、带四维防叙事固着审计的 4 专家 AI 逆向蜂群、无闪烁全屏 TUI 与断网自愈 Android 守护伴侣 APK 打包进单一 Go 二进制：
+现有抓包工具（Burp Suite、mitmproxy、HTTP Toolkit）主要服务于 Web 安全测试，而非**自动化移动端 App 逆向工程与接口服务化还原**。`cap` 将高性能 Go MITM 内核、极简 4 工作区 Wails 原生桌面工作台、带总控台与四维防叙事固着审计的 4 专家 AI 逆向蜂群、60fps 3D 证据黑板、AI 靶标突破、Cipher 模块副驾驶、统一本地目录 RE 工作区、无闪烁全屏 TUI 与断网自愈 Android 守护伴侣 APK（`v1.3.3`）打包进单一 Go 二进制：
 
 | 能力 | Burp Suite | mitmproxy | HTTP Toolkit | **cap** |
 |------|:----------:|:---------:|:------------:|:-------:|
-| 自主多智能体逆向蜂群与无限会话 | ✗ | ✗ | ✗ | **✓ 4 专家 · 22 工具 · 自适应 DAG · 3D 简报 · 实时纠偏** |
+| 自主多智能体逆向蜂群与总控台 | ✗ | ✗ | ✗ | **✓ 4 专家 · 22 工具 · 阶段门禁轨道 · 崩溃安全续跑 · `<= 5` 简报蒸馏** |
+| 60fps 3D 证据黑板与 AI 靶标突破 | ✗ | ✗ | ✗ | **✓ 5 平面 2D 精灵引擎（空闲 0% GPU）· 请求解剖档案 · 零拷贝派发** |
+| Cipher 模块副驾驶与统一本地 RE 工作区 | ✗ | ✗ | ✗ | **✓ SSE 思考流 · 实时轻推 · 动作卡片 · 本地目录工作区（`cap workspace`）** |
 | 交互式调用链图谱与四维防固着审计 | ✗ | ✗ | ✗ | **✓ 4 层 SVG 图谱 + HTML 简报 · SHA-256 保险库 · 4D 评分与审查员** |
 | RE 技能库、多模型评测台与论文工坊 | ✗ | ✗ | ✗ | **✓ 9 内置 + `SKILL.md` 导入 · 横向对比 · Markdown & arXiv HTML** |
-| 极简 4 工作区桌面端与 5 阶段流水线 | ✗ | ✗ | ✗ | **✓ `⌘1–⌘4` 中枢 · ELF 校验自动初筛 · 签名校验 · 晋升签名器** |
-| 多模型 AI 诊断与自动自愈闭环 | ✗ | ✗ | ✗ | **✓ 7 套预设（OpenAI/Claude/Gemini/DeepSeek/GLM/Qwen/Ollama）· ≤5 轮自愈** |
+| 5 平台自适应流水线与录屏路径脱敏 | ✗ | ✗ | ✗ | **✓ Android/iOS/Web H5/小程序/桌面端 · Redact/Blur/Strict 隐私掩码** |
+| 多模型 AI 自愈与免费 DeepSeek 体验中继 | ✗ | ✗ | ✗ | **✓ 7 套预设 + 免费体验中继（C99 硬件指纹鉴权）· ≤5 轮自愈** |
+| 8 项 AI 抓包医生与预置逆向 AVD 管理 | ✗ | ✗ | ✗ | **✓ 8 项链路自愈 · 一键拉起可 Root Pixel Android 13/14/15 AVD** |
 | CLI 自动化 | ✗ 纯 GUI | ✓ mitmdump | ✗ 纯 GUI | **✓ 彩色 CLI + `--json`** |
 | 全屏交互式 TUI | ✗ | ✓ mitmproxy | ✗ | **✓ 分屏交互 (`cap tui`)** |
 | 原生桌面 GUI | ✗ Java/Swing | △ mitmweb (简陋) | ✓ Electron (重) | **✓ Wails v2 + Svelte 4** |
@@ -190,24 +229,25 @@
 | 多语言代码生成 | ✗ | △ curl + Python | ✗ | **✓ 5 种语言** |
 | 签名参数识别与算法推理 | ✗ | ✗ | ✗ | **✓ MD5/SHA/HMAC + 逐字节 Parity 门禁** |
 | 站点探测与 Nmap 端口扫描 | ✗ | ✗ | ✗ | **✓ DNS/WHOIS/TLS/指纹/子域名/Nmap + 原生 TCP** |
-| 逆向笔记本与自动脱敏报告 | △ Notes | ✗ | ✗ | **✓ 案例管理 / 证据板 / `⌘J` 抽屉 / 脱敏 MD 报告** |
+| 逆向笔记本与自动脱敏报告 | △ Notes | ✗ | ✗ | **✓ 案例管理 / 3D 证据黑板 / `⌘J` 抽屉 / 脱敏 MD 报告** |
 | 交互式新手引导与沙盒演练 | ✗ | ✗ | △ 文档 | **✓ 三层向导 / 5 步 APK 实战手册 / 实时清单 + SignLab** |
-| 静态分析与 DeepTrace | ✗ | ✗ | ✗ | **✓ 8 阶段实时 jadx / DEX / 6 泳道调用图** |
-| Frida 工作室与实时 Hook | ✗ | ✗ | ✗ | **✓ 服务端一键部署 / 在线热重载 / 追踪生成 Hook** |
+| 静态分析与 DeepTrace | ✗ | ✗ | ✗ | **✓ 8 阶段实时 jadx / DEX / 6 泳道调用图 + FlowSearchPicker** |
+| Frida 工作室与实时 Hook | ✗ | ✗ | ✗ | **✓ AI 脚本共写 / Android 14–15 顾问 / Launch-Attach / 3D 沉淀** |
 | 原生逆向与算法仿真 (r2/Unidbg/Qiling/angr) | ✗ | ✗ | ✗ | **✓ r2/ELF (`PT_DYNAMIC`)/iOS Mach-O / 自动补环境 / JADX↔JNI / 符号桥接** |
 | 反混淆、反调试与 VMP 逆向 | ✗ | ✗ | ✗ | **✓ 13 种加固 / OLLVM / 内联 SVC / VMP 追踪** |
 | 执行追踪与污点分析 | ✗ | ✗ | ✗ | **✓ 多格式解析 / 寄存器+内存污点 / ASLR Diff / Tenet** |
 | 密码学工坊与白盒 AES DFA | ✗ | ✗ | ✗ | **✓ 34+ 算子 (SM4/AES/ChaCha20) / Protobuf AST / 第 9 轮 DFA** |
 | 现代 TLS / mTLS 与证书诊断 | ✗ | △ 基础 | △ 基础 | **✓ 6 套 TLS/JA3 / APK 证书与 Pin 扫描 / mTLS / Flutter & Cronet** |
-| 生产级服务化网关 (Open API) | ✗ | ✗ | ✗ | **✓ 代理/设备/账号池 / 托管 Worker 池 / 缓存 / 熔断 / Prom 与 Docker** |
-| 一键连接 Android 与断网自愈 | ✗ | ✗ | △ 依赖 App | **✓ ADB 直连 + 免 Root 守护 APK v1.3.2 看门狗** |
-| 证书注入 (Android 7–15) 与 SSL 脱钉 | △ 手动 | ✗ 手动 | ✓ 仅证书 | **✓ APEX Conscrypt / Magisk / KeyChain + 4 策略脱钉** |
+| 生产级服务化网关 (Open API) | ✗ | ✗ | ✗ | **✓ 先还原后发布向导 / 代理·设备·账号·Worker 池 / 缓存 / 熔断 / Docker** |
+| 8 渠道通用机器人通知 | ✗ | ✗ | ✗ | **✓ 飞书 · 钉钉 HMAC · 企微 · Telegram · Discord · Slack · Webhook · 桌面通知** |
+| 一键连接 Android 与断网自愈 | ✗ | ✗ | △ 依赖 App | **✓ ADB 直连 + 免 Root 守护 APK v1.3.3（支持 `adb root`/`su 0`）** |
+| 证书注入 (Android 7–15) 与 SSL 脱钉 | △ 手动 | ✗ 手动 | ✓ 仅证书 | **✓ APEX Conscrypt / Android 11+ 设置 CA / Magisk + 4 策略脱钉** |
 | 拦截规则、断点与重放 Diff | ✓ | ✓ 插件 | ✓ Pro | **✓ 规则改写 + 挂起断点 + 并排 Diff** |
-| 持久化内嵌终端 | ✗ | ✗ | ✗ | **✓ 状态持久化多 Tab PTY（切换页签不丢输出与运行中命令）** |
+| 持久化内嵌终端 | ✗ | ✗ | ✗ | **✓ 绑定工作区 CWD 的状态持久化多 Tab PTY** |
 | HAR / Charles 导入 | ✓ | ✓ | ✓ | **✓** |
 | WebSocket / SSE 流抓取 | ✓ WS | ✓ WS / △ SSE | ✓ WS | **⧗ 实验性** |
 | Protobuf 无 Schema 解码 | ✗ 插件 | △ 插件 | ✗ | **✓ 无 Schema AST 解码与无损重编码** |
-| 插件系统 | ✓ BApp | ✓ addon | ✗ | **✓ 单页联调 Python/Node/Sh 工作台** |
+| 插件系统 | ✓ BApp | ✓ addon | ✗ | **✓ 单页联调 Python/Node/Sh 工作台 + FlowSearchPicker** |
 | 单文件分发与开源协议 | ✗ JVM ($449/年) | ✓ Python (MIT) | ✗ Electron (部分) | **✓ Go 单二进制 · MIT** |
 
 ### 成熟度标识
@@ -233,7 +273,7 @@
   <img src="docs/screenshots/data-verification-flow-zh.png" alt="cap 数据与验证闭环 — 靶标采集、自适应门控 4 专家逆向蜂群、四维防叙事固着验证、SHA-256 保险库与 P ↺ C 递归宏观闭环" width="100%">
   <br>
   <strong>数据、实证与四维防叙事固着验证闭环</strong><br>
-  <em>全链路实证流转：原始 APK（<code>AXML</code> / ELF 校验主 <code>.so</code> / 无节头 <code>PT_DYNAMIC</code>）与实时 HTTPS（<code>flows.db</code> + <code>Guard APK v1.3.2</code>）→ 自适应依赖门控 4 专家蜂群（<code>01 静态 → 02 动态 → 03 算法与 Parity → 04 部署</code>，<code>∞ 无限会话</code>、3D 旁路汇报员与双层理由校验黑板）→ Quarkslab / overkazaf 四维防固着审计（显式假设账本、5 类叙事固着检测、落盘硬校验与独立魔鬼代言人审查，发现风险即触发证伪回溯重跑）→ SHA-256 案例归档保险库（<code>~/.cap/cases/&lt;id&gt;/</code>）、交互式调用链图谱、服务网关 Pro 与论文工坊，并在出现 <code>401/403</code> 或版本漂移时自动回流至 <code>P ↺ C</code> 递归宏观闭环。</em>
+  <em>全链路实证流转：原始 APK（<code>AXML</code> / ELF 校验主 <code>.so</code> / 无节头 <code>PT_DYNAMIC</code>）与实时 HTTPS（<code>flows.db</code> + <code>Guard APK v1.3.3</code>）→ 自适应依赖门控 4 专家蜂群（<code>01 静态 → 02 动态 → 03 算法与 Parity → 04 部署</code>，<code>∞ 无限会话</code>、Swarm 总控台、阶段进度交接轨道、崩溃安全断点续跑、<code>&lt;= 5</code> 简报蒸馏与 60fps 3D 证据黑板）→ Quarkslab / overkazaf 四维防固着审计（显式假设账本、5 类叙事固着检测、落盘硬校验与独立魔鬼代言人审查，发现风险即触发证伪回溯重跑）→ SHA-256 案例归档保险库（<code>~/.cap/cases/&lt;id&gt;/</code>）、交互式调用链图谱、服务网关 Pro 与论文工坊，并在出现 <code>401/403</code> 或版本漂移时自动回流至 <code>P ↺ C</code> 递归宏观闭环。</em>
 </p>
 
 ---
@@ -242,49 +282,57 @@
 
 ### 极简 4 工作区原生桌面 GUI（`cap gui` · `⌘1–⌘4`）
 
-基于 Wails v2 + Svelte 4 构建的单文件原生桌面工作台（无 Electron 内存开销），将全部 15 项逆向与服务化工具收束为 **4 大无干扰主工作区**（`⌘1–⌘4`），底栏极简化为 `偏好设置 (⌘,)` + `折叠 (⌘B)`，顶栏精简为 4 个高频控件（`✨ AI Agent ⌘I`、一键代理启停、快捷笔记 `⌘J`、`⋮` 语言/主题/引导菜单）：
+基于 Wails v2 + Svelte 4 构建的单文件原生桌面工作台（无 Electron 内存开销），将全部逆向与服务化工具收束为 **4 大无干扰主工作区**（`⌘1–⌘4`），配备全局**工作区切换器**、一键**录屏本地路径脱敏**、极简底栏（`偏好设置 ⌘,` + `折叠 ⌘B`）与清爽顶栏（`AI Agent ⌘I`、`Cipher 副驾驶 ⌘/`、一键代理启停、快捷笔记 `⌘J`、`⋮` 语言/主题/引导菜单）：
 
-- **桌面工作台外壳与导航**：
+- **桌面工作台外壳、隐私脱敏与导航**：
   - **4 套精致主题**：**Obsidian 曜石暗黑**、**Porcelain 陶瓷浅色**、**Mocha** (Catppuccin) 与 **Nordic Aurora（北欧极光）**，1px 精细描边与等宽 `tabular-nums` 指标排版。
-  - **全局命令面板（`⌘K` / `Ctrl+K`）**：一键直达全部 15 个子工具（同时覆盖 AI 蜂群作战室、代理控制、主题切换、`EN ↔ 简体中文` 热切与新手引导）。
-  - **全局滑出抽屉**：在任意工作区随时按 `⌘I` 打开 **AI 多智能体作战室与助手**，或按 `⌘J` 呼出 **快速逆向笔记与证据抽屉**，不打断当前上下文。
-- **4 大核心工作区（收纳全部 15 大工具）**：
+  - **5 平台自适应逆向工作流**：按目标形态动态适配 **Android**、**iOS**、**Web / H5**、**小程序** 与 **桌面端 / API** 的阶段指引、工具建议与突破模板。
+  - **录屏本地路径脱敏**：一键开启隐私掩码（`Redact` / `Blur` / `Strict` + 自定义额外敏感词），跨 UI、终端输出、AI 提示词/简报与 Toast 提示全面遮罩本机路径与敏感标识。
+  - **全局命令面板（`⌘K` / `Ctrl+K`）**：一键直达全部子工具（覆盖 AI 蜂群作战室、Cipher 副驾驶、工作区切换、代理控制、主题切换、`EN ↔ 简体中文` 热切与新手引导）。
+  - **全局滑出抽屉**：在任意工作区随时按 `⌘I` 打开 **AI 多智能体作战室与总控台**、按 `⌘/` 停靠 **Cipher 上下文感知模块副驾驶**，或按 `⌘J` 呼出 **快速逆向笔记与证据抽屉**，不打断当前上下文。
+- **4 大核心工作区**：
   1. **`总览 (⌘1)`**（`PipelineHub`）：
-     - **案例指挥台与 5 阶段可视化 DAG**：在 `apk-only` 纯静态快路径与 `live-device` 真机全链路间自由切换，提供双语优先级下一步建议。
+     - **案例指挥台、5 平台自适应流程与 5 阶段可视化 DAG**：在 `apk-only` 纯静态快路径与 `live-device` 真机全链路间自由切换，提供双语优先级下一步建议与一键 **AI 靶标突破** 入口。
+     - **统一本地目录 RE 工作区（`cap workspace`）**：将每个案例绑定至独立本地文件夹（`scripts/`、`evidence/`、`archive/`、`deploy/`、`reports/`），内置多项目进度看板与文件浏览器，自动按工作区隔离 Flows、网关路由、终端 CWD 与归档保险库。
      - **一键 6 步 APK 自动初筛**：纯 Go 二进制 AXML 解析、TLS 证书与 Pinning 扫描、13 种加固/OLLVM/VMP 审计、JADX↔JNI 关联，以及 `r2` + **ELF 校验主 `.so` 排序**与**无节头 ELF 纯 Go `PT_DYNAMIC` 符号恢复**。
      - **AI 评测台与报告工坊**：多模型横向评测、可配置 RE 技能库，以及 Markdown / 学术级 `arXiv HTML` 报告生成。
-     - **案例笔记本与签名一致性校验器**：结构化证据钉选、Markdown 笔记、逐字节签名对齐验证以及阶段 4 → 5 一键晋升网关签名器。
+     - **案例笔记本、交互式 3D 证据黑板与签名一致性校验器**：结构化证据钉选、**60fps 单 Canvas 3D 证据黑板**、Markdown 笔记、逐字节签名对齐验证以及阶段 4 → 5 一键晋升网关签名器。
   2. **`抓包 (⌘2)`**（`capture-hub`）：
-     - **Flows 请求流检查器**：多维过滤工具栏（`/` 聚焦、平铺与 API 分组）、可拖拽 `SplitPane`、JSON / XML / Protobuf / Hex、改参重放、并排 Flow Diff、签名分析、原生回环 **MJPEG 设备投屏**、HAR/Charles 导入、内嵌 `PluginWorkbench` 及一键联动 Parity / DeepTrace / Site Recon / Publish / 笔记。
-     - **MITM 抓包与设备接入**：4 指标 KPI 实时看板、4 步向导式 Android APEX 证书与守护 v1.3.2 接入、域名作用域过滤与 Frida 快捷控制。
+     - **Flows 请求流检查器与 AI 靶标突破**：多维过滤工具栏（`/` 聚焦、平铺与 API 分组）、Cipher 实时过滤总线、可拖拽 `SplitPane`、JSON / XML / Protobuf / Hex、**AI 靶标突破**发现与解剖档案、改参重放、并排 Flow Diff、签名分析、原生回环 **MJPEG 设备投屏**、HAR/Charles 导入、内嵌 `PluginWorkbench` 及一键联动 Parity / DeepTrace / Site Recon / Publish / 笔记。
+     - **MITM 抓包、8 项 AI 抓包医生与预置逆向 AVD 管理器**：4 指标 KPI 实时看板、自动化 **8 项 AI 抓包医生** 自愈循环、一键 **预置逆向 AVD 管理器**（可 Root Pixel Android 13/14/15 镜像）、向导式 Android APEX 证书与守护 `v1.3.3` 接入、域名作用域过滤与 Frida 快捷控制。
      - **拦截规则与挂起断点**：分屏规则引擎 + 实时挂起断点队列（编辑放行 / Mock / 丢弃 403）、6 类动作与优先级排序。
      - **站点探测与 Nmap 扫描**：授权 DNS/WHOIS/实时 TLS 1.3 SAN 与证书链审计、45+ 技术栈与 CDN/WAF 指纹、`0–100` 安全头评分、子域名枚举与白名单 Nmap XML / 纯 Go TCP 扫描。
-     - **可编程分析插件**：单页联调工作台（`~/.cap/plugins/*.json` 热重载），支持 `python3` / `node` / `sh` / `builtin`、`⌘Enter` 免保存试运行与报错一键 **AI 修复**。
+     - **可编程分析插件**：单页联调工作台（`~/.cap/plugins/*.json` 热重载），内置多关键词可检索 **`FlowSearchPicker`**，支持 `python3` / `node` / `sh` / `builtin`、`⌘Enter` 免保存试运行与报错一键 **AI 修复**。
   3. **`逆向 (⌘3)`**（`reverse-hub`）：
      - **静态逆向（Static RE）**：`radare2` + 纯 Go ELF/Mach-O 反汇编与伪 C（`pdg`/`pdc`）、无节头 `.so` 的 `PT_DYNAMIC` 恢复、缓存 **JADX↔JNI** 交叉关联（静态 + `RegisterNatives`）、**iOS Mach-O/IPA** FairPlay `cryptid` 与 ObjC 审计、**IDA Pro / Ghidra / JSON 符号桥接**。
-     - **Frida 动态工作室**：`frida-server` 全生命周期部署（ABI 自动识别、防检测改名、`adb forward`）、Python Frida Bridge + CLI 降级、`Spawn`/`Attach`、**在线热重载（`⌘R`）**、AI 修复脚本、7 套实战模板、CodeShare 与 **DeepTrace 一键合成 Hook**。
-     - **DeepTrace 调用图谱**：8 阶段实时可取消追踪流水线、纯 Go DEX 字节码 XRefs、6 泳道交互式 SVG 调用图、模块架构与时序视图及节点证据检查器。
+     - **Frida 动态工作室**：全屏编辑模式、**AI 脚本共写器**、一键将 **脚本 + 日志沉淀至笔记与 3D 证据黑板**、**Android 14–15 稳定性与兼容性顾问**（免 Zygote 的 Launch-Attach、优雅进程关闭与宿主/服务端版本对齐）、`frida-server` 全生命周期部署、Python Frida Bridge + CLI 降级、**在线热重载（`⌘R`）**、7 套模板、CodeShare 与 **DeepTrace 一键合成 Hook**。
+     - **DeepTrace 调用图谱**：8 阶段实时可取消追踪流水线（内置可检索 **`FlowSearchPicker`**）、纯 Go DEX 字节码 XRefs、6 泳道交互式 SVG 调用图、模块架构与时序视图及节点证据检查器。
      - **算法仿真与 ExecTrace**：Unidbg / Qiling / angr 仿真（JDK 优先 / Maven 缓存 / 独立虚拟环境、**Unidbg 自动补环境助手**、**Frida 环境快照**、**有界 ≤5 轮 AI 自愈**、**一键晋升网关签名器**）+ 多格式 **ExecTrace 寄存器/内存双向污点切片**、ASLR 差分与 Tenet 导出。
      - **算法实验室与白盒 AES-128 DFA**：34+ CyberChef 风格算子（SM4、AES、ChaCha20、RC4、魔改 Base64/IV）、无 Schema **Protobuf Wire AST** 与亚毫秒级（`0.31ms`）第 9 轮 AES-128 DFA 主密钥求解器。
      - **对抗脱壳与 TLS/mTLS 诊断**：13 种加固壳、OLLVM、VMP 与 ARM64 内联 `SVC #0` 审计、可组合隐身/内存脱壳/VMP 脚本、6 套 TLS/JA3 指纹、APK 证书/Pin 扫描、mTLS 校验及 Flutter/Cronet 代理脚本。
   4. **`发布 (⌘4)`**（`publish-hub`）：
-     - **生产级服务化网关 Pro**：Open API HTTP 网关（`:9090`，`/gw/<slug>`），内置代理 IP 池、设备池、多账号池（单飞 `401/403` 自动续期）、`1..8` 托管签名 Worker 池、路由级 LRU 缓存、熔断器、6 套 TLS/JA3 + mTLS、Prometheus、OpenAPI 3.0.3 及 Docker/Compose 导出。
-     - **状态持久化多 Tab 工作台终端**：内置多 Tab PTY 终端（`⌘T` / `⌘W` / `Ctrl+Tab` / `Ctrl+L`），**跨 Tab 与跨页面切换时完整保留所有终端标签、命令历史、输出记录与仍在运行中的命令**，内置 `adb`、`frida`、`curl` 诊断快捷指令。
+     - **生产级服务化网关 Pro（先还原后发布向导）**：发布 `/gw/<slug>`（`:9090`）前先执行本地算法还原评估与真实 HTTP 200 实测验证，内置代理 IP 池、设备池、多账号池（单飞 `401/403` 自动续期）、`1..8` 托管签名 Worker 池、路由级 LRU 缓存、熔断器、6 套 TLS/JA3 + mTLS、Prometheus、OpenAPI 3.0.3 及 Docker/Compose 导出。
+     - **状态持久化多 Tab 工作台终端**：绑定当前工作区本地目录 CWD 的多 Tab PTY 终端（`⌘T` / `⌘W` / `Ctrl+Tab` / `Ctrl+L`），**跨 Tab 与跨页面切换时完整保留所有终端标签、命令历史、输出记录与仍在运行中的命令**，内置 `adb`、`frida`、`curl` 诊断快捷指令。
 - **三层交互式新手引导与 5 步 APK 实战手册** *（随时通过顶栏 `⋮` → 新手引导或 `⌘K` 打开，CLI 执行 `cap pipeline demo`）*：
   - **第 1 层 — 场景起手向导与 APK 实战手册**：2×2 卡片首推 **AI Multi-Agent Full-Auto APK RE**（`∞ 无限会话`），兼顾纯 APK 静态、真机全链路与零配置 **SignLab 演练沙盒**，并附带 **5 步 APK 从零到部署手册**标签页。
   - **第 2 层 — 聚光灯导览与 `?` 速查指引条**：锚定真实控件的交互导览 + 各工作区可折叠 `?` 速查条。
   - **第 3 层 — 悬浮实时进度清单**：绑定当前案例状态自动勾选里程碑。
+- **消息通知、免费体验中继与扩展模块（`偏好设置 ⌘,`）**：
+  - **8 渠道通用机器人通知**：将蜂群完成、检查点暂停、四维审计与网关告警推送至 **飞书**、**钉钉（HMAC 加签）**、**企业微信**、**Telegram**、**Discord**、**Slack**、**通用 Webhook** 与 **系统桌面通知**。
+  - **免费体验 DeepSeek 中继**：基于编译态 C99 硬件设备指纹鉴权的零配置试用通道，新用户无需立即配置自有 API Key 即可开箱体验 AI 能力。
+  - **匿名案例集市预览与 CAP Pro 模块**：在设置中预览社区脱敏逆向案例蓝图并按需管理 CAP Pro 扩展模块。
 
 | 快捷键 | 工作区 / 动作 |
 |--------|---------------|
-| `⌘1` | **总览（Overview）**（5 阶段 DAG · 一键 APK 初筛 · AI 评测与报告 · 案例笔记 · 签名校验） |
-| `⌘2` | **抓包（Capture）**（`Flows 请求流` · `MITM 抓包与设备` · `拦截规则` · `站点探测` · `分析插件`） |
-| `⌘3` | **逆向（Reverse）**（`静态分析` · `Frida 工作室` · `DeepTrace` · `仿真与追踪` · `算法实验室` · `脱壳与 TLS`） |
-| `⌘4` | **发布（Publish）**（`服务网关 Pro` · `状态持久化多 Tab 终端`） |
-| `⌘I` | **AI 多智能体逆向蜂群作战室与助手抽屉** |
-| `⌘K` | **全局命令面板**（一键直达全部 15 项子工具、AI 蜂群、主题、`EN/中文` 与引导） |
+| `⌘1` | **总览（Overview）**（5 平台自适应 DAG · 工作区 · 3D 证据黑板 · 一键 APK 初筛 · AI 评测与报告 · 案例笔记 · 签名校验） |
+| `⌘2` | **抓包（Capture）**（`Flows 请求流` · `AI 靶标突破` · `MITM 抓包、8 项医生与 AVD` · `拦截规则` · `站点探测` · `分析插件`） |
+| `⌘3` | **逆向（Reverse）**（`静态分析` · `Frida 工作室 + AI 共写` · `DeepTrace` · `仿真与追踪` · `算法实验室` · `脱壳与 TLS`） |
+| `⌘4` | **发布（Publish）**（`服务网关 Pro（先还原后发布）` · `绑定工作区 CWD 的持久化多 Tab 终端`） |
+| `⌘I` | **AI 多智能体逆向蜂群作战室与总控编排台** |
+| `⌘/` | **Cipher 上下文感知模块副驾驶**（侧停 SSE 思考流、实时轻推与可执行动作卡片） |
+| `⌘K` | **全局命令面板**（一键直达全部子工具、AI 蜂群、工作区切换、主题、`EN/中文` 与引导） |
 | `⌘J` | **快捷逆向笔记与证据抽屉**（任意工作区随时钉选关键证据与笔记） |
-| `⌘,` / `⌘B` | **偏好设置**（外观、工具链、AI 密钥与技能库） · **折叠/展开侧边栏** |
+| `⌘,` / `⌘B` | **偏好设置**（外观、录屏路径脱敏、8 渠道通知、工具链、AI 密钥与技能库） · **折叠/展开侧边栏** |
 
 ---
 
@@ -326,11 +374,23 @@ cap ai usage --case case-novapay-01
   - **`CompleteResilient` 弹性请求层**：覆盖 `429` / `5xx` / `EOF` 与 `Retry-After` 退避重试、推理模型 180 秒超时下限，以及 HTTP `400` `max_tokens` 自动降档。
   - **滚动上下文自动压缩（`WorkingMemory`）**：将早期轮次压缩为结构化语义记忆检查点，支撑 `500+` 步无界长程逆向不断链。
   - **JSON 自愈修复轮次、确定性 `ToolLoopGuard` 与多轮主管收敛**：自动拦截无意义的重复工具调用死循环，修复畸形工具调用 JSON，并实时推进 5 阶段里程碑（`01 Static → 02 Dynamic → 03 Algo → 04 Parity → 05 Deploy`）。
-- **全屏作战室与人机协同控制**：
-  - **多布局视图 + 全子块一键全屏放大**：在 `2×2 网格`、`4 列`、`聚焦`、`调用链图谱` 间自由切换，支持对全部 7 个子面板一键全屏放大并分层按 `Esc` 逐级恢复。
+- **Swarm 总控编排台、阶段交接可视化与崩溃安全断点续跑**：
+  - **分模块自定义 `RoleTasks` 与 AI 一键拆解**：支持为每位专家单独下发任务目标或由 AI 一键拆分为 4 份子任务单，支持单角色隔离取消（不影响其余正常泳道）与广播/定向运行中指挥栏。
+  - **清晰的 4 阶段进度与交接轨道**：在视觉上严格区分 **`阶段暂停`**（等待人工答复、手动中止、`unproven` 结论或依赖阻塞）与 **`门禁通过 / 可推进`** 状态，提供明确的交接连线与一键 **`推进 →`** / **`立即启动`** 动作按钮。
+  - **原子级崩溃安全检查点与默认断点续跑**：应用退出或 `CancelAll` 时同步将可恢复检查点落盘；下次启动默认走**断点续跑（Resume Checkpoint）**不丢长程进度，清空重跑需显式二次确认 **`全新重跑（Fresh Run）`**。
+- **全屏作战室、`<= 5` 旁路简报蒸馏与 60fps 3D 证据黑板**：
+  - **多布局视图 + 全子块一键全屏放大**：在 `总控台`、`2×2 网格`、`4 列`、`聚焦`、`调用链图谱`、`3D 证据黑板` 间自由切换，支持全屏放大与分层按 `Esc` 恢复。
   - **运行中实时纠偏与对话式续跑**：任务执行途中随时发送实时指引（`SteerAISwarm` / `SteerAIAgent`），结束后可直接对话追问，底部内联 **`Swap APK`**、**`Switch Device`** 与按角色定向续跑（`TargetRoles`）。
-  - **非阻塞 3D 旁路进度汇报员 Agent**：按 `30s–120s` 周期输出增量式三维进度简报，结合 SHA-256 指纹去重防刷屏，并支持随时点击 **`Brief Now`** 立即汇总。
-  - **按阶段过滤共享证据黑板 + 双层理由校验人工纠偏**：按阶段 `01–04` 筛选归组证据；人工修改任意线索必须通过结构校验 + AI 语义理由校验，写入可审计的 `[USER-VERIFIED vN]` 修订记录，并自动触发受影响下游阶段的定向重跑。
+  - **旁路简报蒸馏器（`<= 5` 核心结论）**：将周期性旁路汇报（`30s–120s`，SHA-256 指纹去重）自动蒸馏为至多 5 条高密度核心结论并默认折叠原始流，支持随时点击 **`Distill` / `Brief Now`** 刷新。
+  - **交互式 3D 证据黑板（60fps 单 Canvas 2D 精灵引擎）**：同时挂载于**案例笔记本**与**蜂群作战室**，在 macOS WKWebView 中锁定 60fps 且空闲 0% CPU/GPU；以 5 大空间阶段平面组织全链路证据，人工修改线索须通过结构 + AI 语义双层理由校验，写入 `[USER-VERIFIED vN]` 修订轨迹并自动重跑受影响下游阶段。
+
+---
+
+### AI 靶标突破、统一本地 RE 工作区与 Cipher 模块副驾驶（`cap workspace` · `⌘/`）
+
+- **AI 靶标突破引擎**：输入自然语言目标即可扫描全部抓包流量并排序高价值候选接口，生成**请求 / 参数 / 签名 / 鉴权链解剖档案**（自动串联前置 Token 接口与下游业务接口），锁定档案后一键钉选至 **3D 证据黑板**并零拷贝派发给 **DeepTrace**、**Frida Studio**、**算法仿真**、**服务网关** 或 **AI 蜂群**。
+- **统一本地目录 RE 工作区（`cap workspace`）**：将每个案例绑定至真实本地文件夹（`scripts/`、`evidence/`、`archive/`、`deploy/`、`reports/`），配合多项目进度看板与内置**文件浏览器**，在顶栏切换工作区时自动按项目隔离 Flows、网关路由、终端 CWD 与归档保险库。
+- **Cipher 上下文感知模块副驾驶（`⌘/`）**：侧停于每一个功能模块旁，具备实时 SSE 思考过程流、运行中实时轻推（Nudge）、可配置/无限工具调用轮次、Flows 实时过滤总线、零 HTML 安全 GFM 表格渲染与一键可执行动作卡片。
 
 ---
 
@@ -435,24 +495,25 @@ cap tui --lang zh                    # 直接以简体中文界面启动
   - *注*：`cap export` 命令上的 `-l` / `--lang` 参数用于指定生成代码的编程语言（`curl`、`python`、`go`、`java`、`js`、`all`）。
 - **Android 守护伴侣 APK**：内置 Android 原生双语资源（`Cap Guard` / `Cap 代理守护`），自动跟随手机系统语言显示。
 
-### 强化版 Android 抓包与 Cap 代理守护伴侣 APK（`v1.3.2`）
+### 强化版 Android 抓包、8 项抓包医生、预置 AVD 与守护伴侣 APK（`v1.3.3`）
 
-让抓包后的手机**永不因为拔掉数据线、切 Wi-Fi 或桌面端意外退出而断网**。
+让抓包后的手机或模拟器**永不因为拔掉数据线、切 Wi-Fi 或桌面端意外退出而断网**。
 
-`cap` 将一个轻量、零第三方依赖、纯 Android SDK 离线编译签名的守护伴侣 APK（`com.overkazaf.cap.companion`，`v1.3.2`，`minSdk=24`，`targetSdk=34`）直接嵌入 Go 二进制（`internal/android/bin/cap-companion.apk`）：
+`cap` 将一个轻量、零第三方依赖、纯 Android SDK 离线编译签名的守护伴侣 APK（`com.overkazaf.cap.companion`，`v1.3.3`，`minSdk=24`，`targetSdk=34`）直接嵌入 Go 二进制（`internal/android/bin/cap-companion.apk`），并配备 **8 项 AI 抓包医生**与**预置逆向 AVD 管理器**：
 
-- **无感自动部署与 USB `adb reverse` 回环兜底**：执行 `cap android connect`（可用 `--no-companion` 跳过）或在 GUI 点击连接时自动安装并拉起守护服务；同时支持 Wi-Fi 局域网代理与 USB `adb reverse`（`127.0.0.1:8080`）本地回环隧道，隔离网络环境下也能稳定抓包。
+- **8 项 AI 抓包医生与预置逆向 AVD 管理器**：实时探测 8 项抓包链路（代理监听、ADB 连接、设备网络、设备代理、ADB Reverse、APEX 证书、守护 APK `v1.3.3`、TLS 流量）并执行自动化自愈修复；内置一键拉起的可 Root Pixel Android 13/14/15 **预置逆向 AVD** 模板，开箱就绪 APEX CA 与可写系统分区。
+- **无感自动部署、模拟器 `adb root`/`su 0` 与 USB `adb reverse` 回环兜底**：执行 `cap android connect`（可用 `--no-companion` 跳过）或在 GUI 点击连接时自动安装并拉起守护服务；同时支持 Wi-Fi 局域网代理、USB `adb reverse`（`127.0.0.1:8080`）本地回环隧道以及模拟器 `adb root` / AOSP `su 0` 提权路径。
 - **免 Root 自主清理代理与一键预检重连**：连接时通过 ADB 自动授予 `WRITE_SECURE_SETTINGS` 与后台/电池白名单 —— **无需 Root 权限**即可由手机端自主还原系统代理；内置「重试连接代理」按钮，写入系统代理前自动探测桌面端连通性，防止误配导致断网。
 - **前台心跳看门狗（`ProxyGuardService`）**：每 3 秒主动探测 `proxy_host:proxy_port` 连通性。连续失败 3 次、拔掉 USB（`ACTION_POWER_DISCONNECTED`）、设备重启（`BootReceiver`）或点击通知栏**「恢复网络」**按钮时，自动清除全局 `http_proxy`（在 Root `--vpn` 模式下同时清理 `cap-redir` 与 iptables 规则），并弹出「代理已自动清理，网络已恢复」通知。
-- **零 Root `AndroidCAStore` 与 Android 14+ APEX 证书审计**：
-  - **Root 设备**：支持 HTTP Toolkit 方案的 Android 14+ APEX Conscrypt 命名空间注入（`mount --bind` + `TRUST_STORE_CHANGED` 实时重载信任库）、Android 10–13 `mount --bind`、Magisk 持久化模块与 Android 9 及以下 `/system` 重挂，并提供 `cap android cert --check` 验证与 `--remove` 移除。
-  - **非 Root 设备**：内置 `CertInspector` 免 Root 校验 `AndroidCAStore` 与 APEX Conscrypt 信任状态及 SHA-256 指纹，并通过 `MainActivity` 一键调起系统 `KeyChain` 安装 `/sdcard/Download/cap-ca.crt`。
+- **零 Root `AndroidCAStore`、Android 11+ 设置页 CA 与 Android 14+ APEX 证书审计**：
+  - **Root 设备与模拟器**：支持 HTTP Toolkit 方案的 Android 14+ APEX Conscrypt 命名空间注入（`mount --bind` + `TRUST_STORE_CHANGED` 实时重载信任库）、Android 10–13 `mount --bind`、Magisk 持久化模块与 Android 9 及以下 `/system` 重挂，并提供 `cap android cert --check` 验证与 `--remove` 移除。
+  - **非 Root 设备**：内置 `CertInspector` 免 Root 校验 `AndroidCAStore` 与 APEX Conscrypt 信任状态及 SHA-256 指纹，并通过 `MainActivity` 一键调起 Android 11+ 系统设置 CA 安装入口或 `KeyChain` 安装 `/sdcard/Download/cap-ca.crt`。
 - **手机端 Token 鉴权实时流量查看器与三栏详情弹窗**：原生双标签工作台（`守护 | 流量`）通过自动同步的 `X-Cap-Token` 直连桌面代理回环接口，实时展示 `总流量 / Req/s / 流量大小` 指标，支持暂停/清空/自定义端点、关键词检索与 `全部 / GET / POST / 4xx/5xx / HTTPS` 筛选；点击任意请求即可打开 `概览 / 请求 / 响应` 三栏详情弹窗，支持 Pretty JSON 排版、完整 Header 检查及一键**复制 URL** / **复制 cURL**。
 - **桌面端自动收尾**：`cap start --auto-disconnect`、`cap tui --live --auto-disconnect` 以及桌面 GUI 的 `StopProxy()` / `App.Shutdown()` 都会在停止代理前自动断开并恢复已追踪的 Android 设备。
 
 ### Frida 动态逆向工作室（`cap frida` · `逆向 · ⌘3`）
 
-零额外 CGO 依赖的端到端 Android Frida 动态插桩工作流，打通服务端部署、实时热重载与 DeepTrace 动态验证闭环：
+零额外 CGO 依赖的端到端 Android Frida 动态插桩工作流，打通服务端部署、AI 共写、Android 14–15 稳定性保护与 DeepTrace 闭环：
 
 ```bash
 cap frida status                                           # 检测宿主机 Python Bridge / frida CLI 与设备 frida-server 状态
@@ -463,10 +524,11 @@ cap frida run --pkg com.example.app --spawn \
   --script builtin:crypto-sign-tracer                      # 实时流式输出结构化 send() Hook 事件
 ```
 
-- **Server 全生命周期与防检测部署**：单次批量 ADB 探针自动识别 CPU ABI（`arm64`/`arm`/`x86_64`/`x86`）、Root 权限、运行 PID/端口与宿主/设备版本一致性（`match` / `minor_diff` / `major_mismatch`）；支持从 GitHub Releases 自动下载缓存（`~/.cap/frida-cache/`）或推送本地 `.xz`/二进制文件，支持防检测重命名与自动 `adb forward`。
-- **内置 Python Frida Bridge + CLI 自动降级**：自动探测本机 Python 3 / venv / conda / pipx 环境，支持结构化 `send()` JSON 事件卡片、二进制 Hex 预览、Spawn 暂停/继续与**在线脚本热重载（`⌘R`）**，无 Python `frida` 模块时自动降级兼容 `frida` CLI。
-- **内置实战脚本库与 CodeShare**：预置 7 套常用模板（14+ 通用 SSL Unpin、防 Root/防 Frida 隐身绕过、OkHttp3/URLConnection 追踪、MD5/SHA/HMAC/AES 签名加解密追踪、JNI `RegisterNatives` & `dlopen` 追踪、SharedPreferences/SQLite 监控、动态类浏览器），支持 `~/.cap/frida-scripts/*.json` 磁盘热重载、CodeShare 社区检索与应用特征指纹推荐。
-- **DeepTrace → Frida 闭环联动**：在 DeepTrace 报告页、模块卡片或 Native `.so` 列表点击「一键 Frida Hook」，自动合成含安全 Overload 包装与 `dlopen` 延迟注入的 JS 脚本并直达 Frida Studio 运行验证。
+- **全屏模式、AI 脚本共写器与一键沉淀 3D 黑板**：支持一键进入全屏专注模式，借助侧停 **AI 脚本共写器**生成或加固 Hook 脚本，并将**脚本 + 实时结构化日志**一键沉淀至案例笔记与 **3D 证据黑板**。
+- **Android 14–15 稳定性与兼容性顾问**：自动巡检 USAP 进程池、SELinux 模式、Root/Zygisk 模块及宿主/设备版本一致性（`match` / `minor_diff` / `major_mismatch`），默认推荐**免 Zygote 的 Launch-Attach 启动附加**与优雅会话退出，避免 Android 14–15 软重启崩溃。
+- **Server 全生命周期与防检测部署**：单次批量 ADB 探针自动识别 CPU ABI（`arm64`/`arm`/`x86_64`/`x86`）、Root 权限、运行 PID/端口与版本对齐状态；支持从 GitHub Releases 自动下载缓存（`~/.cap/frida-cache/`）或推送本地 `.xz`/二进制文件，支持防检测重命名与自动 `adb forward`。
+- **内置 Python Frida Bridge + CLI 自动降级**：自动探测本机 Python 3 / venv / conda / pipx 环境，支持结构化 `send()` JSON 事件卡片、二进制 Hex 预览、Spawn/Launch-Attach 暂停/继续与**在线脚本热重载（`⌘R`）**，无 Python `frida` 模块时自动降级兼容 `frida` CLI。
+- **内置实战脚本库、CodeShare 与 DeepTrace → Frida 闭环**：预置 7 套常用模板（14+ 通用 SSL Unpin、防 Root/防 Frida 隐身绕过、OkHttp3/URLConnection 追踪、MD5/SHA/HMAC/AES 签名加解密追踪、JNI `RegisterNatives` & `dlopen` 追踪、SharedPreferences/SQLite 监控、动态类浏览器），支持 `~/.cap/frida-scripts/*.json` 热重载、CodeShare 检索及从 DeepTrace 一键合成可运行 Hook 脚本。
 
 ### 静态分析与算法仿真（`cap re` · `逆向 · ⌘3`）
 
@@ -592,7 +654,7 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy      # 导出生产级 Doc
 cap gateway openapi -o openapi.json                        # 导出 OpenAPI 3.0.3 接口规范
 ```
 
-- **Open API HTTP 网关（`:9090`）与无头 `serve` 模式**：支持从抓包 Flow 一键发布 `POST /gw/<slug>` 路由，内置模板变量渲染（`{{input.*}}`、`{{device.*}}`、`{{account.*}}`、`{{timestamp}}`、`{{nonce}}`）、API Key 鉴权、路由级限流、失败自动重试、原始透传、**路由级 TTL 缓存**（LRU + `X-Cap-No-Cache` 旁路）、**熔断器**（闭合/熔断/半开快速失败与手动重置）、路由级 **TLS/HTTP2 指纹档案与 mTLS**、**Prometheus `/metrics/prometheus`** 暴露、**OpenAPI 3.0.3** 导出，以及支持 `CAP_GW_LISTEN_ADDR` 与自动拉起托管 Worker 的 **`cap gateway serve`** 和 **Dockerfile / `docker-compose.yml` 导出**。
+- **先还原后发布向导与 Open API HTTP 网关（`:9090`）**：发布路由前先完成本地还原评估与真实 HTTP 200 验证，再将抓包 Flow 封装为可复用 `POST /gw/<slug>` 路由，内置模板变量渲染（`{{input.*}}`、`{{device.*}}`、`{{account.*}}`、`{{timestamp}}`、`{{nonce}}`）、API Key 鉴权、路由级限流、失败自动重试、原始透传、**路由级 TTL 缓存**（LRU + `X-Cap-No-Cache` 旁路）、**熔断器**（闭合/熔断/半开快速失败与手动重置）、路由级 **TLS/HTTP2 指纹档案与 mTLS**、**Prometheus `/metrics/prometheus`** 暴露、**OpenAPI 3.0.3** 导出，以及支持 `CAP_GW_LISTEN_ADDR` 与自动拉起托管 Worker 的 **`cap gateway serve`** 和 **Dockerfile / `docker-compose.yml` 导出**。
 - **多账号 / 会话池与单飞自动续期**：管理多账号 Token、Cookie、标签与设备粘性绑定，支持 `round_robin` / `least_used` / `sticky_device` 策略、401/403 或响应体匹配触发的单飞（Singleflight）防递归自动续期以及风控挑战 Webhook 告警。
 - **托管签名 Worker 进程池（`1..8` 实例）**：统一托管本地 `unidbg_http`、`qiling_http`、`script_http` 或 `custom` 签名服务多实例（顺序回环端口），提供周期 `/health` 探活、轮询负载均衡、stderr 尾部日志捕获、崩溃退避自动重启与进程组安全回收。
 - **代理 IP 池、设备池与可插拔签名器**：管理 `HTTP`/`HTTPS`/`SOCKS5` 代理节点（批量导入、动态提取源、健康测速与轮询/设备粘性）、Android 虚拟指纹预设与 ADB 真机同步，以及 **内置 HMAC/Hash**、**本地脚本**、**外部 HTTP**、**Unidbg HTTP / 托管 Worker 池** 与 **Frida RPC** 签名提供者。
@@ -662,10 +724,11 @@ cap unpin script                                # 输出原始 Frida 脱钉脚�
 ### 环境要求
 
 - **Go** `1.27+`（与 `go.mod` 保持一致）
+- **CGO 与 C99 编译器（`CGO_ENABLED=1`）**：用于 Wails v2 原生桌面壳以及编译态 C99 硬件设备指纹模块（macOS 需 Xcode 命令行工具；Linux 需 `gcc` / `build-essential`）
 - **Node.js** `18+`（构建 Svelte 4 前端资源）
 - **macOS**：Xcode 命令行工具（`xcode-select --install`）
-- **Linux**（桌面 GUI 需安装）：`libgtk-3-dev libwebkit2gtk-4.0-dev`
-- **Android** *（可选）*：连接手机需安装 `adb`；仅当需要从源码重新编译 `android-companion/` 时才需 Android SDK `build-tools`（仓库已内置签好名的预构建 APK）
+- **Linux**（桌面 GUI 需安装）：`gcc libgtk-3-dev libwebkit2gtk-4.0-dev`
+- **Android** *（可选）*：连接手机需安装 `adb`；仅当需要从源码重新编译 `android-companion/` 时才需 Android SDK `build-tools`（仓库已内置签好名的 `v1.3.3` 预构建 APK）
 
 ### 推荐完整构建（桌面 GUI + 全屏 TUI + CLI + 内置守护 APK）
 
@@ -673,7 +736,7 @@ cap unpin script                                # 输出原始 Frida 脱钉脚�
 git clone https://github.com/overkazaf/cap.git
 cd cap
 
-# 构建并同步 Svelte 前端资源、校验 SHA-256，编译带 Wails 桌面运行时的单文件二进制
+# 构建并同步 Svelte 前端资源、校验 SHA-256，启用 CGO_ENABLED=1 编译带 Wails 桌面运行时的单文件二进制
 make assets && make build
 
 # 运行
@@ -682,14 +745,14 @@ make assets && make build
 ./dist/cap --help                  # 查看 CLI 帮助
 ```
 
-> `make build` 会自动传入 Wails v2 所需的 `-tags 'desktop,production'`，并在 macOS 上自动链接 `-framework UniformTypeIdentifiers`。
+> `make build` 会自动启用 `CGO_ENABLED=1` 并传入 `-tags 'desktop,production'`（支持 Wails v2 与 C99 硬件指纹模块），在 macOS 上自动链接 `-framework UniformTypeIdentifiers`。
 
 ### 仅构建 CLI 与 TUI（跳过桌面 GUI 前端）
 
 ```bash
 git clone https://github.com/overkazaf/cap.git
 cd cap
-go build -o dist/cap ./cmd/cap
+CGO_ENABLED=1 go build -o dist/cap ./cmd/cap
 ./dist/cap tui
 ```
 
@@ -864,6 +927,9 @@ ANDROID_HOME=~/Library/Android/sdk ./android-companion/build.sh
 | `cap pipeline status [--case id] [--json]` | 查看 5 阶段流水线 DAG 状态、起手模式（`apk-only` / `live-device`）与智能下一步建议 |
 | `cap pipeline parity --expected <sig> --actual <sig> [--case id] [--field name] [--case-insensitive] [--json]` | 对照抓包真值或已注册网关签名器进行逐字节签名一致性校验 |
 | `cap pipeline demo [--reset] [--mode apk-only\|live-device] [--json]` | 一键创建或重置内置零配置 **SignLab** 沙盒演练案例（含 6 项证据、2 条笔记与确定性 SHA-256 示例签名器） |
+| `cap workspace list [--json]` | 列出全部统一本地目录 RE 工作区及其本地文件数量统计 |
+| `cap workspace create <name> [--dir path] [--apk path] [--package pkg] [--so lib] [--domains d1,d2] [--desc txt] [--json]` | 创建并初始化统一本地目录 RE 工作区（`scripts/`、`evidence/`、`archive/`、`deploy/`、`reports/`） |
+| `cap workspace info [case-id] [--json]` | 查看当前或指定工作区的元数据、作用域域名与本地目录文件统计 |
 
 **全局参数**：`--lang en|zh`（默认按 `CAP_LANG` > `LC_ALL` > `LC_MESSAGES` > `LANG` 自动识别）。
 
@@ -872,19 +938,19 @@ ANDROID_HOME=~/Library/Android/sdk ./android-companion/build.sh
 ## 项目结构
 
 ```text
-android-companion/      纯 Android SDK 守护伴侣 APK 源码与离线构建脚本 build.sh
+android-companion/      纯 Android SDK 守护伴侣 APK v1.3.3 源码与离线构建脚本 build.sh
 cmd/cap/                主入口与内嵌的 frontend/dist 前端构建产物
 frontend/
-├── src/App.svelte      极简 4 工作区桌面外壳（总览/抓包/逆向/发布、顶栏、底栏、⌘I、⌘K、⌘J）
-├── src/components/     AIAgentDrawer、AISwarmPanel、AISwarmCallGraph、AISwarmAuditArchive、AISwarmSynthesisCard、REHarnessPanel、RESkillsPanel、AIHealDrawer、AISettingsPanel、NoteDrawer、StageShell、CommandPalette、OnboardingWelcomeModal、OnboardingTour、OnboardingChecklist、TraceGraph、PluginWorkbench、SplitPane、CodeEditor、Icon、Badge、Button、ToastHost、Kbd、EmptyState
-├── src/lib/            tokens.css、theme.js（4 套主题）、i18n.js、navigation.js（4 工作区路由）、onboardingState.js、{pipeline,frida,reLab,gateway,recon,ai,notebook,terminal}State.js、locales/*.js
+├── src/App.svelte      极简 4 工作区桌面外壳（总览/抓包/逆向/发布、工作区切换、录屏路径脱敏、⌘I、⌘/、⌘K、⌘J）
+├── src/components/     AIAgentDrawer、AISwarmPanel、AISwarmMasterConsole、Blackboard3D、TargetBreakthroughDrawer、AICopilotDrawer、AVDManagerPanel、FlowSearchPicker、AISwarmCallGraph、AISwarmAuditArchive、AISwarmSynthesisCard、REHarnessPanel、RESkillsPanel、AIHealDrawer、AISettingsPanel、NoteDrawer、StageShell、CommandPalette、OnboardingWelcomeModal、OnboardingTour、OnboardingChecklist、TraceGraph、PluginWorkbench、SplitPane、CodeEditor、Icon、Badge、Button、ToastHost、Kbd、EmptyState
+├── src/lib/            tokens.css、theme.js（4 套主题）、i18n.js、navigation.js、blackboard3d.js、swarmPhaseState.js、privacyState.js、onboardingState.js、{pipeline,frida,reLab,gateway,recon,ai,notebook,terminal}State.js、locales/*.js
 └── src/pages/          PipelineHub、Capture、Flows、Rules、Notebook、Recon、DeepTrace、Frida、RELab、Plugins、Gateway、Terminal、Settings
 internal/
-├── ai/                 多智能体逆向蜂群（swarm_agent、swarm_scheduler、swarm_reporter、swarm_blackboard）、无限会话滚动记忆压缩（context_memory）、四维防固着验证（verification_4d）、SHA-256 案例归档保险库（case_archive）、RE 技能库（skills）、多模型评测与论文工坊（harness）、Token 账本（usage）、4 协议弹性 LLM 客户端（client）、脱敏、校验器、LCS Diff 与自愈循环
-├── android/            ADB 工具、三策略证书安装/校验、companion.go、bin/cap-companion.apk
+├── ai/                 多智能体逆向蜂群（swarm_agent、swarm_scheduler、swarm_reporter、swarm_digest、swarm_blackboard）、AI 靶标突破、Cipher 副驾驶、崩溃安全检查点、免费 DeepSeek 体验中继（C99 硬件指纹）、四维防固着验证、SHA-256 案例归档保险库、RE 技能库、多模型评测与论文工坊、Token 账本、4 协议弹性 LLM 客户端与自愈循环
+├── android/            ADB 工具、三策略证书安装/校验、预置逆向 AVD 管理器、8 项抓包医生、companion.go、bin/cap-companion.apk（v1.3.3）
 ├── buildinfo/          版本构建信息注入
 ├── capture/            WebSocket 帧解析、SSE 流解析（实验性）
-├── cli/                Cobra 命令集（start、tui、gui、flows、export、android、frida、unpin、pipeline、notes、re、repro、crypto、tls、deobf、exectrace、gateway、recon、ai）
+├── cli/                Cobra 命令集（start、tui、gui、flows、export、android、frida、unpin、pipeline、workspace、notes、re、repro、crypto、tls、deobf、exectrace、gateway、recon、ai）
 ├── compare/            并排流量对比与结构化 Diff
 ├── config/             共享默认路径配置（~/.cap）
 ├── context/            jadx 扫描器、Retrofit/OkHttp 解析与 URL 源码映射
@@ -892,17 +958,19 @@ internal/
 ├── deobf/              APK/ELF 保护扫描器（13 种加固、OLLVM、VMP、内联 SVC）、隐身/脱壳/反混淆生成与 VMP 分析
 ├── exectrace/          多格式执行轨迹解析、前向/后向污点切片、加密常量/热循环检测、ASLR 差分对比与 Tenet 导出
 ├── export/             codegen/（5 种语言）与 agent/（精简 JSONL）
-├── frida/              Frida 工具链探测、服务端部署/启停、Python Bridge、脚本库与 DeepTrace→Hook 生成器
-├── gateway/            Open API HTTP 网关、代理/设备/账号池、单飞续期、托管 Worker 池、TTL 缓存、熔断器、Prometheus 与 Docker 导出
+├── frida/              Frida 工具链探测、服务端部署/启停、Android 14–15 兼容性顾问、Python Bridge、脚本库与 DeepTrace→Hook 生成器
+├── gateway/            Open API HTTP 网关（先还原后发布向导）、代理/设备/账号池、单飞续期、托管 Worker 池、TTL 缓存、熔断器、Prometheus 与 Docker 导出
 ├── grouping/           按域名与路径前缀自动分组 API
 ├── i18n/               零依赖 TUI / CLI 中英双语本地化词库
 ├── importer/           HAR 与 Charles XML 导入
 ├── notes/              纯 Go 逆向案例与笔记本引擎、二进制 AXML APK 快速体检、原子 JSON 存储与自动脱敏 Markdown 报告导出
+├── notify/             8 渠道通用机器人通知分发器（飞书、钉钉 HMAC、企微、Telegram、Discord、Slack、Webhook、系统桌面通知）
 ├── pipeline/           案例驱动 5 阶段逆向编排引擎：6 步 APK 自动初筛（ELF 校验主 .so 排序）、签名一致性校验器、网关签名器晋升与 SignLab 沙盒
 ├── plugin/             内置分析器插件引擎（实验性）
 ├── proto/              无 Schema Protobuf 二进制解码器
 ├── proxy/              goproxy MITM 核心、ECDSA CA 生成与流式抓包
 ├── recon/              站点探测引擎（DNS/WHOIS/TLS、HTTP 指纹与安全头审计、子域名、白名单 Nmap + 纯 Go TCP 扫描与历史）
+├── redaction/          面向 AI、笔记与导出的凭证及本地路径脱敏引擎
 ├── replay/             HTTP 重放、改参重发与响应 Diff
 ├── repro/              RE Pro 扩展：Unidbg 自动补环境、Frida 环境快照、JADX↔JNI 交叉关联、IDA/Ghidra 符号桥接与 iOS Mach-O/IPA
 ├── retools/            原生逆向与算法仿真引擎（JDK 优先/Maven 缓存 Unidbg、Qiling/angr 独立 venv、r2 + 纯 Go ELF/PT_DYNAMIC 与任务管理）
@@ -912,13 +980,14 @@ internal/
 ├── sign/               签名参数检测、启发式分析与暴力算法验证
 ├── stats/              流量遥测统计（P95 延迟、错误率、时间线）
 ├── store/sqlite/       SQLite WAL 持久化、多条件过滤与 JSON 编解码
-├── terminal/           桌面 GUI 状态持久化多 Tab PTY 终端后端
+├── terminal/           绑定工作区 CWD 的状态持久化多 Tab PTY 终端后端
 ├── tlskit/             精选 TLS/HTTP2 指纹与 JA3、APK 证书/Pin 扫描器、mTLS 校验、curl-impersonate 探测与 Flutter/Cronet 兼容脚本
 ├── trace/              DeepTrace：DEX 搜索、jadx、调用图与 Native 分析
 ├── tui/                无闪烁双缓冲全屏 ANSI TUI 引擎
 ├── types/              Flow、WSFrame、SSEEvent 核心数据结构
 ├── unpin/              SSL Unpinning：Frida、APK 补丁、Magisk、CodeShare
-└── wailsgui/           Wails v2 桌面绑定、22 个 AI 专家工具（线程安全 USB 互斥锁）、实时事件推送与退出自动清理
+├── wailsgui/           Wails v2 桌面绑定、22 个 AI 专家工具（线程安全 USB 互斥锁）、实时事件推送与退出自动清理
+└── workspace/          统一本地目录 RE 工作区清单、作用域隔离与本地文件浏览引擎
 docs/                   GitHub Pages 官网（Nordic Aurora / Porcelain 双主题 + 实时中英切换）
 ```
 
@@ -926,8 +995,8 @@ docs/                   GitHub Pages 官网（Nordic Aurora / Porcelain 双主�
 
 ## 参与贡献
 
-欢迎提交 Issue 与 Pull Request，开发环境搭建、测试与安全审查规范请见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+欢迎提交 Issue 与 Pull Request，加入 [Discord 社区](https://discord.gg/yz6QDy4WCK) 交流，或参阅 [CONTRIBUTING.md](CONTRIBUTING.md) 了解开发环境搭建、测试与安全审查规范。
 
 ## 作者与开源协议
 
-© 2026 [0xaf (@overkazaf)](https://github.com/overkazaf) · MIT 协议（见 [LICENSE](LICENSE)） · [GitHub](https://github.com/overkazaf/cap) · [文档站](https://overkazaf.github.io/cap/)
+© 2026 [0xaf (@overkazaf)](https://github.com/overkazaf) · MIT 协议（见 [LICENSE](LICENSE)） · [GitHub](https://github.com/overkazaf/cap) · [文档站](https://overkazaf.github.io/cap/) · [Discord](https://discord.gg/yz6QDy4WCK)

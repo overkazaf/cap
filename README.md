@@ -11,12 +11,13 @@
 
 <p align="center">
   <strong>Capture · Analyze · Publish — an autonomous multi-agent mobile reverse-engineering &amp; HTTP(S) MITM workbench</strong><br>
-  4-Workspace Native Desktop GUI · 4-Specialist AI RE Swarm (22 Tools) · 4D Anti-Fixation Audit Vault · Full-Screen TUI · Android Guard APK v1.3.2 · EN / 简体中文
+  4-Workspace Native Desktop GUI · 4-Specialist AI RE Swarm &amp; Master Console (22 Tools) · 60fps 3D Evidence Blackboard · AI Target Breakthrough · Cipher Module Copilot · 4D Anti-Fixation Audit Vault · Full-Screen TUI · Android Guard APK v1.3.3 · EN / 简体中文
 </p>
 
 <p align="center">
   <a href="README_CN.md">中文文档</a> ·
   <a href="https://overkazaf.github.io/cap/">Documentation &amp; Preview</a> ·
+  <a href="https://discord.gg/yz6QDy4WCK">Discord Community</a> ·
   <a href="#philosophy">Philosophy</a> ·
   <a href="#screenshots">Screenshots</a> ·
   <a href="#install--build">Install &amp; Build</a> ·
@@ -34,9 +35,9 @@
 
 | Phase | Workbench Scope | Role in the Loop |
 | :--- | :--- | :--- |
-| **C · Capture** | `Overview (⌘1)` · `Capture (⌘2)` | Collect raw ground truth — live HTTPS flows (`MITM Proxy` + `Android Guard APK v1.3.2`), static APKs/binaries (`1-Click APK Auto-Intake` with ELF-verified primary `.so` ranking & pure-Go `PT_DYNAMIC` recovery), and authorized asset intelligence (`Site Recon & Nmap`). |
-| **A · Analyze** | `Reverse (⌘3)` · `AI Swarm (⌘I)` | Turn black-box captures into empirically verified white-box logic — **Autonomous 4-Specialist RE Swarm** (22 tools, Adaptive DAG, Interactive Call-Chain Graph, **4D Anti-Narrative-Fixation Audit**), `DeepTrace`, `r2` / `JADX↔JNI`, `Frida Studio`, `Unidbg / Qiling / angr`, `CryptoLab / DFA`, and byte-for-byte `Signature Parity`. |
-| **P · Publish** | `Publish (⌘4)` · `Archive Vault` | Deliver durable, reproducible outputs — promote verified signers into production `/gw/<slug>` Open API services (`Service Gateway Pro` with Proxy/Device/Account/Worker pools, OpenAPI 3.0.3 & Docker/Compose), seal SHA-256 forensic case archives (`~/.cap/cases/<id>/`), and publish Markdown or single-file academic `arXiv HTML` technical writeups. |
+| **C · Capture** | `Overview (⌘1)` · `Capture (⌘2)` | Collect raw ground truth across **5 target platforms** (Android / iOS / Web H5 / Mini-Program / Desktop) inside **Unified Local-Directory RE Workspaces** — live HTTPS flows (`MITM Proxy` + **8-Point AI Capture Doctor** + **Preset RE AVD Manager** + `Android Guard APK v1.3.3`), **AI Target Breakthrough** discovery, static APKs/binaries (`1-Click APK Auto-Intake` with ELF-verified primary `.so` ranking & pure-Go `PT_DYNAMIC` recovery), and authorized asset intelligence (`Site Recon & Nmap`). |
+| **A · Analyze** | `Reverse (⌘3)` · `AI Swarm (⌘I)` · `Cipher Copilot (⌘/)` | Turn black-box captures into empirically verified white-box logic — **Autonomous 4-Specialist RE Swarm & Master Orchestrator Console** (22 tools, Adaptive DAG, Phase Progression & Handoff Rail, Crash-Safe Checkpoint Resume, `<= 5` Key Conclusions Distiller, **60fps 3D Evidence Blackboard**, Interactive Call-Chain Graph, **4D Anti-Narrative-Fixation Audit**), docked **Cipher Module Copilot**, `DeepTrace`, `r2` / `JADX↔JNI`, `Frida Studio` (AI Script Co-Writer & Android 14–15 Advisor), `Unidbg / Qiling / angr`, `CryptoLab / DFA`, and byte-for-byte `Signature Parity`. |
+| **P · Publish** | `Publish (⌘4)` · `Archive Vault` | Deliver durable, reproducible outputs — run **Restored-First Gateway Publishing** (local restoration assessment + live HTTP 200 verification wizard) to promote verified signers into `/gw/<slug>` Open API services (`Service Gateway Pro` with Proxy/Device/Account/Worker pools, OpenAPI 3.0.3 & Docker/Compose), trigger **8-Provider Bot Notifications**, seal SHA-256 forensic case archives (`~/.cap/cases/<id>/`), and publish Markdown or single-file academic `arXiv HTML` technical writeups. |
 
 **Why Recursive?**
 - **Macro-recursion (`P ↺ C` across target versions)**: Protocols evolve — when an upstream app rotates salts, upgrades a native signer, or triggers `401/403` challenges, the **Published** Gateway's telemetry and fresh captures loop directly back into **Capture**, drive differential **Analysis** (`Signature Parity`, `ExecTrace Diff`, **Reason-Validated Blackboard** updates + auto-rerun, `AI Auto-Heal`), and hot-swap the **Published** signer without breaking downstream callers.
@@ -48,13 +49,27 @@
 
 > Captured at `@2x` Retina resolution in the built-in **Nordic Aurora (`nord`)** dark theme with live `EN ↔ 简体中文` hot-switching. All targets use synthetic demo data (`com.novapay.client` / `novapay-release.apk` / `api.novapay.dev` / `libnovasign.so`).
 
-### Autonomous Multi-Agent RE Swarm, Interactive Call-Chain Graph, 4D Audit Vault & Writeup Studio
+### Autonomous Multi-Agent RE Swarm, 3D Evidence Blackboard, AI Target Breakthrough, Call-Chain Graph & 4D Audit Vault
 
 <p align="center">
-  <img src="docs/screenshots/ai-swarm-warroom.png" alt="Fullscreen Multi-Agent RE Swarm War-Room — 4 Specialist Lanes, Adaptive DAG, 3D Sidecar Briefing & Live Steering" width="100%">
+  <img src="docs/screenshots/ai-swarm-warroom.png" alt="Fullscreen Multi-Agent RE Swarm War-Room — Master Orchestrator Console, 4-Stage Phase Progression Rail, Crash-Safe Checkpoint Resume & <= 5 Key Conclusions Sidecar Digest" width="100%">
   <br>
-  <strong>Multi-Agent RE Swarm War-Room (<code>⌘I</code>) — 4 Specialist Lanes, Adaptive DAG &amp; 3D Sidecar Briefing</strong><br>
-  <em>Fullscreen War-Room running all 4 specialist agents side-by-side (<code>01 Static Analyst</code>, <code>02 Dynamic Debugger</code>, <code>03 Algo Restorer</code>, <code>04 Service Deployer</code>) with per-role model binding (e.g., <code>glm-5.3</code>, <code>deepseek-v4-flash</code>, <code>glm-5.3-flash</code>), dependency-gated <strong>Adaptive DAG</strong> scheduling, 5/5 Verified Milestones, automatic rolling <strong>Memory Compaction</strong>, a non-blocking <strong>3D Sidecar Progress Briefing</strong> rail, and unified mid-flight <strong>Live Steering</strong> / Reply-to-Continue with inline <code>Swap APK</code> &amp; <code>Switch Device</code>.</em>
+  <strong>Multi-Agent RE Swarm War-Room (<code>⌘I</code>) — Master Orchestrator Console, 4-Stage Phase Progression Rail &amp; <code>&lt;= 5</code> Key Conclusions Digest</strong><br>
+  <em>Fullscreen War-Room coordinating all 4 specialist agents (<code>01 Static Analyst</code>, <code>02 Dynamic Debugger</code>, <code>03 Algo Restorer</code>, <code>04 Service Deployer</code>) with the left-rail <strong>Master Orchestrator Console</strong> (custom per-module <code>RoleTasks</code>, AI 1-click task split, isolated per-role cancellation, broadcast/targeted command bar), an explicit <strong>4-Stage Phase Progression &amp; Handoff Rail</strong> distinguishing <code>Stage-Paused</code> from <code>Gate-Passed / Ready-to-Start</code> with 1-click <code>Advance →</code> CTAs, synchronous crash-safe <strong>Checkpoint Resume</strong> (default resume with 2-click <code>Fresh Run</code>), and a right-rail <strong>Sidecar Briefing Distiller</strong> collapsing periodic logs into <code>&lt;= 5</code> executive conclusions.</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/blackboard-3d.png" alt="Interactive 3D Evidence Blackboard — 60fps Single-Canvas 2D Offscreen-Sprite Engine, 5 Spatial Stage Planes & Live Evidence Revision" width="100%">
+  <br>
+  <strong>Interactive 3D Evidence Blackboard (<code>Notebook / Swarm → 3D Blackboard</code>)</strong><br>
+  <em>Pure single-canvas 2D offscreen-sprite spatial engine locked at <strong>60fps in macOS WKWebView</strong> with <strong>0% idle CPU/GPU</strong>. Organizes correlated findings, Frida dumps, and case notes across <strong>5 spatial stage planes</strong> (<code>01 Traffic → 02 Static → 03 Dynamic → 04 Emulate → 05 Synthesis</code>), with clickable card inspection, audited <code>[USER-VERIFIED vN]</code> live evidence revision, and 1-click downstream pipeline re-run.</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/ai-target-breakthrough.png" alt="AI Target Breakthrough Workbench — AI Target Packet Discovery, Request/Signature/Auth-Chain Anatomy Dossier & Zero-Copy Pipeline Dispatch" width="100%">
+  <br>
+  <strong>AI Target Breakthrough Workbench (<code>Capture → Flows → AI Breakthrough</code>)</strong><br>
+  <em>Goal-driven AI target packet discovery across captured flows producing a structured <strong>Request / Parameter / Signature / Auth-Chain Anatomy Dossier</strong>, prerequisite token lineage mapping, 1-click pinning directly onto the <strong>3D Evidence Blackboard</strong>, and zero-copy dispatch to <code>DeepTrace</code>, <code>Frida Studio</code>, <code>Emulate</code>, <code>Gateway</code>, or <code>AI Swarm</code>.</em>
 </p>
 
 <p align="center">
@@ -78,13 +93,34 @@
   <em>Compare multiple LLM profiles side-by-side (e.g., <code>deepseek-v4-flash</code> vs. <code>glm-5.3</code> vs. <code>glm-5.3-flash</code>) with token telemetry, injectable RE Skills, cross-model consensus, and 1-click publication-grade <code>reverse-writeup</code> (Markdown + Mermaid + tables) or single-file academic <code>arxiv-writeup</code> HTML preprints with sandboxed preview, Format PASS validation, and safe 2-step deletion.</em>
 </p>
 
-### Ultra-Clean 4-Workspace Workbench, 1-Click Auto-Intake & Interactive Onboarding
+### 5-Platform Overview Hub, Unified RE Workspaces, Cipher Copilot, Frida AI Studio & 8-Point Capture Doctor
 
 <p align="center">
-  <img src="docs/screenshots/pipeline-hub.png" alt="Overview Hub (⌘1) — Ultra-Clean 4-Workspace Sidebar, 5-Stage Visual DAG & 1-Click APK Auto-Intake" width="100%">
+  <img src="docs/screenshots/pipeline-hub.png" alt="Overview Hub (⌘1) — Global Workspace Switcher, Screen-Recording Local Path Masking, 5-Platform Adaptive RE Pipeline & 5-Stage Visual DAG" width="100%">
   <br>
-  <strong>Overview Hub (<code>⌘1</code>) — Ultra-Clean 4-Workspace Architecture, 5-Stage DAG &amp; 1-Click APK Auto-Intake</strong><br>
-  <em>Streamlined 4-workspace sidebar (<code>Overview ⌘1</code> · <code>Capture ⌘2</code> · <code>Reverse ⌘3</code> · <code>Publish ⌘4</code> + minimal footer <code>Settings ⌘,</code> &amp; <code>Collapse ⌘B</code>) paired with a decluttered 4-control topbar (<code>AI Agent ⌘I</code>, 1-click Proxy, Quick Note <code>⌘J</code>, <code>⋮</code> popover). Orchestrates the 5-stage visual DAG, 1-click 6-step APK Auto-Intake (with ELF-verified primary <code>.so</code> ranking &amp; pure-Go <code>PT_DYNAMIC</code> recovery), Case Notebook, Signature Parity Verifier, and actionable next-step cards.</em>
+  <strong>Overview Hub (<code>⌘1</code>) — Global Workspace Switcher, Path Masking &amp; 5-Platform Adaptive RE Pipeline</strong><br>
+  <em>Streamlined 4-workspace sidebar (<code>Overview ⌘1</code> · <code>Capture ⌘2</code> · <code>Reverse ⌘3</code> · <code>Publish ⌘4</code>) paired with a global <strong>Workspace Switcher</strong>, one-click <strong>Screen-Recording Local Path Masking</strong> (<code>Redact</code> / <code>Blur</code> / <code>Strict</code>), <strong>5-Platform Adaptive RE Workflow</strong> (Android / iOS / Web H5 / Mini-Program / Desktop), AI Target Breakthrough launcher, 5-Stage Visual DAG, and 1-Click APK Auto-Intake.</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/workspace-cipher-copilot.png" alt="Unified Local-Directory RE Workspaces & Docked Cipher Context-Aware Module Copilot" width="100%">
+  <br>
+  <strong>Unified Local-Directory RE Workspaces &amp; Cipher Module Copilot (<code>⌘/</code>)</strong><br>
+  <em>Multi-project RE progress board with local directory binding (<code>cap workspace</code>), built-in File Explorer, and workspace-scoped Flows / Gateway / Terminal / Archive — paired with the docked <strong>Cipher Context-Aware Copilot</strong> featuring live SSE thinking stream, zero-HTML GFM tables, mid-run live nudges, configurable/unlimited loop rounds, and 1-click executable action cards.</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/frida-studio-ai.png" alt="Frida Studio — Fullscreen Mode, AI Script Co-Writer, 1-Click Blackboard Capture & Android 14-15 Stability Advisor" width="100%">
+  <br>
+  <strong>Frida Studio (<code>Reverse · ⌘3</code>) — AI Script Co-Writer, 3D Blackboard Capture &amp; Android 14–15 Advisor</strong><br>
+  <em>Fullscreen workspace featuring the docked <strong>AI Script Co-Writer</strong>, 1-click <strong>Script + Logs Capture</strong> directly to Case Notes &amp; <strong>3D Evidence Blackboard</strong>, and the <strong>Android 14–15 Stability &amp; Compatibility Advisor</strong> (Zygote-free launch-attach, graceful process shutdown, and host/server version sync).</em>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/capture-doctor-avd.png" alt="8-Point AI Capture Doctor & Preset RE AVD Manager with Android Guard APK v1.3.3" width="100%">
+  <br>
+  <strong>8-Point AI Capture Doctor &amp; Preset RE AVD Manager (<code>Capture · ⌘2</code>)</strong><br>
+  <em>Automated <strong>8-point live capture probe &amp; self-healing engine</strong> (Proxy, ADB, Network, Device Proxy, ADB Reverse, APEX CA, Companion Guard <code>v1.3.3</code>, TLS/Traffic) paired with a 1-click <strong>Preset RE AVD Manager</strong> (rootable Pixel Android 13/14/15 profiles with <code>adb root</code> / AOSP <code>su 0</code> and Android 11+ Settings CA installer).</em>
 </p>
 
 <p align="center">
@@ -147,22 +183,22 @@
   </tr>
 </table>
 
-### Android Companion Guard APK (`v1.3.2`) — Mobile Watchdog & In-App Live Traffic Viewer
+### Android Companion Guard APK (`v1.3.3`) — Mobile Watchdog & In-App Live Traffic Viewer
 
 <table>
   <tr>
     <td width="33.3%" valign="top" align="center">
-      <img src="docs/screenshots/android-companion-guard.png" alt="Cap Guard APK v1.3.2 Guard Tab" width="100%"><br>
+      <img src="docs/screenshots/android-companion-guard.png" alt="Cap Guard APK v1.3.3 Guard Tab" width="100%"><br>
       <strong>Guard &amp; CA Trust Inspector</strong><br>
-      <sub>Rootless <code>WRITE_SECURE_SETTINGS</code> &amp; Root VPN/iptables auto-cleanup watchdog, USB <code>adb reverse</code> + <code>127.0.0.1</code> loopback fallback, 1-tap Reconnect Proxy with reachability pre-check, and zero-root <code>AndroidCAStore</code> + Android 14+ APEX Conscrypt CA verification.</sub>
+      <sub>Rootless <code>WRITE_SECURE_SETTINGS</code> &amp; Root VPN/iptables auto-cleanup watchdog, emulator <code>adb root</code> / AOSP <code>su 0</code> support, USB <code>adb reverse</code> + <code>127.0.0.1</code> loopback fallback, 1-tap Reconnect Proxy, and zero-root <code>AndroidCAStore</code> + Android 11+ Settings CA installer &amp; Android 14+ APEX Conscrypt verification.</sub>
     </td>
     <td width="33.3%" valign="top" align="center">
-      <img src="docs/screenshots/android-companion-traffic.png" alt="Cap Guard APK v1.3.2 Live Traffic Viewer" width="100%"><br>
+      <img src="docs/screenshots/android-companion-traffic.png" alt="Cap Guard APK v1.3.3 Live Traffic Viewer" width="100%"><br>
       <strong>In-App Live Traffic Viewer</strong><br>
       <sub>Token-authenticated (<code>X-Cap-Token</code>) live mobile flow stream directly over the proxy loopback — real-time <code>Flows / Req/s / Volume</code> KPIs, Pause/Clear/Config controls, instant search, and method/status/HTTPS filter chips.</sub>
     </td>
     <td width="33.3%" valign="top" align="center">
-      <img src="docs/screenshots/android-companion-detail.png" alt="Cap Guard APK v1.3.2 Flow Detail Sheet" width="100%"><br>
+      <img src="docs/screenshots/android-companion-detail.png" alt="Cap Guard APK v1.3.3 Flow Detail Sheet" width="100%"><br>
       <strong>On-Device Flow Detail Sheet</strong><br>
       <sub>3-pane segmented inspector (<code>Overview / Request / Response</code>) with full headers, syntax-formatted pretty JSON bodies, binary/truncation badges, and 1-tap <strong>Copy URL</strong> &amp; <strong>Copy cURL</strong>.</sub>
     </td>
@@ -173,15 +209,18 @@
 
 ## Why cap?
 
-Most HTTP proxies (Burp Suite, mitmproxy, HTTP Toolkit) are designed for web security testing rather than **autonomous mobile app reverse engineering and API reconstruction**. `cap` unites a fast Go MITM core, a 4-workspace native Wails desktop workbench, a 4-specialist Multi-Agent RE Swarm with 4D anti-fixation verification, a flicker-free full-screen TUI, and a self-healing Android Companion Guard APK into a single binary:
+Most HTTP proxies (Burp Suite, mitmproxy, HTTP Toolkit) are designed for web security testing rather than **autonomous mobile app reverse engineering and API reconstruction**. `cap` unites a fast Go MITM core, a 4-workspace native Wails desktop workbench, a 4-specialist Multi-Agent RE Swarm with Master Console & 4D anti-fixation verification, a 60fps 3D Evidence Blackboard, AI Target Breakthrough, Cipher Module Copilot, Unified Local-Directory Workspaces, a flicker-free full-screen TUI, and a self-healing Android Companion Guard APK (`v1.3.3`) into a single binary:
 
 | Capability | Burp Suite | mitmproxy | HTTP Toolkit | **cap** |
 |------------|:----------:|:---------:|:------------:|:-------:|
-| Autonomous Multi-Agent RE Swarm & Infinite Session | ✗ | ✗ | ✗ | **✓ 4 Specialists · 22 Tools · Adaptive DAG · 3D Reporter · Live Steering** |
+| Autonomous Multi-Agent RE Swarm & Master Console | ✗ | ✗ | ✗ | **✓ 4 Specialists · 22 Tools · Phase Gate Rail · Crash-Safe Checkpoint · `<= 5` Digest** |
+| 60fps 3D Evidence Blackboard & AI Target Breakthrough | ✗ | ✗ | ✗ | **✓ 5-Plane 2D Sprite Canvas (0% idle GPU) · Packet Anatomy · Zero-Copy Dispatch** |
+| Docked Cipher Module Copilot & Unified RE Workspaces | ✗ | ✗ | ✗ | **✓ SSE Thinking · Live Nudges · Action Cards · Local-Dir Scoped Workspaces (`cap workspace`)** |
 | Interactive Call-Chain Graph & 4D Anti-Fixation Audit | ✗ | ✗ | ✗ | **✓ 4-Tier SVG DAG + HTML Brief · SHA-256 Vault · 4D Scorecard & Critic** |
 | RE Skill Registry, Multi-Model Harness & Writeup Studio | ✗ | ✗ | ✗ | **✓ 9 Built-in + `SKILL.md` Import · Multi-Model Eval · Markdown & arXiv HTML** |
-| 4-Workspace Workbench & 5-Stage Visual Pipeline | ✗ | ✗ | ✗ | **✓ `⌘1–⌘4` Hubs · ELF-Verified Auto-Intake · Parity · Promote Signer** |
-| Multi-Model AI Auto-Heal Loop | ✗ | ✗ | ✗ | **✓ 7 Presets (OpenAI/Claude/Gemini/DeepSeek/GLM/Qwen/Ollama) · ≤5x Loop** |
+| 5-Platform Adaptive Pipeline & Path Masking | ✗ | ✗ | ✗ | **✓ Android/iOS/Web H5/Mini-Program/Desktop · Redact/Blur/Strict Screen-Record Masking** |
+| Multi-Model AI Auto-Heal Loop & Free DeepSeek Relay | ✗ | ✗ | ✗ | **✓ 7 Presets + Free Trial Relay (C99 HW Fingerprint) · ≤5x Auto-Heal** |
+| 8-Point AI Capture Doctor & Preset RE AVD Manager | ✗ | ✗ | ✗ | **✓ 8-Probe Self-Healing · 1-Click Rootable Pixel Android 13/14/15 AVDs** |
 | CLI-first automation | ✗ GUI only | ✓ mitmdump | ✗ GUI only | **✓ ANSI CLI + `--json`** |
 | Full-screen interactive TUI | ✗ | ✓ mitmproxy | ✗ | **✓ split-pane (`cap tui`)** |
 | Native desktop GUI | ✗ Java/Swing | △ mitmweb (basic) | ✓ Electron | **✓ Wails v2 + Svelte 4** |
@@ -190,24 +229,25 @@ Most HTTP proxies (Burp Suite, mitmproxy, HTTP Toolkit) are designed for web sec
 | Multi-language codegen | ✗ | △ curl + Python | ✗ | **✓ 5 languages** |
 | Sign param auto-detect & inference | ✗ | ✗ | ✗ | **✓ MD5/SHA/HMAC + Parity Gate** |
 | Site Recon & Nmap Port Scanner | ✗ | ✗ | ✗ | **✓ DNS/WHOIS/TLS/Tech/Subdomains/Nmap + Native TCP** |
-| RE Notebook & Redacted Reports | △ Notes | ✗ | ✗ | **✓ Cases / Evidence Board / `⌘J` Drawer / Redacted MD Export** |
+| RE Notebook & Redacted Reports | △ Notes | ✗ | ✗ | **✓ Cases / 3D Evidence Board / `⌘J` Drawer / Redacted MD Export** |
 | Interactive Onboarding & Sandbox Demo | ✗ | ✗ | △ Docs | **✓ 3-Layer Wizard / 5-Step APK Playbook / Live Checklist + SignLab** |
-| Static analysis & DeepTrace | ✗ | ✗ | ✗ | **✓ 8-stage live jadx / DEX / 6-Swimlane Call Graph** |
-| Frida Studio & live hooking | ✗ | ✗ | ✗ | **✓ Server deploy / live hot-reload / Trace→Hook** |
+| Static analysis & DeepTrace | ✗ | ✗ | ✗ | **✓ 8-stage live jadx / DEX / 6-Swimlane Call Graph + FlowSearchPicker** |
+| Frida Studio & live hooking | ✗ | ✗ | ✗ | **✓ AI Script Co-Writer / Android 14–15 Advisor / Launch-Attach / 3D Capture** |
 | Native RE & Emulation (r2/Unidbg/Qiling/angr) | ✗ | ✗ | ✗ | **✓ Static r2/ELF (`PT_DYNAMIC`)/iOS Mach-O / Auto-Stub / JADX↔JNI / Symbol Bridge** |
 | Anti-Obfuscation, Anti-Debug & VMP | ✗ | ✗ | ✗ | **✓ 13 packers / OLLVM / Inline SVC / VMP trace** |
 | Execution Trace & Taint Analysis | ✗ | ✗ | ✗ | **✓ Multi-format / Reg+Mem Taint / ASLR Diff / Tenet** |
 | CryptoLab & White-Box AES DFA | ✗ | ✗ | ✗ | **✓ 34+ Ops (SM4/AES/ChaCha20) / Protobuf AST / R9 DFA** |
 | Modern TLS / mTLS & Cert Diagnostics | ✗ | △ basic | △ basic | **✓ 6 TLS/JA3 Profiles / APK Cert+Pin Scan / mTLS / Flutter & Cronet** |
-| Service Gateway (Production Open API) | ✗ | ✗ | ✗ | **✓ Proxy/Device/Account Pools / Managed Workers / Cache / Circuit / Prom & Docker** |
-| One-cmd Android setup & auto network restore | ✗ | ✗ | △ app-based | **✓ ADB direct + Rootless Guard APK v1.3.2 Watchdog** |
-| Cert inject (Android 7–15) & SSL unpinning | △ manual | ✗ manual | ✓ cert only | **✓ APEX Conscrypt / Magisk / KeyChain + 4x Unpin** |
+| Service Gateway (Production Open API) | ✗ | ✗ | ✗ | **✓ Restored-First Wizard / Proxy/Device/Account/Worker Pools / Cache / Circuit / Docker** |
+| 8-Provider Common Bot Notifications | ✗ | ✗ | ✗ | **✓ Feishu · DingTalk HMAC · WeCom · Telegram · Discord · Slack · Webhook · OS** |
+| One-cmd Android setup & auto network restore | ✗ | ✗ | △ app-based | **✓ ADB direct + Rootless Guard APK v1.3.3 Watchdog (`adb root` / `su 0`)** |
+| Cert inject (Android 7–15) & SSL unpinning | △ manual | ✗ manual | ✓ cert only | **✓ APEX Conscrypt / Android 11+ Settings CA / Magisk + 4x Unpin** |
 | Intercept rules, breakpoints & replay diff | ✓ | ✓ addon | ✓ Pro | **✓ rules + held breakpoints + side-by-side diff** |
-| Persistent embedded terminal | ✗ | ✗ | ✗ | **✓ Persistent multi-tab PTY (survives tab/page switches)** |
+| Persistent embedded terminal | ✗ | ✗ | ✗ | **✓ Workspace-CWD persistent multi-tab PTY (survives tab/page switches)** |
 | HAR / Charles import | ✓ | ✓ | ✓ | **✓** |
 | WebSocket / SSE stream capture | ✓ WS | ✓ WS / △ SSE | ✓ WS | **⧗ experimental** |
 | Protobuf auto-decode | ✗ addon | △ addon | ✗ | **✓ Schema-less AST decode & lossless re-encode** |
-| Plugin system | ✓ BApp | ✓ addon | ✗ | **✓ single-page Python/Node/Sh workbench** |
+| Plugin system | ✓ BApp | ✓ addon | ✗ | **✓ single-page Python/Node/Sh workbench + FlowSearchPicker** |
 | Single binary & open source | ✗ JVM ($449/yr) | ✓ Python (MIT) | ✗ Electron (partial) | **✓ Go single binary · MIT** |
 
 ### Maturity Labels
@@ -233,7 +273,7 @@ The comparison table uses `⧗ experimental` where `cap`'s support exists but is
   <img src="docs/screenshots/data-verification-flow-en.png" alt="cap Data &amp; Verification Flow — Target Ingestion, Dependency-Gated 4-Specialist Swarm, 4D Anti-Fixation Audit, SHA-256 Vault &amp; Recursive P ↺ C Macro-Loop" width="100%">
   <br>
   <strong>Closed-Loop Data, Evidence &amp; 4D Anti-Narrative-Fixation Verification Flow</strong><br>
-  <em>End-to-end evidence lifecycle: raw APK (<code>AXML</code> / ELF-verified <code>.so</code> / stripped <code>PT_DYNAMIC</code>) &amp; live HTTPS (<code>flows.db</code> + <code>Guard APK v1.3.2</code>) → dependency-gated 4-specialist swarm (<code>01 Static → 02 Dynamic → 03 Algo &amp; Parity → 04 Deploy</code>, <code>∞ Infinite Session</code>, 3D Sidecar Reporter &amp; 2-layer reason-validated Blackboard) → Quarkslab / overkazaf 4D Audit (Explicit Hypothesis Ledger, 5 Fixation Detectors, disk syntax checks &amp; Devil's-Advocate Critic with falsification backtrack) → SHA-256 Case Archive Vault (<code>~/.cap/cases/&lt;id&gt;/</code>), Call-Chain Graph, Service Gateway Pro, and Writeup Studio feeding the recursive <code>P ↺ C</code> macro-loop.</em>
+  <em>End-to-end evidence lifecycle: raw APK (<code>AXML</code> / ELF-verified <code>.so</code> / stripped <code>PT_DYNAMIC</code>) &amp; live HTTPS (<code>flows.db</code> + <code>Guard APK v1.3.3</code>) → dependency-gated 4-specialist swarm (<code>01 Static → 02 Dynamic → 03 Algo &amp; Parity → 04 Deploy</code>, <code>∞ Infinite Session</code>, Master Orchestrator Console, Phase Progression &amp; Handoff Rail, Crash-Safe Checkpoints, <code>&lt;= 5</code> Distilled Sidecar Briefing &amp; 60fps 3D Evidence Blackboard) → Quarkslab / overkazaf 4D Audit (Explicit Hypothesis Ledger, 5 Fixation Detectors, disk syntax checks &amp; Devil's-Advocate Critic with falsification backtrack) → SHA-256 Case Archive Vault (<code>~/.cap/cases/&lt;id&gt;/</code>), Call-Chain Graph, Service Gateway Pro, and Writeup Studio feeding the recursive <code>P ↺ C</code> macro-loop.</em>
 </p>
 
 ---
@@ -242,49 +282,57 @@ The comparison table uses `⧗ experimental` where `cap`'s support exists but is
 
 ### Ultra-Clean 4-Workspace Desktop GUI (`cap gui` · `⌘1–⌘4`)
 
-Native Wails v2 + Svelte 4 desktop workbench compiled into a single binary (no Electron overhead), consolidating all 15 reverse-engineering and service-reconstruction tools into **4 distraction-free primary workspaces** (`⌘1–⌘4`) with a minimal footer (`Settings ⌘,` + `Collapse ⌘B`) and a decluttered 4-control topbar (`✨ AI Agent ⌘I`, 1-click Proxy toggle, Quick Note `⌘J`, and `⋮` Language / Theme / Guide popover):
+Native Wails v2 + Svelte 4 desktop workbench compiled into a single binary (no Electron overhead), consolidating all reverse-engineering and service-reconstruction tools into **4 distraction-free primary workspaces** (`⌘1–⌘4`) with a global **Workspace Switcher**, one-click **Screen-Recording Local Path Masking**, minimal footer (`Settings ⌘,` + `Collapse ⌘B`), and a decluttered topbar (`AI Agent ⌘I`, `Cipher Copilot ⌘/`, 1-click Proxy toggle, Quick Note `⌘J`, and `⋮` Language / Theme / Guide popover):
 
-- **Workbench Shell & Navigation**:
+- **Workbench Shell, Privacy & Navigation**:
   - **4 Built-in Themes**: **Obsidian Dark**, **Porcelain Light**, **Mocha** (Catppuccin), and **Nordic Aurora (`nord`)** with crisp 1px borders, semantic elevation tokens, and `tabular-nums` monospace telemetry.
-  - **Command Palette (`⌘K` / `Ctrl+K`)**: 1-keystroke direct jump to all 15 individual sub-tools (plus AI Swarm War-Room, proxy controls, theme switching, live `EN ↔ 简体中文` hot-toggle, and onboarding).
-  - **Global Slide-Over Drawers**: Open the **AI Multi-Agent War-Room & Assistant (`⌘I`)** or the **Quick Note & Evidence Drawer (`⌘J`)** from any workspace without losing state.
-- **4 Primary Workspaces (All 15 Tools)**:
+  - **5-Platform Adaptive RE Workflow**: Adapts pipeline steps, static/dynamic recommendations, and breakthrough templates across **Android**, **iOS**, **Web / H5**, **Mini-Program**, and **Desktop / API** targets.
+  - **Screen-Recording Local Path Masking**: One-click privacy mode (`Redact` / `Blur` / `Strict` + custom extra sensitive terms) masking local filesystem paths and sensitive identifiers across UI chrome, Terminal output, AI prompts/briefings, and Toast notifications.
+  - **Command Palette (`⌘K` / `Ctrl+K`)**: 1-keystroke direct jump to all sub-tools (plus AI Swarm War-Room, Cipher Copilot, Workspace Switcher, proxy controls, theme switching, live `EN ↔ 简体中文` hot-toggle, and onboarding).
+  - **Global Slide-Over Drawers**: Open the **AI Multi-Agent War-Room & Assistant (`⌘I`)**, the docked **Cipher Context-Aware Module Copilot (`⌘/`)**, or the **Quick Note & Evidence Drawer (`⌘J`)** from any workspace without losing state.
+- **4 Primary Workspaces**:
   1. **`Overview (⌘1)`** (`PipelineHub`):
-     - **Case Command Center & 5-Stage Visual DAG**: Switches seamlessly between `apk-only` static fast-path and `live-device` full capture with prioritized bilingual next-step recommendations.
+     - **Case Command Center, 5-Platform Adaptive Workflow & 5-Stage Visual DAG**: Switches seamlessly between `apk-only` static fast-path and `live-device` full capture with prioritized bilingual next-step recommendations and a 1-click **AI Target Breakthrough** launcher.
+     - **Unified Local-Directory RE Workspaces (`cap workspace`)**: Bind each investigation to a dedicated local folder (`scripts/`, `evidence/`, `archive/`, `deploy/`, `reports/`) with a multi-project progress board, built-in File Explorer, and workspace-scoped Flows, Gateway routes, Terminal CWD, and Archive Vault.
      - **1-Click 6-Step APK Auto-Intake**: Pure-Go binary AXML manifest inspection, TLS certificate/pinning scan, 13-packer/OLLVM/VMP audit, JADX↔JNI linking, and `r2` + **ELF-verified primary `.so` ranking** with **pure-Go `PT_DYNAMIC` recovery on section-stripped ELFs**.
      - **AI Harness & Writeup Studio**: Multi-model side-by-side RE evaluation, configurable RE Skill Registry, and Markdown / academic `arXiv HTML` report generator.
-     - **Case Notebook & Signature Parity Verifier**: Structured evidence pins, Markdown investigation notes, byte-for-byte parity checker, and 1-click Stage 4 → 5 Promote-to-Gateway-Signer.
+     - **Case Notebook, Interactive 3D Evidence Blackboard & Signature Parity Verifier**: Structured evidence pins, **60fps Single-Canvas 3D Evidence Blackboard**, Markdown investigation notes, byte-for-byte parity checker, and 1-click Stage 4 → 5 Promote-to-Gateway-Signer.
   2. **`Capture (⌘2)`** (`capture-hub`):
-     - **Flows Inspector**: Multi-facet filter toolbar (`/` focus, Flat vs API Groups), draggable `SplitPane`, JSON / XML / Protobuf / Hex inspector, Replay & Modify-Replay, Side-by-Side Flow Diff, Sign Analysis, native loopback **MJPEG Device Monitor**, HAR/Charles import, inline `PluginWorkbench`, and 1-click Parity / DeepTrace / Site Recon / Publish / Pin handoffs.
-     - **MITM Capture & Device Setup**: 4-KPI telemetry strip (`req/s`, flows/bytes, active hosts + avg/P95 latency, error rate + TLS alerts), guided 4-step Android APEX CA & Guard v1.3.2 setup, domain scope filters, and Frida quick controls.
+     - **Flows Inspector & AI Target Breakthrough**: Multi-facet filter toolbar (`/` focus, Flat vs API Groups), live Cipher Copilot filter bus, draggable `SplitPane`, JSON / XML / Protobuf / Hex inspector, **AI Target Breakthrough** discovery & anatomy dossier, Replay & Modify-Replay, Side-by-Side Flow Diff, Sign Analysis, native loopback **MJPEG Device Monitor**, HAR/Charles import, inline `PluginWorkbench`, and 1-click Parity / DeepTrace / Site Recon / Publish / Pin handoffs.
+     - **MITM Capture, 8-Point AI Capture Doctor & Preset RE AVD Manager**: 4-KPI telemetry strip (`req/s`, flows/bytes, active hosts + avg/P95 latency, error rate + TLS alerts), automated **8-Point AI Capture Doctor** self-healing loop, 1-click **Preset RE AVD Manager** (rootable Pixel Android 13/14/15 profiles), guided Android APEX CA & Guard `v1.3.3` setup, domain scope filters, and Frida quick controls.
      - **Intercept Rules & Breakpoints**: Split-pane rules engine + live **Held Breakpoints** queue (Forward Edited / Mock / Drop 403), 6 action types, and priority ordering.
      - **Site Recon & Nmap Scanner**: Authorized DNS/WHOIS/live TLS 1.3 SAN & chain audit, 45+ tech/CDN/WAF fingerprints, `0–100` 7-header security gauge, subdomains, and allowlisted Nmap XML + pure-Go TCP/banner scanner.
-     - **Scriptable Analyzer Plugins**: Single-page workbench (`~/.cap/plugins/*.json` hot-reload) for `python3`, `node`, `sh`, and `builtin` runtimes with live `query_params`, `stdin JSON` preview, `⌘Enter` unsaved draft run, and 1-click **AI Fix**.
+     - **Scriptable Analyzer Plugins**: Single-page workbench (`~/.cap/plugins/*.json` hot-reload) with searchable **`FlowSearchPicker`**, `python3` / `node` / `sh` / `builtin` runtimes, live `query_params`, `stdin JSON` preview, `⌘Enter` unsaved draft run, and 1-click **AI Fix**.
   3. **`Reverse (⌘3)`** (`reverse-hub`):
      - **Static RE**: `radare2` + pure-Go ELF/Mach-O disassembly & pseudo-C (`pdg`/`pdc`), `PT_DYNAMIC` recovery on stripped `.so` files, cached **JADX↔JNI** cross-linker (static + `RegisterNatives`), **iOS Mach-O/IPA** FairPlay `cryptid` & ObjC audit, and **IDA Pro / Ghidra / JSON Symbol Bridge**.
-     - **Frida Studio**: Full `frida-server` lifecycle (ABI auto-detect, stealth rename, `adb forward`), Python Frida Bridge + CLI fallback, `Spawn`/`Attach`, **live script hot-reload (`⌘R`)**, 1-click **AI Fix**, 7 built-in templates, CodeShare, and **From Trace** hooks.
-     - **DeepTrace Call Graph**: 8-stage cancellable trace pipeline with pure-Go DEX bytecode XRefs, 6-swimlane interactive SVG Call Graph, Module & UML Sequence views, and Node Evidence Inspector.
+     - **Frida Studio**: Fullscreen mode, **AI Script Co-Writer**, 1-click **Script + Logs Capture** to Notes & 3D Blackboard, **Android 14–15 Stability & Compatibility Advisor** (Zygote-free launch-attach, graceful shutdown, host/server version sync), `frida-server` lifecycle, Python Frida Bridge + CLI fallback, **live script hot-reload (`⌘R`)**, 7 built-in templates, CodeShare, and **From Trace** hooks.
+     - **DeepTrace Call Graph**: 8-stage cancellable trace pipeline with multi-token searchable **`FlowSearchPicker`**, pure-Go DEX bytecode XRefs, 6-swimlane interactive SVG Call Graph, Module & UML Sequence views, and Node Evidence Inspector.
      - **Emulation & ExecTrace**: Unidbg / Qiling / angr harnesses (JDK-first, Maven-cached, isolated venvs, **Auto-Stub Assistant**, **Frida Env Snapshot**, **Bounded ≤5-Round AI Auto-Heal**, **1-Click Promote to Gateway Signer**) + multi-format **ExecTrace & Bidirectional Register/Memory Taint** + ASLR Diff + Tenet export.
      - **CryptoLab & White-Box AES-128 DFA**: 34+ CyberChef-style codec/cipher ops (SM4, AES, ChaCha20, RC4, custom Base64/IV), schema-less **Protobuf Wire AST**, and sub-millisecond (`0.31ms`) Round-9 AES-128 DFA solver.
      - **Deobf & TLS/mTLS Diagnostics**: 13 commercial packers, OLLVM, VMP, ARM64 inline `SVC #0` audit, composable Stealth / DEX Unpack / VMP Trace scripts, 6 TLS/JA3 profiles, APK cert/pin scan, mTLS validator, and Flutter/Cronet compat scripts.
   4. **`Publish (⌘4)`** (`publish-hub`):
-     - **Service Gateway Pro**: Production Open API HTTP Gateway (`:9090`, `/gw/<slug>`) with Proxy IP, Device, Multi-Account (singleflight `401/403` auto-refresh), and `1..8` Managed Signer Worker pools, per-route LRU TTL Cache, Circuit Breaker, 6 TLS/JA3 + mTLS, Prometheus, OpenAPI 3.0.3, and Docker/Compose export.
-     - **Persistent Multi-Tab Workbench Terminal**: Embedded multi-tab PTY console (`⌘T` / `⌘W` / `Ctrl+Tab` / `Ctrl+L`) that **preserves all tabs, command history, scrollback outputs, and in-flight running commands seamlessly across tab and page switches**, with quick diagnostic presets for `adb`, `frida`, and `curl`.
+     - **Service Gateway Pro (Restored-First Publishing)**: Local restoration assessment + live HTTP 200 verification wizard before publishing `/gw/<slug>` routes (`:9090`), backed by Proxy IP, Device, Multi-Account (singleflight `401/403` auto-refresh), and `1..8` Managed Signer Worker pools, per-route LRU TTL Cache, Circuit Breaker, 6 TLS/JA3 + mTLS, Prometheus, OpenAPI 3.0.3, and Docker/Compose export.
+     - **Persistent Multi-Tab Workbench Terminal**: Embedded multi-tab PTY console (`⌘T` / `⌘W` / `Ctrl+Tab` / `Ctrl+L`) bound to the active workspace's local directory CWD that **preserves all tabs, command history, scrollback outputs, and in-flight running commands seamlessly across tab and page switches**, with quick diagnostic presets for `adb`, `frida`, and `curl`.
 - **3-Layer Interactive Onboarding & 5-Step APK Playbook** *(reopen anytime via `⋮` → Guide or `⌘K`, or CLI `cap pipeline demo`)*:
   - **Layer 1 — Scenario Setup Wizard & APK Playbook**: 2×2 launch grid featuring the recommended **AI Multi-Agent Full-Auto APK RE** (`∞ Infinite Session`), APK-Only Static, Live Android Device, and the zero-setup **SignLab Demo Sandbox**, plus an interactive **5-Step Zero-to-Deploy APK Playbook** tab.
   - **Layer 2 — Interactive Spotlight Tour & Stage `?` Quick-Guide Strip**: Anchored walkthrough across real UI controls + collapsible per-workspace `?` quick-guide strip.
   - **Layer 3 — Floating Live Progress Checklist**: Auto-detecting milestone tracker synced to your active case.
+- **Notifications, Trial Relay & Ecosystem Modules (`Settings ⌘,`)**:
+  - **8-Provider Common Bot Notifications**: Deliver Swarm completion, checkpoint pause, 4D audit, and Gateway alerts across **Feishu**, **DingTalk (HMAC)**, **WeCom**, **Telegram**, **Discord**, **Slack**, **Generic Webhook**, and **OS Desktop** notifications.
+  - **Free Trial DeepSeek Relay**: Zero-config onboarding relay authenticated via a compiled C99 hardware device-fingerprint module so new users can evaluate AI workflows immediately before adding custom API keys.
+  - **Anonymized Case Marketplace Preview & CAP Pro Modules**: Preview community-redacted RE blueprints and configure optional CAP Pro extensions cleanly inside Settings.
 
 | Shortcut | Workspace / Action |
 |----------|--------------------|
-| `⌘1` | **Overview** (`Pipeline Hub` · 5-Stage DAG · 1-Click Auto-Intake · AI Harness & Writeup · Case Notebook · Parity) |
-| `⌘2` | **Capture** (`Flows` · `MITM Capture & Devices` · `Rules` · `Site Recon` · `Plugins`) |
-| `⌘3` | **Reverse** (`Static RE` · `Frida Studio` · `DeepTrace` · `Emulate & ExecTrace` · `Crypto & DFA` · `Deobf & TLS`) |
-| `⌘4` | **Publish** (`Service Gateway Pro` · `Persistent Multi-Tab Terminal`) |
-| `⌘I` | **AI Multi-Agent Swarm War-Room & Assistant Drawer** |
-| `⌘K` | **Command Palette** (1-keystroke jump to all 15 sub-tools, AI Swarm, themes, `EN/中文` & Onboarding) |
+| `⌘1` | **Overview** (`Pipeline Hub` · 5-Platform Adaptive DAG · Workspaces · 3D Blackboard · AI Harness & Writeup · Case Notebook · Parity) |
+| `⌘2` | **Capture** (`Flows` · `AI Target Breakthrough` · `MITM Capture, 8-Point Doctor & AVD` · `Rules` · `Site Recon` · `Plugins`) |
+| `⌘3` | **Reverse** (`Static RE` · `Frida Studio + AI Co-Writer` · `DeepTrace` · `Emulate & ExecTrace` · `Crypto & DFA` · `Deobf & TLS`) |
+| `⌘4` | **Publish** (`Service Gateway Pro (Restored-First)` · `Workspace-CWD Persistent Multi-Tab Terminal`) |
+| `⌘I` | **AI Multi-Agent Swarm War-Room & Master Orchestrator Console** |
+| `⌘/` | **Cipher Context-Aware Module Copilot** (docked SSE thinking stream, mid-run nudges & executable action cards) |
+| `⌘K` | **Command Palette** (1-keystroke jump to all sub-tools, AI Swarm, Workspaces, themes, `EN/中文` & Onboarding) |
 | `⌘J` | **Quick Note & Evidence Drawer** (pin artifacts & Markdown notes from any workspace) |
-| `⌘,` / `⌘B` | **Settings** (Appearance, Toolchains, AI Keys & Skills) · **Toggle Sidebar Collapse** |
+| `⌘,` / `⌘B` | **Settings** (Appearance, Privacy Path Masking, 8-Provider Notifications, Toolchains, AI Keys & Skills) · **Toggle Sidebar Collapse** |
 
 ---
 
@@ -326,11 +374,23 @@ cap ai usage --case case-novapay-01
   - **`CompleteResilient`**: Exponential backoff on `429` / `5xx` / `EOF` with `Retry-After` honoring, 180s reasoning timeout floor, and automatic HTTP `400` `max_tokens` step-down.
   - **Automatic Rolling Context Compaction (`WorkingMemory`)**: Distills older turns into structured semantic checkpoints for unbounded `500+`-step longevity without hitting context limits.
   - **JSON Self-Healing Repair Turns, Deterministic `ToolLoopGuard`, & Multi-Round Supervisor Convergence**: Breaks unproductive tool loops deterministically, auto-repairs malformed tool JSON, and tracks 5-Stage Live Milestones (`01 Static → 02 Dynamic → 03 Algo → 04 Parity → 05 Deploy`).
-- **Fullscreen Multi-Agent War-Room & Human-in-the-Loop Controls**:
-  - **Flexible Layouts + 1-Click Fullscreen Zoom**: Switch cleanly between `2×2 Grid`, `4 Columns`, `Focus`, and `Call Graph`, zoom any of the 7 sub-blocks fullscreen in 1 click with layered `Esc` restore.
+- **Master Orchestrator Console, Phase Handoff Clarity & Crash-Safe Checkpoint Resume**:
+  - **Custom Per-Module `RoleTasks` & AI 1-Click Task Split**: Assign custom goals per specialist or let AI decompose a mission into 4 scoped module briefs, cancel individual roles in isolation without stopping healthy lanes, and issue broadcast or role-targeted mid-flight commands.
+  - **Explicit Phase Progression & Handoff Rail**: Visually separates **`Stage-Paused`** (awaiting user input, manual stop, `unproven` verdict, or blocked deps) from **`Gate-Passed / Ready-to-Start`** states with clear handoff connectors and 1-click **`Advance →`** / **`Start Now`** CTAs.
+  - **Crash-Safe Atomic Checkpoint Flush & Default Resume**: Synchronously flushes resumable paused checkpoints to disk on app exit or `CancelAll`, defaults to **Resume Checkpoint** on next launch so multi-hour RE runs never lose progress, and requires an explicit 2-click **`Fresh Run`** confirmation to wipe prior state.
+- **Fullscreen Multi-Agent War-Room & `<= 5` Sidecar Briefing Distiller**:
+  - **Flexible Layouts + 1-Click Fullscreen Zoom**: Switch cleanly between `Master Console`, `2×2 Grid`, `4 Columns`, `Focus`, `Call Graph`, and `3D Blackboard`, or zoom any sub-block fullscreen with layered `Esc` restore.
   - **Mid-Flight Live Steering & Conversational Reply-to-Continue**: Inject live corrections mid-run (`SteerAISwarm` / `SteerAIAgent`), or reply after completion with inline **`Swap APK`** and **`Switch Device`** chips plus selective `TargetRoles` resume.
-  - **Non-Blocking 3D Sidecar Progress Reporter Agent**: Delivers periodic delta-aware executive briefings (`30s–120s`) with SHA-256 fingerprint anti-spam deduplication and on-demand **`Brief Now`** trigger.
-  - **Phase-Filtered Shared Evidence Blackboard + 2-Layer Reason-Validated Evidence Correction**: Filter/group findings by Phase `01–04`; human edits to any clue must pass both structural and AI semantic reason validation, writing an audited `[USER-VERIFIED vN]` revision trail and automatically rerunning impacted downstream phases.
+  - **Sidecar Briefing Distiller (`<= 5` Key Conclusions)**: Distills noisy periodic sidecar reports (`30s–120s`, SHA-256 deduplicated) into at most 5 ranked executive conclusions while collapsing the raw periodic feed, with on-demand **`Distill` / `Brief Now`** refresh.
+  - **Interactive 3D Evidence Blackboard (60fps Single-Canvas 2D Sprite Engine)**: Mounted in both **Notebook** and **Swarm** — renders correlated evidence across 5 spatial planes (`Traffic → Static → Dynamic → Emulate → Synthesis`) at locked 60fps in macOS WKWebView with 0% idle CPU/GPU. Human edits pass 2-layer structural + AI semantic reason validation, writing `[USER-VERIFIED vN]` revision trails and automatically rerunning impacted downstream phases.
+
+---
+
+### AI Target Breakthrough, Unified Workspaces & Cipher Module Copilot (`cap workspace` · `⌘/`)
+
+- **AI Target Breakthrough Engine**: Given a plain-language goal, scans captured flows to rank candidate endpoints, generates a structured **Request / Parameter / Signature / Auth-Chain Anatomy Dossier** (linking prerequisite token routes and downstream settlement routes), locks the target dossier, pins evidence directly to the **3D Evidence Blackboard**, and dispatches zero-copy context to **DeepTrace**, **Frida Studio**, **Emulate**, **Gateway**, or **AI Swarm**.
+- **Unified Local-Directory RE Workspaces (`cap workspace`)**: Bind each case to a real local directory (`scripts/`, `evidence/`, `archive/`, `deploy/`, `reports/`) managed through a multi-project progress board and built-in **File Explorer** — scoping Flows, Gateway routes, Terminal CWD, and Archive Vault automatically as you switch projects from the topbar **Workspace Switcher**.
+- **Cipher Context-Aware Module Copilot (`⌘/`)**: Docked alongside every workbench module with live SSE thinking streams, mid-run live nudges, configurable or unlimited tool loop rounds, a live Flows filter bus, zero-HTML GFM Markdown tables/code rendering, and 1-click executable action cards.
 
 ---
 
@@ -437,18 +497,19 @@ Full bilingual localization across every surface of `cap`:
   - *Note*: On `cap export`, `-l` / `--lang` selects the generated code language (`curl`, `python`, `go`, `java`, `js`, `all`).
 - **Android Companion Guard APK**: Native Android bilingual resources (`Cap Guard` / `Cap 代理守护`) adapting automatically to the device system language.
 
-### Hardened Android Capture & Cap Companion Guard APK (`v1.3.2`)
+### Hardened Android Capture, 8-Point Capture Doctor, Preset AVDs & Companion Guard APK (`v1.3.3`)
 
-Connecting a phone to a proxy should **never** leave the device stranded without internet when you unplug USB, switch Wi-Fi, or close the proxy.
+Connecting a phone or emulator to a proxy should **never** leave the device stranded without internet when you unplug USB, switch Wi-Fi, or close the proxy.
 
-`cap` embeds a signed, lightweight, zero-dependency pure Android SDK APK (`com.overkazaf.cap.companion`, `v1.3.2`, `minSdk=24`, `targetSdk=34`) directly inside the `cap` binary (`internal/android/bin/cap-companion.apk`):
+`cap` embeds a signed, lightweight, zero-dependency pure Android SDK APK (`com.overkazaf.cap.companion`, `v1.3.3`, `minSdk=24`, `targetSdk=34`) directly inside the `cap` binary (`internal/android/bin/cap-companion.apk`), paired with an **8-Point AI Capture Doctor** and **Preset RE AVD Manager**:
 
-- **Zero-Touch Deployment & USB `adb reverse` Loopback Fallback**: Automatically installed and started on `cap android connect` (skip with `--no-companion`) and GUI Connect, supporting both Wi-Fi LAN proxy and USB `adb reverse` (`127.0.0.1:8080`) loopback tunneling across isolated corporate/campus networks.
+- **8-Point AI Capture Doctor & Preset RE AVD Manager**: Probes 8 live capture links (Proxy Listen, ADB Connection, Device Network, Device Proxy, ADB Reverse, APEX CA Trust, Companion Guard `v1.3.3`, Traffic & TLS) and runs automated self-healing actions; ships 1-click rootable Pixel Android 13/14/15 **Preset RE AVD** profiles with writable system & APEX CA readiness.
+- **Zero-Touch Deployment, Emulator `adb root`/`su 0` & USB `adb reverse` Fallback**: Automatically installed and started on `cap android connect` (skip with `--no-companion`) and GUI Connect, supporting Wi-Fi LAN proxy, USB `adb reverse` (`127.0.0.1:8080`) loopback tunneling, and emulator `adb root` / AOSP `su 0` root shells.
 - **Rootless Autonomous Proxy Cleanup & 1-Tap Reconnect**: `cap` grants `WRITE_SECURE_SETTINGS` and battery/background whitelisting over ADB on connect — **no root required** for autonomous Wi-Fi proxy restoration. Includes a 1-tap **Reconnect Proxy** action with pre-flight reachability verification before writing system proxy settings.
 - **Active Heartbeat Watchdog (`ProxyGuardService`)**: Foreground service probes `proxy_host:proxy_port` every 3 seconds. After 3 consecutive misses — or on `ACTION_POWER_DISCONNECTED`, reboot (`BootReceiver`), or tapping **Restore Network / 恢复网络** directly in the notification — the APK autonomously clears `http_proxy` (and kills `cap-redir` / iptables rules in `--vpn` root mode) and posts a confirmation notification.
-- **Zero-Root `AndroidCAStore` & Android 14+ APEX CA Inspector**:
-  - **Rooted devices**: HTTP Toolkit-style Android 14+ APEX Conscrypt namespace injection (`mount --bind` + `TRUST_STORE_CHANGED` live trust reload), Android 10–13 `mount --bind`, persistent Magisk module, or legacy `/system` remount — plus `cap android cert --check` / `--remove`.
-  - **Non-rooted devices**: Built-in `CertInspector` verifies trust directly via `AndroidCAStore` + APEX Conscrypt status, and `MainActivity` launches Android's `KeyChain` CA installer directly for `/sdcard/Download/cap-ca.crt` with SHA-256 fingerprint inspection.
+- **Zero-Root `AndroidCAStore`, Android 11+ Settings CA & Android 14+ APEX CA Inspector**:
+  - **Rooted devices & emulators**: HTTP Toolkit-style Android 14+ APEX Conscrypt namespace injection (`mount --bind` + `TRUST_STORE_CHANGED` live trust reload), Android 10–13 `mount --bind`, persistent Magisk module, or legacy `/system` remount — plus `cap android cert --check` / `--remove`.
+  - **Non-rooted devices**: Built-in `CertInspector` verifies trust directly via `AndroidCAStore` + APEX Conscrypt status, and `MainActivity` launches Android 11+ Settings CA installation / `KeyChain` directly for `/sdcard/Download/cap-ca.crt` with SHA-256 fingerprint inspection.
 - **Token-Authenticated In-App Live Traffic Viewer & Flow Detail Sheet**: Dual-tab mobile workbench (`Guard | Traffic`) authenticated via auto-synced `X-Cap-Token` over the proxy loopback — inspect live `Flows / Req/s / Volume` metrics, Pause/Clear/Configure endpoints, filter by search or `All / GET / POST / 4xx/5xx / HTTPS` chips, and tap any flow to open the 3-pane (`Overview / Request / Response`) detail sheet with pretty-printed JSON, full headers, and 1-tap **Copy URL** / **Copy cURL**.
 - **Desktop Auto-Teardown**: `cap start --auto-disconnect`, `cap tui --live --auto-disconnect`, and Desktop GUI `StopProxy()` / `App.Shutdown()` automatically tear down tracked Android devices before stopping the proxy.
 
@@ -465,10 +526,11 @@ cap frida run --pkg com.example.app --spawn \
   --script builtin:crypto-sign-tracer                      # Stream structured send() hook events live
 ```
 
-- **Server Lifecycle & Stealth Deploy**: Batched ADB probe detects CPU ABI (`arm64`/`arm`/`x86_64`/`x86`), root, running PID/port, and host-vs-device version compatibility (`match` / `minor_diff` / `major_mismatch`). Deploys from GitHub Releases (cached in `~/.cap/frida-cache/`) or local `.xz`/raw binaries with optional stealth renaming and `adb forward`.
-- **Embedded Python Frida Bridge + CLI Fallback**: Auto-discovers working Python 3 / venv / conda / pipx runtimes for structured `send()` JSON cards, binary hex previews, Spawn pause/resume, and **live hot-reload (`⌘R`)** without restarting the target app — gracefully falling back to `frida` CLI when needed.
-- **Built-in Script Library & CodeShare**: Ships 7 curated scripts (14+ Universal SSL Unpin, Anti-Root & Anti-Frida Stealth, OkHttp3/URLConnection Tracer, Crypto/Sign Tracer for MD5/SHA/HMAC/AES, JNI `RegisterNatives` & `dlopen` Tracer, SharedPreferences/SQLite Watcher, Dynamic Class Explorer), persistent custom scripts (`~/.cap/frida-scripts/*.json` with disk hot-reload), and integrated CodeShare search + app fingerprinting.
-- **DeepTrace → Frida Closed Loop**: Generate runnable Java, DEX XRef, and delayed `dlopen` Native `.so` hooks directly from any DeepTrace report, module card, or native export in one click.
+- **Fullscreen Studio, AI Script Co-Writer & 3D Blackboard Capture**: Toggle Fullscreen mode for distraction-free hook authoring, draft/harden scripts with the docked **AI Script Co-Writer**, and capture **Script + Live Structured Logs** directly into Case Notes & the **3D Evidence Blackboard** in 1 click.
+- **Android 14–15 Stability & Compatibility Advisor**: Inspects USAP pool, SELinux mode, root framework/Zygisk modules, and host/server version parity (`match` / `minor_diff` / `major_mismatch`), recommending **Zygote-free launch-attach** and graceful session teardown to eliminate Android 14–15 soft-reboot crashes.
+- **Server Lifecycle & Stealth Deploy**: Batched ADB probe detects CPU ABI (`arm64`/`arm`/`x86_64`/`x86`), root, running PID/port, and host-vs-device version sync. Deploys from GitHub Releases (cached in `~/.cap/frida-cache/`) or local `.xz`/raw binaries with optional stealth renaming and `adb forward`.
+- **Embedded Python Frida Bridge + CLI Fallback**: Auto-discovers working Python 3 / venv / conda / pipx runtimes for structured `send()` JSON cards, binary hex previews, Spawn/Launch-Attach pause/resume, and **live hot-reload (`⌘R`)** without restarting the target app — gracefully falling back to `frida` CLI when needed.
+- **Built-in Script Library, CodeShare & DeepTrace → Frida Closed Loop**: Ships 7 curated scripts (14+ Universal SSL Unpin, Anti-Root & Anti-Frida Stealth, OkHttp3/URLConnection Tracer, Crypto/Sign Tracer for MD5/SHA/HMAC/AES, JNI `RegisterNatives` & `dlopen` Tracer, SharedPreferences/SQLite Watcher, Dynamic Class Explorer), persistent custom scripts (`~/.cap/frida-scripts/*.json` with disk hot-reload), integrated CodeShare search, and 1-click runnable Java/DEX/`dlopen` hooks generated from any DeepTrace report.
 
 ### Static RE & Algorithm Emulation (`cap re` · `Reverse · ⌘3`)
 
@@ -594,7 +656,7 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy      # Generate Dockerfile
 cap gateway openapi -o openapi.json                        # Export OpenAPI 3.0.3 spec
 ```
 
-- **Open API HTTP Gateway (`:9090`) & Headless `serve` Mode**: Publishes captured flows into reusable `POST /gw/<slug>` routes with template substitution (`{{input.*}}`, `{{device.*}}`, `{{account.*}}`, `{{timestamp}}`, `{{nonce}}`), API Key auth (`X-API-Key` / `Bearer`), per-route rate limiting, retries/failover, raw passthrough, **Per-Route TTL Cache** (LRU + `X-Cap-No-Cache` bypass), **Circuit Breaker** (closed/open/half-open fast-fail & manual reset), per-route **TLS/HTTP2 Fingerprint Profiles + mTLS**, **Prometheus `/metrics/prometheus`** telemetry, **OpenAPI 3.0.3** export, and headless **`cap gateway serve`** (`CAP_GW_LISTEN_ADDR` + auto-started Managed Workers) with **Dockerfile & `docker-compose.yml` export**.
+- **Restored-First Gateway Publishing & Open API HTTP Gateway (`:9090`)**: Guides you through local restoration assessment and live HTTP 200 verification before publishing captured flows into reusable `POST /gw/<slug>` routes with template substitution (`{{input.*}}`, `{{device.*}}`, `{{account.*}}`, `{{timestamp}}`, `{{nonce}}`), API Key auth (`X-API-Key` / `Bearer`), per-route rate limiting, retries/failover, raw passthrough, **Per-Route TTL Cache** (LRU + `X-Cap-No-Cache` bypass), **Circuit Breaker** (closed/open/half-open fast-fail & manual reset), per-route **TLS/HTTP2 Fingerprint Profiles + mTLS**, **Prometheus `/metrics/prometheus`** telemetry, **OpenAPI 3.0.3** export, and headless **`cap gateway serve`** (`CAP_GW_LISTEN_ADDR` + auto-started Managed Workers) with **Dockerfile & `docker-compose.yml` export**.
 - **Multi-Account / Session Pool & Singleflight Auto-Refresh**: Manages multi-account tokens, cookies, tags, sticky-device bindings, and `round_robin` / `least_used` / `sticky_device` policies, with singleflight 401/403/body-match auto-refresh (recursion-guarded) and challenge webhook notifications.
 - **Managed Signer Worker Pools (`1..8` Instances)**: Supervises local `unidbg_http`, `qiling_http`, `script_http`, or `custom` signer processes across sequential loopback ports with periodic `/health` probing, round-robin load balancing, stderr tail capture, auto-restart backoff, and clean process-group teardown.
 - **Proxy IP Pool, Device Pool & Pluggable Signers**: Manages `HTTP`/`HTTPS`/`SOCKS5` proxies (bulk import, dynamic provider fetch, health/latency checks, rotation/sticky-device), realistic Android fingerprint presets + ADB sync, and pluggable **Built-in HMAC/Hash**, **Local Script**, **External HTTP**, **Unidbg HTTP / Managed Worker**, and **Frida RPC** signers.
@@ -664,10 +726,11 @@ Covers TrustManagerImpl, OkHttp3 CertificatePinner, SSLContext, WebViewClient, C
 ### Prerequisites
 
 - **Go** `1.27+` (matches `go.mod`)
+- **CGO & C99 Compiler (`CGO_ENABLED=1`)**: Required for the Wails v2 native desktop shell and the compiled C99 hardware device-fingerprint module (Xcode Command Line Tools on macOS; `gcc` / `build-essential` on Linux)
 - **Node.js** `18+` (for building the Svelte 4 frontend)
 - **macOS**: Xcode Command Line Tools (`xcode-select --install`)
-- **Linux** (for Desktop GUI): `libgtk-3-dev libwebkit2gtk-4.0-dev`
-- **Android** *(optional)*: `adb` in `PATH` for device capture; Android SDK `build-tools` only if rebuilding `android-companion/` from source (a prebuilt signed APK is already embedded)
+- **Linux** (for Desktop GUI): `gcc libgtk-3-dev libwebkit2gtk-4.0-dev`
+- **Android** *(optional)*: `adb` in `PATH` for device capture; Android SDK `build-tools` only if rebuilding `android-companion/` from source (a prebuilt signed `v1.3.3` APK is already embedded)
 
 ### Recommended Full Build (Desktop GUI + TUI + CLI + Embedded Companion APK)
 
@@ -675,7 +738,7 @@ Covers TrustManagerImpl, OkHttp3 CertificatePinner, SSLContext, WebViewClient, C
 git clone https://github.com/overkazaf/cap.git
 cd cap
 
-# Build & sync Svelte frontend assets, verify SHA-256 match, and compile Wails desktop binary
+# Build & sync Svelte frontend assets, verify SHA-256 match, and compile Wails desktop binary (CGO_ENABLED=1)
 make assets && make build
 
 # Run
@@ -684,14 +747,14 @@ make assets && make build
 ./dist/cap --help                  # View CLI commands
 ```
 
-> `make build` automatically sets `-tags 'desktop,production'` for Wails v2 and adds `-framework UniformTypeIdentifiers` on macOS.
+> `make build` automatically sets `CGO_ENABLED=1` and `-tags 'desktop,production'` for Wails v2 + the C99 hardware device-fingerprint module, and adds `-framework UniformTypeIdentifiers` on macOS.
 
 ### CLI & TUI Only (Fast Build without GUI)
 
 ```bash
 git clone https://github.com/overkazaf/cap.git
 cd cap
-go build -o dist/cap ./cmd/cap
+CGO_ENABLED=1 go build -o dist/cap ./cmd/cap
 ./dist/cap tui
 ```
 
@@ -866,6 +929,9 @@ No physical Android phone required — launch a full 4-specialist AI RE Swarm on
 | `cap pipeline status [--case id] [--json]` | Show 5-stage visual pipeline DAG progress, entry mode (`apk-only` / `live-device`) & prioritized next-step recommendations |
 | `cap pipeline parity --expected <sig> --actual <sig> [--case id] [--field name] [--case-insensitive] [--json]` | Verify byte-for-byte signature parity against ground-truth traffic or a registered Gateway signer |
 | `cap pipeline demo [--reset] [--mode apk-only\|live-device] [--json]` | Seed or reset the built-in zero-setup **SignLab** sandbox training case with artifacts, notes, and deterministic SHA-256 signer |
+| `cap workspace list [--json]` | List all unified local-directory RE workspaces and their file counts |
+| `cap workspace create <name> [--dir path] [--apk path] [--package pkg] [--so lib] [--domains d1,d2] [--desc txt] [--json]` | Create and initialize a unified local-directory RE workspace (`scripts/`, `evidence/`, `archive/`, `deploy/`, `reports/`) |
+| `cap workspace info [case-id] [--json]` | Inspect active or specified workspace metadata, scoped domains, and local directory file stats |
 
 **Global Flag**: `--lang en|zh` (auto-detected from `CAP_LANG` > `LC_ALL` > `LC_MESSAGES` > `LANG`).
 
@@ -874,19 +940,19 @@ No physical Android phone required — launch a full 4-specialist AI RE Swarm on
 ## Project Structure
 
 ```text
-android-companion/      Pure-SDK Android Companion Guard APK source & offline build.sh
+android-companion/      Pure-SDK Android Companion Guard APK v1.3.3 source & offline build.sh
 cmd/cap/                Main entrypoint & embedded frontend/dist assets
 frontend/
-├── src/App.svelte      4-Workspace workbench shell (Overview/Capture/Reverse/Publish, topbar, status bar, ⌘I, ⌘K, ⌘J)
-├── src/components/     AIAgentDrawer, AISwarmPanel, AISwarmCallGraph, AISwarmAuditArchive, AISwarmSynthesisCard, REHarnessPanel, RESkillsPanel, AIHealDrawer, AISettingsPanel, NoteDrawer, StageShell, CommandPalette, OnboardingWelcomeModal, OnboardingTour, OnboardingChecklist, TraceGraph, PluginWorkbench, SplitPane, CodeEditor, Icon, Badge, Button, ToastHost, Kbd, EmptyState
-├── src/lib/            tokens.css, theme.js (4 themes), i18n.js, navigation.js (4-workspace routing), onboardingState.js, {pipeline,frida,reLab,gateway,recon,ai,notebook,terminal}State.js, locales/*.js
+├── src/App.svelte      4-Workspace workbench shell (Overview/Capture/Reverse/Publish, Workspace Switcher, Path Masking, ⌘I, ⌘/, ⌘K, ⌘J)
+├── src/components/     AIAgentDrawer, AISwarmPanel, AISwarmMasterConsole, Blackboard3D, TargetBreakthroughDrawer, AICopilotDrawer, AVDManagerPanel, FlowSearchPicker, AISwarmCallGraph, AISwarmAuditArchive, AISwarmSynthesisCard, REHarnessPanel, RESkillsPanel, AIHealDrawer, AISettingsPanel, NoteDrawer, StageShell, CommandPalette, OnboardingWelcomeModal, OnboardingTour, OnboardingChecklist, TraceGraph, PluginWorkbench, SplitPane, CodeEditor, Icon, Badge, Button, ToastHost, Kbd, EmptyState
+├── src/lib/            tokens.css, theme.js (4 themes), i18n.js, navigation.js, blackboard3d.js, swarmPhaseState.js, privacyState.js, onboardingState.js, {pipeline,frida,reLab,gateway,recon,ai,notebook,terminal}State.js, locales/*.js
 └── src/pages/          PipelineHub, Capture, Flows, Rules, Notebook, Recon, DeepTrace, Frida, RELab, Plugins, Gateway, Terminal, Settings
 internal/
-├── ai/                 Multi-Agent RE Swarm (swarm_agent, swarm_scheduler, swarm_reporter, swarm_blackboard), Infinite-Session WorkingMemory compaction, 4D Anti-Fixation Verification (verification_4d), SHA-256 Case Archive Vault (case_archive), RE Skills Registry (skills), Multi-Model Harness & Writeup Studio (harness), Token Usage Ledger (usage), 4-protocol resilient LLM client (client), secret redaction, validator, LCS diff & bounded auto-heal loop
-├── android/            ADB helpers, 3-strategy cert install/verify, companion.go, bin/cap-companion.apk
+├── ai/                 Multi-Agent RE Swarm (swarm_agent, swarm_scheduler, swarm_reporter, swarm_digest, swarm_blackboard), Target Breakthrough, Cipher Copilot, Crash-Safe Checkpoints, Free Trial DeepSeek Relay (C99 HW fingerprint), 4D Anti-Fixation Verification, SHA-256 Case Archive Vault, RE Skills, Harness & Writeup Studio, Token Usage Ledger, 4-protocol LLM client & bounded auto-heal loop
+├── android/            ADB helpers, 3-strategy cert install/verify, Preset RE AVD Manager, 8-Point Capture Doctor, companion.go, bin/cap-companion.apk (v1.3.3)
 ├── buildinfo/          Version injection metadata
 ├── capture/            WebSocket frame parser, SSE stream parser (experimental)
-├── cli/                Cobra commands (start, tui, gui, flows, export, android, frida, unpin, pipeline, notes, re, repro, crypto, tls, deobf, exectrace, gateway, recon, ai)
+├── cli/                Cobra commands (start, tui, gui, flows, export, android, frida, unpin, pipeline, workspace, notes, re, repro, crypto, tls, deobf, exectrace, gateway, recon, ai)
 ├── compare/            Side-by-side flow comparison with structured diff
 ├── config/             Shared path defaults (~/.cap)
 ├── context/            jadx scanner, Retrofit/OkHttp parser, URL-to-source mapper
@@ -894,17 +960,19 @@ internal/
 ├── deobf/              APK/ELF protection scanner (13 packers, OLLVM, VMP, inline SVC), stealth/unpack/deobf generators & VMP analyzer
 ├── exectrace/          Multi-format execution trace parser, forward/backward taint slicer, crypto/loop detector, ASLR diff & Tenet export
 ├── export/             codegen/ (5 languages) & agent/ (compact JSONL)
-├── frida/              Frida toolchain probe, server deploy/lifecycle, Python Bridge, script store & Trace→Hook codegen
-├── gateway/            Open API HTTP gateway, Proxy/Device/Account pools, singleflight refresh, Managed Workers, TTL cache, circuit breaker, Prometheus & Docker export
+├── frida/              Frida toolchain probe, server deploy/lifecycle, Android 14–15 compatibility advisor, Python Bridge, script store & Trace→Hook codegen
+├── gateway/            Open API HTTP gateway (Restored-First publishing), Proxy/Device/Account pools, singleflight refresh, Managed Workers, TTL cache, circuit breaker, Prometheus & Docker export
 ├── grouping/           API auto-grouping by host + path prefix
 ├── i18n/               Zero-dependency EN / zh-CN localization catalog for TUI & CLI
 ├── importer/           HAR and Charles proxy XML import
 ├── notes/              Pure-Go RE Case/Notebook engine, binary AXML APK quick inspection, atomic JSON store & redacted Markdown report exporter
+├── notify/             8-provider common bot notification dispatcher (Feishu, DingTalk HMAC, WeCom, Telegram, Discord, Slack, Webhook, OS Desktop)
 ├── pipeline/           Case-driven 5-stage RE orchestration engine: 6-step APK auto-intake (ELF-verified primary .so ranking), Signature Parity Verifier, Gateway Signer Promoter & SignLab sandbox
 ├── plugin/             Built-in analyzer plugin engine (experimental)
 ├── proto/              Schema-less protobuf wire format decoder
 ├── proxy/              goproxy MITM core, ECDSA CA cert gen, stream capture
 ├── recon/              Site reconnaissance engine (DNS/WHOIS/TLS, HTTP tech & header audit, subdomains, allowlisted Nmap + pure-Go TCP scanner & history)
+├── redaction/          Secret & local-path redaction helpers across AI, notes, and exports
 ├── replay/             HTTP replay, request modification, response diff
 ├── repro/              RE Pro extensions: Unidbg Auto-Stub, Frida Env Snapshot, JADX↔JNI Cross-Linker, IDA/Ghidra Symbol Bridge & iOS Mach-O/IPA
 ├── retools/            Native RE & emulation engine (JDK-first/Maven-cached Unidbg, per-engine Python venvs for Qiling/angr, r2 + pure-Go ELF/PT_DYNAMIC & job runner)
@@ -914,13 +982,14 @@ internal/
 ├── sign/               Signature parameter detection, heuristics, brute-force verification
 ├── stats/              Traffic telemetry (P95 latency, error rate, timeline)
 ├── store/sqlite/       SQLite WAL persistence, filtering, JSON codec
-├── terminal/           Persistent multi-tab PTY backend for GUI Terminal
+├── terminal/           Workspace-CWD persistent multi-tab PTY backend for GUI Terminal
 ├── tlskit/             Curated TLS/HTTP2 profiles + JA3, APK cert/pin scanner, mTLS validator, curl-impersonate probe & Flutter/Cronet compat scripts
 ├── trace/              DeepTrace: DEX search, jadx, call-graph & native analysis
 ├── tui/                Flicker-free double-buffered ANSI full-screen TUI
 ├── types/              Flow, WSFrame, SSEEvent models
 ├── unpin/              SSL unpinning: Frida hooks, APK patch, Magisk, CodeShare
-└── wailsgui/           Wails v2 desktop bindings, 22 AI agent tools (thread-safe USB mutex), live events & graceful device teardown
+├── wailsgui/           Wails v2 desktop bindings, 22 AI agent tools (thread-safe USB mutex), live events & graceful device teardown
+└── workspace/          Unified local-directory RE workspace manifest, scoping & file explorer engine
 docs/                   GitHub Pages site (Nordic Aurora/Porcelain themes + EN/中文 switcher)
 ```
 
@@ -928,8 +997,8 @@ docs/                   GitHub Pages site (Nordic Aurora/Porcelain themes + EN/�
 
 ## Contributing
 
-Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing, and security review guidelines.
+Issues and pull requests are welcome. Join the [Discord Community](https://discord.gg/yz6QDy4WCK) or see [CONTRIBUTING.md](CONTRIBUTING.md) for setup, testing, and security review guidelines.
 
 ## Author & License
 
-© 2026 [0xaf (@overkazaf)](https://github.com/overkazaf) · MIT License (see [LICENSE](LICENSE)) · [GitHub](https://github.com/overkazaf/cap) · [Docs](https://overkazaf.github.io/cap/)
+© 2026 [0xaf (@overkazaf)](https://github.com/overkazaf) · MIT License (see [LICENSE](LICENSE)) · [GitHub](https://github.com/overkazaf/cap) · [Docs](https://overkazaf.github.io/cap/) · [Discord](https://discord.gg/yz6QDy4WCK)

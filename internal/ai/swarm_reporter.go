@@ -403,6 +403,7 @@ func (r *SwarmRunner) generateActiveSwarmReport(
 	_ = r.persistSession(active, path)
 	updatedSnap := r.snapshotActive(active)
 	repCopy := rep.Clone()
+	digest := r.distillAndSaveProgressDigest(ctx, caseID, updatedSnap, locale, profile, hasProfile)
 
 	active.emit(emit, SwarmEvent{
 		SessionID: sessionID,
@@ -412,6 +413,7 @@ func (r *SwarmRunner) generateActiveSwarmReport(
 		Round:     repCopy.Round,
 		Message:   repCopy.Headline,
 		Report:    &repCopy,
+		Digest:    digest,
 		Session:   updatedSnap,
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	})
@@ -538,6 +540,7 @@ func (r *SwarmRunner) TriggerSwarmReportWithEmit(
 	}
 
 	repCopy := rep.Clone()
+	digest := r.distillAndSaveProgressDigest(ctx, snap.CaseID, snap, "", profile, hasProfile)
 	if emit != nil {
 		emit(SwarmEvent{
 			SessionID: snap.ID,
@@ -547,11 +550,48 @@ func (r *SwarmRunner) TriggerSwarmReportWithEmit(
 			Round:     repCopy.Round,
 			Message:   repCopy.Headline,
 			Report:    &repCopy,
+			Digest:    digest,
 			Session:   snap,
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		})
 	}
 	return &repCopy, nil
+}
+
+// distillAndSaveProgressDigest produces a fast, deterministic <= 5 executive
+// briefing digest right after a new SwarmProgressReport is persisted, writes it
+// atomically under r.fileMu (never holding r.mu), and returns a safe clone to
+// attach to the live SwarmEventProgressReport event.
+func (r *SwarmRunner) distillAndSaveProgressDigest(
+	ctx context.Context,
+	caseID string,
+	snap *SwarmSession,
+	locale string,
+	profile ProviderConfig,
+	hasProfile bool,
+) *SwarmExecutiveDigest {
+	if r == nil || snap == nil {
+		return nil
+	}
+	cfg := r.getConfigSafe()
+	var secrets []string
+	if hasProfile {
+		secrets = collectProfileSecrets(profile)
+	}
+	// Deterministic fast path (nil client) keeps periodic reporter ticks sub-ms
+	// and non-blocking while folding the freshly produced report + blackboard into <= 5 points.
+	digest := DistillSwarmSnapshot(ctx, nil, ProviderConfig{}, snap, locale, cfg.RedactSecrets, secrets)
+	if digest == nil {
+		return nil
+	}
+	cleanID := strings.TrimSpace(caseID)
+	if cleanID == "" {
+		cleanID = strings.TrimSpace(snap.CaseID)
+	}
+	if cleanID != "" {
+		_ = r.saveBriefingDigest(cleanID, digest)
+	}
+	return digest.Clone()
 }
 
 // writeSwarmSessionFileLocked persists snap atomically with 0600 permissions.

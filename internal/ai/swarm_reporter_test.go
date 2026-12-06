@@ -770,3 +770,77 @@ func TestSwarmReporterRoundBoundaryBriefing(t *testing.T) {
 		t.Fatalf("unexpected round_end briefing: %+v", reps[0])
 	}
 }
+
+func TestSwarmReporterAutoDistillsAndPersistsDigest(t *testing.T) {
+	runner, _, _, _, _ := setupSwarmTestEnv(t, nil)
+
+	caseID := "case-reporter-autodigest"
+	sessPath, err := runner.swarmFilePath(caseID)
+	if err != nil {
+		t.Fatalf("swarmFilePath: %v", err)
+	}
+	sess := &SwarmSession{
+		ID:           "swarm-autodigest-1",
+		CaseID:       caseID,
+		Goal:         "Recover signature algorithm and deploy gateway",
+		Status:       SwarmStatusCompleted,
+		CurrentRound: 2,
+		Milestones: map[string]string{
+			SwarmMilestoneStaticMapped:    MilestoneStatusVerified,
+			SwarmMilestoneDynamicCaptured: MilestoneStatusVerified,
+		},
+		Blackboard: []SwarmBlackboardEntry{
+			{ID: "bb-1", Role: SwarmRoleStatic, Kind: "symbol", Title: "JNI sign", Value: "libsign.so!0x4120", Verified: true},
+			{ID: "bb-2", Role: SwarmRoleDynamic, Kind: "hook", Title: "Frida dump", Value: "HMAC-SHA256 salt=0x9f", Verified: true},
+		},
+		Lanes: []SwarmAgentLane{
+			{Role: SwarmRoleStatic, Phase: 1, Status: SwarmStatusCompleted, Conclusion: "Mapped nativeSign @ 0x4120"},
+			{Role: SwarmRoleDynamic, Phase: 2, Status: SwarmStatusCompleted, Conclusion: "Captured live HMAC inputs"},
+		},
+	}
+	runner.fileMu.Lock()
+	if err := runner.writeSwarmSessionFileLocked(sessPath, sess); err != nil {
+		runner.fileMu.Unlock()
+		t.Fatalf("writeSwarmSessionFileLocked: %v", err)
+	}
+	runner.fileMu.Unlock()
+
+	var emittedDigest *SwarmExecutiveDigest
+	rep, err := runner.TriggerSwarmReportWithEmit(context.Background(), caseID, func(ev SwarmEvent) {
+		if ev.Phase == SwarmEventProgressReport && ev.Digest != nil {
+			emittedDigest = ev.Digest.Clone()
+		}
+	})
+	if err != nil {
+		t.Fatalf("TriggerSwarmReportWithEmit: %v", err)
+	}
+	if rep == nil {
+		t.Fatal("expected non-nil progress report")
+	}
+	if emittedDigest == nil {
+		t.Fatal("expected SwarmEventProgressReport to include non-nil auto-distilled Digest")
+	}
+	if len(emittedDigest.Conclusions) == 0 || len(emittedDigest.Conclusions) > MaxDistilledConclusions {
+		t.Fatalf("expected 1..%d distilled conclusions, got %d", MaxDistilledConclusions, len(emittedDigest.Conclusions))
+	}
+
+	saved, err := runner.GetSavedBriefingDigest(caseID)
+	if err != nil {
+		t.Fatalf("GetSavedBriefingDigest: %v", err)
+	}
+	if saved == nil || len(saved.Conclusions) == 0 || len(saved.Conclusions) > MaxDistilledConclusions {
+		t.Fatalf("expected persisted digest with 1..%d conclusions, got %+v", MaxDistilledConclusions, saved)
+	}
+
+	// Clearing session must also clean up the persisted digest file.
+	if err := runner.ClearSession(caseID); err != nil {
+		t.Fatalf("ClearSession: %v", err)
+	}
+	afterClear, err := runner.GetSavedBriefingDigest(caseID)
+	if err != nil {
+		t.Fatalf("GetSavedBriefingDigest after clear: %v", err)
+	}
+	if afterClear != nil {
+		t.Fatalf("expected nil digest after ClearSession, got %+v", afterClear)
+	}
+}

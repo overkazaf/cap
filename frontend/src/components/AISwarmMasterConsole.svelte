@@ -96,10 +96,25 @@
   let quickSteerInputEl = null
 
   let commandScope = 'all'
-  let commandText = ''
+  export let commandText = ''
   let commandBusy = false
+  let commandInputEl = null
   let logExpanded = false
   let localDispatchLog = []
+
+  export async function prefillCommand(text, scope = 'all') {
+    const clean = String(text || '').trim()
+    if (!clean) return
+    if (scope === 'all' || ROLE_BY_ID.has(scope)) {
+      commandScope = scope
+    }
+    commandText = clean
+    await tick()
+    if (commandInputEl) {
+      commandInputEl.focus()
+      commandInputEl.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+    }
+  }
 
   $: {
     const cleanCaseKey = String(caseId || '').trim()
@@ -1252,6 +1267,7 @@
 
     <div class="mc-cmd-input-row">
       <input
+        bind:this={commandInputEl}
         type="text"
         class="mc-cmd-input"
         bind:value={commandText}

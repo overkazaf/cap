@@ -167,6 +167,7 @@ export function newIdleSwarmSession(caseId = '', caseName = '') {
     case_id: String(caseId || '').trim(),
     case_name: String(caseName || '').trim(),
     goal: '',
+    role_tasks: {},
     execution_mode: 'adaptive',
     max_concurrency: 4,
     max_steps_per_agent: SWARM_STEPS_UNLIMITED,
@@ -332,6 +333,8 @@ export const aiSwarmActiveCaseId = writable('')
 export const aiSwarmSessionsList = writable([])
 export const aiSwarmLaneActivity = writable({})
 export const aiSwarmArchive = writable(null)
+export const aiSwarmDigest = writable(null)
+export const aiSwarmDistilling = writable(false)
 export const aiSwarmPrefillGoal = writable('')
 
 const VALID_EXPANDED_PANE_TYPES = new Set([
@@ -891,6 +894,7 @@ export function normalizeSwarmLane(raw, fallbackIndex = 0) {
     profile_name: typeof raw.profile_name === 'string' ? raw.profile_name : '',
     provider: typeof raw.provider === 'string' ? raw.provider : '',
     model: typeof raw.model === 'string' ? raw.model : '',
+    assigned_task: typeof raw.assigned_task === 'string' ? raw.assigned_task.trim() : '',
     status: typeof raw.status === 'string' && raw.status ? raw.status : 'pending',
     depends_on: dependsOn,
     gate_status: gateStatus,
@@ -1389,8 +1393,62 @@ function mergeHypothesesList(base, incoming) {
   return arr
 }
 
+export function normalizeRoleTasksMap(raw) {
+  const out = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const [k, v] of Object.entries(raw)) {
+    const cleanRole = String(k || '').trim()
+    const cleanTask = String(v ?? '').trim()
+    if (cleanRole && ROLE_META_MAP.has(cleanRole) && cleanTask) {
+      out[cleanRole] = cleanTask
+    }
+  }
+  return out
+}
+
+export function normalizeSwarmDigest(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const validCategories = new Set(['verified', 'breakthrough', 'blocker', 'next_action'])
+  const rawList = Array.isArray(raw.conclusions) ? raw.conclusions : []
+  const conclusions = rawList
+    .filter((item) => item && typeof item === 'object' && String(item.point || '').trim())
+    .slice(0, 5)
+    .map((item, idx) => {
+      const catRaw = String(item.category || '').trim().toLowerCase()
+      const rankNum = Number(item.rank)
+      return {
+        rank: Number.isFinite(rankNum) && rankNum > 0 ? Math.min(5, Math.round(rankNum)) : idx + 1,
+        category: validCategories.has(catRaw) ? catRaw : 'breakthrough',
+        point: String(item.point || '').trim(),
+        evidence_ref: typeof item.evidence_ref === 'string' ? item.evidence_ref.trim() : '',
+      }
+    })
+  const verdict = typeof raw.verdict === 'string' ? raw.verdict.trim() : ''
+  const topNextAction = typeof raw.top_next_action === 'string' ? raw.top_next_action.trim() : ''
+  if (!raw.id && !verdict && conclusions.length === 0 && !topNextAction) {
+    return null
+  }
+  const roundNum = Number(raw.round)
+  return {
+    id: String(raw.id || '').trim() || `digest-${raw.generated_at || Date.now()}`,
+    case_id: typeof raw.case_id === 'string' ? raw.case_id.trim() : '',
+    generated_at: typeof raw.generated_at === 'string' ? raw.generated_at : '',
+    round: Number.isFinite(roundNum) && roundNum >= 1 ? Math.round(roundNum) : 1,
+    progress_pct: clampScore100(raw.progress_pct, 0),
+    verdict,
+    conclusions,
+    top_next_action: topNextAction,
+    source_report_count: clampNonNegInt(raw.source_report_count, 0),
+    source_blackboard_count: clampNonNegInt(raw.source_blackboard_count, 0),
+    model: typeof raw.model === 'string' ? raw.model.trim() : '',
+    fallback: Boolean(raw.fallback),
+    latency_ms: clampNonNegInt(raw.latency_ms, 0),
+  }
+}
+
 export function normalizeSwarmSession(raw) {
   if (!raw || typeof raw !== 'object') return null
+  const roleTasks = normalizeRoleTasksMap(raw.role_tasks)
   const lanes = Array.isArray(raw.lanes)
     ? raw.lanes.map((lane, idx) => normalizeSwarmLane(lane, idx)).filter(Boolean)
     : []
@@ -1489,6 +1547,7 @@ export function normalizeSwarmSession(raw) {
     case_id: typeof raw.case_id === 'string' ? raw.case_id : '',
     case_name: typeof raw.case_name === 'string' ? raw.case_name : '',
     goal: typeof raw.goal === 'string' ? raw.goal : '',
+    role_tasks: roleTasks,
     execution_mode: normalizeExecutionMode(raw.execution_mode, 'adaptive'),
     max_concurrency: clampSwarmConcurrency(raw.max_concurrency, 4),
     max_steps_per_agent: clampSwarmSteps(
@@ -1559,6 +1618,7 @@ function syncSessionState(session) {
 let loadSessionGen = 0
 let listSessionsGen = 0
 let loadArchiveGen = 0
+let loadDigestGen = 0
 
 export async function loadAISwarmSession(caseId = '') {
   const gen = ++loadSessionGen
@@ -1569,6 +1629,7 @@ export async function loadAISwarmSession(caseId = '') {
   if (prevId !== targetId) {
     aiSwarmSession.set(null)
     aiSwarmArchive.set(null)
+    aiSwarmDigest.set(null)
     aiSwarmActiveRoleFilter.set('all')
     aiSwarmExpandedPane.set(null)
     syncSessionState(null)
@@ -1659,6 +1720,8 @@ export async function startAISwarm(req = {}) {
       ? ''
       : String(activeCase?.target_apk || '').trim()
 
+  const roleTasks = normalizeRoleTasksMap(req.role_tasks)
+
   const payload = {
     case_id: caseId,
     case_name: String(req.case_name ?? activeCase?.name ?? '').trim(),
@@ -1675,6 +1738,7 @@ export async function startAISwarm(req = {}) {
     max_rounds: maxRounds,
     roles,
     role_models: roleModels,
+    role_tasks: roleTasks,
     synthesis_profile_id: String(req.synthesis_profile_id || '').trim(),
     reporter_enabled: req.reporter_enabled === undefined ? true : Boolean(req.reporter_enabled),
     reporter_interval_sec: clampReporterInterval(req.reporter_interval_sec, 45),
@@ -1723,6 +1787,99 @@ export async function cancelAISwarm(caseId = '') {
   }
   const targetId = resolveCaseId(caseId)
   return Boolean(await api.CancelAISwarm(targetId))
+}
+
+export async function cancelAISwarmRole(caseId = '', role = '') {
+  const api = appApi()
+  if (!api?.CancelAISwarmRole) {
+    throw new Error(translate('aiSwarm.toast.roleCancelUnavailable'))
+  }
+  const targetId = resolveCaseId(caseId)
+  const cleanRole = String(role || '').trim()
+  if (!cleanRole) return false
+  return Boolean(await api.CancelAISwarmRole(targetId, cleanRole))
+}
+
+export async function planAISwarmTasks(req = {}) {
+  const api = appApi()
+  if (!api?.PlanAISwarmTasks) {
+    throw new Error(translate('aiSwarm.toast.planUnavailable'))
+  }
+  const activeCase = get(activeRECase)
+  const caseId = resolveCaseId(req.case_id)
+  const roles =
+    Array.isArray(req.roles) && req.roles.length > 0
+      ? req.roles.map((r) => String(r || '').trim()).filter((r) => ROLE_META_MAP.has(r))
+      : [...SWARM_ROLE_IDS]
+
+  const payload = {
+    case_id: caseId,
+    goal: String(req.goal || '').trim(),
+    target_platform: String(req.target_platform || '').trim(),
+    roles,
+    target_apk: String(req.target_apk ?? activeCase?.target_apk ?? '').trim(),
+    package_name: String(req.package_name ?? activeCase?.package_name ?? '').trim(),
+    device_serial: String(req.device_serial || '').trim(),
+    locale: String(req.locale || get(locale) || 'en').trim(),
+  }
+
+  const raw = await api.PlanAISwarmTasks(payload)
+  if (!raw || typeof raw !== 'object') return null
+  return {
+    goal: typeof raw.goal === 'string' ? raw.goal.trim() : payload.goal,
+    summary: typeof raw.summary === 'string' ? raw.summary.trim() : '',
+    recommended_mode: normalizeExecutionMode(raw.recommended_mode, 'adaptive'),
+    role_tasks: normalizeRoleTasksMap(raw.role_tasks),
+    role_rationales: normalizeRoleTasksMap(raw.role_rationales),
+    model: typeof raw.model === 'string' ? raw.model.trim() : '',
+    fallback: Boolean(raw.fallback),
+    latency_ms: clampNonNegInt(raw.latency_ms, 0),
+  }
+}
+
+export async function loadAISwarmDigest(caseId = '') {
+  const gen = ++loadDigestGen
+  const targetId = resolveCaseId(caseId)
+  const api = appApi()
+  if (!api?.GetAISwarmDigest) {
+    if (gen === loadDigestGen) {
+      aiSwarmDigest.set(null)
+    }
+    return null
+  }
+  try {
+    const raw = await api.GetAISwarmDigest(targetId)
+    if (gen !== loadDigestGen) return get(aiSwarmDigest)
+    const normalized = normalizeSwarmDigest(raw)
+    aiSwarmDigest.set(normalized)
+    return normalized
+  } catch (_) {
+    if (gen === loadDigestGen) {
+      aiSwarmDigest.set(null)
+    }
+    return null
+  }
+}
+
+export async function distillAISwarmBriefing(caseId = '', explicitLocale = '') {
+  const api = appApi()
+  if (!api?.DistillAISwarmBriefing) {
+    throw new Error(translate('aiSwarm.toast.digestUnavailable'))
+  }
+  const gen = ++loadDigestGen
+  const targetId = resolveCaseId(caseId)
+  const effLocale = String(explicitLocale || get(locale) || 'en').trim()
+  aiSwarmDistilling.set(true)
+  try {
+    const raw = await api.DistillAISwarmBriefing(targetId, effLocale)
+    const normalized = normalizeSwarmDigest(raw)
+    if (gen === loadDigestGen) {
+      aiSwarmDigest.set(normalized)
+    }
+    return normalized
+  } finally {
+    aiSwarmDistilling.set(false)
+  }
 }
 
 export async function steerAISwarm(caseId = '', role = '', message = '') {
@@ -1941,10 +2098,12 @@ export async function clearAISwarmSession(caseId = '') {
   }
   ++loadSessionGen
   ++loadArchiveGen
+  ++loadDigestGen
   const targetId = resolveCaseId(caseId)
   await api.ClearAISwarmSession(targetId)
   aiSwarmSession.set(null)
   aiSwarmArchive.set(null)
+  aiSwarmDigest.set(null)
   aiSwarmActiveRoleFilter.set('all')
   aiSwarmExpandedPane.set(null)
   syncSessionState(null)
@@ -2049,6 +2208,11 @@ export function applySwarmEvent(ev) {
   const evMilestoneKey = String(ev.milestone ?? ev.milestone_key ?? '').trim().toLowerCase()
   const evMilestoneStatus = String(ev.milestone_status ?? ev.milestoneStatus ?? ev.status ?? '').trim()
   const evReport = ev.report && typeof ev.report === 'object' ? ev.report : null
+  const evDigest = ev.digest && typeof ev.digest === 'object' ? normalizeSwarmDigest(ev.digest) : null
+
+  if (evDigest) {
+    aiSwarmDigest.set(evDigest)
+  }
 
   if (phase) {
     aiSwarmPhase.set(phase)

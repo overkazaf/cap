@@ -11,7 +11,8 @@
   } from '../lib/aiState.js'
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
   import { openAICopilot } from '../lib/aiAgentState.js'
-  import { pendingPlatformCopilotPrompt } from '../lib/platformWorkflow.js'
+  import { pendingPlatformCopilotPrompt, activeTargetPlatform } from '../lib/platformWorkflow.js'
+  import { breakthroughDossier } from '../lib/breakthroughState.js'
   import { navigate, pipelineHubTab } from '../lib/navigation.js'
   import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import {
@@ -43,6 +44,8 @@
     aiSwarmPhase,
     aiSwarmLaneActivity,
     aiSwarmArchive,
+    aiSwarmDigest,
+    aiSwarmDistilling,
     aiSwarmPrefillGoal,
     aiDrawerFullscreen,
     aiSwarmExpandedPane,
@@ -51,8 +54,12 @@
     toggleSwarmExpandedPane,
     isSwarmPaneExpanded,
     loadAISwarmSession,
+    loadAISwarmDigest,
+    distillAISwarmBriefing,
+    planAISwarmTasks,
     startAISwarm,
     cancelAISwarm,
+    cancelAISwarmRole,
     steerAISwarm,
     triggerAISwarmReport,
     updateAISwarmBlackboard,
@@ -67,6 +74,8 @@
   import AISwarmSynthesisCard from './AISwarmSynthesisCard.svelte'
   import AISwarmCallGraph from './AISwarmCallGraph.svelte'
   import AISwarmAuditArchive from './AISwarmAuditArchive.svelte'
+  import AISwarmMasterConsole from './AISwarmMasterConsole.svelte'
+  import AISwarmDigestCard from './AISwarmDigestCard.svelte'
   import CaseBlackboard3D from './CaseBlackboard3D.svelte'
 
   export let compact = false
@@ -83,9 +92,14 @@
   let lastLoadedCaseId = '__init__'
 
   // War-room fullscreen layout state
-  let warroomLayout = 'grid-2x2' // 'grid-2x2' | 'grid-4col' | 'focus' | 'graph'
+  let warroomLayout = 'grid-2x2' // 'master' | 'grid-2x2' | 'grid-4col' | 'focus' | 'graph'
+  let masterDeckOpen = true
+  let drawerMasterExpanded = true
+  let masterConsoleRef = null
+  let masterCommandText = ''
   let intelDockOpen = true
   let intelTab = 'briefing' // 'briefing' | 'blackboard' | 'synthesis' | 'audit'
+  let rawBriefingExpanded = false
   let sidebarAuditExpanded = false
   let sidebarAuditUserToggled = false
 
@@ -99,8 +113,8 @@
   let availableDevices = []
   let conversationOpen = false
 
-  // Setup state
-  let setupExpanded = true
+  // Setup state (Master Console is primary top commander; advanced settings stay collapsible)
+  let setupExpanded = false
   let wasRunning = false
   let goal = ''
   let hasExternalPrefillGoal = false
@@ -114,6 +128,12 @@
   let reporterProfileId = ''
   let selectedRoles = [...SWARM_ROLE_IDS]
   let roleModels = {
+    'static-analyst': '',
+    'dynamic-debugger': '',
+    'algo-restorer': '',
+    'service-deployer': '',
+  }
+  let roleTasks = {
     'static-analyst': '',
     'dynamic-debugger': '',
     'algo-restorer': '',
@@ -271,7 +291,7 @@
     sidebarAuditExpanded = true
   }
   $: hasIntelContent = Boolean(
-    session || blackboard.length > 0 || showSynthesisSection || latestAudit,
+    session || $aiSwarmDigest || blackboard.length > 0 || showSynthesisSection || latestAudit,
   )
   $: showIntelColumn = Boolean(!fullscreen || (intelDockOpen && hasIntelContent))
 
@@ -305,7 +325,8 @@
   $: effectiveReporterEnabled = session ? Boolean(session.reporter_enabled) : reporterEnabled
   $: effectiveReporterInterval = Number(session?.reporter_interval_sec) || reporterIntervalSec || 45
   $: showBriefingSection = Boolean(
-    (session && effectiveReporterEnabled && $aiSwarmRunning) ||
+    $aiSwarmDigest ||
+      (session && effectiveReporterEnabled && $aiSwarmRunning) ||
       progressReports.length > 0 ||
       (fullscreen && session),
   )
@@ -390,6 +411,14 @@
     lastReportCount = 0
     briefingUserToggled = false
     briefingExpanded = true
+    rawBriefingExpanded = false
+    masterCommandText = ''
+    roleTasks = {
+      'static-analyst': '',
+      'dynamic-debugger': '',
+      'algo-restorer': '',
+      'service-deployer': '',
+    }
     replyTargetScope = 'all'
     overrideAPK = ''
     overrideDevice = ''
@@ -406,15 +435,36 @@
     bbEditLocalHint = ''
     bbSubmitting = false
     bbSubmittingPhase = ''
+    void loadAISwarmDigest(currentCaseId)
     loadAISwarmSession(currentCaseId).then((loaded) => {
       if (destroyed) return
       if (!loaded) {
-        setupExpanded = true
         return
       }
       if (loaded.goal && !goal) {
         goal = loaded.goal
       }
+      const hydratedTasks = {
+        'static-analyst': '',
+        'dynamic-debugger': '',
+        'algo-restorer': '',
+        'service-deployer': '',
+      }
+      if (loaded.role_tasks && typeof loaded.role_tasks === 'object') {
+        for (const rId of SWARM_ROLE_IDS) {
+          if (typeof loaded.role_tasks[rId] === 'string' && loaded.role_tasks[rId].trim()) {
+            hydratedTasks[rId] = loaded.role_tasks[rId].trim()
+          }
+        }
+      }
+      if (Array.isArray(loaded.lanes)) {
+        for (const ln of loaded.lanes) {
+          if (ln?.role && !hydratedTasks[ln.role] && typeof ln.assigned_task === 'string' && ln.assigned_task.trim()) {
+            hydratedTasks[ln.role] = ln.assigned_task.trim()
+          }
+        }
+      }
+      roleTasks = hydratedTasks
       if (
         loaded.execution_mode === 'adaptive' ||
         loaded.execution_mode === 'staged' ||
@@ -450,7 +500,11 @@
   $: if ($aiSwarmPrefillGoal) {
     goal = $aiSwarmPrefillGoal
     hasExternalPrefillGoal = true
-    setupExpanded = true
+    if (fullscreen) {
+      masterDeckOpen = true
+    } else {
+      drawerMasterExpanded = true
+    }
     aiSwarmPrefillGoal.set('')
   }
 
@@ -667,6 +721,12 @@
     await handleFillRecommendedAction(actionText)
   }
 
+  async function handleApplyDigestNextActionFromZoom(actionText) {
+    closeSwarmExpandedPane()
+    await tick()
+    await handleApplyDigestNextAction(actionText)
+  }
+
   async function handleReplyLaneFromZoom(roleId) {
     closeSwarmExpandedPane()
     await tick()
@@ -877,6 +937,7 @@
       max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
       roles: effectiveRoles,
       role_models: buildRoleModelsPayload(),
+      role_tasks: buildRoleTasksPayload(),
       synthesis_profile_id: synthesisProfileId,
       reporter_enabled: reporterEnabled,
       reporter_interval_sec: reporterIntervalSec,
@@ -1169,6 +1230,7 @@
       max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
       roles: effectiveRoles,
       role_models: buildRoleModelsPayload(),
+      role_tasks: buildRoleTasksPayload(),
       synthesis_profile_id: synthesisProfileId,
       reporter_enabled: reporterEnabled,
       reporter_interval_sec: reporterIntervalSec,
@@ -1881,7 +1943,12 @@
     if (refreshing) return
     refreshing = true
     try {
-      await Promise.all([refreshAIConfig(), refreshRESkills(), loadAISwarmSession(currentCaseId)])
+      await Promise.all([
+        refreshAIConfig(),
+        refreshRESkills(),
+        loadAISwarmSession(currentCaseId),
+        loadAISwarmDigest(currentCaseId),
+      ])
     } finally {
       if (!destroyed) refreshing = false
     }
@@ -1894,6 +1961,292 @@
       if (pid) payload[roleId] = pid
     }
     return payload
+  }
+
+  function buildRoleTasksPayload(overrides = null) {
+    const src = overrides && typeof overrides === 'object' ? { ...roleTasks, ...overrides } : roleTasks
+    const payload = {}
+    for (const roleId of SWARM_ROLE_IDS) {
+      const text = String(src?.[roleId] || '').trim()
+      if (text) payload[roleId] = text
+    }
+    return payload
+  }
+
+  function handleToggleFullscreen() {
+    aiDrawerFullscreen.update((v) => !v)
+  }
+
+  async function handlePlanSwarmTasks() {
+    const cleanGoal = String(goal || session?.goal || '').trim()
+    if (!cleanGoal) {
+      const errMsg = translate('aiSwarm.validation.goalRequired')
+      toast.error(errMsg)
+      throw new Error(errMsg)
+    }
+    const targetRoles = selectedRoles.length > 0 ? [...selectedRoles] : [...SWARM_ROLE_IDS]
+    try {
+      const res = await planAISwarmTasks({
+        case_id: currentCaseId,
+        goal: cleanGoal,
+        target_platform: $activeTargetPlatform || '',
+        roles: targetRoles,
+        target_apk: effectiveTargetAPK,
+        package_name: currentCase?.package_name || session?.package_name || '',
+        device_serial: effectiveDeviceSerial,
+        locale: $locale,
+      })
+      if (destroyed || !res) return res
+      const nextTasks = { ...roleTasks }
+      let count = 0
+      if (res.role_tasks && typeof res.role_tasks === 'object') {
+        for (const rId of SWARM_ROLE_IDS) {
+          const tText = String(res.role_tasks[rId] || '').trim()
+          if (tText) {
+            nextTasks[rId] = tText
+            count += 1
+          }
+        }
+      }
+      roleTasks = nextTasks
+      if (res.recommended_mode && !$aiSwarmRunning) {
+        executionMode = normalizeExecutionMode(res.recommended_mode, executionMode)
+      }
+      toast.success(
+        translate('aiSwarm.toast.planApplied', {
+          count: count || targetRoles.length,
+          mode: formatExecutionModeLabel(res.recommended_mode || executionMode, translate),
+        }),
+      )
+      return res
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiSwarm.toast.planFailed', { error: err?.message || err }))
+      }
+      throw err
+    }
+  }
+
+  async function handleDispatchRole(roleId, taskText = '') {
+    const cleanRole = String(roleId || '').trim()
+    if (!cleanRole || !SWARM_ROLE_IDS.includes(cleanRole)) return
+    const cleanTask = String(taskText || roleTasks?.[cleanRole] || '').trim()
+    if (cleanTask) {
+      roleTasks = { ...roleTasks, [cleanRole]: cleanTask }
+    }
+
+    if ($aiSwarmRunning) {
+      const directive = cleanTask || String(goal || session?.goal || '').trim()
+      if (!directive) {
+        toast.info(translate('aiSwarm.steering.emptyHint'))
+        return
+      }
+      try {
+        await steerAISwarm(currentCaseId, cleanRole, directive)
+        if (!destroyed) {
+          toast.success(translate('aiSwarm.toast.roleSteered', { role: roleShortLabel(cleanRole) }))
+        }
+      } catch (err) {
+        if (!destroyed) {
+          toast.error(
+            translate('aiSwarm.steering.failedToast', { error: err?.message || err }),
+          )
+        }
+      }
+      return
+    }
+
+    if (enabledProfiles.length === 0) {
+      toast.error(translate('aiSwarm.validation.noEnabledProfile'))
+      return
+    }
+    const effectiveGoal = String(goal || session?.goal || cleanTask || '').trim()
+    if (!effectiveGoal) {
+      toast.error(translate('aiSwarm.validation.goalRequired'))
+      return
+    }
+    const effectiveRoles =
+      selectedRoles.length > 0
+        ? Array.from(new Set([...selectedRoles, cleanRole]))
+        : [cleanRole]
+
+    try {
+      await startAISwarm({
+        case_id: currentCaseId,
+        case_name: currentCaseName,
+        goal: effectiveGoal,
+        follow_up: cleanTask,
+        target_roles: [cleanRole],
+        execution_mode: executionMode,
+        max_concurrency: maxConcurrency,
+        max_steps_per_agent: maxStepsPerAgent,
+        infinite_mode: infiniteMode,
+        max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
+        roles: session ? effectiveRoles : [cleanRole],
+        role_models: buildRoleModelsPayload(),
+        role_tasks: buildRoleTasksPayload(cleanTask ? { [cleanRole]: cleanTask } : null),
+        synthesis_profile_id: synthesisProfileId,
+        reporter_enabled: reporterEnabled,
+        reporter_interval_sec: reporterIntervalSec,
+        reporter_profile_id: reporterProfileId,
+        skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+        target_apk: overrideAPK || (!session ? currentCase?.target_apk || '' : ''),
+        package_name: !session ? currentCase?.package_name || '' : '',
+        target_so: !session ? currentCase?.target_so || '' : '',
+        device_serial: overrideDevice || '',
+        locale: $locale,
+        resume: Boolean(session),
+      })
+      if (!destroyed) {
+        toast.success(translate('aiSwarm.toast.roleDispatched', { role: roleShortLabel(cleanRole) }))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiSwarm.toast.startFailed', { error: err?.message || err }))
+      }
+    }
+  }
+
+  async function handleCancelRole(roleId) {
+    const cleanRole = String(roleId || '').trim()
+    if (!cleanRole) return
+    try {
+      const stopped = await cancelAISwarmRole(currentCaseId, cleanRole)
+      if (destroyed) return
+      if (stopped) {
+        toast.info(translate('aiSwarm.toast.roleCancelled', { role: roleShortLabel(cleanRole) }))
+      } else {
+        toast.info(translate('aiSwarm.toast.roleNotRunning', { role: roleShortLabel(cleanRole) }))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(
+          translate('aiSwarm.toast.roleCancelFailed', {
+            role: roleShortLabel(cleanRole),
+            error: err?.message || err,
+          }),
+        )
+      }
+    }
+  }
+
+  async function handleBroadcastCommand(scope = 'all', message = '') {
+    const cleanMsg = String(message || '').trim()
+    if (!cleanMsg) return
+    const cleanScope = scope && scope !== 'all' && SWARM_ROLE_IDS.includes(scope) ? scope : 'all'
+
+    if ($aiSwarmRunning) {
+      try {
+        await steerAISwarm(currentCaseId, cleanScope === 'all' ? '' : cleanScope, cleanMsg)
+        if (!destroyed) {
+          toast.success(
+            cleanScope === 'all'
+              ? translate('aiSwarm.steering.sentToast')
+              : translate('aiSwarm.toast.roleSteered', { role: roleShortLabel(cleanScope) }),
+          )
+        }
+      } catch (err) {
+        if (!destroyed) {
+          toast.error(translate('aiSwarm.steering.failedToast', { error: err?.message || err }))
+        }
+      }
+      return
+    }
+
+    if (enabledProfiles.length === 0) {
+      toast.error(translate('aiSwarm.validation.noEnabledProfile'))
+      return
+    }
+    const effectiveRoles =
+      selectedRoles.length > 0
+        ? [...selectedRoles]
+        : lanes.length > 0
+          ? lanes.map((l) => l.role)
+          : [...SWARM_ROLE_IDS]
+    const targetRoles = cleanScope === 'all' ? effectiveRoles : [cleanScope]
+
+    try {
+      await startAISwarm({
+        case_id: currentCaseId,
+        case_name: currentCaseName,
+        goal: String(goal || session?.goal || cleanMsg).trim(),
+        follow_up: cleanMsg,
+        target_roles: targetRoles,
+        execution_mode: executionMode,
+        max_concurrency: maxConcurrency,
+        max_steps_per_agent: maxStepsPerAgent,
+        infinite_mode: infiniteMode,
+        max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
+        roles: effectiveRoles,
+        role_models: buildRoleModelsPayload(),
+        role_tasks: buildRoleTasksPayload(),
+        synthesis_profile_id: synthesisProfileId,
+        reporter_enabled: reporterEnabled,
+        reporter_interval_sec: reporterIntervalSec,
+        reporter_profile_id: reporterProfileId,
+        skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+        target_apk: overrideAPK || (!session ? currentCase?.target_apk || '' : ''),
+        package_name: !session ? currentCase?.package_name || '' : '',
+        target_so: !session ? currentCase?.target_so || '' : '',
+        device_serial: overrideDevice || '',
+        locale: $locale,
+        resume: Boolean(session),
+      })
+      if (!destroyed) {
+        const scopeLabel =
+          cleanScope === 'all'
+            ? translate('aiSwarm.conversation.scopeAll')
+            : roleShortLabel(cleanScope)
+        toast.success(translate('aiSwarm.toast.broadcastDispatched', { scope: scopeLabel }))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiSwarm.toast.startFailed', { error: err?.message || err }))
+      }
+    }
+  }
+
+  async function handleFocusRole(roleId) {
+    const cleanRole = String(roleId || '').trim()
+    if (!cleanRole) return
+    aiSwarmActiveRoleFilter.set(cleanRole)
+    if (fullscreen && (warroomLayout === 'master' || warroomLayout === 'graph')) {
+      warroomLayout = 'focus'
+    }
+    await tick()
+    if (typeof document !== 'undefined') {
+      const targetEl = document.querySelector(`[data-swarm-lane="${cleanRole}"]`)
+      targetEl?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' })
+    }
+  }
+
+  async function handleDistillBriefing(caseId = '', loc = '') {
+    const res = await distillAISwarmBriefing(caseId || currentCaseId, loc || $locale)
+    if (!destroyed && res) {
+      const cnt = Array.isArray(res.conclusions) ? Math.min(res.conclusions.length, 5) : 0
+      toast.success(translate('swarmDigest.toastDistilled', { count: cnt }))
+    }
+    return res
+  }
+
+  async function handleApplyDigestNextAction(actionText) {
+    const clean = String(actionText || '').trim()
+    if (!clean) return
+    if (fullscreen) {
+      if (!masterDeckOpen && warroomLayout !== 'master') {
+        masterDeckOpen = true
+      }
+    } else if (!drawerMasterExpanded) {
+      drawerMasterExpanded = true
+    }
+    masterCommandText = clean
+    await tick()
+    if (masterConsoleRef?.prefillCommand) {
+      await masterConsoleRef.prefillCommand(clean, 'all')
+      toast.info(translate('aiSwarm.toast.digestNextApplied'))
+      return
+    }
+    await handleFillRecommendedAction(clean)
   }
 
   async function handleLaunchSwarm() {
@@ -1932,15 +2285,16 @@
         max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
         roles: selectedRoles,
         role_models: buildRoleModelsPayload(),
+        role_tasks: buildRoleTasksPayload(),
         synthesis_profile_id: synthesisProfileId,
         reporter_enabled: reporterEnabled,
         reporter_interval_sec: reporterIntervalSec,
         reporter_profile_id: reporterProfileId,
         skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
-        target_apk: currentCase?.target_apk || '',
+        target_apk: overrideAPK || currentCase?.target_apk || '',
         package_name: currentCase?.package_name || '',
         target_so: currentCase?.target_so || '',
-        device_serial: '',
+        device_serial: overrideDevice || '',
         locale: $locale,
         resume: false,
       })
@@ -1990,6 +2344,7 @@
         max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
         roles: effectiveRoles,
         role_models: buildRoleModelsPayload(),
+        role_tasks: buildRoleTasksPayload(),
         synthesis_profile_id: synthesisProfileId,
         reporter_enabled: reporterEnabled,
         reporter_interval_sec: reporterIntervalSec,
@@ -2056,6 +2411,14 @@
       lastReportCount = 0
       briefingUserToggled = false
       briefingExpanded = true
+      rawBriefingExpanded = false
+      masterCommandText = ''
+      roleTasks = {
+        'static-analyst': '',
+        'dynamic-debugger': '',
+        'algo-restorer': '',
+        'service-deployer': '',
+      }
       intelTab = 'briefing'
       sidebarAuditExpanded = false
       sidebarAuditUserToggled = false
@@ -2343,6 +2706,16 @@
           <button
             type="button"
             class="layout-switch-btn"
+            class:active={warroomLayout === 'master'}
+            title={$t('aiSwarm.warroom.layoutMasterTitle')}
+            on:click={() => setWarroomLayout('master')}
+          >
+            <Icon name="command" size={11} />
+            <span>{$t('aiSwarm.warroom.layoutMaster')}</span>
+          </button>
+          <button
+            type="button"
+            class="layout-switch-btn"
             class:active={warroomLayout === 'grid-2x2'}
             on:click={() => setWarroomLayout('grid-2x2')}
           >
@@ -2428,6 +2801,19 @@
           </button>
         {/if}
 
+        {#if warroomLayout !== 'master'}
+          <button
+            type="button"
+            class="strip-btn"
+            class:active={masterDeckOpen}
+            title={$t('aiSwarm.warroom.masterDeckTitle')}
+            on:click={() => (masterDeckOpen = !masterDeckOpen)}
+          >
+            <Icon name="command" size={12} />
+            <span>{$t('aiSwarm.warroom.masterDeckBtn')}</span>
+          </button>
+        {/if}
+
         {#if hasIntelContent}
           <button
             type="button"
@@ -2452,7 +2838,7 @@
           class:active={setupExpanded}
           on:click={() => (setupExpanded = !setupExpanded)}
         >
-          <span>{setupExpanded ? $t('aiSwarm.setup.collapse') : $t('aiSwarm.setup.expand')}</span>
+          <span>{$t('aiSwarm.warroom.advancedSetupBtn')}</span>
           <Icon name={setupExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
         </button>
 
@@ -2521,10 +2907,24 @@
         <button
           type="button"
           class="strip-btn"
+          class:active={drawerMasterExpanded}
+          on:click={() => (drawerMasterExpanded = !drawerMasterExpanded)}
+        >
+          <Icon name="command" size={11} />
+          <span>
+            {drawerMasterExpanded
+              ? $t('aiSwarm.warroom.drawerMasterHide')
+              : $t('aiSwarm.warroom.drawerMasterShow')}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          class="strip-btn"
           class:active={setupExpanded}
           on:click={() => (setupExpanded = !setupExpanded)}
         >
-          <span>{setupExpanded ? $t('aiSwarm.setup.collapse') : $t('aiSwarm.setup.expand')}</span>
+          <span>{$t('aiSwarm.warroom.advancedSetupBtn')}</span>
           <Icon name={setupExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
         </button>
 
@@ -2809,6 +3209,62 @@
           {$t('aiSwarm.header.configureAI')}
         </Button>
       </div>
+    {/if}
+
+    {#if !fullscreen}
+      {#if drawerMasterExpanded}
+        <div class="drawer-master-wrap">
+          <AISwarmMasterConsole
+            bind:this={masterConsoleRef}
+            compact={true}
+            fullscreen={false}
+            caseId={currentCaseId}
+            caseName={currentCaseName}
+            {session}
+            {lanes}
+            running={$aiSwarmRunning}
+            {launching}
+            {stopping}
+            bind:goal
+            bind:executionMode
+            bind:infiniteMode
+            bind:maxConcurrency
+            bind:selectedRoles
+            bind:roleModels
+            bind:roleTasks
+            bind:commandText={masterCommandText}
+            {enabledProfiles}
+            activeBreakthrough={$breakthroughDossier}
+            targetAPKName={effectiveTargetAPKName}
+            deviceSerial={effectiveDeviceSerial}
+            onLaunchAll={handleLaunchSwarm}
+            onCancelAll={handleStopAll}
+            onPlanTasks={handlePlanSwarmTasks}
+            onDispatchRole={handleDispatchRole}
+            onCancelRole={handleCancelRole}
+            onBroadcastCommand={handleBroadcastCommand}
+            onFocusRole={handleFocusRole}
+            onOpenFullscreen={handleToggleFullscreen}
+            onPickAPK={handlePickAPK}
+            onToggleDevicePicker={handleToggleDevicePicker}
+          />
+        </div>
+      {:else}
+        <button
+          type="button"
+          class="drawer-master-collapsed-bar"
+          on:click={() => (drawerMasterExpanded = true)}
+        >
+          <span class="drawer-master-collapsed-left">
+            <Icon name="command" size={12} />
+            <span>{$t('swarmMaster.header.title')}</span>
+          </span>
+          <span class="drawer-master-collapsed-right">
+            <span>{$t('aiSwarm.warroom.drawerMasterShow')}</span>
+            <Icon name="chevron-down" size={12} />
+          </span>
+        </button>
+      {/if}
     {/if}
 
     <!-- Section 1: Expert 4-Role Swarm Setup (In compact/fullscreen mode, only shown when expanded via top strip) -->
@@ -3250,12 +3706,54 @@
       </section>
     {/if}
 
-    <!-- Unified Workspace Split: vertical stack in sidebar mode, War-Room Multi-Agent Grid + 4-Tab Right Intel Rail in fullscreen -->
+    <!-- Unified Workspace Split: vertical stack in sidebar mode, War-Room Left Master Rail + Multi-Agent Grid + 4-Tab Right Intel Rail in fullscreen -->
     <div
       class="workspace-split"
       class:warroom-split={fullscreen}
       class:intel-closed={fullscreen && !showIntelColumn}
     >
+      {#if fullscreen && masterDeckOpen && warroomLayout !== 'master'}
+        <aside
+          class="workspace-master-rail"
+          aria-label={$t('swarmMaster.header.title')}
+        >
+          <AISwarmMasterConsole
+            bind:this={masterConsoleRef}
+            compact={true}
+            fullscreen={true}
+            caseId={currentCaseId}
+            caseName={currentCaseName}
+            {session}
+            {lanes}
+            running={$aiSwarmRunning}
+            {launching}
+            {stopping}
+            bind:goal
+            bind:executionMode
+            bind:infiniteMode
+            bind:maxConcurrency
+            bind:selectedRoles
+            bind:roleModels
+            bind:roleTasks
+            bind:commandText={masterCommandText}
+            {enabledProfiles}
+            activeBreakthrough={$breakthroughDossier}
+            targetAPKName={effectiveTargetAPKName}
+            deviceSerial={effectiveDeviceSerial}
+            onLaunchAll={handleLaunchSwarm}
+            onCancelAll={handleStopAll}
+            onPlanTasks={handlePlanSwarmTasks}
+            onDispatchRole={handleDispatchRole}
+            onCancelRole={handleCancelRole}
+            onBroadcastCommand={handleBroadcastCommand}
+            onFocusRole={handleFocusRole}
+            onOpenFullscreen={handleToggleFullscreen}
+            onPickAPK={handlePickAPK}
+            onToggleDevicePicker={handleToggleDevicePicker}
+          />
+        </aside>
+      {/if}
+
       <aside
         class="workspace-intel"
         class:warroom-intel-rail={fullscreen}
@@ -3341,13 +3839,77 @@
         {/if}
 
         <div class:intel-rail-scroll={fullscreen} class:sidebar-intel-stack={!fullscreen}>
-    <!-- Live 3D Sidecar Progress Briefing Section -->
+    <!-- Live 3D Sidecar Progress Briefing Section (<= 5 Distilled Conclusions First, Raw Feed Collapsed) -->
     {#if showBriefingSection && (!fullscreen || intelTab === 'briefing')}
-      <section
-        class="surface-section briefing-section"
-        aria-label={$t('aiSwarm.reporter.ariaLabel')}
-      >
-        <div class="briefing-head">
+      <div class="briefing-stack">
+        <AISwarmDigestCard
+          caseId={currentCaseId}
+          digest={$aiSwarmDigest}
+          loading={$aiSwarmDistilling}
+          running={$aiSwarmRunning}
+          compact={!fullscreen}
+          autoLoad={false}
+          onDistill={handleDistillBriefing}
+          onApplyNextAction={handleApplyDigestNextAction}
+          onCopyText={handleCopyText}
+        />
+
+        <section
+          class="surface-section briefing-section"
+          aria-label={$t('aiSwarm.reporter.ariaLabel')}
+        >
+          <div class="raw-briefing-bar">
+            <button
+              type="button"
+              class="raw-briefing-toggle"
+              aria-expanded={rawBriefingExpanded}
+              on:click={() => (rawBriefingExpanded = !rawBriefingExpanded)}
+            >
+              <Icon name={rawBriefingExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+              <span>
+                {rawBriefingExpanded
+                  ? $t('aiSwarm.reporter.rawFeedCollapse', { count: progressReports.length })
+                  : $t('aiSwarm.reporter.rawFeedExpand', { count: progressReports.length })}
+              </span>
+            </button>
+
+            <div class="raw-briefing-actions">
+              {#if session}
+                <button
+                  type="button"
+                  class="briefing-trigger-btn"
+                  disabled={triggeringReport}
+                  on:click={handleTriggerReport}
+                >
+                  {#if triggeringReport}
+                    <span class="mini-spinner" aria-hidden="true"></span>
+                  {:else}
+                    <Icon name="refresh" size={11} />
+                  {/if}
+                  <span>
+                    {triggeringReport
+                      ? $t('aiSwarm.reporter.triggering')
+                      : $t('aiSwarm.reporter.triggerNow')}
+                  </span>
+                </button>
+              {/if}
+
+              <button
+                type="button"
+                class="pane-zoom-btn"
+                title={$t('aiSwarm.zoom.expandTooltip')}
+                aria-label={$t('aiSwarm.zoom.expandPaneAria', {
+                  pane: $t('aiSwarm.zoom.switcher.briefing'),
+                })}
+                on:click={() => openSwarmExpandedPane({ type: 'briefing' })}
+              >
+                <Icon name="maximize" size={11} />
+              </button>
+            </div>
+          </div>
+
+          {#if rawBriefingExpanded}
+            <div class="briefing-head">
           <div class="briefing-head-left">
             {#if activeReport}
               <span class="tonal-pill v-accent briefing-seq-pill mono tabular-nums">
@@ -3603,7 +4165,9 @@
             </div>
           </div>
         {/if}
-      </section>
+          {/if}
+        </section>
+      </div>
     {/if}
 
     <!-- Section 2: Compact Scannable Shared Evidence Blackboard (Phase-Filtered & Reason-Validated Editor) -->
@@ -4297,7 +4861,44 @@
         </div>
       {/if}
 
-      {#if fullscreen && warroomLayout === 'graph'}
+      {#if fullscreen && warroomLayout === 'master'}
+        <div class="warroom-master-stage">
+          <AISwarmMasterConsole
+            bind:this={masterConsoleRef}
+            compact={false}
+            fullscreen={true}
+            caseId={currentCaseId}
+            caseName={currentCaseName}
+            {session}
+            {lanes}
+            running={$aiSwarmRunning}
+            {launching}
+            {stopping}
+            bind:goal
+            bind:executionMode
+            bind:infiniteMode
+            bind:maxConcurrency
+            bind:selectedRoles
+            bind:roleModels
+            bind:roleTasks
+            bind:commandText={masterCommandText}
+            {enabledProfiles}
+            activeBreakthrough={$breakthroughDossier}
+            targetAPKName={effectiveTargetAPKName}
+            deviceSerial={effectiveDeviceSerial}
+            onLaunchAll={handleLaunchSwarm}
+            onCancelAll={handleStopAll}
+            onPlanTasks={handlePlanSwarmTasks}
+            onDispatchRole={handleDispatchRole}
+            onCancelRole={handleCancelRole}
+            onBroadcastCommand={handleBroadcastCommand}
+            onFocusRole={handleFocusRole}
+            onOpenFullscreen={handleToggleFullscreen}
+            onPickAPK={handlePickAPK}
+            onToggleDevicePicker={handleToggleDevicePicker}
+          />
+        </div>
+      {:else if fullscreen && warroomLayout === 'graph'}
         <div class="warroom-graph-stage">
           <AISwarmCallGraph
             session={$aiSwarmSession}
@@ -4339,6 +4940,7 @@
               : []}
             {@const laneStepSig = `${lane.role}:${lane.steps.length}:${liveStatus.text}:${lane.steps[lane.steps.length - 1]?.output?.length || 0}`}
             <article
+              data-swarm-lane={lane.role}
               class="surface-section lane-card"
               class:warroom-pane={fullscreen && (warroomLayout !== 'focus' || renderedLanes.length === 1)}
             >
@@ -5858,11 +6460,61 @@
 
               <!-- 2. Zoomed 3D Sidecar Progress Briefing View -->
               {:else if expandedPane.type === 'briefing'}
-                <section
-                  class="surface-section briefing-section focus-briefing-card"
-                  aria-label={$t('aiSwarm.reporter.ariaLabel')}
-                >
-                  <div class="briefing-head focus-briefing-head">
+                <div class="focus-briefing-stack">
+                  <AISwarmDigestCard
+                    caseId={currentCaseId}
+                    digest={$aiSwarmDigest}
+                    loading={$aiSwarmDistilling}
+                    running={$aiSwarmRunning}
+                    compact={false}
+                    autoLoad={false}
+                    onDistill={handleDistillBriefing}
+                    onApplyNextAction={handleApplyDigestNextActionFromZoom}
+                    onCopyText={handleCopyText}
+                  />
+
+                  <section
+                    class="surface-section briefing-section focus-briefing-card"
+                    aria-label={$t('aiSwarm.reporter.ariaLabel')}
+                  >
+                    <div class="raw-briefing-bar">
+                      <button
+                        type="button"
+                        class="raw-briefing-toggle"
+                        aria-expanded={rawBriefingExpanded}
+                        on:click={() => (rawBriefingExpanded = !rawBriefingExpanded)}
+                      >
+                        <Icon name={rawBriefingExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+                        <span>
+                          {rawBriefingExpanded
+                            ? $t('aiSwarm.reporter.rawFeedCollapse', { count: progressReports.length })
+                            : $t('aiSwarm.reporter.rawFeedExpand', { count: progressReports.length })}
+                        </span>
+                      </button>
+
+                      {#if session}
+                        <button
+                          type="button"
+                          class="briefing-trigger-btn"
+                          disabled={triggeringReport}
+                          on:click={handleTriggerReport}
+                        >
+                          {#if triggeringReport}
+                            <span class="mini-spinner" aria-hidden="true"></span>
+                          {:else}
+                            <Icon name="refresh" size={11} />
+                          {/if}
+                          <span>
+                            {triggeringReport
+                              ? $t('aiSwarm.reporter.triggering')
+                              : $t('aiSwarm.reporter.triggerNow')}
+                          </span>
+                        </button>
+                      {/if}
+                    </div>
+
+                    {#if rawBriefingExpanded}
+                      <div class="briefing-head focus-briefing-head">
                     <div class="briefing-head-left">
                       {#if activeReport}
                         <span class="tonal-pill v-accent briefing-seq-pill mono tabular-nums">
@@ -6107,7 +6759,9 @@
                       />
                     </div>
                   {/if}
-                </section>
+                    {/if}
+                  </section>
+                </div>
 
               <!-- 3. Zoomed Shared Evidence Blackboard View -->
               {:else if expandedPane.type === 'blackboard'}
@@ -11813,5 +12467,110 @@
   .focus-memory-summary {
     font-size: 13px;
     line-height: 1.7;
+  }
+
+  /* Master Orchestrator Console & Distilled Sidecar Briefing Integration */
+  .workspace-split.warroom-split .workspace-master-rail {
+    order: 0;
+    width: 396px;
+    min-width: 356px;
+    max-width: 432px;
+    flex-shrink: 0;
+    min-height: 0;
+    overflow-y: auto;
+    border-right: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-surface) 44%, var(--bg-app));
+    padding: 10px;
+  }
+
+  .warroom-master-stage {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .drawer-master-wrap {
+    min-width: 0;
+  }
+
+  .drawer-master-collapsed-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 11px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .drawer-master-collapsed-bar:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-default);
+  }
+
+  .drawer-master-collapsed-left,
+  .drawer-master-collapsed-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .drawer-master-collapsed-right {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .briefing-stack,
+  .focus-briefing-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .raw-briefing-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    background: color-mix(in srgb, var(--bg-surface) 82%, var(--bg-app));
+  }
+
+  .raw-briefing-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 6px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    min-width: 0;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .raw-briefing-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .raw-briefing-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
   }
 </style>

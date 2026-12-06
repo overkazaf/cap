@@ -13,6 +13,7 @@
   export let caseId = ''
   export let digest = null
   export let loading = false
+  export let running = false
   export let compact = false
   export let disabled = false
   export let autoLoad = true
@@ -66,9 +67,14 @@
   $: maskedVerdict = maskPathsInText(activeDigest?.verdict || '', $privacyConfig)
   $: maskedTopNext = maskPathsInText(activeDigest?.top_next_action || '', $privacyConfig)
 
-  $: if (autoLoad && cleanCaseId && cleanCaseId !== lastLoadedCaseId && !digest) {
-    lastLoadedCaseId = cleanCaseId
-    loadSavedDigest(cleanCaseId)
+  $: propCaseId = String(caseId || '').trim()
+  $: if (propCaseId !== lastLoadedCaseId) {
+    lastLoadedCaseId = propCaseId
+    internalDigest = null
+    errorMsg = ''
+    if (autoLoad && propCaseId && !digest) {
+      loadSavedDigest(propCaseId)
+    }
   }
 
   function normalizeCategory(raw) {
@@ -230,6 +236,9 @@
         <Icon name="layers" size={13} />
       </span>
       <span class="header-title">{$t('swarmDigest.title')}</span>
+      {#if running}
+        <span class="live-dot-pulse" aria-hidden="true"></span>
+      {/if}
       <span class="cap-badge mono" title={$t('swarmDigest.capBadge')}>
         {$t('swarmDigest.capBadge')}
       </span>
@@ -778,6 +787,26 @@
     background: var(--bg-hover);
     border-color: var(--border-default);
     color: var(--text-primary);
+  }
+
+  .live-dot-pulse {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+    animation: digest-live-pulse 1.5s ease-in-out infinite;
+  }
+
+  @keyframes digest-live-pulse {
+    0%, 100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.45;
+      transform: scale(0.85);
+    }
   }
 
   .mono {

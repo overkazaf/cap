@@ -407,6 +407,7 @@ type SwarmEvent struct {
 	Step            *AgentStep            `json:"step,omitempty"`
 	Entry           *SwarmBlackboardEntry `json:"entry,omitempty"`
 	Report          *SwarmProgressReport  `json:"report,omitempty"`
+	Digest          *SwarmExecutiveDigest `json:"digest,omitempty"`
 	FixationSignal  *FixationSignal       `json:"fixation_signal,omitempty"`
 	Session         *SwarmSession         `json:"session,omitempty"`
 	Timestamp       string                `json:"timestamp"`
@@ -771,6 +772,9 @@ func (r *SwarmRunner) ClearSession(caseID string) error {
 	defer r.fileMu.Unlock()
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove swarm session %q: %w", cleanID, err)
+	}
+	if digestPath, dErr := r.swarmDigestFilePath(cleanID); dErr == nil && digestPath != "" {
+		_ = os.Remove(digestPath)
 	}
 	return nil
 }

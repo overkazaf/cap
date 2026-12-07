@@ -20,6 +20,7 @@
     getStageRoleMeta,
     getEvidenceCategoryMeta,
     getArtifactCategoryMeta,
+    normalizeConfidencePct,
     buildLocalStageDossier,
     fetchStageDossier,
     createInitialSelection,
@@ -104,6 +105,9 @@
       void loadDossier(true)
     } else if (!key && lastLoadKey) {
       lastLoadKey = ''
+      ++loadGen
+      loading = false
+      dispatching = false
       dossier = null
     }
   }
@@ -199,7 +203,7 @@
     audit_fixation_risk: '',
     reasons: [],
   }
-  $: confidencePct = Math.round((Number(dossier?.confidence) || 0) * 100)
+  $: confidencePct = normalizeConfidencePct(dossier?.confidence)
   $: selectableRoles =
     Array.isArray(dossier?.selectable_downstream) && dossier.selectable_downstream.length > 0
       ? dossier.selectable_downstream
@@ -889,7 +893,7 @@
                         <div class="shd-item-list">
                           {#each group.items as item (item.id)}
                             {@const isChecked = selection.evidenceIds.has(item.id)}
-                            {@const confPct = Math.round((Number(item.confidence) || 0) * 100)}
+                            {@const confPct = normalizeConfidencePct(item.confidence)}
                             {@const maskedTitle = maskPathsInText(item.title, $privacyConfig)}
                             {@const maskedValue = maskPathsInText(item.value, $privacyConfig)}
                             {@const maskedEvidence = item.evidence

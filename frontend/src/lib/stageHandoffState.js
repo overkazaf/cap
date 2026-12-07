@@ -143,11 +143,18 @@ export function getArtifactCategoryMeta(categoryId) {
   return ARTIFACT_CAT_MAP.get(clean) || ARTIFACT_CAT_MAP.get('logs')
 }
 
-function clampConfidence(raw) {
+/**
+ * Normalize confidence strictly to an integer percentage in 0..100 matching Go `int`.
+ * - Strict fractional floats (0 < n < 1, e.g. 0.96 from SwarmLane.confidence) -> Math.round(n * 100)
+ * - Integer / >= 1 values (1..100, including 1 meaning 1%, NOT 100%) -> exact clamped integer 0..100
+ */
+export function normalizeConfidencePct(raw) {
   const n = Number(raw)
   if (!Number.isFinite(n) || n <= 0) return 0
-  const scaled = n > 1 && n <= 100 ? n / 100 : n
-  return Math.round(Math.min(1, Math.max(0, scaled)) * 10000) / 10000
+  if (n > 0 && n < 1) {
+    return Math.min(100, Math.max(1, Math.round(n * 100)))
+  }
+  return Math.min(100, Math.max(0, Math.round(n)))
 }
 
 function clampInt(raw, min = 0, max = Number.MAX_SAFE_INTEGER) {
@@ -259,12 +266,12 @@ export function normalizeCuratedEvidence(raw, fallbackIndex = 0, fallbackCategor
   const kind = String(raw.kind || 'finding').trim().toLowerCase() || 'finding'
   const category = normalizeEvidenceCategory(raw.category || fallbackCategory, kind)
   const verified = Boolean(raw.verified)
-  const confidence = clampConfidence(raw.confidence)
+  const confidence = normalizeConfidencePct(raw.confidence)
   const revision = clampInt(raw.revision, 0, 9999)
   const recommended =
     raw.recommended !== undefined
       ? Boolean(raw.recommended)
-      : Boolean(verified || revision > 0 || confidence >= 0.75)
+      : Boolean(verified || revision > 0 || confidence >= 75)
 
   return {
     id:
@@ -384,7 +391,7 @@ export function normalizeCuratedContext(raw) {
     source_role: sourceRole || meta.id,
     source_phase: clampInt(raw.source_phase, 0, 10) || meta.phase,
     source_verdict: String(raw.source_verdict || '').trim().toLowerCase(),
-    source_confidence: clampConfidence(raw.source_confidence),
+    source_confidence: normalizeConfidencePct(raw.source_confidence),
     include_conclusion: Boolean(raw.include_conclusion && conclusionExcerpt),
     conclusion_excerpt: conclusionExcerpt,
     evidence,
@@ -470,7 +477,7 @@ function normalizeCredibility(raw, fallbackStats = null) {
     level,
     score,
     verdict: String(src.verdict ?? fallbackStats?.verdict ?? '').trim().toLowerCase(),
-    confidence: clampConfidence(src.confidence ?? fallbackStats?.confidence ?? 0),
+    confidence: normalizeConfidencePct(src.confidence ?? fallbackStats?.confidence ?? 0),
     tool_total: clampInt(src.tool_total ?? fallbackStats?.tool_total ?? 0, 0),
     tool_succeeded: clampInt(src.tool_succeeded ?? fallbackStats?.tool_succeeded ?? 0, 0),
     tool_failed: clampInt(src.tool_failed ?? fallbackStats?.tool_failed ?? 0, 0),
@@ -607,7 +614,7 @@ export function normalizeStageDossier(raw, fallbackRole = 'static-analyst') {
     phase: clampInt(src.phase, 0, 10) || meta.phase,
     status: String(src.status || 'idle').trim().toLowerCase() || 'idle',
     verdict: String(src.verdict || '').trim().toLowerCase(),
-    confidence: clampConfidence(src.confidence),
+    confidence: normalizeConfidencePct(src.confidence),
     model: String(src.model || '').trim(),
     conclusion: typeof src.conclusion === 'string' ? src.conclusion.trim() : '',
     gate_status: String(src.gate_status || '').trim().toLowerCase(),
@@ -654,7 +661,7 @@ export function buildLocalStageDossier(fallbackSession = null, fallbackCase = nu
   const lane = lanes.find((l) => l && l.role === cleanRole) || null
   const phase = clampInt(lane?.phase, 0, 10) || meta.phase
   const verdict = String(lane?.verdict || '').trim().toLowerCase()
-  const confidence = clampConfidence(lane?.confidence)
+  const confidence = normalizeConfidencePct(lane?.confidence)
   const conclusion = typeof lane?.conclusion === 'string' ? lane.conclusion.trim() : ''
 
   // 1. Process steps
@@ -683,7 +690,7 @@ export function buildLocalStageDossier(fallbackSession = null, fallbackCase = nu
     if (entry.role !== cleanRole && entryPhase !== phase) continue
     const cat = normalizeEvidenceCategory(entry.category, entry.kind)
     const verified = Boolean(entry.verified || Number(entry.revision) > 0)
-    const entryConf = clampConfidence(entry.confidence) || (verified ? 0.9 : verdict === 'confirmed' ? 0.78 : 0.6)
+    const entryConf = normalizeConfidencePct(entry.confidence) || (verified ? 90 : verdict === 'confirmed' ? 78 : 60)
     addEvidence({
       id: entry.id || `bb-${cleanRole}-${i}`,
       category: cat,
@@ -718,7 +725,7 @@ export function buildLocalStageDossier(fallbackSession = null, fallbackCase = nu
       evidence: Array.isArray(hyp.supporting_evidence) ? hyp.supporting_evidence.join('; ') : '',
       source_type: 'hypothesis',
       verified: isVerified,
-      confidence: clampConfidence(hyp.confidence) || (isVerified ? 0.88 : 0.55),
+      confidence: normalizeConfidencePct(hyp.confidence) || (isVerified ? 88 : 55),
       revision: 0,
       recommended: isVerified,
       artifact_path: '',
@@ -740,7 +747,7 @@ export function buildLocalStageDossier(fallbackSession = null, fallbackCase = nu
       evidence: '',
       source_type: 'lane_finding',
       verified,
-      confidence: confidence || (verified ? 0.85 : 0.6),
+      confidence: confidence || (verified ? 85 : 60),
       revision: 0,
       recommended: verified,
       artifact_path: '',
@@ -763,7 +770,7 @@ export function buildLocalStageDossier(fallbackSession = null, fallbackCase = nu
       evidence: '',
       source_type: 'working_memory',
       verified: true,
-      confidence: 0.85,
+      confidence: 85,
       revision: 0,
       recommended: true,
       artifact_path: '',
@@ -784,9 +791,9 @@ export function buildLocalStageDossier(fallbackSession = null, fallbackCase = nu
       title: ca.label || ca.title || ca.value,
       value: ca.value || ca.label,
       evidence: ca.note || '',
-      source_type: 'case_notebook',
+      source_type: 'case_artifact',
       verified: true,
-      confidence: 0.9,
+      confidence: 90,
       revision: 0,
       recommended: true,
       artifact_path: '',
@@ -943,7 +950,7 @@ export function buildLocalStageDossier(fallbackSession = null, fallbackCase = nu
   }
 
   if (confidence > 0) {
-    score += Math.round(confidence * 22)
+    score += Math.round((confidence / 100) * 22)
   }
 
   if (toolSteps.length > 0) {
@@ -1311,7 +1318,7 @@ export function buildCuratedContextPayload(dossier, selection, operatorNote = ''
       evidence: item.evidence || '',
       source_type: item.source_type || 'blackboard',
       verified: Boolean(item.verified),
-      confidence: clampConfidence(item.confidence),
+      confidence: normalizeConfidencePct(item.confidence),
       revision: clampInt(item.revision, 0),
       recommended: Boolean(item.recommended),
       artifact_path: item.artifact_path || '',
@@ -1351,7 +1358,7 @@ export function buildCuratedContextPayload(dossier, selection, operatorNote = ''
     source_role: role,
     source_phase: clampInt(dossier?.phase, 0, 10) || meta.phase,
     source_verdict: String(dossier?.verdict || '').trim().toLowerCase(),
-    source_confidence: clampConfidence(dossier?.confidence),
+    source_confidence: normalizeConfidencePct(dossier?.confidence),
     include_conclusion: includeConclusion,
     conclusion_excerpt: conclusionExcerpt,
     evidence: selectedEvidence,

@@ -8,6 +8,7 @@ import {
   STAGE_ROLE_META,
   EVIDENCE_CATEGORIES,
   ARTIFACT_CATEGORIES,
+  normalizeConfidencePct,
   normalizeStageDossier,
   buildLocalStageDossier,
   fetchStageDossier,
@@ -33,7 +34,7 @@ function makeSampleDossier() {
     phase: 1,
     status: 'completed',
     verdict: 'confirmed',
-    confidence: 0.96,
+    confidence: 96,
     model: 'claude-3-7-sonnet',
     conclusion:
       'Located JNI_OnLoad at 0x1a420 and native sign routine Java_com_demo_NetSign_calcSign in libnative.so using HMAC-SHA256 with runtime salt.',
@@ -46,7 +47,7 @@ function makeSampleDossier() {
       level: 'high',
       score: 92,
       verdict: 'confirmed',
-      confidence: 0.96,
+      confidence: 96,
       tool_total: 5,
       tool_succeeded: 5,
       tool_failed: 0,
@@ -88,7 +89,7 @@ function makeSampleDossier() {
             evidence: 'Verified via r2 aflj and JNI RegisterNatives table',
             source_type: 'blackboard',
             verified: true,
-            confidence: 0.97,
+            confidence: 97,
             revision: 1,
             recommended: true,
             artifact_path: '/tmp/ws/libnative.so',
@@ -102,7 +103,7 @@ function makeSampleDossier() {
             evidence: 'Referenced once from init_array',
             source_type: 'blackboard',
             verified: false,
-            confidence: 0.45,
+            confidence: 45,
             revision: 0,
             recommended: false,
             artifact_path: '',
@@ -121,7 +122,7 @@ function makeSampleDossier() {
             evidence: 'Observed SHA-256 IV constants at 0x1c100',
             source_type: 'blackboard',
             verified: true,
-            confidence: 0.94,
+            confidence: 94,
             revision: 0,
             recommended: true,
             artifact_path: '',
@@ -140,7 +141,7 @@ function makeSampleDossier() {
             evidence: 'Retrofit @POST annotation in OrderApi.java',
             source_type: 'blackboard',
             verified: true,
-            confidence: 0.91,
+            confidence: 91,
             revision: 0,
             recommended: true,
             artifact_path: '',
@@ -510,7 +511,21 @@ test('filterDossierGroups filters evidence and artifacts case-insensitively and 
   )
 })
 
-test('buildCuratedContextPayload & estimateCuratedContextBytes match exact Go<->JS DTO contract', () => {
+test('normalizeConfidencePct preserves exact Go 0..100 integers (including 1 -> 1%) and scales strict (0,1) floats', () => {
+  assert.equal(normalizeConfidencePct(0), 0)
+  assert.equal(normalizeConfidencePct(-5), 0)
+  assert.equal(normalizeConfidencePct(NaN), 0)
+  assert.equal(normalizeConfidencePct(1), 1)
+  assert.equal(normalizeConfidencePct(94), 94)
+  assert.equal(normalizeConfidencePct(100), 100)
+  assert.equal(normalizeConfidencePct(150), 100)
+  assert.equal(normalizeConfidencePct(0.96), 96)
+  assert.equal(normalizeConfidencePct(0.45), 45)
+  assert.equal(normalizeConfidencePct(0.01), 1)
+  assert.equal(normalizeConfidencePct(0.004), 1)
+})
+
+test('buildCuratedContextPayload & estimateCuratedContextBytes match exact Go<->JS integer confidence DTO contract', () => {
   const dossier = makeSampleDossier()
   const selection = createInitialSelection(dossier)
   const operatorNote = '优先在真机上 Hook Java_com_demo_NetSign_calcSign 验证明文参数'
@@ -519,14 +534,49 @@ test('buildCuratedContextPayload & estimateCuratedContextBytes match exact Go<->
   assert.equal(payload.source_role, 'static-analyst')
   assert.equal(payload.source_phase, 1)
   assert.equal(payload.source_verdict, 'confirmed')
-  assert.equal(payload.source_confidence, 0.96)
+  assert.equal(payload.source_confidence, 96)
+  assert.equal(Number.isInteger(payload.source_confidence), true)
   assert.equal(payload.include_conclusion, true)
   assert.ok(payload.conclusion_excerpt.includes('JNI_OnLoad'))
   assert.equal(payload.evidence.length, 3)
+  for (const ev of payload.evidence) {
+    assert.equal(Number.isInteger(ev.confidence), true)
+    assert.ok(ev.confidence >= 0 && ev.confidence <= 100)
+  }
   assert.equal(payload.artifacts.length, 2)
   assert.equal(payload.operator_note, operatorNote)
   assert.equal(payload.strict_grounding, true)
   assert.deepEqual(payload.target_roles, ['dynamic-debugger'])
+
+  // Edge case: Go sends integer 1 (1%) and 94 (94%) + fractional lane float 0.92
+  const edgeDossier = normalizeStageDossier({
+    role: 'static-analyst',
+    confidence: 1,
+    evidence_groups: [
+      {
+        category: 'symbols',
+        items: [
+          { id: 'e-one', title: 'Low-conf hint', value: '0x10', confidence: 1, recommended: true },
+          { id: 'e-94', title: 'High-conf sym', value: '0x20', confidence: 94, recommended: true },
+          { id: 'e-frac', title: 'Fractional sym', value: '0x30', confidence: 0.92, recommended: true },
+        ],
+      },
+    ],
+  })
+  const edgePayload = buildCuratedContextPayload(edgeDossier, createInitialSelection(edgeDossier))
+  assert.equal(edgePayload.source_confidence, 1)
+  assert.equal(Number.isInteger(edgePayload.source_confidence), true)
+  assert.deepEqual(
+    edgePayload.evidence.map((e) => [e.id, e.confidence]),
+    [
+      ['e-one', 1],
+      ['e-94', 94],
+      ['e-frac', 92],
+    ],
+  )
+  for (const ev of edgePayload.evidence) {
+    assert.equal(Number.isInteger(ev.confidence), true)
+  }
 
   // Exact byte meter increases monotonically with content and handles empty selections
   const emptySel = applySelectionPreset(dossier, 'none', selection)
@@ -556,6 +606,8 @@ test('StageEvidenceHandoffDrawer & stageHandoff locale satisfy zero-emoji, zero-
   assert.equal(emojiRe.test(drawerSrc), false, 'Drawer must contain ZERO graphical emojis')
   assert.equal(emojiRe.test(localeSrc), false, 'stageHandoff locale must contain ZERO graphical emojis')
   assert.equal(emojiRe.test(stateSrc), false, 'stageHandoffState must contain ZERO graphical emojis')
+  assert.ok(localeSrc.includes('case_artifact:'), 'stageHandoff locale must include case_artifact sourceType')
+  assert.ok(localeSrc.includes('case_note:'), 'stageHandoff locale must include case_note sourceType')
 
   // Verify exact EN vs zh-CN key parity in stageHandoff.js, swarmMaster.js, and aiSwarm.js
   for (const localeFile of ['stageHandoff.js', 'swarmMaster.js', 'aiSwarm.js']) {

@@ -2270,7 +2270,18 @@
     dossierRole = ''
   }
 
-  async function handleDispatchCuratedContext({ targetRoles = [], curatedContext = null } = {}) {
+  async function launchCuratedContextPayload(payload, shouldCancelFirst = false) {
+    if (shouldCancelFirst) {
+      try {
+        await cancelAISwarm(currentCaseId)
+      } catch (_) {}
+      await new Promise((resolve) => setTimeout(resolve, 450))
+      if (destroyed) return
+    }
+    await launchFalsificationPayload(payload)
+  }
+
+  function handleDispatchCuratedContext({ targetRoles = [], curatedContext = null } = {}) {
     const validTargets = Array.isArray(targetRoles)
       ? targetRoles.map((r) => String(r || '').trim()).filter((r) => SWARM_ROLE_IDS.includes(r))
       : []
@@ -2282,13 +2293,9 @@
       toast.error(translate('aiSwarm.validation.noEnabledProfile'))
       return false
     }
-
-    if ($aiSwarmRunning) {
-      try {
-        await cancelAISwarm(currentCaseId)
-      } catch (_) {}
-      await new Promise((resolve) => setTimeout(resolve, 450))
-      if (destroyed) return false
+    if (!api()?.StartAISwarm) {
+      toast.error(translate('aiSwarm.toast.backendUnavailable'))
+      return false
     }
 
     const effectiveGoal = String(goal || session?.goal || '').trim()
@@ -2303,56 +2310,56 @@
       ]),
     )
     const noteText = String(curatedContext?.operator_note || '').trim()
+    const shouldCancelFirst = Boolean($aiSwarmRunning)
 
-    try {
-      await startAISwarm({
-        case_id: currentCaseId,
-        case_name: currentCaseName,
-        goal: effectiveGoal,
-        follow_up: noteText,
-        target_roles: validTargets,
-        curated_context: curatedContext,
-        execution_mode: executionMode,
-        max_concurrency: maxConcurrency,
-        max_steps_per_agent: maxStepsPerAgent,
-        infinite_mode: infiniteMode,
-        max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
-        roles: effectiveRoles,
-        role_models: buildRoleModelsPayload(),
-        role_tasks: buildRoleTasksPayload(),
-        synthesis_profile_id: synthesisProfileId,
-        reporter_enabled: reporterEnabled,
-        reporter_interval_sec: reporterIntervalSec,
-        reporter_profile_id: reporterProfileId,
-        skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
-        target_apk: overrideAPK || '',
-        package_name: '',
-        target_so: '',
-        device_serial: overrideDevice || '',
-        locale: $locale,
-        resume: true,
-      })
-      if (destroyed) return true
-      dossierRole = ''
-      const sourceLabel = roleShortById(curatedContext?.source_role || 'static-analyst', translate)
-      const targetsLabel = validTargets.map((r) => roleShortById(r, translate)).join(', ')
-      const evCount = Array.isArray(curatedContext?.evidence) ? curatedContext.evidence.length : 0
-      const artCount = Array.isArray(curatedContext?.artifacts) ? curatedContext.artifacts.length : 0
-      toast.success(
-        translate('aiSwarm.toast.curatedContextDispatched', {
-          source: sourceLabel,
-          roles: targetsLabel,
-          ev: evCount,
-          art: artCount,
-        }),
-      )
-      return true
-    } catch (err) {
-      if (!destroyed) {
-        toast.error(translate('aiSwarm.toast.startFailed', { error: err?.message || err }))
-      }
-      return false
+    const payload = {
+      case_id: currentCaseId,
+      case_name: currentCaseName,
+      goal: effectiveGoal,
+      follow_up: noteText,
+      target_roles: validTargets,
+      curated_context: curatedContext,
+      execution_mode: executionMode,
+      max_concurrency: maxConcurrency,
+      max_steps_per_agent: maxStepsPerAgent,
+      infinite_mode: infiniteMode,
+      max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
+      roles: effectiveRoles,
+      role_models: buildRoleModelsPayload(),
+      role_tasks: buildRoleTasksPayload(),
+      synthesis_profile_id: synthesisProfileId,
+      reporter_enabled: reporterEnabled,
+      reporter_interval_sec: reporterIntervalSec,
+      reporter_profile_id: reporterProfileId,
+      skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+      target_apk: overrideAPK || '',
+      package_name: '',
+      target_so: '',
+      device_serial: overrideDevice || '',
+      locale: $locale,
+      resume: true,
     }
+
+    // Close the drawer and toast immediately; StartAISwarm runs until the whole Swarm finishes!
+    confirmClear = false
+    devicePickerOpen = false
+    dossierRole = ''
+
+    const sourceLabel = roleShortById(curatedContext?.source_role || 'static-analyst', translate)
+    const targetsLabel = validTargets.map((r) => roleShortById(r, translate)).join(', ')
+    const evCount = Array.isArray(curatedContext?.evidence) ? curatedContext.evidence.length : 0
+    const artCount = Array.isArray(curatedContext?.artifacts) ? curatedContext.artifacts.length : 0
+    toast.success(
+      translate('aiSwarm.toast.curatedContextDispatched', {
+        source: sourceLabel,
+        roles: targetsLabel,
+        ev: evCount,
+        art: artCount,
+      }),
+    )
+
+    void launchCuratedContextPayload(payload, shouldCancelFirst)
+    return true
   }
 
   function handleQuickSendFromDossier({ module = '', curatedContext = null } = {}) {

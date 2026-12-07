@@ -441,9 +441,19 @@ export function normalizeDownloadProgress(raw) {
   if (!raw || typeof raw !== 'object') return null
   const downloaded = nonNegativeInt(raw.downloaded_bytes)
   const total = nonNegativeInt(raw.total_bytes)
+  let status = String(raw.status ?? 'downloading').trim().toLowerCase()
+  if (status === 'done') {
+    status = 'completed'
+  }
   let percent = Number(raw.percent)
   if (!Number.isFinite(percent)) {
-    percent = total > 0 ? Math.round((downloaded / total) * 100) : 0
+    if (total > 0) {
+      percent = Math.round((downloaded / total) * 100)
+    } else if (status === 'completed') {
+      percent = 100
+    } else {
+      percent = 0
+    }
   }
   percent = Math.max(0, Math.min(100, Math.round(percent)))
 
@@ -454,7 +464,7 @@ export function normalizeDownloadProgress(raw) {
     downloaded_bytes: downloaded,
     total_bytes: total,
     percent,
-    status: String(raw.status ?? 'downloading').trim().toLowerCase(),
+    status,
     error: String(raw.error ?? '').trim(),
   }
 }
@@ -764,13 +774,31 @@ export async function updatePkgMeta(req = {}) {
   const rpc = requireRpc('UpdatePackageMeta')
   const payload = {
     id: String(req.id ?? '').trim(),
-    name: String(req.name ?? '').trim(),
-    platform: req.platform && req.platform !== 'all' ? String(req.platform).trim() : '',
-    category: req.category && req.category !== 'all' ? String(req.category).trim() : 'other',
-    tags: parseTagsInput(req.tags),
-    notes: String(req.notes ?? ''),
-    starred: Boolean(req.starred),
-    case_id: String(req.case_id ?? req.caseId ?? '').trim(),
+  }
+  if (req.name !== undefined) {
+    payload.name = String(req.name).trim()
+  }
+  if (req.platform !== undefined) {
+    const plat = String(req.platform).trim().toLowerCase()
+    if (plat && plat !== 'all') {
+      payload.platform = plat
+    }
+  }
+  if (req.category !== undefined) {
+    const cat = String(req.category).trim().toLowerCase()
+    payload.category = cat && cat !== 'all' ? cat : 'other'
+  }
+  if (req.tags !== undefined) {
+    payload.tags = parseTagsInput(req.tags)
+  }
+  if (req.notes !== undefined) {
+    payload.notes = String(req.notes)
+  }
+  if (req.starred !== undefined) {
+    payload.starred = Boolean(req.starred)
+  }
+  if (req.case_id !== undefined || req.caseId !== undefined) {
+    payload.case_id = String(req.case_id ?? req.caseId ?? '').trim()
   }
   const raw = await rpc(payload)
   const item = normalizePackageItem(raw)

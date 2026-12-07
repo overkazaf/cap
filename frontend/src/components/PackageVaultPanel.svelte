@@ -224,14 +224,32 @@
     return minSdk ? `min API ${minSdk}` : `target API ${targetSdk}`
   }
 
-  function platformCount(platform) {
-    if (platform === 'all') return Number($pkgVaultCounts?.total) || $pkgVaultItems.length
-    return Number($pkgVaultCounts?.platforms?.[platform]) || 0
+  const KNOWN_DOWNLOAD_STATUSES = new Set([
+    'starting',
+    'downloading',
+    'verifying',
+    'inspecting',
+    'completed',
+    'error',
+  ])
+
+  function platformCount(platform, counts, items) {
+    if (platform === 'all') return Number(counts?.total) || (Array.isArray(items) ? items.length : 0)
+    return Number(counts?.platforms?.[platform]) || 0
   }
 
-  function categoryCount(category) {
-    if (category === 'all') return Number($pkgVaultCounts?.total) || $pkgVaultItems.length
-    return Number($pkgVaultCounts?.categories?.[category]) || 0
+  function categoryCount(category, counts, items) {
+    if (category === 'all') return Number(counts?.total) || (Array.isArray(items) ? items.length : 0)
+    return Number(counts?.categories?.[category]) || 0
+  }
+
+  function formatDownloadStatus(status, _t) {
+    const clean = String(status || '').trim().toLowerCase()
+    const normalized = clean === 'done' ? 'completed' : clean
+    if (KNOWN_DOWNLOAD_STATUSES.has(normalized)) {
+      return _t(`pkgVault.downloadStatus.${normalized}`)
+    }
+    return normalized || _t('pkgVault.downloadStatus.downloading')
   }
 
   function safeErrorMessage(err) {
@@ -455,13 +473,7 @@
     try {
       const updated = await updatePkgMeta({
         id: item.id,
-        name: item.name,
-        platform: item.platform,
-        category: item.category,
-        tags: item.tags,
-        notes: item.notes,
         starred: nextStarred,
-        case_id: item.case_id,
       })
       if (!destroyed && updated) {
         toast.info(
@@ -1117,7 +1129,7 @@
                   dot={true}
                   pulse={prog.status === 'downloading' || prog.status === 'starting' || prog.status === 'verifying' || prog.status === 'inspecting'}
                 >
-                  {$t(`pkgVault.downloadStatus.${prog.status}`) || prog.status}
+                  {formatDownloadStatus(prog.status, $t)}
                 </Badge>
                 <span class="dl-progress-file mono truncate">
                   {prog.filename || prog.url}
@@ -1155,7 +1167,7 @@
     <div class="platform-tabs" role="tablist">
       {#each PKG_PLATFORMS as plat (plat)}
         {@const meta = getPlatformBadgeMeta(plat)}
-        {@const cnt = platformCount(plat)}
+        {@const cnt = platformCount(plat, $pkgVaultCounts, $pkgVaultItems)}
         <button
           type="button"
           role="tab"
@@ -1175,7 +1187,7 @@
     <div class="filter-subrow">
       <div class="category-chips">
         {#each PKG_CATEGORIES as cat (cat)}
-          {@const cnt = categoryCount(cat)}
+          {@const cnt = categoryCount(cat, $pkgVaultCounts, $pkgVaultItems)}
           <button
             type="button"
             class="cat-chip"

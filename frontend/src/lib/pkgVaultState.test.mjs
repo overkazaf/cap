@@ -349,7 +349,7 @@ test('computeVaultCounts and canInstallOnAndroid handle multi-platform sets accu
   assert.equal(canInstallOnAndroid({ platform: 'android', format: 'xapk' }), true)
 })
 
-test('normalizeDownloadProgress clamps percentage and computes fallback ratio', () => {
+test('normalizeDownloadProgress clamps percentage, computes fallback ratio, and maps done -> completed', () => {
   const p = normalizeDownloadProgress({
     id: 'dl-1',
     url: 'https://example.com/a.apk',
@@ -363,6 +363,22 @@ test('normalizeDownloadProgress clamps percentage and computes fallback ratio', 
 
   const clamped = normalizeDownloadProgress({ percent: 180, status: 'completed' })
   assert.equal(clamped.percent, 100)
+
+  const doneEvt = normalizeDownloadProgress({
+    id: 'dl-2',
+    url: 'https://example.com/b.apk',
+    filename: 'b.apk',
+    downloaded_bytes: 2048,
+    total_bytes: 2048,
+    percent: 100,
+    status: 'done',
+  })
+  assert.equal(doneEvt.status, 'completed')
+  assert.equal(doneEvt.percent, 100)
+
+  const doneNoTotal = normalizeDownloadProgress({ status: 'DONE' })
+  assert.equal(doneNoTotal.status, 'completed')
+  assert.equal(doneNoTotal.percent, 100)
 })
 
 // ==================== RPC Wrappers & Store Updates ====================
@@ -526,6 +542,16 @@ test('Wails RPC wrappers update stores, handle progress events, and support full
     const updated = await updatePkgMeta({ id: 'pkg-104', name: 'Renamed', starred: true, tags: 'x, y' })
     assert.equal(updated.starred, true)
     assert.deepEqual(updated.tags, ['x', 'y'])
+    const partialUpdateCall = calls.findLast((c) => c[0] === 'UpdatePackageMeta')
+    assert.deepEqual(Object.keys(partialUpdateCall[1]).sort(), ['id', 'name', 'starred', 'tags'])
+    assert.equal('category' in partialUpdateCall[1], false)
+    assert.equal('notes' in partialUpdateCall[1], false)
+    assert.equal('platform' in partialUpdateCall[1], false)
+    assert.equal('case_id' in partialUpdateCall[1], false)
+
+    await updatePkgMeta({ id: 'pkg-104', starred: false })
+    const starOnlyCall = calls.findLast((c) => c[0] === 'UpdatePackageMeta')
+    assert.deepEqual(starOnlyCall[1], { id: 'pkg-104', starred: false })
 
     const reinspected = await reinspectPkg('pkg-104')
     assert.equal(reinspected.dex_count, 3)

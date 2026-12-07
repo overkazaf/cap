@@ -1101,20 +1101,28 @@ func collectStageArtifactGroups(
 	}
 
 	// 3. TargetAPK & TargetSO from session and case metadata.
+	cleanWS := strings.TrimSpace(workspaceDir)
 	targetAPK := ""
 	targetSO := ""
+	var explicitTargets []string
 	if sess != nil {
 		targetAPK = strings.TrimSpace(sess.TargetAPK)
 		targetSO = strings.TrimSpace(sess.TargetSO)
+		explicitTargets = append(explicitTargets, targetAPK, targetSO)
 	}
 	if caseObj != nil {
+		caseAPK := strings.TrimSpace(caseObj.TargetAPK)
+		caseSO := strings.TrimSpace(caseObj.TargetSO)
+		explicitTargets = append(explicitTargets, caseAPK, caseSO)
 		if targetAPK == "" {
-			targetAPK = strings.TrimSpace(caseObj.TargetAPK)
+			targetAPK = caseAPK
 		}
 		if targetSO == "" {
-			targetSO = strings.TrimSpace(caseObj.TargetSO)
+			targetSO = caseSO
 		}
 	}
+	diskAllowlist := buildArtifactDiskAllowlist(cleanWS, explicitTargets...)
+
 	if targetAPK != "" && (phase == 1 || phase == 2) {
 		candidates = append(candidates, artifactCandidate{
 			RawPath: targetAPK,
@@ -1127,8 +1135,8 @@ func collectStageArtifactGroups(
 		// bare library name (e.g. "libsign.so" inside an APK), include it only if it
 		// resolves to an extracted file inside workspaceDir.
 		includeSO := strings.ContainsAny(targetSO, `/\`)
-		if !includeSO && strings.TrimSpace(workspaceDir) != "" {
-			_, _, soExists, _, _ := inspectArtifactOnDisk(targetSO, strings.TrimSpace(workspaceDir))
+		if !includeSO && cleanWS != "" {
+			_, _, soExists, _, _ := inspectArtifactOnDisk(targetSO, diskAllowlist)
 			includeSO = soExists
 		}
 		if includeSO {
@@ -1141,7 +1149,6 @@ func collectStageArtifactGroups(
 	}
 
 	// 4. Workspace directory files belonging to this stage.
-	cleanWS := strings.TrimSpace(workspaceDir)
 	if cleanWS != "" {
 		if files, err := walkConfinedRegularFiles(cleanWS); err == nil {
 			limit := len(files)
@@ -1185,7 +1192,7 @@ func collectStageArtifactGroups(
 			continue
 		}
 
-		displayPath, realKey, exists, sizeBytes, shaPrefix := inspectArtifactOnDisk(raw, cleanWS)
+		displayPath, realKey, exists, sizeBytes, shaPrefix := inspectArtifactOnDisk(raw, diskAllowlist)
 		if displayPath == "" {
 			continue
 		}
@@ -1288,7 +1295,108 @@ func collectStageArtifactGroups(
 	return groups, verifiedCount, totalCount
 }
 
-func inspectArtifactOnDisk(rawPath, workspaceDir string) (displayPath, realKey string, exists bool, sizeBytes int64, shaPrefix string) {
+type artifactDiskAllowlist struct {
+	cleanWorkspaceDir string
+	realWorkspaceDir  string
+	cleanTempDir      string
+	realTempDir       string
+	rawExplicitFiles  map[string]struct{}
+	realExplicitFiles map[string]struct{}
+}
+
+func normalizeAbsPathKey(p string) string {
+	return strings.ToLower(filepath.ToSlash(filepath.Clean(p)))
+}
+
+func buildArtifactDiskAllowlist(workspaceDir string, explicitPaths ...string) artifactDiskAllowlist {
+	al := artifactDiskAllowlist{
+		rawExplicitFiles:  make(map[string]struct{}),
+		realExplicitFiles: make(map[string]struct{}),
+	}
+
+	if cleanWS := strings.TrimSpace(workspaceDir); cleanWS != "" && filepath.IsAbs(cleanWS) && !strings.ContainsRune(cleanWS, '\x00') && !hasTraversalSegment(cleanWS) {
+		cleanWS = filepath.Clean(cleanWS)
+		if wsInfo, err := os.Lstat(cleanWS); err == nil && wsInfo.Mode()&os.ModeSymlink == 0 && wsInfo.IsDir() {
+			if realWS, rerr := filepath.EvalSymlinks(cleanWS); rerr == nil && !isSensitiveSystemFilePath(realWS) {
+				al.cleanWorkspaceDir = cleanWS
+				al.realWorkspaceDir = realWS
+			}
+		}
+	}
+
+	if tmp := strings.TrimSpace(os.TempDir()); tmp != "" && filepath.IsAbs(tmp) {
+		cleanTmp := filepath.Clean(tmp)
+		if realTmp, rerr := filepath.EvalSymlinks(cleanTmp); rerr == nil && !isSensitiveSystemFilePath(realTmp) {
+			al.cleanTempDir = cleanTmp
+			al.realTempDir = realTmp
+		}
+	}
+
+	for _, raw := range explicitPaths {
+		t := strings.TrimSpace(raw)
+		if t == "" || !filepath.IsAbs(t) || strings.ContainsRune(t, '\x00') || hasTraversalSegment(t) {
+			continue
+		}
+		cleanAbs := filepath.Clean(t)
+		if isSensitiveSystemFilePath(cleanAbs) {
+			continue
+		}
+		fi, err := os.Lstat(cleanAbs)
+		if err != nil {
+			// Record unresolved explicit target path only if its parent does not resolve into sensitive paths.
+			if os.IsNotExist(err) {
+				if realDir, derr := filepath.EvalSymlinks(filepath.Dir(cleanAbs)); derr != nil || !isSensitiveSystemFilePath(realDir) {
+					al.rawExplicitFiles[normalizeAbsPathKey(cleanAbs)] = struct{}{}
+				}
+			}
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		realFile, rerr := filepath.EvalSymlinks(cleanAbs)
+		if rerr != nil || isSensitiveSystemFilePath(realFile) {
+			continue
+		}
+		al.rawExplicitFiles[normalizeAbsPathKey(cleanAbs)] = struct{}{}
+		al.realExplicitFiles[normalizeAbsPathKey(realFile)] = struct{}{}
+	}
+	return al
+}
+
+func (al artifactDiskAllowlist) allowsResolvedAbsPath(realFile string) (inWorkspace bool, allowed bool) {
+	if realFile == "" || isSensitiveSystemFilePath(realFile) {
+		return false, false
+	}
+	if al.realWorkspaceDir != "" && ensureStrictSubpathAI(al.realWorkspaceDir, realFile) == nil {
+		return true, true
+	}
+	if al.realTempDir != "" && ensureStrictSubpathAI(al.realTempDir, realFile) == nil {
+		return false, true
+	}
+	if _, ok := al.realExplicitFiles[normalizeAbsPathKey(realFile)]; ok {
+		return false, true
+	}
+	return false, false
+}
+
+func (al artifactDiskAllowlist) allowsUnresolvedAbsPath(cleanAbs string) bool {
+	if cleanAbs == "" || isSensitiveSystemFilePath(cleanAbs) {
+		return false
+	}
+	if al.cleanWorkspaceDir != "" && ensureStrictSubpathAI(al.cleanWorkspaceDir, cleanAbs) == nil {
+		return true
+	}
+	if al.cleanTempDir != "" && ensureStrictSubpathAI(al.cleanTempDir, cleanAbs) == nil {
+		return true
+	}
+	if _, ok := al.rawExplicitFiles[normalizeAbsPathKey(cleanAbs)]; ok {
+		return true
+	}
+	return false
+}
+
+func inspectArtifactOnDisk(rawPath string, al artifactDiskAllowlist) (displayPath, realKey string, exists bool, sizeBytes int64, shaPrefix string) {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || hasTraversalSegment(trimmed) {
 		return "", "", false, 0, ""
@@ -1299,33 +1407,50 @@ func inspectArtifactOnDisk(rawPath, workspaceDir string) (displayPath, realKey s
 		if isSensitiveSystemFilePath(cleanAbs) {
 			return "", "", false, 0, ""
 		}
-		displayPath = cleanAbs
-		realKey = strings.ToLower(filepath.ToSlash(cleanAbs))
 
-		// If this absolute path lives strictly inside workspaceDir, normalize displayPath
-		// to its workspace-relative POSIX path for cleaner UI presentation.
-		if workspaceDir != "" {
-			if realWS, wsErr := filepath.EvalSymlinks(workspaceDir); wsErr == nil {
-				if realFile, fErr := filepath.EvalSymlinks(cleanAbs); fErr == nil {
-					if ensureStrictSubpathAI(realWS, realFile) == nil {
-						if rel, rErr := filepath.Rel(realWS, realFile); rErr == nil {
-							displayPath = filepath.ToSlash(rel)
-						}
-						realKey = strings.ToLower(filepath.ToSlash(realFile))
-					}
+		// Resolve symlinks BEFORE checking sensitivity and allowlist confinement so
+		// symlinked parent directories (e.g. /tmp/linkdir -> /etc) can never bypass checks.
+		realFile, evalErr := filepath.EvalSymlinks(cleanAbs)
+		if evalErr != nil {
+			if !al.allowsUnresolvedAbsPath(cleanAbs) {
+				return "", "", false, 0, ""
+			}
+			displayPath = cleanAbs
+			if al.cleanWorkspaceDir != "" && ensureStrictSubpathAI(al.cleanWorkspaceDir, cleanAbs) == nil {
+				if rel, rerr := filepath.Rel(al.cleanWorkspaceDir, cleanAbs); rerr == nil {
+					displayPath = filepath.ToSlash(rel)
 				}
 			}
+			return displayPath, normalizeAbsPathKey(cleanAbs), false, 0, ""
 		}
 
-		fi, err := os.Lstat(cleanAbs)
-		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-			return displayPath, realKey, false, 0, ""
+		if isSensitiveSystemFilePath(realFile) {
+			return "", "", false, 0, ""
 		}
-		if realFile, err := filepath.EvalSymlinks(cleanAbs); err == nil {
-			realKey = strings.ToLower(filepath.ToSlash(realFile))
+		inWorkspace, allowed := al.allowsResolvedAbsPath(realFile)
+		if !allowed {
+			return "", "", false, 0, ""
 		}
-		sizeBytes = fi.Size()
-		shaPrefix = computeBoundedSHA256Prefix(cleanAbs, maxArtifactHashBytes)
+
+		// Reject leaf symlinks and non-regular files (directories, FIFOs, devices).
+		leafInfo, lerr := os.Lstat(cleanAbs)
+		if lerr != nil || leafInfo.Mode()&os.ModeSymlink != 0 || !leafInfo.Mode().IsRegular() {
+			return "", "", false, 0, ""
+		}
+		realInfo, rerr := os.Lstat(realFile)
+		if rerr != nil || realInfo.Mode()&os.ModeSymlink != 0 || !realInfo.Mode().IsRegular() {
+			return "", "", false, 0, ""
+		}
+
+		displayPath = cleanAbs
+		if inWorkspace && al.realWorkspaceDir != "" {
+			if rel, relErr := filepath.Rel(al.realWorkspaceDir, realFile); relErr == nil {
+				displayPath = filepath.ToSlash(rel)
+			}
+		}
+		realKey = normalizeAbsPathKey(realFile)
+		sizeBytes = realInfo.Size()
+		shaPrefix = computeBoundedSHA256Prefix(realFile, maxArtifactHashBytes)
 		return displayPath, realKey, true, sizeBytes, shaPrefix
 	}
 
@@ -1336,16 +1461,7 @@ func inspectArtifactOnDisk(rawPath, workspaceDir string) (displayPath, realKey s
 	}
 	displayPath = cleanRel
 	realKey = strings.ToLower(cleanRel)
-	if workspaceDir == "" {
-		return displayPath, realKey, false, 0, ""
-	}
-
-	wsInfo, err := os.Lstat(workspaceDir)
-	if err != nil || wsInfo.Mode()&os.ModeSymlink != 0 || !wsInfo.IsDir() {
-		return displayPath, realKey, false, 0, ""
-	}
-	realWS, err := filepath.EvalSymlinks(workspaceDir)
-	if err != nil {
+	if al.cleanWorkspaceDir == "" || al.realWorkspaceDir == "" {
 		return displayPath, realKey, false, 0, ""
 	}
 
@@ -1361,8 +1477,8 @@ func inspectArtifactOnDisk(rawPath, workspaceDir string) (displayPath, realKey s
 	}
 
 	for _, relCand := range candidateRels {
-		full := filepath.Clean(filepath.Join(workspaceDir, filepath.FromSlash(relCand)))
-		if ensureStrictSubpathAI(workspaceDir, full) != nil {
+		full := filepath.Clean(filepath.Join(al.cleanWorkspaceDir, filepath.FromSlash(relCand)))
+		if ensureStrictSubpathAI(al.cleanWorkspaceDir, full) != nil {
 			continue
 		}
 		fi, lerr := os.Lstat(full)
@@ -1370,10 +1486,10 @@ func inspectArtifactOnDisk(rawPath, workspaceDir string) (displayPath, realKey s
 			continue
 		}
 		realFull, rerr := filepath.EvalSymlinks(full)
-		if rerr != nil || ensureStrictSubpathAI(realWS, realFull) != nil {
+		if rerr != nil || isSensitiveSystemFilePath(realFull) || ensureStrictSubpathAI(al.realWorkspaceDir, realFull) != nil {
 			continue
 		}
-		return filepath.ToSlash(relCand), strings.ToLower(filepath.ToSlash(realFull)), true, fi.Size(), computeBoundedSHA256Prefix(full, maxArtifactHashBytes)
+		return filepath.ToSlash(relCand), normalizeAbsPathKey(realFull), true, fi.Size(), computeBoundedSHA256Prefix(realFull, maxArtifactHashBytes)
 	}
 
 	return displayPath, realKey, false, 0, ""
@@ -1413,7 +1529,13 @@ func hasTraversalSegment(raw string) bool {
 
 func isSensitiveSystemFilePath(cleanAbs string) bool {
 	norm := strings.ToLower(filepath.ToSlash(cleanAbs))
-	for _, prefix := range []string{"/etc/", "/private/etc/", "/proc/", "/sys/", "/dev/"} {
+	for _, prefix := range []string{
+		"/etc/", "/private/etc/",
+		"/proc/", "/sys/", "/dev/",
+		"/var/db/", "/private/var/db/",
+		"/var/run/", "/private/var/run/",
+		"/root/", "/boot/",
+	} {
 		if strings.HasPrefix(norm, prefix) || norm == strings.TrimSuffix(prefix, "/") {
 			return true
 		}

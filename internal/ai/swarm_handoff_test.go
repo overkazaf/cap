@@ -947,3 +947,157 @@ func TestSwarmHandoffEndToEndRunAndPersistence(t *testing.T) {
 		}
 	}
 }
+
+func TestSwarmStageDossierArtifactSecurityAllowlistAndSymlinkParent(t *testing.T) {
+	wsDir := t.TempDir()
+	wsFile := filepath.Join(wsDir, "scripts", "ok.py")
+	if err := os.MkdirAll(filepath.Dir(wsFile), 0o700); err != nil {
+		t.Fatalf("mkdir scripts: %v", err)
+	}
+	if err := os.WriteFile(wsFile, []byte("print('safe')\n"), 0o600); err != nil {
+		t.Fatalf("write ok.py: %v", err)
+	}
+
+	// Real existing host files strictly OUTSIDE workspaceDir and OUTSIDE os.TempDir().
+	outsideHostFile, err := filepath.Abs("swarm_handoff.go")
+	if err != nil {
+		t.Fatalf("Abs(swarm_handoff.go): %v", err)
+	}
+	outsideExplicitTarget, err := filepath.Abs("swarm_scheduler.go")
+	if err != nil {
+		t.Fatalf("Abs(swarm_scheduler.go): %v", err)
+	}
+	if _, err := os.Stat(outsideHostFile); err != nil {
+		t.Fatalf("expected outsideHostFile to exist: %v", err)
+	}
+
+	// Symlinked parent directory under temp pointing to /etc (closes /tmp/linkdir/passwd bypass).
+	symlinkParentBase := t.TempDir()
+	linkEtcDir := filepath.Join(symlinkParentBase, "link_etc")
+	if err := os.Symlink("/etc", linkEtcDir); err != nil {
+		t.Fatalf("symlink /etc: %v", err)
+	}
+	etcHostsViaLink := filepath.Join(linkEtcDir, "hosts")
+	etcPasswdViaLink := filepath.Join(linkEtcDir, "passwd")
+
+	// Symlinked parent directory under temp pointing to outside host directory.
+	linkHostDir := filepath.Join(symlinkParentBase, "link_host")
+	if err := os.Symlink(filepath.Dir(outsideHostFile), linkHostDir); err != nil {
+		t.Fatalf("symlink outside host dir: %v", err)
+	}
+	hostFileViaLink := filepath.Join(linkHostDir, filepath.Base(outsideHostFile))
+
+	// Simulated sensitive user paths outside allowlist.
+	homeDir, _ := os.UserHomeDir()
+	sshKeyPath := filepath.Join(homeDir, ".ssh", "id_rsa")
+	capConfigPath := filepath.Join(homeDir, ".cap", "ai.json")
+
+	sess := &SwarmSession{
+		ID:        "swm-sec",
+		CaseID:    "case-sec",
+		TargetAPK: etcHostsViaLink, // malicious TargetAPK via symlinked /etc parent must also be rejected!
+		Lanes: []SwarmAgentLane{
+			{
+				Role:   SwarmRoleStatic,
+				Phase:  1,
+				Status: SwarmLaneStatusCompleted,
+				Steps: []AgentStep{
+					{Index: 1, Tool: "workspace_file", Status: "done", ToolArgs: map[string]any{"action": "read", "path": "scripts/ok.py"}},
+					{Index: 2, Tool: "workspace_file", Status: "done", ToolArgs: map[string]any{"action": "read", "path": outsideHostFile}},
+					{Index: 3, Tool: "workspace_file", Status: "done", ToolArgs: map[string]any{"action": "read", "path": etcHostsViaLink}},
+					{Index: 4, Tool: "workspace_file", Status: "done", ToolArgs: map[string]any{"action": "read", "path": etcPasswdViaLink}},
+					{Index: 5, Tool: "workspace_file", Status: "done", ToolArgs: map[string]any{"action": "read", "path": hostFileViaLink}},
+					{Index: 6, Tool: "workspace_file", Status: "done", ToolArgs: map[string]any{"action": "read", "path": sshKeyPath}},
+					{Index: 7, Tool: "workspace_file", Status: "done", ToolArgs: map[string]any{"action": "read", "path": capConfigPath}},
+				},
+			},
+		},
+		Blackboard: []SwarmBlackboardEntry{
+			{
+				ID:           "bb-sec-1",
+				Role:         SwarmRoleStatic,
+				Phase:        1,
+				Kind:         "finding",
+				Title:        "crafted paths",
+				Value:        "probe",
+				ArtifactPath: strings.Join([]string{outsideHostFile, etcHostsViaLink, hostFileViaLink, sshKeyPath, capConfigPath}, ", "),
+			},
+		},
+	}
+
+	caseObj := &notes.Case{
+		ID:       "case-sec",
+		TargetSO: outsideExplicitTarget, // explicit case TargetSO outside workspace/temp MUST be allowed!
+	}
+
+	dossier := BuildSwarmStageDossier(sess, caseObj, wsDir, SwarmRoleStatic)
+
+	foundSafeWS := false
+	foundExplicitTarget := false
+	for _, g := range dossier.ArtifactGroups {
+		for _, art := range g.Items {
+			switch art.Path {
+			case "scripts/ok.py":
+				foundSafeWS = true
+				if !art.ExistsOnDisk || !art.Verified || art.SHA256Prefix == "" {
+					t.Errorf("expected workspace scripts/ok.py verified on disk, got %+v", art)
+				}
+			case outsideExplicitTarget:
+				foundExplicitTarget = true
+				if !art.ExistsOnDisk || !art.Verified || art.SHA256Prefix == "" || art.SizeBytes <= 0 {
+					t.Errorf("expected explicit case TargetSO verified on disk, got %+v", art)
+				}
+			default:
+				t.Errorf("unexpected outside/symlink-bypass artifact leaked into dossier: %+v", art)
+			}
+		}
+	}
+	if !foundSafeWS {
+		t.Fatal("missing safe workspace artifact scripts/ok.py")
+	}
+	if !foundExplicitTarget {
+		t.Fatal("missing allowlisted explicit TargetSO artifact")
+	}
+}
+
+func TestSwarmCuratedContextConfidenceIntNormalization(t *testing.T) {
+	wireJSON := `{
+		"case_id": "case-int-conf",
+		"target_roles": ["dynamic-debugger"],
+		"curated_context": {
+			"source_role": "static-analyst",
+			"source_phase": 1,
+			"source_verdict": "confirmed",
+			"source_confidence": 94,
+			"include_conclusion": true,
+			"conclusion_excerpt": "Static mapping complete",
+			"strict_grounding": true,
+			"evidence": [
+				{"id": "e1", "category": "symbols", "title": "low", "value": "0x1", "confidence": 1, "verified": true},
+				{"id": "e2", "category": "symbols", "title": "neg", "value": "0x2", "confidence": -10, "verified": false},
+				{"id": "e3", "category": "symbols", "title": "over", "value": "0x3", "confidence": 150, "verified": true}
+			]
+		}
+	}`
+
+	var req SwarmRunRequest
+	if err := json.Unmarshal([]byte(wireJSON), &req); err != nil {
+		t.Fatalf("json.Unmarshal integer confidence payload failed: %v", err)
+	}
+	norm := normalizeSwarmCuratedContext(req.CuratedContext, req.TargetRoles, true)
+	if norm == nil {
+		t.Fatal("normalizeSwarmCuratedContext returned nil")
+	}
+	if norm.SourceConfidence != 94 {
+		t.Fatalf("SourceConfidence = %d, want 94", norm.SourceConfidence)
+	}
+	wantConfs := []int{1, 0, 100}
+	if len(norm.Evidence) != len(wantConfs) {
+		t.Fatalf("len(Evidence) = %d, want %d", len(norm.Evidence), len(wantConfs))
+	}
+	for i, want := range wantConfs {
+		if norm.Evidence[i].Confidence != want {
+			t.Errorf("Evidence[%d].Confidence = %d, want %d", i, norm.Evidence[i].Confidence, want)
+		}
+	}
+}

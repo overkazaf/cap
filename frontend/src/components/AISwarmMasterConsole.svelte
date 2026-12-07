@@ -44,6 +44,7 @@
   export let onCancelRole = null
   export let onBroadcastCommand = null
   export let onFocusRole = null
+  export let onInspectStage = null
   export let onOpenFullscreen = null
   export let onPickAPK = null
   export let onToggleDevicePicker = null
@@ -335,6 +336,13 @@
       focusedRailRole = ''
       railFocusTimer = null
     }, 1600)
+
+    const lane = laneByRole.get(roleId)
+    const hasStageSteps = Boolean((lane?.steps?.length || 0) > 0 || (phase?.steps || 0) > 0)
+    if (hasStageSteps && typeof onInspectStage === 'function') {
+      onInspectStage(roleId)
+      return
+    }
 
     if (
       phase?.canStartNow &&
@@ -1209,12 +1217,16 @@
     <div class="mc-phase-rail-track">
       {#each MASTER_ROLES as role, idx (role.id)}
         {@const railPhase = phaseByRole.get(role.id)}
+        {@const railLane = laneByRole.get(role.id) || null}
+        {@const railHasSteps = Boolean((railLane?.steps?.length || 0) > 0 || (railPhase?.steps || 0) > 0)}
         {@const railRoleTitle = $t(`swarmMaster.roles.${role.localeKey}.title`)}
         {@const railRoleShort = $t(`swarmMaster.roles.${role.localeKey}.short`)}
         {@const railHandoff = formatModulePhaseHandoff(railPhase, $t, (id) => roleTitle(id, $t))}
-        {@const railActionHint = railPhase.canStartNow
-          ? $t('swarmMaster.phaseRail.clickStartHint', { role: railRoleTitle })
-          : $t('swarmMaster.phaseRail.clickFocusHint', { role: railRoleTitle })}
+        {@const railActionHint = railHasSteps && typeof onInspectStage === 'function'
+          ? $t('swarmMaster.phaseRail.clickDossierHint', { role: railRoleTitle })
+          : railPhase.canStartNow
+            ? $t('swarmMaster.phaseRail.clickStartHint', { role: railRoleTitle })
+            : $t('swarmMaster.phaseRail.clickFocusHint', { role: railRoleTitle })}
 
         <button
           type="button"
@@ -1297,6 +1309,12 @@
         {@const rTitle = $t(`swarmMaster.roles.${role.localeKey}.title`)}
         {@const rPlaceholder = $t(`swarmMaster.roles.${role.localeKey}.taskPlaceholder`)}
         {@const rationale = planRationales[role.id] || ''}
+        {@const dossierProminent = Boolean(
+          lane?.status === 'completed' ||
+            lane?.status === 'paused' ||
+            phase.isStagePaused ||
+            (lane?.steps?.length || 0) > 0,
+        )}
 
         <article
           bind:this={roleCardEls[role.id]}
@@ -1333,6 +1351,21 @@
                 <Icon name={role.icon} size={13} />
               </span>
               <span class="mc-role-name truncate">{rTitle}</span>
+              {#if lane?.injected_context}
+                <button
+                  type="button"
+                  class="mc-curated-badge"
+                  title={$t('swarmMaster.matrix.curatedContextTitle', {
+                    source: roleShort(lane.injected_context.source_role, $t),
+                    ev: lane.injected_context.evidence?.length || 0,
+                    art: lane.injected_context.artifacts?.length || 0,
+                  })}
+                  on:click={() => onInspectStage && onInspectStage(role.id)}
+                >
+                  <Icon name="git-branch" size={10} />
+                  <span>{$t('swarmMaster.matrix.curatedContextBadge')}</span>
+                </button>
+              {/if}
             </div>
 
             <div class="mc-role-controls">
@@ -1535,6 +1568,18 @@
                 {/if}
               </button>
             {/if}
+
+            <button
+              type="button"
+              class="mc-mini-btn"
+              class:accent={dossierProminent}
+              disabled={typeof onInspectStage !== 'function'}
+              title={$t('swarmMaster.matrix.inspectDossierTitle')}
+              on:click={() => onInspectStage && onInspectStage(role.id)}
+            >
+              <Icon name="shield-check" size={11} />
+              <span>{$t('swarmMaster.matrix.inspectDossierBtn')}</span>
+            </button>
 
             <button
               type="button"
@@ -3113,6 +3158,28 @@
 
   .mc-logs-btn {
     margin-left: auto;
+  }
+
+  .mc-curated-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 9.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .mc-curated-badge:hover {
+    background: var(--bg-active);
+    border-color: var(--accent);
   }
 
   /* ==================== Section C: Command Bar & Dispatch Log ==================== */

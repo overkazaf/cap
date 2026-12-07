@@ -2,6 +2,7 @@ import { writable, get } from 'svelte/store'
 import './locales/aiSwarm.js'
 import { activeRECase } from './notebookState.js'
 import { locale, translate } from './i18n.js'
+import { normalizeCuratedContext, normalizeHandoffHistoryItem } from './stageHandoffState.js'
 
 export const SWARM_ROLES = [
   {
@@ -178,6 +179,7 @@ export function newIdleSwarmSession(caseId = '', caseName = '') {
     working_memory: normalizeWorkingMemory(null, { allowNull: false }),
     milestones: normalizeMilestones(null),
     steering_history: [],
+    handoff_history: [],
     conversation: [],
     pending_questions: [],
     reporter_enabled: true,
@@ -917,6 +919,7 @@ export function normalizeSwarmLane(raw, fallbackIndex = 0) {
     retry_count: retryCount,
     current_round: currentRound,
     working_memory: workingMemory,
+    injected_context: normalizeCuratedContext(raw.injected_context),
   }
 }
 
@@ -1478,6 +1481,9 @@ export function normalizeSwarmSession(raw) {
         .filter(Boolean)
         .reduce((acc, item) => mergeProgressReport(acc, item), [])
     : []
+  const handoffHistory = Array.isArray(raw.handoff_history)
+    ? raw.handoff_history.map((h, idx) => normalizeHandoffHistoryItem(h, idx)).filter(Boolean)
+    : []
 
   const hasData = Boolean(
     raw.id ||
@@ -1489,6 +1495,7 @@ export function normalizeSwarmSession(raw) {
       archivePath ||
       synthesis ||
       steeringHistory.length > 0 ||
+      handoffHistory.length > 0 ||
       conversation.length > 0 ||
       pendingQuestions.length > 0 ||
       progressReports.length > 0 ||
@@ -1561,6 +1568,7 @@ export function normalizeSwarmSession(raw) {
     working_memory: workingMemory,
     milestones,
     steering_history: steeringHistory,
+    handoff_history: handoffHistory,
     conversation,
     pending_questions: pendingQuestions,
     reporter_enabled: raw.reporter_enabled === undefined ? true : Boolean(raw.reporter_enabled),
@@ -1752,6 +1760,9 @@ export async function startAISwarm(req = {}) {
     device_serial: String(req.device_serial || '').trim(),
     locale: String(req.locale || get(locale) || 'en').trim(),
     resume: Boolean(req.resume),
+  }
+  if (req.curated_context && typeof req.curated_context === 'object') {
+    payload.curated_context = req.curated_context
   }
 
   aiSwarmRunning.set(true)
@@ -2332,6 +2343,13 @@ export function applySwarmEvent(ev) {
         }
         if (!normalized.archive_path && currentSession.archive_path) {
           normalized.archive_path = currentSession.archive_path
+        }
+        if (
+          (!Array.isArray(normalized.handoff_history) || normalized.handoff_history.length === 0) &&
+          Array.isArray(currentSession.handoff_history) &&
+          currentSession.handoff_history.length > 0
+        ) {
+          normalized.handoff_history = [...currentSession.handoff_history]
         }
       }
       if (Array.isArray(ev.hypotheses) && ev.hypotheses.length > 0) {

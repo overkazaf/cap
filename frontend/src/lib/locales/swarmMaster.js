@@ -73,6 +73,12 @@ registerMessages('swarmMaster', {
       resumeRoleBtn: 'Resume Module',
       retryRoleBtn: 'Retry Module',
       rerunRoleBtn: 'Re-run',
+      inspectDossierBtn: 'Dossier & Context',
+      inspectDossierTitle:
+        'Inspect stage process, structured evidence, artifacts, credibility, and curate downstream context',
+      curatedContextBadge: 'Curated Context',
+      curatedContextTitle:
+        'Injected curated context from {source} ({ev} evidence, {art} artifacts)',
       viewLogsBtn: 'View Logs',
     },
     phaseRail: {
@@ -99,6 +105,7 @@ registerMessages('swarmMaster', {
       },
       clickStartHint: 'Click to start {role} now',
       clickFocusHint: 'Click to focus {role}',
+      clickDossierHint: 'Click to inspect {role} dossier & curated handoff',
     },
     phaseState: {
       badge: {
@@ -267,6 +274,10 @@ registerMessages('swarmMaster', {
       resumeRoleBtn: '恢复 / 继续此模块',
       retryRoleBtn: '重试此模块',
       rerunRoleBtn: '重跑',
+      inspectDossierBtn: '证据与交接',
+      inspectDossierTitle: '查看本阶段过程、结构化证据、产物与可信度，并勾选上下文传递至下游模块',
+      curatedContextBadge: '精选上下文',
+      curatedContextTitle: '已注入来自「{source}」的精选上下文（{ev} 条证据，{art} 个产物）',
       viewLogsBtn: '查看日志',
     },
     phaseRail: {
@@ -293,6 +304,7 @@ registerMessages('swarmMaster', {
       },
       clickStartHint: '点击立即启动「{role}」',
       clickFocusHint: '点击定位至「{role}」',
+      clickDossierHint: '点击查看「{role}」阶段档案与上下文交接',
     },
     phaseState: {
       badge: {

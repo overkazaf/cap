@@ -1,0 +1,3235 @@
+<script>
+  import { onMount, onDestroy, tick } from 'svelte'
+  import '../lib/locales/pkgVault.js'
+  import { t, translate } from '../lib/i18n.js'
+  import { toast } from '../lib/toast.js'
+  import { copyToClipboard, formatDuration } from '../lib/format.js'
+  import { activeRECase, refreshRECases } from '../lib/notebookState.js'
+  import { refreshPipelineSnapshot, jumpToPipelineStage } from '../lib/pipelineState.js'
+  import {
+    privacyConfig,
+    maskLocalPath,
+    maskTooltipPath,
+    maskPathsInText,
+  } from '../lib/privacyState.js'
+  import {
+    PKG_PLATFORMS,
+    PKG_CATEGORIES,
+    PKG_EDITABLE_PLATFORMS,
+    PKG_EDITABLE_CATEGORIES,
+    pkgVaultItems,
+    pkgVaultLoading,
+    pkgVaultCounts,
+    pkgVaultDir,
+    pkgDownloadProgress,
+    filterPackagesLocal,
+    formatBytesCompact,
+    getPlatformBadgeMeta,
+    getCategoryLabelKey,
+    parseTagsInput,
+    canInstallOnAndroid,
+    refreshPackages,
+    pickAndImportPackage,
+    downloadPackageURL,
+    pickAndScanPackageDir,
+    listDeviceApps,
+    pullDeviceAPK,
+    installVaultPkg,
+    updatePkgMeta,
+    reinspectPkg,
+    deletePkg,
+    openPkgFolder,
+    bindPkgToCase,
+    listConnectedAndroidDevices,
+    subscribePkgDownloadProgress,
+  } from '../lib/pkgVaultState.js'
+
+  import Icon from './Icon.svelte'
+  import Badge from './Badge.svelte'
+  import Button from './Button.svelte'
+  import EmptyState from './EmptyState.svelte'
+
+  export let onBindAndIntake = null
+  export let onLaunchSwarm = null
+
+  let destroyed = false
+  let unsubDownload = null
+
+  // Filter state
+  let activePlatform = 'all'
+  let activeCategory = 'all'
+  let starredOnly = false
+  let searchQuery = ''
+
+  // Default acquisition options
+  let defaultImportCategory = 'other'
+  let copyIntoVault = true
+
+  // Busy flags for top acquisition bar
+  let importingFile = false
+  let scanningDir = false
+
+  // Inline acquisition drawer: '' | 'pull' | 'download'
+  let activeDrawer = ''
+
+  // Pull from Device drawer state
+  let adbDevices = []
+  let loadingDevices = false
+  let pullSerial = ''
+  let pullThirdPartyOnly = true
+  let pullApps = []
+  let loadingPullApps = false
+  let pullSearch = ''
+  let pullCategory = 'other'
+  let pullTagsInput = ''
+  let pullingPackageName = ''
+
+  // Download URL drawer state
+  let dlUrl = ''
+  let dlName = ''
+  let dlPlatform = ''
+  let dlCategory = 'other'
+  let dlTagsInput = ''
+  let dlSha256 = ''
+  let dlNotes = ''
+  let downloading = false
+  let dlUrlInputEl = null
+
+  // Selected package & inspector state
+  let selectedId = ''
+  let showAllNativeLibs = false
+  let bindingAction = ''
+  let installSerial = ''
+  let installing = false
+  let lastInstallResult = null
+
+  // Inline metadata editor state
+  let lastEditedId = ''
+  let editName = ''
+  let editPlatform = 'android'
+  let editCategory = 'other'
+  let editTagsText = ''
+  let editNotes = ''
+  let savingMeta = false
+  let reinspecting = false
+
+  // 2-step safe delete state
+  let confirmDeleteOpen = false
+  let deleteManagedCopy = false
+  let deleting = false
+
+  // ==================== Reactive Derivations ====================
+  $: filteredPackages = filterPackagesLocal($pkgVaultItems, {
+    platform: activePlatform,
+    category: activeCategory,
+    search: searchQuery,
+    starredOnly,
+  })
+
+  $: hasActiveFilters =
+    activePlatform !== 'all' ||
+    activeCategory !== 'all' ||
+    starredOnly ||
+    Boolean(searchQuery.trim())
+
+  function pruneStaleSelection(items) {
+    if (selectedId && !items.some((item) => item.id === selectedId)) {
+      selectedId = ''
+      lastEditedId = ''
+      confirmDeleteOpen = false
+      lastInstallResult = null
+    }
+  }
+
+  $: pruneStaleSelection($pkgVaultItems)
+
+  $: selectedPkg = selectedId
+    ? $pkgVaultItems.find((item) => item.id === selectedId) || null
+    : null
+
+  $: if (selectedPkg && selectedPkg.id !== lastEditedId) {
+    syncEditorFromItem(selectedPkg)
+  }
+
+  $: otherPlatformsCount =
+    (Number($pkgVaultCounts?.platforms?.miniapp) || 0) +
+    (Number($pkgVaultCounts?.platforms?.web) || 0) +
+    (Number($pkgVaultCounts?.platforms?.desktop) || 0)
+
+  $: filteredPullApps = filterPullApps(pullApps, pullSearch)
+
+  $: selectedExtraEntries = selectedPkg?.extra_meta
+    ? Object.entries(selectedPkg.extra_meta).filter(([, v]) => String(v || '').trim() !== '')
+    : []
+
+  $: selectedLibsToRender = selectedPkg
+    ? showAllNativeLibs
+      ? selectedPkg.native_libs
+      : selectedPkg.native_libs.slice(0, 8)
+    : []
+
+  $: maskedVaultDir = $pkgVaultDir
+    ? maskLocalPath($pkgVaultDir, $privacyConfig, { isDir: true })
+    : ''
+
+  $: maskedVaultDirTooltip = $pkgVaultDir
+    ? maskTooltipPath($pkgVaultDir, $privacyConfig, { isDir: true })
+    : ''
+
+  // ==================== Helpers ====================
+  function syncEditorFromItem(item) {
+    lastEditedId = item?.id || ''
+    editName = item?.name || ''
+    editPlatform = item?.platform || 'android'
+    editCategory = item?.category || 'other'
+    editTagsText = Array.isArray(item?.tags) ? item.tags.join(', ') : ''
+    editNotes = item?.notes || ''
+    confirmDeleteOpen = false
+    deleteManagedCopy = false
+    showAllNativeLibs = false
+    lastInstallResult = null
+  }
+
+  function filterPullApps(list, query) {
+    if (!Array.isArray(list)) return []
+    const q = String(query || '').trim().toLowerCase()
+    if (!q) return list
+    return list.filter((a) => {
+      const hay = `${a.package_name} ${a.apk_path}`.toLowerCase()
+      return hay.includes(q)
+    })
+  }
+
+  function formatBadgeText(item) {
+    const fmt = String(item?.format || '').trim()
+    if (fmt) return fmt.toUpperCase()
+    const fn = String(item?.file_name || '')
+    const dot = fn.lastIndexOf('.')
+    if (dot > 0 && dot < fn.length - 1) return fn.slice(dot + 1).toUpperCase()
+    return String(item?.platform || 'BIN').toUpperCase()
+  }
+
+  function shortSha(sha) {
+    const clean = String(sha || '').trim()
+    if (clean.length <= 16) return clean || '—'
+    return `${clean.slice(0, 12)}…${clean.slice(-8)}`
+  }
+
+  function formatSdkRange(item) {
+    const minSdk = String(item?.min_sdk || '').trim()
+    const targetSdk = String(item?.target_sdk || '').trim()
+    if (!minSdk && !targetSdk) return ''
+    if (item?.platform === 'ios') return minSdk ? `iOS ${minSdk}+` : targetSdk
+    if (minSdk && targetSdk) return `API ${minSdk} / ${targetSdk}`
+    return minSdk ? `min API ${minSdk}` : `target API ${targetSdk}`
+  }
+
+  const KNOWN_DOWNLOAD_STATUSES = new Set([
+    'starting',
+    'downloading',
+    'verifying',
+    'inspecting',
+    'completed',
+    'error',
+  ])
+
+  function platformCount(platform, counts, items) {
+    if (platform === 'all') return Number(counts?.total) || (Array.isArray(items) ? items.length : 0)
+    return Number(counts?.platforms?.[platform]) || 0
+  }
+
+  function categoryCount(category, counts, items) {
+    if (category === 'all') return Number(counts?.total) || (Array.isArray(items) ? items.length : 0)
+    return Number(counts?.categories?.[category]) || 0
+  }
+
+  function formatDownloadStatus(status, _t) {
+    const clean = String(status || '').trim().toLowerCase()
+    const normalized = clean === 'done' ? 'completed' : clean
+    if (KNOWN_DOWNLOAD_STATUSES.has(normalized)) {
+      return _t(`pkgVault.downloadStatus.${normalized}`)
+    }
+    return normalized || _t('pkgVault.downloadStatus.downloading')
+  }
+
+  function safeErrorMessage(err) {
+    return maskPathsInText(String(err?.message || err || 'Unknown error'), $privacyConfig)
+  }
+
+  function selectPackage(item) {
+    if (!item?.id) return
+    selectedId = item.id
+    syncEditorFromItem(item)
+    if (canInstallOnAndroid(item) && adbDevices.length === 0) {
+      void loadAdbDevices()
+    }
+  }
+
+  function closeInspector() {
+    selectedId = ''
+    lastEditedId = ''
+    confirmDeleteOpen = false
+    lastInstallResult = null
+  }
+
+  function resetFilters() {
+    activePlatform = 'all'
+    activeCategory = 'all'
+    starredOnly = false
+    searchQuery = ''
+  }
+
+  // ==================== Acquisition Actions ====================
+  async function handleRefresh() {
+    try {
+      await refreshPackages()
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.loadFailed', { error: safeErrorMessage(err) }))
+      }
+    }
+  }
+
+  async function handleImportPackage() {
+    if (importingFile) return
+    importingFile = true
+    try {
+      const cat = defaultImportCategory !== 'all' ? defaultImportCategory : 'other'
+      const imported = await pickAndImportPackage(cat, copyIntoVault)
+      if (destroyed || !imported) return
+      selectPackage(imported)
+      toast.success(translate('pkgVault.toast.imported', { name: imported.name || imported.file_name }))
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.importFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) importingFile = false
+    }
+  }
+
+  async function handleScanFolder() {
+    if (scanningDir) return
+    scanningDir = true
+    try {
+      const cat = defaultImportCategory !== 'all' ? defaultImportCategory : 'other'
+      const res = await pickAndScanPackageDir(cat, copyIntoVault)
+      if (destroyed || !res) return
+      if (res.packages?.length > 0) {
+        selectPackage(res.packages[0])
+      }
+      if (res.imported > 0) {
+        toast.success(
+          translate('pkgVault.toast.scanned', {
+            imported: res.imported,
+            skipped: res.skipped,
+            scanned: res.scanned,
+          }),
+        )
+      } else {
+        toast.info(
+          translate('pkgVault.toast.scanSkippedOnly', {
+            scanned: res.scanned,
+            skipped: res.skipped,
+          }),
+        )
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.scanFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) scanningDir = false
+    }
+  }
+
+  async function loadAdbDevices() {
+    if (loadingDevices) return
+    loadingDevices = true
+    try {
+      const list = await listConnectedAndroidDevices()
+      if (!destroyed) {
+        adbDevices = list
+        if (pullSerial && !list.some((d) => d.serial === pullSerial)) {
+          pullSerial = ''
+        }
+        if (installSerial && !list.some((d) => d.serial === installSerial)) {
+          installSerial = ''
+        }
+      }
+    } finally {
+      if (!destroyed) loadingDevices = false
+    }
+  }
+
+  async function loadPullApps() {
+    if (loadingPullApps) return
+    loadingPullApps = true
+    try {
+      const apps = await listDeviceApps(pullSerial, pullThirdPartyOnly)
+      if (!destroyed) {
+        pullApps = apps
+      }
+    } catch (err) {
+      if (!destroyed) {
+        pullApps = []
+        toast.error(translate('pkgVault.errors.listDeviceAppsFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) loadingPullApps = false
+    }
+  }
+
+  async function toggleDrawer(mode) {
+    if (activeDrawer === mode) {
+      activeDrawer = ''
+      return
+    }
+    activeDrawer = mode
+    if (mode === 'pull') {
+      pullCategory = defaultImportCategory !== 'all' ? defaultImportCategory : 'other'
+      await loadAdbDevices()
+      await loadPullApps()
+    } else if (mode === 'download') {
+      dlCategory = defaultImportCategory !== 'all' ? defaultImportCategory : 'other'
+      await tick()
+      dlUrlInputEl?.focus?.()
+    }
+  }
+
+  async function handleSetPullScope(thirdParty) {
+    if (pullThirdPartyOnly === thirdParty) return
+    pullThirdPartyOnly = thirdParty
+    await loadPullApps()
+  }
+
+  async function handlePullDeviceApp(appItem) {
+    if (!appItem?.package_name || pullingPackageName) return
+    pullingPackageName = appItem.package_name
+    try {
+      const item = await pullDeviceAPK({
+        serial: pullSerial || appItem.serial || '',
+        package_name: appItem.package_name,
+        category: pullCategory,
+        tags: parseTagsInput(pullTagsInput),
+        notes: '',
+      })
+      if (destroyed || !item) return
+      selectPackage(item)
+      toast.success(translate('pkgVault.toast.pulled', { name: item.name || item.package_name }))
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.pullFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) pullingPackageName = ''
+    }
+  }
+
+  async function handleDownloadSubmit() {
+    if (downloading) return
+    const trimmedUrl = String(dlUrl || '').trim()
+    if (!trimmedUrl) {
+      toast.warning(translate('pkgVault.errors.urlRequired'))
+      dlUrlInputEl?.focus?.()
+      return
+    }
+    if (!/^https?:\/\//i.test(trimmedUrl)) {
+      toast.warning(translate('pkgVault.errors.invalidUrl'))
+      dlUrlInputEl?.focus?.()
+      return
+    }
+    downloading = true
+    try {
+      const item = await downloadPackageURL({
+        url: trimmedUrl,
+        name: dlName.trim(),
+        platform: dlPlatform,
+        category: dlCategory,
+        tags: parseTagsInput(dlTagsInput),
+        notes: dlNotes.trim(),
+        expected_sha256: dlSha256.trim(),
+      })
+      if (destroyed || !item) return
+      selectPackage(item)
+      toast.success(translate('pkgVault.toast.downloaded', { name: item.name || item.file_name }))
+      dlUrl = ''
+      dlName = ''
+      dlSha256 = ''
+      dlNotes = ''
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.downloadFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) downloading = false
+    }
+  }
+
+  // ==================== Item Actions ====================
+  async function handleToggleStar(item) {
+    if (!item?.id) return
+    const nextStarred = !item.starred
+    try {
+      const updated = await updatePkgMeta({
+        id: item.id,
+        starred: nextStarred,
+      })
+      if (!destroyed && updated) {
+        toast.info(
+          translate(nextStarred ? 'pkgVault.toast.starred' : 'pkgVault.toast.unstarred', {
+            name: updated.name,
+          }),
+        )
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.updateFailed', { error: safeErrorMessage(err) }))
+      }
+    }
+  }
+
+  async function handleSaveMeta() {
+    if (!selectedPkg || savingMeta) return
+    const cleanName = String(editName || '').trim()
+    if (!cleanName) {
+      toast.warning(translate('pkgVault.errors.nameRequired'))
+      return
+    }
+    savingMeta = true
+    try {
+      const updated = await updatePkgMeta({
+        id: selectedPkg.id,
+        name: cleanName,
+        platform: editPlatform,
+        category: editCategory,
+        tags: parseTagsInput(editTagsText),
+        notes: editNotes,
+        starred: selectedPkg.starred,
+        case_id: selectedPkg.case_id,
+      })
+      if (!destroyed && updated) {
+        syncEditorFromItem(updated)
+        toast.success(translate('pkgVault.toast.metaSaved', { name: updated.name }))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.updateFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) savingMeta = false
+    }
+  }
+
+  async function handleReinspect() {
+    if (!selectedPkg || reinspecting) return
+    reinspecting = true
+    try {
+      const updated = await reinspectPkg(selectedPkg.id)
+      if (!destroyed && updated) {
+        syncEditorFromItem(updated)
+        toast.success(translate('pkgVault.toast.reinspected', { name: updated.name }))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.reinspectFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) reinspecting = false
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!selectedPkg || deleting) return
+    deleting = true
+    const removedName = selectedPkg.name || selectedPkg.file_name
+    const removeFile = Boolean(selectedPkg.managed && deleteManagedCopy)
+    try {
+      await deletePkg(selectedPkg.id, removeFile)
+      if (!destroyed) {
+        closeInspector()
+        toast.success(translate('pkgVault.toast.deleted', { name: removedName }))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.deleteFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) deleting = false
+    }
+  }
+
+  async function handleOpenFolder(item) {
+    if (!item?.id) return
+    try {
+      await openPkgFolder(item.id)
+      if (!destroyed) {
+        toast.info(translate('pkgVault.toast.folderOpened'))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.openFolderFailed', { error: safeErrorMessage(err) }))
+      }
+    }
+  }
+
+  async function bindAndRefreshCase(item) {
+    const activeId = String($activeRECase?.id || '').trim()
+    const bound = await bindPkgToCase(item.id, activeId)
+    const { activeCase } = await refreshRECases()
+    const targetCaseId = bound?.case_id || activeCase?.id || activeId
+    if (targetCaseId) {
+      await refreshPipelineSnapshot(targetCaseId).catch(() => {})
+    }
+    const mergedCase = {
+      ...(activeCase || $activeRECase || {}),
+      id: targetCaseId,
+      target_apk: bound?.file_path || item.file_path || activeCase?.target_apk || '',
+      package_name: bound?.package_name || item.package_name || activeCase?.package_name || '',
+      target_so: bound?.primary_so || item.primary_so || activeCase?.target_so || '',
+    }
+    return { bound: bound || item, mergedCase }
+  }
+
+  async function handlePipelineAction(action) {
+    if (!selectedPkg || bindingAction) return
+    bindingAction = action
+    try {
+      const { bound, mergedCase } = await bindAndRefreshCase(selectedPkg)
+      if (destroyed) return
+      toast.success(translate('pkgVault.toast.boundToCase', { name: bound.name || bound.file_name }))
+      if (action === 'intake') {
+        if (typeof onBindAndIntake === 'function') {
+          onBindAndIntake(bound, mergedCase)
+        }
+      } else if (action === 'swarm') {
+        if (typeof onLaunchSwarm === 'function') {
+          onLaunchSwarm(bound, mergedCase)
+        }
+      } else if (action === 'static') {
+        jumpToPipelineStage('reverse-hub', 're-static', mergedCase)
+      } else if (action === 'defense') {
+        jumpToPipelineStage('reverse-hub', 're-defense', mergedCase)
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.bindFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) bindingAction = ''
+    }
+  }
+
+  async function handleInstallToAndroid() {
+    if (!selectedPkg || installing) return
+    installing = true
+    lastInstallResult = null
+    try {
+      const res = await installVaultPkg(selectedPkg.id, installSerial)
+      if (destroyed) return
+      lastInstallResult = res
+      const dur = formatDuration(res.duration_ms)
+      if (res.ok) {
+        toast.success(
+          translate('pkgVault.toast.installedOk', {
+            name: selectedPkg.name || selectedPkg.package_name || selectedPkg.file_name,
+            time: dur,
+          }),
+        )
+      } else {
+        toast.error(
+          translate('pkgVault.toast.installedFail', {
+            name: selectedPkg.name || selectedPkg.file_name,
+            error: maskPathsInText(res.output || 'ADB returned non-zero exit', $privacyConfig),
+          }),
+        )
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.installFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) installing = false
+    }
+  }
+
+  function handleWindowKeydown(e) {
+    if (e.key === 'Escape') {
+      if (confirmDeleteOpen) {
+        confirmDeleteOpen = false
+      } else if (activeDrawer) {
+        activeDrawer = ''
+      }
+    }
+  }
+
+  // ==================== Lifecycle ====================
+  onMount(() => {
+    void handleRefresh()
+    unsubDownload = subscribePkgDownloadProgress()
+  })
+
+  onDestroy(() => {
+    destroyed = true
+    if (typeof unsubDownload === 'function') {
+      try {
+        unsubDownload()
+      } catch (_) {}
+      unsubDownload = null
+    }
+  })
+</script>
+
+<svelte:window on:keydown={handleWindowKeydown} />
+
+<div class="vault-root">
+  <!-- ==================== Top Header & Acquisition Bar ==================== -->
+  <section class="cap-card vault-hero">
+    <div class="hero-top">
+      <div class="hero-title-col">
+        <div class="hero-title-row">
+          <span class="hero-icon-badge">
+            <Icon name="box" size={16} />
+          </span>
+          <h2 class="hero-title">{$t('pkgVault.header.title')}</h2>
+          <Badge variant="accent" size="xs" mono={true}>
+            {$pkgVaultCounts.total}
+          </Badge>
+        </div>
+        <p class="hero-subtitle">{$t('pkgVault.header.subtitle')}</p>
+
+        {#if $pkgVaultDir}
+          <div class="vault-dir-chip">
+            <Icon name="folder" size={12} />
+            <span class="vault-dir-label">{$t('pkgVault.header.vaultDirLabel')}:</span>
+            <code
+              class="vault-dir-path truncate"
+              class:privacy-blur-target={$privacyConfig.enabled}
+              title={maskedVaultDirTooltip}
+            >{maskedVaultDir}</code>
+            <button
+              type="button"
+              class="mini-icon-btn"
+              title={$t('pkgVault.header.copyVaultDir')}
+              aria-label={$t('pkgVault.header.copyVaultDir')}
+              on:click={() => copyToClipboard($pkgVaultDir, $t('pkgVault.toast.copiedPath'))}
+            >
+              <Icon name="copy" size={11} />
+            </button>
+          </div>
+        {/if}
+      </div>
+
+      <div class="hero-controls">
+        <div class="import-defaults-row">
+          <label class="inline-select-wrap" for="vault-default-cat">
+            <span class="inline-select-label">{$t('pkgVault.filters.defaultCategoryLabel')}</span>
+            <select
+              id="vault-default-cat"
+              class="cap-input compact-select"
+              bind:value={defaultImportCategory}
+            >
+              {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
+                <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
+              {/each}
+            </select>
+          </label>
+
+          <label class="copy-vault-toggle" title={$t('pkgVault.filters.copyIntoVaultHint')}>
+            <input type="checkbox" bind:checked={copyIntoVault} />
+            <span>{$t('pkgVault.filters.copyIntoVault')}</span>
+          </label>
+        </div>
+
+        <div class="acquisition-btns">
+          <Button
+            variant="primary"
+            size="sm"
+            icon="upload"
+            loading={importingFile}
+            on:click={handleImportPackage}
+          >
+            {$t('pkgVault.actions.importBtn')}
+          </Button>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            icon="folder"
+            loading={scanningDir}
+            on:click={handleScanFolder}
+          >
+            {$t('pkgVault.actions.scanFolderBtn')}
+          </Button>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            icon="usb"
+            active={activeDrawer === 'pull'}
+            on:click={() => toggleDrawer('pull')}
+          >
+            {$t('pkgVault.actions.pullDeviceBtn')}
+          </Button>
+
+          <Button
+            variant="secondary"
+            size="sm"
+            icon="download"
+            active={activeDrawer === 'download'}
+            on:click={() => toggleDrawer('download')}
+          >
+            {$t('pkgVault.actions.downloadUrlBtn')}
+          </Button>
+
+          <Button
+            variant="ghost"
+            size="sm"
+            icon="refresh"
+            iconOnly={true}
+            loading={$pkgVaultLoading}
+            title={$t('pkgVault.header.refreshTooltip')}
+            on:click={handleRefresh}
+          />
+        </div>
+      </div>
+    </div>
+
+    <!-- Summary Metrics Strip -->
+    <div class="metrics-strip">
+      <div class="metric-tile">
+        <span class="metric-icon tone-accent"><Icon name="layers" size={14} /></span>
+        <div class="metric-body">
+          <span class="metric-val mono tabular-nums">{$pkgVaultCounts.total}</span>
+          <span class="metric-label">{$t('pkgVault.metrics.total')}</span>
+        </div>
+      </div>
+
+      <div class="metric-tile">
+        <span class="metric-icon tone-success"><Icon name="smartphone" size={14} /></span>
+        <div class="metric-body">
+          <span class="metric-val mono tabular-nums">{$pkgVaultCounts.platforms.android || 0}</span>
+          <span class="metric-label">{$t('pkgVault.metrics.android')}</span>
+        </div>
+      </div>
+
+      <div class="metric-tile">
+        <span class="metric-icon tone-purple"><Icon name="cpu" size={14} /></span>
+        <div class="metric-body">
+          <span class="metric-val mono tabular-nums">{$pkgVaultCounts.platforms.ios || 0}</span>
+          <span class="metric-label">{$t('pkgVault.metrics.ios')}</span>
+        </div>
+      </div>
+
+      <div class="metric-tile">
+        <span class="metric-icon tone-info"><Icon name="globe" size={14} /></span>
+        <div class="metric-body">
+          <span class="metric-val mono tabular-nums">{otherPlatformsCount}</span>
+          <span class="metric-label">{$t('pkgVault.metrics.other')}</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== Inline Acquisition Drawer: Pull from Device ==================== -->
+  {#if activeDrawer === 'pull'}
+    <section class="cap-card acq-drawer">
+      <div class="drawer-head">
+        <div class="drawer-title-group">
+          <Icon name="usb" size={15} />
+          <div>
+            <h3 class="drawer-title">{$t('pkgVault.pullDrawer.title')}</h3>
+            <p class="drawer-sub">{$t('pkgVault.pullDrawer.subtitle')}</p>
+          </div>
+        </div>
+        <Button variant="ghost" size="xs" icon="x" on:click={() => (activeDrawer = '')}>
+          {$t('pkgVault.pullDrawer.closeBtn')}
+        </Button>
+      </div>
+
+      <div class="pull-toolbar">
+        <div class="field-inline">
+          <label class="field-label" for="pull-device-select">{$t('pkgVault.pullDrawer.deviceLabel')}</label>
+          <div class="inline-row">
+            <select
+              id="pull-device-select"
+              class="cap-input mono device-select"
+              bind:value={pullSerial}
+              on:change={loadPullApps}
+            >
+              <option value="">{$t('pkgVault.pullDrawer.defaultDevice')}</option>
+              {#each adbDevices as dev (dev.serial)}
+                <option value={dev.serial}>{dev.serial} ({dev.state})</option>
+              {/each}
+            </select>
+            <Button
+              variant="secondary"
+              size="sm"
+              icon="refresh"
+              loading={loadingDevices || loadingPullApps}
+              on:click={async () => {
+                await loadAdbDevices()
+                await loadPullApps()
+              }}
+            >
+              {$t('pkgVault.pullDrawer.refreshApps')}
+            </Button>
+          </div>
+        </div>
+
+        <div class="field-inline">
+          <label class="field-label" for="pull-cat-select">{$t('pkgVault.pullDrawer.categoryLabel')}</label>
+          <select id="pull-cat-select" class="cap-input compact-select" bind:value={pullCategory}>
+            {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
+              <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
+            {/each}
+          </select>
+        </div>
+
+        <div class="field-inline flex-grow">
+          <label class="field-label" for="pull-tags-input">{$t('pkgVault.pullDrawer.tagsLabel')}</label>
+          <input
+            id="pull-tags-input"
+            type="text"
+            class="cap-input"
+            bind:value={pullTagsInput}
+            placeholder={$t('pkgVault.pullDrawer.tagsPlaceholder')}
+          />
+        </div>
+      </div>
+
+      <div class="pull-filter-bar">
+        <div class="search-box flex-grow">
+          <Icon name="search" size={13} />
+          <input
+            type="text"
+            class="search-input"
+            bind:value={pullSearch}
+            placeholder={$t('pkgVault.pullDrawer.searchPlaceholder')}
+          />
+          {#if pullSearch}
+            <button
+              type="button"
+              class="mini-icon-btn"
+              aria-label={$t('pkgVault.filters.clearSearch')}
+              on:click={() => (pullSearch = '')}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          {/if}
+        </div>
+
+        <div class="seg-toggle" role="group">
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={pullThirdPartyOnly}
+            on:click={() => handleSetPullScope(true)}
+          >
+            {$t('pkgVault.pullDrawer.thirdPartyOnly')}
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            class:active={!pullThirdPartyOnly}
+            on:click={() => handleSetPullScope(false)}
+          >
+            {$t('pkgVault.pullDrawer.allApps')}
+          </button>
+        </div>
+
+        <span class="count-hint mono tabular-nums">
+          {$t('pkgVault.pullDrawer.countLabel', {
+            shown: filteredPullApps.length,
+            total: pullApps.length,
+          })}
+        </span>
+      </div>
+
+      <div class="pull-list">
+        {#if loadingPullApps}
+          <div class="drawer-empty-state">
+            <Icon name="refresh" size={16} />
+            <span>{$t('pkgVault.pullDrawer.loadingApps')}</span>
+          </div>
+        {:else if filteredPullApps.length === 0}
+          <div class="drawer-empty-state">
+            <Icon name="smartphone" size={16} />
+            <span>{pullApps.length === 0 ? $t('pkgVault.pullDrawer.noDevicesHint') : $t('pkgVault.pullDrawer.emptyApps')}</span>
+          </div>
+        {:else}
+          {#each filteredPullApps as appItem (appItem.package_name)}
+            <div class="pull-row">
+              <div class="pull-row-main">
+                <div class="pull-pkg-line">
+                  <span class="pull-pkg-name mono">{appItem.package_name}</span>
+                  <Badge variant={appItem.is_system ? 'neutral' : 'success'} size="xs">
+                    {appItem.is_system
+                      ? $t('pkgVault.pullDrawer.systemBadge')
+                      : $t('pkgVault.pullDrawer.userBadge')}
+                  </Badge>
+                  {#if appItem.split_count > 1}
+                    <Badge variant="info" size="xs" mono={true}>
+                      {$t('pkgVault.pullDrawer.splitsBadge', { count: appItem.split_count })}
+                    </Badge>
+                  {/if}
+                </div>
+                {#if appItem.apk_path}
+                  <div class="pull-apk-path mono truncate">
+                    {maskPathsInText(appItem.apk_path, $privacyConfig)}
+                  </div>
+                {/if}
+              </div>
+
+              <Button
+                variant="primary"
+                size="xs"
+                icon="download"
+                loading={pullingPackageName === appItem.package_name}
+                disabled={Boolean(pullingPackageName) && pullingPackageName !== appItem.package_name}
+                on:click={() => handlePullDeviceApp(appItem)}
+              >
+                {pullingPackageName === appItem.package_name
+                  ? $t('pkgVault.pullDrawer.pullingBtn')
+                  : $t('pkgVault.pullDrawer.pullBtn')}
+              </Button>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </section>
+  {/if}
+
+  <!-- ==================== Inline Acquisition Drawer: Download URL ==================== -->
+  {#if activeDrawer === 'download'}
+    <section class="cap-card acq-drawer">
+      <div class="drawer-head">
+        <div class="drawer-title-group">
+          <Icon name="download" size={15} />
+          <div>
+            <h3 class="drawer-title">{$t('pkgVault.downloadDrawer.title')}</h3>
+            <p class="drawer-sub">{$t('pkgVault.downloadDrawer.subtitle')}</p>
+          </div>
+        </div>
+        <Button variant="ghost" size="xs" icon="x" on:click={() => (activeDrawer = '')}>
+          {$t('pkgVault.downloadDrawer.cancelBtn')}
+        </Button>
+      </div>
+
+      <div class="dl-form">
+        <div class="dl-url-row">
+          <div class="field-group flex-grow">
+            <label class="field-label" for="dl-url-input">{$t('pkgVault.downloadDrawer.urlLabel')}</label>
+            <input
+              id="dl-url-input"
+              bind:this={dlUrlInputEl}
+              type="url"
+              class="cap-input mono"
+              bind:value={dlUrl}
+              disabled={downloading}
+              placeholder={$t('pkgVault.downloadDrawer.urlPlaceholder')}
+              on:keydown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  handleDownloadSubmit()
+                }
+              }}
+            />
+          </div>
+          <div class="dl-submit-col">
+            <Button
+              variant="primary"
+              size="sm"
+              icon="download"
+              loading={downloading}
+              on:click={handleDownloadSubmit}
+            >
+              {downloading ? $t('pkgVault.downloadDrawer.downloadingBtn') : $t('pkgVault.downloadDrawer.startBtn')}
+            </Button>
+          </div>
+        </div>
+
+        <div class="dl-grid">
+          <div class="field-group">
+            <label class="field-label" for="dl-name-input">{$t('pkgVault.downloadDrawer.nameLabel')}</label>
+            <input
+              id="dl-name-input"
+              type="text"
+              class="cap-input"
+              bind:value={dlName}
+              disabled={downloading}
+              placeholder={$t('pkgVault.downloadDrawer.namePlaceholder')}
+            />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="dl-platform-select">{$t('pkgVault.downloadDrawer.platformLabel')}</label>
+            <select id="dl-platform-select" class="cap-input" bind:value={dlPlatform} disabled={downloading}>
+              <option value="">{$t('pkgVault.downloadDrawer.platformAuto')}</option>
+              {#each PKG_EDITABLE_PLATFORMS as plat (plat)}
+                <option value={plat}>{$t(getPlatformBadgeMeta(plat).labelKey)}</option>
+              {/each}
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="dl-cat-select">{$t('pkgVault.downloadDrawer.categoryLabel')}</label>
+            <select id="dl-cat-select" class="cap-input" bind:value={dlCategory} disabled={downloading}>
+              {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
+                <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
+              {/each}
+            </select>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="dl-tags-input">{$t('pkgVault.downloadDrawer.tagsLabel')}</label>
+            <input
+              id="dl-tags-input"
+              type="text"
+              class="cap-input"
+              bind:value={dlTagsInput}
+              disabled={downloading}
+              placeholder={$t('pkgVault.downloadDrawer.tagsPlaceholder')}
+            />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="dl-sha-input">{$t('pkgVault.downloadDrawer.sha256Label')}</label>
+            <input
+              id="dl-sha-input"
+              type="text"
+              class="cap-input mono"
+              bind:value={dlSha256}
+              disabled={downloading}
+              placeholder={$t('pkgVault.downloadDrawer.sha256Placeholder')}
+            />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="dl-notes-input">{$t('pkgVault.downloadDrawer.notesLabel')}</label>
+            <input
+              id="dl-notes-input"
+              type="text"
+              class="cap-input"
+              bind:value={dlNotes}
+              disabled={downloading}
+              placeholder={$t('pkgVault.downloadDrawer.notesPlaceholder')}
+            />
+          </div>
+        </div>
+
+        {#if $pkgDownloadProgress}
+          {@const prog = $pkgDownloadProgress}
+          <div class="dl-progress-card" class:is-error={prog.status === 'error'} class:is-done={prog.status === 'completed'}>
+            <div class="dl-progress-head">
+              <div class="dl-progress-meta">
+                <Badge
+                  variant={prog.status === 'error' ? 'danger' : prog.status === 'completed' ? 'success' : 'accent'}
+                  size="xs"
+                  dot={true}
+                  pulse={prog.status === 'downloading' || prog.status === 'starting' || prog.status === 'verifying' || prog.status === 'inspecting'}
+                >
+                  {formatDownloadStatus(prog.status, $t)}
+                </Badge>
+                <span class="dl-progress-file mono truncate">
+                  {prog.filename || prog.url}
+                </span>
+              </div>
+              <div class="dl-progress-nums mono tabular-nums">
+                {#if prog.total_bytes > 0}
+                  <span>{formatBytesCompact(prog.downloaded_bytes)} / {formatBytesCompact(prog.total_bytes)}</span>
+                {:else if prog.downloaded_bytes > 0}
+                  <span>{formatBytesCompact(prog.downloaded_bytes)}</span>
+                {/if}
+                <span class="dl-progress-pct">{prog.percent}%</span>
+              </div>
+            </div>
+
+            <div class="dl-bar-track">
+              <div class="dl-bar-fill" style="width: {prog.percent}%"></div>
+            </div>
+
+            {#if prog.error}
+              <div class="dl-error-text">
+                <Icon name="alert-circle" size={12} />
+                <span>{maskPathsInText(prog.error, $privacyConfig)}</span>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    </section>
+  {/if}
+
+  <!-- ==================== Multi-Dimensional Classification & Filtering Bar ==================== -->
+  <section class="cap-card filter-bar">
+    <!-- Platform Tabs -->
+    <div class="platform-tabs" role="tablist">
+      {#each PKG_PLATFORMS as plat (plat)}
+        {@const meta = getPlatformBadgeMeta(plat)}
+        {@const cnt = platformCount(plat, $pkgVaultCounts, $pkgVaultItems)}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activePlatform === plat}
+          class="platform-tab"
+          class:active={activePlatform === plat}
+          on:click={() => (activePlatform = plat)}
+        >
+          <Icon name={meta.icon} size={13} />
+          <span>{$t(meta.labelKey)}</span>
+          <span class="tab-pill mono tabular-nums">{cnt}</span>
+        </button>
+      {/each}
+    </div>
+
+    <!-- Category Chips + Starred + Live Search -->
+    <div class="filter-subrow">
+      <div class="category-chips">
+        {#each PKG_CATEGORIES as cat (cat)}
+          {@const cnt = categoryCount(cat, $pkgVaultCounts, $pkgVaultItems)}
+          <button
+            type="button"
+            class="cat-chip"
+            class:active={activeCategory === cat}
+            on:click={() => (activeCategory = cat)}
+          >
+            <span>{$t(getCategoryLabelKey(cat))}</span>
+            {#if cat !== 'all' && cnt > 0}
+              <span class="chip-count mono tabular-nums">{cnt}</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
+
+      <div class="search-controls">
+        <button
+          type="button"
+          class="star-filter-btn"
+          class:active={starredOnly}
+          on:click={() => (starredOnly = !starredOnly)}
+        >
+          <Icon name="bookmark" size={12} />
+          <span>{$t('pkgVault.filters.starredOnly')}</span>
+        </button>
+
+        <div class="search-box">
+          <Icon name="search" size={13} />
+          <input
+            type="text"
+            class="search-input"
+            bind:value={searchQuery}
+            placeholder={$t('pkgVault.filters.searchPlaceholder')}
+          />
+          {#if searchQuery}
+            <button
+              type="button"
+              class="mini-icon-btn"
+              aria-label={$t('pkgVault.filters.clearSearch')}
+              on:click={() => (searchQuery = '')}
+            >
+              <Icon name="x" size={12} />
+            </button>
+          {/if}
+        </div>
+
+        <span class="count-hint mono tabular-nums">
+          {$t('pkgVault.filters.showingCount', {
+            shown: filteredPackages.length,
+            total: $pkgVaultItems.length,
+          })}
+        </span>
+
+        {#if hasActiveFilters}
+          <Button variant="ghost" size="xs" on:click={resetFilters}>
+            {$t('pkgVault.filters.resetFilters')}
+          </Button>
+        {/if}
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== Split Master-Detail Package Workspace ==================== -->
+  <div class="workspace-split" class:has-inspector={Boolean(selectedPkg)}>
+    <!-- Left / Main Package Card Grid -->
+    <div class="pkg-list-pane">
+      {#if $pkgVaultItems.length === 0 && !$pkgVaultLoading}
+        <div class="cap-card empty-card">
+          <EmptyState
+            icon="box"
+            title={$t('pkgVault.empty.vaultTitle')}
+            description={$t('pkgVault.empty.vaultDesc')}
+          >
+            <Button variant="primary" size="sm" icon="upload" on:click={handleImportPackage}>
+              {$t('pkgVault.actions.importBtn')}
+            </Button>
+            <Button variant="secondary" size="sm" icon="folder" on:click={handleScanFolder}>
+              {$t('pkgVault.actions.scanFolderBtn')}
+            </Button>
+            <Button variant="secondary" size="sm" icon="usb" on:click={() => toggleDrawer('pull')}>
+              {$t('pkgVault.actions.pullDeviceBtn')}
+            </Button>
+          </EmptyState>
+        </div>
+      {:else if filteredPackages.length === 0}
+        <div class="cap-card empty-card">
+          <EmptyState
+            icon="filter"
+            title={$t('pkgVault.empty.filteredTitle')}
+            description={$t('pkgVault.empty.filteredDesc')}
+          >
+            <Button variant="secondary" size="sm" on:click={resetFilters}>
+              {$t('pkgVault.filters.resetFilters')}
+            </Button>
+          </EmptyState>
+        </div>
+      {:else}
+        <div class="pkg-grid">
+          {#each filteredPackages as item (item.id)}
+            {@const pMeta = getPlatformBadgeMeta(item.platform)}
+            {@const isSelected = selectedPkg?.id === item.id}
+            <article class="pkg-card" class:selected={isSelected}>
+              <div class="pkg-card-top">
+                <div class="pkg-badges-left">
+                  <Badge variant={pMeta.tone} size="xs" mono={true}>
+                    <Icon name={pMeta.icon} size={11} />
+                    <span>{formatBadgeText(item)}</span>
+                  </Badge>
+                  <Badge variant="neutral" size="xs">
+                    {$t(getCategoryLabelKey(item.category))}
+                  </Badge>
+                  {#if item.case_id}
+                    <Badge variant="accent" size="xs" dot={true}>
+                      {$t('pkgVault.card.caseBoundBadge')}
+                    </Badge>
+                  {/if}
+                </div>
+
+                <button
+                  type="button"
+                  class="star-toggle-btn"
+                  class:starred={item.starred}
+                  title={item.starred ? $t('pkgVault.card.unstarTooltip') : $t('pkgVault.card.starTooltip')}
+                  aria-label={item.starred ? $t('pkgVault.card.unstarTooltip') : $t('pkgVault.card.starTooltip')}
+                  on:click={() => handleToggleStar(item)}
+                >
+                  <Icon name="bookmark" size={13} />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                class="pkg-card-select"
+                on:click={() => selectPackage(item)}
+              >
+                <div class="pkg-title-block">
+                  <div class="pkg-name truncate" title={item.name}>{item.name}</div>
+                  <div class="pkg-id mono truncate" title={item.package_name || item.file_name}>
+                    {item.package_name || item.file_name || $t('pkgVault.card.noPkgId')}
+                  </div>
+                </div>
+
+                <div class="pkg-meta-line mono tabular-nums">
+                  {#if item.version_name}
+                    <span>v{item.version_name}</span>
+                    <span class="meta-dot">·</span>
+                  {/if}
+                  <span>{formatBytesCompact(item.size_bytes)}</span>
+                  <span class="meta-dot">·</span>
+                  <span>{$t(`pkgVault.sources.${item.source}`)}</span>
+                </div>
+
+                <!-- Technical Fingerprint Chips -->
+                <div class="pkg-tech-chips">
+                  {#if item.primary_so}
+                    <span class="tech-chip mono accent-chip truncate" title={item.primary_so}>
+                      <Icon name="file-code" size={10} />
+                      <span class="truncate">{item.primary_so}</span>
+                    </span>
+                  {/if}
+
+                  {#each item.abis.slice(0, 2) as abi (abi)}
+                    <span class="tech-chip mono">{abi}</span>
+                  {/each}
+
+                  {#if item.packer_hints.length > 0}
+                    <Badge variant="warning" size="xs">
+                      <Icon name="shield" size={10} />
+                      <span>{$t('pkgVault.card.packerDetected', { count: item.packer_hints.length })}</span>
+                    </Badge>
+                  {/if}
+
+                  {#if item.platform === 'ios'}
+                    <Badge variant={item.fairplay_encrypted ? 'danger' : 'success'} size="xs">
+                      <Icon name={item.fairplay_encrypted ? 'lock' : 'unlock'} size={10} />
+                      <span>
+                        {item.fairplay_encrypted
+                          ? $t('pkgVault.card.fairplayEncrypted')
+                          : $t('pkgVault.card.fairplayDecrypted')}
+                      </span>
+                    </Badge>
+                  {/if}
+
+                  {#if item.tls_pin_count > 0}
+                    <Badge variant="info" size="xs" mono={true}>
+                      {$t('pkgVault.card.tlsPins', { count: item.tls_pin_count })}
+                    </Badge>
+                  {/if}
+                </div>
+
+                {#if item.tags.length > 0}
+                  <div class="pkg-tag-row">
+                    {#each item.tags.slice(0, 4) as tg (tg)}
+                      <span class="pkg-tag">{tg}</span>
+                    {/each}
+                    {#if item.tags.length > 4}
+                      <span class="pkg-tag muted mono">+{item.tags.length - 4}</span>
+                    {/if}
+                  </div>
+                {/if}
+              </button>
+            </article>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+    <!-- Right Package Inspector Drawer -->
+    {#if selectedPkg}
+      {@const selMeta = getPlatformBadgeMeta(selectedPkg.platform)}
+      {@const selSdk = formatSdkRange(selectedPkg)}
+      {@const selPathDisplay = maskLocalPath(selectedPkg.file_path, $privacyConfig, { isDir: false })}
+      {@const selPathTooltip = maskTooltipPath(selectedPkg.file_path, $privacyConfig, { isDir: false })}
+      <aside class="cap-card inspector-pane" aria-label={$t('pkgVault.inspector.title')}>
+        <div class="inspector-head">
+          <div class="inspector-title-col">
+            <div class="inspector-badges">
+              <Badge variant={selMeta.tone} size="xs" mono={true}>
+                <Icon name={selMeta.icon} size={11} />
+                <span>{formatBadgeText(selectedPkg)}</span>
+              </Badge>
+              <Badge variant="neutral" size="xs">
+                {$t(getCategoryLabelKey(selectedPkg.category))}
+              </Badge>
+              <Badge variant={selectedPkg.managed ? 'info' : 'neutral'} size="xs">
+                {selectedPkg.managed
+                  ? $t('pkgVault.card.managedBadge')
+                  : $t('pkgVault.card.linkedBadge')}
+              </Badge>
+            </div>
+            <h3 class="inspector-name truncate" title={selectedPkg.name}>{selectedPkg.name}</h3>
+            {#if selectedPkg.package_name}
+              <div class="inspector-pkg-sub mono truncate">{selectedPkg.package_name}</div>
+            {/if}
+          </div>
+
+          <div class="inspector-head-actions">
+            <button
+              type="button"
+              class="star-toggle-btn"
+              class:starred={selectedPkg.starred}
+              title={selectedPkg.starred ? $t('pkgVault.card.unstarTooltip') : $t('pkgVault.card.starTooltip')}
+              aria-label={selectedPkg.starred ? $t('pkgVault.card.unstarTooltip') : $t('pkgVault.card.starTooltip')}
+              on:click={() => handleToggleStar(selectedPkg)}
+            >
+              <Icon name="bookmark" size={14} />
+            </button>
+            <button
+              type="button"
+              class="mini-icon-btn"
+              title={$t('pkgVault.inspector.closeTooltip')}
+              aria-label={$t('pkgVault.inspector.closeTooltip')}
+              on:click={closeInspector}
+            >
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+        </div>
+
+        <div class="inspector-scroll">
+          <!-- 1. Binary Fingerprint & Metadata Card -->
+          <section class="insp-section">
+            <div class="insp-section-head">
+              <Icon name="shield-check" size={13} />
+              <span>{$t('pkgVault.inspector.fingerprintTitle')}</span>
+            </div>
+
+            <div class="kv-list">
+              <div class="kv-item">
+                <span class="kv-key">{$t('pkgVault.inspector.packageName')}</span>
+                <div class="kv-val-wrap">
+                  <code class="kv-val truncate" title={selectedPkg.package_name || ''}>
+                    {selectedPkg.package_name || $t('pkgVault.inspector.noneValue')}
+                  </code>
+                  {#if selectedPkg.package_name}
+                    <button
+                      type="button"
+                      class="mini-icon-btn"
+                      aria-label={$t('pkgVault.inspector.copyValue')}
+                      on:click={() => copyToClipboard(selectedPkg.package_name)}
+                    >
+                      <Icon name="copy" size={11} />
+                    </button>
+                  {/if}
+                </div>
+              </div>
+
+              {#if selectedPkg.app_label && selectedPkg.app_label !== selectedPkg.name}
+                <div class="kv-item">
+                  <span class="kv-key">{$t('pkgVault.inspector.appLabel')}</span>
+                  <span class="kv-val truncate">{selectedPkg.app_label}</span>
+                </div>
+              {/if}
+
+              <div class="kv-item">
+                <span class="kv-key">{$t('pkgVault.inspector.version')}</span>
+                <span class="kv-val mono tabular-nums">
+                  {#if selectedPkg.version_name || selectedPkg.version_code}
+                    {selectedPkg.version_name || '—'}{#if selectedPkg.version_code} ({selectedPkg.version_code}){/if}
+                  {:else}
+                    {$t('pkgVault.inspector.noneValue')}
+                  {/if}
+                </span>
+              </div>
+
+              {#if selSdk}
+                <div class="kv-item">
+                  <span class="kv-key">{$t('pkgVault.inspector.sdkRange')}</span>
+                  <span class="kv-val mono tabular-nums">{selSdk}</span>
+                </div>
+              {/if}
+
+              <div class="kv-item">
+                <span class="kv-key">{$t('pkgVault.inspector.dexCount')} / {$t('pkgVault.inspector.entryCount')}</span>
+                <span class="kv-val mono tabular-nums">
+                  {selectedPkg.dex_count > 0 ? `${selectedPkg.dex_count} DEX · ` : ''}{selectedPkg.entry_count} · {formatBytesCompact(selectedPkg.size_bytes)}
+                </span>
+              </div>
+
+              {#if selectedPkg.platform === 'ios'}
+                <div class="kv-item">
+                  <span class="kv-key">{$t('pkgVault.inspector.fairplayStatus')}</span>
+                  <Badge variant={selectedPkg.fairplay_encrypted ? 'danger' : 'success'} size="xs">
+                    <Icon name={selectedPkg.fairplay_encrypted ? 'lock' : 'unlock'} size={10} />
+                    <span>
+                      {selectedPkg.fairplay_encrypted
+                        ? $t('pkgVault.inspector.fairplayEncryptedVal')
+                        : $t('pkgVault.inspector.fairplayDecryptedVal')}
+                    </span>
+                  </Badge>
+                </div>
+              {/if}
+
+              {#if selectedPkg.platform === 'android' || selectedPkg.tls_pin_count > 0}
+                <div class="kv-item">
+                  <span class="kv-key">{$t('pkgVault.inspector.tlsPins')}</span>
+                  <Badge variant={selectedPkg.tls_pin_count > 0 ? 'warning' : 'neutral'} size="xs" mono={true}>
+                    {selectedPkg.tls_pin_count > 0
+                      ? $t('pkgVault.inspector.tlsPinsDetected', { count: selectedPkg.tls_pin_count })
+                      : $t('pkgVault.inspector.tlsPinsNone')}
+                  </Badge>
+                </div>
+              {/if}
+
+              {#if selectedPkg.primary_so}
+                <div class="kv-item">
+                  <span class="kv-key">{$t('pkgVault.inspector.primarySo')}</span>
+                  <div class="kv-val-wrap">
+                    <code class="kv-val accent truncate" title={selectedPkg.primary_so}>
+                      {selectedPkg.primary_so}
+                    </code>
+                    <button
+                      type="button"
+                      class="mini-icon-btn"
+                      aria-label={$t('pkgVault.inspector.copyValue')}
+                      on:click={() => copyToClipboard(selectedPkg.primary_so)}
+                    >
+                      <Icon name="copy" size={11} />
+                    </button>
+                  </div>
+                </div>
+              {/if}
+
+              <div class="kv-item">
+                <span class="kv-key">{$t('pkgVault.inspector.sha256')}</span>
+                <div class="kv-val-wrap">
+                  <code class="kv-val mono" title={selectedPkg.sha256}>
+                    {shortSha(selectedPkg.sha256)}
+                  </code>
+                  {#if selectedPkg.sha256}
+                    <button
+                      type="button"
+                      class="mini-icon-btn"
+                      title={$t('pkgVault.inspector.copySha256')}
+                      aria-label={$t('pkgVault.inspector.copySha256')}
+                      on:click={() => copyToClipboard(selectedPkg.sha256, $t('pkgVault.toast.copiedSha'))}
+                    >
+                      <Icon name="copy" size={11} />
+                    </button>
+                  {/if}
+                </div>
+              </div>
+
+              <div class="kv-item">
+                <span class="kv-key">{$t('pkgVault.inspector.source')}</span>
+                <span class="kv-val truncate" title={maskPathsInText(selectedPkg.source_ref || '', $privacyConfig)}>
+                  {$t(`pkgVault.sources.${selectedPkg.source}`)}{selectedPkg.source_ref ? ` · ${maskPathsInText(selectedPkg.source_ref, $privacyConfig)}` : ''}
+                </span>
+              </div>
+
+              {#if selectedPkg.case_id}
+                <div class="kv-item">
+                  <span class="kv-key">{$t('pkgVault.inspector.boundCaseLabel')}</span>
+                  <code class="kv-val accent truncate">{selectedPkg.case_id}</code>
+                </div>
+              {/if}
+            </div>
+
+            <!-- File Path + Open Folder -->
+            <div class="filepath-box">
+              <div class="filepath-head">
+                <span class="kv-key">{$t('pkgVault.inspector.filePath')}</span>
+                <div class="filepath-btns">
+                  <button
+                    type="button"
+                    class="text-action-btn"
+                    on:click={() => handleOpenFolder(selectedPkg)}
+                  >
+                    <Icon name="folder" size={11} />
+                    <span>{$t('pkgVault.inspector.openFolderBtn')}</span>
+                  </button>
+                  {#if selectedPkg.file_path}
+                    <button
+                      type="button"
+                      class="mini-icon-btn"
+                      aria-label={$t('pkgVault.inspector.copyValue')}
+                      on:click={() => copyToClipboard(selectedPkg.file_path, $t('pkgVault.toast.copiedPath'))}
+                    >
+                      <Icon name="copy" size={11} />
+                    </button>
+                  {/if}
+                </div>
+              </div>
+              <code
+                class="filepath-val truncate"
+                class:privacy-blur-target={$privacyConfig.enabled}
+                title={selPathTooltip}
+              >{selPathDisplay || $t('pkgVault.inspector.noneValue')}</code>
+            </div>
+
+            <!-- ABIs -->
+            {#if selectedPkg.abis.length > 0}
+              <div class="chip-group">
+                <div class="chip-group-label">{$t('pkgVault.inspector.abis')}</div>
+                <div class="chip-wrap">
+                  {#each selectedPkg.abis as abi (abi)}
+                    <Badge variant="neutral" size="xs" mono={true}>{abi}</Badge>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <!-- Packer Hints -->
+            {#if selectedPkg.packer_hints.length > 0}
+              <div class="chip-group">
+                <div class="chip-group-label">{$t('pkgVault.inspector.packerHints')}</div>
+                <div class="chip-wrap">
+                  {#each selectedPkg.packer_hints as hint (hint)}
+                    <Badge variant="warning" size="xs">
+                      <Icon name="alert-triangle" size={10} />
+                      <span>{hint}</span>
+                    </Badge>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <!-- Native Libs -->
+            {#if selectedPkg.native_libs.length > 0}
+              <div class="chip-group">
+                <div class="chip-group-head">
+                  <span class="chip-group-label">
+                    {$t('pkgVault.inspector.nativeLibs', { count: selectedPkg.native_libs.length })}
+                  </span>
+                  {#if selectedPkg.native_libs.length > 8}
+                    <button
+                      type="button"
+                      class="text-action-btn"
+                      on:click={() => (showAllNativeLibs = !showAllNativeLibs)}
+                    >
+                      {showAllNativeLibs
+                        ? $t('pkgVault.inspector.showLessLibs')
+                        : $t('pkgVault.inspector.showAllLibs', { count: selectedPkg.native_libs.length })}
+                    </button>
+                  {/if}
+                </div>
+                <div class="chip-wrap">
+                  {#each selectedLibsToRender as lib (lib)}
+                    <span class="tech-chip mono">{lib}</span>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <!-- Extra Meta (MiniApp / HAR / Web) -->
+            {#if selectedExtraEntries.length > 0}
+              <div class="chip-group">
+                <div class="chip-group-label">{$t('pkgVault.inspector.extraMeta')}</div>
+                <div class="extra-meta-grid">
+                  {#each selectedExtraEntries as [ek, ev] (ek)}
+                    <div class="extra-meta-pill">
+                      <span class="extra-k mono">{ek}</span>
+                      <span class="extra-v mono truncate" title={ev}>{ev}</span>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          </section>
+
+          <!-- 2. 1-Click Reverse Pipeline Actions -->
+          <section class="insp-section">
+            <div class="insp-section-head">
+              <Icon name="zap" size={13} />
+              <span>{$t('pkgVault.pipelineActions.title')}</span>
+            </div>
+
+            <div class="pipeline-action-grid">
+              <Button
+                variant="primary"
+                size="sm"
+                icon="play"
+                fullWidth={true}
+                loading={bindingAction === 'intake'}
+                disabled={Boolean(bindingAction) && bindingAction !== 'intake'}
+                on:click={() => handlePipelineAction('intake')}
+              >
+                {$t('pkgVault.pipelineActions.bindAndIntakeBtn')}
+              </Button>
+
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="sparkles"
+                fullWidth={true}
+                loading={bindingAction === 'swarm'}
+                disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
+                on:click={() => handlePipelineAction('swarm')}
+              >
+                {$t('pkgVault.pipelineActions.launchSwarmBtn')}
+              </Button>
+
+              <div class="two-btn-row">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="file-code"
+                  fullWidth={true}
+                  loading={bindingAction === 'static'}
+                  disabled={Boolean(bindingAction) && bindingAction !== 'static'}
+                  on:click={() => handlePipelineAction('static')}
+                >
+                  {$t('pkgVault.pipelineActions.staticReBtn')}
+                </Button>
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="shield"
+                  fullWidth={true}
+                  loading={bindingAction === 'defense'}
+                  disabled={Boolean(bindingAction) && bindingAction !== 'defense'}
+                  on:click={() => handlePipelineAction('defense')}
+                >
+                  {$t('pkgVault.pipelineActions.defenseAuditBtn')}
+                </Button>
+              </div>
+            </div>
+
+            {#if canInstallOnAndroid(selectedPkg)}
+              <div class="android-install-box">
+                <div class="install-row">
+                  <select
+                    class="cap-input mono flex-grow"
+                    aria-label={$t('pkgVault.pipelineActions.installDeviceLabel')}
+                    bind:value={installSerial}
+                  >
+                    <option value="">{$t('pkgVault.pipelineActions.defaultDeviceOption')}</option>
+                    {#each adbDevices as dev (dev.serial)}
+                      <option value={dev.serial}>{dev.serial} ({dev.state})</option>
+                    {/each}
+                  </select>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon="refresh"
+                    iconOnly={true}
+                    loading={loadingDevices}
+                    title={$t('pkgVault.pipelineActions.refreshDevicesTooltip')}
+                    on:click={loadAdbDevices}
+                  />
+                </div>
+                <Button
+                  variant="success"
+                  size="sm"
+                  icon="smartphone"
+                  fullWidth={true}
+                  loading={installing}
+                  on:click={handleInstallToAndroid}
+                >
+                  {$t('pkgVault.pipelineActions.installAndroidBtn')}
+                </Button>
+
+                {#if lastInstallResult}
+                  <div class="install-output-box" class:ok={lastInstallResult.ok} class:err={!lastInstallResult.ok}>
+                    <div class="install-output-head">
+                      <Icon name={lastInstallResult.ok ? 'check-circle' : 'alert-circle'} size={12} />
+                      <span>
+                        {lastInstallResult.ok
+                          ? $t('pkgVault.pipelineActions.installOk', { time: formatDuration(lastInstallResult.duration_ms) })
+                          : $t('pkgVault.pipelineActions.installFailed', { time: formatDuration(lastInstallResult.duration_ms) })}
+                      </span>
+                    </div>
+                    {#if lastInstallResult.output}
+                      <pre class="install-output-pre mono">{maskPathsInText(lastInstallResult.output, $privacyConfig)}</pre>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+          </section>
+
+          <!-- 3. Inline Classification & Metadata Editor -->
+          <section class="insp-section">
+            <div class="insp-section-head">
+              <Icon name="sliders" size={13} />
+              <span>{$t('pkgVault.editor.title')}</span>
+            </div>
+
+            <div class="editor-stack">
+              <div class="field-group">
+                <label class="field-label" for="edit-pkg-name">{$t('pkgVault.editor.nameLabel')}</label>
+                <input
+                  id="edit-pkg-name"
+                  type="text"
+                  class="cap-input"
+                  bind:value={editName}
+                  placeholder={$t('pkgVault.editor.namePlaceholder')}
+                />
+              </div>
+
+              <div class="two-col">
+                <div class="field-group">
+                  <label class="field-label" for="edit-pkg-platform">{$t('pkgVault.editor.platformLabel')}</label>
+                  <select id="edit-pkg-platform" class="cap-input" bind:value={editPlatform}>
+                    {#each PKG_EDITABLE_PLATFORMS as plat (plat)}
+                      <option value={plat}>{$t(getPlatformBadgeMeta(plat).labelKey)}</option>
+                    {/each}
+                  </select>
+                </div>
+
+                <div class="field-group">
+                  <label class="field-label" for="edit-pkg-category">{$t('pkgVault.editor.categoryLabel')}</label>
+                  <select id="edit-pkg-category" class="cap-input" bind:value={editCategory}>
+                    {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
+                      <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
+                    {/each}
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="edit-pkg-tags">{$t('pkgVault.editor.tagsLabel')}</label>
+                <input
+                  id="edit-pkg-tags"
+                  type="text"
+                  class="cap-input"
+                  bind:value={editTagsText}
+                  placeholder={$t('pkgVault.editor.tagsPlaceholder')}
+                />
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="edit-pkg-notes">{$t('pkgVault.editor.notesLabel')}</label>
+                <textarea
+                  id="edit-pkg-notes"
+                  rows="3"
+                  class="cap-textarea"
+                  bind:value={editNotes}
+                  placeholder={$t('pkgVault.editor.notesPlaceholder')}
+                ></textarea>
+              </div>
+
+              <div class="editor-btn-row">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="save"
+                  loading={savingMeta}
+                  on:click={handleSaveMeta}
+                >
+                  {$t('pkgVault.editor.saveBtn')}
+                </Button>
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="refresh"
+                  loading={reinspecting}
+                  on:click={handleReinspect}
+                >
+                  {$t('pkgVault.editor.reinspectBtn')}
+                </Button>
+
+                <Button
+                  variant="danger"
+                  size="sm"
+                  icon="trash"
+                  on:click={() => {
+                    confirmDeleteOpen = !confirmDeleteOpen
+                    deleteManagedCopy = false
+                  }}
+                >
+                  {$t('pkgVault.editor.deleteBtn')}
+                </Button>
+              </div>
+
+              <!-- 2-Step Safe Delete Confirmation -->
+              {#if confirmDeleteOpen}
+                <div class="delete-confirm-box">
+                  <div class="delete-confirm-msg">
+                    <Icon name="alert-triangle" size={14} />
+                    <span>{$t('pkgVault.editor.confirmDeletePrompt', { name: selectedPkg.name })}</span>
+                  </div>
+
+                  {#if selectedPkg.managed}
+                    <label class="delete-managed-check">
+                      <input type="checkbox" bind:checked={deleteManagedCopy} />
+                      <span>{$t('pkgVault.editor.deleteManagedCheckbox')}</span>
+                    </label>
+                  {/if}
+
+                  <div class="delete-confirm-btns">
+                    <Button
+                      variant="danger"
+                      size="xs"
+                      icon="trash"
+                      loading={deleting}
+                      on:click={handleConfirmDelete}
+                    >
+                      {$t('pkgVault.editor.confirmDeleteBtn')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      disabled={deleting}
+                      on:click={() => (confirmDeleteOpen = false)}
+                    >
+                      {$t('pkgVault.editor.cancelBtn')}
+                    </Button>
+                  </div>
+                </div>
+              {/if}
+            </div>
+          </section>
+        </div>
+      </aside>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .vault-root {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 14px 16px 24px;
+    max-width: 1520px;
+    margin: 0 auto;
+    width: 100%;
+    min-width: 0;
+  }
+
+  /* ==================== Header & Metrics ==================== */
+  .vault-hero {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .hero-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+
+  .hero-title-col {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+    flex: 1 1 320px;
+  }
+
+  .hero-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .hero-icon-badge {
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .hero-title {
+    font-size: var(--text-md);
+    font-weight: 600;
+    color: var(--text-primary);
+    letter-spacing: -0.01em;
+  }
+
+  .hero-subtitle {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    line-height: var(--leading-normal);
+  }
+
+  .vault-dir-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 4px 8px;
+    margin-top: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    width: fit-content;
+  }
+
+  .vault-dir-label {
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+
+  .vault-dir-path {
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    max-width: 420px;
+  }
+
+  .hero-controls {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .import-defaults-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .inline-select-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .inline-select-label {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .compact-select {
+    height: 26px;
+    font-size: var(--text-xs);
+    padding: 0 8px;
+  }
+
+  .copy-vault-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .copy-vault-toggle input {
+    accent-color: var(--accent);
+  }
+
+  .acquisition-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .metrics-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .metric-tile {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .metric-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .metric-icon.tone-accent {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .metric-icon.tone-success {
+    background: var(--status-success-bg);
+    color: var(--status-success);
+  }
+
+  .metric-icon.tone-purple {
+    background: var(--status-purple-bg);
+    color: var(--status-purple);
+  }
+
+  .metric-icon.tone-info {
+    background: var(--status-info-bg);
+    color: var(--status-info);
+  }
+
+  .metric-body {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .metric-val {
+    font-size: var(--text-md);
+    font-weight: 700;
+    color: var(--text-primary);
+    line-height: 1.15;
+  }
+
+  .metric-label {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ==================== Acquisition Drawers ==================== */
+  .acq-drawer {
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    border-color: var(--accent-border);
+  }
+
+  .drawer-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .drawer-title-group {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    color: var(--accent);
+  }
+
+  .drawer-title {
+    font-size: var(--text-base);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .drawer-sub {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  .pull-toolbar {
+    display: flex;
+    align-items: flex-end;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .field-inline {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .inline-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .device-select {
+    min-width: 210px;
+  }
+
+  .pull-filter-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .seg-toggle {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    gap: 2px;
+  }
+
+  .seg-btn {
+    height: 24px;
+    padding: 0 9px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .seg-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .seg-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .pull-list {
+    max-height: 280px;
+    overflow-y: auto;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-input);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .pull-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .pull-row:last-child {
+    border-bottom: none;
+  }
+
+  .pull-row:hover {
+    background: var(--bg-hover);
+  }
+
+  .pull-row-main {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .pull-pkg-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .pull-pkg-name {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .pull-apk-path {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+  }
+
+  .drawer-empty-state {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 24px 14px;
+    font-size: var(--text-sm);
+    color: var(--text-muted);
+  }
+
+  /* Download Form */
+  .dl-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .dl-url-row {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .dl-submit-col {
+    flex-shrink: 0;
+  }
+
+  .dl-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px 10px;
+  }
+
+  .dl-progress-card {
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .dl-progress-card.is-error {
+    border-color: var(--status-danger-border);
+    background: var(--status-danger-bg);
+  }
+
+  .dl-progress-card.is-done {
+    border-color: var(--status-success-border);
+  }
+
+  .dl-progress-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .dl-progress-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .dl-progress-file {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+  }
+
+  .dl-progress-nums {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .dl-progress-pct {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .dl-bar-track {
+    height: 6px;
+    border-radius: var(--radius-full);
+    background: var(--bg-input);
+    overflow: hidden;
+  }
+
+  .dl-bar-fill {
+    height: 100%;
+    background: var(--accent);
+    border-radius: var(--radius-full);
+    transition: width var(--transition-base);
+  }
+
+  .dl-progress-card.is-done .dl-bar-fill {
+    background: var(--status-success);
+  }
+
+  .dl-progress-card.is-error .dl-bar-fill {
+    background: var(--status-danger);
+  }
+
+  .dl-error-text {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    color: var(--status-danger);
+  }
+
+  /* ==================== Filter Bar ==================== */
+  .filter-bar {
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .platform-tabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--border-subtle);
+    padding-bottom: 8px;
+  }
+
+  .platform-tab {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .platform-tab:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .platform-tab.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .tab-pill {
+    padding: 1px 5px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+    font-size: 10px;
+  }
+
+  .platform-tab.active .tab-pill {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .filter-subrow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .category-chips {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .cat-chip {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .cat-chip:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .cat-chip.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .chip-count {
+    font-size: 10px;
+    opacity: 0.78;
+  }
+
+  .search-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex: 1 1 280px;
+    justify-content: flex-end;
+  }
+
+  .star-filter-btn {
+    height: 28px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .star-filter-btn:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .star-filter-btn.active {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+    font-weight: 600;
+  }
+
+  .search-box {
+    height: 28px;
+    min-width: 210px;
+    max-width: 340px;
+    flex: 1 1 210px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .search-box:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .search-input {
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    outline: none;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .search-input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .count-hint {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  /* ==================== Master-Detail Split Workspace ==================== */
+  .workspace-split {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+
+  .workspace-split.has-inspector {
+    grid-template-columns: minmax(0, 1fr) 420px;
+  }
+
+  .pkg-list-pane {
+    min-width: 0;
+  }
+
+  .empty-card {
+    padding: 18px;
+  }
+
+  .pkg-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+    gap: 10px;
+  }
+
+  .pkg-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition:
+      border-color var(--transition-fast),
+      background var(--transition-fast),
+      box-shadow var(--transition-fast);
+  }
+
+  .pkg-card:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-elevated);
+  }
+
+  .pkg-card.selected {
+    border-color: var(--accent);
+    background: var(--bg-active);
+    box-shadow: var(--shadow-sm);
+  }
+
+  .pkg-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .pkg-badges-left {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .star-toggle-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-faint);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .star-toggle-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .star-toggle-btn.starred {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .pkg-card-select {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    text-align: left;
+    background: transparent;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    width: 100%;
+    min-width: 0;
+  }
+
+  .pkg-title-block {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .pkg-name {
+    font-size: var(--text-base);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .pkg-id {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .pkg-meta-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    font-size: var(--text-2xs);
+    color: var(--text-secondary);
+  }
+
+  .meta-dot {
+    opacity: 0.45;
+  }
+
+  .pkg-tech-chips {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .tech-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    font-size: 10px;
+    color: var(--text-secondary);
+  }
+
+  .tech-chip.accent-chip {
+    color: var(--accent);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .pkg-tag-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .pkg-tag {
+    padding: 1px 6px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .pkg-tag.muted {
+    color: var(--text-faint);
+  }
+
+  /* ==================== Right Inspector Drawer ==================== */
+  .inspector-pane {
+    display: flex;
+    flex-direction: column;
+    position: sticky;
+    top: 12px;
+    max-height: calc(100vh - 148px);
+    overflow: hidden;
+  }
+
+  .inspector-head {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .inspector-title-col {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .inspector-badges {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .inspector-name {
+    font-size: var(--text-md);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .inspector-pkg-sub {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .inspector-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .inspector-scroll {
+    padding: 12px 14px 16px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .insp-section {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .insp-section:last-child {
+    border-bottom: none;
+    padding-bottom: 0;
+  }
+
+  .insp-section-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary);
+  }
+
+  .kv-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .kv-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: var(--text-xs);
+  }
+
+  .kv-key {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .kv-val-wrap {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    justify-content: flex-end;
+  }
+
+  .kv-val {
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    min-width: 0;
+    text-align: right;
+  }
+
+  .kv-val.accent {
+    color: var(--accent);
+  }
+
+  .filepath-box {
+    padding: 8px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .filepath-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .filepath-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .filepath-val {
+    font-size: var(--text-2xs);
+    color: var(--text-secondary);
+  }
+
+  .text-action-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .text-action-btn:hover {
+    color: var(--accent-hover);
+  }
+
+  .chip-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .chip-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .chip-group-label {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .chip-wrap {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .extra-meta-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .extra-meta-pill {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    font-size: var(--text-2xs);
+  }
+
+  .extra-k {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .extra-v {
+    color: var(--text-primary);
+    min-width: 0;
+  }
+
+  /* Pipeline Actions */
+  .pipeline-action-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .two-btn-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+
+  .android-install-box {
+    margin-top: 4px;
+    padding: 9px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .install-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .install-output-box {
+    padding: 7px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .install-output-box.ok {
+    border-color: var(--status-success-border);
+  }
+
+  .install-output-box.err {
+    border-color: var(--status-danger-border);
+  }
+
+  .install-output-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+  }
+
+  .install-output-box.ok .install-output-head {
+    color: var(--status-success);
+  }
+
+  .install-output-box.err .install-output-head {
+    color: var(--status-danger);
+  }
+
+  .install-output-pre {
+    font-size: var(--text-2xs);
+    color: var(--text-secondary);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 110px;
+    overflow-y: auto;
+  }
+
+  /* Editor */
+  .editor-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .field-group {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .field-label {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .cap-textarea {
+    width: 100%;
+    padding: 7px 9px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    line-height: var(--leading-normal);
+    resize: vertical;
+    outline: none;
+  }
+
+  .cap-textarea:focus {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .editor-btn-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 2px;
+  }
+
+  .delete-confirm-box {
+    padding: 10px;
+    border-radius: var(--radius-md);
+    background: var(--status-danger-bg);
+    border: 1px solid var(--status-danger-border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .delete-confirm-msg {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    font-size: var(--text-xs);
+    color: var(--status-danger);
+    font-weight: 500;
+  }
+
+  .delete-managed-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .delete-managed-check input {
+    accent-color: var(--status-danger);
+  }
+
+  .delete-confirm-btns {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  /* Shared utility */
+  .flex-grow {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
+  .mini-icon-btn {
+    width: 22px;
+    height: 22px;
+    border-radius: var(--radius-xs);
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .mini-icon-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  @media (max-width: 1120px) {
+    .workspace-split.has-inspector {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .inspector-pane {
+      position: static;
+      max-height: none;
+    }
+
+    .dl-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 720px) {
+    .metrics-strip {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .dl-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .hero-controls {
+      align-items: flex-start;
+    }
+  }
+</style>

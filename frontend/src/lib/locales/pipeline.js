@@ -21,6 +21,7 @@ registerMessages('pipeline', {
     },
     tabs: {
       overview: 'Overview',
+      packages: 'Packages',
       parity: 'Parity',
       notebook: 'Notebook',
       harness: 'AI Harness & Writeup',
@@ -224,6 +225,7 @@ registerMessages('pipeline', {
     commands: {
       category: 'Pipeline',
       tabOverview: 'Pipeline: Visual Command Center',
+      tabPackages: 'Pipeline: App Package Vault',
       tabParity: 'Pipeline: Signature Parity & Promote',
       tabNotebook: 'Pipeline: Case Guide & Notes',
       tabHarness: 'Pipeline: Multi-Model Harness & Writeup',
@@ -279,6 +281,7 @@ registerMessages('pipeline', {
     },
     tabs: {
       overview: '总览',
+      packages: '应用包库',
       parity: '签名校验',
       notebook: '案例笔记',
       harness: 'AI 协同与报告',
@@ -482,6 +485,7 @@ registerMessages('pipeline', {
     commands: {
       category: '流水线',
       tabOverview: '流水线：可视化总控台',
+      tabPackages: '流水线：多平台应用包库',
       tabParity: '流水线：签名校验与一键服务化',
       tabNotebook: '流水线：案例向导与笔记',
       tabHarness: '流水线：多模型逆向与报告工作室',

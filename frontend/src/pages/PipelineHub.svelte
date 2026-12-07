@@ -1,6 +1,7 @@
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/pipeline.js'
+  import '../lib/locales/pkgVault.js'
   import '../lib/locales/copilot.js'
   import '../lib/locales/breakthrough.js'
   import { t, translate, locale } from '../lib/i18n.js'
@@ -28,6 +29,7 @@
   import { reHarnessRunning } from '../lib/reHarnessState.js'
   import { navigate } from '../lib/navigation.js'
   import { workspacesList, activeWorkspace, refreshWorkspaces } from '../lib/workspaceState.js'
+  import { pkgVaultItems, refreshPackages } from '../lib/pkgVaultState.js'
   import { privacyConfig, maskLocalPath, maskTooltipPath, maskPathsInText } from '../lib/privacyState.js'
   import {
     BREAKTHROUGH_SCENARIOS,
@@ -48,6 +50,7 @@
   import Button from '../components/Button.svelte'
   import REHarnessPanel from '../components/REHarnessPanel.svelte'
   import WorkspaceHubPanel from '../components/WorkspaceHubPanel.svelte'
+  import PackageVaultPanel from '../components/PackageVaultPanel.svelte'
   import PlatformPipelineCard from '../components/PlatformPipelineCard.svelte'
   import MarketplacePanel from '../components/MarketplacePanel.svelte'
   import Notebook from './Notebook.svelte'
@@ -334,6 +337,17 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           run: () => pipelineHubTab.set('overview'),
         },
         {
+          id: 'pipeline.tab-packages',
+          label: _t('pipeline.commands.tabPackages'),
+          category: _t('pipeline.commands.category'),
+          icon: 'box',
+          keywords: 'apk ipa package vault download pull manage 应用包 包管理 下载 分类',
+          run: () => {
+            navigate('pipeline')
+            pipelineHubTab.set('packages')
+          },
+        },
+        {
           id: 'pipeline.tab-parity',
           label: _t('pipeline.commands.tabParity'),
           category: _t('pipeline.commands.category'),
@@ -611,6 +625,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
       await Promise.all([
         refreshPipelineSnapshot(cid),
         refreshWorkspaces().catch(() => {}),
+        refreshPackages().catch(() => {}),
         loadHealth(),
         loadFlowsAndSigners(),
       ])
@@ -1069,6 +1084,27 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     }
   }
 
+  function handlePackageBindAndIntake(pkg, boundCase = null) {
+    const apkPath = String(pkg?.file_path || boundCase?.target_apk || $activeRECase?.target_apk || '').trim()
+    const targetSo = String(pkg?.primary_so || boundCase?.target_so || $activeRECase?.target_so || '').trim()
+    if (apkPath) intakeApkPath = apkPath
+    if (targetSo) intakeTargetSo = targetSo
+    pipelineHubTab.set('overview')
+  }
+
+  function handlePackageLaunchSwarm(pkg, boundCase = null) {
+    const caseId = String(pkg?.case_id || boundCase?.id || $activeRECase?.id || '').trim()
+    const name = String(pkg?.name || pkg?.file_name || 'target').trim()
+    const pkgId = String(pkg?.package_name || pkg?.file_name || name).trim()
+    const soName = String(pkg?.primary_so || 'native binaries').trim()
+    const goal = translate('pkgVault.pipelineActions.swarmGoalTemplate', {
+      name,
+      pkg: pkgId,
+      so: soName,
+    })
+    openAISwarmDrawer({ caseId, goal, focusGoalInput: true })
+  }
+
   function handleWindowKeydown(e) {
     if (e.key === 'Escape' && showNewCaseModal) {
       closeNewCaseModal()
@@ -1255,6 +1291,21 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         <span>{$t('workspace.pipelineTab.label')}</span>
         {#if $workspacesList?.length > 0}
           <span class="tab-badge mono tabular-nums">{$workspacesList.length}</span>
+        {/if}
+      </button>
+
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'packages'}
+        class="hub-tab"
+        class:active={activeTab === 'packages'}
+        on:click={() => pipelineHubTab.set('packages')}
+      >
+        <Icon name="box" size={13} />
+        <span>{$t('pipeline.tabs.packages')}</span>
+        {#if $pkgVaultItems?.length > 0}
+          <span class="tab-badge mono tabular-nums">{$pkgVaultItems.length}</span>
         {/if}
       </button>
 
@@ -2379,6 +2430,15 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         onOpenSwarm={(ws) => openAISwarmDrawer({ caseId: ws?.id || $activeRECase?.id || '' })}
         onOpenTerminal={() => navigate('terminal')}
         onSelectOverview={() => pipelineHubTab.set('overview')}
+      />
+    </div>
+
+  <!-- ==================== Tab 6: Multi-Platform Package Vault ==================== -->
+  {:else if activeTab === 'packages'}
+    <div class="hub-scroll">
+      <PackageVaultPanel
+        onBindAndIntake={handlePackageBindAndIntake}
+        onLaunchSwarm={handlePackageLaunchSwarm}
       />
     </div>
 

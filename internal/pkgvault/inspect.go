@@ -555,15 +555,17 @@ func inspectAndroidBundle(bundlePath string, res *inspectionResult) {
 	splitNames := make([]string, 0, len(apkEntries))
 
 	for idx, entry := range apkEntries {
-		if totalExtracted >= maxSplitTotalBytes {
+		remaining := maxSplitTotalBytes - totalExtracted
+		if remaining <= 0 {
 			break
 		}
-		if entry.UncompressedSize64 > maxSplitAPKBytes {
+		entryLimit := min(maxSplitAPKBytes, remaining)
+		if entry.UncompressedSize64 > uint64(entryLimit) {
 			continue
 		}
 		splitNames = append(splitNames, filepath.Base(entry.Name))
 		tmpAPK := filepath.Join(tmpDir, fmt.Sprintf("split_%02d.apk", idx))
-		written, werr := extractZipEntryToFile(entry, tmpAPK, maxSplitAPKBytes)
+		written, werr := extractZipEntryToFile(entry, tmpAPK, entryLimit)
 		if werr != nil {
 			_ = os.Remove(tmpAPK)
 			continue

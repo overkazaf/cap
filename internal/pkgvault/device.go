@@ -154,16 +154,31 @@ func (m *Manager) PullFromDevice(ctx context.Context, req PullDeviceRequest) (*P
 	} else {
 		pulledFiles := make([]string, 0, len(remotePaths))
 		usedNames := make(map[string]int, len(remotePaths))
+		assignedNames := make(map[string]struct{}, len(remotePaths))
 		for idx, rp := range remotePaths {
-			base := sanitizeFilename(filepath.Base(rp))
-			if !strings.HasSuffix(strings.ToLower(base), ".apk") {
-				base = fmt.Sprintf("split_%02d.apk", idx)
+			origBase := sanitizeFilename(filepath.Base(rp))
+			if !strings.HasSuffix(strings.ToLower(origBase), ".apk") {
+				origBase = fmt.Sprintf("split_%02d.apk", idx)
 			}
-			if count := usedNames[base]; count > 0 {
-				stem := strings.TrimSuffix(base, filepath.Ext(base))
-				base = fmt.Sprintf("%s_%d.apk", stem, count)
+			count := usedNames[origBase]
+			usedNames[origBase] = count + 1
+			base := origBase
+			if count > 0 || func() bool { _, ok := assignedNames[base]; return ok }() {
+				stem := strings.TrimSuffix(origBase, filepath.Ext(origBase))
+				suffix := count
+				if suffix == 0 {
+					suffix = 1
+				}
+				for {
+					candidate := fmt.Sprintf("%s_%d.apk", stem, suffix)
+					if _, exists := assignedNames[candidate]; !exists {
+						base = candidate
+						break
+					}
+					suffix++
+				}
 			}
-			usedNames[base]++
+			assignedNames[base] = struct{}{}
 
 			localSplit := filepath.Join(tmpDir, base)
 			pullArgs := buildADBArgs(cleanSerial, "pull", rp, localSplit)
@@ -384,9 +399,11 @@ func extractSplitAPKsForInstall(bundlePath, dstDir string) ([]string, error) {
 	extracted := make([]string, 0, len(apkEntries))
 	var totalBytes int64
 	for idx, entry := range apkEntries {
-		if totalBytes >= maxSplitTotalBytes {
+		remaining := maxSplitTotalBytes - totalBytes
+		if remaining <= 0 {
 			return nil, errors.New("pkgvault: split bundle extraction exceeded 512 MiB limit")
 		}
+		entryLimit := min(maxSplitAPKBytes, remaining)
 		safeBase := sanitizeFilename(filepath.Base(entry.Name))
 		if !strings.HasSuffix(strings.ToLower(safeBase), ".apk") {
 			safeBase = fmt.Sprintf("split_%02d.apk", idx)
@@ -395,7 +412,7 @@ func extractSplitAPKsForInstall(bundlePath, dstDir string) ([]string, error) {
 		if !isStrictlyInsideDir(dstDir, dstPath) {
 			return nil, errors.New("pkgvault: extracted split path escapes temp dir")
 		}
-		n, err := extractZipEntryToFile(entry, dstPath, maxSplitAPKBytes)
+		n, err := extractZipEntryToFile(entry, dstPath, entryLimit)
 		if err != nil {
 			return nil, fmt.Errorf("pkgvault: extract split %q: %w", entry.Name, err)
 		}

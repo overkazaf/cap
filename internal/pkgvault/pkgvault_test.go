@@ -633,9 +633,15 @@ func TestPkgVaultDownloadFromURLProgressAndSHA256Verify(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// Reject non-http(s) scheme.
-	if _, err := mgr.DownloadFromURL(context.Background(), DownloadRequest{URL: "file:///etc/passwd"}, nil); err == nil {
+	// Reject non-http(s) scheme and verify DownloadStatusError is emitted.
+	var earlyErrEvents []DownloadProgress
+	if _, err := mgr.DownloadFromURL(context.Background(), DownloadRequest{URL: "file:///etc/passwd"}, func(p DownloadProgress) {
+		earlyErrEvents = append(earlyErrEvents, p)
+	}); err == nil {
 		t.Fatal("expected file:// URL to be rejected")
+	}
+	if len(earlyErrEvents) == 0 || earlyErrEvents[len(earlyErrEvents)-1].Status != DownloadStatusError {
+		t.Fatalf("expected DownloadStatusError progress event on invalid URL, got %+v", earlyErrEvents)
 	}
 
 	// Reject SHA-256 mismatch.
@@ -681,6 +687,41 @@ func TestPkgVaultDownloadFromURLProgressAndSHA256Verify(t *testing.T) {
 	}
 	if events[0].Status != DownloadStatusStarting || events[len(events)-1].Status != DownloadStatusDone {
 		t.Errorf("unexpected progress lifecycle: first=%q last=%q", events[0].Status, events[len(events)-1].Status)
+	}
+
+	// Concurrent downloads of identical bytes must deduplicate cleanly without leaking extra entries or files.
+	raceMgr, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("race NewManager: %v", err)
+	}
+	var wg sync.WaitGroup
+	var raceErrMu sync.Mutex
+	var raceErrs []error
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, derr := raceMgr.DownloadFromURL(context.Background(), DownloadRequest{
+				URL:      srv.URL + "/latest",
+				Category: CategoryDemo,
+			}, nil); derr != nil {
+				raceErrMu.Lock()
+				raceErrs = append(raceErrs, derr)
+				raceErrMu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if len(raceErrs) > 0 {
+		t.Fatalf("concurrent duplicate downloads failed: %v", raceErrs)
+	}
+	raceList, err := raceMgr.List(ListFilter{})
+	if err != nil || raceList.Total != 1 {
+		t.Fatalf("expected exactly 1 deduplicated item after concurrent downloads, got total=%d err=%v", raceList.Total, err)
+	}
+	managedFiles, err := os.ReadDir(filepath.Join(raceMgr.VaultDir(), PlatformAndroid))
+	if err != nil || len(managedFiles) != 1 {
+		t.Fatalf("expected exactly 1 managed file on disk after concurrent downloads, got %d (err=%v)", len(managedFiles), err)
 	}
 }
 
@@ -1057,6 +1098,61 @@ func TestPkgVaultDeviceOperationsMockADB(t *testing.T) {
 	}
 	if !sawInstallMultiple {
 		t.Fatalf("expected install-multiple invocation for .apks bundle, calls=%v", recordedCalls)
+	}
+
+	// 6. Verify 3+ identical split basenames do not collide or overwrite each other.
+	dupSplitMgr, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewManager(dup splits): %v", err)
+	}
+	dupSplitMgr.SetADBRunner(func(ctx context.Context, args ...string) (string, error) {
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "pm path com.demo.dupsplits"):
+			return strings.Join([]string{
+				"package:/data/app/a/split.apk",
+				"package:/data/app/b/split.apk",
+				"package:/data/app/c/split.apk",
+			}, "\n"), nil
+		case len(args) >= 3 && args[len(args)-3] == "pull":
+			remote := args[len(args)-2]
+			local := args[len(args)-1]
+			src := splitARM64
+			if strings.Contains(remote, "/a/") {
+				src = splitBase
+			}
+			data, rerr := os.ReadFile(src)
+			if rerr != nil {
+				return "", rerr
+			}
+			return "pulled", os.WriteFile(local, data, 0o600)
+		default:
+			return "", fmt.Errorf("unexpected adb call: %v", args)
+		}
+	})
+	dupSplitItem, err := dupSplitMgr.PullFromDevice(context.Background(), PullDeviceRequest{
+		Serial:      "PIXEL4",
+		PackageName: "com.demo.dupsplits",
+	})
+	if err != nil {
+		t.Fatalf("PullFromDevice(3 duplicate basenames): %v", err)
+	}
+	zr, err := zip.OpenReader(dupSplitItem.FilePath)
+	if err != nil {
+		t.Fatalf("open pulled .apks: %v", err)
+	}
+	defer zr.Close()
+	if len(zr.File) != 3 {
+		t.Fatalf("expected 3 distinct entries in .apks bundle, got %d", len(zr.File))
+	}
+	gotNames := map[string]bool{}
+	for _, zf := range zr.File {
+		gotNames[zf.Name] = true
+	}
+	for _, want := range []string{"split.apk", "split_1.apk", "split_2.apk"} {
+		if !gotNames[want] {
+			t.Errorf("missing expected deduplicated split entry %q in %v", want, gotNames)
+		}
 	}
 }
 

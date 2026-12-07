@@ -35,37 +35,44 @@ func (m *Manager) DownloadFromURL(ctx context.Context, req DownloadRequest, onPr
 		ctx = context.Background()
 	}
 
+	emit := func(p DownloadProgress) {
+		if onProgress != nil {
+			onProgress(p)
+		}
+	}
+
 	rawURL := strings.TrimSpace(req.URL)
 	if rawURL == "" {
-		return nil, errors.New("pkgvault: download url is required")
+		err := errors.New("pkgvault: download url is required")
+		emit(DownloadProgress{Status: DownloadStatusError, Error: err.Error()})
+		return nil, err
 	}
 	parsedURL, err := validateHTTPURL(rawURL)
 	if err != nil {
+		emit(DownloadProgress{URL: rawURL, Status: DownloadStatusError, Error: err.Error()})
 		return nil, err
 	}
 
 	explicitPlatform, err := normalizePlatform(req.Platform)
 	if err != nil {
+		emit(DownloadProgress{URL: parsedURL.String(), Status: DownloadStatusError, Error: err.Error()})
 		return nil, err
 	}
 	explicitCategory, err := normalizeCategory(req.Category, false)
 	if err != nil {
+		emit(DownloadProgress{URL: parsedURL.String(), Status: DownloadStatusError, Error: err.Error()})
 		return nil, err
 	}
 	expectedHash, err := validateExpectedSHA256(req.ExpectedSHA256)
 	if err != nil {
+		emit(DownloadProgress{URL: parsedURL.String(), Status: DownloadStatusError, Error: err.Error()})
 		return nil, err
 	}
 
 	dlID, err := generatePackageID()
 	if err != nil {
+		emit(DownloadProgress{URL: parsedURL.String(), Status: DownloadStatusError, Error: err.Error()})
 		return nil, err
-	}
-
-	emit := func(p DownloadProgress) {
-		if onProgress != nil {
-			onProgress(p)
-		}
 	}
 
 	initialName := filenameFromURLPath(parsedURL.Path)
@@ -195,13 +202,16 @@ func (m *Manager) DownloadFromURL(ctx context.Context, req DownloadRequest, onPr
 
 	if err := tmpFile.Chmod(0o600); err != nil {
 		_ = tmpFile.Close()
+		emit(DownloadProgress{ID: dlID, URL: parsedURL.String(), Filename: fileName, DownloadedBytes: downloaded, TotalBytes: totalBytes, Percent: calcPercent(downloaded, totalBytes), Status: DownloadStatusError, Error: err.Error()})
 		return nil, fmt.Errorf("pkgvault: chmod download temp file: %w", err)
 	}
 	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
+		emit(DownloadProgress{ID: dlID, URL: parsedURL.String(), Filename: fileName, DownloadedBytes: downloaded, TotalBytes: totalBytes, Percent: calcPercent(downloaded, totalBytes), Status: DownloadStatusError, Error: err.Error()})
 		return nil, fmt.Errorf("pkgvault: sync download temp file: %w", err)
 	}
 	if err := tmpFile.Close(); err != nil {
+		emit(DownloadProgress{ID: dlID, URL: parsedURL.String(), Filename: fileName, DownloadedBytes: downloaded, TotalBytes: totalBytes, Percent: calcPercent(downloaded, totalBytes), Status: DownloadStatusError, Error: err.Error()})
 		return nil, fmt.Errorf("pkgvault: close download temp file: %w", err)
 	}
 
@@ -260,9 +270,11 @@ func (m *Manager) DownloadFromURL(ctx context.Context, req DownloadRequest, onPr
 
 	dstPath, err := m.managedTargetPath(insp.Platform, dlID, fileName)
 	if err != nil {
+		emit(DownloadProgress{ID: dlID, URL: parsedURL.String(), Filename: fileName, DownloadedBytes: downloaded, TotalBytes: downloaded, Percent: 100, Status: DownloadStatusError, Error: err.Error()})
 		return nil, err
 	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
+		emit(DownloadProgress{ID: dlID, URL: parsedURL.String(), Filename: fileName, DownloadedBytes: downloaded, TotalBytes: downloaded, Percent: 100, Status: DownloadStatusError, Error: err.Error()})
 		return nil, fmt.Errorf("pkgvault: store downloaded package: %w", err)
 	}
 	cleanupTemp = false
@@ -311,6 +323,39 @@ func (m *Manager) DownloadFromURL(ctx context.Context, req DownloadRequest, onPr
 	normalizePackageItem(item)
 
 	m.mu.Lock()
+	// Re-check SHA-256 dedup under lock so concurrent downloads/imports of identical
+	// bytes never persist duplicate entries.
+	for _, existing := range m.items {
+		if existing.SHA256 == hashHex && fileExistsRegular(existing.FilePath) {
+			existID := existing.ID
+			m.mu.Unlock()
+			defer os.Remove(dstPath)
+			merged, merr := m.mergeDuplicateImport(existID, dstPath, ImportRequest{
+				Name:          req.Name,
+				Platform:      explicitPlatform,
+				Category:      explicitCategory,
+				Tags:          req.Tags,
+				Notes:         req.Notes,
+				CopyIntoVault: true,
+				Source:        SourceDownload,
+				SourceRef:     parsedURL.String(),
+			}, explicitPlatform, explicitCategory)
+			if merr != nil {
+				emit(DownloadProgress{ID: dlID, URL: parsedURL.String(), Filename: fileName, DownloadedBytes: downloaded, TotalBytes: downloaded, Percent: 100, Status: DownloadStatusError, Error: merr.Error()})
+				return nil, merr
+			}
+			emit(DownloadProgress{
+				ID:              merged.ID,
+				URL:             parsedURL.String(),
+				Filename:        merged.FileName,
+				DownloadedBytes: downloaded,
+				TotalBytes:      downloaded,
+				Percent:         100,
+				Status:          DownloadStatusDone,
+			})
+			return merged, nil
+		}
+	}
 	m.items[item.ID] = item
 	if err := m.persistLocked(); err != nil {
 		delete(m.items, item.ID)

@@ -3,6 +3,7 @@ package wailsgui
 import (
 	"errors"
 	"fmt"
+	goruntime "runtime"
 	"strings"
 
 	"github.com/overkazaf/cap/internal/ai"
@@ -228,6 +229,25 @@ func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
 	return mgr.RunSwarm(a.appBaseContext(), req, provider, a.emitSwarmEvent)
 }
 
+// apkFileDialogFilters builds native OpenFileDialog filters for Android APK
+// selection. On macOS, omit "*.*" because Wails v2 strips "*." and passes "*"
+// to [UTType typeWithFilenameExtension:@"*"], producing a bogus dynamic UTI.
+func apkFileDialogFilters(goos string) []runtime.FileFilter {
+	filters := []runtime.FileFilter{
+		{
+			DisplayName: "Android Packages (*.apk, *.xapk, *.apks)",
+			Pattern:     "*.apk;*.xapk;*.apks",
+		},
+	}
+	if goos != "darwin" {
+		filters = append(filters, runtime.FileFilter{
+			DisplayName: "All Files (*.*)",
+			Pattern:     "*.*",
+		})
+	}
+	return filters
+}
+
 // PickAPKFile opens a native OS file picker dialog filtered to Android APK packages
 // so operators can swap a 32-bit/64-bit APK mid-session without leaving the swarm UI.
 func (a *App) PickAPKFile() (string, error) {
@@ -238,17 +258,8 @@ func (a *App) PickAPKFile() (string, error) {
 		return "", errors.New("desktop file picker unavailable")
 	}
 	path, err := runtime.OpenFileDialog(ctx, runtime.OpenDialogOptions{
-		Title: "Select Android APK",
-		Filters: []runtime.FileFilter{
-			{
-				DisplayName: "Android Packages (*.apk, *.xapk, *.apks)",
-				Pattern:     "*.apk;*.xapk;*.apks",
-			},
-			{
-				DisplayName: "All Files (*.*)",
-				Pattern:     "*.*",
-			},
-		},
+		Title:   "Select Android APK",
+		Filters: apkFileDialogFilters(goruntime.GOOS),
 	})
 	if err != nil {
 		return "", err

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"time"
 
@@ -21,37 +22,50 @@ const (
 	pkgDeviceTransferTimout = 3 * time.Minute
 )
 
+// packageFileDialogFilters builds native OpenFileDialog filters for the
+// multi-platform Package Vault. On macOS, Wails v2 flattens all filters into a
+// single NSOpenPanel.allowedContentTypes list without a filter dropdown and
+// turns "*.*" into a bogus literal ".*" UTType ("dyn.ah62d4rv4ge8wy"), while
+// disabling allowsOtherFileTypes so extensionless ELF/Mach-O binaries cannot be
+// picked. Returning nil on darwin lets NSOpenPanel enable allowsOtherFileTypes.
+func packageFileDialogFilters(goos string) []wailsruntime.FileFilter {
+	if goos == "darwin" {
+		return nil
+	}
+	return []wailsruntime.FileFilter{
+		{
+			DisplayName: "Supported Packages (*.apk, *.xapk, *.apks, *.ipa, *.wxapkg, *.har, *.js, *.mjs, *.wasm, *.zip, *.so, *.dylib, *.dll, *.exe)",
+			Pattern:     "*.apk;*.xapk;*.apks;*.ipa;*.wxapkg;*.har;*.js;*.mjs;*.wasm;*.zip;*.so;*.dylib;*.dll;*.exe",
+		},
+		{
+			DisplayName: "Android Packages (*.apk, *.xapk, *.apks)",
+			Pattern:     "*.apk;*.xapk;*.apks",
+		},
+		{
+			DisplayName: "iOS Packages (*.ipa)",
+			Pattern:     "*.ipa",
+		},
+		{
+			DisplayName: "MiniApp & Web (*.wxapkg, *.har, *.js, *.mjs, *.wasm, *.zip)",
+			Pattern:     "*.wxapkg;*.har;*.js;*.mjs;*.wasm;*.zip",
+		},
+		{
+			DisplayName: "Native / Desktop Binaries (*.so, *.dylib, *.dll, *.exe)",
+			Pattern:     "*.so;*.dylib;*.dll;*.exe",
+		},
+		{
+			DisplayName: "All Files (*.*)",
+			Pattern:     "*.*",
+		},
+	}
+}
+
 // Overridable dialog functions for unit tests.
 var (
 	pickPackageFileDialogFn = func(ctx context.Context) (string, error) {
 		return wailsruntime.OpenFileDialog(ctx, wailsruntime.OpenDialogOptions{
-			Title: "Import Target Package",
-			Filters: []wailsruntime.FileFilter{
-				{
-					DisplayName: "Supported Packages (*.apk, *.xapk, *.apks, *.ipa, *.wxapkg, *.har, *.js, *.mjs, *.wasm, *.zip, *.so, *.dylib, *.dll, *.exe)",
-					Pattern:     "*.apk;*.xapk;*.apks;*.ipa;*.wxapkg;*.har;*.js;*.mjs;*.wasm;*.zip;*.so;*.dylib;*.dll;*.exe",
-				},
-				{
-					DisplayName: "Android Packages (*.apk, *.xapk, *.apks)",
-					Pattern:     "*.apk;*.xapk;*.apks",
-				},
-				{
-					DisplayName: "iOS Packages (*.ipa)",
-					Pattern:     "*.ipa",
-				},
-				{
-					DisplayName: "MiniApp & Web (*.wxapkg, *.har, *.js, *.mjs, *.wasm, *.zip)",
-					Pattern:     "*.wxapkg;*.har;*.js;*.mjs;*.wasm;*.zip",
-				},
-				{
-					DisplayName: "Native / Desktop Binaries (*.so, *.dylib, *.dll, *.exe)",
-					Pattern:     "*.so;*.dylib;*.dll;*.exe",
-				},
-				{
-					DisplayName: "All Files (*.*)",
-					Pattern:     "*.*",
-				},
-			},
+			Title:   "Import Target Package",
+			Filters: packageFileDialogFilters(goruntime.GOOS),
 		})
 	}
 

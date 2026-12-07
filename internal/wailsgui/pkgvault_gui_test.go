@@ -348,3 +348,24 @@ func TestBindPackageToCaseAndroidAndNonAndroid(t *testing.T) {
 		t.Fatalf("expected exactly 1 pinned pkgvault artifact on non-Android case, got %d (%+v)", pinnedCount, reloadedCase.Artifacts)
 	}
 }
+
+func TestPackageFileDialogFiltersByPlatform(t *testing.T) {
+	if filters := packageFileDialogFilters("darwin"); len(filters) != 0 {
+		t.Fatalf("expected nil/empty filters on darwin so NSOpenPanel enables allowsOtherFileTypes and avoids bogus '*.*' UTType, got %+v", filters)
+	}
+	for _, goos := range []string{"windows", "linux"} {
+		filters := packageFileDialogFilters(goos)
+		if len(filters) < 5 {
+			t.Fatalf("expected categorized filters on %s, got %+v", goos, filters)
+		}
+		hasAll := false
+		for _, f := range filters {
+			if f.Pattern == "*.*" {
+				hasAll = true
+			}
+		}
+		if !hasAll {
+			t.Fatalf("expected All Files (*.*) filter on %s, got %+v", goos, filters)
+		}
+	}
+}

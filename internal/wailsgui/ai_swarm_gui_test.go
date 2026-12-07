@@ -2011,3 +2011,23 @@ func TestAISwarmPlanTasksAndCancelRoleRPCs(t *testing.T) {
 		t.Fatalf("expected dynamic-debugger completed with updated AssignedTask, got %+v", lanes2[ai.SwarmRoleDynamic])
 	}
 }
+
+func TestAPKFileDialogFiltersByPlatform(t *testing.T) {
+	darwinFilters := apkFileDialogFilters("darwin")
+	if len(darwinFilters) != 1 {
+		t.Fatalf("expected 1 APK filter on darwin without bogus '*.*' entry, got %+v", darwinFilters)
+	}
+	if strings.Contains(darwinFilters[0].Pattern, "*.*") {
+		t.Fatalf("darwin APK filter must not include '*.*' wildcard, got %q", darwinFilters[0].Pattern)
+	}
+	if darwinFilters[0].Pattern != "*.apk;*.xapk;*.apks" {
+		t.Fatalf("unexpected darwin APK filter pattern: %q", darwinFilters[0].Pattern)
+	}
+
+	for _, goos := range []string{"windows", "linux"} {
+		filters := apkFileDialogFilters(goos)
+		if len(filters) != 2 || filters[1].Pattern != "*.*" {
+			t.Fatalf("expected APK + All Files filters on %s, got %+v", goos, filters)
+		}
+	}
+}

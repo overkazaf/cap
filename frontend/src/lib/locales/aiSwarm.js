@@ -306,6 +306,12 @@ registerMessages('aiSwarm', {
       phaseStartNowTitle: 'Upstream prerequisites met — start {role} now',
       phaseResumeBtn: 'Resume',
       phaseResumeTitle: 'Stage-paused — resume {role}',
+      dossierBtn: 'Dossier & Handoff',
+      dossierBtnTitle:
+        'Inspect stage process, structured evidence, artifacts, credibility, and dispatch curated context downstream',
+      curatedContextBadge: 'Curated Context',
+      curatedContextTitle:
+        'Injected curated context from {source} ({ev} evidence, {art} artifacts)',
     },
     synthesis: {
       title: '4-Phase Lead Synthesis & Deployment Ready',
@@ -415,6 +421,9 @@ registerMessages('aiSwarm', {
       broadcastDispatched: 'Dispatched follow-up command ({scope}).',
       digestUnavailable: 'Briefing distiller RPC is unavailable.',
       digestNextApplied: 'Applied next action into Master Command bar.',
+      curatedContextDispatched:
+        'Re-running {roles} with {ev} evidence & {art} artifacts from {source}.',
+      curatedContextNoTargets: 'Select at least one target downstream module first.',
     },
     drawer: {
       modeAria: 'AI Agent Drawer Mode',
@@ -995,6 +1004,10 @@ registerMessages('aiSwarm', {
       phaseStartNowTitle: '前置条件已满足，立即启动「{role}」',
       phaseResumeBtn: '恢复续跑',
       phaseResumeTitle: '阶段性暂停，恢复继续执行「{role}」',
+      dossierBtn: '过程 / 证据交接',
+      dossierBtnTitle: '查看本阶段执行过程、结构化证据与产物、可信度评估，并选择上下文重跑下游模块',
+      curatedContextBadge: '精选上下文',
+      curatedContextTitle: '已注入来自「{source}」的精选上下文（{ev} 条证据，{art} 个产物）',
     },
     synthesis: {
       title: '四阶段总控综合报告与部署交付',
@@ -1104,6 +1117,9 @@ registerMessages('aiSwarm', {
       broadcastDispatched: '已派发补充调度指令（{scope}）。',
       digestUnavailable: '精简汇报提炼 RPC 暂不可用。',
       digestNextApplied: '已将优先动作填入总控台指令框。',
+      curatedContextDispatched:
+        '已携带来自「{source}」的 {ev} 条证据与 {art} 个产物，触发重跑：{roles}。',
+      curatedContextNoTargets: '请至少选择一个目标下游模块。',
     },
     drawer: {
       modeAria: 'AI 智能体抽屉模式',

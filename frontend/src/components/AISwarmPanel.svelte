@@ -21,6 +21,8 @@
   import { pendingPlatformCopilotPrompt, activeTargetPlatform } from '../lib/platformWorkflow.js'
   import { breakthroughDossier } from '../lib/breakthroughState.js'
   import { navigate, pipelineHubTab } from '../lib/navigation.js'
+  import { openFridaStudio } from '../lib/fridaState.js'
+  import { openRELab } from '../lib/reLabState.js'
   import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import {
     agentSkills,
@@ -84,6 +86,7 @@
   import AISwarmMasterConsole from './AISwarmMasterConsole.svelte'
   import AISwarmDigestCard from './AISwarmDigestCard.svelte'
   import CaseBlackboard3D from './CaseBlackboard3D.svelte'
+  import StageEvidenceHandoffDrawer from './StageEvidenceHandoffDrawer.svelte'
 
   export let compact = false
   export let fullscreen = false
@@ -175,6 +178,7 @@
   let laneStepsExpanded = {}
   let expandedThinking = {}
   let expandedOutputs = {}
+  let dossierRole = ''
 
   // Action busy flags & live steering state
   let launching = false
@@ -414,6 +418,7 @@
   $: if (lastLoadedCaseId !== currentCaseId) {
     lastLoadedCaseId = currentCaseId
     closeSwarmExpandedPane()
+    dossierRole = ''
     confirmClear = false
     savedNoteSessionId = ''
     workingMemoryOpen = false
@@ -2255,6 +2260,148 @@
     }
   }
 
+  function openStageDossier(roleId) {
+    const cleanRole = String(roleId || '').trim()
+    if (!cleanRole || !SWARM_ROLE_IDS.includes(cleanRole)) return
+    dossierRole = cleanRole
+  }
+
+  function closeStageDossier() {
+    dossierRole = ''
+  }
+
+  async function launchCuratedContextPayload(payload, shouldCancelFirst = false) {
+    if (shouldCancelFirst) {
+      try {
+        await cancelAISwarm(currentCaseId)
+      } catch (_) {}
+      await new Promise((resolve) => setTimeout(resolve, 450))
+      if (destroyed) return
+    }
+    await launchFalsificationPayload(payload)
+  }
+
+  function handleDispatchCuratedContext({ targetRoles = [], curatedContext = null } = {}) {
+    const validTargets = Array.isArray(targetRoles)
+      ? targetRoles.map((r) => String(r || '').trim()).filter((r) => SWARM_ROLE_IDS.includes(r))
+      : []
+    if (validTargets.length === 0) {
+      toast.error(translate('aiSwarm.toast.curatedContextNoTargets'))
+      return false
+    }
+    if (enabledProfiles.length === 0) {
+      toast.error(translate('aiSwarm.validation.noEnabledProfile'))
+      return false
+    }
+    if (!api()?.StartAISwarm) {
+      toast.error(translate('aiSwarm.toast.backendUnavailable'))
+      return false
+    }
+
+    const effectiveGoal = String(goal || session?.goal || '').trim()
+    const effectiveRoles = Array.from(
+      new Set([
+        ...(selectedRoles.length > 0
+          ? selectedRoles
+          : lanes.length > 0
+            ? lanes.map((l) => l.role)
+            : SWARM_ROLE_IDS),
+        ...validTargets,
+      ]),
+    )
+    const noteText = String(curatedContext?.operator_note || '').trim()
+    const shouldCancelFirst = Boolean($aiSwarmRunning)
+
+    const payload = {
+      case_id: currentCaseId,
+      case_name: currentCaseName,
+      goal: effectiveGoal,
+      follow_up: noteText,
+      target_roles: validTargets,
+      curated_context: curatedContext,
+      execution_mode: executionMode,
+      max_concurrency: maxConcurrency,
+      max_steps_per_agent: maxStepsPerAgent,
+      infinite_mode: infiniteMode,
+      max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
+      roles: effectiveRoles,
+      role_models: buildRoleModelsPayload(),
+      role_tasks: buildRoleTasksPayload(),
+      synthesis_profile_id: synthesisProfileId,
+      reporter_enabled: reporterEnabled,
+      reporter_interval_sec: reporterIntervalSec,
+      reporter_profile_id: reporterProfileId,
+      skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+      target_apk: overrideAPK || '',
+      package_name: '',
+      target_so: '',
+      device_serial: overrideDevice || '',
+      locale: $locale,
+      resume: true,
+    }
+
+    // Close the drawer and toast immediately; StartAISwarm runs until the whole Swarm finishes!
+    confirmClear = false
+    devicePickerOpen = false
+    dossierRole = ''
+
+    const sourceLabel = roleShortById(curatedContext?.source_role || 'static-analyst', translate)
+    const targetsLabel = validTargets.map((r) => roleShortById(r, translate)).join(', ')
+    const evCount = Array.isArray(curatedContext?.evidence) ? curatedContext.evidence.length : 0
+    const artCount = Array.isArray(curatedContext?.artifacts) ? curatedContext.artifacts.length : 0
+    toast.success(
+      translate('aiSwarm.toast.curatedContextDispatched', {
+        source: sourceLabel,
+        roles: targetsLabel,
+        ev: evCount,
+        art: artCount,
+      }),
+    )
+
+    void launchCuratedContextPayload(payload, shouldCancelFirst)
+    return true
+  }
+
+  function handleQuickSendFromDossier({ module = '', curatedContext = null } = {}) {
+    dossierRole = ''
+    const packageName = String(session?.package_name || currentCase?.package_name || '').trim()
+    if (module === 'frida') {
+      if (fullscreen) {
+        aiDrawerFullscreen.set(false)
+      }
+      openFridaStudio({
+        serial: effectiveDeviceSerial,
+        target: packageName,
+        leftTab: 'scripts',
+      })
+      return
+    }
+    if (module === 'emulate') {
+      const selectedBin = Array.isArray(curatedContext?.artifacts)
+        ? curatedContext.artifacts.find(
+            (a) => a && (a.category === 'binaries' || /\.so$/i.test(a.path || '')),
+          )
+        : null
+      const binaryPath = String(
+        selectedBin?.path || session?.target_so || currentCase?.target_so || '',
+      ).trim()
+      if (fullscreen) {
+        aiDrawerFullscreen.set(false)
+      }
+      openRELab({
+        subTab: 'emulate',
+        binaryPath,
+        apkPath: effectiveTargetAPK,
+        packageName,
+      })
+      return
+    }
+    if (module === 'blackboard3d') {
+      bbSurfaceMode = '3d'
+      openSwarmExpandedPane({ type: 'blackboard' })
+    }
+  }
+
   async function handleDistillBriefing(caseId = '', loc = '') {
     const res = await distillAISwarmBriefing(caseId || currentCaseId, loc || $locale)
     if (!destroyed && res) {
@@ -2437,6 +2584,7 @@
       await clearAISwarmSession(currentCaseId)
       if (destroyed) return
       confirmClear = false
+      dossierRole = ''
       laneStepsExpanded = {}
       expandedThinking = {}
       expandedOutputs = {}
@@ -3287,6 +3435,7 @@
             onCancelRole={handleCancelRole}
             onBroadcastCommand={handleBroadcastCommand}
             onFocusRole={handleFocusRole}
+            onInspectStage={openStageDossier}
             onOpenFullscreen={handleToggleFullscreen}
             onPickAPK={handlePickAPK}
             onToggleDevicePicker={handleToggleDevicePicker}
@@ -3791,6 +3940,7 @@
             onCancelRole={handleCancelRole}
             onBroadcastCommand={handleBroadcastCommand}
             onFocusRole={handleFocusRole}
+            onInspectStage={openStageDossier}
             onOpenFullscreen={handleToggleFullscreen}
             onPickAPK={handlePickAPK}
             onToggleDevicePicker={handleToggleDevicePicker}
@@ -4949,6 +5099,7 @@
             onCancelRole={handleCancelRole}
             onBroadcastCommand={handleBroadcastCommand}
             onFocusRole={handleFocusRole}
+            onInspectStage={openStageDossier}
             onOpenFullscreen={handleToggleFullscreen}
             onPickAPK={handlePickAPK}
             onToggleDevicePicker={handleToggleDevicePicker}
@@ -5041,9 +5192,37 @@
                       <span>{$t('aiSwarm.lanes.retriedMicro', { count: lane.retry_count })}</span>
                     </span>
                   {/if}
+                  {#if lane.injected_context}
+                    <button
+                      type="button"
+                      class="lane-curated-pill"
+                      title={$t('aiSwarm.lanes.curatedContextTitle', {
+                        source: roleShortById(lane.injected_context.source_role, $t),
+                        ev: lane.injected_context.evidence?.length || 0,
+                        art: lane.injected_context.artifacts?.length || 0,
+                      })}
+                      on:click={() => openStageDossier(lane.role)}
+                    >
+                      <Icon name="git-branch" size={10} />
+                      <span>{$t('aiSwarm.lanes.curatedContextBadge')}</span>
+                    </button>
+                  {/if}
                 </div>
 
                 <div class="lane-head-right">
+                  <button
+                    type="button"
+                    class="lane-dossier-btn"
+                    class:prominent={lane.status === 'completed' ||
+                      lane.status === 'paused' ||
+                      lane.steps.length > 0}
+                    title={$t('aiSwarm.lanes.dossierBtnTitle')}
+                    on:click={() => openStageDossier(lane.role)}
+                  >
+                    <Icon name="shield-check" size={11} />
+                    <span>{$t('aiSwarm.lanes.dossierBtn')}</span>
+                  </button>
+
                   {#if !$aiSwarmRunning && session}
                     <button
                       type="button"
@@ -6226,9 +6405,37 @@
                             </span>
                           </span>
                         {/if}
+                        {#if expandedLane.injected_context}
+                          <button
+                            type="button"
+                            class="lane-curated-pill"
+                            title={$t('aiSwarm.lanes.curatedContextTitle', {
+                              source: roleShortById(expandedLane.injected_context.source_role, $t),
+                              ev: expandedLane.injected_context.evidence?.length || 0,
+                              art: expandedLane.injected_context.artifacts?.length || 0,
+                            })}
+                            on:click={() => openStageDossier(expandedLane.role)}
+                          >
+                            <Icon name="git-branch" size={10} />
+                            <span>{$t('aiSwarm.lanes.curatedContextBadge')}</span>
+                          </button>
+                        {/if}
                       </div>
 
                       <div class="lane-head-right">
+                        <button
+                          type="button"
+                          class="lane-dossier-btn"
+                          class:prominent={expandedLane.status === 'completed' ||
+                            expandedLane.status === 'paused' ||
+                            expandedLane.steps.length > 0}
+                          title={$t('aiSwarm.lanes.dossierBtnTitle')}
+                          on:click={() => openStageDossier(expandedLane.role)}
+                        >
+                          <Icon name="shield-check" size={11} />
+                          <span>{$t('aiSwarm.lanes.dossierBtn')}</span>
+                        </button>
+
                         {#if !$aiSwarmRunning && session}
                           <button
                             type="button"
@@ -7728,6 +7935,18 @@
     </div>
   </div>
 {/if}
+
+<StageEvidenceHandoffDrawer
+  open={Boolean(dossierRole)}
+  caseId={currentCaseId}
+  role={dossierRole}
+  {session}
+  reCase={currentCase}
+  running={$aiSwarmRunning}
+  onClose={closeStageDossier}
+  onDispatchCuratedContext={handleDispatchCuratedContext}
+  onQuickSendModule={handleQuickSendFromDossier}
+/>
 
 <style>
   .swarm-panel {
@@ -11994,6 +12213,65 @@
     background: var(--bg-hover);
     color: var(--text-primary);
     border-color: var(--border-default);
+  }
+
+  .lane-dossier-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition:
+      background var(--transition-fast),
+      color var(--transition-fast),
+      border-color var(--transition-fast);
+  }
+
+  .lane-dossier-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+
+  .lane-dossier-btn.prominent {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .lane-dossier-btn.prominent:hover {
+    background: var(--bg-active);
+    border-color: var(--accent);
+  }
+
+  .lane-curated-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+
+  .lane-curated-pill:hover {
+    background: var(--bg-active);
+    border-color: var(--accent);
   }
 
   /* ==================== Human-in-the-Loop Blocker Strip ==================== */

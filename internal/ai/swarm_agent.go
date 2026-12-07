@@ -164,35 +164,36 @@ func (e SwarmBlackboardEntry) Clone() SwarmBlackboardEntry {
 
 // SwarmAgentLane holds the execution state, reasoning steps, and findings of one specialist role.
 type SwarmAgentLane struct {
-	Role             string         `json:"role"`
-	Phase            int            `json:"phase"`
-	TitleEN          string         `json:"title_en"`
-	TitleZH          string         `json:"title_zh"`
-	ProfileID        string         `json:"profile_id"`
-	ProfileName      string         `json:"profile_name,omitempty"`
-	Provider         string         `json:"provider,omitempty"`
-	Model            string         `json:"model"`
-	AssignedTask     string         `json:"assigned_task,omitempty"`
-	Status           string         `json:"status"` // pending | waiting_deps | blocked_deps | running | completed | paused | error | cancelled
-	DependsOn        []string       `json:"depends_on,omitempty"`
-	GateStatus       string         `json:"gate_status,omitempty"` // ready | waiting | satisfied | blocked
-	GateReason       string         `json:"gate_reason,omitempty"`
-	Steps            []AgentStep    `json:"steps"`
-	Conclusion       string         `json:"conclusion,omitempty"`
-	KeyFindings      []string       `json:"key_findings,omitempty"`
-	Verdict          string         `json:"verdict,omitempty"` // confirmed | conditional | unproven
-	Confidence       float64        `json:"confidence,omitempty"`
-	PromptTokens     int            `json:"prompt_tokens"`
-	CompletionTokens int            `json:"completion_tokens"`
-	TotalTokens      int            `json:"total_tokens"`
-	ElapsedMs        int64          `json:"elapsed_ms"`
-	Error            string         `json:"error,omitempty"`
-	StartedAt        string         `json:"started_at,omitempty"`
-	CompletedAt      string         `json:"completed_at,omitempty"`
-	CompactionCount  int            `json:"compaction_count,omitempty"`
-	WorkingMemory    *WorkingMemory `json:"working_memory,omitempty"`
-	RetryCount       int            `json:"retry_count,omitempty"`
-	CurrentRound     int            `json:"current_round,omitempty"`
+	Role             string               `json:"role"`
+	Phase            int                  `json:"phase"`
+	TitleEN          string               `json:"title_en"`
+	TitleZH          string               `json:"title_zh"`
+	ProfileID        string               `json:"profile_id"`
+	ProfileName      string               `json:"profile_name,omitempty"`
+	Provider         string               `json:"provider,omitempty"`
+	Model            string               `json:"model"`
+	AssignedTask     string               `json:"assigned_task,omitempty"`
+	Status           string               `json:"status"` // pending | waiting_deps | blocked_deps | running | completed | paused | error | cancelled
+	DependsOn        []string             `json:"depends_on,omitempty"`
+	GateStatus       string               `json:"gate_status,omitempty"` // ready | waiting | satisfied | blocked
+	GateReason       string               `json:"gate_reason,omitempty"`
+	Steps            []AgentStep          `json:"steps"`
+	Conclusion       string               `json:"conclusion,omitempty"`
+	KeyFindings      []string             `json:"key_findings,omitempty"`
+	Verdict          string               `json:"verdict,omitempty"` // confirmed | conditional | unproven
+	Confidence       float64              `json:"confidence,omitempty"`
+	PromptTokens     int                  `json:"prompt_tokens"`
+	CompletionTokens int                  `json:"completion_tokens"`
+	TotalTokens      int                  `json:"total_tokens"`
+	ElapsedMs        int64                `json:"elapsed_ms"`
+	Error            string               `json:"error,omitempty"`
+	StartedAt        string               `json:"started_at,omitempty"`
+	CompletedAt      string               `json:"completed_at,omitempty"`
+	CompactionCount  int                  `json:"compaction_count,omitempty"`
+	WorkingMemory    *WorkingMemory       `json:"working_memory,omitempty"`
+	InjectedContext  *SwarmCuratedContext `json:"injected_context,omitempty"`
+	RetryCount       int                  `json:"retry_count,omitempty"`
+	CurrentRound     int                  `json:"current_round,omitempty"`
 }
 
 // Clone returns a deep copy of SwarmAgentLane.
@@ -206,6 +207,7 @@ func (l SwarmAgentLane) Clone() SwarmAgentLane {
 		cp.KeyFindings = append([]string(nil), l.KeyFindings...)
 	}
 	cp.WorkingMemory = l.WorkingMemory.Clone()
+	cp.InjectedContext = l.InjectedContext.Clone()
 	return cp
 }
 
@@ -280,47 +282,48 @@ type SwarmPendingQuestion struct {
 
 // SwarmSession holds the full persisted state of a case-scoped 4-phase RE swarm.
 type SwarmSession struct {
-	ID                    string                 `json:"id"`
-	CaseID                string                 `json:"case_id"`
-	CaseName              string                 `json:"case_name,omitempty"`
-	Goal                  string                 `json:"goal"`
-	RoleTasks             map[string]string      `json:"role_tasks,omitempty"`
-	ExecutionMode         string                 `json:"execution_mode"`      // "adaptive" | "staged" | "concurrent"
-	MaxConcurrency        int                    `json:"max_concurrency"`     // 1..6 (default 4)
-	MaxStepsPerAgent      int                    `json:"max_steps_per_agent"` // 1..200 or -1 (unlimited)
-	InfiniteMode          bool                   `json:"infinite_mode,omitempty"`
-	CurrentRound          int                    `json:"current_round,omitempty"`
-	MaxRounds             int                    `json:"max_rounds,omitempty"`
-	CompactionCount       int                    `json:"compaction_count,omitempty"`
-	WorkingMemory         *WorkingMemory         `json:"working_memory,omitempty"`
-	Milestones            map[string]string      `json:"milestones,omitempty"`
-	SteeringHistory       []SwarmSteeringNote    `json:"steering_history,omitempty"`
-	Conversation          []SwarmChatMessage     `json:"conversation,omitempty"`
-	PendingQuestions      []SwarmPendingQuestion `json:"pending_questions,omitempty"`
-	TargetAPK             string                 `json:"target_apk,omitempty"`
-	PackageName           string                 `json:"package_name,omitempty"`
-	TargetSO              string                 `json:"target_so,omitempty"`
-	DeviceSerial          string                 `json:"device_serial,omitempty"`
-	SkillIDs              []string               `json:"skill_ids,omitempty"`
-	SynthesisProfileID    string                 `json:"synthesis_profile_id,omitempty"`
-	ReporterEnabled       bool                   `json:"reporter_enabled,omitempty"`
-	ReporterIntervalSec   int                    `json:"reporter_interval_sec,omitempty"`
-	ReporterProfileID     string                 `json:"reporter_profile_id,omitempty"`
-	Status                string                 `json:"status"`
-	Lanes                 []SwarmAgentLane       `json:"lanes"`
-	Blackboard            []SwarmBlackboardEntry `json:"blackboard"`
-	Hypotheses            []SwarmHypothesis      `json:"hypotheses,omitempty"`
-	LastAudit             *FourDimAuditReport    `json:"last_audit,omitempty"`
-	ArchivePath           string                 `json:"archive_path,omitempty"`
-	ProgressReports       []SwarmProgressReport  `json:"progress_reports,omitempty"`
-	Synthesis             *SwarmSynthesis        `json:"synthesis,omitempty"`
-	TotalPromptTokens     int                    `json:"total_prompt_tokens"`
-	TotalCompletionTokens int                    `json:"total_completion_tokens"`
-	TotalTokens           int                    `json:"total_tokens"`
-	ElapsedMs             int64                  `json:"elapsed_ms"`
-	LastError             string                 `json:"last_error,omitempty"`
-	CreatedAt             string                 `json:"created_at"`
-	UpdatedAt             string                 `json:"updated_at"`
+	ID                    string                      `json:"id"`
+	CaseID                string                      `json:"case_id"`
+	CaseName              string                      `json:"case_name,omitempty"`
+	Goal                  string                      `json:"goal"`
+	RoleTasks             map[string]string           `json:"role_tasks,omitempty"`
+	ExecutionMode         string                      `json:"execution_mode"`      // "adaptive" | "staged" | "concurrent"
+	MaxConcurrency        int                         `json:"max_concurrency"`     // 1..6 (default 4)
+	MaxStepsPerAgent      int                         `json:"max_steps_per_agent"` // 1..200 or -1 (unlimited)
+	InfiniteMode          bool                        `json:"infinite_mode,omitempty"`
+	CurrentRound          int                         `json:"current_round,omitempty"`
+	MaxRounds             int                         `json:"max_rounds,omitempty"`
+	CompactionCount       int                         `json:"compaction_count,omitempty"`
+	WorkingMemory         *WorkingMemory              `json:"working_memory,omitempty"`
+	Milestones            map[string]string           `json:"milestones,omitempty"`
+	SteeringHistory       []SwarmSteeringNote         `json:"steering_history,omitempty"`
+	Conversation          []SwarmChatMessage          `json:"conversation,omitempty"`
+	PendingQuestions      []SwarmPendingQuestion      `json:"pending_questions,omitempty"`
+	TargetAPK             string                      `json:"target_apk,omitempty"`
+	PackageName           string                      `json:"package_name,omitempty"`
+	TargetSO              string                      `json:"target_so,omitempty"`
+	DeviceSerial          string                      `json:"device_serial,omitempty"`
+	SkillIDs              []string                    `json:"skill_ids,omitempty"`
+	SynthesisProfileID    string                      `json:"synthesis_profile_id,omitempty"`
+	ReporterEnabled       bool                        `json:"reporter_enabled,omitempty"`
+	ReporterIntervalSec   int                         `json:"reporter_interval_sec,omitempty"`
+	ReporterProfileID     string                      `json:"reporter_profile_id,omitempty"`
+	Status                string                      `json:"status"`
+	Lanes                 []SwarmAgentLane            `json:"lanes"`
+	Blackboard            []SwarmBlackboardEntry      `json:"blackboard"`
+	Hypotheses            []SwarmHypothesis           `json:"hypotheses,omitempty"`
+	HandoffHistory        []SwarmContextHandoffRecord `json:"handoff_history,omitempty"`
+	LastAudit             *FourDimAuditReport         `json:"last_audit,omitempty"`
+	ArchivePath           string                      `json:"archive_path,omitempty"`
+	ProgressReports       []SwarmProgressReport       `json:"progress_reports,omitempty"`
+	Synthesis             *SwarmSynthesis             `json:"synthesis,omitempty"`
+	TotalPromptTokens     int                         `json:"total_prompt_tokens"`
+	TotalCompletionTokens int                         `json:"total_completion_tokens"`
+	TotalTokens           int                         `json:"total_tokens"`
+	ElapsedMs             int64                       `json:"elapsed_ms"`
+	LastError             string                      `json:"last_error,omitempty"`
+	CreatedAt             string                      `json:"created_at"`
+	UpdatedAt             string                      `json:"updated_at"`
 }
 
 // Clone returns a deep copy of SwarmSession.
@@ -352,6 +355,7 @@ func (s *SwarmSession) Clone() *SwarmSession {
 		cp.Blackboard[i] = entry.Clone()
 	}
 	cp.Hypotheses = cloneSwarmHypotheses(s.Hypotheses)
+	cp.HandoffHistory = cloneSwarmHandoffHistory(s.HandoffHistory)
 	cp.LastAudit = s.LastAudit.Clone()
 	cp.ProgressReports = cloneProgressReports(s.ProgressReports)
 	cp.Synthesis = s.Synthesis.Clone()
@@ -360,31 +364,32 @@ func (s *SwarmSession) Clone() *SwarmSession {
 
 // SwarmRunRequest specifies parameters for launching, resuming, or sending a follow-up to a RE swarm.
 type SwarmRunRequest struct {
-	CaseID              string            `json:"case_id"`
-	CaseName            string            `json:"case_name,omitempty"`
-	Goal                string            `json:"goal"`
-	FollowUp            string            `json:"follow_up,omitempty"`
-	TargetRoles         []string          `json:"target_roles,omitempty"`
-	ExecutionMode       string            `json:"execution_mode,omitempty"`      // "adaptive" (default) | "staged" | "concurrent"
-	MaxConcurrency      int               `json:"max_concurrency,omitempty"`     // 1..6
-	MaxStepsPerAgent    int               `json:"max_steps_per_agent,omitempty"` // 1..200 or -1
-	InfiniteMode        bool              `json:"infinite_mode,omitempty"`
-	MaxRounds           int               `json:"max_rounds,omitempty"` // 0 = auto, <0 = unlimited, >0 = cap
-	Roles               []string          `json:"roles,omitempty"`      // subset of 4 roles (defaults to all 4)
-	RoleModels          map[string]string `json:"role_models,omitempty"`
-	RoleTasks           map[string]string `json:"role_tasks,omitempty"`
-	SynthesisProfileID  string            `json:"synthesis_profile_id,omitempty"`
-	ReporterEnabled     *bool             `json:"reporter_enabled,omitempty"`
-	ReporterIntervalSec int               `json:"reporter_interval_sec,omitempty"`
-	ReporterProfileID   string            `json:"reporter_profile_id,omitempty"`
-	SkillIDs            []string          `json:"skill_ids,omitempty"`
-	TargetAPK           string            `json:"target_apk,omitempty"`
-	PackageName         string            `json:"package_name,omitempty"`
-	TargetSO            string            `json:"target_so,omitempty"`
-	DeviceSerial        string            `json:"device_serial,omitempty"`
-	CaseContextSummary  string            `json:"case_context_summary,omitempty"`
-	Locale              string            `json:"locale,omitempty"`
-	Resume              bool              `json:"resume,omitempty"`
+	CaseID              string               `json:"case_id"`
+	CaseName            string               `json:"case_name,omitempty"`
+	Goal                string               `json:"goal"`
+	FollowUp            string               `json:"follow_up,omitempty"`
+	TargetRoles         []string             `json:"target_roles,omitempty"`
+	CuratedContext      *SwarmCuratedContext `json:"curated_context,omitempty"`
+	ExecutionMode       string               `json:"execution_mode,omitempty"`      // "adaptive" (default) | "staged" | "concurrent"
+	MaxConcurrency      int                  `json:"max_concurrency,omitempty"`     // 1..6
+	MaxStepsPerAgent    int                  `json:"max_steps_per_agent,omitempty"` // 1..200 or -1
+	InfiniteMode        bool                 `json:"infinite_mode,omitempty"`
+	MaxRounds           int                  `json:"max_rounds,omitempty"` // 0 = auto, <0 = unlimited, >0 = cap
+	Roles               []string             `json:"roles,omitempty"`      // subset of 4 roles (defaults to all 4)
+	RoleModels          map[string]string    `json:"role_models,omitempty"`
+	RoleTasks           map[string]string    `json:"role_tasks,omitempty"`
+	SynthesisProfileID  string               `json:"synthesis_profile_id,omitempty"`
+	ReporterEnabled     *bool                `json:"reporter_enabled,omitempty"`
+	ReporterIntervalSec int                  `json:"reporter_interval_sec,omitempty"`
+	ReporterProfileID   string               `json:"reporter_profile_id,omitempty"`
+	SkillIDs            []string             `json:"skill_ids,omitempty"`
+	TargetAPK           string               `json:"target_apk,omitempty"`
+	PackageName         string               `json:"package_name,omitempty"`
+	TargetSO            string               `json:"target_so,omitempty"`
+	DeviceSerial        string               `json:"device_serial,omitempty"`
+	CaseContextSummary  string               `json:"case_context_summary,omitempty"`
+	Locale              string               `json:"locale,omitempty"`
+	Resume              bool                 `json:"resume,omitempty"`
 }
 
 // SwarmEvent reports live progress transitions during RunSwarm.
@@ -1136,8 +1141,13 @@ func (r *SwarmRunner) RunSwarm(
 	followUp := strings.TrimSpace(req.FollowUp)
 	targetRoleList := normalizeSwarmTargetRoles(req.TargetRoles)
 	cfg := r.getConfigSafe()
+	curatedCtx := normalizeSwarmCuratedContext(req.CuratedContext, targetRoleList, cfg.RedactSecrets)
+	if len(targetRoleList) == 0 && curatedCtx != nil && len(curatedCtx.TargetRoles) > 0 {
+		targetRoleList = append([]string(nil), curatedCtx.TargetRoles...)
+	}
+	effectiveResume := req.Resume || curatedCtx != nil
 	reqRoleTasks, reqRoleTaskKeys := normalizeSwarmRoleTasksInput(req.RoleTasks, cfg.RedactSecrets)
-	if !req.Resume && followUp == "" && goal == "" && len(targetRoleList) == 0 && len(reqRoleTasks) == 0 {
+	if !effectiveResume && followUp == "" && goal == "" && len(targetRoleList) == 0 && len(reqRoleTasks) == 0 {
 		return nil, errors.New("goal is required")
 	}
 
@@ -1156,13 +1166,14 @@ func (r *SwarmRunner) RunSwarm(
 	}
 	defer r.unregisterActiveRun(caseID, active, cancel)
 
-	// Load existing session when resuming, sending a follow-up, or dispatching
-	// targeted sub-module(s) so other lanes' persisted state is preserved cleanly.
+	// Load existing session when resuming, sending a follow-up, handing off curated
+	// upstream context, or dispatching targeted sub-module(s) so other lanes'
+	// persisted state is preserved cleanly.
 	// Also preserve pre-pinned operator Blackboard entries from an idle shell session
 	// created prior to launching the first Swarm run.
 	var existing *SwarmSession
 	var preSeededBlackboard []SwarmBlackboardEntry
-	if req.Resume || followUp != "" || len(targetRoleList) > 0 {
+	if effectiveResume || followUp != "" || len(targetRoleList) > 0 {
 		r.fileMu.Lock()
 		loaded, exists, loadErr := readSwarmSessionFile(path)
 		r.fileMu.Unlock()
@@ -1191,9 +1202,13 @@ func (r *SwarmRunner) RunSwarm(
 	// Determine effective role list.
 	requestedRoles := req.Roles
 	if len(requestedRoles) == 0 && existing != nil && len(existing.Lanes) > 0 {
-		requestedRoles = make([]string, 0, len(existing.Lanes))
+		requestedRoles = make([]string, 0, len(existing.Lanes)+len(targetRoleList)+1)
 		for _, lane := range existing.Lanes {
 			requestedRoles = append(requestedRoles, lane.Role)
+		}
+		requestedRoles = append(requestedRoles, targetRoleList...)
+		if curatedCtx != nil && len(targetRoleList) == 0 {
+			requestedRoles = append(requestedRoles, recommendedDownstreamRoles(curatedCtx.SourceRole)...)
 		}
 	}
 	roleSpecs, err := resolveSwarmRoleSpecs(requestedRoles)
@@ -1448,6 +1463,15 @@ func (r *SwarmRunner) RunSwarm(
 		if effectiveGoal == "" {
 			effectiveGoal = firstSwarmRoleTask(reqRoleTasks)
 		}
+		if effectiveGoal == "" && curatedCtx != nil {
+			if curatedCtx.OperatorNote != "" {
+				effectiveGoal = curatedCtx.OperatorNote
+			} else if curatedCtx.ConclusionExcerpt != "" {
+				effectiveGoal = curatedCtx.ConclusionExcerpt
+			} else if curatedCtx.SourceRole != "" {
+				effectiveGoal = fmt.Sprintf("Continue downstream analysis using curated context from %s", curatedCtx.SourceRole)
+			}
+		}
 		if effectiveGoal == "" {
 			return nil, errors.New("goal is required")
 		}
@@ -1497,6 +1521,35 @@ func (r *SwarmRunner) RunSwarm(
 
 	// Merge normalized per-module RoleTasks into session.RoleTasks and each lane's AssignedTask.
 	applySwarmRoleTasks(session, reqRoleTasks, reqRoleTaskKeys)
+
+	// Attach operator-curated upstream context onto targeted/downstream lanes and
+	// append a bounded audit record to session.HandoffHistory.
+	curatedTargetSet := make(map[string]bool)
+	if curatedCtx != nil {
+		curatedTargets := resolveCuratedTargetRoles(curatedCtx, targetRoleList, session.Lanes)
+		for _, rName := range curatedTargets {
+			curatedTargetSet[rName] = true
+		}
+		curatedCtx.TargetRoles = append([]string(nil), curatedTargets...)
+		for i := range session.Lanes {
+			if curatedTargetSet[session.Lanes[i].Role] {
+				session.Lanes[i].InjectedContext = curatedCtx.Clone()
+			}
+		}
+		if len(curatedTargetSet) > 0 {
+			clearSwarmPendingQuestionsLocked(session, curatedTargetSet)
+		}
+		appendSwarmHandoffHistoryLocked(session, SwarmContextHandoffRecord{
+			ID:              generateHarnessID("hof"),
+			SourceRole:      curatedCtx.SourceRole,
+			TargetRoles:     append([]string(nil), curatedTargets...),
+			EvidenceCount:   len(curatedCtx.Evidence),
+			ArtifactCount:   len(curatedCtx.Artifacts),
+			StrictGrounding: curatedCtx.StrictGrounding,
+			OperatorNote:    curatedCtx.OperatorNote,
+			CreatedAt:       curatedCtx.CreatedAt,
+		})
+	}
 
 	// Enqueue any unapplied persisted steering notes so resumed lanes immediately receive them.
 	for _, note := range session.SteeringHistory {
@@ -1599,6 +1652,8 @@ func (r *SwarmRunner) RunSwarm(
 			if round == startRound {
 				if len(targetRoleSet) > 0 {
 					runnable[i] = targetRoleSet[lane.Role]
+				} else if curatedCtx != nil && existing != nil {
+					runnable[i] = curatedTargetSet[lane.Role]
 				} else if req.Resume && existing != nil && followUp == "" {
 					if hasIncompleteOrUnconfirmed {
 						runnable[i] = lane.Status != SwarmLaneStatusCompleted || lane.Verdict != HarnessVerdictConfirmed
@@ -3752,9 +3807,15 @@ func buildSwarmLaneUserPromptWithChallenge(
 	}
 
 	assignedTask := ""
+	var laneInjectedCtx *SwarmCuratedContext
 	for _, ln := range sess.Lanes {
-		if ln.Role == spec.Role && strings.TrimSpace(ln.AssignedTask) != "" {
-			assignedTask = strings.TrimSpace(ln.AssignedTask)
+		if ln.Role == spec.Role {
+			if strings.TrimSpace(ln.AssignedTask) != "" {
+				assignedTask = strings.TrimSpace(ln.AssignedTask)
+			}
+			if ln.InjectedContext != nil {
+				laneInjectedCtx = ln.InjectedContext
+			}
 			break
 		}
 	}
@@ -3763,6 +3824,14 @@ func buildSwarmLaneUserPromptWithChallenge(
 	}
 	if assignedTask != "" {
 		fmt.Fprintf(&b, "\n[MASTER COMMANDER ASSIGNED TASK FOR THIS SUB-MODULE]\n%s\nFocus primarily on delivering this assigned sub-task and reporting structured evidence to the Shared Blackboard.\n", clean(assignedTask))
+	}
+
+	if laneInjectedCtx != nil {
+		if curatedPrompt := FormatCuratedContextPrompt(laneInjectedCtx); curatedPrompt != "" {
+			b.WriteByte('\n')
+			b.WriteString(curatedPrompt)
+			b.WriteByte('\n')
+		}
 	}
 
 	if ctxSum := strings.TrimSpace(caseContextSummary); ctxSum != "" {

@@ -262,6 +262,42 @@ func EvaluateLaneGate(
 		DependsOn: deps,
 	}
 
+	// Operator-curated upstream context carrying verified evidence, artifacts, or
+	// an explicit conclusion excerpt satisfies upstream preconditions so the
+	// operator can purposefully advance or re-run downstream stages.
+	if normRole != SwarmRoleStatic && len(deps) > 0 {
+		if curLane, ok := laneByRole[normRole]; ok && hasCuratedContextGateSatisfaction(curLane) {
+			srcPhase := curLane.InjectedContext.SourcePhase
+			if srcPhase <= 0 {
+				srcPhase = swarmRolePhaseOrder(curLane.InjectedContext.SourceRole)
+				if srcPhase == 99 {
+					srcPhase = 0
+				}
+			}
+			waitingIntermediate := false
+			for _, dep := range deps {
+				depPhase := swarmRolePhaseOrder(dep)
+				if srcPhase > 0 && depPhase > srcPhase {
+					if depLane, hasDep := laneByRole[dep]; !hasDep || isLaneUnfinishedStatus(depLane.Status) {
+						waitingIntermediate = true
+						break
+					}
+				}
+			}
+			if !waitingIntermediate {
+				srcLabel := strings.TrimSpace(curLane.InjectedContext.SourceRole)
+				if srcLabel == "" {
+					srcLabel = "upstream"
+				}
+				res.GateStatus = SwarmGateReady
+				res.GateReason = localizedGateText(locale,
+					fmt.Sprintf("已注入人工筛选的上游上下文（来源：%s），前置依赖已满足", srcLabel),
+					fmt.Sprintf("Operator-curated upstream context from %s satisfies lane preconditions", srcLabel))
+				return res
+			}
+		}
+	}
+
 	switch normRole {
 	case SwarmRoleStatic:
 		res.GateStatus = SwarmGateReady

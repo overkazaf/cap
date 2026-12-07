@@ -96,7 +96,7 @@ func (a *App) hydrateSwarmRequest(req ai.SwarmRunRequest, existing *ai.SwarmSess
 	req.TargetSO = strings.TrimSpace(req.TargetSO)
 	req.DeviceSerial = strings.TrimSpace(req.DeviceSerial)
 
-	if existing != nil && (req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0) {
+	if existing != nil && (req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0 || req.CuratedContext != nil) {
 		if strings.TrimSpace(req.CaseName) == "" {
 			req.CaseName = strings.TrimSpace(existing.CaseName)
 		}
@@ -179,6 +179,29 @@ func (a *App) ListAISwarmSessions() ([]ai.SwarmSession, error) {
 	return list, nil
 }
 
+// GetAISwarmStageDossier returns the structured process steps, categorized
+// evidence, verified on-disk artifacts, credibility assessment, and curated
+// context handoff metadata for a specialist stage in caseID.
+func (a *App) GetAISwarmStageDossier(caseID, role string) (*ai.SwarmStageDossier, error) {
+	mgr, err := a.ensureAIManager()
+	if err != nil {
+		return nil, err
+	}
+	resolvedCaseID := a.resolveAgentCaseID(caseID)
+	sess, err := mgr.GetSwarmSession(resolvedCaseID)
+	if err != nil {
+		return nil, err
+	}
+	caseObj := a.lookupCaseForHarness(resolvedCaseID)
+	wsDir := ""
+	if resolvedCaseID != "" {
+		if dir, wsErr := a.resolveWorkspaceDir(resolvedCaseID); wsErr == nil {
+			wsDir = strings.TrimSpace(dir)
+		}
+	}
+	return ai.BuildSwarmStageDossier(sess, caseObj, wsDir, role), nil
+}
+
 // StartAISwarm hydrates case context and launches, resumes, or continues a 4-phase
 // concurrent multi-agent RE swarm campaign, streaming live EventAISwarm ("ai:agent-swarm") updates.
 func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
@@ -187,7 +210,7 @@ func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
 		return nil, err
 	}
 	var existing *ai.SwarmSession
-	if req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0 {
+	if req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0 || req.CuratedContext != nil {
 		if prev, pErr := mgr.GetSwarmSession(a.resolveAgentCaseID(req.CaseID)); pErr == nil && prev != nil {
 			existing = prev
 		}

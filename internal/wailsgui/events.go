@@ -29,6 +29,7 @@ const (
 	EventAIHarness           = "ai:harness"
 	EventAICopilot           = "ai:copilot"
 	EventPipelineProgress    = "pipeline:progress"
+	EventPkgDownloadProgress = "pkg:download-progress"
 )
 
 type EventBus struct {

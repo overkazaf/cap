@@ -19,6 +19,7 @@ import (
 	"github.com/overkazaf/cap/internal/gateway"
 	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/pipeline"
+	"github.com/overkazaf/cap/internal/pkgvault"
 	"github.com/overkazaf/cap/internal/plugin"
 	"github.com/overkazaf/cap/internal/proxy"
 	"github.com/overkazaf/cap/internal/recon"
@@ -42,6 +43,7 @@ import (
 //   - ai_gui.go: Multi-model AI provider config, diagnosis, self-healing loop
 //   - notes_gui.go: RE Notebook cases, 6-step APK guide, artifacts, notes & Markdown export
 //   - pipeline_gui.go: 5-Stage RE & Service-Reconstruction Pipeline orchestration, APK auto-intake, parity & promotion
+//   - pkgvault_gui.go: Multi-Platform App Package / Target Artifact Vault (import, URL download, folder scan, ADB pull/install, case binding)
 type App struct {
 	ctx         context.Context
 	store       store.Store
@@ -94,6 +96,7 @@ type App struct {
 	aiMgr        *ai.Manager
 	notesMgr     *notes.Manager
 	pipelineMgr  *pipeline.Manager
+	pkgVault     *pkgvault.Manager
 
 	aiHealOpMu   sync.Mutex
 	aiHealMu     sync.Mutex

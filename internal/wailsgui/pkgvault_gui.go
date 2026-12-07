@@ -1,0 +1,504 @@
+package wailsgui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/overkazaf/cap/internal/notes"
+	"github.com/overkazaf/cap/internal/pkgvault"
+	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+// ==================== Multi-Platform Package Vault RPCs ====================
+
+const (
+	pkgDeviceListTimeout    = 20 * time.Second
+	pkgDeviceTransferTimout = 3 * time.Minute
+)
+
+// Overridable dialog functions for unit tests.
+var (
+	pickPackageFileDialogFn = func(ctx context.Context) (string, error) {
+		return wailsruntime.OpenFileDialog(ctx, wailsruntime.OpenDialogOptions{
+			Title: "Import Target Package",
+			Filters: []wailsruntime.FileFilter{
+				{
+					DisplayName: "Supported Packages (*.apk, *.xapk, *.apks, *.ipa, *.wxapkg, *.har, *.js, *.mjs, *.wasm, *.zip, *.so, *.dylib, *.dll, *.exe)",
+					Pattern:     "*.apk;*.xapk;*.apks;*.ipa;*.wxapkg;*.har;*.js;*.mjs;*.wasm;*.zip;*.so;*.dylib;*.dll;*.exe",
+				},
+				{
+					DisplayName: "Android Packages (*.apk, *.xapk, *.apks)",
+					Pattern:     "*.apk;*.xapk;*.apks",
+				},
+				{
+					DisplayName: "iOS Packages (*.ipa)",
+					Pattern:     "*.ipa",
+				},
+				{
+					DisplayName: "MiniApp & Web (*.wxapkg, *.har, *.js, *.mjs, *.wasm, *.zip)",
+					Pattern:     "*.wxapkg;*.har;*.js;*.mjs;*.wasm;*.zip",
+				},
+				{
+					DisplayName: "Native / Desktop Binaries (*.so, *.dylib, *.dll, *.exe)",
+					Pattern:     "*.so;*.dylib;*.dll;*.exe",
+				},
+				{
+					DisplayName: "All Files (*.*)",
+					Pattern:     "*.*",
+				},
+			},
+		})
+	}
+
+	pickPackageDirDialogFn = func(ctx context.Context) (string, error) {
+		return wailsruntime.OpenDirectoryDialog(ctx, wailsruntime.OpenDialogOptions{
+			Title: "Select Directory to Scan for Target Packages",
+		})
+	}
+)
+
+func (a *App) ensurePkgVault() (*pkgvault.Manager, error) {
+	a.mu.Lock()
+	mgr := a.pkgVault
+	a.mu.Unlock()
+	if mgr != nil {
+		return mgr, nil
+	}
+
+	created, err := pkgvault.NewManager(a.capBaseDir())
+	if err != nil {
+		return nil, err
+	}
+
+	a.mu.Lock()
+	if a.pkgVault == nil {
+		a.pkgVault = created
+	}
+	mgr = a.pkgVault
+	a.mu.Unlock()
+	return mgr, nil
+}
+
+// ListPackages returns indexed target packages matching filter along with
+// vault-wide platform/category badge counts and vault directory path.
+func (a *App) ListPackages(filter pkgvault.ListFilter) (*pkgvault.ListResponse, error) {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.List(filter)
+}
+
+// GetPackage returns a single indexed target package by ID.
+func (a *App) GetPackage(id string) (*pkgvault.PackageItem, error) {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.Get(id)
+}
+
+// ImportPackage validates, hashes, deduplicates, optionally copies into the
+// vault, and deeply inspects a local target package file.
+func (a *App) ImportPackage(req pkgvault.ImportRequest) (*pkgvault.PackageItem, error) {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.ImportLocal(req)
+}
+
+// PickAndImportPackage opens a native OS file picker and imports the chosen
+// target package. Returns (nil, nil) if the user cancels the dialog.
+func (a *App) PickAndImportPackage(category string, copyIntoVault bool) (*pkgvault.PackageItem, error) {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx == nil {
+		return nil, errors.New("desktop file picker unavailable")
+	}
+
+	selected, err := pickPackageFileDialogFn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	selected = strings.TrimSpace(selected)
+	if selected == "" {
+		return nil, nil
+	}
+
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.ImportLocal(pkgvault.ImportRequest{
+		FilePath:      selected,
+		Category:      category,
+		CopyIntoVault: copyIntoVault,
+		Source:        pkgvault.SourceImport,
+	})
+}
+
+// DownloadPackage downloads a package from an http(s) URL into the managed
+// vault while emitting EventPkgDownloadProgress ("pkg:download-progress") events.
+func (a *App) DownloadPackage(req pkgvault.DownloadRequest) (*pkgvault.PackageItem, error) {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+
+	a.mu.Lock()
+	ctx := a.ctx
+	events := a.events
+	a.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	return mgr.DownloadFromURL(ctx, req, func(p pkgvault.DownloadProgress) {
+		if events != nil {
+			events.Emit(EventPkgDownloadProgress, p)
+		}
+	})
+}
+
+// ScanPackageDirectory scans a local directory for supported target packages
+// and registers/imports newly discovered artifacts.
+func (a *App) ScanPackageDirectory(req pkgvault.ScanDirRequest) (*pkgvault.ScanDirResult, error) {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.ScanDirectory(req)
+}
+
+// PickAndScanPackageDirectory opens a native OS directory picker and scans the
+// chosen folder (recursively up to depth 3) for supported packages. Returns
+// (nil, nil) when the user cancels the dialog.
+func (a *App) PickAndScanPackageDirectory(category string, copyIntoVault bool) (*pkgvault.ScanDirResult, error) {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx == nil {
+		return nil, errors.New("desktop directory picker unavailable")
+	}
+
+	selected, err := pickPackageDirDialogFn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	selected = strings.TrimSpace(selected)
+	if selected == "" {
+		return nil, nil
+	}
+
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.ScanDirectory(pkgvault.ScanDirRequest{
+		DirPath:       selected,
+		Category:      category,
+		CopyIntoVault: copyIntoVault,
+		Recursive:     true,
+	})
+}
+
+// ListDevicePackages lists installed Android packages on a connected ADB device.
+func (a *App) ListDevicePackages(serial string, thirdPartyOnly bool) ([]pkgvault.DeviceAppInfo, error) {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+
+	baseCtx := a.pkgVaultBaseContext()
+	ctx, cancel := context.WithTimeout(baseCtx, pkgDeviceListTimeout)
+	defer cancel()
+
+	list, err := mgr.ListDevicePackages(ctx, serial, thirdPartyOnly)
+	if err != nil {
+		return nil, err
+	}
+	if list == nil {
+		return []pkgvault.DeviceAppInfo{}, nil
+	}
+	return list, nil
+}
+
+// PullDeviceAPK pulls an installed Android APK (or split APK bundle as .apks)
+// from a connected ADB device into the managed package vault.
+func (a *App) PullDeviceAPK(req pkgvault.PullDeviceRequest) (*pkgvault.PackageItem, error) {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+
+	baseCtx := a.pkgVaultBaseContext()
+	ctx, cancel := context.WithTimeout(baseCtx, pkgDeviceTransferTimout)
+	defer cancel()
+
+	return mgr.PullFromDevice(ctx, req)
+}
+
+// InstallVaultPackage installs an indexed Android .apk, .apks, or .xapk package
+// onto a connected ADB device.
+func (a *App) InstallVaultPackage(id, serial string) (*pkgvault.InstallResult, error) {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+
+	baseCtx := a.pkgVaultBaseContext()
+	ctx, cancel := context.WithTimeout(baseCtx, pkgDeviceTransferTimout)
+	defer cancel()
+
+	return mgr.InstallToDevice(ctx, id, serial)
+}
+
+// UpdatePackageMeta updates editable metadata (name, platform, category, tags,
+// notes, starred, case_id) on an indexed package.
+func (a *App) UpdatePackageMeta(req pkgvault.UpdateMetaRequest) (*pkgvault.PackageItem, error) {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.UpdateMeta(req)
+}
+
+// ReinspectPackage re-runs pure-Go binary metadata extraction for an indexed package.
+func (a *App) ReinspectPackage(id string) (*pkgvault.PackageItem, error) {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.Reinspect(id)
+}
+
+// DeletePackage removes an indexed package and optionally deletes its managed
+// copy inside the vault directory.
+func (a *App) DeletePackage(id string, deleteManagedFile bool) error {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return err
+	}
+	return mgr.Delete(id, deleteManagedFile)
+}
+
+// OpenPackageFolder reveals the package file (or opens its containing directory)
+// in the host OS file manager safely.
+func (a *App) OpenPackageFolder(id string) error {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return err
+	}
+	item, err := mgr.Get(id)
+	if err != nil {
+		return err
+	}
+
+	rawPath := strings.TrimSpace(item.FilePath)
+	if rawPath == "" {
+		return errors.New("pkgvault: package has no file path")
+	}
+	for _, r := range rawPath {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("pkgvault: package path contains invalid control characters")
+		}
+	}
+
+	cleanPath := filepath.Clean(rawPath)
+	fi, statErr := os.Stat(cleanPath)
+	if statErr != nil {
+		return fmt.Errorf("pkgvault: package file unavailable: %w", statErr)
+	}
+	realTarget, err := filepath.EvalSymlinks(cleanPath)
+	if err != nil {
+		return fmt.Errorf("pkgvault: resolve package path: %w", err)
+	}
+	return openInOSFinderFn(realTarget, !fi.IsDir())
+}
+
+// BindPackageToCase binds an indexed package to caseID (or the active RE Case,
+// auto-creating one if none exists). For Android packages it sets TargetAPK,
+// PackageName, TargetSO, APKSHA256, APKSizeBytes, and NativeLibs on the case;
+// for iOS, MiniApp, Web, and Desktop packages it pins a structured artifact
+// inside the case. Updates and returns the package item with CaseID set.
+func (a *App) BindPackageToCase(id, caseID string) (*pkgvault.PackageItem, error) {
+	mgr, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+	item, err := mgr.Get(id)
+	if err != nil {
+		return nil, err
+	}
+
+	notesMgr, err := a.ensureNotesManager()
+	if err != nil {
+		return nil, err
+	}
+
+	var targetCase *notes.Case
+	cleanCaseID := strings.TrimSpace(caseID)
+	if cleanCaseID != "" {
+		targetCase, err = notesMgr.GetCase(cleanCaseID)
+		if err != nil {
+			return nil, fmt.Errorf("pkgvault: target case %q: %w", cleanCaseID, err)
+		}
+	} else {
+		targetCase = notesMgr.GetActiveCase()
+		if targetCase == nil {
+			caseName := strings.TrimSpace(item.Name)
+			if caseName == "" {
+				caseName = item.FileName
+			}
+			targetCase, err = notesMgr.UpsertCase(notes.UpsertCaseRequest{
+				Name:        caseName,
+				Description: fmt.Sprintf("Auto-created RE case for %s (%s)", caseName, item.Platform),
+				PackageName: item.PackageName,
+			})
+			if err != nil {
+				return nil, fmt.Errorf("pkgvault: auto-create RE case: %w", err)
+			}
+		}
+	}
+
+	if item.Platform == pkgvault.PlatformAndroid {
+		pkgName := item.PackageName
+		if pkgName == "" {
+			pkgName = targetCase.PackageName
+		}
+		targetSO := item.PrimarySO
+		if targetSO == "" {
+			targetSO = targetCase.TargetSO
+		}
+		sha := item.SHA256
+		if sha == "" {
+			sha = targetCase.APKSHA256
+		}
+		sizeBytes := item.SizeBytes
+		if sizeBytes <= 0 {
+			sizeBytes = targetCase.APKSizeBytes
+		}
+		nativeLibs := targetCase.NativeLibs
+		if len(item.NativeLibs) > 0 {
+			nativeLibs = append([]string{}, item.NativeLibs...)
+		}
+
+		updatedCase, uerr := notesMgr.UpsertCase(notes.UpsertCaseRequest{
+			ID:            targetCase.ID,
+			Name:          targetCase.Name,
+			Description:   targetCase.Description,
+			TargetAPK:     item.FilePath,
+			PackageName:   pkgName,
+			TargetSO:      targetSO,
+			TargetDomain:  targetCase.TargetDomain,
+			APKSHA256:     sha,
+			APKSizeBytes:  sizeBytes,
+			NativeLibs:    nativeLibs,
+			WorkspaceDir:  targetCase.WorkspaceDir,
+			ScopedDomains: targetCase.ScopedDomains,
+			Status:        targetCase.Status,
+		})
+		if uerr != nil {
+			return nil, fmt.Errorf("pkgvault: bind Android package to case: %w", uerr)
+		}
+		_ = notesMgr.SetActiveCase(updatedCase.ID)
+		a.syncWorkspaceManifestIfExists(updatedCase)
+		targetCase = updatedCase
+	} else {
+		// Fill blank package/SO metadata on the case if empty, without clobbering existing Android TargetAPK.
+		needCaseMetaUpdate := (targetCase.PackageName == "" && item.PackageName != "") ||
+			(targetCase.TargetSO == "" && item.PrimarySO != "")
+		if needCaseMetaUpdate {
+			pkgName := targetCase.PackageName
+			if pkgName == "" {
+				pkgName = item.PackageName
+			}
+			targetSO := targetCase.TargetSO
+			if targetSO == "" {
+				targetSO = item.PrimarySO
+			}
+			if updatedCase, uerr := notesMgr.UpsertCase(notes.UpsertCaseRequest{
+				ID:            targetCase.ID,
+				Name:          targetCase.Name,
+				Description:   targetCase.Description,
+				TargetAPK:     targetCase.TargetAPK,
+				PackageName:   pkgName,
+				TargetSO:      targetSO,
+				TargetDomain:  targetCase.TargetDomain,
+				APKSHA256:     targetCase.APKSHA256,
+				APKSizeBytes:  targetCase.APKSizeBytes,
+				NativeLibs:    targetCase.NativeLibs,
+				WorkspaceDir:  targetCase.WorkspaceDir,
+				ScopedDomains: targetCase.ScopedDomains,
+				Status:        targetCase.Status,
+			}); uerr == nil && updatedCase != nil {
+				targetCase = updatedCase
+				a.syncWorkspaceManifestIfExists(updatedCase)
+			}
+		}
+
+		existingArtID := ""
+		for _, art := range targetCase.Artifacts {
+			if art.Module == "pkgvault" && art.Value == item.FilePath {
+				existingArtID = art.ID
+				break
+			}
+		}
+
+		noteParts := []string{
+			fmt.Sprintf("platform=%s format=%s", item.Platform, item.Format),
+		}
+		if item.PackageName != "" {
+			noteParts = append(noteParts, "id="+item.PackageName)
+		}
+		if item.VersionName != "" {
+			noteParts = append(noteParts, "version="+item.VersionName)
+		}
+		if len(item.ABIs) > 0 {
+			noteParts = append(noteParts, "abis="+strings.Join(item.ABIs, ","))
+		}
+		if item.Platform == pkgvault.PlatformIOS && item.FairPlayEncrypted {
+			noteParts = append(noteParts, "fairplay=encrypted")
+		}
+		if len(item.SHA256) >= 12 {
+			noteParts = append(noteParts, "sha256="+item.SHA256[:12])
+		}
+
+		label := fmt.Sprintf("Target Package (%s/%s): %s", item.Platform, item.Format, item.Name)
+		if _, aerr := notesMgr.UpsertArtifact(targetCase.ID, notes.UpsertArtifactRequest{
+			ID:     existingArtID,
+			Kind:   notes.ArtifactKindIoC,
+			Label:  label,
+			Value:  item.FilePath,
+			Module: "pkgvault",
+			Note:   strings.Join(noteParts, " | "),
+			Pinned: true,
+		}); aerr != nil {
+			return nil, fmt.Errorf("pkgvault: pin target artifact to case: %w", aerr)
+		}
+		_ = notesMgr.SetActiveCase(targetCase.ID)
+	}
+
+	boundCaseID := targetCase.ID
+	return mgr.UpdateMeta(pkgvault.UpdateMetaRequest{
+		ID:     item.ID,
+		CaseID: &boundCaseID,
+	})
+}
+
+func (a *App) pkgVaultBaseContext() context.Context {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}

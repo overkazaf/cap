@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/overkazaf/cap/internal/intel"
 )
 
 const (
@@ -24,6 +26,7 @@ const (
 	SwarmExecAdaptive   = "adaptive"   // Default: evidence-driven dependency DAG & precondition gates; runs concurrent only when preconditions are satisfied
 	SwarmExecStaged     = "staged"     // Strict sequential 4-phase dependency waterfall with precondition gates (Static -> Dynamic -> Algo -> Deploy)
 	SwarmExecConcurrent = "concurrent" // Explicit opt-in override: bypass dependency gates and run all selected roles concurrently up to MaxConcurrency
+	SwarmExecOneShot    = "oneshot"    // One-Shot Pure-Static + Verification Reverse mode (community intel scout -> pure static -> clean-room verification tests -> deploy)
 
 	// Swarm session lifecycle statuses.
 	SwarmStatusIdle         = "idle"
@@ -287,7 +290,9 @@ type SwarmSession struct {
 	CaseName              string                      `json:"case_name,omitempty"`
 	Goal                  string                      `json:"goal"`
 	RoleTasks             map[string]string           `json:"role_tasks,omitempty"`
-	ExecutionMode         string                      `json:"execution_mode"`      // "adaptive" | "staged" | "concurrent"
+	ExecutionMode         string                      `json:"execution_mode"`      // "oneshot" | "adaptive" | "staged" | "concurrent"
+	IntelPolicy           *SwarmIntelPolicy           `json:"intel_policy,omitempty"`
+	IntelLeads            []intel.IntelItem           `json:"intel_leads,omitempty"`
 	MaxConcurrency        int                         `json:"max_concurrency"`     // 1..6 (default 4)
 	MaxStepsPerAgent      int                         `json:"max_steps_per_agent"` // 1..200 or -1 (unlimited)
 	InfiniteMode          bool                        `json:"infinite_mode,omitempty"`
@@ -341,6 +346,8 @@ func (s *SwarmSession) Clone() *SwarmSession {
 	if s.SkillIDs != nil {
 		cp.SkillIDs = append([]string(nil), s.SkillIDs...)
 	}
+	cp.IntelPolicy = s.IntelPolicy.Clone()
+	cp.IntelLeads = cloneIntelItems(s.IntelLeads)
 	cp.WorkingMemory = s.WorkingMemory.Clone()
 	cp.Milestones = cloneMilestones(s.Milestones)
 	cp.SteeringHistory = cloneSteeringNotes(s.SteeringHistory)
@@ -370,7 +377,8 @@ type SwarmRunRequest struct {
 	FollowUp            string               `json:"follow_up,omitempty"`
 	TargetRoles         []string             `json:"target_roles,omitempty"`
 	CuratedContext      *SwarmCuratedContext `json:"curated_context,omitempty"`
-	ExecutionMode       string               `json:"execution_mode,omitempty"`      // "adaptive" (default) | "staged" | "concurrent"
+	ExecutionMode       string               `json:"execution_mode,omitempty"`      // "oneshot" | "adaptive" (default) | "staged" | "concurrent"
+	IntelPolicy         *SwarmIntelPolicy    `json:"intel_policy,omitempty"`
 	MaxConcurrency      int                  `json:"max_concurrency,omitempty"`     // 1..6
 	MaxStepsPerAgent    int                  `json:"max_steps_per_agent,omitempty"` // 1..200 or -1
 	InfiniteMode        bool                 `json:"infinite_mode,omitempty"`
@@ -574,12 +582,13 @@ type SwarmRunner struct {
 	compactionKeepRecent    int
 	reporterTickOverride    time.Duration
 
-	fileMu     sync.Mutex // lock order: always acquire fileMu before mu
-	mu         sync.Mutex
-	usage      *UsageStore
-	skillStore *SkillStore
-	onUsage    func(UsageRecord)
-	active     map[string]*activeSwarmRun
+	fileMu        sync.Mutex // lock order: always acquire fileMu before mu
+	mu            sync.Mutex
+	usage         *UsageStore
+	skillStore    *SkillStore
+	intelSearcher SwarmIntelSearcher
+	onUsage       func(UsageRecord)
+	active        map[string]*activeSwarmRun
 }
 
 // NewSwarmRunner constructs a SwarmRunner persisting per-case swarm sessions under <capDir>/ai-swarm/.
@@ -1142,10 +1151,13 @@ func (r *SwarmRunner) RunSwarm(
 	targetRoleList := normalizeSwarmTargetRoles(req.TargetRoles)
 	cfg := r.getConfigSafe()
 	curatedCtx := normalizeSwarmCuratedContext(req.CuratedContext, targetRoleList, cfg.RedactSecrets)
-	if len(targetRoleList) == 0 && curatedCtx != nil && len(curatedCtx.TargetRoles) > 0 {
+	isPreFlightIntelCurated := curatedCtx != nil &&
+		strings.EqualFold(strings.TrimSpace(curatedCtx.SourceRole), "external_intel") &&
+		!req.Resume && followUp == ""
+	if len(targetRoleList) == 0 && curatedCtx != nil && !isPreFlightIntelCurated && len(curatedCtx.TargetRoles) > 0 {
 		targetRoleList = append([]string(nil), curatedCtx.TargetRoles...)
 	}
-	effectiveResume := req.Resume || curatedCtx != nil
+	effectiveResume := req.Resume || (curatedCtx != nil && !isPreFlightIntelCurated)
 	reqRoleTasks, reqRoleTaskKeys := normalizeSwarmRoleTasksInput(req.RoleTasks, cfg.RedactSecrets)
 	if !effectiveResume && followUp == "" && goal == "" && len(targetRoleList) == 0 && len(reqRoleTasks) == 0 {
 		return nil, errors.New("goal is required")
@@ -1199,7 +1211,11 @@ func (r *SwarmRunner) RunSwarm(
 		}
 	}
 
-	// Determine effective role list.
+	// Determine effective execution mode & role list.
+	effectiveExecMode := normalizeSwarmExecMode(req.ExecutionMode)
+	if strings.TrimSpace(req.ExecutionMode) == "" && existing != nil && strings.TrimSpace(existing.ExecutionMode) != "" {
+		effectiveExecMode = normalizeSwarmExecMode(existing.ExecutionMode)
+	}
 	requestedRoles := req.Roles
 	if len(requestedRoles) == 0 && existing != nil && len(existing.Lanes) > 0 {
 		requestedRoles = make([]string, 0, len(existing.Lanes)+len(targetRoleList)+1)
@@ -1210,6 +1226,9 @@ func (r *SwarmRunner) RunSwarm(
 		if curatedCtx != nil && len(targetRoleList) == 0 {
 			requestedRoles = append(requestedRoles, recommendedDownstreamRoles(curatedCtx.SourceRole)...)
 		}
+	} else if len(requestedRoles) == 0 && effectiveExecMode == SwarmExecOneShot {
+		// One-Shot defaults to pure static + clean-room verification tests (no physical device needed).
+		requestedRoles = DefaultOneShotRoles(false)
 	}
 	roleSpecs, err := resolveSwarmRoleSpecs(requestedRoles)
 	if err != nil {
@@ -1522,6 +1541,9 @@ func (r *SwarmRunner) RunSwarm(
 	// Merge normalized per-module RoleTasks into session.RoleTasks and each lane's AssignedTask.
 	applySwarmRoleTasks(session, reqRoleTasks, reqRoleTaskKeys)
 
+	// Resolve and persist effective per-stage external intel policy.
+	session.IntelPolicy = ResolveEffectiveSwarmIntelPolicy(req, existing)
+
 	// Attach operator-curated upstream context onto targeted/downstream lanes and
 	// append a bounded audit record to session.HandoffHistory.
 	curatedTargetSet := make(map[string]bool)
@@ -1539,12 +1561,17 @@ func (r *SwarmRunner) RunSwarm(
 		if len(curatedTargetSet) > 0 {
 			clearSwarmPendingQuestionsLocked(session, curatedTargetSet)
 		}
+		if len(curatedCtx.SelectedIntel) > 0 {
+			session.IntelLeads = mergeUniqueIntelItems(session.IntelLeads, curatedCtx.SelectedIntel)
+			recordIntelLeadsToBlackboardLocked(session, curatedCtx.SelectedIntel, maxStage00BlackboardIntelLeads, cfg.RedactSecrets)
+		}
 		appendSwarmHandoffHistoryLocked(session, SwarmContextHandoffRecord{
 			ID:              generateHarnessID("hof"),
 			SourceRole:      curatedCtx.SourceRole,
 			TargetRoles:     append([]string(nil), curatedTargets...),
 			EvidenceCount:   len(curatedCtx.Evidence),
 			ArtifactCount:   len(curatedCtx.Artifacts),
+			IntelCount:      len(curatedCtx.SelectedIntel),
 			StrictGrounding: curatedCtx.StrictGrounding,
 			OperatorNote:    curatedCtx.OperatorNote,
 			CreatedAt:       curatedCtx.CreatedAt,
@@ -1586,6 +1613,10 @@ func (r *SwarmRunner) RunSwarm(
 		Session:    r.snapshotActive(active),
 		Timestamp:  time.Now().UTC().Format(time.RFC3339),
 	})
+
+	// Pre-Flight Stage 00 Community Intel Scout (non-fatal on offline/error).
+	// Runs when intel policy enables auto_scout_first and no leads were pre-seeded.
+	r.runPreFlightIntelScout(runCtx, active, path, cfg.RedactSecrets, emit)
 
 	// Resolve skills once for the run.
 	activeSkills := r.resolveSwarmSkills(session.SkillIDs)
@@ -2988,6 +3019,8 @@ func normalizeBlackboardKind(rawKind, role, text string) string {
 		return "gateway"
 	case "deploy", "deployment", "docker", "openapi":
 		return "deploy"
+	case "intel", "external_intel", "lead", "reference":
+		return "intel"
 	case "finding", "note":
 		return "finding"
 	}
@@ -3826,12 +3859,30 @@ func buildSwarmLaneUserPromptWithChallenge(
 		fmt.Fprintf(&b, "\n[MASTER COMMANDER ASSIGNED TASK FOR THIS SUB-MODULE]\n%s\nFocus primarily on delivering this assigned sub-task and reporting structured evidence to the Shared Blackboard.\n", clean(assignedTask))
 	}
 
+	if normalizeSwarmExecMode(sess.ExecutionMode) == SwarmExecOneShot {
+		b.WriteByte('\n')
+		b.WriteString(formatOneShotModeDirective(spec))
+		b.WriteByte('\n')
+	}
+
+	if intelDir := formatStageIntelPolicyDirective(sess.IntelPolicy, spec.Role); intelDir != "" {
+		b.WriteByte('\n')
+		b.WriteString(intelDir)
+		b.WriteByte('\n')
+	}
+
 	if laneInjectedCtx != nil {
 		if curatedPrompt := FormatCuratedContextPrompt(laneInjectedCtx); curatedPrompt != "" {
 			b.WriteByte('\n')
 			b.WriteString(curatedPrompt)
 			b.WriteByte('\n')
 		}
+	}
+
+	if leadsPrompt := formatStage00IntelLeadsPrompt(sess.IntelLeads, clean); leadsPrompt != "" {
+		b.WriteByte('\n')
+		b.WriteString(leadsPrompt)
+		b.WriteByte('\n')
 	}
 
 	if ctxSum := strings.TrimSpace(caseContextSummary); ctxSum != "" {
@@ -4648,6 +4699,8 @@ func resolveSwarmRoleSpecs(requested []string) ([]SwarmRoleSpec, error) {
 
 func normalizeSwarmExecMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case SwarmExecOneShot, "one-shot", "one_shot", "static_verify":
+		return SwarmExecOneShot
 	case SwarmExecConcurrent, "parallel", "all":
 		return SwarmExecConcurrent
 	case SwarmExecStaged, "sequential", "waterfall":

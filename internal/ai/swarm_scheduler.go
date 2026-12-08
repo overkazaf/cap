@@ -478,6 +478,10 @@ func EvaluateLaneGate(
 			res.GateReason = localizedGateText(locale,
 				"前置轮次静态与动态证据均已验证，03 算法还原可并行精炼",
 				"Prior-round static and dynamic milestones verified; 03 Algo Restorer ready for parallel refinement")
+		} else if execMode == SwarmExecOneShot && !roleSet[SwarmRoleDynamic] {
+			res.GateReason = localizedGateText(locale,
+				"One-Shot 纯静态模式：01 静态分析证据已就绪（无需 02 动态真机），03 算法还原开始离线推导与验证测试",
+				"One-Shot pure-static mode: 01 Static Analyst evidence ready (no 02 Dynamic Debugger required); 03 Algo Restorer proceeding to clean-room derivation and local verification tests")
 		} else if roleSet[SwarmRoleStatic] && roleSet[SwarmRoleDynamic] {
 			res.GateReason = localizedGateText(locale,
 				"01 静态分析与 02 动态调试证据均已就绪，满足算法还原前置条件",

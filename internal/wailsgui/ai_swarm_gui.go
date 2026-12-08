@@ -1,6 +1,7 @@
 package wailsgui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	goruntime "runtime"
@@ -148,10 +149,51 @@ func (a *App) hydrateSwarmRequest(req ai.SwarmRunRequest, existing *ai.SwarmSess
 }
 
 func (a *App) makeSwarmToolProvider(toolCtx *agentToolContext) ai.SwarmToolProvider {
+	return a.makeSwarmToolProviderWithPolicy(toolCtx, nil)
+}
+
+func (a *App) makeSwarmToolProviderWithPolicy(toolCtx *agentToolContext, policy *ai.SwarmIntelPolicy) ai.SwarmToolProvider {
 	allSpecs := allExpertToolSpecs()
-	handler := a.makeAllExpertToolHandler(toolCtx)
+	intelSpecs := intelExpertToolSpecs()
+	baseHandler := a.makeAllExpertToolHandler(toolCtx)
+	var normPolicy *ai.SwarmIntelPolicy
+	if policy != nil {
+		normPolicy = policy.Clone().Normalize()
+	}
+
 	return func(role string) ([]ai.AgentToolSpec, ai.AgentToolHandler) {
-		return filterToolsForRoleV2(role, allSpecs), handler
+		roleSpecs := filterToolsForRoleV2(role, allSpecs)
+		roleEnabled := normPolicy != nil && normPolicy.IsRoleEnabled(role)
+		if roleEnabled {
+			roleSpecs = append(roleSpecs, intelSpecs...)
+		}
+		allowedSources := normPolicy.SourcesForRole(role)
+		maxPerSrcCap := 0
+		if normPolicy != nil {
+			maxPerSrcCap = normPolicy.MaxPerSource
+		}
+
+		roleHandler := func(ctx context.Context, call ai.AgentToolCall) (string, error) {
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			toolName := strings.TrimSpace(call.Tool)
+			if toolName == "intel_search" || toolName == "intel_fetch" {
+				if !roleEnabled {
+					return "", fmt.Errorf("external intel tool %q is disabled for role %q by intel policy", toolName, role)
+				}
+				args := call.Args
+				if args == nil {
+					args = map[string]any{}
+				}
+				if toolName == "intel_search" {
+					return a.toolIntelSearch(ctx, args, allowedSources, maxPerSrcCap)
+				}
+				return a.toolIntelFetch(ctx, args)
+			}
+			return baseHandler(ctx, call)
+		}
+		return roleSpecs, roleHandler
 	}
 }
 
@@ -203,6 +245,27 @@ func (a *App) GetAISwarmStageDossier(caseID, role string) (*ai.SwarmStageDossier
 	return ai.BuildSwarmStageDossier(sess, caseObj, wsDir, role), nil
 }
 
+// PreviewStageArtifact safely previews up to 64 KiB of an allowlisted on-disk
+// stage artifact for the Stage Dossier & Context Handoff Drawer (with secret
+// redaction for text files and safe magic/size/sha256 summaries for binaries).
+func (a *App) PreviewStageArtifact(caseID, artifactPath string) (*ai.SwarmArtifactPreview, error) {
+	resolvedCaseID := a.resolveAgentCaseID(caseID)
+	var sess *ai.SwarmSession
+	if mgr, err := a.ensureAIManager(); err == nil && mgr != nil {
+		if loaded, sErr := mgr.GetSwarmSession(resolvedCaseID); sErr == nil {
+			sess = loaded
+		}
+	}
+	caseObj := a.lookupCaseForHarness(resolvedCaseID)
+	wsDir := ""
+	if resolvedCaseID != "" {
+		if dir, wsErr := a.resolveWorkspaceDir(resolvedCaseID); wsErr == nil {
+			wsDir = strings.TrimSpace(dir)
+		}
+	}
+	return ai.PreviewSwarmStageArtifact(sess, caseObj, wsDir, artifactPath), nil
+}
+
 // StartAISwarm hydrates case context and launches, resumes, or continues a 4-phase
 // concurrent multi-agent RE swarm campaign, streaming live EventAISwarm ("ai:agent-swarm") updates.
 func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
@@ -211,7 +274,10 @@ func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
 		return nil, err
 	}
 	var existing *ai.SwarmSession
-	if req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0 || req.CuratedContext != nil {
+	isPreFlightIntelCurated := req.CuratedContext != nil &&
+		strings.EqualFold(strings.TrimSpace(req.CuratedContext.SourceRole), "external_intel") &&
+		!req.Resume && strings.TrimSpace(req.FollowUp) == ""
+	if req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0 || (req.CuratedContext != nil && !isPreFlightIntelCurated) {
 		if prev, pErr := mgr.GetSwarmSession(a.resolveAgentCaseID(req.CaseID)); pErr == nil && prev != nil {
 			existing = prev
 		}
@@ -225,7 +291,8 @@ func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
 		TargetSO:     req.TargetSO,
 		DeviceSerial: req.DeviceSerial,
 	})
-	provider := a.makeSwarmToolProvider(toolCtx)
+	effectivePolicy := ai.ResolveEffectiveSwarmIntelPolicy(req, existing)
+	provider := a.makeSwarmToolProviderWithPolicy(toolCtx, effectivePolicy)
 	return mgr.RunSwarm(a.appBaseContext(), req, provider, a.emitSwarmEvent)
 }
 

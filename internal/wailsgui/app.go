@@ -17,6 +17,7 @@ import (
 	"github.com/overkazaf/cap/internal/exectrace"
 	"github.com/overkazaf/cap/internal/frida"
 	"github.com/overkazaf/cap/internal/gateway"
+	"github.com/overkazaf/cap/internal/intel"
 	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/pipeline"
 	"github.com/overkazaf/cap/internal/pkgvault"
@@ -94,6 +95,7 @@ type App struct {
 	gatewayMgr   *gateway.Manager
 	reconMgr     *recon.Manager
 	aiMgr        *ai.Manager
+	intelClient  *intel.Client
 	notesMgr     *notes.Manager
 	pipelineMgr  *pipeline.Manager
 	pkgVault     *pkgvault.Manager
@@ -186,10 +188,12 @@ func NewApp(st store.Store) *App {
 		gatewayMgr:       gatewayMgr,
 		reconMgr:         reconMgr,
 		aiMgr:            aiMgr,
+		intelClient:      intel.NewClient(),
 		notesMgr:         notesMgr,
 	}
 	if app.aiMgr != nil {
 		app.aiMgr.SetWorkspaceDirResolver(app.resolveWorkspaceDir)
+		app.aiMgr.SetIntelClient(app.intelClient)
 	}
 	return app
 }

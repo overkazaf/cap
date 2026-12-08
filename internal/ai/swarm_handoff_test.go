@@ -1101,3 +1101,100 @@ func TestSwarmCuratedContextConfidenceIntNormalization(t *testing.T) {
 		}
 	}
 }
+
+func TestSwarmStageDossierPreviewArtifactSecurityAndRedaction(t *testing.T) {
+	wsDir := t.TempDir()
+	scriptsDir := filepath.Join(wsDir, "scripts")
+	binariesDir := filepath.Join(wsDir, "binaries")
+	if err := os.MkdirAll(scriptsDir, 0o700); err != nil {
+		t.Fatalf("mkdir scripts: %v", err)
+	}
+	if err := os.MkdirAll(binariesDir, 0o700); err != nil {
+		t.Fatalf("mkdir binaries: %v", err)
+	}
+
+	// 1. Text artifact containing secrets -> redacted preview.
+	pyPath := filepath.Join(scriptsDir, "sign_verify.py")
+	pyBody := "# clean-room signer\nAPI_KEY = \"sk-supersecret1234567890abcdef\"\nAUTH = \"Bearer tok_secret_payload_12345\"\nprint('ok')\n"
+	if err := os.WriteFile(pyPath, []byte(pyBody), 0o600); err != nil {
+		t.Fatalf("write sign_verify.py: %v", err)
+	}
+
+	// 2. Large text artifact > 64 KiB -> truncated cleanly.
+	bigLog := filepath.Join(scriptsDir, "huge.log")
+	if err := os.WriteFile(bigLog, []byte(strings.Repeat("LINE-OK\n", 10000)), 0o600); err != nil {
+		t.Fatalf("write huge.log: %v", err)
+	}
+
+	// 3. Binary ELF .so artifact -> is_binary=true with safe summary, no NUL bytes.
+	elfPath := filepath.Join(binariesDir, "libsign.so")
+	elfBytes := append([]byte{0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0}, make([]byte, 128)...)
+	if err := os.WriteFile(elfPath, elfBytes, 0o600); err != nil {
+		t.Fatalf("write libsign.so: %v", err)
+	}
+
+	// 4. Outside-allowlist file & symlink escape attempts.
+	outsideFile, err := filepath.Abs("swarm_handoff.go")
+	if err != nil {
+		t.Fatalf("Abs(swarm_handoff.go): %v", err)
+	}
+	wsSymlink := filepath.Join(scriptsDir, "escape.py")
+	if err := os.Symlink(outsideFile, wsSymlink); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	linkParentBase := t.TempDir()
+	linkEtc := filepath.Join(linkParentBase, "etc_link")
+	if err := os.Symlink("/etc", linkEtc); err != nil {
+		t.Fatalf("symlink /etc: %v", err)
+	}
+
+	sess := &SwarmSession{ID: "swm-prev", CaseID: "case-prev"}
+
+	// Verify text preview + secret redaction.
+	prevText := PreviewSwarmStageArtifact(sess, nil, wsDir, "scripts/sign_verify.py")
+	if prevText.Error != "" {
+		t.Fatalf("expected clean text preview, got error: %q", prevText.Error)
+	}
+	if prevText.IsBinary || prevText.Truncated {
+		t.Fatalf("expected non-binary, non-truncated preview: %+v", prevText)
+	}
+	if strings.Contains(prevText.Content, "sk-supersecret1234567890abcdef") || strings.Contains(prevText.Content, "tok_secret_payload_12345") {
+		t.Fatalf("secrets leaked in artifact preview: %q", prevText.Content)
+	}
+	if !strings.Contains(prevText.Content, "print('ok')") || prevText.SHA256Prefix == "" || prevText.SizeBytes != int64(len(pyBody)) {
+		t.Fatalf("unexpected text preview metadata/content: %+v", prevText)
+	}
+
+	// Verify 64 KiB truncation.
+	prevBig := PreviewSwarmStageArtifact(sess, nil, wsDir, "scripts/huge.log")
+	if prevBig.Error != "" || !prevBig.Truncated || prevBig.IsBinary {
+		t.Fatalf("expected truncated non-binary preview for huge.log, got %+v", prevBig)
+	}
+	if len(prevBig.Content) > maxArtifactPreviewBytes {
+		t.Fatalf("truncated preview exceeded 64 KiB cap: len=%d", len(prevBig.Content))
+	}
+
+	// Verify binary ELF detection.
+	prevBin := PreviewSwarmStageArtifact(sess, nil, wsDir, "binaries/libsign.so")
+	if prevBin.Error != "" || !prevBin.IsBinary || prevBin.Truncated {
+		t.Fatalf("expected binary preview for libsign.so, got %+v", prevBin)
+	}
+	if strings.ContainsRune(prevBin.Content, '\x00') || !strings.Contains(prevBin.Content, "ELF binary") {
+		t.Fatalf("expected safe ELF summary without NUL bytes, got %q", prevBin.Content)
+	}
+
+	// Verify outside-allowlist, traversal, sensitive path, and symlink rejections.
+	rejectedPaths := []string{
+		outsideFile,
+		"/etc/hosts",
+		"../swarm_handoff.go",
+		"scripts/escape.py",
+		filepath.Join(linkEtc, "hosts"),
+	}
+	for _, badPath := range rejectedPaths {
+		res := PreviewSwarmStageArtifact(sess, nil, wsDir, badPath)
+		if res.Error == "" || res.Content != "" {
+			t.Errorf("expected rejection for %q, got %+v", badPath, res)
+		}
+	}
+}

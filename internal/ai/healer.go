@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/overkazaf/cap/internal/intel"
 )
 
 var (
@@ -166,6 +168,23 @@ func (m *Manager) SetWorkspaceDirResolver(fn WorkspaceDirResolver) {
 	if m.harness != nil {
 		m.harness.SetWorkspaceDirResolver(fn)
 	}
+}
+
+// SetIntelClient attaches an external intelligence client to the manager's SwarmRunner
+// for Stage 00 Pre-Flight Community Intel Scouting.
+func (m *Manager) SetIntelClient(c *intel.Client) {
+	if m == nil || m.swarm == nil {
+		return
+	}
+	m.swarm.SetIntelClient(c)
+}
+
+// SetIntelSearcher attaches a custom SwarmIntelSearcher to the manager's SwarmRunner.
+func (m *Manager) SetIntelSearcher(s SwarmIntelSearcher) {
+	if m == nil || m.swarm == nil {
+		return
+	}
+	m.swarm.SetIntelSearcher(s)
 }
 
 // GetSwarmSession loads the persisted or live active swarm session for caseID.

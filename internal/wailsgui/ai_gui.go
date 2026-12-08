@@ -22,6 +22,7 @@ func (a *App) ensureAIManager() (*ai.Manager, error) {
 
 	if mgr != nil {
 		mgr.SetWorkspaceDirResolver(a.resolveWorkspaceDir)
+		mgr.SetIntelClient(a.ensureIntelClient())
 		return mgr, nil
 	}
 	created, err := ai.NewManager(capDir)
@@ -29,6 +30,7 @@ func (a *App) ensureAIManager() (*ai.Manager, error) {
 		return nil, err
 	}
 	created.SetWorkspaceDirResolver(a.resolveWorkspaceDir)
+	created.SetIntelClient(a.ensureIntelClient())
 	a.mu.Lock()
 	if a.aiMgr == nil {
 		a.aiMgr = created
@@ -36,6 +38,7 @@ func (a *App) ensureAIManager() (*ai.Manager, error) {
 	mgr = a.aiMgr
 	a.mu.Unlock()
 	mgr.SetWorkspaceDirResolver(a.resolveWorkspaceDir)
+	mgr.SetIntelClient(a.ensureIntelClient())
 	return mgr, nil
 }
 

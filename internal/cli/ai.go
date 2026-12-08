@@ -22,6 +22,7 @@ import (
 	"github.com/overkazaf/cap/internal/fsutil"
 	"github.com/overkazaf/cap/internal/gateway"
 	"github.com/overkazaf/cap/internal/i18n"
+	"github.com/overkazaf/cap/internal/intel"
 	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/tui"
 )
@@ -1584,6 +1585,9 @@ func newAISwarmCmd() *cobra.Command {
 		reporterEnabled  bool
 		reporterInterval int
 		reporterProfile  string
+		intelEnabled     bool
+		intelSourcesCSV  string
+		noAutoScout      bool
 		jsonOut          bool
 	)
 
@@ -1600,18 +1604,27 @@ func newAISwarmCmd() *cobra.Command {
 				return fmt.Errorf("--goal is required (unless --resume or --follow-up is specified)")
 			}
 
-			execMode := strings.ToLower(strings.TrimSpace(mode))
-			if execMode == "" {
+			rawMode := strings.ToLower(strings.TrimSpace(mode))
+			var execMode string
+			switch rawMode {
+			case "", ai.SwarmExecAdaptive:
 				execMode = ai.SwarmExecAdaptive
-			}
-			if execMode != ai.SwarmExecAdaptive && execMode != ai.SwarmExecStaged && execMode != ai.SwarmExecConcurrent {
-				return fmt.Errorf("invalid --mode %q (expected adaptive, staged, or concurrent)", mode)
+			case ai.SwarmExecStaged:
+				execMode = ai.SwarmExecStaged
+			case ai.SwarmExecConcurrent:
+				execMode = ai.SwarmExecConcurrent
+			case ai.SwarmExecOneShot, "one-shot", "one_shot", "static_verify":
+				execMode = ai.SwarmExecOneShot
+			default:
+				return fmt.Errorf("invalid --mode %q (expected oneshot, adaptive, staged, or concurrent)", mode)
 			}
 
 			mgr, err := openAIManager()
 			if err != nil {
 				return err
 			}
+			intelClient := newIntelClientCLI()
+			mgr.SetIntelClient(intelClient)
 
 			resolvedCaseID, caseName, caseAPK, casePkg, caseSO, ctxSummary := resolveCLICaseContext(caseID, mgr, false)
 			effAPK := strings.TrimSpace(apkPath)
@@ -1657,7 +1670,18 @@ func newAISwarmCmd() *cobra.Command {
 				}
 			}
 
-			provider := buildCLISwarmToolProvider(resolvedCaseID, effAPK)
+			var intelPolicy *ai.SwarmIntelPolicy
+			if execMode == ai.SwarmExecOneShot || intelEnabled || strings.TrimSpace(intelSourcesCSV) != "" || cmd.Flags().Changed("no-auto-scout") {
+				enabled := execMode == ai.SwarmExecOneShot || intelEnabled || strings.TrimSpace(intelSourcesCSV) != ""
+				intelPolicy = (&ai.SwarmIntelPolicy{
+					Enabled:        enabled,
+					Sources:        splitCommaListCLI(intelSourcesCSV),
+					AutoScoutFirst: !noAutoScout,
+					MaxPerSource:   4,
+				}).Normalize()
+			}
+
+			provider := buildCLISwarmToolProviderWithIntel(resolvedCaseID, effAPK, intelClient, intelPolicy)
 
 			var emit func(ai.SwarmEvent)
 			if !jsonOut {
@@ -1734,6 +1758,7 @@ func newAISwarmCmd() *cobra.Command {
 				Goal:               cleanGoal,
 				FollowUp:           cleanFollowUp,
 				ExecutionMode:      execMode,
+				IntelPolicy:        intelPolicy,
 				MaxConcurrency:     concurrency,
 				MaxStepsPerAgent:   maxSteps,
 				InfiniteMode:       infinite,
@@ -1852,8 +1877,8 @@ func newAISwarmCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&goal, "goal", "", "end-to-end reverse-engineering mission goal")
-	cmd.Flags().StringVar(&mode, "mode", ai.SwarmExecAdaptive, "execution mode: adaptive | staged | concurrent")
-	cmd.Flags().StringVar(&rolesCSV, "roles", "", "comma-separated specialist roles (default all 4: static-analyst,dynamic-debugger,algo-restorer,service-deployer)")
+	cmd.Flags().StringVar(&mode, "mode", ai.SwarmExecAdaptive, "execution mode: oneshot | adaptive | staged | concurrent")
+	cmd.Flags().StringVar(&rolesCSV, "roles", "", "comma-separated specialist roles (default all 4; oneshot defaults to static-analyst,algo-restorer,service-deployer)")
 	cmd.Flags().StringArrayVar(&roleModelArgs, "role-model", nil, "per-role model profile override (repeatable: role=profile)")
 	cmd.Flags().StringVar(&profileID, "profile", "", "default AI profile ID for all unmapped roles and lead synthesis")
 	cmd.Flags().IntVar(&concurrency, "concurrency", 4, "max concurrent specialist lanes (1..6)")
@@ -1871,11 +1896,18 @@ func newAISwarmCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&reporterEnabled, "reporter", true, "enable sidecar progress reporter agent for periodic 3D briefings")
 	cmd.Flags().IntVar(&reporterInterval, "reporter-interval", ai.DefaultSwarmReporterIntervalSec, "sidecar progress reporter interval in seconds (15..600)")
 	cmd.Flags().StringVar(&reporterProfile, "reporter-profile", "", "optional dedicated fast AI profile ID for the sidecar progress reporter")
+	cmd.Flags().BoolVar(&intelEnabled, "intel", false, "enable external intelligence lookup (GitHub/arXiv/CodeShare/community) for swarm specialists")
+	cmd.Flags().StringVar(&intelSourcesCSV, "intel-sources", "", "comma-separated external intel sources: github,arxiv,codeshare,community")
+	cmd.Flags().BoolVar(&noAutoScout, "no-auto-scout", false, "disable Stage 00 pre-flight community intel auto-scout")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "output JSON")
 	return cmd
 }
 
 func buildCLISwarmToolProvider(defaultCaseID, defaultAPK string) ai.SwarmToolProvider {
+	return buildCLISwarmToolProviderWithIntel(defaultCaseID, defaultAPK, nil, nil)
+}
+
+func buildCLISwarmToolProviderWithIntel(defaultCaseID, defaultAPK string, intelClient *intel.Client, policy *ai.SwarmIntelPolicy) ai.SwarmToolProvider {
 	allTools := []ai.AgentToolSpec{
 		{
 			Name:        "apk_inspect",
@@ -2200,20 +2232,118 @@ func buildCLISwarmToolProvider(defaultCaseID, defaultAPK string) ai.SwarmToolPro
 		}
 	}
 
+	intelTools := []ai.AgentToolSpec{
+		{
+			Name:        "intel_search",
+			Description: "Search external RE knowledge sources (GitHub, arXiv, CodeShare, community) within stage intel policy.",
+			ArgsHint:    `{"query": "android x-sign native algorithm", "sources": ["github", "arxiv", "codeshare"], "max_per_src": 4}`,
+		},
+		{
+			Name:        "intel_fetch",
+			Description: "Safely fetch bounded plain text (<=256 KiB, HTTPS-only, SSRF-protected) from an external doc URL.",
+			ArgsHint:    `{"url": "https://arxiv.org/abs/2501.00001"}`,
+		},
+	}
+
+	var normPolicy *ai.SwarmIntelPolicy
+	if policy != nil {
+		normPolicy = policy.Clone().Normalize()
+	}
+
 	return func(role string) ([]ai.AgentToolSpec, ai.AgentToolHandler) {
 		allow, ok := roleAllow[strings.ToLower(strings.TrimSpace(role))]
+		var out []ai.AgentToolSpec
 		if !ok {
-			cp := make([]ai.AgentToolSpec, len(allTools))
-			copy(cp, allTools)
-			return cp, handler
-		}
-		out := make([]ai.AgentToolSpec, 0, len(allow))
-		for _, spec := range allTools {
-			if allow[spec.Name] {
-				out = append(out, spec)
+			out = make([]ai.AgentToolSpec, len(allTools))
+			copy(out, allTools)
+		} else {
+			out = make([]ai.AgentToolSpec, 0, len(allow)+len(intelTools))
+			for _, spec := range allTools {
+				if allow[spec.Name] {
+					out = append(out, spec)
+				}
 			}
 		}
-		return out, handler
+
+		roleEnabled := normPolicy != nil && normPolicy.IsRoleEnabled(role)
+		if roleEnabled {
+			out = append(out, intelTools...)
+		}
+		allowedSources := normPolicy.SourcesForRole(role)
+		maxPerSrcCap := 0
+		if normPolicy != nil {
+			maxPerSrcCap = normPolicy.MaxPerSource
+		}
+
+		roleHandler := func(ctx context.Context, call ai.AgentToolCall) (string, error) {
+			toolName := strings.TrimSpace(call.Tool)
+			if toolName == "intel_search" || toolName == "intel_fetch" {
+				if !roleEnabled {
+					return "", fmt.Errorf("external intel tool %q is disabled for role %q", toolName, role)
+				}
+				ic := intelClient
+				if ic == nil {
+					ic = newIntelClientCLI()
+				}
+				args := call.Args
+				if args == nil {
+					args = map[string]any{}
+				}
+				if toolName == "intel_search" {
+					q, _ := args["query"].(string)
+					q = strings.TrimSpace(q)
+					if q == "" {
+						return "", fmt.Errorf("query is required")
+					}
+					var reqSrcs []string
+					switch raw := args["sources"].(type) {
+					case string:
+						reqSrcs = splitCommaListCLI(raw)
+					case []string:
+						reqSrcs = raw
+					case []any:
+						for _, elem := range raw {
+							if s, ok := elem.(string); ok {
+								reqSrcs = append(reqSrcs, s)
+							}
+						}
+					}
+					effSrcs := intel.IntersectSources(reqSrcs, allowedSources)
+					if len(effSrcs) == 0 {
+						return "", fmt.Errorf("requested intel sources are not permitted for role %q", role)
+					}
+					maxN := maxPerSrcCap
+					if mv, ok := args["max_per_src"].(float64); ok && int(mv) > 0 {
+						if maxN <= 0 || int(mv) < maxN {
+							maxN = int(mv)
+						}
+					}
+					hint, _ := args["target_hint"].(string)
+					resp, err := ic.Search(ctx, intel.SearchRequest{
+						Query:      q,
+						Sources:    effSrcs,
+						MaxPerSrc:  maxN,
+						TargetHint: strings.TrimSpace(hint),
+					})
+					if err != nil {
+						return "", err
+					}
+					raw, _ := json.Marshal(resp)
+					redacted, _ := ai.RedactSecrets(string(raw))
+					return redacted, nil
+				}
+				rawURL, _ := args["url"].(string)
+				doc, err := ic.FetchSafeDocument(ctx, strings.TrimSpace(rawURL))
+				if err != nil {
+					return "", err
+				}
+				raw, _ := json.Marshal(doc)
+				redacted, _ := ai.RedactSecrets(string(raw))
+				return redacted, nil
+			}
+			return handler(ctx, call)
+		}
+		return out, roleHandler
 	}
 }
 

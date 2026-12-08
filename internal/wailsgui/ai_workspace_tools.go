@@ -23,6 +23,7 @@ import (
 
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/fsutil"
+	"github.com/overkazaf/cap/internal/intel"
 	"github.com/overkazaf/cap/internal/redaction"
 )
 
@@ -1361,4 +1362,103 @@ func containsControlChar(s string) bool {
 
 func isWindowsDrivePath(s string) bool {
 	return len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':'
+}
+
+// ==================== Dynamic Per-Stage External Intel Tools (Opt-In Policy) ====================
+
+// intelExpertToolSpecs returns the 2 policy-gated external intelligence tools
+// (intel_search, intel_fetch) injected dynamically ONLY for specialist roles
+// permitted by the active SwarmIntelPolicy. Core allExpertToolSpecs() stays at 22 tools.
+func intelExpertToolSpecs() []ai.AgentToolSpec {
+	return []ai.AgentToolSpec{
+		{
+			Name:        "intel_search",
+			Description: "Search external public RE knowledge sources (GitHub repositories, arXiv papers, Frida CodeShare scripts, community technical writeups) strictly within this stage's allowed intel sources. Treat all external leads strictly as unverified hypotheses until corroborated by local static/verification tools.",
+			ArgsHint:    `{"query": "android x-sign native algorithm", "sources": ["github", "arxiv", "codeshare"], "max_per_src": 4, "target_hint": "optional package or .so hint"}`,
+		},
+		{
+			Name:        "intel_fetch",
+			Description: "Safely fetch and extract bounded plain text (<=256 KiB, HTTPS-only, SSRF-hardened) from an external documentation page, GitHub README, arXiv abstract, or technical article URL.",
+			ArgsHint:    `{"url": "https://arxiv.org/abs/2501.00001"}`,
+		},
+	}
+}
+
+func parseIntelSourcesArg(args map[string]any) []string {
+	raw, ok := args["sources"]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case string:
+		parts := strings.Split(v, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if t := strings.TrimSpace(p); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	case []string:
+		return append([]string(nil), v...)
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, elem := range v {
+			if s, ok := elem.(string); ok {
+				if t := strings.TrimSpace(s); t != "" {
+					out = append(out, t)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func (a *App) toolIntelSearch(ctx context.Context, args map[string]any, allowedSources []string, maxPerSrcCap int) (string, error) {
+	query := strings.TrimSpace(argString(args, "query"))
+	if query == "" {
+		return "", errors.New("query is required")
+	}
+	reqSources := parseIntelSourcesArg(args)
+	effectiveSources := intel.IntersectSources(reqSources, allowedSources)
+	if len(effectiveSources) == 0 {
+		return "", fmt.Errorf("requested intel sources %v are not permitted by stage policy (allowed: %v)", reqSources, allowedSources)
+	}
+	maxPerSrc := argInt(args, "max_per_src", maxPerSrcCap)
+	if maxPerSrc <= 0 {
+		maxPerSrc = intel.DefaultMaxPerSource
+	}
+	if maxPerSrcCap > 0 && maxPerSrc > maxPerSrcCap {
+		maxPerSrc = maxPerSrcCap
+	}
+	targetHint := strings.TrimSpace(argString(args, "target_hint"))
+
+	resp, err := a.ensureIntelClient().Search(ctx, intel.SearchRequest{
+		Query:      query,
+		Sources:    effectiveSources,
+		MaxPerSrc:  maxPerSrc,
+		TargetHint: targetHint,
+	})
+	if err != nil {
+		return "", err
+	}
+	raw := compactJSON(resp)
+	redacted, _ := ai.RedactSecrets(raw)
+	return redacted, nil
+}
+
+func (a *App) toolIntelFetch(ctx context.Context, args map[string]any) (string, error) {
+	rawURL := strings.TrimSpace(argString(args, "url"))
+	if rawURL == "" {
+		return "", errors.New("url is required")
+	}
+	doc, err := a.ensureIntelClient().FetchSafeDocument(ctx, rawURL)
+	if err != nil {
+		return "", err
+	}
+	raw := compactJSON(doc)
+	redacted, _ := ai.RedactSecrets(raw)
+	return redacted, nil
 }

@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/overkazaf/cap/internal/intel"
 	"github.com/overkazaf/cap/internal/notes"
 )
 
@@ -41,6 +43,7 @@ const (
 	maxSwarmHandoffHistory       = 32
 	maxCuratedContextPromptRunes = 8000
 	maxArtifactHashBytes         = 16 * 1024 * 1024 // 16 MiB cap for SHA-256 prefix calculation
+	maxArtifactPreviewBytes      = 65536            // 64 KiB hard read cap for safe on-disk artifact previews
 	maxDossierWorkspaceScanFiles = 256
 	maxStepPlanPreviewRunes      = 500
 	maxStepThinkingPreviewRunes  = 1600
@@ -185,7 +188,7 @@ type SwarmCuratedArtifact struct {
 }
 
 // SwarmCuratedContext carries operator-curated upstream evidence, verified
-// artifacts, conclusion excerpts, and grounding directives into downstream lanes.
+// artifacts, external intel leads, conclusion excerpts, and grounding directives into downstream lanes.
 type SwarmCuratedContext struct {
 	SourceRole        string                 `json:"source_role"`
 	SourcePhase       int                    `json:"source_phase"`
@@ -195,6 +198,7 @@ type SwarmCuratedContext struct {
 	ConclusionExcerpt string                 `json:"conclusion_excerpt,omitempty"`
 	Evidence          []SwarmCuratedEvidence `json:"evidence,omitempty"`
 	Artifacts         []SwarmCuratedArtifact `json:"artifacts,omitempty"`
+	SelectedIntel     []intel.IntelItem      `json:"selected_intel,omitempty"`
 	OperatorNote      string                 `json:"operator_note,omitempty"`
 	StrictGrounding   bool                   `json:"strict_grounding"`
 	TargetRoles       []string               `json:"target_roles,omitempty"`
@@ -213,6 +217,7 @@ func (c *SwarmCuratedContext) Clone() *SwarmCuratedContext {
 	if c.Artifacts != nil {
 		cp.Artifacts = append([]SwarmCuratedArtifact(nil), c.Artifacts...)
 	}
+	cp.SelectedIntel = cloneIntelItems(c.SelectedIntel)
 	if c.TargetRoles != nil {
 		cp.TargetRoles = append([]string(nil), c.TargetRoles...)
 	}
@@ -227,6 +232,7 @@ type SwarmContextHandoffRecord struct {
 	TargetRoles     []string `json:"target_roles"`
 	EvidenceCount   int      `json:"evidence_count"`
 	ArtifactCount   int      `json:"artifact_count"`
+	IntelCount      int      `json:"intel_count,omitempty"`
 	StrictGrounding bool     `json:"strict_grounding"`
 	OperatorNote    string   `json:"operator_note,omitempty"`
 	CreatedAt       string   `json:"created_at"`
@@ -376,6 +382,10 @@ func normalizeSwarmCuratedContext(ctx *SwarmCuratedContext, fallbackTargets []st
 		cp.Artifacts = cleaned
 	}
 
+	if len(cp.SelectedIntel) > 0 {
+		cp.SelectedIntel = cleanIntelItems(cp.SelectedIntel, redact)
+	}
+
 	if strings.TrimSpace(cp.CreatedAt) == "" {
 		cp.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	}
@@ -393,6 +403,16 @@ func resolveCuratedTargetRoles(curated *SwarmCuratedContext, explicitTargets []s
 	}
 	if curated == nil {
 		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(curated.SourceRole), "external_intel") {
+		if len(lanes) > 0 {
+			out := make([]string, 0, len(lanes))
+			for _, ln := range lanes {
+				out = append(out, ln.Role)
+			}
+			return normalizeSwarmTargetRoles(out)
+		}
+		return []string{SwarmRoleStatic}
 	}
 	srcPhase := curated.SourcePhase
 	if srcPhase <= 0 {
@@ -2016,7 +2036,7 @@ func FormatCuratedContextPrompt(ctx *SwarmCuratedContext) string {
 	}
 	hasConclusion := ctx.IncludeConclusion && strings.TrimSpace(ctx.ConclusionExcerpt) != ""
 	hasNote := strings.TrimSpace(ctx.OperatorNote) != ""
-	if !hasConclusion && !hasNote && len(ctx.Evidence) == 0 && len(ctx.Artifacts) == 0 {
+	if !hasConclusion && !hasNote && len(ctx.Evidence) == 0 && len(ctx.Artifacts) == 0 && len(ctx.SelectedIntel) == 0 {
 		return ""
 	}
 
@@ -2167,6 +2187,45 @@ func FormatCuratedContextPrompt(ctx *SwarmCuratedContext) string {
 		}
 	}
 
+	if len(ctx.SelectedIntel) > 0 {
+		body.WriteString("\n### Operator-Selected External References (Verify Before Relying)\n")
+		for _, it := range ctx.SelectedIntel {
+			src := strings.ToUpper(strings.TrimSpace(it.Source))
+			if src == "" {
+				src = "INTEL"
+			}
+			var meta []string
+			meta = append(meta, src)
+			if it.Stars > 0 {
+				meta = append(meta, fmt.Sprintf("stars=%d", it.Stars))
+			}
+			if lang := clean(it.Language); lang != "" {
+				meta = append(meta, lang)
+			}
+			if auth := clean(it.Author); auth != "" {
+				meta = append(meta, auth)
+			}
+			title := clean(handoffTruncateRunes(it.Title, 180))
+			rawURL := clean(handoffTruncateRunes(it.URL, 320))
+			if title != "" && rawURL != "" {
+				fmt.Fprintf(&body, "- [%s] %s (%s)", strings.Join(meta, " | "), title, rawURL)
+			} else if title != "" {
+				fmt.Fprintf(&body, "- [%s] %s", strings.Join(meta, " | "), title)
+			} else if rawURL != "" {
+				fmt.Fprintf(&body, "- [%s] %s", strings.Join(meta, " | "), rawURL)
+			} else {
+				continue
+			}
+			if sum := clean(handoffTruncateRunes(it.Summary, 280)); sum != "" {
+				fmt.Fprintf(&body, ": %s", sum)
+			}
+			if snip := clean(handoffTruncateRunes(it.Snippet, 280)); snip != "" && snip != clean(handoffTruncateRunes(it.Summary, 280)) {
+				fmt.Fprintf(&body, " | snippet: %s", snip)
+			}
+			body.WriteByte('\n')
+		}
+	}
+
 	if hasNote {
 		body.WriteString("\n### Operator Focus & Instructions\n")
 		body.WriteString(clean(ctx.OperatorNote))
@@ -2311,4 +2370,273 @@ func containsAnySubstring(s string, subs ...string) bool {
 		}
 	}
 	return false
+}
+
+// --- Allowlisted Read-Only Stage Artifact Content Preview ---
+
+// SwarmArtifactPreview holds a bounded, secret-redacted on-disk preview of one
+// allowlisted stage artifact for the Stage Dossier & Context Handoff Drawer.
+type SwarmArtifactPreview struct {
+	Path         string `json:"path"`
+	Name         string `json:"name"`
+	Content      string `json:"content"`
+	Truncated    bool   `json:"truncated"`
+	IsBinary     bool   `json:"is_binary"`
+	SizeBytes    int64  `json:"size_bytes"`
+	SHA256Prefix string `json:"sha256_prefix"`
+	Error        string `json:"error,omitempty"`
+}
+
+// PreviewSwarmStageArtifact safely reads up to 64 KiB of a stage artifact file
+// strictly confined to the exact same artifactDiskAllowlist, symlink, regular-file,
+// and sensitive-path rules used by BuildSwarmStageDossier.
+func PreviewSwarmStageArtifact(sess *SwarmSession, caseObj *notes.Case, workspaceDir, rawPath string) *SwarmArtifactPreview {
+	trimmed := strings.TrimSpace(rawPath)
+	baseName := filepath.Base(filepath.FromSlash(strings.ReplaceAll(trimmed, "\\", "/")))
+	if baseName == "." || baseName == "/" {
+		baseName = ""
+	}
+	fail := func(displayPath, msg string) *SwarmArtifactPreview {
+		return &SwarmArtifactPreview{
+			Path:  displayPath,
+			Name:  baseName,
+			Error: msg,
+		}
+	}
+
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') || isURLString(trimmed) || hasTraversalSegment(trimmed) {
+		return fail(trimmed, "artifact path is empty or invalid")
+	}
+
+	var explicitTargets []string
+	if sess != nil {
+		explicitTargets = append(explicitTargets, strings.TrimSpace(sess.TargetAPK), strings.TrimSpace(sess.TargetSO))
+	}
+	if caseObj != nil {
+		explicitTargets = append(explicitTargets, strings.TrimSpace(caseObj.TargetAPK), strings.TrimSpace(caseObj.TargetSO))
+	}
+	al := buildArtifactDiskAllowlist(strings.TrimSpace(workspaceDir), explicitTargets...)
+
+	realFile, displayPath, resolveErr := resolveAllowlistedArtifactFile(trimmed, al)
+	if resolveErr != nil {
+		return fail(trimmed, resolveErr.Error())
+	}
+
+	name := filepath.Base(filepath.FromSlash(displayPath))
+	if name == "" || name == "." || name == "/" {
+		name = filepath.Base(realFile)
+	}
+
+	f, err := os.Open(realFile)
+	if err != nil {
+		return &SwarmArtifactPreview{
+			Path:  displayPath,
+			Name:  name,
+			Error: fmt.Sprintf("open artifact: %v", err),
+		}
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() {
+		return &SwarmArtifactPreview{
+			Path:  displayPath,
+			Name:  name,
+			Error: "artifact is not a regular file",
+		}
+	}
+
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxArtifactPreviewBytes+1))
+	if readErr != nil {
+		return &SwarmArtifactPreview{
+			Path:      displayPath,
+			Name:      name,
+			SizeBytes: fi.Size(),
+			Error:     fmt.Sprintf("read artifact: %v", readErr),
+		}
+	}
+
+	truncated := false
+	if len(raw) > maxArtifactPreviewBytes {
+		truncated = true
+		raw = raw[:maxArtifactPreviewBytes]
+	}
+
+	shaPrefix := computeBoundedSHA256Prefix(realFile, maxArtifactHashBytes)
+	sizeBytes := fi.Size()
+
+	if isBinaryArtifactPreview(displayPath, raw, truncated) {
+		magic := detectArtifactBinaryMagic(raw, filepath.Ext(displayPath))
+		shaNote := shaPrefix
+		if shaNote == "" {
+			shaNote = "n/a"
+		}
+		return &SwarmArtifactPreview{
+			Path:         displayPath,
+			Name:         name,
+			Content:      fmt.Sprintf("Binary artifact (%s, %d bytes, sha256:%s) - raw binary preview omitted.", magic, sizeBytes, shaNote),
+			Truncated:    false,
+			IsBinary:     true,
+			SizeBytes:    sizeBytes,
+			SHA256Prefix: shaPrefix,
+		}
+	}
+
+	validBytes := trimTrailingPartialUTF8(raw, truncated)
+	redacted, _ := RedactSecrets(string(validBytes))
+	return &SwarmArtifactPreview{
+		Path:         displayPath,
+		Name:         name,
+		Content:      redacted,
+		Truncated:    truncated,
+		IsBinary:     false,
+		SizeBytes:    sizeBytes,
+		SHA256Prefix: shaPrefix,
+	}
+}
+
+func resolveAllowlistedArtifactFile(trimmed string, al artifactDiskAllowlist) (realFile string, displayPath string, err error) {
+	if filepath.IsAbs(trimmed) {
+		cleanAbs := filepath.Clean(trimmed)
+		if isSensitiveSystemFilePath(cleanAbs) {
+			return "", "", fmt.Errorf("artifact path is outside allowlist")
+		}
+		leafInfo, lerr := os.Lstat(cleanAbs)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				return "", "", fmt.Errorf("artifact file does not exist")
+			}
+			return "", "", fmt.Errorf("artifact path is not accessible")
+		}
+		if leafInfo.Mode()&os.ModeSymlink != 0 || !leafInfo.Mode().IsRegular() {
+			return "", "", fmt.Errorf("artifact path must be a regular non-symlink file")
+		}
+		resolved, evalErr := filepath.EvalSymlinks(cleanAbs)
+		if evalErr != nil || isSensitiveSystemFilePath(resolved) {
+			return "", "", fmt.Errorf("artifact path is outside allowlist")
+		}
+		inWorkspace, allowed := al.allowsResolvedAbsPath(resolved)
+		if !allowed {
+			return "", "", fmt.Errorf("artifact path is outside allowlist")
+		}
+		realInfo, rerr := os.Lstat(resolved)
+		if rerr != nil || realInfo.Mode()&os.ModeSymlink != 0 || !realInfo.Mode().IsRegular() {
+			return "", "", fmt.Errorf("artifact path must be a regular non-symlink file")
+		}
+		disp := cleanAbs
+		if inWorkspace && al.realWorkspaceDir != "" {
+			if rel, relErr := filepath.Rel(al.realWorkspaceDir, resolved); relErr == nil {
+				disp = filepath.ToSlash(rel)
+			}
+		}
+		return resolved, disp, nil
+	}
+
+	cleanRel := filepath.ToSlash(filepath.Clean(filepath.FromSlash(trimmed)))
+	if cleanRel == "" || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
+		return "", "", fmt.Errorf("artifact path is outside allowlist")
+	}
+	if al.cleanWorkspaceDir == "" || al.realWorkspaceDir == "" {
+		return "", "", fmt.Errorf("workspace directory is unavailable")
+	}
+
+	candidateRels := []string{cleanRel}
+	if !strings.Contains(cleanRel, "/") {
+		candidateRels = append(candidateRels,
+			"scripts/"+cleanRel,
+			"binaries/"+cleanRel,
+			"deploy/"+cleanRel,
+			"evidence/"+cleanRel,
+		)
+	}
+
+	sawRejectedSymlink := false
+	for _, relCand := range candidateRels {
+		full := filepath.Clean(filepath.Join(al.cleanWorkspaceDir, filepath.FromSlash(relCand)))
+		if ensureStrictSubpathAI(al.cleanWorkspaceDir, full) != nil {
+			continue
+		}
+		fi, lerr := os.Lstat(full)
+		if lerr != nil {
+			continue
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			sawRejectedSymlink = true
+			continue
+		}
+		if !fi.Mode().IsRegular() {
+			continue
+		}
+		resolved, rerr := filepath.EvalSymlinks(full)
+		if rerr != nil || isSensitiveSystemFilePath(resolved) || ensureStrictSubpathAI(al.realWorkspaceDir, resolved) != nil {
+			sawRejectedSymlink = true
+			continue
+		}
+		realInfo, riErr := os.Lstat(resolved)
+		if riErr != nil || realInfo.Mode()&os.ModeSymlink != 0 || !realInfo.Mode().IsRegular() {
+			sawRejectedSymlink = true
+			continue
+		}
+		return resolved, filepath.ToSlash(relCand), nil
+	}
+	if sawRejectedSymlink {
+		return "", "", fmt.Errorf("artifact path rejected (symlink or outside workspace allowlist)")
+	}
+	return "", "", fmt.Errorf("artifact file not found in workspace allowlist")
+}
+
+func trimTrailingPartialUTF8(buf []byte, truncated bool) []byte {
+	if !truncated || utf8.Valid(buf) {
+		return buf
+	}
+	trimmed := buf
+	for i := 0; i < 3 && len(trimmed) > 0; i++ {
+		trimmed = trimmed[:len(trimmed)-1]
+		if utf8.Valid(trimmed) {
+			return trimmed
+		}
+	}
+	return buf
+}
+
+func isBinaryArtifactPreview(path string, buf []byte, truncated bool) bool {
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(path)))
+	switch ext {
+	case ".apk", ".xapk", ".apks", ".so", ".dex", ".jar", ".oat", ".vdex",
+		".elf", ".dylib", ".a", ".bin", ".zip", ".gz", ".tar", ".xz",
+		".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf",
+		".class", ".wasm", ".sqlite", ".db", ".pcap", ".pcapng":
+		return true
+	}
+	if bytes.IndexByte(buf, 0) >= 0 {
+		return true
+	}
+	trimmed := trimTrailingPartialUTF8(buf, truncated)
+	return !utf8.Valid(trimmed)
+}
+
+func detectArtifactBinaryMagic(buf []byte, ext string) string {
+	switch {
+	case len(buf) >= 4 && bytes.Equal(buf[:4], []byte{0x7f, 'E', 'L', 'F'}):
+		return "ELF binary"
+	case len(buf) >= 4 && bytes.Equal(buf[:4], []byte{'P', 'K', 0x03, 0x04}):
+		if strings.EqualFold(ext, ".apk") || strings.EqualFold(ext, ".xapk") || strings.EqualFold(ext, ".apks") {
+			return "Android APK / ZIP archive"
+		}
+		return "ZIP archive"
+	case len(buf) >= 4 && bytes.Equal(buf[:4], []byte{'d', 'e', 'x', '\n'}):
+		return "Dalvik DEX bytecode"
+	case len(buf) >= 4 && (bytes.Equal(buf[:4], []byte{0xcf, 0xfa, 0xed, 0xfe}) || bytes.Equal(buf[:4], []byte{0xfe, 0xed, 0xfa, 0xcf}) || bytes.Equal(buf[:4], []byte{0xca, 0xfe, 0xba, 0xbe})):
+		return "Mach-O / Java binary"
+	case len(buf) >= 8 && bytes.Equal(buf[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}):
+		return "PNG image"
+	case len(buf) >= 5 && bytes.Equal(buf[:5], []byte("%PDF-")):
+		return "PDF document"
+	case len(buf) >= 16 && bytes.HasPrefix(buf, []byte("SQLite format 3\x00")):
+		return "SQLite database"
+	case strings.TrimSpace(ext) != "":
+		return strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(ext), ".")) + " binary"
+	default:
+		return "binary data"
+	}
 }

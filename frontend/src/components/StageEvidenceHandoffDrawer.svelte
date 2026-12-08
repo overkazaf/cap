@@ -1,6 +1,7 @@
 <script>
   import { onDestroy } from 'svelte'
   import '../lib/locales/stageHandoff.js'
+  import '../lib/locales/oneShotIntel.js'
   import { t } from '../lib/i18n.js'
   import {
     copyToClipboard,
@@ -16,6 +17,16 @@
     maskTooltipPath,
   } from '../lib/privacyState.js'
   import {
+    INTEL_SOURCES,
+    DEFAULT_ONESHOT_INTEL_POLICY,
+    getIntelSourceMeta,
+    formatIntelRelevancePct,
+    isSafeExternalUrl,
+    buildSuggestedIntelQuery,
+    searchExternalIntel,
+    fetchExternalIntelDoc,
+  } from '../lib/intelState.js'
+  import {
     STAGE_ROLE_ORDER,
     getStageRoleMeta,
     getEvidenceCategoryMeta,
@@ -23,6 +34,7 @@
     normalizeConfidencePct,
     buildLocalStageDossier,
     fetchStageDossier,
+    previewStageArtifact,
     createInitialSelection,
     applySelectionPreset,
     toggleGroupSelection,
@@ -52,15 +64,31 @@
   let dossier = null
   let loading = false
   let usingLocalSnapshot = false
-  let activeTab = 'curate' // 'curate' | 'process' | 'credibility'
+  let activeTab = 'curate' // 'curate' | 'process' | 'credibility' | 'intel'
   let reasonsExpanded = false
   let searchQuery = ''
   let operatorNote = ''
   let dispatching = false
 
+  // Tab 4: External Intel (GitHub / arXiv / CodeShare / Community) state
+  let intelSearchGen = 0
+  let intelDocGen = 0
+  let intelQuery = ''
+  let intelSources = [...DEFAULT_ONESHOT_INTEL_POLICY.sources]
+  let intelSearching = false
+  let intelSearchResult = null
+  let intelSearchError = ''
+  let intelDocCache = {} // url -> { loading, data, error }
+
+  // Rich Detail Preview Pane state (Evidence / Artifact / External Intel)
+  let previewTarget = null // { kind: 'evidence'|'artifact'|'intel', key: string, item: object } | null
+  let artifactPreviewGen = 0
+  let artifactPreviewCache = {} // path -> { loading, data }
+
   let selection = {
     evidenceIds: new Set(),
     artifactIds: new Set(),
+    selectedIntel: [],
     includeConclusion: false,
     strictGrounding: true,
     targetRoles: [],
@@ -102,12 +130,28 @@
       collapsedEvidenceGroups = {}
       collapsedArtifactGroups = {}
       expandedSteps = {}
+      previewTarget = null
+      ++artifactPreviewGen
+      ++intelSearchGen
+      ++intelDocGen
+      artifactPreviewCache = {}
+      intelQuery = ''
+      intelSources = [...DEFAULT_ONESHOT_INTEL_POLICY.sources]
+      intelSearching = false
+      intelSearchResult = null
+      intelSearchError = ''
+      intelDocCache = {}
       void loadDossier(true)
     } else if (!key && lastLoadKey) {
       lastLoadKey = ''
       ++loadGen
+      ++artifactPreviewGen
+      ++intelSearchGen
+      ++intelDocGen
       loading = false
       dispatching = false
+      intelSearching = false
+      previewTarget = null
       dossier = null
     }
   }
@@ -137,14 +181,29 @@
       usingLocalSnapshot = !hasBackendRpc
       if (resetSelection) {
         selection = createInitialSelection(loaded)
+        intelQuery = buildAutoIntelQuery(loaded, session, reCase)
       } else {
         selection = reconcileSelection(loaded, selection)
+        if (!intelQuery) {
+          intelQuery = buildAutoIntelQuery(loaded, session, reCase)
+        }
       }
     } finally {
       if (!destroyed && gen === loadGen) {
         loading = false
       }
     }
+  }
+
+  function buildAutoIntelQuery(stageDossier, sess, activeCase) {
+    const evList = (stageDossier?.evidence_groups || []).flatMap((g) => g?.items || [])
+    return buildSuggestedIntelQuery({
+      goal: sess?.goal || '',
+      packageName: sess?.package_name || activeCase?.package_name || '',
+      targetSO: sess?.target_so || activeCase?.target_so || '',
+      role: stageDossier?.role || cleanRole,
+      evidenceItems: evList,
+    })
   }
 
   function reconcileSelection(nextDossier, prevSel) {
@@ -159,6 +218,7 @@
     return {
       evidenceIds: keptEv,
       artifactIds: keptArt,
+      selectedIntel: Array.isArray(prevSel?.selectedIntel) ? [...prevSel.selectedIntel] : [],
       includeConclusion: Boolean(
         prevSel?.includeConclusion && String(nextDossier?.conclusion || '').trim(),
       ),
@@ -184,9 +244,28 @@
   )
   $: selectedEvidenceCount = selection.evidenceIds.size
   $: selectedArtifactCount = selection.artifactIds.size
+  $: selectedIntelList = Array.isArray(selection.selectedIntel) ? selection.selectedIntel : []
+  $: selectedIntelCount = selectedIntelList.length
+  $: selectedIntelKeySet = new Set(selectedIntelList.map((i) => intelItemKey(i)))
+  $: sessionIntelLeads = Array.isArray(session?.intel_leads) ? session.intel_leads : []
+  $: intelSearchItems = Array.isArray(intelSearchResult?.items) ? intelSearchResult.items : []
   $: hasConclusion = Boolean(String(dossier?.conclusion || '').trim())
-  $: packetBytes = estimateCuratedContextBytes(dossier, selection, operatorNote)
+  $: packetBytes = estimateCuratedContextBytes(dossier, selection, operatorNote, selectedIntelList)
   $: packetKB = formatContextPacketKB(packetBytes)
+  $: previewItemSelected = isPreviewItemInSelection(
+    previewTarget,
+    selection.evidenceIds,
+    selection.artifactIds,
+    selectedIntelKeySet,
+  )
+  $: activeArtifactPreview =
+    previewTarget?.kind === 'artifact' && previewTarget.item?.path
+      ? artifactPreviewCache[previewTarget.item.path] || null
+      : null
+  $: activeIntelDoc =
+    previewTarget?.kind === 'intel' && previewTarget.item?.url
+      ? intelDocCache[previewTarget.item.url] || null
+      : null
   $: credibility = dossier?.credibility || {
     level: 'low',
     score: 0,
@@ -235,7 +314,179 @@
     if (e.key === 'Escape') {
       e.preventDefault()
       e.stopPropagation()
+      if (previewTarget) {
+        previewTarget = null
+        return
+      }
       handleClose()
+    }
+  }
+
+  function intelItemKey(item) {
+    return String(item?.url || item?.id || '').trim().toLowerCase()
+  }
+
+  function previewKeyFor(kind, item) {
+    if (!item) return ''
+    if (kind === 'intel') return `intel::${intelItemKey(item)}`
+    return `${kind}::${String(item.id || item.path || item.title || '').trim()}`
+  }
+
+  function isRowPreviewing(currentTarget, kind, item) {
+    if (!currentTarget || currentTarget.kind !== kind) return false
+    return currentTarget.key === previewKeyFor(kind, item)
+  }
+
+  function isPreviewItemInSelection(target, evIds, artIds, intelKeys) {
+    if (!target || !target.item) return false
+    if (target.kind === 'evidence') return Boolean(evIds?.has?.(target.item.id))
+    if (target.kind === 'artifact') return Boolean(artIds?.has?.(target.item.id))
+    if (target.kind === 'intel') return Boolean(intelKeys?.has?.(intelItemKey(target.item)))
+    return false
+  }
+
+  function toggleItemPreview(kind, item) {
+    if (!item) return
+    const key = previewKeyFor(kind, item)
+    if (previewTarget && previewTarget.key === key) {
+      previewTarget = null
+      return
+    }
+    previewTarget = { kind, key, item }
+    if (kind === 'artifact' && item.path) {
+      void loadArtifactPreview(item.path)
+    }
+  }
+
+  function closePreviewPane() {
+    previewTarget = null
+  }
+
+  async function loadArtifactPreview(artifactPath) {
+    const cleanPath = String(artifactPath || '').trim()
+    if (!cleanPath) return
+    if (artifactPreviewCache[cleanPath]?.data && !artifactPreviewCache[cleanPath]?.loading) {
+      return
+    }
+    const gen = ++artifactPreviewGen
+    const targetCaseId = String(caseId || session?.case_id || reCase?.id || '').trim()
+    artifactPreviewCache = {
+      ...artifactPreviewCache,
+      [cleanPath]: { loading: true, data: null },
+    }
+    const res = await previewStageArtifact(targetCaseId, cleanPath)
+    if (destroyed || gen !== artifactPreviewGen) return
+    artifactPreviewCache = {
+      ...artifactPreviewCache,
+      [cleanPath]: { loading: false, data: res },
+    }
+  }
+
+  function handleToggleIntelItem(item) {
+    const k = intelItemKey(item)
+    if (!k) return
+    const cur = Array.isArray(selection.selectedIntel) ? selection.selectedIntel : []
+    const exists = cur.some((x) => intelItemKey(x) === k)
+    const nextIntel = exists
+      ? cur.filter((x) => intelItemKey(x) !== k)
+      : [...cur, item]
+    selection = {
+      ...selection,
+      selectedIntel: nextIntel,
+    }
+  }
+
+  function handleClearSelectedIntel() {
+    selection = {
+      ...selection,
+      selectedIntel: [],
+    }
+  }
+
+  function handleTogglePreviewInclusion() {
+    if (!previewTarget || !previewTarget.item) return
+    if (previewTarget.kind === 'evidence') {
+      handleToggleEvidenceItem(previewTarget.item.id)
+    } else if (previewTarget.kind === 'artifact') {
+      handleToggleArtifactItem(previewTarget.item.id)
+    } else if (previewTarget.kind === 'intel') {
+      handleToggleIntelItem(previewTarget.item)
+    }
+  }
+
+  function isIntelSourceEnabled(sourceList, sourceId) {
+    return Array.isArray(sourceList) && sourceList.includes(sourceId)
+  }
+
+  function handleToggleIntelSource(sourceId) {
+    const exists = intelSources.includes(sourceId)
+    if (exists) {
+      const remaining = intelSources.filter((s) => s !== sourceId)
+      intelSources = remaining.length > 0 ? remaining : [sourceId]
+    } else {
+      const nextSet = new Set([...intelSources, sourceId])
+      intelSources = INTEL_SOURCES.map((s) => s.id).filter((id) => nextSet.has(id))
+    }
+  }
+
+  function handleAutoFillIntelQuery() {
+    intelQuery = buildAutoIntelQuery(dossier, session, reCase)
+  }
+
+  async function handleSearchExternalIntel() {
+    if (intelSearching) return
+    const gen = ++intelSearchGen
+    const cleanQ = String(intelQuery || '').trim() || buildAutoIntelQuery(dossier, session, reCase)
+    intelQuery = cleanQ
+    intelSearching = true
+    intelSearchError = ''
+    try {
+      const res = await searchExternalIntel({
+        query: cleanQ,
+        sources: intelSources,
+        max_per_src: DEFAULT_ONESHOT_INTEL_POLICY.max_per_source,
+        target_hint: String(session?.package_name || reCase?.package_name || '').trim(),
+      })
+      if (destroyed || gen !== intelSearchGen) return
+      intelSearchResult = res
+    } catch (err) {
+      if (destroyed || gen !== intelSearchGen) return
+      intelSearchError = err?.message || String(err || 'unknown')
+    } finally {
+      if (!destroyed && gen === intelSearchGen) intelSearching = false
+    }
+  }
+
+  function handleIntelQueryKeydown(e) {
+    if (e.isComposing || e.keyCode === 229) return
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      void handleSearchExternalIntel()
+    }
+  }
+
+  async function handleFetchIntelDoc(item) {
+    const url = String(item?.url || '').trim()
+    if (!url) return
+    if (intelDocCache[url]?.loading) return
+    const gen = ++intelDocGen
+    intelDocCache = {
+      ...intelDocCache,
+      [url]: { loading: true, data: null, error: '' },
+    }
+    try {
+      const doc = await fetchExternalIntelDoc(url)
+      if (destroyed || gen !== intelDocGen) return
+      intelDocCache = {
+        ...intelDocCache,
+        [url]: { loading: false, data: doc, error: '' },
+      }
+    } catch (err) {
+      if (destroyed || gen !== intelDocGen) return
+      intelDocCache = {
+        ...intelDocCache,
+        [url]: { loading: false, data: null, error: err?.message || String(err || 'unknown') },
+      }
     }
   }
 
@@ -323,7 +574,12 @@
 
   async function handleDispatch() {
     if (!canDispatch) return
-    const curatedContext = buildCuratedContextPayload(dossier, selection, operatorNote)
+    const curatedContext = buildCuratedContextPayload(
+      dossier,
+      selection,
+      operatorNote,
+      selectedIntelList,
+    )
     dispatching = true
     try {
       await onDispatchCuratedContext({
@@ -348,7 +604,12 @@
 
   function handleQuickSend(moduleName) {
     if (typeof onQuickSendModule !== 'function' || !dossier) return
-    const curatedContext = buildCuratedContextPayload(dossier, selection, operatorNote)
+    const curatedContext = buildCuratedContextPayload(
+      dossier,
+      selection,
+      operatorNote,
+      selectedIntelList,
+    )
     onQuickSendModule({
       module: moduleName,
       dossier,
@@ -481,6 +742,7 @@
   <div class="shd-backdrop" use:portalToBody on:click|self={handleClose}>
     <aside
       class="shd-drawer"
+      class:has-preview={Boolean(previewTarget)}
       role="dialog"
       aria-modal="true"
       aria-label={`${formatRoleTitle(dossier.role, $t)} — ${$t('stageHandoff.header.drawerAria')}`}
@@ -671,7 +933,7 @@
         {/if}
       </section>
 
-      <!-- 3. Structured 3-Tab Navigation -->
+      <!-- 3. Structured 4-Tab Navigation -->
       <div class="shd-tabs" role="tablist" aria-label={$t('stageHandoff.tabs.ariaLabel')}>
         <button
           type="button"
@@ -715,9 +977,29 @@
             <span class="shd-tab-count mono tabular-nums">{dossier.handoff_history.length}</span>
           {/if}
         </button>
+
+        <button
+          type="button"
+          role="tab"
+          class="shd-tab"
+          class:active={activeTab === 'intel'}
+          aria-selected={activeTab === 'intel'}
+          on:click={() => (activeTab = 'intel')}
+        >
+          <Icon name="globe" size={12} />
+          <span>{$t('stageHandoff.tabs.intel')}</span>
+          {#if selectedIntelCount > 0}
+            <span class="shd-tab-count is-accent mono tabular-nums">{selectedIntelCount}</span>
+          {:else if intelSearchItems.length > 0 || sessionIntelLeads.length > 0}
+            <span class="shd-tab-count mono tabular-nums">
+              {intelSearchItems.length || sessionIntelLeads.length}
+            </span>
+          {/if}
+        </button>
       </div>
 
-      <!-- 4. Scrollable Tab Body -->
+      <!-- 4. Split Workspace: Scrollable Tab Body + Optional Right Detail Preview Pane -->
+      <div class="shd-workspace" class:with-preview={Boolean(previewTarget)}>
       <div class="shd-body">
         {#if activeTab === 'curate'}
           <!-- Smart Preset, Search & Conclusion Inclusion Bar -->
@@ -893,6 +1175,7 @@
                         <div class="shd-item-list">
                           {#each group.items as item (item.id)}
                             {@const isChecked = selection.evidenceIds.has(item.id)}
+                            {@const isPreviewing = isRowPreviewing(previewTarget, 'evidence', item)}
                             {@const confPct = normalizeConfidencePct(item.confidence)}
                             {@const maskedTitle = maskPathsInText(item.title, $privacyConfig)}
                             {@const maskedValue = maskPathsInText(item.value, $privacyConfig)}
@@ -900,13 +1183,18 @@
                               ? maskPathsInText(item.evidence, $privacyConfig)
                               : ''}
 
-                            <div class="shd-item-row" class:selected={isChecked}>
+                            <div
+                              class="shd-item-row"
+                              class:selected={isChecked}
+                              class:is-previewing={isPreviewing}
+                            >
                               <label class="shd-check-wrap shd-item-check">
                                 <input
                                   type="checkbox"
                                   class="shd-native-checkbox"
                                   checked={isChecked}
                                   aria-label={maskedTitle}
+                                  on:click|stopPropagation
                                   on:change={() => handleToggleEvidenceItem(item.id)}
                                 />
                                 <span
@@ -920,7 +1208,13 @@
                                 </span>
                               </label>
 
-                              <div class="shd-item-main">
+                              <button
+                                type="button"
+                                class="shd-item-trigger"
+                                aria-pressed={isPreviewing}
+                                title={$t('oneShotIntel.preview.btnTitle')}
+                                on:click={() => toggleItemPreview('evidence', item)}
+                              >
                                 <div class="shd-item-top">
                                   <span class="shd-item-title">{maskedTitle}</span>
                                   <div class="shd-item-badges">
@@ -958,15 +1252,6 @@
                                 {#if maskedValue && maskedValue !== maskedTitle}
                                   <div class="shd-value-row">
                                     <code class="shd-value-code mono privacy-blur-target">{maskedValue}</code>
-                                    <button
-                                      type="button"
-                                      class="shd-copy-btn"
-                                      title={$t('stageHandoff.curate.copyValue')}
-                                      aria-label={$t('stageHandoff.curate.copyValue')}
-                                      on:click={() => handleCopy(item.value, false)}
-                                    >
-                                      <Icon name="copy" size={11} />
-                                    </button>
                                   </div>
                                 {/if}
 
@@ -984,6 +1269,31 @@
                                       {maskLocalPath(item.artifact_path, $privacyConfig)}
                                     </span>
                                   </div>
+                                {/if}
+                              </button>
+
+                              <div class="shd-item-side-actions">
+                                <button
+                                  type="button"
+                                  class="shd-preview-btn"
+                                  class:active={isPreviewing}
+                                  title={$t('oneShotIntel.preview.btnTitle')}
+                                  aria-label={$t('oneShotIntel.preview.btnTitle')}
+                                  on:click|stopPropagation={() => toggleItemPreview('evidence', item)}
+                                >
+                                  <Icon name="eye" size={11} />
+                                  <span>{$t('oneShotIntel.preview.btnLabel')}</span>
+                                </button>
+                                {#if maskedValue}
+                                  <button
+                                    type="button"
+                                    class="shd-copy-btn"
+                                    title={$t('stageHandoff.curate.copyValue')}
+                                    aria-label={$t('stageHandoff.curate.copyValue')}
+                                    on:click|stopPropagation={() => handleCopy(item.value, false)}
+                                  >
+                                    <Icon name="copy" size={11} />
+                                  </button>
                                 {/if}
                               </div>
                             </div>
@@ -1070,17 +1380,24 @@
                         <div class="shd-item-list">
                           {#each group.items as art (art.id)}
                             {@const isChecked = selection.artifactIds.has(art.id)}
+                            {@const isPreviewing = isRowPreviewing(previewTarget, 'artifact', art)}
                             {@const maskedName = maskPathsInText(art.name, $privacyConfig)}
                             {@const maskedPath = maskLocalPath(art.path, $privacyConfig)}
                             {@const maskedTooltip = maskTooltipPath(art.path, $privacyConfig)}
 
-                            <div class="shd-item-row" class:selected={isChecked} class:is-missing={!art.exists_on_disk}>
+                            <div
+                              class="shd-item-row"
+                              class:selected={isChecked}
+                              class:is-previewing={isPreviewing}
+                              class:is-missing={!art.exists_on_disk}
+                            >
                               <label class="shd-check-wrap shd-item-check">
                                 <input
                                   type="checkbox"
                                   class="shd-native-checkbox"
                                   checked={isChecked}
                                   aria-label={maskedName}
+                                  on:click|stopPropagation
                                   on:change={() => handleToggleArtifactItem(art.id)}
                                 />
                                 <span
@@ -1094,7 +1411,13 @@
                                 </span>
                               </label>
 
-                              <div class="shd-item-main">
+                              <button
+                                type="button"
+                                class="shd-item-trigger"
+                                aria-pressed={isPreviewing}
+                                title={$t('oneShotIntel.preview.btnTitle')}
+                                on:click={() => toggleItemPreview('artifact', art)}
+                              >
                                 <div class="shd-item-top">
                                   <span class="shd-item-title mono">{maskedName}</span>
                                   <div class="shd-item-badges">
@@ -1138,16 +1461,30 @@
                                   >
                                     {maskedPath}
                                   </span>
-                                  <button
-                                    type="button"
-                                    class="shd-copy-btn"
-                                    title={$t('stageHandoff.curate.copyPath')}
-                                    aria-label={$t('stageHandoff.curate.copyPath')}
-                                    on:click={() => handleCopy(art.path, true)}
-                                  >
-                                    <Icon name="copy" size={11} />
-                                  </button>
                                 </div>
+                              </button>
+
+                              <div class="shd-item-side-actions">
+                                <button
+                                  type="button"
+                                  class="shd-preview-btn"
+                                  class:active={isPreviewing}
+                                  title={$t('oneShotIntel.preview.btnTitle')}
+                                  aria-label={$t('oneShotIntel.preview.btnTitle')}
+                                  on:click|stopPropagation={() => toggleItemPreview('artifact', art)}
+                                >
+                                  <Icon name="eye" size={11} />
+                                  <span>{$t('oneShotIntel.preview.btnLabel')}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  class="shd-copy-btn"
+                                  title={$t('stageHandoff.curate.copyPath')}
+                                  aria-label={$t('stageHandoff.curate.copyPath')}
+                                  on:click|stopPropagation={() => handleCopy(art.path, true)}
+                                >
+                                  <Icon name="copy" size={11} />
+                                </button>
                               </div>
                             </div>
                           {/each}
@@ -1282,7 +1619,7 @@
               {/each}
             </ol>
           {/if}
-        {:else}
+        {:else if activeTab === 'credibility'}
           <!-- Tab 3: Credibility Breakdown, Conclusion, Injected Context & Handoff History -->
           <div class="shd-cred-panel">
             <!-- Credibility Breakdown Card -->
@@ -1431,10 +1768,16 @@
 
                 <div class="shd-injected-summary tabular-nums">
                   <span>
-                    {$t('stageHandoff.handoff.injectedCounts', {
-                      ev: inj.evidence.length,
-                      art: inj.artifacts.length,
-                    })}
+                    {inj.selected_intel?.length > 0
+                      ? $t('stageHandoff.handoff.injectedCountsWithIntel', {
+                          ev: inj.evidence.length,
+                          art: inj.artifacts.length,
+                          intel: inj.selected_intel.length,
+                        })
+                      : $t('stageHandoff.handoff.injectedCounts', {
+                          ev: inj.evidence.length,
+                          art: inj.artifacts.length,
+                        })}
                   </span>
                   {#if inj.include_conclusion}
                     <span class="shd-micro-pill tone-neutral">
@@ -1496,10 +1839,16 @@
 
                         <div class="shd-history-meta tabular-nums">
                           <span class="mono">
-                            {$t('stageHandoff.handoff.historyCounts', {
-                              ev: rec.evidence_count,
-                              art: rec.artifact_count,
-                            })}
+                            {rec.intel_count > 0
+                              ? $t('stageHandoff.handoff.historyCountsWithIntel', {
+                                  ev: rec.evidence_count,
+                                  art: rec.artifact_count,
+                                  intel: rec.intel_count,
+                                })
+                              : $t('stageHandoff.handoff.historyCounts', {
+                                  ev: rec.evidence_count,
+                                  art: rec.artifact_count,
+                                })}
                           </span>
                           {#if rec.strict_grounding}
                             <span class="shd-micro-pill tone-success">
@@ -1522,7 +1871,706 @@
               {/if}
             </section>
           </div>
+        {:else if activeTab === 'intel'}
+          <!-- Tab 4: Interactive External Intel Search (GitHub / arXiv / CodeShare / Community) -->
+          <div class="shd-intel-panel">
+            <div class="shd-intel-search-bar">
+              <div class="shd-intel-query-wrap">
+                <Icon name="search" size={12} />
+                <input
+                  type="text"
+                  class="shd-intel-query-input"
+                  bind:value={intelQuery}
+                  disabled={intelSearching}
+                  placeholder={$t('oneShotIntel.handoffIntel.queryPlaceholder')}
+                  aria-label={$t('oneShotIntel.handoffIntel.queryPlaceholder')}
+                  on:keydown={handleIntelQueryKeydown}
+                />
+              </div>
+
+              <button
+                type="button"
+                class="shd-preset-btn"
+                disabled={intelSearching}
+                title={$t('oneShotIntel.handoffIntel.suggestBtn')}
+                on:click={handleAutoFillIntelQuery}
+              >
+                <Icon name="sparkles" size={11} />
+                <span>{$t('oneShotIntel.handoffIntel.suggestBtn')}</span>
+              </button>
+
+              <button
+                type="button"
+                class="shd-preset-btn accent"
+                disabled={intelSearching}
+                on:click={handleSearchExternalIntel}
+              >
+                {#if intelSearching}
+                  <span class="shd-mini-spinner" aria-hidden="true"></span>
+                  <span>{$t('oneShotIntel.handoffIntel.searchingBtn')}</span>
+                {:else}
+                  <Icon name="globe" size={11} />
+                  <span>{$t('oneShotIntel.handoffIntel.searchBtn')}</span>
+                {/if}
+              </button>
+            </div>
+
+            <div class="shd-intel-controls-row">
+              <div class="shd-intel-sources" role="group" aria-label={$t('oneShotIntel.policy.stripTitle')}>
+                {#each INTEL_SOURCES as src (src.id)}
+                  {@const active = isIntelSourceEnabled(intelSources, src.id)}
+                  <button
+                    type="button"
+                    class="shd-intel-src-chip tone-{src.tone}"
+                    class:active
+                    disabled={intelSearching}
+                    aria-pressed={active}
+                    on:click={() => handleToggleIntelSource(src.id)}
+                  >
+                    <Icon name={src.icon} size={10} />
+                    <span>{$t(src.labelKey)}</span>
+                  </button>
+                {/each}
+              </div>
+
+              {#if selectedIntelCount > 0}
+                <div class="shd-intel-sel-summary">
+                  <span class="shd-micro-pill tone-accent mono tabular-nums">
+                    {$t('oneShotIntel.handoffIntel.selectedCount', { count: selectedIntelCount })}
+                  </span>
+                  <button
+                    type="button"
+                    class="shd-link-inline"
+                    on:click={handleClearSelectedIntel}
+                  >
+                    {$t('oneShotIntel.handoffIntel.clearSelected')}
+                  </button>
+                </div>
+              {/if}
+            </div>
+
+            {#if intelSearchError}
+              <div class="shd-step-error">
+                <Icon name="alert-circle" size={12} />
+                <span>{maskPathsInText(intelSearchError, $privacyConfig)}</span>
+              </div>
+            {/if}
+
+            {#if intelSearchResult?.warnings?.length > 0}
+              <div class="shd-intel-warnings">
+                <Icon name="alert-triangle" size={11} />
+                <span>
+                  {$t('oneShotIntel.handoffIntel.warningsLabel')}:
+                  {maskPathsInText(intelSearchResult.warnings.join(' · '), $privacyConfig)}
+                </span>
+              </div>
+            {/if}
+
+            {#if intelSearchResult}
+              <div class="shd-section-block">
+                <div class="shd-section-heading">
+                  <Icon name="globe" size={12} />
+                  <span>{$t('oneShotIntel.handoffIntel.searchResultsHeading')}</span>
+                  <span class="shd-section-count mono tabular-nums">{intelSearchItems.length}</span>
+                  {#if intelSearchResult.cached}
+                    <span class="shd-micro-pill tone-info">
+                      {$t('oneShotIntel.handoffIntel.cachedBadge')}
+                    </span>
+                  {/if}
+                </div>
+
+                {#if intelSearchItems.length === 0}
+                  <div class="shd-empty">
+                    <span class="shd-empty-icon" aria-hidden="true">
+                      <Icon name="search" size={18} />
+                    </span>
+                    <h4>{$t('oneShotIntel.handoffIntel.noResultsTitle')}</h4>
+                    <p>{$t('oneShotIntel.handoffIntel.noResultsDesc')}</p>
+                  </div>
+                {:else}
+                  <div class="shd-group-card">
+                    <div class="shd-item-list">
+                      {#each intelSearchItems as intelItem (intelItem.id || intelItem.url)}
+                        {@const sMeta = getIntelSourceMeta(intelItem.source)}
+                        {@const isChecked = selectedIntelKeySet.has(intelItemKey(intelItem))}
+                        {@const isPreviewing = isRowPreviewing(previewTarget, 'intel', intelItem)}
+                        {@const relPct = formatIntelRelevancePct(intelItem.relevance)}
+
+                        <div
+                          class="shd-item-row"
+                          class:selected={isChecked}
+                          class:is-previewing={isPreviewing}
+                        >
+                          <label class="shd-check-wrap shd-item-check">
+                            <input
+                              type="checkbox"
+                              class="shd-native-checkbox"
+                              checked={isChecked}
+                              aria-label={intelItem.title}
+                              on:click|stopPropagation
+                              on:change={() => handleToggleIntelItem(intelItem)}
+                            />
+                            <span
+                              class="shd-check-box"
+                              class:checked={isChecked}
+                              aria-hidden="true"
+                            >
+                              {#if isChecked}
+                                <Icon name="check" size={10} strokeWidth={2.5} />
+                              {/if}
+                            </span>
+                          </label>
+
+                          <button
+                            type="button"
+                            class="shd-item-trigger"
+                            aria-pressed={isPreviewing}
+                            title={$t('oneShotIntel.preview.btnTitle')}
+                            on:click={() => toggleItemPreview('intel', intelItem)}
+                          >
+                            <div class="shd-item-top">
+                              <span class="shd-micro-pill tone-{sMeta.tone}">
+                                <Icon name={sMeta.icon} size={10} />
+                                <span>{$t(sMeta.labelKey)}</span>
+                              </span>
+                              <span class="shd-item-title">
+                                {maskPathsInText(intelItem.title, $privacyConfig)}
+                              </span>
+                              <div class="shd-item-badges">
+                                {#if intelItem.stars > 0}
+                                  <span class="shd-micro-pill tone-neutral mono tabular-nums">
+                                    {$t('oneShotIntel.card.starsLabel', { count: intelItem.stars })}
+                                  </span>
+                                {/if}
+                                {#if intelItem.language}
+                                  <span class="shd-micro-pill tone-muted mono">
+                                    {intelItem.language}
+                                  </span>
+                                {/if}
+                                {#if relPct > 0}
+                                  <span class="shd-micro-pill tone-accent mono tabular-nums">
+                                    {relPct}%
+                                  </span>
+                                {/if}
+                              </div>
+                            </div>
+
+                            {#if intelItem.summary || intelItem.snippet}
+                              <p class="shd-evidence-note">
+                                {maskPathsInText(intelItem.summary || intelItem.snippet, $privacyConfig)}
+                              </p>
+                            {/if}
+
+                            {#if isSafeExternalUrl(intelItem.url)}
+                              <div class="shd-artifact-ref mono">
+                                <Icon name="link" size={10} />
+                                <span class="truncate">{intelItem.url}</span>
+                              </div>
+                            {/if}
+                          </button>
+
+                          <div class="shd-item-side-actions">
+                            <button
+                              type="button"
+                              class="shd-preview-btn"
+                              class:active={isPreviewing}
+                              title={$t('oneShotIntel.preview.btnTitle')}
+                              aria-label={$t('oneShotIntel.preview.btnTitle')}
+                              on:click|stopPropagation={() => toggleItemPreview('intel', intelItem)}
+                            >
+                              <Icon name="eye" size={11} />
+                              <span>{$t('oneShotIntel.preview.btnLabel')}</span>
+                            </button>
+                            {#if intelItem.url}
+                              <button
+                                type="button"
+                                class="shd-copy-btn"
+                                title={$t('oneShotIntel.preview.copyUrl')}
+                                aria-label={$t('oneShotIntel.preview.copyUrl')}
+                                on:click|stopPropagation={() => handleCopy(intelItem.url, false)}
+                              >
+                                <Icon name="copy" size={11} />
+                              </button>
+                            {/if}
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            {:else if sessionIntelLeads.length > 0}
+              <div class="shd-section-block">
+                <div class="shd-section-heading">
+                  <Icon name="radar" size={12} />
+                  <span>{$t('oneShotIntel.handoffIntel.sessionLeadsHeading')}</span>
+                  <span class="shd-section-count mono tabular-nums">{sessionIntelLeads.length}</span>
+                </div>
+
+                <div class="shd-group-card">
+                  <div class="shd-item-list">
+                    {#each sessionIntelLeads as intelItem (intelItem.id || intelItem.url)}
+                      {@const sMeta = getIntelSourceMeta(intelItem.source)}
+                      {@const isChecked = selectedIntelKeySet.has(intelItemKey(intelItem))}
+                      {@const isPreviewing = isRowPreviewing(previewTarget, 'intel', intelItem)}
+
+                      <div
+                        class="shd-item-row"
+                        class:selected={isChecked}
+                        class:is-previewing={isPreviewing}
+                      >
+                        <label class="shd-check-wrap shd-item-check">
+                          <input
+                            type="checkbox"
+                            class="shd-native-checkbox"
+                            checked={isChecked}
+                            aria-label={intelItem.title}
+                            on:click|stopPropagation
+                            on:change={() => handleToggleIntelItem(intelItem)}
+                          />
+                          <span
+                            class="shd-check-box"
+                            class:checked={isChecked}
+                            aria-hidden="true"
+                          >
+                            {#if isChecked}
+                              <Icon name="check" size={10} strokeWidth={2.5} />
+                            {/if}
+                          </span>
+                        </label>
+
+                        <button
+                          type="button"
+                          class="shd-item-trigger"
+                          aria-pressed={isPreviewing}
+                          title={$t('oneShotIntel.preview.btnTitle')}
+                          on:click={() => toggleItemPreview('intel', intelItem)}
+                        >
+                          <div class="shd-item-top">
+                            <span class="shd-micro-pill tone-{sMeta.tone}">
+                              <Icon name={sMeta.icon} size={10} />
+                              <span>{$t(sMeta.labelKey)}</span>
+                            </span>
+                            <span class="shd-item-title">
+                              {maskPathsInText(intelItem.title, $privacyConfig)}
+                            </span>
+                          </div>
+                          {#if intelItem.summary || intelItem.snippet}
+                            <p class="shd-evidence-note">
+                              {maskPathsInText(intelItem.summary || intelItem.snippet, $privacyConfig)}
+                            </p>
+                          {/if}
+                        </button>
+
+                        <div class="shd-item-side-actions">
+                          <button
+                            type="button"
+                            class="shd-preview-btn"
+                            class:active={isPreviewing}
+                            title={$t('oneShotIntel.preview.btnTitle')}
+                            aria-label={$t('oneShotIntel.preview.btnTitle')}
+                            on:click|stopPropagation={() => toggleItemPreview('intel', intelItem)}
+                          >
+                            <Icon name="eye" size={11} />
+                            <span>{$t('oneShotIntel.preview.btnLabel')}</span>
+                          </button>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              </div>
+            {:else}
+              <div class="shd-empty">
+                <span class="shd-empty-icon" aria-hidden="true">
+                  <Icon name="globe" size={20} />
+                </span>
+                <h4>{$t('oneShotIntel.handoffIntel.emptyTitle')}</h4>
+                <p>{$t('oneShotIntel.handoffIntel.emptyDesc')}</p>
+              </div>
+            {/if}
+          </div>
         {/if}
+      </div>
+
+      <!-- 4b. Side-by-Side / Stacked Rich Detail Preview Pane -->
+      {#if previewTarget && previewTarget.item}
+        <aside class="shd-preview-pane" aria-label={$t('oneShotIntel.preview.paneAria')}>
+          <header class="shd-preview-head">
+            <div class="shd-preview-head-left">
+              <span class="shd-micro-pill tone-accent">
+                <Icon
+                  name={previewTarget.kind === 'evidence'
+                    ? 'database'
+                    : previewTarget.kind === 'artifact'
+                      ? 'box'
+                      : 'globe'}
+                  size={10}
+                />
+                <span>
+                  {previewTarget.kind === 'evidence'
+                    ? $t('oneShotIntel.preview.typeEvidence')
+                    : previewTarget.kind === 'artifact'
+                      ? $t('oneShotIntel.preview.typeArtifact')
+                      : $t('oneShotIntel.preview.typeIntel')}
+                </span>
+              </span>
+            </div>
+
+            <div class="shd-preview-head-actions">
+              <button
+                type="button"
+                class="shd-preset-btn"
+                class:accent={!previewItemSelected}
+                on:click={handleTogglePreviewInclusion}
+              >
+                <Icon name={previewItemSelected ? 'minus' : 'plus'} size={11} />
+                <span>
+                  {previewItemSelected
+                    ? $t('oneShotIntel.preview.removeBtn')
+                    : $t('oneShotIntel.preview.includeBtn')}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="shd-icon-btn"
+                title={$t('oneShotIntel.preview.closeAria')}
+                aria-label={$t('oneShotIntel.preview.closeAria')}
+                on:click={closePreviewPane}
+              >
+                <Icon name="x" size={12} />
+              </button>
+            </div>
+          </header>
+
+          <div class="shd-preview-scroll">
+            {#if previewTarget.kind === 'evidence'}
+              {@const ev = previewTarget.item}
+              {@const evCat = getEvidenceCategoryMeta(ev.category)}
+              {@const evConf = normalizeConfidencePct(ev.confidence)}
+
+              <h3 class="shd-preview-title">{maskPathsInText(ev.title, $privacyConfig)}</h3>
+
+              <div class="shd-preview-badges">
+                <span class="shd-micro-pill tone-{evCat.tone}">
+                  <Icon name={evCat.icon} size={10} />
+                  <span>{$t(evCat.labelKey)}</span>
+                </span>
+                {#if ev.verified}
+                  <span class="shd-micro-pill tone-success">
+                    <Icon name="check-circle" size={10} />
+                    <span>{$t('stageHandoff.curate.verifiedBadge')}</span>
+                  </span>
+                {:else if ev.recommended}
+                  <span class="shd-micro-pill tone-accent">
+                    <span>{$t('stageHandoff.curate.recommendedBadge')}</span>
+                  </span>
+                {/if}
+                {#if ev.revision > 0}
+                  <span class="shd-micro-pill tone-purple mono">
+                    {$t('stageHandoff.curate.revisedBadge', { rev: ev.revision })}
+                  </span>
+                {/if}
+                {#if evConf > 0}
+                  <span class="shd-micro-pill tone-neutral mono tabular-nums">{evConf}%</span>
+                {/if}
+                {#if ev.source_type}
+                  <span class="shd-micro-pill tone-muted">
+                    {formatSourceType(ev.source_type, $t)}
+                  </span>
+                {/if}
+              </div>
+
+              <div class="shd-preview-block">
+                <div class="shd-preview-block-head">
+                  <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldValue')}</span>
+                  <button
+                    type="button"
+                    class="shd-preset-btn"
+                    on:click={() => handleCopy(ev.value, false)}
+                  >
+                    <Icon name="copy" size={10} />
+                    <span>{$t('oneShotIntel.preview.copyValue')}</span>
+                  </button>
+                </div>
+                <pre class="shd-preview-code mono privacy-blur-target">{maskPathsInText(
+                    ev.value || '',
+                    $privacyConfig,
+                  )}</pre>
+              </div>
+
+              {#if ev.evidence}
+                <div class="shd-preview-block">
+                  <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldEvidence')}</span>
+                  <p class="shd-preview-prose">
+                    {maskPathsInText(ev.evidence, $privacyConfig)}
+                  </p>
+                </div>
+              {/if}
+
+              {#if ev.artifact_path}
+                <div class="shd-preview-block">
+                  <div class="shd-preview-block-head">
+                    <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldArtifactRef')}</span>
+                    <button
+                      type="button"
+                      class="shd-preset-btn"
+                      on:click={() => handleCopy(ev.artifact_path, true)}
+                    >
+                      <Icon name="copy" size={10} />
+                      <span>{$t('oneShotIntel.preview.copyPath')}</span>
+                    </button>
+                  </div>
+                  <div
+                    class="shd-preview-path mono privacy-blur-target"
+                    title={maskTooltipPath(ev.artifact_path, $privacyConfig)}
+                  >
+                    {maskLocalPath(ev.artifact_path, $privacyConfig)}
+                  </div>
+                </div>
+              {/if}
+            {:else if previewTarget.kind === 'artifact'}
+              {@const art = previewTarget.item}
+              {@const artCat = getArtifactCategoryMeta(art.category)}
+
+              <h3 class="shd-preview-title mono">{maskPathsInText(art.name, $privacyConfig)}</h3>
+
+              <div class="shd-preview-badges">
+                <span class="shd-micro-pill tone-{artCat.tone}">
+                  <Icon name={artCat.icon} size={10} />
+                  <span>{$t(artCat.labelKey)}</span>
+                </span>
+                {#if art.exists_on_disk}
+                  <span class="shd-micro-pill tone-success">
+                    <span class="shd-disk-dot ok" aria-hidden="true"></span>
+                    <span>{$t('stageHandoff.curate.onDiskBadge')}</span>
+                  </span>
+                {:else}
+                  <span class="shd-micro-pill tone-warning">
+                    <Icon name="alert-triangle" size={10} />
+                    <span>{$t('stageHandoff.curate.missingBadge')}</span>
+                  </span>
+                {/if}
+                {#if art.verified}
+                  <span class="shd-micro-pill tone-info">
+                    <Icon name="check" size={10} />
+                    <span>{$t('stageHandoff.curate.verifiedBadge')}</span>
+                  </span>
+                {/if}
+              </div>
+
+              <div class="shd-preview-meta-grid tabular-nums">
+                <div class="shd-preview-meta-cell">
+                  <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldSize')}</span>
+                  <span class="mono">
+                    {art.size_bytes > 0
+                      ? formatBytes(art.size_bytes)
+                      : activeArtifactPreview?.data?.size_bytes > 0
+                        ? formatBytes(activeArtifactPreview.data.size_bytes)
+                        : '-'}
+                  </span>
+                </div>
+                <div class="shd-preview-meta-cell">
+                  <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldSha')}</span>
+                  <span class="mono">
+                    {art.sha256_prefix || activeArtifactPreview?.data?.sha256_prefix || '-'}
+                  </span>
+                </div>
+              </div>
+
+              <div class="shd-preview-block">
+                <div class="shd-preview-block-head">
+                  <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldPath')}</span>
+                  <button
+                    type="button"
+                    class="shd-preset-btn"
+                    on:click={() => handleCopy(art.path, true)}
+                  >
+                    <Icon name="copy" size={10} />
+                    <span>{$t('oneShotIntel.preview.copyPath')}</span>
+                  </button>
+                </div>
+                <div
+                  class="shd-preview-path mono privacy-blur-target"
+                  title={maskTooltipPath(art.path, $privacyConfig)}
+                >
+                  {maskLocalPath(art.path, $privacyConfig)}
+                </div>
+              </div>
+
+              <div class="shd-preview-block">
+                <div class="shd-preview-block-head">
+                  <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldFileContent')}</span>
+                  {#if activeArtifactPreview?.data?.truncated}
+                    <span class="shd-micro-pill tone-warning">
+                      {$t('oneShotIntel.preview.truncatedNotice')}
+                    </span>
+                  {/if}
+                </div>
+
+                {#if activeArtifactPreview?.loading}
+                  <div class="shd-preview-loading">
+                    <span class="shd-mini-spinner" aria-hidden="true"></span>
+                    <span>{$t('oneShotIntel.preview.loadingFile')}</span>
+                  </div>
+                {:else if activeArtifactPreview?.data?.is_binary}
+                  <div class="shd-preview-notice">
+                    <Icon name="box" size={13} />
+                    <div>
+                      <strong>{$t('oneShotIntel.preview.binaryFileTitle')}</strong>
+                      <p>{$t('oneShotIntel.preview.binaryFileDesc')}</p>
+                      {#if activeArtifactPreview.data.content}
+                        <pre class="shd-preview-code sm mono">{maskPathsInText(
+                            activeArtifactPreview.data.content,
+                            $privacyConfig,
+                          )}</pre>
+                      {/if}
+                    </div>
+                  </div>
+                {:else if activeArtifactPreview?.data?.content}
+                  <pre class="shd-preview-code tall mono privacy-blur-target">{maskPathsInText(
+                      activeArtifactPreview.data.content,
+                      $privacyConfig,
+                    )}</pre>
+                {:else if activeArtifactPreview?.data?.error}
+                  <div class="shd-preview-notice">
+                    <Icon name="info" size={13} />
+                    <span>
+                      {$t('oneShotIntel.preview.previewErrorPrefix', {
+                        error: maskPathsInText(activeArtifactPreview.data.error, $privacyConfig),
+                      })}
+                    </span>
+                  </div>
+                {:else}
+                  <div class="shd-preview-notice">
+                    <Icon name="info" size={13} />
+                    <span>{$t('oneShotIntel.preview.previewUnavailable')}</span>
+                  </div>
+                {/if}
+              </div>
+            {:else if previewTarget.kind === 'intel'}
+              {@const intel = previewTarget.item}
+              {@const iMeta = getIntelSourceMeta(intel.source)}
+              {@const iRel = formatIntelRelevancePct(intel.relevance)}
+
+              <h3 class="shd-preview-title">{maskPathsInText(intel.title, $privacyConfig)}</h3>
+
+              <div class="shd-preview-badges">
+                <span class="shd-micro-pill tone-{iMeta.tone}">
+                  <Icon name={iMeta.icon} size={10} />
+                  <span>{$t(iMeta.labelKey)}</span>
+                </span>
+                {#if intel.author}
+                  <span class="shd-micro-pill tone-neutral mono">{intel.author}</span>
+                {/if}
+                {#if intel.stars > 0}
+                  <span class="shd-micro-pill tone-warning mono tabular-nums">
+                    {$t('oneShotIntel.card.starsLabel', { count: intel.stars })}
+                  </span>
+                {/if}
+                {#if intel.language}
+                  <span class="shd-micro-pill tone-muted mono">{intel.language}</span>
+                {/if}
+                {#if iRel > 0}
+                  <span class="shd-micro-pill tone-accent mono tabular-nums">{iRel}%</span>
+                {/if}
+              </div>
+
+              {#if intel.url}
+                <div class="shd-preview-block">
+                  <div class="shd-preview-block-head">
+                    <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldUrl')}</span>
+                    <button
+                      type="button"
+                      class="shd-preset-btn"
+                      on:click={() => handleCopy(intel.url, false)}
+                    >
+                      <Icon name="copy" size={10} />
+                      <span>{$t('oneShotIntel.preview.copyUrl')}</span>
+                    </button>
+                  </div>
+                  {#if isSafeExternalUrl(intel.url)}
+                    <a
+                      class="shd-preview-link mono"
+                      href={intel.url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <span>{intel.url}</span>
+                      <Icon name="external-link" size={10} />
+                    </a>
+                  {:else}
+                    <div class="shd-preview-path mono">{intel.url}</div>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if intel.tags?.length > 0}
+                <div class="shd-preview-block">
+                  <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldTags')}</span>
+                  <div class="shd-preview-badges">
+                    {#each intel.tags as tag (`tag-${tag}`)}
+                      <span class="shd-micro-pill tone-neutral mono">{tag}</span>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
+              {#if intel.summary}
+                <div class="shd-preview-block">
+                  <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldSummary')}</span>
+                  <p class="shd-preview-prose">{maskPathsInText(intel.summary, $privacyConfig)}</p>
+                </div>
+              {/if}
+
+              {#if intel.snippet && intel.snippet !== intel.summary}
+                <div class="shd-preview-block">
+                  <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldSnippet')}</span>
+                  <pre class="shd-preview-code mono">{maskPathsInText(
+                      intel.snippet,
+                      $privacyConfig,
+                    )}</pre>
+                </div>
+              {/if}
+
+              {#if intel.url}
+                <div class="shd-preview-block">
+                  <div class="shd-preview-block-head">
+                    <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldFullDoc')}</span>
+                    <button
+                      type="button"
+                      class="shd-preset-btn accent"
+                      disabled={Boolean(activeIntelDoc?.loading)}
+                      on:click={() => handleFetchIntelDoc(intel)}
+                    >
+                      {#if activeIntelDoc?.loading}
+                        <span class="shd-mini-spinner" aria-hidden="true"></span>
+                        <span>{$t('oneShotIntel.handoffIntel.fetchingDocBtn')}</span>
+                      {:else}
+                        <Icon name="download" size={10} />
+                        <span>{$t('oneShotIntel.handoffIntel.fetchDocBtn')}</span>
+                      {/if}
+                    </button>
+                  </div>
+
+                  {#if activeIntelDoc?.error}
+                    <div class="shd-preview-notice">
+                      <Icon name="alert-circle" size={12} />
+                      <span>{maskPathsInText(activeIntelDoc.error, $privacyConfig)}</span>
+                    </div>
+                  {:else if activeIntelDoc?.data}
+                    <pre class="shd-preview-code tall mono">{maskPathsInText(
+                        activeIntelDoc.data.content || '',
+                        $privacyConfig,
+                      )}</pre>
+                  {/if}
+                </div>
+              {/if}
+            {/if}
+          </div>
+        </aside>
+      {/if}
       </div>
 
       <!-- 5. Sticky Bottom Downstream Context Dispatch Bar -->
@@ -1532,9 +2580,10 @@
           <div class="shd-packet-meter tabular-nums">
             <Icon name="layers" size={12} />
             <span>
-              {$t('stageHandoff.dispatch.packetSummary', {
+              {$t('stageHandoff.dispatch.packetSummaryWithIntel', {
                 ev: selectedEvidenceCount,
                 art: selectedArtifactCount,
+                intel: selectedIntelCount,
                 kb: packetKB,
               })}
             </span>
@@ -1692,6 +2741,11 @@
     border-left: 1px solid var(--border-strong);
     box-shadow: var(--shadow-lg);
     overflow: hidden;
+    transition: width var(--transition-base);
+  }
+
+  .shd-drawer.has-preview {
+    width: min(1180px, 96vw);
   }
 
   /* ==================== 1. Header ==================== */
@@ -2109,14 +3163,23 @@
     font-size: var(--text-2xs);
   }
 
-  .shd-tab.active .shd-tab-count {
+  .shd-tab.active .shd-tab-count,
+  .shd-tab-count.is-accent {
     background: var(--accent-soft);
     color: var(--accent);
   }
 
-  /* ==================== 4. Body ==================== */
+  /* ==================== 4. Split Workspace & Body ==================== */
+  .shd-workspace {
+    flex: 1 1 0;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+  }
+
   .shd-body {
     flex: 1 1 0;
+    min-width: 0;
     min-height: 0;
     overflow-y: auto;
     padding: 12px 16px 16px;
@@ -2448,6 +3511,11 @@
     background: color-mix(in srgb, var(--accent) 6%, var(--bg-elevated));
   }
 
+  .shd-item-row.is-previewing {
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-elevated));
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+
   .shd-item-row.is-missing {
     opacity: 0.78;
   }
@@ -2456,12 +3524,54 @@
     margin-top: 2px;
   }
 
-  .shd-item-main {
+  .shd-item-trigger {
     display: flex;
     flex-direction: column;
     gap: 4px;
     flex: 1;
     min-width: 0;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .shd-item-side-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .shd-preview-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 550;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .shd-preview-btn:hover {
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .shd-preview-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+    color: var(--accent);
+    font-weight: 650;
   }
 
   .shd-item-top {
@@ -3232,6 +4342,350 @@
   .shd-quick-chip:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+  }
+
+  /* ==================== Tab 4: External Intel Search ==================== */
+  .shd-intel-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .shd-intel-search-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .shd-intel-query-wrap {
+    flex: 1 1 240px;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-muted);
+  }
+
+  .shd-intel-query-wrap:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .shd-intel-query-input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    outline: none;
+  }
+
+  .shd-intel-query-input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .shd-intel-controls-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .shd-intel-sources {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .shd-intel-src-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 550;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .shd-intel-src-chip:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .shd-intel-src-chip.active.tone-info {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .shd-intel-src-chip.active.tone-purple {
+    background: var(--status-purple-bg);
+    border-color: var(--status-purple-border);
+    color: var(--status-purple);
+  }
+
+  .shd-intel-src-chip.active.tone-warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .shd-intel-src-chip.active.tone-success {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .shd-intel-sel-summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .shd-link-inline {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    cursor: pointer;
+    padding: 0;
+  }
+
+  .shd-link-inline:hover {
+    color: var(--text-primary);
+    text-decoration: underline;
+  }
+
+  .shd-intel-warnings {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--status-warning-bg);
+    border: 1px solid var(--status-warning-border);
+    color: var(--status-warning);
+    font-size: var(--text-2xs);
+  }
+
+  .shd-mini-spinner {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1.75px solid currentColor;
+    border-top-color: transparent;
+    animation: cap-spin 0.7s linear infinite;
+    flex-shrink: 0;
+  }
+
+  /* ==================== 4b. Side-by-Side / Stacked Detail Preview Pane ==================== */
+  .shd-preview-pane {
+    width: 420px;
+    flex: 0 0 420px;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-left: 1px solid var(--border-strong);
+    background: var(--bg-elevated);
+  }
+
+  .shd-preview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 12px;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--border-default);
+    flex-shrink: 0;
+  }
+
+  .shd-preview-head-left,
+  .shd-preview-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .shd-preview-scroll {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+
+  .shd-preview-title {
+    font-size: var(--text-sm);
+    font-weight: 650;
+    color: var(--text-primary);
+    line-height: var(--leading-normal);
+    word-break: break-word;
+  }
+
+  .shd-preview-badges {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .shd-preview-meta-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .shd-preview-meta-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+  }
+
+  .shd-preview-block {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .shd-preview-block-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .shd-preview-code {
+    margin: 0;
+    max-height: 210px;
+    overflow: auto;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    color: var(--text-primary);
+    font-size: 11px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .shd-preview-code.sm {
+    max-height: 120px;
+    margin-top: 6px;
+  }
+
+  .shd-preview-code.tall {
+    max-height: 360px;
+  }
+
+  .shd-preview-prose {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    line-height: var(--leading-relaxed);
+    white-space: pre-wrap;
+    word-break: break-word;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .shd-preview-path {
+    padding: 6px 9px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    font-size: 11px;
+    color: var(--text-secondary);
+    word-break: break-all;
+  }
+
+  .shd-preview-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 6px 9px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    font-size: 11px;
+    color: var(--accent);
+    text-decoration: none;
+    word-break: break-all;
+  }
+
+  .shd-preview-link:hover {
+    border-color: var(--accent-border);
+    text-decoration: underline;
+  }
+
+  .shd-preview-loading {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+  }
+
+  .shd-preview-notice {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    padding: 9px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    line-height: var(--leading-normal);
+  }
+
+  .shd-preview-notice strong {
+    display: block;
+    color: var(--text-primary);
+    margin-bottom: 2px;
+  }
+
+  @media (max-width: 920px) {
+    .shd-workspace.with-preview {
+      flex-direction: column;
+    }
+
+    .shd-preview-pane {
+      width: 100%;
+      flex: 0 0 46%;
+      border-left: none;
+      border-top: 1px solid var(--border-strong);
+    }
   }
 
   @media (max-width: 640px) {

@@ -45,6 +45,7 @@ registerMessages('stageHandoff', {
       curate: 'Curate Evidence & Artifacts',
       process: 'Process Trace',
       credibility: 'Credibility & Handoffs',
+      intel: 'External Intel (GitHub / arXiv)',
     },
     curate: {
       presetVerified: 'Verified Only',
@@ -123,15 +124,18 @@ registerMessages('stageHandoff', {
       injectedTitle: 'Upstream Curated Context Received',
       injectedFrom: 'From {source}',
       injectedCounts: '{ev} evidence · {art} artifacts',
+      injectedCountsWithIntel: '{ev} evidence · {art} artifacts · {intel} intel',
       injectedStrict: 'Strict Grounding',
       injectedOperatorNote: 'Operator directive',
       historyTitle: 'Session Handoff History',
       historyEmpty: 'No curated context handoffs dispatched in this session yet.',
       historyCounts: '{ev} ev · {art} art',
+      historyCountsWithIntel: '{ev} ev · {art} art · {intel} intel',
       historyConclusionTag: '+Conclusion',
     },
     dispatch: {
       packetSummary: 'Selected {ev} evidence · {art} artifacts · ~{kb} KB',
+      packetSummaryWithIntel: 'Selected {ev} evidence · {art} artifacts · {intel} intel · ~{kb} KB',
       packetWithConclusion: '+Conclusion',
       strictGrounding: 'Strict Grounding',
       strictGroundingTitle:
@@ -205,6 +209,7 @@ registerMessages('stageHandoff', {
       curate: '证据与产物筛选',
       process: '执行过程',
       credibility: '可信度与交接记录',
+      intel: '外部资源检索 (GitHub / arXiv)',
     },
     curate: {
       presetVerified: '仅选已实证',
@@ -283,15 +288,18 @@ registerMessages('stageHandoff', {
       injectedTitle: '本阶段已注入的上游精选上下文',
       injectedFrom: '来源：{source}',
       injectedCounts: '{ev} 条证据 · {art} 个产物',
+      injectedCountsWithIntel: '{ev} 条证据 · {art} 个产物 · {intel} 条外部情报',
       injectedStrict: '严格对齐模式',
       injectedOperatorNote: '操作员补充指令',
       historyTitle: '会话上下文交接记录',
       historyEmpty: '当前会话尚未触发过精选上下文交接重跑。',
       historyCounts: '{ev} 证据 · {art} 产物',
+      historyCountsWithIntel: '{ev} 证据 · {art} 产物 · {intel} 情报',
       historyConclusionTag: '+含结论',
     },
     dispatch: {
       packetSummary: '已选 {ev} 条证据 · {art} 个产物 · ~{kb} KB',
+      packetSummaryWithIntel: '已选 {ev} 条证据 · {art} 个产物 · {intel} 条外部情报 · ~{kb} KB',
       packetWithConclusion: '+含结论',
       strictGrounding: '严格以选中证据为准',
       strictGroundingTitle:

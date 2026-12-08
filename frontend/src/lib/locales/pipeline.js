@@ -232,6 +232,7 @@ registerMessages('pipeline', {
       tabMarketplace: 'Pipeline: Case Marketplace (Preview)',
       runIntake: 'Pipeline: Run APK Auto-Intake',
       importApk: 'Pipeline: New / Import APK Case',
+      oneShotLaunch: 'One-Shot Reverse & Restore (Pure Static + Intel)',
     },
     toast: {
       modeSwitched: 'Pipeline mode switched to {mode}',
@@ -492,6 +493,7 @@ registerMessages('pipeline', {
       tabMarketplace: '流水线：逆向案例市场（预览）',
       runIntake: '流水线：一键运行 APK 自动初筛',
       importApk: '流水线：新建 / 导入 APK 案例',
+      oneShotLaunch: '一键 One-Shot 纯静态逆向与还原',
     },
     toast: {
       modeSwitched: '流水线起手模式已切换为「{mode}」',

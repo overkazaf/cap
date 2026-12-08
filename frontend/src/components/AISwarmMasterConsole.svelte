@@ -1,9 +1,19 @@
 <script>
   import { tick, onDestroy } from 'svelte'
   import '../lib/locales/swarmMaster.js'
+  import '../lib/locales/oneShotIntel.js'
   import { t } from '../lib/i18n.js'
   import { formatTime } from '../lib/format.js'
   import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
+  import {
+    INTEL_SOURCES,
+    ONESHOT_DEFAULT_STATIC_ROLES,
+    createDefaultIntelPolicy,
+    normalizeIntelPolicy,
+    isIntelEnabledForRole,
+    toggleRoleIntelOverride,
+    toggleIntelSource,
+  } from '../lib/intelState.js'
   import {
     resolveModulePhaseState,
     resolvePipelineConnectors,
@@ -30,6 +40,7 @@
   export let selectedRoles = []
   export let roleModels = {}
   export let roleTasks = {}
+  export let intelPolicy = createDefaultIntelPolicy()
 
   export let enabledProfiles = []
   export let activeBreakthrough = null
@@ -83,6 +94,7 @@
   const ROLE_IDS = MASTER_ROLES.map((r) => r.id)
   const ROLE_BY_ID = new Map(MASTER_ROLES.map((r) => [r.id, r]))
   const EXEC_MODES = [
+    { id: 'oneshot', labelKey: 'swarmMaster.header.modeOneShot', titleKey: 'swarmMaster.header.modeOneShotTitle' },
     { id: 'adaptive', labelKey: 'swarmMaster.header.modeAdaptive', titleKey: 'swarmMaster.header.modeAdaptiveTitle' },
     { id: 'staged', labelKey: 'swarmMaster.header.modeStaged', titleKey: 'swarmMaster.header.modeStagedTitle' },
     { id: 'concurrent', labelKey: 'swarmMaster.header.modeConcurrent', titleKey: 'swarmMaster.header.modeConcurrentTitle' },
@@ -215,12 +227,15 @@
 
   function normalizeMode(raw) {
     const clean = String(raw || '').trim().toLowerCase()
-    if (clean === 'adaptive' || clean === 'staged' || clean === 'concurrent') return clean
+    if (clean === 'oneshot' || clean === 'adaptive' || clean === 'staged' || clean === 'concurrent') {
+      return clean
+    }
     return ''
   }
 
   function modeLabel(mode, tr) {
     const norm = normalizeMode(mode)
+    if (norm === 'oneshot') return tr('swarmMaster.header.modeOneShot')
     if (norm === 'staged') return tr('swarmMaster.header.modeStaged')
     if (norm === 'concurrent') return tr('swarmMaster.header.modeConcurrent')
     return tr('swarmMaster.header.modeAdaptive')
@@ -628,9 +643,54 @@
     maxConcurrency = CONCURRENCY_STEPS[(idx + 1) % CONCURRENCY_STEPS.length]
   }
 
+  $: normalizedIntelPolicy = normalizeIntelPolicy(intelPolicy)
+
+  function isIntelSourceChecked(policy, sourceId) {
+    return Array.isArray(policy?.sources) && policy.sources.includes(sourceId)
+  }
+
+  function handleToggleMasterIntel() {
+    if (running || launching) return
+    const cur = normalizeIntelPolicy(intelPolicy)
+    intelPolicy = {
+      ...cur,
+      enabled: !cur.enabled,
+    }
+  }
+
+  function handleToggleAutoScout() {
+    if (running || launching) return
+    const cur = normalizeIntelPolicy(intelPolicy)
+    const nextScout = !cur.auto_scout_first
+    intelPolicy = {
+      ...cur,
+      enabled: nextScout ? true : cur.enabled,
+      auto_scout_first: nextScout,
+    }
+  }
+
+  function handleToggleIntelSource(sourceId) {
+    if (running || launching) return
+    intelPolicy = toggleIntelSource(intelPolicy, sourceId)
+  }
+
+  function handleToggleRoleIntel(roleId) {
+    if (launching) return
+    intelPolicy = toggleRoleIntelOverride(intelPolicy, roleId)
+  }
+
   function selectExecutionMode(modeId) {
     if (running || launching) return
     executionMode = modeId
+    if (modeId === 'oneshot') {
+      const cur = normalizeIntelPolicy(intelPolicy)
+      intelPolicy = {
+        ...cur,
+        enabled: true,
+        auto_scout_first: true,
+      }
+      selectedRoles = [...ONESHOT_DEFAULT_STATIC_ROLES]
+    }
   }
 
   async function handlePlanTasks() {
@@ -1036,6 +1096,50 @@
       </div>
     {/if}
 
+    <!-- Compact External Resource Lookup Policy Strip -->
+    <div class="mc-intel-strip" class:is-enabled={normalizedIntelPolicy.enabled}>
+      <button
+        type="button"
+        class="mc-intel-master-btn"
+        class:active={normalizedIntelPolicy.enabled}
+        disabled={running || launching}
+        aria-pressed={normalizedIntelPolicy.enabled}
+        on:click={handleToggleMasterIntel}
+      >
+        <Icon name="globe" size={11} />
+        <span>{$t('oneShotIntel.policy.masterToggle')}</span>
+      </button>
+
+      <div class="mc-intel-sources" role="group" aria-label={$t('oneShotIntel.policy.stripTitle')}>
+        {#each INTEL_SOURCES as src (src.id)}
+          {@const srcActive = isIntelSourceChecked(normalizedIntelPolicy, src.id)}
+          <button
+            type="button"
+            class="mc-intel-src-pill tone-{src.tone}"
+            class:active={srcActive}
+            disabled={running || launching}
+            aria-pressed={srcActive}
+            on:click={() => handleToggleIntelSource(src.id)}
+          >
+            <Icon name={src.icon} size={10} />
+            <span>{$t(src.labelKey)}</span>
+          </button>
+        {/each}
+      </div>
+
+      <button
+        type="button"
+        class="mc-intel-scout-btn"
+        class:active={normalizedIntelPolicy.auto_scout_first}
+        disabled={running || launching}
+        aria-pressed={normalizedIntelPolicy.auto_scout_first}
+        on:click={handleToggleAutoScout}
+      >
+        <Icon name="radar" size={10} />
+        <span>{$t('oneShotIntel.policy.autoScout')}</span>
+      </button>
+    </div>
+
     {#if hasResumableCheckpoint && !running}
       <div class="mc-checkpoint-strip">
         <span class="mc-checkpoint-badge tabular-nums">
@@ -1309,6 +1413,7 @@
         {@const rTitle = $t(`swarmMaster.roles.${role.localeKey}.title`)}
         {@const rPlaceholder = $t(`swarmMaster.roles.${role.localeKey}.taskPlaceholder`)}
         {@const rationale = planRationales[role.id] || ''}
+        {@const roleIntelOn = isIntelEnabledForRole(normalizedIntelPolicy, role.id)}
         {@const dossierProminent = Boolean(
           lane?.status === 'completed' ||
             lane?.status === 'paused' ||
@@ -1568,6 +1673,26 @@
                 {/if}
               </button>
             {/if}
+
+            <button
+              type="button"
+              class="mc-mini-btn mc-role-intel-pill"
+              class:intel-on={roleIntelOn}
+              class:intel-off={!roleIntelOn}
+              disabled={launching}
+              aria-pressed={roleIntelOn}
+              title={roleIntelOn
+                ? $t('oneShotIntel.policy.roleIntelTitleOn', { role: rTitle })
+                : $t('oneShotIntel.policy.roleIntelTitleOff', { role: rTitle })}
+              on:click={() => handleToggleRoleIntel(role.id)}
+            >
+              <Icon name="globe" size={10} />
+              <span>
+                {roleIntelOn
+                  ? $t('oneShotIntel.policy.roleIntelOn')
+                  : $t('oneShotIntel.policy.roleIntelOff')}
+              </span>
+            </button>
 
             <button
               type="button"
@@ -3415,6 +3540,110 @@
     color: var(--text-secondary);
     min-width: 0;
     flex: 1 1 auto;
+  }
+
+  /* ==================== External Resource Lookup Policy Strip ==================== */
+  .mc-intel-strip {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .mc-intel-strip.is-enabled {
+    border-color: var(--accent-border);
+  }
+
+  .mc-intel-master-btn,
+  .mc-intel-scout-btn,
+  .mc-intel-src-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 21px;
+    padding: 0 7px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 550;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .mc-intel-master-btn:hover:not(:disabled),
+  .mc-intel-scout-btn:hover:not(:disabled),
+  .mc-intel-src-pill:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .mc-intel-master-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 650;
+  }
+
+  .mc-intel-scout-btn.active {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .mc-intel-sources {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .mc-intel-src-pill.active.tone-info {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .mc-intel-src-pill.active.tone-purple {
+    background: var(--status-purple-bg);
+    border-color: var(--status-purple-border);
+    color: var(--status-purple);
+  }
+
+  .mc-intel-src-pill.active.tone-warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .mc-intel-src-pill.active.tone-success {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .mc-intel-master-btn:disabled,
+  .mc-intel-scout-btn:disabled,
+  .mc-intel-src-pill:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .mc-role-intel-pill.intel-on {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .mc-role-intel-pill.intel-off {
+    background: transparent;
+    border-color: var(--border-subtle);
+    color: var(--text-faint);
   }
 
   /* ==================== Spinner ==================== */

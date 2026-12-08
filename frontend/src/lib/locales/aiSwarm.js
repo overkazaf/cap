@@ -48,6 +48,9 @@ registerMessages('aiSwarm', {
       modelLabel: 'Model',
       modelAuto: 'Auto / Default',
       modeLabel: 'Execution Mode',
+      modeOneShot: 'One-Shot Static',
+      modeOneShotHint:
+        'Community intel scout first + pure-static analysis + auto verification test derivation (no device required by default)',
       modeAdaptive: 'Adaptive DAG',
       modeAdaptiveFull: 'Adaptive DAG · Recommended',
       modeRecommended: 'Recommended',
@@ -423,6 +426,8 @@ registerMessages('aiSwarm', {
       digestNextApplied: 'Applied next action into Master Command bar.',
       curatedContextDispatched:
         'Re-running {roles} with {ev} evidence & {art} artifacts from {source}.',
+      curatedContextDispatchedWithIntel:
+        'Re-running {roles} with {ev} evidence, {art} artifacts & {intel} intel leads from {source}.',
       curatedContextNoTargets: 'Select at least one target downstream module first.',
     },
     drawer: {
@@ -746,6 +751,9 @@ registerMessages('aiSwarm', {
       modelLabel: '模型',
       modelAuto: '自动 / 默认模型',
       modeLabel: '执行模式',
+      modeOneShot: 'One-Shot 纯静态',
+      modeOneShotHint:
+        '社区情报先导 + 纯静态深度剖析 + 自动验证测试推导（默认无需真机，可随时按需启用动态调试）',
       modeAdaptive: '智能条件并发',
       modeAdaptiveFull: '智能条件并发 · 推荐',
       modeRecommended: '推荐',
@@ -1119,6 +1127,8 @@ registerMessages('aiSwarm', {
       digestNextApplied: '已将优先动作填入总控台指令框。',
       curatedContextDispatched:
         '已携带来自「{source}」的 {ev} 条证据与 {art} 个产物，触发重跑：{roles}。',
+      curatedContextDispatchedWithIntel:
+        '已携带来自「{source}」的 {ev} 条证据、{art} 个产物与 {intel} 条外部情报，触发重跑：{roles}。',
       curatedContextNoTargets: '请至少选择一个目标下游模块。',
     },
     drawer: {

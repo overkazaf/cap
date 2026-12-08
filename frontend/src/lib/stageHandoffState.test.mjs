@@ -9,9 +9,12 @@ import {
   EVIDENCE_CATEGORIES,
   ARTIFACT_CATEGORIES,
   normalizeConfidencePct,
+  normalizeCuratedContext,
+  normalizeHandoffHistoryItem,
   normalizeStageDossier,
   buildLocalStageDossier,
   fetchStageDossier,
+  previewStageArtifact,
   createInitialSelection,
   applySelectionPreset,
   toggleGroupSelection,
@@ -588,6 +591,83 @@ test('buildCuratedContextPayload & estimateCuratedContextBytes match exact Go<->
   assert.ok(baseBytes > 200)
   assert.ok(withNoteBytes > baseBytes)
   assert.ok(Number(formatContextPacketKB(withNoteBytes)) >= 0.2)
+
+  // Selected external intel items are serialized into `selected_intel` and increase byte meter cleanly
+  const sampleIntel = [
+    {
+      id: 'gh-xsign',
+      source: 'github',
+      title: 'xsign-unidbg-re',
+      url: 'https://github.com/example/xsign-unidbg-re',
+      summary: 'Pure static Unidbg reconstruction of HMAC-SHA256 signer',
+      stars: 240,
+      relevance: 0.94,
+    },
+    {
+      id: 'arxiv-deobf',
+      source: 'arxiv',
+      title: 'Systematic LLM Binary Deobfuscation',
+      url: 'https://arxiv.org/abs/2501.00001',
+      summary: '4D verification methodology',
+      relevance: 0.88,
+    },
+  ]
+  const payloadWithIntel = buildCuratedContextPayload(dossier, selection, operatorNote, sampleIntel)
+  assert.equal(payloadWithIntel.selected_intel.length, 2)
+  assert.equal(payloadWithIntel.selected_intel[0].source, 'github')
+  assert.equal(payloadWithIntel.selected_intel[0].relevance, 94)
+  assert.equal(Number.isInteger(payloadWithIntel.selected_intel[0].relevance), true)
+  assert.equal(payloadWithIntel.selected_intel[1].source, 'arxiv')
+  assert.equal(payloadWithIntel.selected_intel[1].relevance, 88)
+  assert.equal(Number.isInteger(payloadWithIntel.selected_intel[1].relevance), true)
+
+  const withIntelBytes = estimateCuratedContextBytes(dossier, selection, operatorNote, sampleIntel)
+  assert.ok(withIntelBytes > withNoteBytes)
+
+  // Pure intel-only handoff (even with empty evidence/artifacts) still has non-zero bytes
+  const intelOnlySel = { ...emptySel, selectedIntel: sampleIntel }
+  assert.ok(estimateCuratedContextBytes(dossier, intelOnlySel, '') > 100)
+
+  // normalizeCuratedContext & normalizeHandoffHistoryItem preserve selected_intel & intel_count
+  const normCtx = normalizeCuratedContext(payloadWithIntel)
+  assert.equal(normCtx.selected_intel.length, 2)
+  const normHist = normalizeHandoffHistoryItem({
+    id: 'hf-intel',
+    source_role: 'static-analyst',
+    target_roles: ['algo-restorer'],
+    evidence_count: 3,
+    artifact_count: 2,
+    intel_count: 2,
+    timestamp: '2026-12-08T01:45:00Z',
+  })
+  assert.equal(normHist.intel_count, 2)
+})
+
+test('previewStageArtifact calls PreviewStageArtifact RPC cleanly and falls back gracefully', async () => {
+  let calledWith = null
+  const mockApi = {
+    async PreviewStageArtifact(cid, rawPath) {
+      calledWith = [cid, rawPath]
+      return {
+        path: rawPath,
+        name: 'hook_calcSign.js',
+        content: 'Java.perform(() => { /* redacted */ })',
+        truncated: false,
+        is_binary: false,
+        size_bytes: 38,
+        sha256_prefix: 'a1b2c3d4e5f6',
+      }
+    },
+  }
+  const res = await previewStageArtifact('case-xsign', '/tmp/ws/scripts/hook_calcSign.js', mockApi)
+  assert.deepEqual(calledWith, ['case-xsign', '/tmp/ws/scripts/hook_calcSign.js'])
+  assert.equal(res.is_binary, false)
+  assert.equal(res.unavailable, false)
+  assert.ok(res.content.includes('Java.perform'))
+
+  const missingRpcRes = await previewStageArtifact('case-xsign', '/tmp/ws/libnative.so', {})
+  assert.equal(missingRpcRes.unavailable, true)
+  assert.equal(missingRpcRes.name, 'libnative.so')
 })
 
 test('StageEvidenceHandoffDrawer & stageHandoff locale satisfy zero-emoji, zero-backdrop-filter, zero-@html, and EN/zh-CN parity', () => {

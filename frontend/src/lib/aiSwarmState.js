@@ -7,6 +7,7 @@ import {
   normalizeIntelItem,
   normalizeIntelPolicy,
   registerOneShotSwarmBridge,
+  shouldPreserveRunningSwarmSession,
 } from './intelState.js'
 
 export const SWARM_ROLES = [
@@ -1668,9 +1669,28 @@ let loadArchiveGen = 0
 let loadDigestGen = 0
 
 export async function loadAISwarmSession(caseId = '') {
-  const gen = ++loadSessionGen
   const targetId = resolveCaseId(caseId)
   const prevId = get(aiSwarmActiveCaseId)
+  const currentSess = get(aiSwarmSession)
+
+  // Guard against clobbering loadSessionGen or wiping live state when an active
+  // Swarm / One-Shot run is already in flight (e.g. drawer mounts right after
+  // startOneShotReverse or goal-only run auto-creates a case_id).
+  if (
+    shouldPreserveRunningSwarmSession({
+      running: get(aiSwarmRunning),
+      prevCaseId: prevId,
+      targetCaseId: targetId,
+      sessionCaseId: currentSess?.case_id || '',
+    })
+  ) {
+    if (targetId && prevId !== targetId) {
+      aiSwarmActiveCaseId.set(targetId)
+    }
+    return currentSess
+  }
+
+  const gen = ++loadSessionGen
   aiSwarmActiveCaseId.set(targetId)
 
   if (prevId !== targetId) {
@@ -2229,13 +2249,19 @@ function mergeProgressReport(list, report) {
 export function applySwarmEvent(ev) {
   if (!ev || typeof ev !== 'object') return
 
-  const evCaseId = String(ev.case_id || '').trim()
+  const evCaseId = String(ev.case_id || ev.session?.case_id || '').trim()
   const activeId = String(get(aiSwarmActiveCaseId) || get(activeRECase)?.id || '').trim()
   const currentSession = get(aiSwarmSession)
   const sessionCaseId = String(currentSession?.case_id || '').trim()
 
   if (evCaseId && activeId && evCaseId !== activeId && sessionCaseId && sessionCaseId !== evCaseId) {
     return
+  }
+
+  // Goal-only One-Shot runs start with aiSwarmActiveCaseId === '' and auto-create a
+  // case on the backend; sync aiSwarmActiveCaseId cleanly without wiping live state.
+  if (evCaseId && !String(get(aiSwarmActiveCaseId) || '').trim()) {
+    aiSwarmActiveCaseId.set(evCaseId)
   }
 
   const phase = typeof ev.phase === 'string' ? ev.phase : ''
@@ -2816,6 +2842,9 @@ registerOneShotSwarmBridge({
     if (gen !== loadSessionGen) return get(aiSwarmSession)
     const normalized = normalizeSwarmSession(raw)
     if (normalized) {
+      if (normalized.case_id) {
+        aiSwarmActiveCaseId.set(normalized.case_id)
+      }
       aiSwarmSession.set(normalized)
       syncSessionState(normalized)
     } else {

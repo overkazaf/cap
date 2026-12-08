@@ -20,6 +20,7 @@
   import { toast } from '../lib/toast.js'
   import {
     INTEL_SOURCES,
+    DEFAULT_ONESHOT_INTEL_POLICY,
     createDefaultIntelPolicy,
     normalizeIntelPolicy,
     toggleIntelSource,
@@ -155,18 +156,32 @@
 
   function handleToggleAutoScout(e) {
     const checked = Boolean(e?.currentTarget?.checked)
+    const cur = normalizeIntelPolicy(intelPolicy)
+    const nextSources =
+      checked && cur.sources.length === 0
+        ? [...DEFAULT_ONESHOT_INTEL_POLICY.sources]
+        : cur.sources
     intelPolicy = {
-      ...normalizeIntelPolicy(intelPolicy),
-      enabled: checked ? true : intelPolicy.enabled,
+      ...cur,
+      sources: nextSources,
+      enabled: checked ? true : nextSources.length > 0 && cur.enabled,
       auto_scout_first: checked,
     }
   }
 
   function handleToggleSource(sourceId) {
     const next = toggleIntelSource(intelPolicy, sourceId)
-    intelPolicy = {
-      ...next,
-      enabled: next.sources.length > 0 ? true : next.enabled,
+    if (next.sources.length === 0) {
+      intelPolicy = {
+        ...next,
+        enabled: false,
+        auto_scout_first: false,
+      }
+    } else {
+      intelPolicy = {
+        ...next,
+        enabled: true,
+      }
     }
   }
 
@@ -285,9 +300,11 @@
     const caseId = String(activeCase?.id || '').trim()
     const caseName = String(activeCase?.name || boundTarget.label || '').trim()
     const flowId = String($breakthroughDossier?.flow_id || '').trim()
+    const hasActiveSources = Array.isArray(intelPolicy.sources) && intelPolicy.sources.length > 0
     const effectivePolicy = normalizeIntelPolicy({
       ...intelPolicy,
-      enabled: Boolean(intelPolicy.enabled || intelPolicy.auto_scout_first || selectedIntelList.length > 0),
+      enabled: hasActiveSources && Boolean(intelPolicy.enabled || intelPolicy.auto_scout_first),
+      auto_scout_first: hasActiveSources && Boolean(intelPolicy.auto_scout_first),
     })
 
     // Non-blocking launch: immediately open the AI Swarm War-Room so the operator watches live progress!

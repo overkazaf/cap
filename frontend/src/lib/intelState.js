@@ -135,10 +135,34 @@ function inferIntelSource(rawSource, rawUrl = '') {
 export function formatIntelRelevancePct(rawRelevance) {
   const n = Number(rawRelevance)
   if (!Number.isFinite(n) || n <= 0) return 0
-  if (n > 0 && n <= 1) {
+  if (n > 0 && n < 1) {
     return Math.min(100, Math.max(1, Math.round(n * 100)))
   }
   return Math.min(100, Math.max(0, Math.round(n)))
+}
+
+/**
+ * Pure guard shared by aiSwarmState.js & AISwarmPanel.svelte to prevent an initial
+ * panel mount or goal-only auto-created case_id transition from clobbering an active
+ * running Swarm / One-Shot session or invalidating its loadSessionGen counter.
+ */
+export function shouldPreserveRunningSwarmSession({
+  running = false,
+  prevCaseId = '',
+  targetCaseId = '',
+  sessionCaseId = '',
+} = {}) {
+  if (!running) return false
+  const prev = String(prevCaseId || '').trim()
+  const target = String(targetCaseId || '').trim()
+  const sess = String(sessionCaseId || '').trim()
+  return Boolean(
+    !prev ||
+      prev === '__init__' ||
+      prev === target ||
+      !sess ||
+      sess === target,
+  )
 }
 
 export function createDefaultIntelPolicy() {
@@ -172,11 +196,7 @@ export function normalizeIntelItem(raw, fallbackIndex = 0) {
     String(raw.id || '').trim() ||
     `intel-${source}-${fallbackIndex}-${slug || 'item'}`
 
-  const relNum = Number(raw.relevance)
-  const relevance =
-    Number.isFinite(relNum) && relNum > 0
-      ? Math.round(Math.min(100, relNum) * 1000) / 1000
-      : 0
+  const relevance = formatIntelRelevancePct(raw.relevance)
 
   return {
     id,

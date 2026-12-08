@@ -615,7 +615,11 @@ test('buildCuratedContextPayload & estimateCuratedContextBytes match exact Go<->
   const payloadWithIntel = buildCuratedContextPayload(dossier, selection, operatorNote, sampleIntel)
   assert.equal(payloadWithIntel.selected_intel.length, 2)
   assert.equal(payloadWithIntel.selected_intel[0].source, 'github')
+  assert.equal(payloadWithIntel.selected_intel[0].relevance, 94)
+  assert.equal(Number.isInteger(payloadWithIntel.selected_intel[0].relevance), true)
   assert.equal(payloadWithIntel.selected_intel[1].source, 'arxiv')
+  assert.equal(payloadWithIntel.selected_intel[1].relevance, 88)
+  assert.equal(Number.isInteger(payloadWithIntel.selected_intel[1].relevance), true)
 
   const withIntelBytes = estimateCuratedContextBytes(dossier, selection, operatorNote, sampleIntel)
   assert.ok(withIntelBytes > withNoteBytes)

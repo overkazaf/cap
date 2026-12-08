@@ -20,6 +20,7 @@
     formatIntelRelevancePct,
     isSafeExternalUrl,
     fetchExternalIntelDoc,
+    shouldPreserveRunningSwarmSession,
   } from '../lib/intelState.js'
   import {
     aiConfig,
@@ -430,108 +431,139 @@
 
   // Reload swarm session whenever active case switches
   $: if (lastLoadedCaseId !== currentCaseId) {
+    const prevLoadedCaseId = lastLoadedCaseId
     lastLoadedCaseId = currentCaseId
-    closeSwarmExpandedPane()
-    dossierRole = ''
-    confirmClear = false
-    savedNoteSessionId = ''
-    workingMemoryOpen = false
-    recentSteerFeedback = null
-    selectedReportId = ''
-    lastReportCount = 0
-    briefingUserToggled = false
-    briefingExpanded = true
-    rawBriefingExpanded = false
-    masterCommandText = ''
-    intelPolicy = createDefaultIntelPolicy()
-    intelLeadsExpanded = false
-    intelLeadDocUrl = ''
-    intelLeadDocCache = {}
-    roleTasks = {
-      'static-analyst': '',
-      'dynamic-debugger': '',
-      'algo-restorer': '',
-      'service-deployer': '',
-    }
-    replyTargetScope = 'all'
-    overrideAPK = ''
-    overrideDevice = ''
-    devicePickerOpen = false
-    conversationOpen = false
-    intelTab = 'briefing'
-    sidebarAuditExpanded = false
-    sidebarAuditUserToggled = false
-    bbPhaseFilter = 'all'
-    bbCollapsedPhases = {}
-    bbExpandedRevisions = {}
-    editingEntryId = ''
-    bbEditValidationError = null
-    bbEditLocalHint = ''
-    bbSubmitting = false
-    bbSubmittingPhase = ''
-    void loadAISwarmDigest(currentCaseId)
-    loadAISwarmSession(currentCaseId).then((loaded) => {
-      if (destroyed) return
-      if (!loaded) {
-        return
+    const activeSess = $aiSwarmSession
+    if (
+      shouldPreserveRunningSwarmSession({
+        running: $aiSwarmRunning,
+        prevCaseId: prevLoadedCaseId,
+        targetCaseId: currentCaseId,
+        sessionCaseId: activeSess?.case_id || '',
+      })
+    ) {
+      // Swarm / One-Shot is already actively running (e.g. OneShotLaunchCard just mounted
+      // this War-Room or a goal-only run auto-created session.case_id): hydrate safely
+      // without calling loadAISwarmSession or bumping loadSessionGen!
+      if (activeSess) {
+        if (activeSess.goal && !goal) {
+          goal = activeSess.goal
+        }
+        if (
+          activeSess.execution_mode === 'oneshot' ||
+          activeSess.execution_mode === 'adaptive' ||
+          activeSess.execution_mode === 'staged' ||
+          activeSess.execution_mode === 'concurrent'
+        ) {
+          executionMode = activeSess.execution_mode
+        }
+        if (activeSess.intel_policy && typeof activeSess.intel_policy === 'object') {
+          intelPolicy = normalizeIntelPolicy(activeSess.intel_policy)
+        }
       }
-      if (loaded.goal && !goal) {
-        goal = loaded.goal
-      }
-      const hydratedTasks = {
+    } else {
+      closeSwarmExpandedPane()
+      dossierRole = ''
+      confirmClear = false
+      savedNoteSessionId = ''
+      workingMemoryOpen = false
+      recentSteerFeedback = null
+      selectedReportId = ''
+      lastReportCount = 0
+      briefingUserToggled = false
+      briefingExpanded = true
+      rawBriefingExpanded = false
+      masterCommandText = ''
+      intelPolicy = createDefaultIntelPolicy()
+      intelLeadsExpanded = false
+      intelLeadDocUrl = ''
+      intelLeadDocCache = {}
+      roleTasks = {
         'static-analyst': '',
         'dynamic-debugger': '',
         'algo-restorer': '',
         'service-deployer': '',
       }
-      if (loaded.role_tasks && typeof loaded.role_tasks === 'object') {
-        for (const rId of SWARM_ROLE_IDS) {
-          if (typeof loaded.role_tasks[rId] === 'string' && loaded.role_tasks[rId].trim()) {
-            hydratedTasks[rId] = loaded.role_tasks[rId].trim()
+      replyTargetScope = 'all'
+      overrideAPK = ''
+      overrideDevice = ''
+      devicePickerOpen = false
+      conversationOpen = false
+      intelTab = 'briefing'
+      sidebarAuditExpanded = false
+      sidebarAuditUserToggled = false
+      bbPhaseFilter = 'all'
+      bbCollapsedPhases = {}
+      bbExpandedRevisions = {}
+      editingEntryId = ''
+      bbEditValidationError = null
+      bbEditLocalHint = ''
+      bbSubmitting = false
+      bbSubmittingPhase = ''
+      void loadAISwarmDigest(currentCaseId)
+      loadAISwarmSession(currentCaseId).then((loaded) => {
+        if (destroyed) return
+        if (!loaded) {
+          return
+        }
+        if (loaded.goal && !goal) {
+          goal = loaded.goal
+        }
+        const hydratedTasks = {
+          'static-analyst': '',
+          'dynamic-debugger': '',
+          'algo-restorer': '',
+          'service-deployer': '',
+        }
+        if (loaded.role_tasks && typeof loaded.role_tasks === 'object') {
+          for (const rId of SWARM_ROLE_IDS) {
+            if (typeof loaded.role_tasks[rId] === 'string' && loaded.role_tasks[rId].trim()) {
+              hydratedTasks[rId] = loaded.role_tasks[rId].trim()
+            }
           }
         }
-      }
-      if (Array.isArray(loaded.lanes)) {
-        for (const ln of loaded.lanes) {
-          if (ln?.role && !hydratedTasks[ln.role] && typeof ln.assigned_task === 'string' && ln.assigned_task.trim()) {
-            hydratedTasks[ln.role] = ln.assigned_task.trim()
+        if (Array.isArray(loaded.lanes)) {
+          for (const ln of loaded.lanes) {
+            if (ln?.role && !hydratedTasks[ln.role] && typeof ln.assigned_task === 'string' && ln.assigned_task.trim()) {
+              hydratedTasks[ln.role] = ln.assigned_task.trim()
+            }
           }
         }
-      }
-      roleTasks = hydratedTasks
-      if (
-        loaded.execution_mode === 'oneshot' ||
-        loaded.execution_mode === 'adaptive' ||
-        loaded.execution_mode === 'staged' ||
-        loaded.execution_mode === 'concurrent'
-      ) {
-        executionMode = loaded.execution_mode
-      }
-      if (loaded.intel_policy && typeof loaded.intel_policy === 'object') {
-        intelPolicy = normalizeIntelPolicy(loaded.intel_policy)
-      }
-      if (loaded.max_concurrency) {
-        maxConcurrency = loaded.max_concurrency
-      }
-      if (typeof loaded.infinite_mode === 'boolean') {
-        infiniteMode = loaded.infinite_mode
-      }
-      if (loaded.max_steps_per_agent) {
-        maxStepsPerAgent = loaded.max_steps_per_agent
-      }
-      if (typeof loaded.reporter_enabled === 'boolean') {
-        reporterEnabled = loaded.reporter_enabled
-      }
-      if (loaded.reporter_interval_sec) {
-        reporterIntervalSec = loaded.reporter_interval_sec
-      }
-      if (typeof loaded.reporter_profile_id === 'string') {
-        reporterProfileId = loaded.reporter_profile_id
-      }
-      if ((loaded.lanes?.length > 0 || loaded.blackboard?.length > 0 || loaded.synthesis) && !hasExternalPrefillGoal) {
-        setupExpanded = false
-      }
-    })
+        roleTasks = hydratedTasks
+        if (
+          loaded.execution_mode === 'oneshot' ||
+          loaded.execution_mode === 'adaptive' ||
+          loaded.execution_mode === 'staged' ||
+          loaded.execution_mode === 'concurrent'
+        ) {
+          executionMode = loaded.execution_mode
+        }
+        if (loaded.intel_policy && typeof loaded.intel_policy === 'object') {
+          intelPolicy = normalizeIntelPolicy(loaded.intel_policy)
+        }
+        if (loaded.max_concurrency) {
+          maxConcurrency = loaded.max_concurrency
+        }
+        if (typeof loaded.infinite_mode === 'boolean') {
+          infiniteMode = loaded.infinite_mode
+        }
+        if (loaded.max_steps_per_agent) {
+          maxStepsPerAgent = loaded.max_steps_per_agent
+        }
+        if (typeof loaded.reporter_enabled === 'boolean') {
+          reporterEnabled = loaded.reporter_enabled
+        }
+        if (loaded.reporter_interval_sec) {
+          reporterIntervalSec = loaded.reporter_interval_sec
+        }
+        if (typeof loaded.reporter_profile_id === 'string') {
+          reporterProfileId = loaded.reporter_profile_id
+        }
+        if ((loaded.lanes?.length > 0 || loaded.blackboard?.length > 0 || loaded.synthesis) && !hasExternalPrefillGoal) {
+          setupExpanded = false
+        }
+      })
+    }
   }
 
   // Apply external prefill goal handed off from Gateway Restoration Wizard or other modules
@@ -4059,7 +4091,9 @@
                       </span>
                       <span class="intel-lead-name">{maskPathsInText(lead.title, $privacyConfig)}</span>
                       {#if lead.stars > 0}
-                        <span class="tonal-pill v-neutral mono tabular-nums">{lead.stars} stars</span>
+                        <span class="tonal-pill v-neutral mono tabular-nums">
+                          {$t('oneShotIntel.card.starsLabel', { count: lead.stars })}
+                        </span>
                       {/if}
                       {#if lead.language}
                         <span class="tonal-pill v-neutral mono">{lead.language}</span>

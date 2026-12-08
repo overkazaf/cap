@@ -11,6 +11,7 @@ import {
   getIntelSourceMeta,
   isSafeExternalUrl,
   formatIntelRelevancePct,
+  shouldPreserveRunningSwarmSession,
   createDefaultIntelPolicy,
   normalizeIntelItem,
   normalizeIntelPolicy,
@@ -115,8 +116,32 @@ test('normalizeIntelItem normalizes DTO fields, infers source from URL, and reje
     language: 'Java',
     published_at: '2026-05-01',
     tags: ['Unidbg', 'Android'],
-    relevance: 0.935,
+    relevance: 93,
   })
+  assert.equal(Number.isInteger(item.relevance), true)
+
+  // Exact Go int 0..100 relevance parity (including 0.935 -> 94, 1 -> 1 NOT 100, 88 -> 88)
+  for (const [rawRel, expected] of [
+    [0, 0],
+    [-10, 0],
+    [NaN, 0],
+    [0.004, 1],
+    [0.935, 94],
+    [0.87, 87],
+    [1, 1],
+    [88, 88],
+    [100, 100],
+    [150, 100],
+  ]) {
+    assert.equal(formatIntelRelevancePct(rawRel), expected)
+    const norm = normalizeIntelItem({
+      title: `rel-${String(rawRel)}`,
+      url: 'https://github.com/example/repo',
+      relevance: rawRel,
+    })
+    assert.equal(norm.relevance, expected)
+    assert.equal(Number.isInteger(norm.relevance), true)
+  }
 
   const inferredArxiv = normalizeIntelItem({
     title: 'LLM Deobfuscation Study',
@@ -131,8 +156,6 @@ test('normalizeIntelItem normalizes DTO fields, infers source from URL, and reje
   assert.equal(inferredCodeShare.source, 'codeshare')
   assert.equal(isSafeExternalUrl(inferredCodeShare.url), true)
   assert.equal(isSafeExternalUrl('javascript:alert(1)'), false)
-  assert.equal(formatIntelRelevancePct(0.87), 87)
-  assert.equal(formatIntelRelevancePct(91), 91)
 })
 
 test('normalizeIntelPolicy, isIntelEnabledForRole, toggleRoleIntelOverride, and toggleIntelSource work immutably', () => {
@@ -336,6 +359,8 @@ test('searchExternalIntel, fetchExternalIntelDoc, and startOneShotReverse wrap W
     assert.equal(capturedOneShot.case_id, 'case-42')
     assert.equal(capturedOneShot.include_dynamic, false)
     assert.equal(capturedOneShot.selected_intel.length, 1)
+    assert.equal(capturedOneShot.selected_intel[0].relevance, 91)
+    assert.equal(Number.isInteger(capturedOneShot.selected_intel[0].relevance), true)
     assert.equal(capturedOneShot.locale, 'zh-CN')
     assert.deepEqual(lifecycle, [
       { step: 'start', caseId: 'case-42', laneCount: 3 },
@@ -344,6 +369,187 @@ test('searchExternalIntel, fetchExternalIntelDoc, and startOneShotReverse wrap W
   } finally {
     registerOneShotSwarmBridge(null)
   }
+})
+
+test('P0 launch race guard: in-flight startOneShotReverse survives concurrent mount loadAISwarmSession and goal-only auto-created case_id events on both completion and error', async () => {
+  // 1. Unit assertions on shared guard helper
+  assert.equal(
+    shouldPreserveRunningSwarmSession({
+      running: true,
+      prevCaseId: '__init__',
+      targetCaseId: 'case-1',
+      sessionCaseId: '',
+    }),
+    true,
+  )
+  assert.equal(
+    shouldPreserveRunningSwarmSession({
+      running: true,
+      prevCaseId: '',
+      targetCaseId: 'auto-case-99',
+      sessionCaseId: 'auto-case-99',
+    }),
+    true,
+  )
+  assert.equal(
+    shouldPreserveRunningSwarmSession({
+      running: true,
+      prevCaseId: 'case-A',
+      targetCaseId: 'case-B',
+      sessionCaseId: 'case-A',
+    }),
+    false,
+  )
+  assert.equal(
+    shouldPreserveRunningSwarmSession({
+      running: false,
+      prevCaseId: '__init__',
+      targetCaseId: 'case-1',
+      sessionCaseId: '',
+    }),
+    false,
+  )
+
+  // 2. Simulate exact OneShotLaunchCard -> AISwarmPanel mount -> auto-created case_id race
+  let loadSessionGen = 0
+  let activeCaseId = ''
+  let running = false
+  let phase = ''
+  let session = null
+  let getSessionRpcCalls = 0
+
+  const bridge = {
+    getActiveCase: () => null,
+    getLocale: () => 'en',
+    translate: (k) => k,
+    onStart({ caseId }) {
+      const gen = ++loadSessionGen
+      activeCaseId = String(caseId || '').trim()
+      running = true
+      phase = 'started'
+      return gen
+    },
+    onComplete(gen, raw) {
+      if (gen !== loadSessionGen) return session
+      if (raw?.case_id) activeCaseId = raw.case_id
+      session = raw
+      running = raw?.status === 'running' || raw?.status === 'synthesizing'
+      phase = raw?.status || ''
+      return session
+    },
+    onError(gen) {
+      if (gen === loadSessionGen) {
+        running = false
+        phase = 'error'
+      }
+    },
+  }
+
+  function simulatedLoadAISwarmSession(targetCaseId = '') {
+    if (
+      shouldPreserveRunningSwarmSession({
+        running,
+        prevCaseId: activeCaseId,
+        targetCaseId,
+        sessionCaseId: session?.case_id || '',
+      })
+    ) {
+      if (targetCaseId && activeCaseId !== targetCaseId) {
+        activeCaseId = targetCaseId
+      }
+      return session
+    }
+    ++loadSessionGen
+    getSessionRpcCalls += 1
+    activeCaseId = targetCaseId
+    session = null
+    running = false
+    return null
+  }
+
+  function simulatedApplySwarmEvent(ev) {
+    const evCaseId = String(ev.case_id || ev.session?.case_id || '').trim()
+    if (evCaseId && !activeCaseId) {
+      activeCaseId = evCaseId
+    }
+    if (ev.session) {
+      session = ev.session
+    }
+  }
+
+  // Case A: Goal-only launch -> mount loadAISwarmSession('') -> auto case_id event -> loadAISwarmSession('auto-case-1') -> resolves
+  let resolveOneShot
+  const successPromise = startOneShotReverse(
+    { goal: 'Pure static X-Sign restore', case_id: '' },
+    {
+      bridge,
+      apiOverride: {
+        StartOneShotReverse: () =>
+          new Promise((resolve) => {
+            resolveOneShot = resolve
+          }),
+      },
+    },
+  )
+
+  assert.equal(running, true)
+  const genAtStart = loadSessionGen
+
+  // Next microtask: AISwarmPanel mounts and tries to load ''
+  simulatedLoadAISwarmSession('')
+  assert.equal(loadSessionGen, genAtStart, 'loadSessionGen must NOT be clobbered on mount')
+  assert.equal(getSessionRpcCalls, 0)
+  assert.equal(running, true)
+
+  // Backend auto-creates case_id and streams live event
+  simulatedApplySwarmEvent({
+    case_id: 'auto-case-1',
+    phase: 'agent_started',
+    session: { id: 'sess-1', case_id: 'auto-case-1', status: 'running', lanes: [{ role: 'static-analyst', status: 'running' }] },
+  })
+  assert.equal(activeCaseId, 'auto-case-1')
+  assert.equal(session?.id, 'sess-1')
+
+  // Reactive currentCaseId changes '' -> 'auto-case-1' and tries to reload
+  simulatedLoadAISwarmSession('auto-case-1')
+  assert.equal(loadSessionGen, genAtStart, 'loadSessionGen must NOT be clobbered on auto-case sync')
+  assert.equal(session?.id, 'sess-1', 'live session must NOT be wiped mid-run')
+  assert.equal(running, true)
+
+  // Final RPC resolves cleanly
+  resolveOneShot({
+    id: 'sess-1',
+    case_id: 'auto-case-1',
+    status: 'completed',
+    execution_mode: 'oneshot',
+  })
+  const finalSess = await successPromise
+  assert.equal(finalSess.id, 'sess-1')
+  assert.equal(session?.status, 'completed')
+  assert.equal(running, false)
+
+  // Case B: Early RPC error while panel mounts concurrently -> onError MUST still clear running=false
+  let rejectOneShot
+  const failPromise = startOneShotReverse(
+    { goal: 'Will fail early', case_id: '' },
+    {
+      bridge,
+      apiOverride: {
+        StartOneShotReverse: () =>
+          new Promise((_, reject) => {
+            rejectOneShot = reject
+          }),
+      },
+    },
+  )
+  assert.equal(running, true)
+  const failGen = loadSessionGen
+  simulatedLoadAISwarmSession('')
+  assert.equal(loadSessionGen, failGen)
+  rejectOneShot(new Error('provider offline'))
+  await assert.rejects(failPromise, /provider offline/)
+  assert.equal(running, false, 'onError must clear running even after concurrent mount load')
+  assert.equal(phase, 'error')
 })
 
 test('One-Shot & External Intel components and locales satisfy 0 emojis, 0 backdrop-filter, 0 {@html}, verified icons, and 100% EN/zh-CN parity', () => {

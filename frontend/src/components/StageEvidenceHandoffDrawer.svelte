@@ -71,6 +71,8 @@
   let dispatching = false
 
   // Tab 4: External Intel (GitHub / arXiv / CodeShare / Community) state
+  let intelSearchGen = 0
+  let intelDocGen = 0
   let intelQuery = ''
   let intelSources = [...DEFAULT_ONESHOT_INTEL_POLICY.sources]
   let intelSearching = false
@@ -130,6 +132,8 @@
       expandedSteps = {}
       previewTarget = null
       ++artifactPreviewGen
+      ++intelSearchGen
+      ++intelDocGen
       artifactPreviewCache = {}
       intelQuery = ''
       intelSources = [...DEFAULT_ONESHOT_INTEL_POLICY.sources]
@@ -142,8 +146,11 @@
       lastLoadKey = ''
       ++loadGen
       ++artifactPreviewGen
+      ++intelSearchGen
+      ++intelDocGen
       loading = false
       dispatching = false
+      intelSearching = false
       previewTarget = null
       dossier = null
     }
@@ -428,6 +435,7 @@
 
   async function handleSearchExternalIntel() {
     if (intelSearching) return
+    const gen = ++intelSearchGen
     const cleanQ = String(intelQuery || '').trim() || buildAutoIntelQuery(dossier, session, reCase)
     intelQuery = cleanQ
     intelSearching = true
@@ -439,13 +447,13 @@
         max_per_src: DEFAULT_ONESHOT_INTEL_POLICY.max_per_source,
         target_hint: String(session?.package_name || reCase?.package_name || '').trim(),
       })
-      if (destroyed) return
+      if (destroyed || gen !== intelSearchGen) return
       intelSearchResult = res
     } catch (err) {
-      if (destroyed) return
+      if (destroyed || gen !== intelSearchGen) return
       intelSearchError = err?.message || String(err || 'unknown')
     } finally {
-      if (!destroyed) intelSearching = false
+      if (!destroyed && gen === intelSearchGen) intelSearching = false
     }
   }
 
@@ -461,19 +469,20 @@
     const url = String(item?.url || '').trim()
     if (!url) return
     if (intelDocCache[url]?.loading) return
+    const gen = ++intelDocGen
     intelDocCache = {
       ...intelDocCache,
       [url]: { loading: true, data: null, error: '' },
     }
     try {
       const doc = await fetchExternalIntelDoc(url)
-      if (destroyed) return
+      if (destroyed || gen !== intelDocGen) return
       intelDocCache = {
         ...intelDocCache,
         [url]: { loading: false, data: doc, error: '' },
       }
     } catch (err) {
-      if (destroyed) return
+      if (destroyed || gen !== intelDocGen) return
       intelDocCache = {
         ...intelDocCache,
         [url]: { loading: false, data: null, error: err?.message || String(err || 'unknown') },
@@ -2030,7 +2039,7 @@
                               <div class="shd-item-badges">
                                 {#if intelItem.stars > 0}
                                   <span class="shd-micro-pill tone-neutral mono tabular-nums">
-                                    {intelItem.stars} stars
+                                    {$t('oneShotIntel.card.starsLabel', { count: intelItem.stars })}
                                   </span>
                                 {/if}
                                 {#if intelItem.language}
@@ -2457,7 +2466,7 @@
                 {/if}
                 {#if intel.stars > 0}
                   <span class="shd-micro-pill tone-warning mono tabular-nums">
-                    {intel.stars} stars
+                    {$t('oneShotIntel.card.starsLabel', { count: intel.stars })}
                   </span>
                 {/if}
                 {#if intel.language}

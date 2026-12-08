@@ -35,6 +35,8 @@
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
 
+  export let embedded = false
+
   let destroyed = false
   let goalInputEl = null
   let cardEl = null
@@ -339,6 +341,13 @@
 
   function handleGoalKeydown(e) {
     if (e.isComposing || e.keyCode === 229) return
+    if (embedded) {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault()
+        handleLaunchOneShot()
+      }
+      return
+    }
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault()
       handleLaunchOneShot()
@@ -348,153 +357,89 @@
 
 <section
   bind:this={cardEl}
-  class="os-card"
+  class:os-card={!embedded}
+  class:os-embedded={embedded}
   aria-label={$t('oneShotIntel.card.title')}
 >
-  <!-- Top Accent Header -->
-  <header class="os-head">
-    <div class="os-title-wrap">
-      <span class="os-brand-mark" aria-hidden="true">
-        <Icon name="zap" size={14} />
-      </span>
-      <h2 class="os-title">{$t('oneShotIntel.card.title')}</h2>
-      <span class="os-flow-pill">
-        <Icon name="sparkles" size={11} />
-        <span>{$t('oneShotIntel.card.badge')}</span>
-      </span>
-    </div>
-
-    <div class="os-head-right">
-      {#if selectedIntelCount > 0}
-        <span class="os-selected-pill mono tabular-nums">
-          <Icon name="globe" size={11} />
-          <span>{$t('oneShotIntel.card.selectedIntelBadge', { count: selectedIntelCount })}</span>
+  {#if embedded}
+    <!-- Embedded Mode: Single-Row Command Input + Inline CTAs -->
+    <div class="os-emb-primary">
+      <div class="os-emb-input-wrap">
+        <span class="os-emb-input-icon" aria-hidden="true">
+          <Icon name="zap" size={14} />
         </span>
-      {/if}
-    </div>
-  </header>
-
-  <!-- Primary Single Goal Input -->
-  <div class="os-goal-row">
-    <textarea
-      bind:this={goalInputEl}
-      class="os-goal-input"
-      rows="2"
-      bind:value={goal}
-      placeholder={$t('oneShotIntel.card.goalPlaceholder')}
-      aria-label={$t('oneShotIntel.card.goalLabel')}
-      on:keydown={handleGoalKeydown}
-    ></textarea>
-  </div>
-
-  <!-- Optional Compact Target Binding Chips + Vault Quick-Pick -->
-  <div class="os-binding-row">
-    <div class="os-binding-left">
-      <span class="os-row-label">{$t('oneShotIntel.card.optionalBinding')}</span>
-
-      <select
-        class="cap-input os-vault-select"
-        aria-label={$t('oneShotIntel.card.pkgVaultQuickPick')}
-        value={bindingChoice}
-        on:change={handleBindingChange}
-      >
-        <option value="">
-          {$activeRECase && ($activeRECase.target_apk || $activeRECase.package_name)
-            ? `${$t('oneShotIntel.card.activeCaseTarget')}: ${$activeRECase.package_name || $activeRECase.name}`
-            : $t('oneShotIntel.card.noPkgBound')}
-        </option>
-        <option value="none">{$t('oneShotIntel.card.noPkgBound')}</option>
-        {#each vaultList as pkg (pkg.id)}
-          <option value={`pkg:${pkg.id}`}>
-            {pkg.name || pkg.file_name}{pkg.package_name ? ` (${pkg.package_name})` : ''}
-          </option>
-        {/each}
-      </select>
-
-      <button
-        type="button"
-        class="os-link-chip"
-        on:click={openPackagesVault}
-      >
-        <Icon name="box" size={11} />
-        <span>{$t('oneShotIntel.card.openPackagesTab')}</span>
-        <Icon name="arrow-right" size={10} />
-      </button>
-    </div>
-
-    <div class="os-binding-chips">
-      {#if hasAnyTargetBinding}
-        {#if boundTarget.packageName}
-          <span class="os-ctx-chip tone-accent mono truncate" title={boundTarget.packageName}>
-            <span class="os-ctx-k">{$t('oneShotIntel.card.pkgChip')}</span>
-            <span class="truncate">{boundTarget.packageName}</span>
+        <input
+          bind:this={goalInputEl}
+          type="text"
+          class="os-emb-input"
+          bind:value={goal}
+          placeholder={$t('oneShotIntel.card.goalPlaceholder')}
+          aria-label={$t('oneShotIntel.card.goalLabel')}
+          on:keydown={handleGoalKeydown}
+        />
+        {#if selectedIntelCount > 0}
+          <span class="os-selected-pill mono tabular-nums">
+            <Icon name="globe" size={10} />
+            <span>{$t('oneShotIntel.card.selectedIntelBadge', { count: selectedIntelCount })}</span>
           </span>
         {/if}
-        {#if boundTarget.targetApk}
-          <span
-            class="os-ctx-chip mono truncate privacy-blur-target"
-            title={maskTooltipPath(boundTarget.targetApk, $privacyConfig)}
-          >
-            <Icon name="box" size={10} />
-            <span class="os-ctx-k">{$t('oneShotIntel.card.apkChip')}</span>
-            <span class="truncate">{maskLocalPath(boundTarget.targetApk, $privacyConfig)}</span>
-          </span>
-        {/if}
-        {#if boundTarget.targetSo}
-          <span
-            class="os-ctx-chip mono truncate privacy-blur-target"
-            title={maskTooltipPath(boundTarget.targetSo, $privacyConfig)}
-          >
-            <Icon name="cpu" size={10} />
-            <span class="os-ctx-k">{$t('oneShotIntel.card.soChip')}</span>
-            <span class="truncate">{baseFileName(boundTarget.targetSo)}</span>
-          </span>
-        {/if}
-        <button
-          type="button"
-          class="os-clear-chip"
-          title={$t('oneShotIntel.card.clearBinding')}
-          aria-label={$t('oneShotIntel.card.clearBinding')}
-          on:click={clearBinding}
-        >
-          <Icon name="x" size={10} />
-        </button>
-      {:else}
-        <span class="os-optional-hint">{$t('oneShotIntel.card.optionalHint')}</span>
-      {/if}
-    </div>
-  </div>
-
-  <!-- Control Row: Mode Segmented Pill + External Resource Lookup Row + 2 CTAs -->
-  <div class="os-controls-bar">
-    <div class="os-controls-left">
-      <!-- Mode Toggle Pill -->
-      <div class="os-mode-seg" role="group" aria-label={$t('oneShotIntel.card.modeLabel')}>
-        <button
-          type="button"
-          class="os-mode-btn"
-          class:active={!includeDynamic}
-          aria-pressed={!includeDynamic}
-          on:click={() => (includeDynamic = false)}
-        >
-          <Icon name="shield-check" size={12} />
-          <span>{$t('oneShotIntel.card.modePureStatic')}</span>
-        </button>
-        <button
-          type="button"
-          class="os-mode-btn"
-          class:active={includeDynamic}
-          aria-pressed={includeDynamic}
-          on:click={() => (includeDynamic = true)}
-        >
-          <Icon name="smartphone" size={12} />
-          <span>{$t('oneShotIntel.card.modeWithDynamic')}</span>
-        </button>
       </div>
 
-      <!-- External Resource Lookup Toggle & Source Chips -->
-      <div class="os-intel-row">
-        <label class="os-check-label">
+      <div class="os-emb-cta">
+        <Button
+          variant="secondary"
+          size="md"
+          icon="search"
+          loading={searchingIntel}
+          title={$t('oneShotIntel.card.previewBtn')}
+          on:click={handlePreviewIntel}
+        >
+          {searchingIntel ? $t('oneShotIntel.card.previewingBtn') : $t('oneShotIntel.card.previewShortBtn')}
+        </Button>
+
+        <Button
+          variant="primary"
+          size="md"
+          icon="zap"
+          title={$t('oneShotIntel.card.launchBtn')}
+          on:click={handleLaunchOneShot}
+        >
+          {$t('oneShotIntel.card.launchShortBtn')}
+        </Button>
+      </div>
+    </div>
+
+    <!-- Embedded Mode: Single Quiet Low-Contrast Control Bar -->
+    <div class="os-emb-toolbar">
+      <div class="os-emb-bar-left">
+        <div class="os-emb-seg" role="group" aria-label={$t('oneShotIntel.card.modeLabel')}>
+          <button
+            type="button"
+            class="os-emb-seg-btn"
+            class:active={!includeDynamic}
+            aria-pressed={!includeDynamic}
+            title={$t('oneShotIntel.card.modePureStatic')}
+            on:click={() => (includeDynamic = false)}
+          >
+            <Icon name="shield-check" size={11} />
+            <span>{$t('oneShotIntel.card.modePureStaticShort')}</span>
+          </button>
+          <button
+            type="button"
+            class="os-emb-seg-btn"
+            class:active={includeDynamic}
+            aria-pressed={includeDynamic}
+            title={$t('oneShotIntel.card.modeWithDynamic')}
+            on:click={() => (includeDynamic = true)}
+          >
+            <Icon name="smartphone" size={11} />
+            <span>{$t('oneShotIntel.card.modeWithDynamicShort')}</span>
+          </button>
+        </div>
+
+        <span class="os-emb-sep" aria-hidden="true"></span>
+
+        <label class="os-emb-check" title={$t('oneShotIntel.card.autoScoutFirst')}>
           <input
             type="checkbox"
             class="os-native-check"
@@ -503,53 +448,289 @@
           />
           <span class="os-check-box" class:checked={intelPolicy.auto_scout_first} aria-hidden="true">
             {#if intelPolicy.auto_scout_first}
-              <Icon name="check" size={10} strokeWidth={2.5} />
+              <Icon name="check" size={9} strokeWidth={2.5} />
             {/if}
           </span>
-          <Icon name="globe" size={12} />
-          <span>{$t('oneShotIntel.card.autoScoutFirst')}</span>
+          <span>{$t('oneShotIntel.card.autoScoutShort')}</span>
         </label>
 
-        <div class="os-source-chips" role="group" aria-label={$t('oneShotIntel.card.intelRowLabel')}>
+        <div class="os-emb-sources" role="group" aria-label={$t('oneShotIntel.card.intelRowLabel')}>
           {#each INTEL_SOURCES as src (src.id)}
             {@const active = isSourceActive(intelPolicy, src.id)}
             <button
               type="button"
-              class="os-src-chip tone-{src.tone}"
+              class="os-emb-src"
               class:active
               aria-pressed={active}
               on:click={() => handleToggleSource(src.id)}
             >
-              <Icon name={src.icon} size={11} />
+              <Icon name={src.icon} size={10} />
               <span>{$t(src.labelKey)}</span>
             </button>
           {/each}
         </div>
       </div>
+
+      <div class="os-emb-bar-right">
+        <div class="os-emb-target">
+          <Icon name="box" size={11} />
+          <select
+            class="os-emb-target-select"
+            aria-label={$t('oneShotIntel.card.pkgVaultQuickPick')}
+            title={hasAnyTargetBinding
+              ? maskTooltipPath(boundTarget.targetApk || boundTarget.packageName || boundTarget.label, $privacyConfig)
+              : $t('oneShotIntel.card.optionalHint')}
+            value={bindingChoice}
+            on:change={handleBindingChange}
+          >
+            <option value="">
+              {$activeRECase && ($activeRECase.target_apk || $activeRECase.package_name)
+                ? `${$t('oneShotIntel.card.activeCaseTarget')}: ${$activeRECase.package_name || $activeRECase.name}`
+                : $t('oneShotIntel.card.noPkgBound')}
+            </option>
+            <option value="none">{$t('oneShotIntel.card.noPkgBound')}</option>
+            {#each vaultList as pkg (pkg.id)}
+              <option value={`pkg:${pkg.id}`}>
+                {pkg.name || pkg.file_name}{pkg.package_name ? ` (${pkg.package_name})` : ''}
+              </option>
+            {/each}
+          </select>
+        </div>
+
+        {#if hasAnyTargetBinding && boundTarget.targetSo}
+          <span
+            class="os-emb-so-tag mono truncate privacy-blur-target"
+            title={maskTooltipPath(boundTarget.targetSo, $privacyConfig)}
+          >
+            {baseFileName(boundTarget.targetSo)}
+          </span>
+        {/if}
+
+        {#if hasAnyTargetBinding}
+          <button
+            type="button"
+            class="os-clear-chip"
+            title={$t('oneShotIntel.card.clearBinding')}
+            aria-label={$t('oneShotIntel.card.clearBinding')}
+            on:click={clearBinding}
+          >
+            <Icon name="x" size={10} />
+          </button>
+        {/if}
+
+        <button
+          type="button"
+          class="os-emb-vault-link"
+          title={$t('oneShotIntel.card.openPackagesTab')}
+          on:click={openPackagesVault}
+        >
+          <span>{$t('oneShotIntel.card.vaultShortBtn')}</span>
+          <Icon name="arrow-right" size={10} />
+        </button>
+      </div>
+    </div>
+  {:else}
+    <!-- Standalone Card Mode -->
+    <!-- Top Accent Header -->
+    <header class="os-head">
+      <div class="os-title-wrap">
+        <span class="os-brand-mark" aria-hidden="true">
+          <Icon name="zap" size={14} />
+        </span>
+        <h2 class="os-title">{$t('oneShotIntel.card.title')}</h2>
+        <span class="os-flow-pill">
+          <Icon name="sparkles" size={11} />
+          <span>{$t('oneShotIntel.card.badge')}</span>
+        </span>
+      </div>
+
+      <div class="os-head-right">
+        {#if selectedIntelCount > 0}
+          <span class="os-selected-pill mono tabular-nums">
+            <Icon name="globe" size={11} />
+            <span>{$t('oneShotIntel.card.selectedIntelBadge', { count: selectedIntelCount })}</span>
+          </span>
+        {/if}
+      </div>
+    </header>
+
+    <!-- Primary Single Goal Input -->
+    <div class="os-goal-row">
+      <textarea
+        bind:this={goalInputEl}
+        class="os-goal-input"
+        rows="2"
+        bind:value={goal}
+        placeholder={$t('oneShotIntel.card.goalPlaceholder')}
+        aria-label={$t('oneShotIntel.card.goalLabel')}
+        on:keydown={handleGoalKeydown}
+      ></textarea>
     </div>
 
-    <!-- 2 Crisp CTAs -->
-    <div class="os-cta-row">
-      <Button
-        variant="secondary"
-        size="sm"
-        icon="search"
-        loading={searchingIntel}
-        on:click={handlePreviewIntel}
-      >
-        {searchingIntel ? $t('oneShotIntel.card.previewingBtn') : $t('oneShotIntel.card.previewBtn')}
-      </Button>
+    <!-- Optional Compact Target Binding Chips + Vault Quick-Pick -->
+    <div class="os-binding-row">
+      <div class="os-binding-left">
+        <span class="os-row-label">{$t('oneShotIntel.card.optionalBinding')}</span>
 
-      <Button
-        variant="primary"
-        size="sm"
-        icon="zap"
-        on:click={handleLaunchOneShot}
-      >
-        {$t('oneShotIntel.card.launchBtn')}
-      </Button>
+        <select
+          class="cap-input os-vault-select"
+          aria-label={$t('oneShotIntel.card.pkgVaultQuickPick')}
+          value={bindingChoice}
+          on:change={handleBindingChange}
+        >
+          <option value="">
+            {$activeRECase && ($activeRECase.target_apk || $activeRECase.package_name)
+              ? `${$t('oneShotIntel.card.activeCaseTarget')}: ${$activeRECase.package_name || $activeRECase.name}`
+              : $t('oneShotIntel.card.noPkgBound')}
+          </option>
+          <option value="none">{$t('oneShotIntel.card.noPkgBound')}</option>
+          {#each vaultList as pkg (pkg.id)}
+            <option value={`pkg:${pkg.id}`}>
+              {pkg.name || pkg.file_name}{pkg.package_name ? ` (${pkg.package_name})` : ''}
+            </option>
+          {/each}
+        </select>
+
+        <button
+          type="button"
+          class="os-link-chip"
+          on:click={openPackagesVault}
+        >
+          <Icon name="box" size={11} />
+          <span>{$t('oneShotIntel.card.openPackagesTab')}</span>
+          <Icon name="arrow-right" size={10} />
+        </button>
+      </div>
+
+      <div class="os-binding-chips">
+        {#if hasAnyTargetBinding}
+          {#if boundTarget.packageName}
+            <span class="os-ctx-chip tone-accent mono truncate" title={boundTarget.packageName}>
+              <span class="os-ctx-k">{$t('oneShotIntel.card.pkgChip')}</span>
+              <span class="truncate">{boundTarget.packageName}</span>
+            </span>
+          {/if}
+          {#if boundTarget.targetApk}
+            <span
+              class="os-ctx-chip mono truncate privacy-blur-target"
+              title={maskTooltipPath(boundTarget.targetApk, $privacyConfig)}
+            >
+              <Icon name="box" size={10} />
+              <span class="os-ctx-k">{$t('oneShotIntel.card.apkChip')}</span>
+              <span class="truncate">{maskLocalPath(boundTarget.targetApk, $privacyConfig)}</span>
+            </span>
+          {/if}
+          {#if boundTarget.targetSo}
+            <span
+              class="os-ctx-chip mono truncate privacy-blur-target"
+              title={maskTooltipPath(boundTarget.targetSo, $privacyConfig)}
+            >
+              <Icon name="cpu" size={10} />
+              <span class="os-ctx-k">{$t('oneShotIntel.card.soChip')}</span>
+              <span class="truncate">{baseFileName(boundTarget.targetSo)}</span>
+            </span>
+          {/if}
+          <button
+            type="button"
+            class="os-clear-chip"
+            title={$t('oneShotIntel.card.clearBinding')}
+            aria-label={$t('oneShotIntel.card.clearBinding')}
+            on:click={clearBinding}
+          >
+            <Icon name="x" size={10} />
+          </button>
+        {:else}
+          <span class="os-optional-hint">{$t('oneShotIntel.card.optionalHint')}</span>
+        {/if}
+      </div>
     </div>
-  </div>
+
+    <!-- Control Row: Mode Segmented Pill + External Resource Lookup Row + 2 CTAs -->
+    <div class="os-controls-bar">
+      <div class="os-controls-left">
+        <!-- Mode Toggle Pill -->
+        <div class="os-mode-seg" role="group" aria-label={$t('oneShotIntel.card.modeLabel')}>
+          <button
+            type="button"
+            class="os-mode-btn"
+            class:active={!includeDynamic}
+            aria-pressed={!includeDynamic}
+            on:click={() => (includeDynamic = false)}
+          >
+            <Icon name="shield-check" size={12} />
+            <span>{$t('oneShotIntel.card.modePureStatic')}</span>
+          </button>
+          <button
+            type="button"
+            class="os-mode-btn"
+            class:active={includeDynamic}
+            aria-pressed={includeDynamic}
+            on:click={() => (includeDynamic = true)}
+          >
+            <Icon name="smartphone" size={12} />
+            <span>{$t('oneShotIntel.card.modeWithDynamic')}</span>
+          </button>
+        </div>
+
+        <!-- External Resource Lookup Toggle & Source Chips -->
+        <div class="os-intel-row">
+          <label class="os-check-label">
+            <input
+              type="checkbox"
+              class="os-native-check"
+              checked={intelPolicy.auto_scout_first}
+              on:change={handleToggleAutoScout}
+            />
+            <span class="os-check-box" class:checked={intelPolicy.auto_scout_first} aria-hidden="true">
+              {#if intelPolicy.auto_scout_first}
+                <Icon name="check" size={10} strokeWidth={2.5} />
+              {/if}
+            </span>
+            <Icon name="globe" size={12} />
+            <span>{$t('oneShotIntel.card.autoScoutFirst')}</span>
+          </label>
+
+          <div class="os-source-chips" role="group" aria-label={$t('oneShotIntel.card.intelRowLabel')}>
+            {#each INTEL_SOURCES as src (src.id)}
+              {@const active = isSourceActive(intelPolicy, src.id)}
+              <button
+                type="button"
+                class="os-src-chip tone-{src.tone}"
+                class:active
+                aria-pressed={active}
+                on:click={() => handleToggleSource(src.id)}
+              >
+                <Icon name={src.icon} size={11} />
+                <span>{$t(src.labelKey)}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+      </div>
+
+      <!-- 2 Crisp CTAs -->
+      <div class="os-cta-row">
+        <Button
+          variant="secondary"
+          size="sm"
+          icon="search"
+          loading={searchingIntel}
+          on:click={handlePreviewIntel}
+        >
+          {searchingIntel ? $t('oneShotIntel.card.previewingBtn') : $t('oneShotIntel.card.previewBtn')}
+        </Button>
+
+        <Button
+          variant="primary"
+          size="sm"
+          icon="zap"
+          on:click={handleLaunchOneShot}
+        >
+          {$t('oneShotIntel.card.launchBtn')}
+        </Button>
+      </div>
+    </div>
+  {/if}
 
   <!-- Expandable Inline Ranked Intel Preview Drawer -->
   {#if previewOpen}
@@ -752,6 +933,263 @@
     border: 1px solid var(--accent-border);
     border-radius: var(--radius-lg);
     box-shadow: var(--shadow-sm);
+  }
+
+  /* ==================== Embedded Mission Deck Mode ==================== */
+  .os-embedded {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .os-emb-primary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .os-emb-input-wrap {
+    flex: 1 1 360px;
+    min-width: 0;
+    height: 34px;
+    padding: 0 11px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  }
+
+  .os-emb-input-wrap:hover {
+    border-color: var(--border-strong);
+  }
+
+  .os-emb-input-wrap:focus-within {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+  }
+
+  .os-emb-input-icon {
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    opacity: 0.85;
+  }
+
+  .os-emb-input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: var(--text-base);
+    outline: none;
+  }
+
+  .os-emb-input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .os-emb-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .os-emb-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .os-emb-bar-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .os-emb-bar-right {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-left: auto;
+    min-width: 0;
+  }
+
+  .os-emb-seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    gap: 2px;
+  }
+
+  .os-emb-seg-btn {
+    height: 21px;
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .os-emb-seg-btn:hover:not(.active) {
+    color: var(--text-primary);
+  }
+
+  .os-emb-seg-btn.active {
+    background: var(--bg-elevated);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .os-emb-sep {
+    width: 1px;
+    height: 14px;
+    background: var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .os-emb-check {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+  }
+
+  .os-emb-check:hover {
+    color: var(--text-secondary);
+  }
+
+  .os-emb-sources {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 3px;
+  }
+
+  .os-emb-src {
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-faint);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .os-emb-src:hover {
+    color: var(--text-secondary);
+    background: var(--bg-subtle);
+  }
+
+  .os-emb-src.active {
+    background: var(--bg-elevated);
+    border-color: var(--border-subtle);
+    color: var(--text-secondary);
+  }
+
+  .os-emb-target {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    max-width: 245px;
+    transition: border-color var(--transition-fast);
+  }
+
+  .os-emb-target:hover,
+  .os-emb-target:focus-within {
+    border-color: var(--border-default);
+    color: var(--text-secondary);
+  }
+
+  .os-emb-target-select {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    max-width: 215px;
+    min-width: 0;
+    padding-right: 4px;
+    outline: none;
+    cursor: pointer;
+  }
+
+  .os-emb-so-tag {
+    height: 22px;
+    max-width: 120px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .os-emb-vault-link {
+    height: 24px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .os-emb-vault-link:hover {
+    background: var(--bg-subtle);
+    color: var(--text-primary);
   }
 
   .os-head {

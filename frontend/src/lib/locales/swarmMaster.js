@@ -9,9 +9,12 @@ registerMessages('swarmMaster', {
       statusBlocked: 'Blocked',
       statusCompleted: 'Completed',
       statusStopped: 'Stopped',
+      modeOneShot: 'One-Shot',
       modeAdaptive: 'DAG',
       modeStaged: 'Staged',
       modeConcurrent: 'Parallel',
+      modeOneShotTitle:
+        'One-Shot: community intel scout first + pure-static analysis + automatic verification tests (no device required)',
       modeAdaptiveTitle:
         'Adaptive DAG: runs upstream first, unlocks downstream automatically when preconditions land',
       modeStagedTitle: 'Strict Staged: 01 Static -> 02 Dynamic -> 03 Algo -> 04 Deploy in order',
@@ -212,9 +215,12 @@ registerMessages('swarmMaster', {
       statusBlocked: '阻塞待处理',
       statusCompleted: '已完成',
       statusStopped: '已停止',
+      modeOneShot: 'One-Shot',
       modeAdaptive: 'DAG',
       modeStaged: '串行',
       modeConcurrent: '并发',
+      modeOneShotTitle:
+        'One-Shot：社区情报先导 + 纯静态剖析 + 自动验证测试（默认免真机）',
       modeAdaptiveTitle: '自适应 DAG：前置模块先行，条件就绪后自动解锁下游并发',
       modeStagedTitle: '严格串行：按 01 静态 -> 02 动态 -> 03 算法 -> 04 网关 依次推进',
       modeConcurrentTitle: '全并发：立即同时启动所有已选子模块',

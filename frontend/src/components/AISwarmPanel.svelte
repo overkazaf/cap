@@ -2,6 +2,7 @@
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/aiSwarm.js'
   import '../lib/locales/swarmMaster.js'
+  import '../lib/locales/oneShotIntel.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import {
     resolveModulePhaseState,
@@ -10,7 +11,16 @@
     formatModulePhaseHandoff,
   } from '../lib/swarmPhaseState.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
+  import { copyToClipboard, formatBytes, formatCount, formatDuration, formatTime } from '../lib/format.js'
+  import {
+    ONESHOT_DEFAULT_STATIC_ROLES,
+    createDefaultIntelPolicy,
+    normalizeIntelPolicy,
+    getIntelSourceMeta,
+    formatIntelRelevancePct,
+    isSafeExternalUrl,
+    fetchExternalIntelDoc,
+  } from '../lib/intelState.js'
   import {
     aiConfig,
     refreshAIConfig,
@@ -129,7 +139,11 @@
   let goal = ''
   let hasExternalPrefillGoal = false
   let infiniteMode = true
-  let executionMode = 'adaptive' // 'adaptive' | 'staged' | 'concurrent'
+  let executionMode = 'adaptive' // 'oneshot' | 'adaptive' | 'staged' | 'concurrent'
+  let intelPolicy = createDefaultIntelPolicy()
+  let intelLeadsExpanded = false
+  let intelLeadDocUrl = ''
+  let intelLeadDocCache = {}
   let maxConcurrency = 4
   let maxStepsPerAgent = SWARM_STEPS_UNLIMITED
   let synthesisProfileId = ''
@@ -429,6 +443,10 @@
     briefingExpanded = true
     rawBriefingExpanded = false
     masterCommandText = ''
+    intelPolicy = createDefaultIntelPolicy()
+    intelLeadsExpanded = false
+    intelLeadDocUrl = ''
+    intelLeadDocCache = {}
     roleTasks = {
       'static-analyst': '',
       'dynamic-debugger': '',
@@ -482,11 +500,15 @@
       }
       roleTasks = hydratedTasks
       if (
+        loaded.execution_mode === 'oneshot' ||
         loaded.execution_mode === 'adaptive' ||
         loaded.execution_mode === 'staged' ||
         loaded.execution_mode === 'concurrent'
       ) {
         executionMode = loaded.execution_mode
+      }
+      if (loaded.intel_policy && typeof loaded.intel_policy === 'object') {
+        intelPolicy = normalizeIntelPolicy(loaded.intel_policy)
       }
       if (loaded.max_concurrency) {
         maxConcurrency = loaded.max_concurrency
@@ -523,6 +545,8 @@
     }
     aiSwarmPrefillGoal.set('')
   }
+
+  $: sessionIntelLeads = Array.isArray(session?.intel_leads) ? session.intel_leads : []
 
   $: activeDisplayMode =
     $aiSwarmRunning && session?.execution_mode
@@ -951,6 +975,7 @@
       follow_up: cleanPrompt,
       target_roles: validTargets,
       execution_mode: executionMode,
+      intel_policy: normalizeIntelPolicy(intelPolicy),
       max_concurrency: maxConcurrency,
       max_steps_per_agent: maxStepsPerAgent,
       infinite_mode: infiniteMode,
@@ -1001,8 +1026,54 @@
     return $t(getSwarmRoleMeta(roleId).shortKey)
   }
 
+  function selectSetupExecutionMode(modeId) {
+    if ($aiSwarmRunning) return
+    executionMode = modeId
+    if (modeId === 'oneshot') {
+      const cur = normalizeIntelPolicy(intelPolicy)
+      intelPolicy = {
+        ...cur,
+        enabled: true,
+        auto_scout_first: true,
+      }
+      selectedRoles = [...ONESHOT_DEFAULT_STATIC_ROLES]
+    }
+  }
+
+  async function handleInspectLeadDoc(item) {
+    const url = String(item?.url || '').trim()
+    if (!url) return
+    if (intelLeadDocUrl === url) {
+      intelLeadDocUrl = ''
+      return
+    }
+    intelLeadDocUrl = url
+    if (intelLeadDocCache[url]?.data || intelLeadDocCache[url]?.loading) return
+    intelLeadDocCache = {
+      ...intelLeadDocCache,
+      [url]: { loading: true, data: null, error: '' },
+    }
+    try {
+      const doc = await fetchExternalIntelDoc(url)
+      if (destroyed) return
+      intelLeadDocCache = {
+        ...intelLeadDocCache,
+        [url]: { loading: false, data: doc, error: '' },
+      }
+    } catch (err) {
+      if (destroyed) return
+      const errMsg = err?.message || String(err || 'unknown')
+      intelLeadDocCache = {
+        ...intelLeadDocCache,
+        [url]: { loading: false, data: null, error: errMsg },
+      }
+      toast.error(translate('oneShotIntel.card.docFailedToast', { error: errMsg }))
+    }
+  }
+
   function formatExecutionModeLabel(mode, tr = $t) {
     const norm = normalizeExecutionMode(mode, 'adaptive')
+    if (norm === 'oneshot') return tr('aiSwarm.setup.modeOneShot')
     if (norm === 'concurrent') return tr('aiSwarm.setup.modeConcurrent')
     if (norm === 'staged') return tr('aiSwarm.setup.modeStaged')
     return tr('aiSwarm.setup.modeAdaptive')
@@ -1010,6 +1081,7 @@
 
   function executionModeIcon(mode) {
     const norm = normalizeExecutionMode(mode, 'adaptive')
+    if (norm === 'oneshot') return 'sparkles'
     if (norm === 'concurrent') return 'zap'
     if (norm === 'staged') return 'layers'
     return 'git-branch'
@@ -1017,6 +1089,7 @@
 
   function executionModeVariant(mode) {
     const norm = normalizeExecutionMode(mode, 'adaptive')
+    if (norm === 'oneshot') return 'accent'
     if (norm === 'concurrent') return 'warning'
     if (norm === 'staged') return 'neutral'
     return 'info'
@@ -1135,6 +1208,7 @@
         follow_up: instruction,
         target_roles: Array.isArray(roles) ? roles : [],
         roles: [...SWARM_ROLE_IDS],
+        intel_policy: normalizeIntelPolicy(intelPolicy),
         resume: true,
         locale: $locale,
       })
@@ -1244,6 +1318,7 @@
       follow_up: rerunPrompt,
       target_roles: rerunRoles,
       execution_mode: executionMode,
+      intel_policy: normalizeIntelPolicy(intelPolicy),
       max_concurrency: maxConcurrency,
       max_steps_per_agent: maxStepsPerAgent,
       infinite_mode: infiniteMode,
@@ -2118,6 +2193,7 @@
         follow_up: cleanTask,
         target_roles: [cleanRole],
         execution_mode: executionMode,
+        intel_policy: normalizeIntelPolicy(intelPolicy),
         max_concurrency: maxConcurrency,
         max_steps_per_agent: maxStepsPerAgent,
         infinite_mode: infiniteMode,
@@ -2213,6 +2289,7 @@
         follow_up: cleanMsg,
         target_roles: targetRoles,
         execution_mode: executionMode,
+        intel_policy: normalizeIntelPolicy(intelPolicy),
         max_concurrency: maxConcurrency,
         max_steps_per_agent: maxStepsPerAgent,
         infinite_mode: infiniteMode,
@@ -2320,6 +2397,7 @@
       target_roles: validTargets,
       curated_context: curatedContext,
       execution_mode: executionMode,
+      intel_policy: normalizeIntelPolicy(intelPolicy),
       max_concurrency: maxConcurrency,
       max_steps_per_agent: maxStepsPerAgent,
       infinite_mode: infiniteMode,
@@ -2349,13 +2427,24 @@
     const targetsLabel = validTargets.map((r) => roleShortById(r, translate)).join(', ')
     const evCount = Array.isArray(curatedContext?.evidence) ? curatedContext.evidence.length : 0
     const artCount = Array.isArray(curatedContext?.artifacts) ? curatedContext.artifacts.length : 0
+    const intelCount = Array.isArray(curatedContext?.selected_intel)
+      ? curatedContext.selected_intel.length
+      : 0
     toast.success(
-      translate('aiSwarm.toast.curatedContextDispatched', {
-        source: sourceLabel,
-        roles: targetsLabel,
-        ev: evCount,
-        art: artCount,
-      }),
+      intelCount > 0
+        ? translate('aiSwarm.toast.curatedContextDispatchedWithIntel', {
+            source: sourceLabel,
+            roles: targetsLabel,
+            ev: evCount,
+            art: artCount,
+            intel: intelCount,
+          })
+        : translate('aiSwarm.toast.curatedContextDispatched', {
+            source: sourceLabel,
+            roles: targetsLabel,
+            ev: evCount,
+            art: artCount,
+          }),
     )
 
     void launchCuratedContextPayload(payload, shouldCancelFirst)
@@ -2464,6 +2553,7 @@
         goal: cleanGoal,
         follow_up: '',
         execution_mode: executionMode,
+        intel_policy: normalizeIntelPolicy(intelPolicy),
         max_concurrency: maxConcurrency,
         max_steps_per_agent: maxStepsPerAgent,
         infinite_mode: infiniteMode,
@@ -2527,6 +2617,7 @@
         follow_up: cleanFollowUp,
         target_roles: targetRoles,
         execution_mode: executionMode,
+        intel_policy: normalizeIntelPolicy(intelPolicy),
         max_concurrency: maxConcurrency,
         max_steps_per_agent: maxStepsPerAgent,
         infinite_mode: infiniteMode,
@@ -3422,6 +3513,7 @@
             bind:selectedRoles
             bind:roleModels
             bind:roleTasks
+            bind:intelPolicy
             bind:commandText={masterCommandText}
             {enabledProfiles}
             activeBreakthrough={$breakthroughDossier}
@@ -3691,9 +3783,19 @@
                   <button
                     type="button"
                     class="seg-btn"
+                    class:active={executionMode === 'oneshot'}
+                    disabled={$aiSwarmRunning}
+                    on:click={() => selectSetupExecutionMode('oneshot')}
+                  >
+                    <Icon name="sparkles" size={11} />
+                    <span>{$t('aiSwarm.setup.modeOneShot')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn"
                     class:active={executionMode === 'adaptive'}
                     disabled={$aiSwarmRunning}
-                    on:click={() => (executionMode = 'adaptive')}
+                    on:click={() => selectSetupExecutionMode('adaptive')}
                   >
                     <Icon name="git-branch" size={11} />
                     <span>{$t('aiSwarm.setup.modeAdaptive')}</span>
@@ -3704,7 +3806,7 @@
                     class="seg-btn"
                     class:active={executionMode === 'staged'}
                     disabled={$aiSwarmRunning}
-                    on:click={() => (executionMode = 'staged')}
+                    on:click={() => selectSetupExecutionMode('staged')}
                   >
                     <Icon name="layers" size={11} />
                     <span>{$t('aiSwarm.setup.modeStaged')}</span>
@@ -3714,7 +3816,7 @@
                     class="seg-btn"
                     class:active={executionMode === 'concurrent'}
                     disabled={$aiSwarmRunning}
-                    on:click={() => (executionMode = 'concurrent')}
+                    on:click={() => selectSetupExecutionMode('concurrent')}
                   >
                     <Icon name="zap" size={11} />
                     <span>{$t('aiSwarm.setup.modeConcurrent')}</span>
@@ -3725,11 +3827,13 @@
                     <Icon name="alert-triangle" size={11} />
                   {/if}
                   <span>
-                    {executionMode === 'adaptive'
-                      ? $t('aiSwarm.setup.modeAdaptiveHint')
-                      : executionMode === 'staged'
-                        ? $t('aiSwarm.setup.modeStagedHint')
-                        : $t('aiSwarm.setup.modeConcurrentHint')}
+                    {executionMode === 'oneshot'
+                      ? $t('aiSwarm.setup.modeOneShotHint')
+                      : executionMode === 'adaptive'
+                        ? $t('aiSwarm.setup.modeAdaptiveHint')
+                        : executionMode === 'staged'
+                          ? $t('aiSwarm.setup.modeStagedHint')
+                          : $t('aiSwarm.setup.modeConcurrentHint')}
                   </span>
                 </span>
               </div>
@@ -3898,6 +4002,140 @@
       </section>
     {/if}
 
+    <!-- Discovered Community Intel Leads Compact Banner -->
+    {#if sessionIntelLeads.length > 0}
+      <section class="intel-leads-banner" class:fullscreen-banner={fullscreen} aria-label={$t('oneShotIntel.leadsBanner.title')}>
+        <div class="intel-leads-head">
+          <div class="intel-leads-title-wrap">
+            <Icon name="globe" size={13} />
+            <span class="intel-leads-title">{$t('oneShotIntel.leadsBanner.title')}</span>
+            <span class="tonal-pill v-info mono tabular-nums">
+              {$t('oneShotIntel.leadsBanner.count', { count: sessionIntelLeads.length })}
+            </span>
+          </div>
+
+          {#if !intelLeadsExpanded}
+            <div class="intel-leads-inline-chips">
+              {#each sessionIntelLeads.slice(0, 3) as lead (lead.id || lead.url)}
+                {@const sMeta = getIntelSourceMeta(lead.source)}
+                <span class="intel-lead-chip tone-{sMeta.tone}" title={maskPathsInText(lead.title, $privacyConfig)}>
+                  <Icon name={sMeta.icon} size={10} />
+                  <span class="truncate">{maskPathsInText(lead.title, $privacyConfig)}</span>
+                </span>
+              {/each}
+            </div>
+          {/if}
+
+          <button
+            type="button"
+            class="intel-leads-toggle-btn"
+            aria-expanded={intelLeadsExpanded}
+            on:click={() => (intelLeadsExpanded = !intelLeadsExpanded)}
+          >
+            <span>
+              {intelLeadsExpanded
+                ? $t('oneShotIntel.leadsBanner.collapse')
+                : $t('oneShotIntel.leadsBanner.expand')}
+            </span>
+            <Icon name={intelLeadsExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
+          </button>
+        </div>
+
+        {#if intelLeadsExpanded}
+          <div class="intel-leads-list">
+            {#each sessionIntelLeads as lead (lead.id || lead.url)}
+              {@const sMeta = getIntelSourceMeta(lead.source)}
+              {@const relPct = formatIntelRelevancePct(lead.relevance)}
+              {@const docState = lead.url ? intelLeadDocCache[lead.url] : null}
+              {@const docOpen = Boolean(lead.url && intelLeadDocUrl === lead.url)}
+
+              <div class="intel-lead-row">
+                <div class="intel-lead-row-top">
+                  <div class="intel-lead-main">
+                    <div class="intel-lead-meta-line">
+                      <span class="intel-lead-src tone-{sMeta.tone}">
+                        <Icon name={sMeta.icon} size={10} />
+                        <span>{$t(sMeta.labelKey)}</span>
+                      </span>
+                      <span class="intel-lead-name">{maskPathsInText(lead.title, $privacyConfig)}</span>
+                      {#if lead.stars > 0}
+                        <span class="tonal-pill v-neutral mono tabular-nums">{lead.stars} stars</span>
+                      {/if}
+                      {#if lead.language}
+                        <span class="tonal-pill v-neutral mono">{lead.language}</span>
+                      {/if}
+                      {#if relPct > 0}
+                        <span class="tonal-pill v-accent mono tabular-nums">{relPct}%</span>
+                      {/if}
+                    </div>
+                    {#if lead.summary || lead.snippet}
+                      <p class="intel-lead-summary">
+                        {maskPathsInText(lead.summary || lead.snippet, $privacyConfig)}
+                      </p>
+                    {/if}
+                    {#if isSafeExternalUrl(lead.url)}
+                      <span class="intel-lead-url mono truncate" title={lead.url}>{lead.url}</span>
+                    {/if}
+                  </div>
+
+                  {#if lead.url}
+                    <div class="intel-lead-actions">
+                      <button
+                        type="button"
+                        class="intel-lead-btn"
+                        on:click={() => copyToClipboard(lead.url, $t('oneShotIntel.leadsBanner.copyUrl'))}
+                      >
+                        <Icon name="copy" size={10} />
+                        <span>{$t('oneShotIntel.leadsBanner.copyUrl')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="intel-lead-btn"
+                        class:active={docOpen}
+                        disabled={Boolean(docState?.loading)}
+                        on:click={() => handleInspectLeadDoc(lead)}
+                      >
+                        <Icon name={docOpen ? 'eye-off' : 'eye'} size={10} />
+                        <span>
+                          {docState?.loading
+                            ? $t('oneShotIntel.leadsBanner.loadingDoc')
+                            : docOpen
+                              ? $t('oneShotIntel.leadsBanner.closeDoc')
+                              : $t('oneShotIntel.leadsBanner.inspectDoc')}
+                        </span>
+                      </button>
+                    </div>
+                  {/if}
+                </div>
+
+                {#if docOpen}
+                  <div class="intel-lead-doc-box">
+                    {#if docState?.loading}
+                      <span class="intel-lead-doc-note">{$t('oneShotIntel.leadsBanner.loadingDoc')}</span>
+                    {:else if docState?.error}
+                      <span class="intel-lead-doc-error">{maskPathsInText(docState.error, $privacyConfig)}</span>
+                    {:else if docState?.data}
+                      {#if docState.data.truncated}
+                        <span class="tonal-pill v-warning mono">
+                          {$t('oneShotIntel.leadsBanner.docTruncated', {
+                            bytes: formatBytes(docState.data.bytes_read || 0),
+                          })}
+                        </span>
+                      {/if}
+                      <pre class="intel-lead-doc-pre mono">{maskPathsInText(
+                          docState.data.content || '',
+                          $privacyConfig,
+                        )}</pre>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </section>
+    {/if}
+
     <!-- Unified Workspace Split: vertical stack in sidebar mode, War-Room Left Master Rail + Multi-Agent Grid + 4-Tab Right Intel Rail in fullscreen -->
     <div
       class="workspace-split"
@@ -3927,6 +4165,7 @@
             bind:selectedRoles
             bind:roleModels
             bind:roleTasks
+            bind:intelPolicy
             bind:commandText={masterCommandText}
             {enabledProfiles}
             activeBreakthrough={$breakthroughDossier}
@@ -5086,6 +5325,7 @@
             bind:selectedRoles
             bind:roleModels
             bind:roleTasks
+            bind:intelPolicy
             bind:commandText={masterCommandText}
             {enabledProfiles}
             activeBreakthrough={$breakthroughDossier}
@@ -13232,5 +13472,261 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+  }
+
+  /* ==================== Discovered Community Intel Leads Strip ==================== */
+  .intel-leads-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 11px;
+    background: var(--bg-surface);
+    border: 1px solid var(--status-info-border);
+    border-radius: var(--radius-md);
+  }
+
+  .intel-leads-banner.fullscreen-banner {
+    margin: 0 12px 8px;
+  }
+
+  .intel-leads-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .intel-leads-title-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--status-info);
+  }
+
+  .intel-leads-title {
+    font-size: var(--text-xs);
+    font-weight: 650;
+    color: var(--text-primary);
+  }
+
+  .intel-leads-inline-chips {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .intel-lead-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 220px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+  }
+
+  .intel-lead-chip.tone-info {
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .intel-lead-chip.tone-purple {
+    border-color: var(--status-purple-border);
+    color: var(--status-purple);
+  }
+
+  .intel-lead-chip.tone-warning {
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .intel-lead-chip.tone-success {
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .intel-leads-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    cursor: pointer;
+  }
+
+  .intel-leads-toggle-btn:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .intel-leads-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 240px;
+    overflow-y: auto;
+  }
+
+  .intel-lead-row {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .intel-lead-row-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .intel-lead-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .intel-lead-meta-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .intel-lead-src {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    font-size: 10px;
+    font-weight: 650;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    color: var(--text-secondary);
+  }
+
+  .intel-lead-src.tone-info {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .intel-lead-src.tone-purple {
+    background: var(--status-purple-bg);
+    border-color: var(--status-purple-border);
+    color: var(--status-purple);
+  }
+
+  .intel-lead-src.tone-warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .intel-lead-src.tone-success {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .intel-lead-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .intel-lead-summary {
+    font-size: var(--text-2xs);
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+
+  .intel-lead-url {
+    font-size: 10px;
+    color: var(--text-faint);
+  }
+
+  .intel-lead-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .intel-lead-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 21px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 10px;
+    cursor: pointer;
+  }
+
+  .intel-lead-btn:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .intel-lead-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .intel-lead-doc-box {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 7px 9px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+  }
+
+  .intel-lead-doc-pre {
+    margin: 0;
+    max-height: 180px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 10.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .intel-lead-doc-note {
+    font-size: var(--text-2xs);
+    color: var(--text-muted);
+  }
+
+  .intel-lead-doc-error {
+    font-size: var(--text-2xs);
+    color: var(--status-danger);
   }
 </style>

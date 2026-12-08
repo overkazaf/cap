@@ -3,6 +3,11 @@ import './locales/aiSwarm.js'
 import { activeRECase } from './notebookState.js'
 import { locale, translate } from './i18n.js'
 import { normalizeCuratedContext, normalizeHandoffHistoryItem } from './stageHandoffState.js'
+import {
+  normalizeIntelItem,
+  normalizeIntelPolicy,
+  registerOneShotSwarmBridge,
+} from './intelState.js'
 
 export const SWARM_ROLES = [
   {
@@ -67,7 +72,7 @@ export const SWARM_STEP_OPTIONS = [12, 30, 60, 100, 200]
 export const SWARM_STEPS_UNLIMITED = -1
 export const SWARM_ROUNDS_UNLIMITED = -1
 export const SWARM_CONCURRENCY_OPTIONS = [2, 3, 4]
-export const SWARM_EXEC_MODES = ['adaptive', 'staged', 'concurrent']
+export const SWARM_EXEC_MODES = ['oneshot', 'adaptive', 'staged', 'concurrent']
 export const SWARM_GATE_STATUSES = ['ready', 'waiting', 'satisfied', 'blocked']
 export const SWARM_REPORTER_INTERVALS = [30, 45, 60, 120]
 export const SWARM_BLACKBOARD_KINDS = [
@@ -136,6 +141,8 @@ const ACTIVE_EVENT_PHASES = new Set([
   'milestone_updated',
   'steering_injected',
   'fixation_alert',
+  'intel_scout',
+  'intel_found',
 ])
 const TERMINAL_EVENT_PHASES = new Set(['completed', 'paused', 'cancelled', 'error'])
 
@@ -180,6 +187,8 @@ export function newIdleSwarmSession(caseId = '', caseName = '') {
     milestones: normalizeMilestones(null),
     steering_history: [],
     handoff_history: [],
+    intel_policy: null,
+    intel_leads: [],
     conversation: [],
     pending_questions: [],
     reporter_enabled: true,
@@ -1449,6 +1458,26 @@ export function normalizeSwarmDigest(raw) {
   }
 }
 
+function mergeIntelLeadsList(base, incoming) {
+  const out = []
+  const seen = new Set()
+  const push = (raw, idx) => {
+    const norm = normalizeIntelItem(raw, idx)
+    if (!norm) return
+    const key = (norm.url || norm.id).toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(norm)
+  }
+  if (Array.isArray(base)) {
+    for (let i = 0; i < base.length; i += 1) push(base[i], i)
+  }
+  if (Array.isArray(incoming)) {
+    for (let i = 0; i < incoming.length; i += 1) push(incoming[i], out.length + i)
+  }
+  return out
+}
+
 export function normalizeSwarmSession(raw) {
   if (!raw || typeof raw !== 'object') return null
   const roleTasks = normalizeRoleTasksMap(raw.role_tasks)
@@ -1484,6 +1513,13 @@ export function normalizeSwarmSession(raw) {
   const handoffHistory = Array.isArray(raw.handoff_history)
     ? raw.handoff_history.map((h, idx) => normalizeHandoffHistoryItem(h, idx)).filter(Boolean)
     : []
+  const intelPolicy =
+    raw.intel_policy && typeof raw.intel_policy === 'object'
+      ? normalizeIntelPolicy(raw.intel_policy)
+      : null
+  const intelLeads = Array.isArray(raw.intel_leads)
+    ? mergeIntelLeadsList([], raw.intel_leads)
+    : []
 
   const hasData = Boolean(
     raw.id ||
@@ -1496,6 +1532,7 @@ export function normalizeSwarmSession(raw) {
       synthesis ||
       steeringHistory.length > 0 ||
       handoffHistory.length > 0 ||
+      intelLeads.length > 0 ||
       conversation.length > 0 ||
       pendingQuestions.length > 0 ||
       progressReports.length > 0 ||
@@ -1569,6 +1606,8 @@ export function normalizeSwarmSession(raw) {
     milestones,
     steering_history: steeringHistory,
     handoff_history: handoffHistory,
+    intel_policy: intelPolicy,
+    intel_leads: intelLeads,
     conversation,
     pending_questions: pendingQuestions,
     reporter_enabled: raw.reporter_enabled === undefined ? true : Boolean(raw.reporter_enabled),
@@ -1760,6 +1799,9 @@ export async function startAISwarm(req = {}) {
     device_serial: String(req.device_serial || '').trim(),
     locale: String(req.locale || get(locale) || 'en').trim(),
     resume: Boolean(req.resume),
+  }
+  if (req.intel_policy && typeof req.intel_policy === 'object') {
+    payload.intel_policy = normalizeIntelPolicy(req.intel_policy)
   }
   if (req.curated_context && typeof req.curated_context === 'object') {
     payload.curated_context = req.curated_context
@@ -2351,6 +2393,24 @@ export function applySwarmEvent(ev) {
         ) {
           normalized.handoff_history = [...currentSession.handoff_history]
         }
+        if (!normalized.intel_policy && currentSession.intel_policy) {
+          normalized.intel_policy = currentSession.intel_policy
+        }
+        if (
+          Array.isArray(currentSession.intel_leads) &&
+          currentSession.intel_leads.length > 0
+        ) {
+          normalized.intel_leads = mergeIntelLeadsList(
+            currentSession.intel_leads,
+            normalized.intel_leads,
+          )
+        }
+      }
+      if (Array.isArray(ev.intel_leads) && ev.intel_leads.length > 0) {
+        normalized.intel_leads = mergeIntelLeadsList(normalized.intel_leads, ev.intel_leads)
+      }
+      if (ev.intel_item && typeof ev.intel_item === 'object') {
+        normalized.intel_leads = mergeIntelLeadsList(normalized.intel_leads, [ev.intel_item])
       }
       if (Array.isArray(ev.hypotheses) && ev.hypotheses.length > 0) {
         const normHyps = ev.hypotheses
@@ -2408,6 +2468,26 @@ export function applySwarmEvent(ev) {
           ...prev,
           progress_reports: nextReports,
           updated_at: normReport.timestamp || ev.timestamp || prev.updated_at,
+        }
+      })
+    }
+
+    if (Array.isArray(ev.intel_leads) && ev.intel_leads.length > 0) {
+      aiSwarmSession.update((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          intel_leads: mergeIntelLeadsList(prev.intel_leads, ev.intel_leads),
+          updated_at: ev.timestamp || prev.updated_at,
+        }
+      })
+    } else if (ev.intel_item && typeof ev.intel_item === 'object') {
+      aiSwarmSession.update((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          intel_leads: mergeIntelLeadsList(prev.intel_leads, [ev.intel_item]),
+          updated_at: ev.timestamp || prev.updated_at,
         }
       })
     }
@@ -2717,3 +2797,36 @@ export function applySwarmEvent(ev) {
     aiSwarmRunning.set(true)
   }
 }
+
+registerOneShotSwarmBridge({
+  getActiveCase: () => get(activeRECase),
+  getLocale: () => get(locale),
+  translate,
+  onStart({ caseId, laneCount }) {
+    const gen = ++loadSessionGen
+    aiSwarmActiveCaseId.set(resolveCaseId(caseId))
+    aiSwarmRunning.set(true)
+    aiSwarmPhase.set('started')
+    aiSwarmLiveEvent.set({ phase: 'started', laneCount: laneCount || 3 })
+    aiSwarmLiveMessage.set(translate('aiSwarm.live.started', { count: laneCount || 3 }))
+    aiSwarmLaneActivity.set({})
+    return gen
+  },
+  onComplete(gen, raw) {
+    if (gen !== loadSessionGen) return get(aiSwarmSession)
+    const normalized = normalizeSwarmSession(raw)
+    if (normalized) {
+      aiSwarmSession.set(normalized)
+      syncSessionState(normalized)
+    } else {
+      aiSwarmRunning.set(false)
+    }
+    return normalized
+  },
+  onError(gen) {
+    if (gen === loadSessionGen) {
+      aiSwarmRunning.set(false)
+      aiSwarmPhase.set('error')
+    }
+  },
+})

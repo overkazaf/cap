@@ -52,11 +52,14 @@
   import WorkspaceHubPanel from '../components/WorkspaceHubPanel.svelte'
   import PackageVaultPanel from '../components/PackageVaultPanel.svelte'
   import PlatformPipelineCard from '../components/PlatformPipelineCard.svelte'
+  import OneShotLaunchCard from '../components/OneShotLaunchCard.svelte'
   import MarketplacePanel from '../components/MarketplacePanel.svelte'
   import Notebook from './Notebook.svelte'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
+
+  let oneShotCardRef = null
 
   const QUICK_BT_SCENARIOS = BREAKTHROUGH_SCENARIOS.slice(0, 3)
   let btHubGoal = ''
@@ -328,6 +331,18 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     }
     if (typeof window !== 'undefined') {
       unregisterCmds = registerCommands([
+        {
+          id: 'pipeline.oneshot-launch',
+          label: _t('pipeline.commands.oneShotLaunch'),
+          category: _t('pipeline.commands.category'),
+          icon: 'zap',
+          keywords: 'oneshot one-shot pure static reverse intel github arxiv 一键 静态 逆向 情报',
+          run: () => {
+            navigate('pipeline')
+            pipelineHubTab.set('overview')
+            void tick().then(() => oneShotCardRef?.focusGoal?.())
+          },
+        },
         {
           id: 'pipeline.tab-overview',
           label: _t('pipeline.commands.tabOverview'),
@@ -1372,6 +1387,9 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   <!-- ==================== Tab 1: Pipeline Overview ==================== -->
   {#if activeTab === 'overview'}
     <div class="hub-scroll">
+      <!-- 00. One-Shot Pure-Static Reverse & External Intel Entry Card -->
+      <OneShotLaunchCard bind:this={oneShotCardRef} />
+
       <!-- 0a. AI Target Breakthrough Anchor Card -->
       <section class="bt-hub-card" class:locked={Boolean(lockedBreakthroughDossier)}>
         <div class="bt-hub-head">

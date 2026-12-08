@@ -6,6 +6,7 @@
  * Intentionally free of Svelte / DOM-only imports so all logic runs directly
  * under `node --test` and in headless environments.
  */
+import { normalizeIntelItem } from './intelState.js'
 
 export const STAGE_ROLE_ORDER = [
   'static-analyst',
@@ -366,6 +367,21 @@ export function normalizeProcessStep(raw, fallbackIndex = 1) {
   }
 }
 
+function normalizeSelectedIntelList(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return []
+  const seen = new Set()
+  const out = []
+  for (let i = 0; i < rawList.length; i += 1) {
+    const norm = normalizeIntelItem(rawList[i], i)
+    if (!norm) continue
+    const dedupeKey = (norm.url || norm.id).toLowerCase()
+    if (seen.has(dedupeKey)) continue
+    seen.add(dedupeKey)
+    out.push(norm)
+  }
+  return out
+}
+
 export function normalizeCuratedContext(raw) {
   if (!raw || typeof raw !== 'object') return null
   const evidence = Array.isArray(raw.evidence)
@@ -374,6 +390,7 @@ export function normalizeCuratedContext(raw) {
   const artifacts = Array.isArray(raw.artifacts)
     ? raw.artifacts.map((item, idx) => normalizeCuratedArtifact(item, idx)).filter(Boolean)
     : []
+  const selectedIntel = normalizeSelectedIntelList(raw.selected_intel)
   const conclusionExcerpt = typeof raw.conclusion_excerpt === 'string' ? raw.conclusion_excerpt.trim() : ''
   const operatorNote = typeof raw.operator_note === 'string' ? raw.operator_note.trim() : ''
   const sourceRole = String(raw.source_role || '').trim()
@@ -381,6 +398,7 @@ export function normalizeCuratedContext(raw) {
     sourceRole ||
       evidence.length > 0 ||
       artifacts.length > 0 ||
+      selectedIntel.length > 0 ||
       conclusionExcerpt ||
       operatorNote,
   )
@@ -396,6 +414,7 @@ export function normalizeCuratedContext(raw) {
     conclusion_excerpt: conclusionExcerpt,
     evidence,
     artifacts,
+    selected_intel: selectedIntel,
     operator_note: operatorNote,
     strict_grounding: raw.strict_grounding !== false,
     target_roles: normalizeRoleList(raw.target_roles, []),
@@ -421,6 +440,11 @@ export function normalizeHandoffHistoryItem(raw, fallbackIndex = 0) {
     : Array.isArray(nestedCtx?.artifacts)
       ? nestedCtx.artifacts
       : []
+  const intelList = Array.isArray(raw.selected_intel)
+    ? raw.selected_intel
+    : Array.isArray(nestedCtx?.selected_intel)
+      ? nestedCtx.selected_intel
+      : []
   const evidenceCount =
     raw.evidence_count !== undefined
       ? clampInt(raw.evidence_count, 0)
@@ -429,6 +453,10 @@ export function normalizeHandoffHistoryItem(raw, fallbackIndex = 0) {
     raw.artifact_count !== undefined
       ? clampInt(raw.artifact_count, 0)
       : artifactList.length
+  const intelCount =
+    raw.intel_count !== undefined
+      ? clampInt(raw.intel_count, 0)
+      : intelList.length
   const operatorNote = String(raw.operator_note || nestedCtx?.operator_note || '').trim()
   const timestamp = String(raw.timestamp || raw.created_at || raw.dispatched_at || '').trim()
   const strictGrounding =
@@ -442,7 +470,14 @@ export function normalizeHandoffHistoryItem(raw, fallbackIndex = 0) {
       ? Boolean(raw.include_conclusion)
       : Boolean(nestedCtx?.include_conclusion)
 
-  if (!sourceRole && targetRoles.length === 0 && evidenceCount === 0 && artifactCount === 0 && !operatorNote) {
+  if (
+    !sourceRole &&
+    targetRoles.length === 0 &&
+    evidenceCount === 0 &&
+    artifactCount === 0 &&
+    intelCount === 0 &&
+    !operatorNote
+  ) {
     return null
   }
 
@@ -453,6 +488,7 @@ export function normalizeHandoffHistoryItem(raw, fallbackIndex = 0) {
     target_roles: targetRoles,
     evidence_count: evidenceCount,
     artifact_count: artifactCount,
+    intel_count: intelCount,
     include_conclusion: includeConclusion,
     strict_grounding: strictGrounding,
     operator_note: operatorNote,
@@ -1122,6 +1158,7 @@ export function createInitialSelection(dossier) {
   return {
     evidenceIds,
     artifactIds,
+    selectedIntel: [],
     includeConclusion: Boolean(String(dossier?.conclusion || '').trim()),
     strictGrounding: true,
     targetRoles,
@@ -1132,7 +1169,7 @@ export function createInitialSelection(dossier) {
  * Apply a one-click selection preset:
  *  - 'verified': only verified evidence & verified on-disk artifacts (+ conclusion if available)
  *  - 'all': every evidence & artifact item in this stage (+ conclusion if available)
- *  - 'none': clear all evidence, artifacts, and conclusion
+ *  - 'none': clear all evidence, artifacts, external intel, and conclusion
  *  - 'recommended': restore smart initial selection
  */
 export function applySelectionPreset(dossier, preset = 'verified', currentSelection = null) {
@@ -1146,6 +1183,7 @@ export function applySelectionPreset(dossier, preset = 'verified', currentSelect
     currentSelection?.strictGrounding !== undefined
       ? Boolean(currentSelection.strictGrounding)
       : true
+  const preservedIntel = normalizeSelectedIntelList(currentSelection?.selectedIntel)
   const hasConclusion = Boolean(String(dossier?.conclusion || '').trim())
   const evItems = allEvidenceItems(dossier)
   const artItems = allArtifactItems(dossier)
@@ -1155,6 +1193,7 @@ export function applySelectionPreset(dossier, preset = 'verified', currentSelect
     return {
       evidenceIds: new Set(),
       artifactIds: new Set(),
+      selectedIntel: [],
       includeConclusion: false,
       strictGrounding,
       targetRoles: baseTargetRoles,
@@ -1165,6 +1204,7 @@ export function applySelectionPreset(dossier, preset = 'verified', currentSelect
     return {
       evidenceIds: new Set(evItems.map((i) => i.id).filter(Boolean)),
       artifactIds: new Set(artItems.map((a) => a.id).filter(Boolean)),
+      selectedIntel: preservedIntel,
       includeConclusion: hasConclusion,
       strictGrounding,
       targetRoles: baseTargetRoles,
@@ -1175,6 +1215,7 @@ export function applySelectionPreset(dossier, preset = 'verified', currentSelect
     const init = createInitialSelection(dossier)
     return {
       ...init,
+      selectedIntel: preservedIntel,
       strictGrounding,
       targetRoles: baseTargetRoles,
     }
@@ -1188,6 +1229,7 @@ export function applySelectionPreset(dossier, preset = 'verified', currentSelect
         .filter((a) => a?.id && a.verified === true && a.exists_on_disk !== false)
         .map((a) => a.id),
     ),
+    selectedIntel: preservedIntel,
     includeConclusion: hasConclusion,
     strictGrounding,
     targetRoles: baseTargetRoles,
@@ -1293,7 +1335,12 @@ export function filterDossierGroups(dossier, query = '') {
 /**
  * Construct the exact `SwarmCuratedContext` DTO matching backend `StartAISwarm`.
  */
-export function buildCuratedContextPayload(dossier, selection, operatorNote = '') {
+export function buildCuratedContextPayload(
+  dossier,
+  selection,
+  operatorNote = '',
+  selectedIntelItems = null,
+) {
   const role = VALID_ROLE_SET.has(String(dossier?.role || '').trim())
     ? String(dossier.role).trim()
     : 'static-analyst'
@@ -1340,6 +1387,10 @@ export function buildCuratedContextPayload(dossier, selection, operatorNote = ''
       source: art.source || 'workspace',
     }))
 
+  const selectedIntel = normalizeSelectedIntelList(
+    Array.isArray(selectedIntelItems) ? selectedIntelItems : selection?.selectedIntel,
+  )
+
   const rawConclusion = String(dossier?.conclusion || '').trim()
   const includeConclusion = Boolean(selection?.includeConclusion && rawConclusion)
   const conclusionExcerpt = includeConclusion
@@ -1363,6 +1414,7 @@ export function buildCuratedContextPayload(dossier, selection, operatorNote = ''
     conclusion_excerpt: conclusionExcerpt,
     evidence: selectedEvidence,
     artifacts: selectedArtifacts,
+    selected_intel: selectedIntel,
     operator_note: String(operatorNote || '').trim(),
     strict_grounding: selection?.strictGrounding !== false,
     target_roles: targetRoles,
@@ -1373,12 +1425,18 @@ export function buildCuratedContextPayload(dossier, selection, operatorNote = ''
  * Fast UTF-8 byte estimator for the live Context Packet Meter.
  * Returns the exact serialized JSON byte size of the curated context payload.
  */
-export function estimateCuratedContextBytes(dossier, selection, operatorNote = '') {
+export function estimateCuratedContextBytes(
+  dossier,
+  selection,
+  operatorNote = '',
+  selectedIntelItems = null,
+) {
   if (!dossier) return 0
-  const payload = buildCuratedContextPayload(dossier, selection, operatorNote)
+  const payload = buildCuratedContextPayload(dossier, selection, operatorNote, selectedIntelItems)
   const hasAnyContent = Boolean(
     payload.evidence.length > 0 ||
       payload.artifacts.length > 0 ||
+      payload.selected_intel.length > 0 ||
       payload.include_conclusion ||
       payload.operator_note,
   )
@@ -1397,4 +1455,54 @@ export function formatContextPacketKB(bytes) {
   const n = Number(bytes)
   if (!Number.isFinite(n) || n <= 0) return '0.0'
   return Math.max(0.1, n / 1024).toFixed(1)
+}
+
+/**
+ * Safely preview an allowlisted on-disk stage artifact via Wails RPC `PreviewStageArtifact`.
+ * Falls back cleanly with `{ unavailable: true }` when RPC is absent or errors.
+ */
+export async function previewStageArtifact(caseId, artifactPath, apiOverride = null) {
+  const cleanCaseId = String(caseId || '').trim()
+  const cleanPath = String(artifactPath || '').trim()
+  const fallback = {
+    path: cleanPath,
+    name: baseFileName(cleanPath),
+    content: '',
+    truncated: false,
+    is_binary: false,
+    size_bytes: 0,
+    sha256_prefix: '',
+    error: '',
+    unavailable: false,
+  }
+  if (!cleanPath) {
+    return { ...fallback, unavailable: true }
+  }
+  const api = apiOverride ?? globalThis?.window?.go?.wailsgui?.App ?? null
+  if (!api || typeof api.PreviewStageArtifact !== 'function') {
+    return { ...fallback, unavailable: true }
+  }
+  try {
+    const raw = await api.PreviewStageArtifact(cleanCaseId, cleanPath)
+    if (!raw || typeof raw !== 'object') {
+      return { ...fallback, unavailable: true }
+    }
+    return {
+      path: String(raw.path || cleanPath).trim(),
+      name: String(raw.name || baseFileName(cleanPath)).trim(),
+      content: typeof raw.content === 'string' ? raw.content : '',
+      truncated: Boolean(raw.truncated),
+      is_binary: Boolean(raw.is_binary),
+      size_bytes: clampInt(raw.size_bytes, 0),
+      sha256_prefix: typeof raw.sha256_prefix === 'string' ? raw.sha256_prefix.trim() : '',
+      error: typeof raw.error === 'string' ? raw.error.trim() : '',
+      unavailable: false,
+    }
+  } catch (err) {
+    return {
+      ...fallback,
+      error: String(err?.message || err || '').trim(),
+      unavailable: false,
+    }
+  }
 }

@@ -268,6 +268,9 @@ func isZipMagicHead(head []byte) bool {
 }
 
 func isWxapkgMagicHead(head []byte) bool {
+	if len(head) >= 6 && string(head[:6]) == wxapkgV1Magic {
+		return true
+	}
 	return len(head) >= 14 && head[0] == 0xBE && head[13] == 0xED
 }
 
@@ -702,6 +705,9 @@ func inspectIOSPackage(filePath string, res *inspectionResult) {
 	res.NativeLibs = libs
 
 	if report.InfoPlist != nil {
+		if report.InfoPlist.RawFormat != "" {
+			res.ExtraMeta["plist_format"] = report.InfoPlist.RawFormat
+		}
 		if report.InfoPlist.BundleID != "" {
 			res.PackageName = report.InfoPlist.BundleID
 		}
@@ -718,6 +724,35 @@ func inspectIOSPackage(filePath string, res *inspectionResult) {
 		res.MinSDK = report.InfoPlist.MinimumOSVersion
 		if len(report.InfoPlist.URLSchemes) > 0 {
 			res.ExtraMeta["url_schemes"] = strings.Join(report.InfoPlist.URLSchemes, ", ")
+		}
+		if len(report.InfoPlist.QueriesSchemes) > 0 {
+			res.ExtraMeta["queries_schemes"] = strings.Join(report.InfoPlist.QueriesSchemes, ", ")
+		}
+		res.ExtraMeta["ats_allows_arbitrary_loads"] = strconv.FormatBool(report.InfoPlist.ATSAllowsArbitraryLoads)
+		if len(report.InfoPlist.ATSExceptionDomains) > 0 {
+			res.ExtraMeta["ats_exception_domains"] = strings.Join(report.InfoPlist.ATSExceptionDomains, ", ")
+		}
+	}
+	if report.Entitlements != nil {
+		ent := report.Entitlements
+		if ent.ApplicationID != "" {
+			res.ExtraMeta["entitlements_app_id"] = ent.ApplicationID
+		}
+		if ent.TeamName != "" {
+			res.ExtraMeta["entitlements_team"] = ent.TeamName
+		}
+		res.ExtraMeta["entitlements_get_task_allow"] = strconv.FormatBool(ent.GetTaskAllow)
+		if ent.APSEnvironment != "" {
+			res.ExtraMeta["entitlements_aps_env"] = ent.APSEnvironment
+		}
+		if len(ent.KeychainAccessGroups) > 0 {
+			res.ExtraMeta["entitlements_keychain_groups"] = strings.Join(ent.KeychainAccessGroups, ", ")
+		}
+		if len(ent.AppGroups) > 0 {
+			res.ExtraMeta["entitlements_app_groups"] = strings.Join(ent.AppGroups, ", ")
+		}
+		if len(ent.AssociatedDomains) > 0 {
+			res.ExtraMeta["entitlements_associated_domains"] = strings.Join(ent.AssociatedDomains, ", ")
 		}
 	}
 	if res.MinSDK == "" && report.MinOS != "" {
@@ -756,9 +791,30 @@ func inspectWxapkg(filePath, fileNameHint string, res *inspectionResult) {
 	defer f.Close()
 
 	// Header: [0]=0xBE, [1..4]=info1, [5..8]=indexLen, [9..12]=bodyLen, [13]=0xED, [14..17]=fileCount.
+	// Also detect PC WeChat V1MMWX encrypted .wxapkg and auto-decrypt when filename embeds wxAppID.
 	var hdr [18]byte
 	if _, err := io.ReadFull(f, hdr[:]); err != nil {
 		res.ExtraMeta["wxapkg_valid"] = "false"
+		return
+	}
+	if isWxapkgV1Encrypted(hdr[:]) {
+		res.ExtraMeta["wxapkg_encrypted"] = "true"
+		res.ExtraMeta["wxapkg_cipher"] = wxapkgV1Magic
+		wxid := wxAppIDRe.FindString(filepath.Base(fileNameHint))
+		if wxid == "" {
+			wxid = wxAppIDRe.FindString(filepath.Base(filePath))
+		}
+		if wxid != "" {
+			res.PackageName = strings.ToLower(wxid)
+			if raw, rerr := os.ReadFile(filePath); rerr == nil {
+				if dec, _, derr := DecryptWxapkg(raw, wxid); derr == nil {
+					inspectWxapkgBuffer(dec, fileNameHint, res)
+					return
+				}
+			}
+		}
+		res.ExtraMeta["wxapkg_valid"] = "true"
+		res.ExtraMeta["inspect_warning"] = "V1MMWX encrypted wxapkg; supply --wxid during unpack to decrypt"
 		return
 	}
 	if hdr[0] != 0xBE || hdr[13] != 0xED {
@@ -862,6 +918,68 @@ func inspectWxapkg(filePath, fileNameHint string, res *inspectionResult) {
 		}
 	}
 
+	if res.PackageName == "" {
+		if m := wxAppIDRe.FindString(filepath.Base(fileNameHint)); m != "" {
+			res.PackageName = strings.ToLower(m)
+		}
+	}
+}
+
+func inspectWxapkgBuffer(data []byte, fileNameHint string, res *inspectionResult) {
+	entries, err := parseWxapkgEntries(data)
+	if err != nil {
+		res.ExtraMeta["wxapkg_valid"] = "false"
+		return
+	}
+	res.ExtraMeta["wxapkg_valid"] = "true"
+	res.ExtraMeta["index_bytes"] = strconv.FormatUint(uint64(binary.BigEndian.Uint32(data[5:9])), 10)
+	res.ExtraMeta["body_bytes"] = strconv.FormatUint(uint64(binary.BigEndian.Uint32(data[9:13])), 10)
+	res.EntryCount = len(entries)
+
+	sampleNames := make([]string, 0, 8)
+	var appConfigEntry *WxapkgFileEntry
+	hasAppService := false
+	for i := range entries {
+		e := entries[i]
+		if len(sampleNames) < 8 {
+			sampleNames = append(sampleNames, e.Path)
+		}
+		cleanLow := strings.ToLower(strings.TrimPrefix(e.Path, "/"))
+		if cleanLow == "app-config.json" {
+			ec := e
+			appConfigEntry = &ec
+		}
+		if cleanLow == "app-service.js" {
+			hasAppService = true
+		}
+	}
+	if len(sampleNames) > 0 {
+		res.ExtraMeta["sample_entries"] = strings.Join(sampleNames, ", ")
+	}
+	res.ExtraMeta["has_app_config"] = strconv.FormatBool(appConfigEntry != nil)
+	res.ExtraMeta["has_app_service"] = strconv.FormatBool(hasAppService)
+
+	if appConfigEntry != nil && appConfigEntry.Size > 0 && appConfigEntry.Size <= maxWxapkgConfigBytes &&
+		uint64(appConfigEntry.Offset)+uint64(appConfigEntry.Size) <= uint64(len(data)) {
+		var cfg wxAppConfigJSON
+		if json.Unmarshal(data[appConfigEntry.Offset:appConfigEntry.Offset+appConfigEntry.Size], &cfg) == nil {
+			if len(cfg.Pages) > 0 {
+				res.ExtraMeta["page_count"] = strconv.Itoa(len(cfg.Pages))
+			}
+			if cfg.EntryPagePath != "" {
+				res.ExtraMeta["entry_page"] = cfg.EntryPagePath
+			}
+			if len(cfg.SubPackages) > 0 {
+				res.ExtraMeta["subpackage_count"] = strconv.Itoa(len(cfg.SubPackages))
+			}
+			if title := strings.TrimSpace(cfg.Global.Window.NavigationBarTitleText); title != "" {
+				res.AppLabel = title
+			}
+			if appID := strings.TrimSpace(cfg.AppID); appID != "" {
+				res.PackageName = appID
+			}
+		}
+	}
 	if res.PackageName == "" {
 		if m := wxAppIDRe.FindString(filepath.Base(fileNameHint)); m != "" {
 			res.PackageName = strings.ToLower(m)

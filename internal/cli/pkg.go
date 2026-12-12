@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -50,6 +52,7 @@ and Desktop/Native (.so/.dylib/.dll/.exe) targets:
   pull         — Pull an APK (or split .apks bundle) from an Android device
   install      — Install a vaulted Android package onto a connected device
   inspect      — Re-inspect binary metadata for an indexed package
+  unpack       — Unpack a .wxapkg (with optional V1MMWX --wxid), .ipa, or .apk archive
   tag          — Update name, platform, category, tags, note, or star state
   delete       — Remove a package from the vault index (and optional managed copy)`,
 	}
@@ -63,6 +66,7 @@ and Desktop/Native (.so/.dylib/.dll/.exe) targets:
 		newPkgPullCmd(),
 		newPkgInstallCmd(),
 		newPkgInspectCmd(),
+		newPkgUnpackCmd(),
 		newPkgTagCmd(),
 		newPkgDeleteCmd(),
 	)
@@ -467,6 +471,77 @@ func newPkgInspectCmd() *cobra.Command {
 		},
 	}
 
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "output pure JSON")
+	return cmd
+}
+
+func newPkgUnpackCmd() *cobra.Command {
+	var (
+		outDir  string
+		wxid    string
+		jsonOut bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "unpack <pkg-id-or-path>",
+		Short: "Unpack a .wxapkg (with optional V1MMWX --wxid decryption), .ipa, or .apk archive",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			target := strings.TrimSpace(args[0])
+			if target == "" {
+				return errors.New("package id or file path is required")
+			}
+
+			filePath := target
+			if st, err := os.Stat(target); err != nil || st.IsDir() {
+				mgr, merr := openPkgVault()
+				if merr != nil {
+					return merr
+				}
+				pkgID, rerr := resolvePkgIDOrName(mgr, target)
+				if rerr != nil {
+					return rerr
+				}
+				item, gerr := mgr.Get(pkgID)
+				if gerr != nil {
+					return gerr
+				}
+				filePath = item.FilePath
+				if wxid == "" && item.Platform == pkgvault.PlatformMiniApp && strings.HasPrefix(strings.ToLower(item.PackageName), "wx") {
+					wxid = item.PackageName
+				}
+			}
+
+			destDir := strings.TrimSpace(outDir)
+			if destDir == "" {
+				base := filepath.Base(filePath)
+				stem := strings.TrimSuffix(base, filepath.Ext(base))
+				if stem == "" {
+					stem = "package"
+				}
+				destDir = stem + "_unpacked"
+			}
+
+			res, err := pkgvault.UnpackPackage(filePath, destDir, wxid)
+			if err != nil {
+				return err
+			}
+			if jsonOut {
+				return writePkgJSON(out, res)
+			}
+			fmt.Fprintf(out, "Unpacked:  %s\n", filePath)
+			fmt.Fprintf(out, "Output:    %s\n", res.OutDir)
+			fmt.Fprintf(out, "Files:     %d (decrypted=%v)\n", res.FileCount, res.Decrypted)
+			if len(res.SampleFiles) > 0 {
+				fmt.Fprintf(out, "Samples:   %s\n", strings.Join(res.SampleFiles, ", "))
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVarP(&outDir, "out", "o", "", "destination directory (defaults to <name>_unpacked)")
+	cmd.Flags().StringVar(&wxid, "wxid", "", "WeChat Mini Program AppID (wx...) for V1MMWX decryption")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "output pure JSON")
 	return cmd
 }

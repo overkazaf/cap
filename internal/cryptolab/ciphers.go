@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/des"
 	"crypto/rc4"
+	"crypto/subtle"
 	"encoding/binary"
 	"fmt"
+	"math/big"
 	"math/bits"
 	"strings"
 )
@@ -514,4 +517,401 @@ func RC4XOR(data, key []byte, drop int) ([]byte, error) {
 	out := make([]byte, len(data))
 	c.XORKeyStream(out, data)
 	return out, nil
+}
+
+// ─── DES & 3DES (CBC / ECB / CTR / CFB / OFB) ────────────────────────────────
+
+func blockCipherEncrypt(name string, block cipher.Block, plaintext, iv []byte, mode, padding string) ([]byte, error) {
+	bs := block.BlockSize()
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "ecb":
+		padded, err := padBlock(plaintext, bs, padding)
+		if err != nil {
+			return nil, err
+		}
+		return ecbEncrypt(block, padded), nil
+	case "", "cbc":
+		if len(iv) != bs {
+			return nil, fmt.Errorf("%s-cbc requires %d-byte IV, got %d", name, bs, len(iv))
+		}
+		padded, err := padBlock(plaintext, bs, padding)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, len(padded))
+		cipher.NewCBCEncrypter(block, iv).CryptBlocks(out, padded)
+		return out, nil
+	case "ctr":
+		if len(iv) != bs {
+			return nil, fmt.Errorf("%s-ctr requires %d-byte IV/counter, got %d", name, bs, len(iv))
+		}
+		out := make([]byte, len(plaintext))
+		cipher.NewCTR(block, iv).XORKeyStream(out, plaintext)
+		return out, nil
+	case "cfb":
+		if len(iv) != bs {
+			return nil, fmt.Errorf("%s-cfb requires %d-byte IV, got %d", name, bs, len(iv))
+		}
+		out := make([]byte, len(plaintext))
+		cipher.NewCFBEncrypter(block, iv).XORKeyStream(out, plaintext)
+		return out, nil
+	case "ofb":
+		if len(iv) != bs {
+			return nil, fmt.Errorf("%s-ofb requires %d-byte IV, got %d", name, bs, len(iv))
+		}
+		out := make([]byte, len(plaintext))
+		cipher.NewOFB(block, iv).XORKeyStream(out, plaintext)
+		return out, nil
+	default:
+		return nil, fmt.Errorf("unsupported %s mode %q (want ecb, cbc, ctr, cfb, or ofb)", name, mode)
+	}
+}
+
+func blockCipherDecrypt(name string, block cipher.Block, ciphertext, iv []byte, mode, padding string) ([]byte, error) {
+	bs := block.BlockSize()
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "ecb":
+		raw, err := ecbDecrypt(block, ciphertext)
+		if err != nil {
+			return nil, err
+		}
+		return unpadBlock(raw, bs, padding)
+	case "", "cbc":
+		if len(iv) != bs {
+			return nil, fmt.Errorf("%s-cbc requires %d-byte IV, got %d", name, bs, len(iv))
+		}
+		if len(ciphertext) == 0 || len(ciphertext)%bs != 0 {
+			return nil, fmt.Errorf("%s-cbc ciphertext length %d must be a positive multiple of %d", name, len(ciphertext), bs)
+		}
+		raw := make([]byte, len(ciphertext))
+		cipher.NewCBCDecrypter(block, iv).CryptBlocks(raw, ciphertext)
+		return unpadBlock(raw, bs, padding)
+	case "ctr":
+		if len(iv) != bs {
+			return nil, fmt.Errorf("%s-ctr requires %d-byte IV/counter, got %d", name, bs, len(iv))
+		}
+		out := make([]byte, len(ciphertext))
+		cipher.NewCTR(block, iv).XORKeyStream(out, ciphertext)
+		return out, nil
+	case "cfb":
+		if len(iv) != bs {
+			return nil, fmt.Errorf("%s-cfb requires %d-byte IV, got %d", name, bs, len(iv))
+		}
+		out := make([]byte, len(ciphertext))
+		cipher.NewCFBDecrypter(block, iv).XORKeyStream(out, ciphertext)
+		return out, nil
+	case "ofb":
+		if len(iv) != bs {
+			return nil, fmt.Errorf("%s-ofb requires %d-byte IV, got %d", name, bs, len(iv))
+		}
+		out := make([]byte, len(ciphertext))
+		cipher.NewOFB(block, iv).XORKeyStream(out, ciphertext)
+		return out, nil
+	default:
+		return nil, fmt.Errorf("unsupported %s mode %q (want ecb, cbc, ctr, cfb, or ofb)", name, mode)
+	}
+}
+
+// DESEncrypt encrypts plaintext using DES (8-byte key).
+func DESEncrypt(plaintext, key, iv []byte, mode, padding string) ([]byte, error) {
+	block, err := des.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("des key: %w", err)
+	}
+	return blockCipherEncrypt("des", block, plaintext, iv, mode, padding)
+}
+
+// DESDecrypt decrypts ciphertext using DES (8-byte key).
+func DESDecrypt(ciphertext, key, iv []byte, mode, padding string) ([]byte, error) {
+	block, err := des.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("des key: %w", err)
+	}
+	return blockCipherDecrypt("des", block, ciphertext, iv, mode, padding)
+}
+
+func expandTripleDESKey(key []byte) ([]byte, error) {
+	if len(key) == 24 {
+		return key, nil
+	}
+	if len(key) == 16 {
+		// 2-key 3DES (EDE2): K1 || K2 || K1
+		out := make([]byte, 24)
+		copy(out[0:16], key)
+		copy(out[16:24], key[0:8])
+		return out, nil
+	}
+	return nil, fmt.Errorf("3des key must be 16 or 24 bytes, got %d", len(key))
+}
+
+// TripleDESEncrypt encrypts plaintext using 3DES (16-byte EDE2 or 24-byte EDE3 key).
+func TripleDESEncrypt(plaintext, key, iv []byte, mode, padding string) ([]byte, error) {
+	k, err := expandTripleDESKey(key)
+	if err != nil {
+		return nil, err
+	}
+	block, err := des.NewTripleDESCipher(k)
+	if err != nil {
+		return nil, fmt.Errorf("3des key: %w", err)
+	}
+	return blockCipherEncrypt("3des", block, plaintext, iv, mode, padding)
+}
+
+// TripleDESDecrypt decrypts ciphertext using 3DES (16-byte EDE2 or 24-byte EDE3 key).
+func TripleDESDecrypt(ciphertext, key, iv []byte, mode, padding string) ([]byte, error) {
+	k, err := expandTripleDESKey(key)
+	if err != nil {
+		return nil, err
+	}
+	block, err := des.NewTripleDESCipher(k)
+	if err != nil {
+		return nil, fmt.Errorf("3des key: %w", err)
+	}
+	return blockCipherDecrypt("3des", block, ciphertext, iv, mode, padding)
+}
+
+// ─── XXTEA (Corrected Block TEA, Needham & Wheeler) ──────────────────────────
+
+const xxteaDelta = uint32(0x9e3779b9)
+
+func xxteaBytesToUint32s(data []byte, includeLength bool) []uint32 {
+	length := len(data)
+	n := (length + 3) / 4
+	var v []uint32
+	if includeLength {
+		v = make([]uint32, n+1)
+		v[n] = uint32(length)
+	} else {
+		v = make([]uint32, n)
+	}
+	for i := 0; i < length; i++ {
+		v[i>>2] |= uint32(data[i]) << ((uint(i) & 3) << 3)
+	}
+	return v
+}
+
+func xxteaUint32sToBytes(v []uint32, includeLength bool) ([]byte, error) {
+	n := len(v) << 2
+	if includeLength {
+		if len(v) == 0 {
+			return nil, fmt.Errorf("xxtea: empty decrypted block")
+		}
+		m := int(v[len(v)-1])
+		n -= 4
+		if m < n-3 || m > n {
+			return nil, fmt.Errorf("xxtea: invalid embedded length %d (expected %d..%d)", m, n-3, n)
+		}
+		n = m
+	}
+	out := make([]byte, n)
+	for i := 0; i < n; i++ {
+		out[i] = byte(v[i>>2] >> ((uint(i) & 3) << 3))
+	}
+	return out, nil
+}
+
+func xxteaPrepareKey(key []byte) ([4]uint32, error) {
+	if len(key) == 0 {
+		return [4]uint32{}, fmt.Errorf("xxtea: key must not be empty")
+	}
+	var fixed [16]byte
+	copy(fixed[:], key)
+	var k [4]uint32
+	for i := 0; i < 4; i++ {
+		k[i] = binary.LittleEndian.Uint32(fixed[i*4 : i*4+4])
+	}
+	return k, nil
+}
+
+func xxteaMX(sum, y, z uint32, p, e uint32, k [4]uint32) uint32 {
+	return (((z >> 5) ^ (y << 2)) + ((y >> 3) ^ (z << 4))) ^ ((sum ^ y) + (k[(p&3)^e] ^ z))
+}
+
+// XXTEAEncrypt encrypts plaintext using standard Corrected Block TEA (XXTEA).
+func XXTEAEncrypt(plaintext, key []byte, includeLength bool) ([]byte, error) {
+	if len(plaintext) == 0 {
+		return []byte{}, nil
+	}
+	k, err := xxteaPrepareKey(key)
+	if err != nil {
+		return nil, err
+	}
+	v := xxteaBytesToUint32s(plaintext, includeLength)
+	if len(v) < 2 {
+		// Pad single-word block to minimum 2 words (8 bytes) required by XXTEA.
+		v = append(v, 0)
+	}
+	n := uint32(len(v))
+	rounds := 6 + 52/n
+	var sum uint32
+	z := v[n-1]
+	for rounds > 0 {
+		rounds--
+		sum += xxteaDelta
+		e := (sum >> 2) & 3
+		for p := uint32(0); p < n-1; p++ {
+			y := v[p+1]
+			v[p] += xxteaMX(sum, y, z, p, e, k)
+			z = v[p]
+		}
+		y := v[0]
+		v[n-1] += xxteaMX(sum, y, z, n-1, e, k)
+		z = v[n-1]
+	}
+	return xxteaUint32sToBytes(v, false)
+}
+
+// XXTEADecrypt decrypts ciphertext using standard Corrected Block TEA (XXTEA).
+func XXTEADecrypt(ciphertext, key []byte, includeLength bool) ([]byte, error) {
+	if len(ciphertext) == 0 {
+		return []byte{}, nil
+	}
+	if len(ciphertext) < 8 || len(ciphertext)%4 != 0 {
+		return nil, fmt.Errorf("xxtea: ciphertext length %d must be at least 8 bytes and a multiple of 4", len(ciphertext))
+	}
+	k, err := xxteaPrepareKey(key)
+	if err != nil {
+		return nil, err
+	}
+	v := xxteaBytesToUint32s(ciphertext, false)
+	n := uint32(len(v))
+	rounds := 6 + 52/n
+	sum := rounds * xxteaDelta
+	y := v[0]
+	for sum != 0 {
+		e := (sum >> 2) & 3
+		for p := n - 1; p > 0; p-- {
+			z := v[p-1]
+			v[p] -= xxteaMX(sum, y, z, p, e, k)
+			y = v[p]
+		}
+		z := v[n-1]
+		v[0] -= xxteaMX(sum, y, z, 0, e, k)
+		y = v[0]
+		sum -= xxteaDelta
+	}
+	return xxteaUint32sToBytes(v, includeLength)
+}
+
+// ─── ChaCha20-Poly1305 AEAD (Pure-Go RFC 8439) ───────────────────────────────
+
+var poly1305Prime = func() *big.Int {
+	p := new(big.Int).Lsh(big.NewInt(1), 130)
+	return p.Sub(p, big.NewInt(5))
+}()
+
+func poly1305LEBytesToBig(b []byte) *big.Int {
+	rev := make([]byte, len(b))
+	for i := range b {
+		rev[len(b)-1-i] = b[i]
+	}
+	return new(big.Int).SetBytes(rev)
+}
+
+func poly1305MAC(otk [32]byte, msg []byte) [16]byte {
+	var rBytes [16]byte
+	copy(rBytes[:], otk[0:16])
+	// Clamp r per RFC 8439 Section 2.5
+	rBytes[3] &= 15
+	rBytes[7] &= 15
+	rBytes[11] &= 15
+	rBytes[15] &= 15
+	rBytes[4] &= 252
+	rBytes[8] &= 252
+	rBytes[12] &= 252
+
+	r := poly1305LEBytesToBig(rBytes[:])
+	s := poly1305LEBytesToBig(otk[16:32])
+	acc := new(big.Int)
+
+	var blockBuf [17]byte
+	for off := 0; off < len(msg); off += 16 {
+		end := off + 16
+		if end > len(msg) {
+			end = len(msg)
+		}
+		nLen := end - off
+		copy(blockBuf[:nLen], msg[off:end])
+		blockBuf[nLen] = 0x01
+		n := poly1305LEBytesToBig(blockBuf[:nLen+1])
+		acc.Add(acc, n)
+		acc.Mul(acc, r)
+		acc.Mod(acc, poly1305Prime)
+	}
+
+	acc.Add(acc, s)
+	var tag [16]byte
+	beBytes := acc.Bytes()
+	for i := 0; i < 16 && i < len(beBytes); i++ {
+		tag[i] = beBytes[len(beBytes)-1-i]
+	}
+	return tag
+}
+
+func chacha20Poly1305Tag(key, nonce, aad, ciphertext []byte) [16]byte {
+	var block0 [64]byte
+	chacha20Block(key, 0, nonce, &block0)
+	var otk [32]byte
+	copy(otk[:], block0[:32])
+
+	pad16 := func(n int) int {
+		rem := n % 16
+		if rem == 0 {
+			return 0
+		}
+		return 16 - rem
+	}
+	macLen := len(aad) + pad16(len(aad)) + len(ciphertext) + pad16(len(ciphertext)) + 16
+	macData := make([]byte, 0, macLen)
+	macData = append(macData, aad...)
+	macData = append(macData, make([]byte, pad16(len(aad)))...)
+	macData = append(macData, ciphertext...)
+	macData = append(macData, make([]byte, pad16(len(ciphertext)))...)
+	var lens [16]byte
+	binary.LittleEndian.PutUint64(lens[0:8], uint64(len(aad)))
+	binary.LittleEndian.PutUint64(lens[8:16], uint64(len(ciphertext)))
+	macData = append(macData, lens[:]...)
+
+	return poly1305MAC(otk, macData)
+}
+
+// ChaCha20Poly1305Encrypt seals plaintext with RFC 8439 ChaCha20-Poly1305 AEAD
+// (32-byte key, 12-byte nonce), returning ciphertext || 16-byte tag.
+func ChaCha20Poly1305Encrypt(plaintext, key, nonce, aad []byte) ([]byte, error) {
+	if len(key) != 32 {
+		return nil, fmt.Errorf("chacha20_poly1305: key must be 32 bytes, got %d", len(key))
+	}
+	if len(nonce) != 12 {
+		return nil, fmt.Errorf("chacha20_poly1305: nonce must be 12 bytes, got %d", len(nonce))
+	}
+	ct, err := ChaCha20XOR(plaintext, key, nonce, 1)
+	if err != nil {
+		return nil, err
+	}
+	tag := chacha20Poly1305Tag(key, nonce, aad, ct)
+	out := make([]byte, len(ct)+16)
+	copy(out, ct)
+	copy(out[len(ct):], tag[:])
+	return out, nil
+}
+
+// ChaCha20Poly1305Decrypt authenticates and decrypts ciphertext || 16-byte tag
+// with RFC 8439 ChaCha20-Poly1305 AEAD.
+func ChaCha20Poly1305Decrypt(ciphertextWithTag, key, nonce, aad []byte) ([]byte, error) {
+	if len(key) != 32 {
+		return nil, fmt.Errorf("chacha20_poly1305: key must be 32 bytes, got %d", len(key))
+	}
+	if len(nonce) != 12 {
+		return nil, fmt.Errorf("chacha20_poly1305: nonce must be 12 bytes, got %d", len(nonce))
+	}
+	if len(ciphertextWithTag) < 16 {
+		return nil, fmt.Errorf("chacha20_poly1305: ciphertext too short (%d bytes, need at least 16-byte tag)", len(ciphertextWithTag))
+	}
+	ct := ciphertextWithTag[:len(ciphertextWithTag)-16]
+	gotTag := ciphertextWithTag[len(ciphertextWithTag)-16:]
+	wantTag := chacha20Poly1305Tag(key, nonce, aad, ct)
+	if subtle.ConstantTimeCompare(gotTag, wantTag[:]) != 1 {
+		return nil, fmt.Errorf("chacha20_poly1305: authentication tag verification failed")
+	}
+	return ChaCha20XOR(ct, key, nonce, 1)
 }

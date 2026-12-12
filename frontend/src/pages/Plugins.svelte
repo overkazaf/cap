@@ -10,7 +10,6 @@
   import EmptyState from '../components/EmptyState.svelte'
   import FlowSearchPicker from '../components/FlowSearchPicker.svelte'
   import SplitPane from '../components/SplitPane.svelte'
-  import PathPickerInput from '../components/ui/PathPickerInput.svelte'
   import SearchInput from '../components/ui/SearchInput.svelte'
   import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
   import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
@@ -18,6 +17,7 @@
   import { toast } from '../lib/toast.js'
   import { formatDuration, formatTime } from '../lib/format.js'
   import { copyTextWithFeedback, revealPathInSystem } from '../lib/exportUtils.js'
+  import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
   import { openAIHealModal } from '../lib/aiState.js'
 
   const api = () => window?.go?.wailsgui?.App
@@ -58,6 +58,7 @@
   let saving = false
   let running = false
   let triggerConfigOpen = false
+  let toggleRevision = 0
 
   // Bottom drawer state: Test Runner + Live Execution Log
   let drawerTab = 'runner' // 'runner' | 'logs'
@@ -591,7 +592,10 @@
 
   async function togglePlugin(p) {
     const app = api()
-    if (!app?.TogglePlugin) return
+    if (!app?.TogglePlugin) {
+      toggleRevision += 1
+      return
+    }
     try {
       await app.TogglePlugin(p.name)
       await loadPlugins()
@@ -599,6 +603,7 @@
       const key = updated?.enabled ? 'tools.plugins.toast.enabled' : 'tools.plugins.toast.disabled'
       toast.info(translate(key, { name: p.name }))
     } catch (e) {
+      toggleRevision += 1
       toast.error(translate('tools.plugins.toast.toggleFailed', { error: e?.message || e }))
     }
   }
@@ -977,21 +982,41 @@
         </div>
       </div>
 
-      <!-- Local Plugins Folder Header -->
+      <!-- Local Plugins Folder Header (read-only) -->
       <div class="local-dir-bar">
-        <PathPickerInput
-          value={pluginDir}
-          mode="dir"
-          size="xs"
-          readonly={true}
-          showCopy={true}
-          showReveal={true}
-          showClear={false}
-          title={$t('tools.plugins.revealFolderTitle')}
-          ariaLabel={$t('tools.plugins.revealFolderTitle')}
-          on:pick={() => reloadPluginsFromDisk(true)}
-          on:change={() => loadPluginDir()}
-        />
+        <span class="dir-icon"><Icon name="folder" size={12} /></span>
+        <span
+          class="dir-path mono truncate"
+          class:privacy-blur-target={$privacyConfig.enabled}
+          title={maskTooltipPath(pluginDir, $privacyConfig, { isDir: true })}
+        >{maskLocalPath(pluginDir, $privacyConfig, { isDir: true })}</span>
+        <div class="dir-actions">
+          <button
+            type="button"
+            class="dir-btn"
+            title={$t('tools.plugins.revealFolderTitle')}
+            on:click={() => revealInSystem(pluginDir)}
+          >
+            <Icon name="external-link" size={11} />
+          </button>
+          <button
+            type="button"
+            class="dir-btn"
+            title={$t('tools.plugins.copyPathTitle')}
+            on:click={() => copyTextWithFeedback(pluginDir, { maskPrivacy: true, label: translate('tools.plugins.toast.dirCopied') })}
+          >
+            <Icon name="copy" size={11} />
+          </button>
+          <button
+            type="button"
+            class="dir-btn"
+            disabled={reloading}
+            title={$t('tools.plugins.reloadDiskTitle')}
+            on:click={() => reloadPluginsFromDisk(true)}
+          >
+            <Icon name="refresh" size={11} />
+          </button>
+        </div>
       </div>
 
       <!-- Search & Filter -->
@@ -1046,12 +1071,14 @@
               </div>
             </button>
 
-            <ToggleSwitch
-              size="xs"
-              checked={Boolean(p.enabled)}
-              ariaLabel={p.enabled ? $t('tools.plugins.disableTitle') : $t('tools.plugins.enableTitle')}
-              on:change={() => togglePlugin(p)}
-            />
+            {#key toggleRevision}
+              <ToggleSwitch
+                size="xs"
+                checked={Boolean(p.enabled)}
+                ariaLabel={p.enabled ? $t('tools.plugins.disableTitle') : $t('tools.plugins.enableTitle')}
+                on:change={() => togglePlugin(p)}
+              />
+            {/key}
           </div>
         {/each}
 
@@ -1644,11 +1671,58 @@
 
   /* Local Plugins Directory Bar */
   .local-dir-bar {
-    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px 6px 12px;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
     min-width: 0;
+  }
+
+  .dir-icon {
+    color: var(--text-faint);
+    display: flex;
+    flex-shrink: 0;
+  }
+
+  .dir-path {
+    flex: 1;
+    min-width: 0;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .dir-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .dir-btn {
+    width: 20px;
+    height: 20px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: all var(--transition-fast);
+  }
+
+  .dir-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .dir-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .list-filters {

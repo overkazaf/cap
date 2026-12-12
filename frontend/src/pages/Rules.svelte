@@ -27,6 +27,7 @@
   let typeFilter = 'all'
   let confirmDeleteId = null
   let saving = false
+  let toggleRevision = 0
 
   // Rule Editor form fields
   let eName = ''
@@ -290,7 +291,10 @@
 
   async function toggleRuleEnabled(rule) {
     const app = api()
-    if (!app) return
+    if (!app) {
+      toggleRevision += 1
+      return
+    }
     const updated = { ...rule, enabled: !rule.enabled }
     try {
       if (app.SetRules) {
@@ -308,6 +312,7 @@
       const key = updated.enabled ? 'tools.rules.toast.enabled' : 'tools.rules.toast.disabled'
       toast.info(translate(key, { name: updated.name || updated.id }))
     } catch (e) {
+      toggleRevision += 1
       toast.error(translate('tools.rules.toast.toggleFailed', { error: e?.message || e }))
     }
   }
@@ -594,12 +599,14 @@
         {#each filteredRules as r (r.id)}
           {@const meta = getActionMeta(r.action?.type, $t)}
           <div class="rule-row" class:selected={editRule?.id === r.id} class:disabled={!r.enabled}>
-            <ToggleSwitch
-              size="xs"
-              checked={Boolean(r.enabled)}
-              ariaLabel={r.enabled ? $t('tools.rules.disableRuleTitle') : $t('tools.rules.enableRuleTitle')}
-              on:change={() => toggleRuleEnabled(r)}
-            />
+            {#key toggleRevision}
+              <ToggleSwitch
+                size="xs"
+                checked={Boolean(r.enabled)}
+                ariaLabel={r.enabled ? $t('tools.rules.disableRuleTitle') : $t('tools.rules.enableRuleTitle')}
+                on:change={() => toggleRuleEnabled(r)}
+              />
+            {/key}
 
             <button type="button" class="rule-select" on:click={() => selectRule(r)}>
               <div class="rule-top">

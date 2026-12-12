@@ -10,6 +10,7 @@
     ARTIFACT_KINDS,
     NOTE_CATEGORIES,
     RE_MODULES,
+    getREModuleMeta,
     activeRECase,
     refreshRECases,
   } from '../lib/notebookState.js'
@@ -501,6 +502,19 @@
     const norm = normalizeSwarmRoleId(roleId)
     const found = CANONICAL_SWARM_ROLES.find((r) => r.id === norm)
     return found ? tr(found.labelKey) : roleId
+  }
+
+  function normalizeModuleId(moduleId, fallback = 'general') {
+    const clean = String(moduleId || '').trim().toLowerCase()
+    if (RE_MODULES.includes(clean)) return clean
+    return fallback
+  }
+
+  function moduleDisplayLabel(moduleId, tr) {
+    const clean = String(moduleId || '').trim().toLowerCase() || 'general'
+    const key = `blackboard3d.modules.${clean}`
+    const val = tr(key)
+    return val === key ? clean : val
   }
 
   function readCssVar(cs, name, fallback) {
@@ -1750,14 +1764,14 @@
       editTitle = card.title || ''
       editValue = card.value || ''
       editCategory = NOTE_CATEGORIES.includes(card.kind) ? card.kind : 'finding'
-      editModule = RE_MODULES.includes(card.module) ? card.module : 'general'
+      editModule = normalizeModuleId(card.module, 'general')
       editTags = Array.isArray(card.tags) ? card.tags.join(', ') : ''
       editPinned = Boolean(card.raw?.pinned)
     } else {
       editKind = ARTIFACT_KINDS.includes(card.kind) ? card.kind : 'ioc'
       editTitle = card.title || ''
       editValue = card.value || ''
-      editModule = RE_MODULES.includes(card.module) ? card.module : 're-static'
+      editModule = normalizeModuleId(card.module, 're-static')
       editEvidence = card.evidence || ''
       editPinned = Boolean(card.raw?.pinned)
     }
@@ -1915,7 +1929,7 @@
         id: card.rawId,
         title: cleanTitle,
         category: NOTE_CATEGORIES.includes(editCategory) ? editCategory : 'finding',
-        module: RE_MODULES.includes(editModule) ? editModule : 'general',
+        module: normalizeModuleId(editModule, 'general'),
         tags,
         content: cleanValue,
         pinned: Boolean(editPinned),
@@ -1955,7 +1969,7 @@
         kind: ARTIFACT_KINDS.includes(editKind) ? editKind : 'ioc',
         label: cleanTitle,
         value: cleanValue,
-        module: RE_MODULES.includes(editModule) ? editModule : 're-static',
+        module: normalizeModuleId(editModule, 're-static'),
         note: editEvidence.trim(),
         pinned: Boolean(editPinned),
       }
@@ -2261,7 +2275,9 @@
 
   function handleNavigateModule(card) {
     if (!card) return
-    const targetMod = card.module || getStageMeta(card.stageId).module
+    const targetMod = String(card.module || getStageMeta(card.stageId).module || 'general')
+      .trim()
+      .toLowerCase()
     if (typeof onNavigateModule === 'function') {
       onNavigateModule(targetMod)
       return
@@ -2782,6 +2798,13 @@
                   {$t('blackboard3d.badges.revised', { rev: selectedCard.revision })}
                 </Badge>
               {/if}
+              {#if selectedCard.module}
+                {@const modMeta = getREModuleMeta(selectedCard.module)}
+                <Badge variant="neutral" size="xs">
+                  <Icon name={modMeta.icon} size={10} />
+                  <span>{moduleDisplayLabel(selectedCard.module, $t)}</span>
+                </Badge>
+              {/if}
             </div>
             <button
               type="button"
@@ -2845,7 +2868,9 @@
                 icon="external-link"
                 on:click={() => handleNavigateModule(selectedCard)}
               >
-                {$t('blackboard3d.inspector.openModule', { module: selectedCard.module || selStage.module })}
+                {$t('blackboard3d.inspector.openModule', {
+                  module: moduleDisplayLabel(selectedCard.module || selStage.module, $t),
+                })}
               </Button>
             </div>
 
@@ -2854,6 +2879,12 @@
               <div class="bb3d-meta-cell">
                 <span class="bb3d-meta-k">{$t('blackboard3d.inspector.stageLabel')}</span>
                 <span class="bb3d-meta-v">{$t(selStage.labelKey)}</span>
+              </div>
+              <div class="bb3d-meta-cell">
+                <span class="bb3d-meta-k">{$t('blackboard3d.inspector.moduleLabel')}</span>
+                <span class="bb3d-meta-v">
+                  {moduleDisplayLabel(selectedCard.module || selStage.module, $t)}
+                </span>
               </div>
               <div class="bb3d-meta-cell">
                 <span class="bb3d-meta-k">{$t('blackboard3d.inspector.kindLabel')}</span>
@@ -3052,7 +3083,7 @@
                     <span class="bb3d-label">{$t('blackboard3d.edit.moduleLabel')}</span>
                     <select class="cap-input bb3d-select" bind:value={editModule}>
                       {#each RE_MODULES as mod (mod)}
-                        <option value={mod}>{mod}</option>
+                        <option value={mod}>{moduleDisplayLabel(mod, $t)}</option>
                       {/each}
                     </select>
                   </label>
@@ -3096,7 +3127,7 @@
                     <span class="bb3d-label">{$t('blackboard3d.edit.moduleLabel')}</span>
                     <select class="cap-input bb3d-select" bind:value={editModule}>
                       {#each RE_MODULES as mod (mod)}
-                        <option value={mod}>{mod}</option>
+                        <option value={mod}>{moduleDisplayLabel(mod, $t)}</option>
                       {/each}
                     </select>
                   </label>

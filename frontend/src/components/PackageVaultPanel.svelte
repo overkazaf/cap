@@ -6,6 +6,9 @@
   import { copyToClipboard, formatDuration } from '../lib/format.js'
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
   import { refreshPipelineSnapshot, jumpToPipelineStage } from '../lib/pipelineState.js'
+  import { openRELab } from '../lib/reLabState.js'
+  import { navigate } from '../lib/navigation.js'
+  import { setActiveTargetPlatform } from '../lib/platformWorkflow.js'
   import {
     privacyConfig,
     maskLocalPath,
@@ -42,6 +45,11 @@
     bindPkgToCase,
     listConnectedAndroidDevices,
     subscribePkgDownloadProgress,
+    hasWxapkgRpc,
+    listWxapkgFiles,
+    readWxapkgEntry,
+    unpackWxapkg,
+    importHarToFlows,
   } from '../lib/pkgVaultState.js'
 
   import Icon from './Icon.svelte'
@@ -102,6 +110,21 @@
   let installSerial = ''
   let installing = false
   let lastInstallResult = null
+  let importingHar = false
+
+  // MiniApp (.wxapkg) Unpack & JS Browser state
+  let wxBrowserOpen = false
+  let wxidInput = ''
+  let wxUnpacking = false
+  let wxListing = false
+  let wxReadingEntry = false
+  let wxUnpackResult = null
+  let wxFiles = []
+  let wxSearch = ''
+  let wxSelectedPath = ''
+  let wxEntryContent = ''
+  let wxError = ''
+  let wxReadSeq = 0
 
   // Inline metadata editor state
   let lastEditedId = ''
@@ -158,9 +181,33 @@
 
   $: filteredPullApps = filterPullApps(pullApps, pullSearch)
 
+  const IOS_DEDICATED_META_KEYS = new Set([
+    'url_schemes',
+    'entitlements',
+    'entitlements_summary',
+    'entitlement_keys',
+    'ats',
+    'ats_policy',
+    'ats_allows_arbitrary_loads',
+    'ns_app_transport_security',
+    'ats_exceptions',
+    'pie',
+    'nx',
+    'arc',
+    'stack_canary',
+  ])
+
+  $: selectedIosMeta = buildIosInspectorMeta(selectedPkg)
+
   $: selectedExtraEntries = selectedPkg?.extra_meta
-    ? Object.entries(selectedPkg.extra_meta).filter(([, v]) => String(v || '').trim() !== '')
+    ? Object.entries(selectedPkg.extra_meta).filter(([k, v]) => {
+        if (String(v || '').trim() === '') return false
+        if (selectedPkg.platform === 'ios' && IOS_DEDICATED_META_KEYS.has(k)) return false
+        return true
+      })
     : []
+
+  $: filteredWxFiles = filterWxFiles(wxFiles, wxSearch)
 
   $: selectedLibsToRender = selectedPkg
     ? showAllNativeLibs
@@ -188,6 +235,65 @@
     deleteManagedCopy = false
     showAllNativeLibs = false
     lastInstallResult = null
+    // Reset MiniApp wxapkg browser state when switching packages
+    wxBrowserOpen = item?.platform === 'miniapp'
+    wxidInput = ''
+    wxUnpacking = false
+    wxListing = false
+    wxReadingEntry = false
+    wxUnpackResult = null
+    wxFiles = []
+    wxSearch = ''
+    wxSelectedPath = ''
+    wxEntryContent = ''
+    wxError = ''
+    wxReadSeq += 1
+  }
+
+  function isHarPackage(pkg) {
+    if (!pkg) return false
+    const fmt = String(pkg.format || '').trim().toLowerCase()
+    const fp = String(pkg.file_path || pkg.file_name || '').trim().toLowerCase()
+    return fmt === 'har' || fp.endsWith('.har')
+  }
+
+  function buildIosInspectorMeta(pkg) {
+    if (!pkg || pkg.platform !== 'ios') return null
+    const extra = pkg.extra_meta && typeof pkg.extra_meta === 'object' ? pkg.extra_meta : {}
+    const schemesRaw = String(extra.url_schemes || '').trim()
+    const urlSchemes = schemesRaw
+      ? schemesRaw
+          .split(/[,;\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : []
+    const entitlements = String(
+      extra.entitlements || extra.entitlements_summary || extra.entitlement_keys || '',
+    ).trim()
+    const atsParts = []
+    if (extra.ats) atsParts.push(String(extra.ats).trim())
+    if (extra.ats_policy) atsParts.push(String(extra.ats_policy).trim())
+    if (extra.ats_allows_arbitrary_loads) {
+      atsParts.push(`NSAllowsArbitraryLoads=${extra.ats_allows_arbitrary_loads}`)
+    }
+    if (extra.ns_app_transport_security) atsParts.push(String(extra.ns_app_transport_security).trim())
+    if (extra.ats_exceptions) atsParts.push(String(extra.ats_exceptions).trim())
+    const ats = atsParts.filter(Boolean).join(' · ')
+    const mitigations = []
+    if (extra.pie !== undefined) mitigations.push({ label: 'PIE', enabled: extra.pie === 'true' })
+    if (extra.nx !== undefined) mitigations.push({ label: 'NX', enabled: extra.nx === 'true' })
+    if (extra.arc !== undefined) mitigations.push({ label: 'ARC', enabled: extra.arc === 'true' })
+    if (extra.stack_canary !== undefined) {
+      mitigations.push({ label: 'Canary', enabled: extra.stack_canary === 'true' })
+    }
+    return { urlSchemes, entitlements, ats, mitigations }
+  }
+
+  function filterWxFiles(list, query) {
+    if (!Array.isArray(list)) return []
+    const q = String(query || '').trim().toLowerCase()
+    if (!q) return list
+    return list.filter((entry) => String(entry?.path || '').toLowerCase().includes(q))
   }
 
   function filterPullApps(list, query) {
@@ -578,13 +684,18 @@
     const bound = await bindPkgToCase(item.id, activeId)
     const { activeCase } = await refreshRECases()
     const targetCaseId = bound?.case_id || activeCase?.id || activeId
+    const itemPlatform = String(bound?.platform || item?.platform || 'android').trim().toLowerCase()
+    setActiveTargetPlatform(itemPlatform, targetCaseId)
     if (targetCaseId) {
       await refreshPipelineSnapshot(targetCaseId).catch(() => {})
     }
+    const isAndroid = itemPlatform === 'android'
     const mergedCase = {
       ...(activeCase || $activeRECase || {}),
       id: targetCaseId,
-      target_apk: bound?.file_path || item.file_path || activeCase?.target_apk || '',
+      target_apk: isAndroid
+        ? bound?.file_path || item.file_path || activeCase?.target_apk || ''
+        : activeCase?.target_apk || '',
       package_name: bound?.package_name || item.package_name || activeCase?.package_name || '',
       target_so: bound?.primary_so || item.primary_so || activeCase?.target_so || '',
     }
@@ -610,6 +721,22 @@
         jumpToPipelineStage('reverse-hub', 're-static', mergedCase)
       } else if (action === 'defense') {
         jumpToPipelineStage('reverse-hub', 're-defense', mergedCase)
+      } else if (action === 'ios_analyze') {
+        openRELab({
+          subTab: 'native',
+          nativeMode: 'ios',
+          binaryPath: bound.file_path || selectedPkg.file_path,
+          packageName: bound.package_name || selectedPkg.package_name || '',
+        })
+      } else if (action === 'desktop_r2') {
+        openRELab({
+          subTab: 'native',
+          nativeMode: 'r2',
+          binaryPath: bound.file_path || selectedPkg.file_path,
+          packageName: bound.package_name || selectedPkg.package_name || '',
+        })
+      } else if (action === 'web_recon') {
+        jumpToPipelineStage('capture-hub', 'recon', mergedCase)
       }
     } catch (err) {
       if (!destroyed) {
@@ -618,6 +745,126 @@
     } finally {
       if (!destroyed) bindingAction = ''
     }
+  }
+
+  async function handleImportHarToFlows() {
+    if (!selectedPkg?.file_path || importingHar) return
+    const app = window?.go?.wailsgui?.App
+    if (typeof app?.ImportHARFile !== 'function') {
+      toast.error(translate('pkgVault.errors.harRpcUnavailable'))
+      return
+    }
+    importingHar = true
+    try {
+      setActiveTargetPlatform('web', String(selectedPkg.case_id || $activeRECase?.id || '').trim())
+      const count = await importHarToFlows(selectedPkg.file_path)
+      if (destroyed) return
+      toast.success(translate('pkgVault.toast.harImported', { count }))
+      navigate('flows')
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.harImportFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) importingHar = false
+    }
+  }
+
+  async function handleListWxFiles() {
+    if (!selectedPkg || wxListing) return
+    const targetRef = selectedPkg.id || selectedPkg.file_path
+    if (!targetRef) return
+    if (!hasWxapkgRpc()) {
+      wxError = translate('pkgVault.inspector.wxRpcUnavailable')
+      return
+    }
+    wxBrowserOpen = true
+    wxListing = true
+    wxError = ''
+    try {
+      const files = await listWxapkgFiles(targetRef)
+      if (destroyed) return
+      wxFiles = files
+    } catch (err) {
+      if (!destroyed) {
+        wxError = safeErrorMessage(err)
+        toast.error(translate('pkgVault.errors.wxListFailed', { error: wxError }))
+      }
+    } finally {
+      if (!destroyed) wxListing = false
+    }
+  }
+
+  async function handleUnpackWxapkg() {
+    if (!selectedPkg || wxUnpacking) return
+    const targetRef = selectedPkg.id || selectedPkg.file_path
+    if (!targetRef) return
+    if (!hasWxapkgRpc()) {
+      wxError = translate('pkgVault.inspector.wxRpcUnavailable')
+      return
+    }
+    wxBrowserOpen = true
+    wxUnpacking = true
+    wxError = ''
+    try {
+      const res = await unpackWxapkg(targetRef, wxidInput.trim())
+      if (destroyed) return
+      wxUnpackResult = res
+      toast.success(
+        translate('pkgVault.toast.wxUnpacked', {
+          count: res.file_count,
+          name: selectedPkg.name || selectedPkg.file_name,
+        }),
+      )
+      await handleListWxFiles()
+    } catch (err) {
+      if (!destroyed) {
+        wxError = safeErrorMessage(err)
+        toast.error(translate('pkgVault.errors.wxUnpackFailed', { error: wxError }))
+      }
+    } finally {
+      if (!destroyed) wxUnpacking = false
+    }
+  }
+
+  async function handleSelectWxEntry(entryPath) {
+    if (!selectedPkg || !entryPath) return
+    const targetRef = selectedPkg.id || selectedPkg.file_path
+    const seq = ++wxReadSeq
+    wxSelectedPath = entryPath
+    wxReadingEntry = true
+    wxEntryContent = ''
+    wxError = ''
+    try {
+      const text = await readWxapkgEntry(targetRef, entryPath)
+      if (destroyed || seq !== wxReadSeq) return
+      wxEntryContent = text
+    } catch (err) {
+      if (!destroyed && seq === wxReadSeq) {
+        wxError = safeErrorMessage(err)
+        toast.error(translate('pkgVault.errors.wxReadFailed', { error: wxError }))
+      }
+    } finally {
+      if (!destroyed && seq === wxReadSeq) wxReadingEntry = false
+    }
+  }
+
+  async function handleOpenWxOutDir(outDir) {
+    const clean = String(outDir || '').trim()
+    if (!clean) return
+    const app = window?.go?.wailsgui?.App
+    if (typeof app?.OpenFileInSystem === 'function') {
+      try {
+        await app.OpenFileInSystem(clean)
+        return
+      } catch (err) {
+        if (!destroyed) {
+          toast.error(translate('pkgVault.errors.openFolderFailed', { error: safeErrorMessage(err) }))
+        }
+        return
+      }
+    }
+    await copyToClipboard(clean, translate('pkgVault.toast.copiedPath'))
   }
 
   async function handleInstallToAndroid() {
@@ -1456,7 +1703,11 @@
 
             <div class="kv-list">
               <div class="kv-item">
-                <span class="kv-key">{$t('pkgVault.inspector.packageName')}</span>
+                <span class="kv-key">
+                  {selectedPkg.platform === 'ios'
+                    ? $t('pkgVault.inspector.bundleId')
+                    : $t('pkgVault.inspector.packageName')}
+                </span>
                 <div class="kv-val-wrap">
                   <code class="kv-val truncate" title={selectedPkg.package_name || ''}>
                     {selectedPkg.package_name || $t('pkgVault.inspector.noneValue')}
@@ -1500,9 +1751,21 @@
               {/if}
 
               <div class="kv-item">
-                <span class="kv-key">{$t('pkgVault.inspector.dexCount')} / {$t('pkgVault.inspector.entryCount')}</span>
+                <span class="kv-key">
+                  {#if selectedPkg.platform === 'android'}
+                    {$t('pkgVault.inspector.dexCount')} / {$t('pkgVault.inspector.entryCount')}
+                  {:else if selectedPkg.platform === 'ios'}
+                    {$t('pkgVault.inspector.machoEntries')}
+                  {:else if isHarPackage(selectedPkg)}
+                    {$t('pkgVault.inspector.harEntries')}
+                  {:else}
+                    {$t('pkgVault.inspector.entriesFiles')}
+                  {/if}
+                </span>
                 <span class="kv-val mono tabular-nums">
-                  {selectedPkg.dex_count > 0 ? `${selectedPkg.dex_count} DEX · ` : ''}{selectedPkg.entry_count} · {formatBytesCompact(selectedPkg.size_bytes)}
+                  {selectedPkg.platform === 'android' && selectedPkg.dex_count > 0
+                    ? `${selectedPkg.dex_count} DEX · `
+                    : ''}{selectedPkg.entry_count} · {formatBytesCompact(selectedPkg.size_bytes)}
                 </span>
               </div>
 
@@ -1518,6 +1781,24 @@
                     </span>
                   </Badge>
                 </div>
+
+                {#if selectedIosMeta?.ats}
+                  <div class="kv-item">
+                    <span class="kv-key">{$t('pkgVault.inspector.iosAts')}</span>
+                    <span class="kv-val mono truncate" title={selectedIosMeta.ats}>
+                      {selectedIosMeta.ats}
+                    </span>
+                  </div>
+                {/if}
+
+                {#if selectedIosMeta?.entitlements}
+                  <div class="kv-item">
+                    <span class="kv-key">{$t('pkgVault.inspector.iosEntitlements')}</span>
+                    <span class="kv-val mono truncate" title={selectedIosMeta.entitlements}>
+                      {selectedIosMeta.entitlements}
+                    </span>
+                  </div>
+                {/if}
               {/if}
 
               {#if selectedPkg.platform === 'android' || selectedPkg.tls_pin_count > 0}
@@ -1533,7 +1814,11 @@
 
               {#if selectedPkg.primary_so}
                 <div class="kv-item">
-                  <span class="kv-key">{$t('pkgVault.inspector.primarySo')}</span>
+                  <span class="kv-key">
+                    {selectedPkg.platform === 'ios'
+                      ? $t('pkgVault.inspector.iosPrimaryBinary')
+                      : $t('pkgVault.inspector.primarySo')}
+                  </span>
                   <div class="kv-val-wrap">
                     <code class="kv-val accent truncate" title={selectedPkg.primary_so}>
                       {selectedPkg.primary_so}
@@ -1617,6 +1902,31 @@
               >{selPathDisplay || $t('pkgVault.inspector.noneValue')}</code>
             </div>
 
+            <!-- iOS URL Schemes & Binary Mitigations -->
+            {#if selectedPkg.platform === 'ios' && selectedIosMeta?.urlSchemes?.length > 0}
+              <div class="chip-group">
+                <div class="chip-group-label">{$t('pkgVault.inspector.iosUrlSchemes')}</div>
+                <div class="chip-wrap">
+                  {#each selectedIosMeta.urlSchemes as scheme (scheme)}
+                    <Badge variant="purple" size="xs" mono={true}>{scheme}://</Badge>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            {#if selectedPkg.platform === 'ios' && selectedIosMeta?.mitigations?.length > 0}
+              <div class="chip-group">
+                <div class="chip-group-label">{$t('pkgVault.inspector.iosMitigations')}</div>
+                <div class="chip-wrap">
+                  {#each selectedIosMeta.mitigations as mit (mit.label)}
+                    <Badge variant={mit.enabled ? 'success' : 'neutral'} size="xs" mono={true}>
+                      {mit.label}: {mit.enabled ? 'ON' : 'OFF'}
+                    </Badge>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
             <!-- ABIs -->
             {#if selectedPkg.abis.length > 0}
               <div class="chip-group">
@@ -1687,7 +1997,7 @@
             {/if}
           </section>
 
-          <!-- 2. 1-Click Reverse Pipeline Actions -->
+          <!-- 2. 1-Click Reverse Pipeline Actions (Platform-Branched) -->
           <section class="insp-section">
             <div class="insp-section-head">
               <Icon name="zap" size={13} />
@@ -1695,56 +2005,313 @@
             </div>
 
             <div class="pipeline-action-grid">
-              <Button
-                variant="primary"
-                size="sm"
-                icon="play"
-                fullWidth={true}
-                loading={bindingAction === 'intake'}
-                disabled={Boolean(bindingAction) && bindingAction !== 'intake'}
-                on:click={() => handlePipelineAction('intake')}
-              >
-                {$t('pkgVault.pipelineActions.bindAndIntakeBtn')}
-              </Button>
+              {#if selectedPkg.platform === 'android'}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="play"
+                  fullWidth={true}
+                  loading={bindingAction === 'intake'}
+                  disabled={Boolean(bindingAction) && bindingAction !== 'intake'}
+                  on:click={() => handlePipelineAction('intake')}
+                >
+                  {$t('pkgVault.pipelineActions.bindAndIntakeBtn')}
+                </Button>
 
-              <Button
-                variant="secondary"
-                size="sm"
-                icon="sparkles"
-                fullWidth={true}
-                loading={bindingAction === 'swarm'}
-                disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
-                on:click={() => handlePipelineAction('swarm')}
-              >
-                {$t('pkgVault.pipelineActions.launchSwarmBtn')}
-              </Button>
-
-              <div class="two-btn-row">
                 <Button
                   variant="secondary"
+                  size="sm"
+                  icon="sparkles"
+                  fullWidth={true}
+                  loading={bindingAction === 'swarm'}
+                  disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
+                  on:click={() => handlePipelineAction('swarm')}
+                >
+                  {$t('pkgVault.pipelineActions.launchSwarmBtn')}
+                </Button>
+
+                <div class="two-btn-row">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon="file-code"
+                    fullWidth={true}
+                    loading={bindingAction === 'static'}
+                    disabled={Boolean(bindingAction) && bindingAction !== 'static'}
+                    on:click={() => handlePipelineAction('static')}
+                  >
+                    {$t('pkgVault.pipelineActions.staticReBtn')}
+                  </Button>
+
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon="shield"
+                    fullWidth={true}
+                    loading={bindingAction === 'defense'}
+                    disabled={Boolean(bindingAction) && bindingAction !== 'defense'}
+                    on:click={() => handlePipelineAction('defense')}
+                  >
+                    {$t('pkgVault.pipelineActions.defenseAuditBtn')}
+                  </Button>
+                </div>
+              {:else if selectedPkg.platform === 'ios'}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="cpu"
+                  fullWidth={true}
+                  loading={bindingAction === 'ios_analyze'}
+                  disabled={Boolean(bindingAction) && bindingAction !== 'ios_analyze'}
+                  on:click={() => handlePipelineAction('ios_analyze')}
+                >
+                  {$t('pkgVault.pipelineActions.analyzeIosBtn')}
+                </Button>
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="sparkles"
+                  fullWidth={true}
+                  loading={bindingAction === 'swarm'}
+                  disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
+                  on:click={() => handlePipelineAction('swarm')}
+                >
+                  {$t('pkgVault.pipelineActions.launchSwarmBtn')}
+                </Button>
+              {:else if selectedPkg.platform === 'miniapp'}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="puzzle"
+                  fullWidth={true}
+                  loading={wxListing}
+                  on:click={() => {
+                    wxBrowserOpen = true
+                    if (wxFiles.length === 0) void handleListWxFiles()
+                  }}
+                >
+                  {$t('pkgVault.pipelineActions.wxapkgUnpackActionBtn')}
+                </Button>
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="sparkles"
+                  fullWidth={true}
+                  loading={bindingAction === 'swarm'}
+                  disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
+                  on:click={() => handlePipelineAction('swarm')}
+                >
+                  {$t('pkgVault.pipelineActions.launchSwarmBtn')}
+                </Button>
+              {:else if selectedPkg.platform === 'web'}
+                {#if isHarPackage(selectedPkg)}
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon="activity"
+                    fullWidth={true}
+                    loading={importingHar}
+                    on:click={handleImportHarToFlows}
+                  >
+                    {importingHar
+                      ? $t('pkgVault.pipelineActions.importingHarBtn')
+                      : $t('pkgVault.pipelineActions.importHarBtn')}
+                  </Button>
+                {:else}
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon="globe"
+                    fullWidth={true}
+                    loading={bindingAction === 'web_recon'}
+                    disabled={Boolean(bindingAction) && bindingAction !== 'web_recon'}
+                    on:click={() => handlePipelineAction('web_recon')}
+                  >
+                    {$t('pkgVault.pipelineActions.webReconBtn')}
+                  </Button>
+                {/if}
+
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="sparkles"
+                  fullWidth={true}
+                  loading={bindingAction === 'swarm'}
+                  disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
+                  on:click={() => handlePipelineAction('swarm')}
+                >
+                  {$t('pkgVault.pipelineActions.launchSwarmBtn')}
+                </Button>
+              {:else}
+                <Button
+                  variant="primary"
                   size="sm"
                   icon="file-code"
                   fullWidth={true}
-                  loading={bindingAction === 'static'}
-                  disabled={Boolean(bindingAction) && bindingAction !== 'static'}
-                  on:click={() => handlePipelineAction('static')}
+                  loading={bindingAction === 'desktop_r2'}
+                  disabled={Boolean(bindingAction) && bindingAction !== 'desktop_r2'}
+                  on:click={() => handlePipelineAction('desktop_r2')}
                 >
-                  {$t('pkgVault.pipelineActions.staticReBtn')}
+                  {$t('pkgVault.pipelineActions.nativeStaticReBtn')}
                 </Button>
 
                 <Button
                   variant="secondary"
                   size="sm"
-                  icon="shield"
+                  icon="sparkles"
                   fullWidth={true}
-                  loading={bindingAction === 'defense'}
-                  disabled={Boolean(bindingAction) && bindingAction !== 'defense'}
-                  on:click={() => handlePipelineAction('defense')}
+                  loading={bindingAction === 'swarm'}
+                  disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
+                  on:click={() => handlePipelineAction('swarm')}
                 >
-                  {$t('pkgVault.pipelineActions.defenseAuditBtn')}
+                  {$t('pkgVault.pipelineActions.launchSwarmBtn')}
                 </Button>
-              </div>
+              {/if}
             </div>
+
+            {#if selectedPkg.platform === 'miniapp' && wxBrowserOpen}
+              <div class="wx-browser-box">
+                <div class="wx-browser-head">
+                  <Icon name="puzzle" size={12} />
+                  <span>{$t('pkgVault.inspector.wxapkgTitle')}</span>
+                </div>
+
+                <div class="wx-controls">
+                  <label class="wx-field-label" for="wx-wxid-input">
+                    {$t('pkgVault.inspector.wxidLabel')}
+                  </label>
+                  <div class="wx-action-row">
+                    <input
+                      id="wx-wxid-input"
+                      type="text"
+                      class="cap-input mono flex-grow"
+                      bind:value={wxidInput}
+                      placeholder={$t('pkgVault.inspector.wxidPlaceholder')}
+                    />
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      icon="box"
+                      loading={wxUnpacking}
+                      on:click={handleUnpackWxapkg}
+                    >
+                      {wxUnpacking
+                        ? $t('pkgVault.inspector.wxUnpackingBtn')
+                        : $t('pkgVault.inspector.wxUnpackBtn')}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon="list"
+                      loading={wxListing}
+                      on:click={handleListWxFiles}
+                    >
+                      {wxListing
+                        ? $t('pkgVault.inspector.wxListingBtn')
+                        : $t('pkgVault.inspector.wxBrowseBtn')}
+                    </Button>
+                  </div>
+                </div>
+
+                {#if wxUnpackResult}
+                  <div class="wx-unpack-result">
+                    <div class="wx-unpack-badges">
+                      <Badge variant="success" size="xs" mono={true}>
+                        {$t('pkgVault.inspector.wxUnpackedSummary', { count: wxUnpackResult.file_count })}
+                      </Badge>
+                      {#if wxUnpackResult.decrypted}
+                        <Badge variant="info" size="xs">
+                          {$t('pkgVault.inspector.wxDecryptedBadge')}
+                        </Badge>
+                      {/if}
+                    </div>
+                    {#if wxUnpackResult.out_dir}
+                      <div class="wx-outdir-row">
+                        <code
+                          class="wx-outdir-path truncate"
+                          class:privacy-blur-target={$privacyConfig.enabled}
+                          title={maskTooltipPath(wxUnpackResult.out_dir, $privacyConfig, { isDir: true })}
+                        >
+                          {maskLocalPath(wxUnpackResult.out_dir, $privacyConfig, { isDir: true })}
+                        </code>
+                        <button
+                          type="button"
+                          class="text-action-btn"
+                          on:click={() => handleOpenWxOutDir(wxUnpackResult.out_dir)}
+                        >
+                          <Icon name="folder" size={11} />
+                          <span>{$t('pkgVault.inspector.wxOpenOutDirBtn')}</span>
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if wxError}
+                  <div class="wx-error-box">
+                    <Icon name="alert-circle" size={12} />
+                    <span>{wxError}</span>
+                  </div>
+                {/if}
+
+                {#if wxFiles.length > 0}
+                  <div class="wx-filter-row">
+                    <input
+                      type="text"
+                      class="cap-input mono flex-grow"
+                      bind:value={wxSearch}
+                      placeholder={$t('pkgVault.inspector.wxSearchPlaceholder')}
+                      aria-label={$t('pkgVault.inspector.wxSearchPlaceholder')}
+                    />
+                    <span class="wx-count mono tabular-nums">
+                      {filteredWxFiles.length}/{wxFiles.length}
+                    </span>
+                  </div>
+
+                  <div class="wx-file-list">
+                    {#each filteredWxFiles as entry (entry.path)}
+                      <button
+                        type="button"
+                        class="wx-file-item"
+                        class:active={wxSelectedPath === entry.path}
+                        on:click={() => handleSelectWxEntry(entry.path)}
+                      >
+                        <Icon name="file-code" size={11} />
+                        <span class="wx-file-path mono truncate" title={entry.path}>{entry.path}</span>
+                        <span class="wx-file-size mono tabular-nums">{formatBytesCompact(entry.size)}</span>
+                      </button>
+                    {/each}
+                  </div>
+                {:else if !wxListing && !wxError}
+                  <div class="wx-empty-hint">{$t('pkgVault.inspector.wxEmptyFiles')}</div>
+                {/if}
+
+                {#if wxSelectedPath}
+                  <div class="wx-source-card">
+                    <div class="wx-source-head">
+                      <code class="wx-source-path truncate" title={wxSelectedPath}>{wxSelectedPath}</code>
+                      {#if wxEntryContent}
+                        <button
+                          type="button"
+                          class="text-action-btn"
+                          on:click={() => copyToClipboard(wxEntryContent, $t('pkgVault.toast.wxSourceCopied'))}
+                        >
+                          <Icon name="copy" size={11} />
+                          <span>{$t('pkgVault.inspector.wxCopySourceBtn')}</span>
+                        </button>
+                      {/if}
+                    </div>
+                    {#if wxReadingEntry}
+                      <div class="wx-empty-hint">{$t('pkgVault.inspector.wxLoadingEntry')}</div>
+                    {:else}
+                      <pre class="wx-source-pre mono"><code>{wxEntryContent}</code></pre>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/if}
 
             {#if canInstallOnAndroid(selectedPkg)}
               <div class="android-install-box">
@@ -3176,6 +3743,179 @@
     display: flex;
     align-items: center;
     gap: 6px;
+  }
+
+  /* MiniApp (.wxapkg) Unpack & JS Browser */
+  .wx-browser-box {
+    margin-top: 10px;
+    padding: 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-app);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .wx-browser-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .wx-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .wx-field-label {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .wx-action-row,
+  .wx-filter-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .wx-unpack-result {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .wx-unpack-badges,
+  .wx-outdir-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .wx-outdir-path {
+    font-size: 11px;
+    color: var(--text-secondary);
+    flex: 1 1 120px;
+    min-width: 0;
+  }
+
+  .wx-error-box {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--status-danger-bg);
+    border: 1px solid var(--status-danger-border);
+    color: var(--status-danger);
+    font-size: 11px;
+  }
+
+  .wx-count {
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .wx-file-list {
+    max-height: 180px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-xs);
+    padding: 4px;
+    background: var(--bg-surface);
+  }
+
+  .wx-file-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 4px 6px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .wx-file-item:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .wx-file-item.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .wx-file-path {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .wx-file-size {
+    color: var(--text-muted);
+    font-size: 10px;
+    flex-shrink: 0;
+  }
+
+  .wx-empty-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+    padding: 6px 2px;
+  }
+
+  .wx-source-card {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface);
+    overflow: hidden;
+  }
+
+  .wx-source-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+  }
+
+  .wx-source-path {
+    font-size: 11px;
+    color: var(--text-primary);
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .wx-source-pre {
+    margin: 0;
+    padding: 8px;
+    max-height: 240px;
+    overflow: auto;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    white-space: pre;
   }
 
   /* Shared utility */

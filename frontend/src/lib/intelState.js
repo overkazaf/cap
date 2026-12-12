@@ -371,7 +371,7 @@ function extractSafeBinaryName(rawPath) {
   if (!clean) return ''
   const parts = clean.replace(/\\/g, '/').split('/').filter(Boolean)
   const base = parts[parts.length - 1] || ''
-  if (/^[A-Za-z0-9._-]+\.(?:so|dylib|dll|dex)$/i.test(base)) {
+  if (/^[A-Za-z0-9._-]+\.(?:so|dylib|dll|dex|wasm)$/i.test(base)) {
     return base
   }
   return ''
@@ -497,19 +497,101 @@ function extractGoalKeywords(rawGoal) {
   return tokens
 }
 
-function roleContextHint(role) {
-  switch (String(role || '').trim()) {
-    case 'static-analyst':
-      return 'android reverse'
-    case 'dynamic-debugger':
-      return 'frida hook'
-    case 'algo-restorer':
-      return 'unidbg'
-    case 'service-deployer':
-      return 'signer api'
-    default:
-      return ''
+const INTEL_PLATFORM_ALIASES = {
+  android: 'android',
+  apk: 'android',
+  ios: 'ios',
+  ipa: 'ios',
+  apple: 'ios',
+  web: 'web',
+  h5: 'web',
+  har: 'web',
+  js: 'web',
+  miniapp: 'miniapp',
+  miniprogram: 'miniapp',
+  wxapkg: 'miniapp',
+  wechat: 'miniapp',
+  desktop: 'desktop',
+  protocol: 'desktop',
+  electron: 'desktop',
+  pc: 'desktop',
+}
+
+function resolveIntelPlatform(explicitPlatform = '') {
+  const raw = String(explicitPlatform || '').trim().toLowerCase()
+  if (raw && Object.prototype.hasOwnProperty.call(INTEL_PLATFORM_ALIASES, raw)) {
+    return INTEL_PLATFORM_ALIASES[raw]
   }
+  if (swarmBridge?.getActivePlatform) {
+    try {
+      const fromBridge = String(swarmBridge.getActivePlatform() || '').trim().toLowerCase()
+      if (fromBridge && Object.prototype.hasOwnProperty.call(INTEL_PLATFORM_ALIASES, fromBridge)) {
+        return INTEL_PLATFORM_ALIASES[fromBridge]
+      }
+    } catch (_) {}
+  }
+  try {
+    if (typeof globalThis?.localStorage?.getItem === 'function') {
+      const saved = String(globalThis.localStorage.getItem('cap:platform:default') || '').trim().toLowerCase()
+      if (saved && Object.prototype.hasOwnProperty.call(INTEL_PLATFORM_ALIASES, saved)) {
+        return INTEL_PLATFORM_ALIASES[saved]
+      }
+    }
+  } catch (_) {}
+  return 'android'
+}
+
+function defaultFallbackIntelQuery(platform) {
+  switch (resolveIntelPlatform(platform)) {
+    case 'ios':
+      return 'ios reverse engineering mach-o objc frida'
+    case 'web':
+      return 'web reverse engineering javascript ast wasm'
+    case 'miniapp':
+      return 'miniapp reverse engineering wxapkg wxs js'
+    case 'desktop':
+      return 'desktop reverse engineering elf pe mach-o frida'
+    default:
+      return 'android reverse engineering frida unidbg'
+  }
+}
+
+function roleContextHint(role, platform = '') {
+  const cleanRole = String(role || '').trim()
+  const normPlatform = resolveIntelPlatform(platform)
+  const byPlatform = {
+    android: {
+      'static-analyst': 'android reverse',
+      'dynamic-debugger': 'frida hook',
+      'algo-restorer': 'unidbg',
+      'service-deployer': 'signer api',
+    },
+    ios: {
+      'static-analyst': 'ios mach-o reverse',
+      'dynamic-debugger': 'frida objc hook',
+      'algo-restorer': 'ios crypto reverse',
+      'service-deployer': 'ios signer api',
+    },
+    web: {
+      'static-analyst': 'javascript ast deobfuscation',
+      'dynamic-debugger': 'js hook devtools',
+      'algo-restorer': 'js vmp wasm reverse',
+      'service-deployer': 'node signer api',
+    },
+    miniapp: {
+      'static-analyst': 'wxapkg miniapp unpack',
+      'dynamic-debugger': 'miniapp js hook',
+      'algo-restorer': 'miniapp sign reverse',
+      'service-deployer': 'miniapp signer api',
+    },
+    desktop: {
+      'static-analyst': 'binary reverse radare2',
+      'dynamic-debugger': 'frida native hook',
+      'algo-restorer': 'binary crypto reverse',
+      'service-deployer': 'protocol signer api',
+    },
+  }
+  return byPlatform[normPlatform]?.[cleanRole] || ''
 }
 
 /**
@@ -522,7 +604,9 @@ export function buildSuggestedIntelQuery({
   targetSO = '',
   role = '',
   evidenceItems = [],
+  platform = '',
 } = {}) {
+  const resolvedPlatform = resolveIntelPlatform(platform)
   const parts = []
   const seen = new Set()
 
@@ -553,7 +637,7 @@ export function buildSuggestedIntelQuery({
     pushUnique(tok)
   }
 
-  const hint = roleContextHint(role)
+  const hint = roleContextHint(role, resolvedPlatform)
   if (hint) {
     const joinedLower = parts.join(' ').toLowerCase()
     const hintWord = hint.split(' ')[0]
@@ -562,8 +646,9 @@ export function buildSuggestedIntelQuery({
     }
   }
 
+  const fallbackQuery = defaultFallbackIntelQuery(resolvedPlatform)
   if (parts.length === 0) {
-    return 'android reverse engineering frida unidbg'
+    return fallbackQuery
   }
 
   // Cap query cleanly around ~120 chars for high precision across GitHub/arXiv/CodeShare
@@ -573,7 +658,7 @@ export function buildSuggestedIntelQuery({
     if (candidate.length > 120 && query.length > 0) break
     query = candidate
   }
-  return query || 'android reverse engineering frida unidbg'
+  return query || fallbackQuery
 }
 
 // ==================== Search & Document Result Normalizers ====================
@@ -716,10 +801,15 @@ export async function startOneShotReverse(req = {}, opts = {}) {
     ? req.selected_intel.map((item, idx) => normalizeIntelItem(item, idx)).filter(Boolean)
     : []
 
+  const targetPlatform = resolveIntelPlatform(req.target_platform ?? req.platform ?? '')
+  const packageId = String(req.package_id ?? '').trim()
+  const targetPath = String(req.target_path ?? '').trim()
+
   const payload = {
     case_id: caseId,
     case_name: caseName,
     goal: String(req.goal || '').trim(),
+    target_platform: targetPlatform,
     target_apk: String(req.target_apk ?? '').trim(),
     package_name: String(req.package_name ?? '').trim(),
     target_so: String(req.target_so ?? '').trim(),
@@ -732,6 +822,8 @@ export async function startOneShotReverse(req = {}, opts = {}) {
     skill_ids: dedupeStrings(req.skill_ids, 40),
     locale: String(req.locale || (bridge?.getLocale ? bridge.getLocale() : 'en') || 'en').trim(),
   }
+  if (packageId) payload.package_id = packageId
+  if (targetPath) payload.target_path = targetPath
 
   const gen = bridge?.onStart ? bridge.onStart({ caseId, laneCount }) : 0
 

@@ -167,6 +167,8 @@ export const reLabState = {
     max_aliases_per_store: 32,
   },
   tlsGeneratedScript: null,
+  tlsCertPemInput: '',
+  tlsCertPemResult: null,
 
   // Sub-tab 5: ExecTrace & Taint
   selectedTraceId: '',
@@ -200,9 +202,14 @@ export const reLabState = {
   cryptoOutputTab: 'utf8', // 'utf8' | 'hex' | 'base64'
   cryptoResult: null,
   cryptoIdentify: null,
+  cryptoExportLang: 'python',
+  cryptoExportedCode: '',
   protoInput: '',
   protoTree: null,
   protoEncodedHex: '',
+  protoDiffHexA: '',
+  protoDiffHexB: '',
+  protoDiffResult: null,
   dfaValidHex: '',
   dfaFaultsText: '',
   dfaPlaintextHex: '',
@@ -241,16 +248,26 @@ export function openRELab({
   subTab = '',
   deobfView = '',
   cryptoMode = '',
+  nativeMode = '',
   binaryPath = '',
   apkPath = '',
   packageName = '',
   engine = '',
   generatedHarness = null,
   scanPath = '',
+  iosSearch = '',
+  nativeSearch = '',
+  jadxSearchQuery = '',
+  jadxLeftTab = '',
+  cryptoInput = '',
+  cryptoInputEncoding = '',
+  protoInput = '',
+  traceId = '',
 } = {}) {
   const validTabs = ['native', 'emulate', 'jadx', 'deobf', 'exectrace', 'cryptolab']
   const validDeobfViews = ['audit', 'scripts', 'vmp_trace', 'tls']
   const validCryptoModes = ['pipeline', 'protobuf', 'dfa']
+  const validNativeModes = ['r2', 'ios']
 
   let targetSubTab = reLabState.subTab || 'native'
   if (validTabs.includes(subTab)) {
@@ -263,7 +280,7 @@ export function openRELab({
     targetSubTab = 'emulate'
   } else if (scanPath) {
     targetSubTab = 'deobf'
-  } else if (binaryPath) {
+  } else if (binaryPath || validNativeModes.includes(nativeMode)) {
     targetSubTab = 'native'
   }
 
@@ -274,6 +291,33 @@ export function openRELab({
     reLabState.lastEmulateTab = targetSubTab
   }
 
+  if (validNativeModes.includes(nativeMode)) {
+    reLabState.nativeMode = nativeMode
+  }
+  if (iosSearch) {
+    reLabState.iosSearch = iosSearch
+  }
+  if (nativeSearch) {
+    reLabState.nativeSearch = nativeSearch
+  }
+  if (jadxSearchQuery) {
+    reLabState.jadxSearchQuery = jadxSearchQuery
+  }
+  if (jadxLeftTab === 'classes' || jadxLeftTab === 'search') {
+    reLabState.jadxLeftTab = jadxLeftTab
+  }
+  if (cryptoInput !== '') {
+    reLabState.cryptoInput = String(cryptoInput)
+  }
+  if (cryptoInputEncoding) {
+    reLabState.cryptoInputEncoding = cryptoInputEncoding
+  }
+  if (protoInput !== '') {
+    reLabState.protoInput = String(protoInput)
+  }
+  if (traceId) {
+    reLabState.selectedTraceId = String(traceId)
+  }
   if (binaryPath) {
     reLabState.binaryPath = binaryPath
     reLabState.projBinaryPath = binaryPath
@@ -339,12 +383,42 @@ export function openRELab({
     subTab: targetSubTab,
     deobfView: validDeobfViews.includes(deobfView) ? deobfView : (scanPath ? 'audit' : ''),
     cryptoMode: validCryptoModes.includes(cryptoMode) ? cryptoMode : '',
+    nativeMode: validNativeModes.includes(nativeMode) ? nativeMode : '',
     binaryPath,
     apkPath,
     packageName,
     engine,
     generatedHarness,
     scanPath,
+    iosSearch,
+    nativeSearch,
+    jadxSearchQuery,
+    jadxLeftTab,
+    cryptoInput,
+    cryptoInputEncoding,
+    protoInput,
+    traceId,
   })
   navigate(pageForSubTab(targetSubTab))
+}
+
+/**
+ * Convenience helper to jump straight into CryptoLab with pre-filled input
+ * (pipeline auto-identify or protobuf decode).
+ */
+export function openRELabCrypto({
+  input = '',
+  inputEncoding = 'utf8',
+  mode = 'pipeline',
+  protoInput = '',
+} = {}) {
+  const validMode = ['pipeline', 'protobuf', 'dfa'].includes(mode) ? mode : 'pipeline'
+  const effectiveProto = validMode === 'protobuf' ? (protoInput || input) : protoInput
+  openRELab({
+    subTab: 'cryptolab',
+    cryptoMode: validMode,
+    cryptoInput: validMode === 'protobuf' ? '' : String(input ?? ''),
+    cryptoInputEncoding: inputEncoding || 'utf8',
+    protoInput: String(effectiveProto ?? ''),
+  })
 }

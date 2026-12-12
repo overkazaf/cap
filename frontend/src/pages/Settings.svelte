@@ -5,7 +5,7 @@
   import { PAGES, SUB_TOOLS } from '../lib/navigation.js'
   import { applyTheme, getThemeMeta, currentTheme } from '../lib/theme.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard } from '../lib/format.js'
+  import { copyTextWithFeedback, openExternalURL } from '../lib/exportUtils.js'
   import { aiSettingsFocusRequest } from '../lib/aiState.js'
   import { notifySettingsFocusRequest } from '../lib/notifyState.js'
   import {
@@ -20,12 +20,13 @@
     syncPrivacyFromSettings,
     maskLocalPath,
     maskTooltipPath,
-    maskPathsInText,
   } from '../lib/privacyState.js'
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
   import Button from '../components/Button.svelte'
   import Kbd from '../components/Kbd.svelte'
+  import PathPickerInput from '../components/ui/PathPickerInput.svelte'
+  import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
   import AISettingsPanel from '../components/AISettingsPanel.svelte'
   import NotifySettingsPanel from '../components/NotifySettingsPanel.svelte'
 
@@ -212,8 +213,21 @@
     },
   ]
 
-  function updateSettingDraft(key, value) {
-    settings = { ...settings, [key]: value }
+  function handleToolchainDraftChange(key, value) {
+    const next = String(value ?? '')
+    const prev = String(settings[key] ?? '')
+    settings = { ...settings, [key]: next }
+    if (next === '' && prev !== '' && String(lastValidSettings[key] ?? '') !== '') {
+      void setSetting(key, '')
+    }
+  }
+
+  function commitToolchainSetting(key) {
+    const current = String(settings[key] ?? '')
+    const saved = String(lastValidSettings[key] ?? '')
+    if (current !== saved) {
+      void setSetting(key, current)
+    }
   }
 
   $: isZh = $locale === 'zh-CN'
@@ -276,16 +290,31 @@
 
   const themeMeta = getThemeMeta()
 
-  const sectionSpecs = [
-    { id: 'appearance', icon: 'palette' },
-    { id: 'proxy', icon: 'shield' },
-    { id: 'android', icon: 'smartphone' },
-    { id: 'relab_gateway', icon: 'cpu' },
-    { id: 'ai', icon: 'sparkles' },
-    { id: 'notifications', icon: 'send' },
-    { id: 'storage', icon: 'database' },
-    { id: 'shortcuts', icon: 'command' },
-    { id: 'about', icon: 'info' },
+  const sectionGroupSpecs = [
+    {
+      id: 'general',
+      items: [
+        { id: 'appearance', icon: 'palette' },
+        { id: 'shortcuts', icon: 'command' },
+        { id: 'about', icon: 'info' },
+      ],
+    },
+    {
+      id: 'workbench',
+      items: [
+        { id: 'proxy', icon: 'shield' },
+        { id: 'android', icon: 'smartphone' },
+        { id: 'relab_gateway', icon: 'cpu' },
+        { id: 'storage', icon: 'database' },
+      ],
+    },
+    {
+      id: 'automation',
+      items: [
+        { id: 'ai', icon: 'sparkles' },
+        { id: 'notifications', icon: 'send' },
+      ],
+    },
   ]
 
   const bodySizePresets = [
@@ -295,10 +324,14 @@
     { label: '64 KB', value: '65536' },
   ]
 
-  $: sections = sectionSpecs.map((s) => ({
-    ...s,
-    label: $t(`tools.settings.sections.${s.id}.label`),
-    desc: $t(`tools.settings.sections.${s.id}.desc`),
+  $: sectionGroups = sectionGroupSpecs.map((group) => ({
+    id: group.id,
+    label: $t(`tools.settings.navGroups.${group.id}`),
+    items: group.items.map((s) => ({
+      ...s,
+      label: $t(`tools.settings.sections.${s.id}.label`),
+      desc: $t(`tools.settings.sections.${s.id}.desc`),
+    })),
   }))
 
   $: shortcutGroups = [
@@ -470,27 +503,6 @@
     await setSetting('max_body_size', val, translate('tools.settings.toast.maxBodyUpdated'))
   }
 
-  async function browseToolchainPath(settingKey, title, isDir = false) {
-    const app = api()
-    const picker = isDir
-      ? app?.OpenDirectoryDialog || app?.OpenFileDialog
-      : app?.OpenFileDialog
-    if (typeof picker !== 'function') {
-      toast.info(isZh ? '当前环境不支持原生文件选择器，请手动输入路径' : 'Native file picker is unavailable; enter the path manually.')
-      return
-    }
-    try {
-      const picked = isDir && app?.OpenDirectoryDialog
-        ? await app.OpenDirectoryDialog(title)
-        : await app.OpenFileDialog(title, [])
-      const clean = String(picked || '').trim()
-      if (!clean) return
-      await setSetting(settingKey, clean)
-    } catch (e) {
-      toast.error(isZh ? `选择路径失败：${e?.message || e}` : `Failed to select path: ${e?.message || e}`)
-    }
-  }
-
   async function probeToolchainBinary(settingKey, binaryName) {
     const app = api()
     if (typeof app?.ProbeToolchainBinary !== 'function') {
@@ -644,14 +656,7 @@
   const DISCORD_COMMUNITY_URL = 'https://discord.gg/yz6QDy4WCK'
 
   function openExternal(url) {
-    if (!url) return
-    try {
-      if (window?.runtime?.BrowserOpenURL) {
-        window.runtime.BrowserOpenURL(url)
-        return
-      }
-    } catch (_) {}
-    window.open(url, '_blank', 'noopener,noreferrer')
+    void openExternalURL(url)
   }
 
   function copyDiagnostics() {
@@ -671,8 +676,10 @@
       `Auto-detect ADB: ${settings.auto_detect}`,
       `Auto-install CA: ${settings.install_cert}`,
     ].join('\n')
-    const safeDiag = $privacyConfig.enabled ? maskPathsInText(diag, $privacyConfig) : diag
-    copyToClipboard(safeDiag, translate('tools.settings.toast.diagnosticsCopied'))
+    void copyTextWithFeedback(diag, {
+      maskPrivacy: Boolean($privacyConfig?.enabled),
+      label: translate('tools.settings.toast.diagnosticsCopied'),
+    })
   }
 
   $: activeThemeId = $currentTheme || settings.theme || 'dark'
@@ -697,19 +704,24 @@
       <span class="nav-ver mono">{version}</span>
     </div>
     <div class="nav-list">
-      {#each sections as sec (sec.id)}
-        <button
-          type="button"
-          class="sec-btn"
-          class:active={activeSection === sec.id}
-          on:click={() => (activeSection = sec.id)}
-        >
-          <span class="sec-icon"><Icon name={sec.icon} size={15} /></span>
-          <span class="sec-text">
-            <span class="sec-label">{sec.label}</span>
-            <span class="sec-desc">{sec.desc}</span>
-          </span>
-        </button>
+      {#each sectionGroups as group (group.id)}
+        <div class="nav-group">
+          <div class="nav-group-label">{group.label}</div>
+          {#each group.items as sec (sec.id)}
+            <button
+              type="button"
+              class="sec-btn"
+              class:active={activeSection === sec.id}
+              on:click={() => (activeSection = sec.id)}
+            >
+              <span class="sec-icon"><Icon name={sec.icon} size={15} /></span>
+              <span class="sec-text">
+                <span class="sec-label">{sec.label}</span>
+                <span class="sec-desc">{sec.desc}</span>
+              </span>
+            </button>
+          {/each}
+        </div>
       {/each}
     </div>
   </aside>
@@ -858,14 +870,11 @@
               <div class="pref-title">{$t('privacy.settings.enableTitle')}</div>
               <div class="pref-desc">{$t('privacy.settings.enableDesc')}</div>
             </div>
-            <label class="switch">
-              <input
-                type="checkbox"
-                checked={$privacyMaskEnabled}
-                on:change={(e) => handlePrivacyEnabledChange(e.target.checked)}
-              />
-              <span class="switch-track"></span>
-            </label>
+            <ToggleSwitch
+              checked={$privacyMaskEnabled}
+              ariaLabel={$t('privacy.settings.enableTitle')}
+              on:change={(e) => handlePrivacyEnabledChange(e.detail.checked)}
+            />
           </div>
 
           <div class="pref-divider"></div>
@@ -1043,19 +1052,16 @@
               <div class="pref-title">{$t('tools.settings.android.autoDetectTitle')}</div>
               <div class="pref-desc">{$t('tools.settings.android.autoDetectDesc')}</div>
             </div>
-            <label class="switch">
-              <input
-                type="checkbox"
-                checked={settings.auto_detect === 'true'}
-                on:change={(e) =>
-                  setSetting(
-                    'auto_detect',
-                    e.target.checked ? 'true' : 'false',
-                    translate(e.target.checked ? 'tools.settings.toast.autoDetectEnabled' : 'tools.settings.toast.autoDetectDisabled')
-                  )}
-              />
-              <span class="switch-track"></span>
-            </label>
+            <ToggleSwitch
+              checked={settings.auto_detect === 'true'}
+              ariaLabel={$t('tools.settings.android.autoDetectTitle')}
+              on:change={(e) =>
+                setSetting(
+                  'auto_detect',
+                  e.detail.checked ? 'true' : 'false',
+                  translate(e.detail.checked ? 'tools.settings.toast.autoDetectEnabled' : 'tools.settings.toast.autoDetectDisabled')
+                )}
+            />
           </div>
 
           <div class="pref-divider"></div>
@@ -1065,19 +1071,16 @@
               <div class="pref-title">{$t('tools.settings.android.autoCertTitle')}</div>
               <div class="pref-desc">{$t('tools.settings.android.autoCertDesc')}</div>
             </div>
-            <label class="switch">
-              <input
-                type="checkbox"
-                checked={settings.install_cert === 'true'}
-                on:change={(e) =>
-                  setSetting(
-                    'install_cert',
-                    e.target.checked ? 'true' : 'false',
-                    translate(e.target.checked ? 'tools.settings.toast.autoCertEnabled' : 'tools.settings.toast.autoCertDisabled')
-                  )}
-              />
-              <span class="switch-track"></span>
-            </label>
+            <ToggleSwitch
+              checked={settings.install_cert === 'true'}
+              ariaLabel={$t('tools.settings.android.autoCertTitle')}
+              on:change={(e) =>
+                setSetting(
+                  'install_cert',
+                  e.detail.checked ? 'true' : 'false',
+                  translate(e.detail.checked ? 'tools.settings.toast.autoCertEnabled' : 'tools.settings.toast.autoCertDisabled')
+                )}
+            />
           </div>
         </div>
 
@@ -1124,24 +1127,18 @@
                   </div>
                 {/if}
               </div>
-              <div class="path-control-row">
-                <input
-                  type="text"
-                  class="cap-input mono addr-input"
-                  class:privacy-path-input={$privacyConfig.enabled && Boolean(settings[row.key])}
+              <div class="path-control-row" on:focusout={() => commitToolchainSetting(row.key)}>
+                <PathPickerInput
                   value={settings[row.key] || ''}
+                  mode={row.isDir ? 'dir' : 'file'}
+                  title={row.title}
                   placeholder={row.placeholder}
-                  on:input={(e) => updateSettingDraft(row.key, e.currentTarget.value)}
-                  on:change={(e) => setSetting(row.key, e.currentTarget.value)}
+                  icon={row.isDir ? 'folder' : 'terminal'}
+                  size="sm"
+                  showClear={true}
+                  on:change={(e) => handleToolchainDraftChange(row.key, e.detail.value)}
+                  on:pick={(e) => setSetting(row.key, e.detail.value)}
                 />
-                <button
-                  type="button"
-                  class="path-icon-btn"
-                  title={isZh ? '浏览路径' : 'Browse path'}
-                  on:click={() => browseToolchainPath(row.key, row.title, row.isDir)}
-                >
-                  <Icon name="folder" size={13} />
-                </button>
                 {#if row.bin}
                   <button
                     type="button"
@@ -1224,24 +1221,18 @@
                   </div>
                 {/if}
               </div>
-              <div class="path-control-row">
-                <input
-                  type="text"
-                  class="cap-input mono addr-input"
-                  class:privacy-path-input={$privacyConfig.enabled && Boolean(settings[row.key])}
+              <div class="path-control-row" on:focusout={() => commitToolchainSetting(row.key)}>
+                <PathPickerInput
                   value={settings[row.key] || ''}
+                  mode={row.isDir ? 'dir' : 'file'}
+                  title={row.title}
                   placeholder={row.placeholder}
-                  on:input={(e) => updateSettingDraft(row.key, e.currentTarget.value)}
-                  on:change={(e) => setSetting(row.key, e.currentTarget.value)}
+                  icon={row.isDir ? 'folder' : 'terminal'}
+                  size="sm"
+                  showClear={true}
+                  on:change={(e) => handleToolchainDraftChange(row.key, e.detail.value)}
+                  on:pick={(e) => setSetting(row.key, e.detail.value)}
                 />
-                <button
-                  type="button"
-                  class="path-icon-btn"
-                  title={isZh ? '浏览路径' : 'Browse path'}
-                  on:click={() => browseToolchainPath(row.key, row.title, row.isDir)}
-                >
-                  <Icon name="folder" size={13} />
-                </button>
                 {#if row.bin}
                   <button
                     type="button"
@@ -1325,24 +1316,18 @@
                   </div>
                 {/if}
               </div>
-              <div class="path-control-row">
-                <input
-                  type="text"
-                  class="cap-input mono addr-input"
-                  class:privacy-path-input={$privacyConfig.enabled && Boolean(settings[row.key])}
+              <div class="path-control-row" on:focusout={() => commitToolchainSetting(row.key)}>
+                <PathPickerInput
                   value={settings[row.key] || ''}
+                  mode={row.isDir ? 'dir' : 'file'}
+                  title={row.title}
                   placeholder={row.placeholder}
-                  on:input={(e) => updateSettingDraft(row.key, e.currentTarget.value)}
-                  on:change={(e) => setSetting(row.key, e.currentTarget.value)}
+                  icon={row.isDir ? 'folder' : 'terminal'}
+                  size="sm"
+                  showClear={true}
+                  on:change={(e) => handleToolchainDraftChange(row.key, e.detail.value)}
+                  on:pick={(e) => setSetting(row.key, e.detail.value)}
                 />
-                <button
-                  type="button"
-                  class="path-icon-btn"
-                  title={isZh ? '浏览路径' : 'Browse path'}
-                  on:click={() => browseToolchainPath(row.key, row.title, row.isDir)}
-                >
-                  <Icon name="folder" size={13} />
-                </button>
                 {#if row.bin}
                   <button
                     type="button"
@@ -1632,8 +1617,24 @@
     padding: 8px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 10px;
     overflow-y: auto;
+  }
+
+  .nav-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .nav-group-label {
+    padding: 4px 10px 3px;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+    user-select: none;
   }
 
   .sec-btn {
@@ -2077,58 +2078,6 @@
     flex-shrink: 0;
   }
 
-  /* Toggle Switch */
-  .switch {
-    position: relative;
-    display: inline-block;
-    width: 36px;
-    height: 20px;
-    flex-shrink: 0;
-    cursor: pointer;
-  }
-
-  .switch input {
-    opacity: 0;
-    width: 0;
-    height: 0;
-    position: absolute;
-  }
-
-  .switch-track {
-    position: absolute;
-    inset: 0;
-    border-radius: var(--radius-full);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-strong);
-    transition: background var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .switch-track::after {
-    content: '';
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    background: var(--text-muted);
-    transition: transform var(--transition-fast), background var(--transition-fast);
-  }
-
-  .switch input:checked + .switch-track {
-    background: var(--status-success-bg);
-    border-color: var(--status-success-border);
-  }
-
-  .switch input:checked + .switch-track::after {
-    transform: translateX(16px);
-    background: var(--status-success);
-  }
-
-  .switch input:focus-visible + .switch-track {
-    box-shadow: var(--focus-ring);
-  }
-
   /* Shortcuts Table */
   .shortcuts-table {
     display: flex;
@@ -2393,15 +2342,6 @@
     min-width: 0;
   }
 
-  .privacy-path-input {
-    filter: blur(5px);
-    transition: filter 0.15s ease;
-  }
-
-  .privacy-path-input:focus {
-    filter: none;
-  }
-
   .card-head-actions {
     display: inline-flex;
     align-items: center;
@@ -2418,6 +2358,8 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+    width: 330px;
+    max-width: 100%;
   }
 
   .path-icon-btn {

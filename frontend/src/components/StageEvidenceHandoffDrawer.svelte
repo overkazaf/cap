@@ -4,12 +4,16 @@
   import '../lib/locales/oneShotIntel.js'
   import { t } from '../lib/i18n.js'
   import {
-    copyToClipboard,
     formatBytes,
     formatCount,
     formatDuration,
     formatTime,
   } from '../lib/format.js'
+  import {
+    saveTextArtifact,
+    copyTextWithFeedback,
+    openExternalURL,
+  } from '../lib/exportUtils.js'
   import {
     privacyConfig,
     maskPathsInText,
@@ -46,6 +50,11 @@
     formatContextPacketKB,
   } from '../lib/stageHandoffState.js'
   import Icon from './Icon.svelte'
+  import MetricStrip from './ui/MetricStrip.svelte'
+  import SegmentedTabs from './ui/SegmentedTabs.svelte'
+  import SearchInput from './ui/SearchInput.svelte'
+  import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
+  import REHandoffBar from './ui/REHandoffBar.svelte'
 
   export let open = false
   export let caseId = ''
@@ -317,6 +326,152 @@
   $: handoffHistoryReversed = Array.isArray(dossier?.handoff_history)
     ? [...dossier.handoff_history].reverse()
     : []
+
+  $: credibilityMetrics = [
+    {
+      id: 'tools',
+      icon: 'terminal',
+      label: $t('stageHandoff.credibility.metricTools'),
+      value: `${credibility.tool_succeeded}/${credibility.tool_total}`,
+      tone: credibility.tool_failed > 0 ? 'warning' : 'default',
+    },
+    {
+      id: 'evidence',
+      icon: 'check-circle',
+      label: $t('stageHandoff.credibility.metricEvidence'),
+      value: `${credibility.verified_evidence}/${credibility.total_evidence}`,
+      tone: credibility.verified_evidence > 0 ? 'success' : 'default',
+    },
+    {
+      id: 'artifacts',
+      icon: 'box',
+      label: $t('stageHandoff.credibility.metricArtifacts'),
+      value: `${credibility.verified_artifacts}/${credibility.total_artifacts}`,
+      tone: credibility.verified_artifacts > 0 ? 'accent' : 'default',
+    },
+    ...(credibility.audit_4d_score > 0
+      ? [
+          {
+            id: 'audit4d',
+            icon: 'shield-check',
+            label: $t('stageHandoff.credibility.metricAudit4d'),
+            value: `${credibility.audit_4d_score}/100`,
+            tone: 'info',
+          },
+        ]
+      : []),
+  ]
+
+  $: drawerTabs = [
+    {
+      id: 'curate',
+      label: $t('stageHandoff.tabs.curate'),
+      icon: 'filter',
+      count: `${selectedEvidenceCount + selectedArtifactCount}/${totalEvidenceCount + totalArtifactCount}`,
+    },
+    {
+      id: 'process',
+      label: $t('stageHandoff.tabs.process'),
+      icon: 'activity',
+      count: dossier?.process_steps?.length || 0,
+    },
+    {
+      id: 'credibility',
+      label: $t('stageHandoff.tabs.credibility'),
+      icon: 'shield-check',
+      count: dossier?.handoff_history?.length > 0 ? dossier.handoff_history.length : undefined,
+    },
+    {
+      id: 'intel',
+      label: $t('stageHandoff.tabs.intel'),
+      icon: 'globe',
+      count:
+        selectedIntelCount > 0
+          ? selectedIntelCount
+          : intelSearchItems.length || sessionIntelLeads.length || undefined,
+      dot: selectedIntelCount > 0,
+      dotTone: 'accent',
+    },
+  ]
+
+  $: showGatewayQuick =
+    cleanRole === 'algo-restorer' ||
+    cleanRole === 'service-deployer' ||
+    Number(dossier?.phase || 0) >= 3
+  $: quickSendDisabled = typeof onQuickSendModule !== 'function'
+  $: quickHandoffActions = [
+    {
+      id: 'frida',
+      target: 'frida',
+      label: $t('stageHandoff.dispatch.quickFrida'),
+      icon: 'zap',
+      primary: true,
+      disabled: quickSendDisabled,
+      onClick: () => handleQuickSend('frida'),
+    },
+    {
+      id: 'emulate',
+      target: 'emulate',
+      label: $t('stageHandoff.dispatch.quickEmulate'),
+      icon: 'cpu',
+      primary: true,
+      disabled: quickSendDisabled,
+      onClick: () => handleQuickSend('emulate'),
+    },
+    ...(showGatewayQuick
+      ? [
+          {
+            id: 'gateway',
+            target: 'gateway',
+            label: $t('stageHandoff.dispatch.quickGateway'),
+            icon: 'globe',
+            primary: true,
+            tone: 'accent',
+            disabled: quickSendDisabled,
+            onClick: () => handleQuickSend('gateway'),
+          },
+        ]
+      : []),
+    {
+      id: 'blackboard3d',
+      target: 'blackboard3d',
+      label: $t('stageHandoff.dispatch.quick3DBoard'),
+      icon: 'layers',
+      primary: true,
+      disabled: quickSendDisabled,
+      onClick: () => handleQuickSend('blackboard3d'),
+    },
+  ]
+
+  function safeFilenameSlug(raw, fallback = 'artifact') {
+    const clean = String(raw || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+    return clean.slice(0, 48) || fallback
+  }
+
+  async function handleExportDossier() {
+    if (!dossier) return
+    const curated = buildCuratedContextPayload(dossier, selection, operatorNote, selectedIntelList)
+    await saveTextArtifact({
+      filename: `stage-dossier-${safeFilenameSlug(dossier.role, 'stage')}.json`,
+      content: JSON.stringify(
+        {
+          role: dossier.role,
+          status: dossier.status,
+          verdict: dossier.verdict,
+          credibility: dossier.credibility,
+          curated_context: curated,
+        },
+        null,
+        2,
+      ),
+      mime: 'application/json;charset=utf-8',
+      maskPrivacy: Boolean($privacyConfig?.enabled),
+    })
+  }
 
   function handleClose() {
     if (dispatching) return
@@ -622,19 +777,7 @@
   function openSafeExternalUrl(url) {
     const clean = String(url || '').trim()
     if (!clean || !isSafeExternalUrl(clean)) return
-    try {
-      if (typeof window?.runtime?.BrowserOpenURL === 'function') {
-        window.runtime.BrowserOpenURL(clean)
-        return
-      }
-    } catch (_) {
-      // fallback below
-    }
-    try {
-      window.open(clean, '_blank', 'noopener,noreferrer')
-    } catch (_) {
-      // no-op
-    }
+    void openExternalURL(clean)
   }
 
   function handleQuickSend(moduleName) {
@@ -763,10 +906,10 @@
   async function handleCopy(text, isPath = false) {
     const clean = String(text || '').trim()
     if (!clean) return
-    await copyToClipboard(
-      clean,
-      isPath ? $t('stageHandoff.curate.copyPath') : $t('stageHandoff.curate.copyValue'),
-    )
+    await copyTextWithFeedback(clean, {
+      maskPrivacy: Boolean($privacyConfig?.enabled),
+      label: isPath ? $t('stageHandoff.curate.copyPath') : $t('stageHandoff.curate.copyValue'),
+    })
   }
 </script>
 
@@ -863,6 +1006,16 @@
           <button
             type="button"
             class="shd-icon-btn"
+            title={$t('ui.save')}
+            aria-label={$t('ui.save')}
+            on:click={handleExportDossier}
+          >
+            <Icon name="download" size={13} />
+          </button>
+
+          <button
+            type="button"
+            class="shd-icon-btn"
             disabled={loading}
             title={loading ? $t('stageHandoff.header.refreshing') : $t('stageHandoff.header.refresh')}
             aria-label={$t('stageHandoff.header.refresh')}
@@ -904,65 +1057,28 @@
             </div>
           </div>
 
-          <div class="shd-kpi-row tabular-nums">
-            <span class="shd-kpi-chip">
-              <Icon name="terminal" size={11} />
-              <span>
-                {$t('stageHandoff.credibility.toolsKpi', {
-                  ok: credibility.tool_succeeded,
-                  total: credibility.tool_total,
-                })}
-              </span>
-            </span>
-
-            <span class="shd-kpi-chip">
-              <Icon name="check-circle" size={11} />
-              <span>
-                {$t('stageHandoff.credibility.evidenceKpi', {
-                  ok: credibility.verified_evidence,
-                  total: credibility.total_evidence,
-                })}
-              </span>
-            </span>
-
-            <span class="shd-kpi-chip">
-              <Icon name="box" size={11} />
-              <span>
-                {$t('stageHandoff.credibility.artifactsKpi', {
-                  ok: credibility.verified_artifacts,
-                  total: credibility.total_artifacts,
-                })}
-              </span>
-            </span>
-
-            {#if credibility.audit_4d_score > 0}
-              <span class="shd-kpi-chip tone-info">
-                <Icon name="shield-check" size={11} />
-                <span>
-                  {$t('stageHandoff.credibility.audit4dKpi', {
-                    score: credibility.audit_4d_score,
-                  })}
-                </span>
-              </span>
-            {/if}
-
-            {#if credibility.reasons.length > 0}
-              <button
-                type="button"
-                class="shd-reasons-toggle"
-                aria-expanded={reasonsExpanded}
-                on:click={() => (reasonsExpanded = !reasonsExpanded)}
-              >
-                <span>
-                  {reasonsExpanded
-                    ? $t('stageHandoff.credibility.reasonsToggleHide')
-                    : $t('stageHandoff.credibility.reasonsToggleShow', {
-                        count: credibility.reasons.length,
-                      })}
-                </span>
-                <Icon name={reasonsExpanded ? 'chevron-up' : 'chevron-down'} size={11} />
-              </button>
-            {/if}
+          <div class="shd-kpi-metric-wrap">
+            <MetricStrip items={credibilityMetrics} dense={true}>
+              <svelte:fragment slot="right">
+                {#if credibility.reasons.length > 0}
+                  <button
+                    type="button"
+                    class="shd-reasons-toggle"
+                    aria-expanded={reasonsExpanded}
+                    on:click={() => (reasonsExpanded = !reasonsExpanded)}
+                  >
+                    <span>
+                      {reasonsExpanded
+                        ? $t('stageHandoff.credibility.reasonsToggleHide')
+                        : $t('stageHandoff.credibility.reasonsToggleShow', {
+                            count: credibility.reasons.length,
+                          })}
+                    </span>
+                    <Icon name={reasonsExpanded ? 'chevron-up' : 'chevron-down'} size={11} />
+                  </button>
+                {/if}
+              </svelte:fragment>
+            </MetricStrip>
           </div>
         </div>
 
@@ -979,68 +1095,14 @@
       </section>
 
       <!-- 3. Structured 4-Tab Navigation -->
-      <div class="shd-tabs" role="tablist" aria-label={$t('stageHandoff.tabs.ariaLabel')}>
-        <button
-          type="button"
-          role="tab"
-          class="shd-tab"
-          class:active={activeTab === 'curate'}
-          aria-selected={activeTab === 'curate'}
-          on:click={() => (activeTab = 'curate')}
-        >
-          <Icon name="filter" size={12} />
-          <span>{$t('stageHandoff.tabs.curate')}</span>
-          <span class="shd-tab-count mono tabular-nums">
-            {selectedEvidenceCount + selectedArtifactCount}/{totalEvidenceCount + totalArtifactCount}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          class="shd-tab"
-          class:active={activeTab === 'process'}
-          aria-selected={activeTab === 'process'}
-          on:click={() => (activeTab = 'process')}
-        >
-          <Icon name="activity" size={12} />
-          <span>{$t('stageHandoff.tabs.process')}</span>
-          <span class="shd-tab-count mono tabular-nums">{dossier.process_steps.length}</span>
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          class="shd-tab"
-          class:active={activeTab === 'credibility'}
-          aria-selected={activeTab === 'credibility'}
-          on:click={() => (activeTab = 'credibility')}
-        >
-          <Icon name="shield-check" size={12} />
-          <span>{$t('stageHandoff.tabs.credibility')}</span>
-          {#if dossier.handoff_history.length > 0}
-            <span class="shd-tab-count mono tabular-nums">{dossier.handoff_history.length}</span>
-          {/if}
-        </button>
-
-        <button
-          type="button"
-          role="tab"
-          class="shd-tab"
-          class:active={activeTab === 'intel'}
-          aria-selected={activeTab === 'intel'}
-          on:click={() => (activeTab = 'intel')}
-        >
-          <Icon name="globe" size={12} />
-          <span>{$t('stageHandoff.tabs.intel')}</span>
-          {#if selectedIntelCount > 0}
-            <span class="shd-tab-count is-accent mono tabular-nums">{selectedIntelCount}</span>
-          {:else if intelSearchItems.length > 0 || sessionIntelLeads.length > 0}
-            <span class="shd-tab-count mono tabular-nums">
-              {intelSearchItems.length || sessionIntelLeads.length}
-            </span>
-          {/if}
-        </button>
+      <div class="shd-tabs">
+        <SegmentedTabs
+          items={drawerTabs}
+          bind:active={activeTab}
+          variant="underline"
+          size="sm"
+          ariaLabel={$t('stageHandoff.tabs.ariaLabel')}
+        />
       </div>
 
       <!-- 4. Split Workspace: Scrollable Tab Body + Optional Right Detail Preview Pane -->
@@ -1068,25 +1130,13 @@
               </button>
             </div>
 
-            <div class="shd-search-box">
-              <Icon name="search" size={12} />
-              <input
-                type="text"
-                class="shd-search-input"
+            <div class="shd-search-wrap">
+              <SearchInput
                 bind:value={searchQuery}
+                size="xs"
                 placeholder={$t('stageHandoff.curate.searchPlaceholder')}
-                aria-label={$t('stageHandoff.curate.searchPlaceholder')}
+                ariaLabel={$t('stageHandoff.curate.searchPlaceholder')}
               />
-              {#if searchQuery}
-                <button
-                  type="button"
-                  class="shd-search-clear"
-                  aria-label={$t('stageHandoff.curate.searchClear')}
-                  on:click={() => (searchQuery = '')}
-                >
-                  <Icon name="x" size={11} />
-                </button>
-              {/if}
             </div>
           </div>
 
@@ -1640,23 +1690,25 @@
                       {/if}
 
                       {#if step.tool_args_json}
-                        <div class="shd-detail-block">
-                          <span class="shd-detail-label">{$t('stageHandoff.process.argsLabel')}</span>
-                          <pre class="shd-code-pre mono privacy-blur-target">{maskPathsInText(
-                              step.tool_args_json,
-                              $privacyConfig,
-                            )}</pre>
-                        </div>
+                        <CodePayloadViewer
+                          content={step.tool_args_json}
+                          title={$t('stageHandoff.process.argsLabel')}
+                          language="json"
+                          compact={true}
+                          privacyMask={true}
+                          maxHeight="200px"
+                        />
                       {/if}
 
                       {#if step.output_preview}
-                        <div class="shd-detail-block">
-                          <span class="shd-detail-label">{$t('stageHandoff.process.outputLabel')}</span>
-                          <pre class="shd-code-pre mono privacy-blur-target">{maskPathsInText(
-                              step.output_preview,
-                              $privacyConfig,
-                            )}</pre>
-                        </div>
+                        <CodePayloadViewer
+                          content={step.output_preview}
+                          title={$t('stageHandoff.process.outputLabel')}
+                          compact={true}
+                          privacyMask={true}
+                          searchable={true}
+                          maxHeight="220px"
+                        />
                       {/if}
                     </div>
                   {/if}
@@ -2328,21 +2380,14 @@
               </div>
 
               <div class="shd-preview-block">
-                <div class="shd-preview-block-head">
-                  <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldValue')}</span>
-                  <button
-                    type="button"
-                    class="shd-preset-btn"
-                    on:click={() => handleCopy(ev.value, false)}
-                  >
-                    <Icon name="copy" size={10} />
-                    <span>{$t('oneShotIntel.preview.copyValue')}</span>
-                  </button>
-                </div>
-                <pre class="shd-preview-code mono privacy-blur-target">{maskPathsInText(
-                    ev.value || '',
-                    $privacyConfig,
-                  )}</pre>
+                <CodePayloadViewer
+                  content={ev.value || ''}
+                  title={$t('oneShotIntel.preview.fieldValue')}
+                  compact={true}
+                  privacyMask={true}
+                  maxHeight="210px"
+                  filename={`${safeFilenameSlug(ev.title || ev.id, 'evidence')}.txt`}
+                />
               </div>
 
               {#if ev.evidence}
@@ -2466,18 +2511,26 @@
                       <strong>{$t('oneShotIntel.preview.binaryFileTitle')}</strong>
                       <p>{$t('oneShotIntel.preview.binaryFileDesc')}</p>
                       {#if activeArtifactPreview.data.content}
-                        <pre class="shd-preview-code sm mono">{maskPathsInText(
-                            activeArtifactPreview.data.content,
-                            $privacyConfig,
-                          )}</pre>
+                        <CodePayloadViewer
+                          content={activeArtifactPreview.data.content}
+                          compact={true}
+                          privacyMask={true}
+                          maxHeight="120px"
+                        />
                       {/if}
                     </div>
                   </div>
                 {:else if activeArtifactPreview?.data?.content}
-                  <pre class="shd-preview-code tall mono privacy-blur-target">{maskPathsInText(
-                      activeArtifactPreview.data.content,
-                      $privacyConfig,
-                    )}</pre>
+                  <CodePayloadViewer
+                    content={activeArtifactPreview.data.content}
+                    title={art.name}
+                    compact={true}
+                    privacyMask={true}
+                    lineNumbers={true}
+                    searchable={true}
+                    maxHeight="360px"
+                    filename={art.name || 'artifact.txt'}
+                  />
                 {:else if activeArtifactPreview?.data?.error}
                   <div class="shd-preview-notice">
                     <Icon name="info" size={13} />
@@ -2570,11 +2623,13 @@
 
               {#if intel.snippet && intel.snippet !== intel.summary}
                 <div class="shd-preview-block">
-                  <span class="shd-detail-label">{$t('oneShotIntel.preview.fieldSnippet')}</span>
-                  <pre class="shd-preview-code mono">{maskPathsInText(
-                      intel.snippet,
-                      $privacyConfig,
-                    )}</pre>
+                  <CodePayloadViewer
+                    content={intel.snippet}
+                    title={$t('oneShotIntel.preview.fieldSnippet')}
+                    compact={true}
+                    privacyMask={true}
+                    maxHeight="200px"
+                  />
                 </div>
               {/if}
 
@@ -2604,10 +2659,15 @@
                       <span>{maskPathsInText(activeIntelDoc.error, $privacyConfig)}</span>
                     </div>
                   {:else if activeIntelDoc?.data}
-                    <pre class="shd-preview-code tall mono">{maskPathsInText(
-                        activeIntelDoc.data.content || '',
-                        $privacyConfig,
-                      )}</pre>
+                    <CodePayloadViewer
+                      content={activeIntelDoc.data.content || ''}
+                      title={intel.title}
+                      compact={true}
+                      privacyMask={true}
+                      searchable={true}
+                      maxHeight="360px"
+                      filename={`${safeFilenameSlug(intel.title, 'intel-doc')}.md`}
+                    />
                   {/if}
                 </div>
               {/if}
@@ -2722,56 +2782,15 @@
           </button>
         </div>
 
-        <!-- Row 4: Secondary Cross-Module Quick-Send Chips -->
+        <!-- Row 4: Secondary Cross-Module Quick-Send Bar -->
         <div class="shd-quick-row">
           <span class="shd-footer-label">{$t('stageHandoff.dispatch.quickOpenLabel')}</span>
-          <div class="shd-quick-chips">
-            <button
-              type="button"
-              class="shd-quick-chip"
-              disabled={typeof onQuickSendModule !== 'function'}
-              on:click={() => handleQuickSend('frida')}
-            >
-              <Icon name="zap" size={11} />
-              <span>{$t('stageHandoff.dispatch.quickFrida')}</span>
-              <Icon name="external-link" size={10} />
-            </button>
-
-            <button
-              type="button"
-              class="shd-quick-chip"
-              disabled={typeof onQuickSendModule !== 'function'}
-              on:click={() => handleQuickSend('emulate')}
-            >
-              <Icon name="cpu" size={11} />
-              <span>{$t('stageHandoff.dispatch.quickEmulate')}</span>
-              <Icon name="external-link" size={10} />
-            </button>
-
-            {#if cleanRole === 'algo-restorer' || cleanRole === 'service-deployer' || Number(dossier?.phase || 0) >= 3}
-              <button
-                type="button"
-                class="shd-quick-chip accent"
-                disabled={typeof onQuickSendModule !== 'function'}
-                on:click={() => handleQuickSend('gateway')}
-              >
-                <Icon name="globe" size={11} />
-                <span>{$t('stageHandoff.dispatch.quickGateway')}</span>
-                <Icon name="external-link" size={10} />
-              </button>
-            {/if}
-
-            <button
-              type="button"
-              class="shd-quick-chip"
-              disabled={typeof onQuickSendModule !== 'function'}
-              on:click={() => handleQuickSend('blackboard3d')}
-            >
-              <Icon name="layers" size={11} />
-              <span>{$t('stageHandoff.dispatch.quick3DBoard')}</span>
-              <Icon name="external-link" size={10} />
-            </button>
-          </div>
+          <REHandoffBar
+            actions={quickHandoffActions}
+            maxVisible={4}
+            size="xs"
+            align="left"
+          />
         </div>
       </footer>
     </aside>
@@ -3091,31 +3110,9 @@
     background: var(--status-danger);
   }
 
-  .shd-kpi-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .shd-kpi-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 22px;
-    padding: 0 7px;
-    border-radius: var(--radius-xs);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: var(--text-2xs);
-    font-weight: 500;
-  }
-
-  .shd-kpi-chip.tone-info {
-    background: var(--status-info-bg);
-    border-color: var(--status-info-border);
-    color: var(--status-info);
+  .shd-kpi-metric-wrap {
+    flex: 1 1 auto;
+    min-width: 0;
   }
 
   .shd-reasons-toggle {
@@ -3176,54 +3173,10 @@
   .shd-tabs {
     display: flex;
     align-items: center;
-    gap: 4px;
-    padding: 6px 16px 0;
+    padding: 4px 16px 0;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-default);
     flex-shrink: 0;
-  }
-
-  .shd-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 32px;
-    padding: 0 12px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    cursor: pointer;
-    transition: color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .shd-tab:hover {
-    color: var(--text-primary);
-  }
-
-  .shd-tab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-    font-weight: 600;
-  }
-
-  .shd-tab-count {
-    display: inline-flex;
-    align-items: center;
-    height: 17px;
-    padding: 0 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    color: var(--text-muted);
-    font-size: var(--text-2xs);
-  }
-
-  .shd-tab.active .shd-tab-count,
-  .shd-tab-count.is-accent {
-    background: var(--accent-soft);
-    color: var(--accent);
   }
 
   /* ==================== 4. Split Workspace & Body ==================== */
@@ -3297,55 +3250,10 @@
     border-color: var(--accent);
   }
 
-  .shd-search-box {
-    display: flex;
-    align-items: center;
-    gap: 6px;
+  .shd-search-wrap {
     flex: 1 1 220px;
     max-width: 340px;
-    height: 26px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    color: var(--text-muted);
-  }
-
-  .shd-search-box:focus-within {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
-  .shd-search-input {
-    flex: 1;
     min-width: 0;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    outline: none;
-  }
-
-  .shd-search-input::placeholder {
-    color: var(--text-faint);
-  }
-
-  .shd-search-clear {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 16px;
-    height: 16px;
-    border: none;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    cursor: pointer;
-  }
-
-  .shd-search-clear:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
   }
 
   .shd-conclusion-toggle-row {
@@ -3977,20 +3885,6 @@
     white-space: pre-wrap;
   }
 
-  .shd-code-pre {
-    max-height: 220px;
-    overflow: auto;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
-    white-space: pre-wrap;
-    word-break: break-all;
-  }
-
   /* ==================== Tab 3: Credibility & Handoffs ==================== */
   .shd-cred-panel {
     display: flex;
@@ -4235,8 +4129,7 @@
     flex-shrink: 0;
   }
 
-  .shd-target-pills,
-  .shd-quick-chips {
+  .shd-target-pills {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
@@ -4369,36 +4262,6 @@
     border: 2px solid color-mix(in srgb, var(--text-inverse) 35%, transparent);
     border-top-color: var(--text-inverse);
     animation: cap-spin 0.75s linear infinite;
-  }
-
-  .shd-quick-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 22px;
-    padding: 0 8px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-default);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    font-size: var(--text-2xs);
-    font-weight: 500;
-    cursor: pointer;
-    transition:
-      background var(--transition-fast),
-      border-color var(--transition-fast),
-      color var(--transition-fast);
-  }
-
-  .shd-quick-chip:hover:not(:disabled) {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
-    color: var(--text-primary);
-  }
-
-  .shd-quick-chip:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
   }
 
   /* ==================== Tab 4: External Intel Search ==================== */
@@ -4636,30 +4499,6 @@
     gap: 6px;
   }
 
-  .shd-preview-code {
-    margin: 0;
-    max-height: 210px;
-    overflow: auto;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    color: var(--text-primary);
-    font-size: 11px;
-    line-height: 1.5;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .shd-preview-code.sm {
-    max-height: 120px;
-    margin-top: 6px;
-  }
-
-  .shd-preview-code.tall {
-    max-height: 360px;
-  }
-
   .shd-preview-prose {
     font-size: var(--text-xs);
     color: var(--text-secondary);
@@ -4696,12 +4535,6 @@
     text-align: left;
     cursor: pointer;
     word-break: break-all;
-  }
-
-  .shd-quick-chip.accent {
-    border-color: var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--accent);
   }
 
   .shd-preview-link:hover {

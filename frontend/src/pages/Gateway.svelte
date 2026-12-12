@@ -8,9 +8,10 @@
   import { openAISwarmDrawer } from '../lib/aiAgentState.js'
   import { activeRECase } from '../lib/notebookState.js'
   import { activeWorkspace, workspaceScopeGateway, refreshWorkspaces } from '../lib/workspaceState.js'
-  import { privacyConfig } from '../lib/privacyState.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatDuration, formatTime } from '../lib/format.js'
+  import { saveTextArtifact, copyTextWithFeedback } from '../lib/exportUtils.js'
+  import { workbenchDevices, refreshDevicesShared } from '../lib/workbenchContext.js'
   import { hasPrimaryMod } from '../lib/shortcuts.js'
   import { registerCommands } from '../lib/commandPalette.js'
 
@@ -20,6 +21,13 @@
   import SplitPane from '../components/SplitPane.svelte'
   import CodeEditor from '../components/CodeEditor.svelte'
   import EmptyState from '../components/EmptyState.svelte'
+  import MetricStrip from '../components/ui/MetricStrip.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
+  import CollapsibleDrawer from '../components/ui/CollapsibleDrawer.svelte'
+  import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
+  import PathPickerInput from '../components/ui/PathPickerInput.svelte'
+  import SearchInput from '../components/ui/SearchInput.svelte'
+  import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
@@ -168,8 +176,9 @@ rpc.exports = {
   let serverBusy = false
   let refreshingAll = false
 
-  // Config, OpenAPI, Prometheus & Docker Drawers
-  let showConfigDrawer = false
+  // Unified Ops Drawer (Auth & Config | OpenAPI | Prometheus | Docker)
+  let opsDrawerOpen = false
+  let opsDrawerTab = 'config' // 'config' | 'openapi' | 'prometheus' | 'docker'
   let cfgRequireAuth = false
   let cfgApiKeys = []
   let cfgNewKey = ''
@@ -179,15 +188,12 @@ rpc.exports = {
   let cfgCapturePayloads = true
   let savingConfig = false
 
-  let showOpenApiDrawer = false
   let openApiSpec = ''
   let loadingOpenApi = false
 
-  let showPromDrawer = false
   let promMetrics = ''
   let loadingProm = false
 
-  let showDockerDrawer = false
   let dockerBundle = null
   let dockerTab = 'dockerfile' // 'dockerfile' | 'compose'
   let loadingDocker = false
@@ -228,10 +234,7 @@ rpc.exports = {
   let rVerifiedStatus = 0
   let rDynamicParams = []
   let rDetectedSigParams = []
-  // Route Production Controls fields
-  let openTlsSection = true
-  let openAccountSection = true
-  let openResilienceSection = true
+  // Route Production Controls fields (collapsed by default via <details> accordions)
   let rTlsProfile = 'go_default'
   let rMtlsCertPath = ''
   let rMtlsKeyPath = ''
@@ -561,13 +564,13 @@ rpc.exports = {
     ? (stats.success_requests / stats.total_requests) * 100
     : null
   $: successRateText = successRateVal === null ? '—' : `${successRateVal.toFixed(1)}%`
-  $: successRateClass = successRateVal === null
-    ? ''
+  $: successRateTone = successRateVal === null
+    ? 'neutral'
     : successRateVal >= 95
-      ? 'kpi-good'
+      ? 'success'
       : successRateVal >= 80
-        ? 'kpi-warn'
-        : 'kpi-bad'
+        ? 'warning'
+        : 'danger'
 
   $: activeBaseUrl = normalizeBaseUrl(stats.running ? (stats.listen_addr || listenAddr) : listenAddr)
 
@@ -609,6 +612,192 @@ rpc.exports = {
   $: currentRouteCircuit = activeRouteSlugKey ? (circuitStates[activeRouteSlugKey] || null) : null
   $: refreshRouteCandidates = routes.filter((r) => r.slug && r.slug !== activeRouteSlugKey)
   $: selectedWorkerStatus = selectedWorker?.id ? (workerStatusById[selectedWorker.id] || null) : null
+
+  $: adbSerialOptions = (() => {
+    const map = new Map()
+    for (const dev of devices) {
+      const serial = String(dev?.adb_serial || '').trim()
+      if (serial && !map.has(serial)) {
+        map.set(serial, dev.name || serial)
+      }
+    }
+    for (const wbDev of $workbenchDevices || []) {
+      const serial = String(wbDev?.serial || '').trim()
+      if (serial && !map.has(serial)) {
+        map.set(serial, wbDev.state ? `${serial} (${wbDev.state})` : serial)
+      }
+    }
+    return Array.from(map.entries()).map(([serial, label]) => ({ serial, label }))
+  })()
+
+  $: opsDrawerTabs = [
+    {
+      id: 'config',
+      label: $t('gateway.topbar.apiAuth'),
+      icon: gwConfig.require_auth ? 'lock' : 'unlock',
+      dot: Boolean(gwConfig.require_auth),
+      dotTone: 'warning',
+    },
+    { id: 'openapi', label: $t('gateway.topbar.openApi'), icon: 'file-code' },
+    { id: 'prometheus', label: $t('gateway.topbar.prometheus'), icon: 'radar' },
+    { id: 'docker', label: $t('gateway.topbar.docker'), icon: 'box' },
+  ]
+
+  $: opsDrawerTitle =
+    opsDrawerTab === 'config'
+      ? $t('gateway.configDrawer.title')
+      : opsDrawerTab === 'openapi'
+        ? $t('gateway.openApiDrawer.title')
+        : opsDrawerTab === 'prometheus'
+          ? $t('gateway.promDrawer.title')
+          : $t('gateway.dockerDrawer.title')
+
+  $: opsDrawerSubtitle =
+    opsDrawerTab === 'config'
+      ? $t('gateway.configDrawer.subtitle')
+      : opsDrawerTab === 'openapi'
+        ? $t('gateway.openApiDrawer.subtitle')
+        : opsDrawerTab === 'prometheus'
+          ? $t('gateway.promDrawer.subtitle')
+          : $t('gateway.dockerDrawer.subtitle')
+
+  $: opsDrawerIcon =
+    opsDrawerTab === 'config'
+      ? (gwConfig.require_auth ? 'lock' : 'unlock')
+      : opsDrawerTab === 'openapi'
+        ? 'file-code'
+        : opsDrawerTab === 'prometheus'
+          ? 'radar'
+          : 'box'
+
+  $: gatewayMetrics = [
+    {
+      id: 'requests',
+      icon: 'activity',
+      label: $t('gateway.kpi.totalRequests'),
+      value: (stats.total_requests || 0).toLocaleString(),
+      sub: `${stats.success_requests || 0}/${stats.error_requests || 0}`,
+      title: $t('gateway.kpi.rateLimitedMeta', { rl: stats.rate_limited || 0, auth: stats.auth_failures || 0 }),
+      onClick: () => {
+        activeTab = 'logs'
+        loadGatewayLogs()
+      },
+    },
+    {
+      id: 'success',
+      icon: 'check-circle',
+      label: $t('gateway.kpi.successRate'),
+      value: successRateText,
+      tone: successRateTone,
+      title: $t('gateway.kpi.okErrMeta', { ok: stats.success_requests || 0, err: stats.error_requests || 0 }),
+      onClick: () => {
+        activeTab = 'logs'
+        loadGatewayLogs()
+      },
+    },
+    {
+      id: 'latency',
+      icon: 'clock',
+      label: $t('gateway.kpi.avgLatency'),
+      value: stats.total_requests > 0 ? formatDuration(stats.avg_latency_ms) : '—',
+      title: $t('gateway.kpi.signerPipeline'),
+    },
+    {
+      id: 'proxies',
+      icon: 'globe',
+      label: $t('gateway.kpi.healthyProxies'),
+      value: `${displayHealthyProxies}/${displayActiveProxies}`,
+      tone: displayHealthyProxies > 0 ? 'success' : 'neutral',
+      title: $t('gateway.kpi.activeNodesMeta', { enabled: displayActiveProxies, total: stats.proxy_total || proxies.length }),
+      onClick: () => (activeTab = 'proxies'),
+    },
+    {
+      id: 'routes',
+      icon: 'layers',
+      label: $t('gateway.tabs.routes'),
+      value: `${stats.route_enabled || 0}/${stats.route_total || routes.length}`,
+      title: $t('gateway.kpi.devicesRoutesMeta', {
+        devices: stats.device_total || devices.length,
+        routes: stats.route_total || routes.length,
+        signers: stats.signer_total || signers.length,
+      }),
+      onClick: () => (activeTab = 'routes'),
+    },
+    {
+      id: 'accounts',
+      icon: 'shield',
+      label: $t('gateway.kpi.activeAccounts'),
+      value: `${displayActiveAccounts}/${displayTotalAccounts}`,
+      tone: displayActiveAccounts > 0 ? 'success' : 'neutral',
+      onClick: () => (activeTab = 'accounts'),
+    },
+    {
+      id: 'workers',
+      icon: 'cpu',
+      label: $t('gateway.kpi.healthyWorkers'),
+      value: `${displayHealthyWorkers}/${displayTotalWorkers}`,
+      tone: displayHealthyWorkers > 0 ? 'success' : (displayTotalWorkers > 0 ? 'warning' : 'neutral'),
+      onClick: () => {
+        activeTab = 'workers'
+        loadWorkersAndStatuses()
+      },
+    },
+    {
+      id: 'cache',
+      icon: 'database',
+      label: $t('gateway.kpi.cacheHits'),
+      value: `${stats.cache_hits || 0}`,
+      sub: $t('gateway.kpi.cacheRatio', { hits: stats.cache_hits || 0, misses: stats.cache_misses || 0 }),
+      tone: (stats.cache_hits || 0) > 0 ? 'info' : 'neutral',
+    },
+    {
+      id: 'circuits',
+      icon: 'alert-triangle',
+      label: $t('gateway.kpi.openCircuits'),
+      value: displayOpenCircuits,
+      tone: displayOpenCircuits > 0 ? 'danger' : 'success',
+    },
+  ]
+
+  $: gatewayTabs = [
+    { id: 'routes', label: $t('gateway.tabs.routes'), icon: 'link', count: routes.length },
+    { id: 'signers', label: $t('gateway.tabs.signers'), icon: 'key', count: signers.length, separatorBefore: true },
+    { id: 'workers', label: $t('gateway.tabs.workers'), icon: 'cpu', count: `${displayHealthyWorkers}/${displayTotalWorkers}` },
+    { id: 'proxies', label: $t('gateway.tabs.proxies'), icon: 'globe', count: `${displayHealthyProxies}/${proxies.length}`, separatorBefore: true },
+    { id: 'devices', label: $t('gateway.tabs.devices'), icon: 'smartphone', count: devices.length },
+    { id: 'accounts', label: $t('gateway.tabs.accounts'), icon: 'shield', count: `${displayActiveAccounts}/${accounts.length}` },
+    {
+      id: 'logs',
+      label: $t('gateway.tabs.logs'),
+      icon: 'terminal',
+      count: logs.length,
+      dot: logErrorCount > 0,
+      dotTone: 'danger',
+      separatorBefore: true,
+    },
+  ]
+
+  $: currentSdkSnippet = (() => {
+    // Re-evaluate reactively when route or sdkLang changes
+    void selectedRoute
+    void rSlug
+    void rMethod
+    void rUpstreamUrl
+    void activeBaseUrl
+    void gwConfig
+    return buildClientFallbackSnippet(sdkLang)
+  })()
+
+  function handleGatewayTabChange(nextId) {
+    activeTab = nextId
+    if (nextId === 'logs') {
+      loadGatewayLogs()
+    } else if (nextId === 'workers') {
+      loadWorkersAndStatuses()
+    } else if (nextId === 'devices' || nextId === 'signers') {
+      void refreshDevicesShared()
+    }
+  }
 
   function routeMatchesWorkspace(route, ws) {
     if (!route || !ws) return true
@@ -981,19 +1170,6 @@ rpc.exports = {
     }
   }
 
-  function downloadTextFile(filename, content, mime = 'text/plain;charset=utf-8') {
-    if (!content) return
-    const blob = new Blob([content], { type: mime })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
-  }
-
   function shellSingleQuote(str) {
     return `'${String(str ?? '').replace(/'/g, `'\\''`)}'`
   }
@@ -1173,14 +1349,44 @@ rpc.exports = {
     cfgCapturePayloads = gwConfig.capture_payloads === undefined ? true : Boolean(gwConfig.capture_payloads)
   }
 
-  function toggleConfigDrawer() {
-    showConfigDrawer = !showConfigDrawer
-    if (showConfigDrawer) {
-      showOpenApiDrawer = false
-      showPromDrawer = false
-      showDockerDrawer = false
-      syncConfigDrawerDraft()
+  async function openOpsDrawer(tab = 'openapi', forceOpen = false) {
+    if (!forceOpen && opsDrawerOpen && opsDrawerTab === tab) {
+      opsDrawerOpen = false
+      return
     }
+    opsDrawerTab = tab
+    opsDrawerOpen = true
+    await loadOpsDrawerTabData(tab)
+  }
+
+  async function loadOpsDrawerTabData(tab) {
+    if (tab === 'config') {
+      syncConfigDrawerDraft()
+    } else if (tab === 'openapi') {
+      await loadOpenApiSpec()
+    } else if (tab === 'prometheus') {
+      await loadPromMetrics()
+    } else if (tab === 'docker') {
+      await loadDockerBundle()
+    }
+  }
+
+  function handleOpsDrawerTabChange(nextTab) {
+    opsDrawerTab = nextTab
+    void loadOpsDrawerTabData(nextTab)
+  }
+
+  function toggleConfigDrawer() {
+    void openOpsDrawer('config', false)
+  }
+
+  function toggleExportDeployDrawer() {
+    if (opsDrawerOpen && opsDrawerTab !== 'config') {
+      opsDrawerOpen = false
+      return
+    }
+    const target = opsDrawerTab !== 'config' ? opsDrawerTab : 'openapi'
+    void openOpsDrawer(target, true)
   }
 
   function addApiKey() {
@@ -1236,7 +1442,7 @@ rpc.exports = {
         gwConfig = { ...gwConfig, capture_payloads: payload.capture_payloads }
       }
       toast.success(translate('gateway.toast.configSaved'))
-      showConfigDrawer = false
+      opsDrawerOpen = false
     } catch (e) {
       toast.error(translate('gateway.toast.configFailed', { err: e?.message || e }))
     } finally {
@@ -1273,15 +1479,7 @@ rpc.exports = {
   }
 
   async function openOpenApiDrawer(forceOpen = true) {
-    if (!forceOpen && showOpenApiDrawer) {
-      showOpenApiDrawer = false
-      return
-    }
-    showOpenApiDrawer = true
-    showConfigDrawer = false
-    showPromDrawer = false
-    showDockerDrawer = false
-    await loadOpenApiSpec()
+    await openOpsDrawer('openapi', forceOpen)
   }
 
   async function loadOpenApiSpec() {
@@ -1298,22 +1496,18 @@ rpc.exports = {
     }
   }
 
-  function downloadOpenApiSpec() {
+  async function downloadOpenApiSpec() {
     if (!openApiSpec) return
-    downloadTextFile('cap-gateway-openapi.json', openApiSpec, 'application/json;charset=utf-8')
-    toast.success(translate('gateway.toast.openApiDownloaded'))
+    await saveTextArtifact({
+      filename: 'cap-gateway-openapi.json',
+      content: openApiSpec,
+      mime: 'application/json;charset=utf-8',
+      toastLabel: translate('gateway.toast.openApiDownloaded'),
+    })
   }
 
   async function openPromDrawer(forceOpen = true) {
-    if (!forceOpen && showPromDrawer) {
-      showPromDrawer = false
-      return
-    }
-    showPromDrawer = true
-    showConfigDrawer = false
-    showOpenApiDrawer = false
-    showDockerDrawer = false
-    await loadPromMetrics()
+    await openOpsDrawer('prometheus', forceOpen)
   }
 
   async function loadPromMetrics() {
@@ -1330,22 +1524,18 @@ rpc.exports = {
     }
   }
 
-  function downloadPromMetrics() {
+  async function downloadPromMetrics() {
     if (!promMetrics) return
-    downloadTextFile('cap-gateway-metrics.prom', promMetrics, 'text/plain;charset=utf-8')
-    toast.success(translate('gateway.toast.promDownloaded'))
+    await saveTextArtifact({
+      filename: 'cap-gateway-metrics.prom',
+      content: promMetrics,
+      mime: 'text/plain;charset=utf-8',
+      toastLabel: translate('gateway.toast.promDownloaded'),
+    })
   }
 
   async function openDockerDrawer(forceOpen = true) {
-    if (!forceOpen && showDockerDrawer) {
-      showDockerDrawer = false
-      return
-    }
-    showDockerDrawer = true
-    showConfigDrawer = false
-    showOpenApiDrawer = false
-    showPromDrawer = false
-    await loadDockerBundle()
+    await openOpsDrawer('docker', forceOpen)
   }
 
   async function loadDockerBundle() {
@@ -1370,14 +1560,20 @@ rpc.exports = {
 
   function copyActiveDockerFile() {
     if (!activeDockerContent) return
-    copyToClipboard(activeDockerContent, translate('gateway.toast.dockerCopied', { file: activeDockerFilename }))
+    void copyTextWithFeedback(activeDockerContent, {
+      label: translate('gateway.toast.dockerCopied', { file: activeDockerFilename }),
+    })
   }
 
-  function downloadActiveDockerFile() {
+  async function downloadActiveDockerFile() {
     if (!activeDockerContent) return
     const file = activeDockerFilename
-    downloadTextFile(file, activeDockerContent, 'text/plain;charset=utf-8')
-    toast.success(translate('gateway.toast.dockerDownloaded', { file }))
+    await saveTextArtifact({
+      filename: file,
+      content: activeDockerContent,
+      mime: 'text/plain;charset=utf-8',
+      toastLabel: translate('gateway.toast.dockerDownloaded', { file }),
+    })
   }
 
   // ==================== Sub-tab 1: Service Routes & Live Tester ====================
@@ -1624,38 +1820,10 @@ rpc.exports = {
     })
   }
 
-  async function browseMtlsPemFile(field) {
-    const app = api()
-    if (typeof app?.OpenFileDialog !== 'function') {
-      toast.info(translate('gateway.routes.editor.browsePemTitle'))
-      return
-    }
-    const title =
-      field === 'cert'
-        ? translate('gateway.routes.editor.mtlsCertPath')
-        : field === 'key'
-          ? translate('gateway.routes.editor.mtlsKeyPath')
-          : translate('gateway.routes.editor.mtlsCaPath')
-    try {
-      const picked = await app.OpenFileDialog(title, ['pem', 'crt', 'cer', 'key'])
-      const clean = String(picked || '').trim()
-      if (!clean) return
-      if (field === 'cert') {
-        rMtlsCertPath = clean
-        mtlsValidateSeq++
-        mtlsValidation = null
-        validatingMtls = false
-      } else if (field === 'key') {
-        rMtlsKeyPath = clean
-        mtlsValidateSeq++
-        mtlsValidation = null
-        validatingMtls = false
-      } else if (field === 'ca') {
-        rMtlsCaPath = clean
-      }
-    } catch (e) {
-      toast.error(translate('gateway.toast.actionFailed', { err: e?.message || e }))
-    }
+  function resetMtlsValidation() {
+    mtlsValidateSeq++
+    mtlsValidation = null
+    validatingMtls = false
   }
 
   async function saveCurrentRoute() {
@@ -2799,7 +2967,7 @@ rpc.exports = {
       if (count > 0 && synced[0]) {
         selectDevice(devices.find((d) => d.id === synced[0].id) || synced[0])
       }
-      await refreshStatus()
+      await Promise.all([refreshStatus(), refreshDevicesShared({ force: true })])
     } catch (e) {
       toast.error(translate('gateway.toast.deviceOpFailed', { err: e?.message || e }))
     } finally {
@@ -3656,6 +3824,7 @@ rpc.exports = {
 
   onMount(async () => {
     subscribeEvents()
+    void refreshDevicesShared()
     await loadAllData()
     if (destroyed) return
     workerPollTimer = setInterval(() => {
@@ -3751,7 +3920,7 @@ rpc.exports = {
         variant="secondary"
         size="sm"
         icon={gwConfig.require_auth ? 'lock' : 'unlock'}
-        active={showConfigDrawer}
+        active={opsDrawerOpen && opsDrawerTab === 'config'}
         on:click={toggleConfigDrawer}
       >
         <span>{$t('gateway.topbar.apiAuth')}</span>
@@ -3763,402 +3932,243 @@ rpc.exports = {
       <Button
         variant="secondary"
         size="sm"
-        icon="file-code"
-        active={showOpenApiDrawer}
-        on:click={() => openOpenApiDrawer(false)}
-      >
-        {$t('gateway.topbar.openApi')}
-      </Button>
-
-      <Button
-        variant="secondary"
-        size="sm"
-        icon="radar"
-        active={showPromDrawer}
-        on:click={() => openPromDrawer(false)}
-      >
-        {$t('gateway.topbar.prometheus')}
-      </Button>
-
-      <Button
-        variant="secondary"
-        size="sm"
         icon="box"
-        active={showDockerDrawer}
-        on:click={() => openDockerDrawer(false)}
+        iconRight={opsDrawerOpen && opsDrawerTab !== 'config' ? 'chevron-up' : 'chevron-down'}
+        active={opsDrawerOpen && opsDrawerTab !== 'config'}
+        on:click={toggleExportDeployDrawer}
       >
-        {$t('gateway.topbar.docker')}
+        {$t('ui.exportDeploy')}
       </Button>
-
-      <Button
-        variant="ghost"
-        size="sm"
-        icon="refresh"
-        iconOnly
-        loading={refreshingAll}
-        title={$t('gateway.topbar.refreshAll')}
-        on:click={loadAllData}
-      />
     </div>
   </section>
 
-  <!-- Collapsible Drawer: API Key Auth & Gateway Config -->
-  {#if showConfigDrawer}
-    <section class="top-drawer cap-card">
-      <div class="drawer-head">
-        <div>
-          <div class="drawer-title">{$t('gateway.configDrawer.title')}</div>
-          <div class="drawer-sub">{$t('gateway.configDrawer.subtitle')}</div>
-        </div>
-        <Button variant="ghost" size="xs" icon="x" on:click={() => (showConfigDrawer = false)}>
-          {$t('gateway.configDrawer.close')}
-        </Button>
-      </div>
+  <!-- Unified Ops & Export Drawer: Auth & Config | OpenAPI | Prometheus | Docker -->
+  <div class="gw-ops-drawer-wrap" class:open={opsDrawerOpen}>
+    <CollapsibleDrawer
+      bind:open={opsDrawerOpen}
+      title={opsDrawerTitle}
+      subtitle={opsDrawerSubtitle}
+      icon={opsDrawerIcon}
+      compact={true}
+    >
+        <svelte:fragment slot="headerActions">
+          <SegmentedTabs
+            items={opsDrawerTabs}
+            active={opsDrawerTab}
+            variant="segmented"
+            size="xs"
+            on:change={(e) => handleOpsDrawerTabChange(e.detail.id)}
+          />
+        </svelte:fragment>
 
-      <div class="cfg-drawer-grid">
-        <div class="cfg-col">
-          <div class="switch-row">
-            <div>
-              <div class="f-label">{$t('gateway.configDrawer.requireAuth')}</div>
-              <div class="f-hint">{$t('gateway.configDrawer.requireAuthHint')}</div>
-            </div>
-            <label class="switch">
-              <input type="checkbox" bind:checked={cfgRequireAuth} />
-              <span class="switch-track"></span>
-            </label>
-          </div>
+        {#if opsDrawerTab === 'config'}
+          <div class="cfg-drawer-grid">
+            <div class="cfg-col">
+              <div class="switch-row">
+                <div>
+                  <div class="f-label">{$t('gateway.configDrawer.requireAuth')}</div>
+                  <div class="f-hint">{$t('gateway.configDrawer.requireAuthHint')}</div>
+                </div>
+                <ToggleSwitch bind:checked={cfgRequireAuth} size="xs" />
+              </div>
 
-          <div class="f-block">
-            <div class="label-row">
-              <span class="f-label">{$t('gateway.configDrawer.apiKeys')}</span>
-              <div class="inline-actions">
-                <Button variant="ghost" size="xs" icon={cfgRevealKeys ? 'eye-off' : 'eye'} on:click={() => (cfgRevealKeys = !cfgRevealKeys)} />
-                <Button variant="secondary" size="xs" icon="key" on:click={generateApiKey}>
-                  {$t('gateway.configDrawer.generateKey')}
-                </Button>
+              <div class="f-block">
+                <div class="label-row">
+                  <span class="f-label">{$t('gateway.configDrawer.apiKeys')}</span>
+                  <div class="inline-actions">
+                    <Button variant="ghost" size="xs" icon={cfgRevealKeys ? 'eye-off' : 'eye'} on:click={() => (cfgRevealKeys = !cfgRevealKeys)} />
+                    <Button variant="secondary" size="xs" icon="key" on:click={generateApiKey}>
+                      {$t('gateway.configDrawer.generateKey')}
+                    </Button>
+                  </div>
+                </div>
+
+                <div class="key-add-row">
+                  <input
+                    type="text"
+                    class="cap-input mono flex-1"
+                    bind:value={cfgNewKey}
+                    placeholder={$t('gateway.configDrawer.addKeyPlaceholder')}
+                    on:keydown={(e) => { if (e.key === 'Enter') addApiKey() }}
+                  />
+                  <Button variant="secondary" size="xs" icon="plus" on:click={addApiKey}>
+                    {$t('gateway.configDrawer.addKey')}
+                  </Button>
+                </div>
+
+                {#if cfgApiKeys.length === 0}
+                  <div class="empty-inline">{$t('gateway.configDrawer.noKeys')}</div>
+                {:else}
+                  <div class="key-list">
+                    {#each cfgApiKeys as k (k)}
+                      <div class="key-chip mono">
+                        <span class="truncate">{maskKey(k)}</span>
+                        <button type="button" class="chip-icon-btn" on:click={() => copyToClipboard(k)} title="Copy">
+                          <Icon name="copy" size={11} />
+                        </button>
+                        <button type="button" class="chip-icon-btn danger" on:click={() => removeApiKey(k)} title="Remove">
+                          <Icon name="x" size={11} />
+                        </button>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
               </div>
             </div>
 
-            <div class="key-add-row">
-              <input
-                type="text"
-                class="cap-input mono flex-1"
-                bind:value={cfgNewKey}
-                placeholder={$t('gateway.configDrawer.addKeyPlaceholder')}
-                on:keydown={(e) => { if (e.key === 'Enter') addApiKey() }}
-              />
-              <Button variant="secondary" size="xs" icon="plus" on:click={addApiKey}>
-                {$t('gateway.configDrawer.addKey')}
+            <div class="cfg-col">
+              <label class="f-block">
+                <span class="f-label">{$t('gateway.configDrawer.corsOrigins')}</span>
+                <textarea
+                  class="cap-textarea mono"
+                  rows="3"
+                  bind:value={cfgCorsText}
+                  placeholder={$t('gateway.configDrawer.corsPlaceholder')}
+                ></textarea>
+              </label>
+
+              <label class="f-block narrow-field">
+                <span class="f-label">{$t('gateway.configDrawer.maxLogs')}</span>
+                <input type="number" min="50" max="10000" class="cap-input mono tabular-nums" bind:value={cfgMaxLogs} />
+              </label>
+
+              <div class="switch-row">
+                <div>
+                  <div class="f-label">{$t('gateway.configDrawer.capturePayloads')}</div>
+                  <div class="f-hint">{$t('gateway.configDrawer.capturePayloadsHint')}</div>
+                </div>
+                <ToggleSwitch bind:checked={cfgCapturePayloads} size="xs" />
+              </div>
+            </div>
+          </div>
+          <div class="ops-config-foot">
+            <div class="ctrl-spacer"></div>
+            <Button variant="primary" size="sm" icon="save" loading={savingConfig} on:click={saveGatewayConfig}>
+              {$t('gateway.configDrawer.save')}
+            </Button>
+          </div>
+        {:else if opsDrawerTab === 'openapi'}
+          <div class="ops-toolbar">
+            <div class="openapi-meta mono">
+              <span>{$t('gateway.openApiDrawer.liveEndpoint')}</span>
+              <span class="accent-text">{activeBaseUrl}/openapi.json</span>
+            </div>
+            <div class="inline-actions">
+              <Button variant="ghost" size="xs" icon="refresh" loading={loadingOpenApi} on:click={loadOpenApiSpec}>
+                {$t('gateway.openApiDrawer.refresh')}
+              </Button>
+              <Button variant="secondary" size="xs" icon="copy" disabled={!openApiSpec} on:click={() => copyToClipboard(openApiSpec, translate('gateway.toast.openApiCopied'))}>
+                {$t('gateway.openApiDrawer.copyJson')}
+              </Button>
+              <Button variant="primary" size="xs" icon="download" disabled={!openApiSpec} on:click={downloadOpenApiSpec}>
+                {$t('gateway.openApiDrawer.downloadJson')}
               </Button>
             </div>
-
-            {#if cfgApiKeys.length === 0}
-              <div class="empty-inline">{$t('gateway.configDrawer.noKeys')}</div>
-            {:else}
-              <div class="key-list">
-                {#each cfgApiKeys as k (k)}
-                  <div class="key-chip mono">
-                    <span class="truncate">{maskKey(k)}</span>
-                    <button type="button" class="chip-icon-btn" on:click={() => copyToClipboard(k)} title="Copy">
-                      <Icon name="copy" size={11} />
-                    </button>
-                    <button type="button" class="chip-icon-btn danger" on:click={() => removeApiKey(k)} title="Remove">
-                      <Icon name="x" size={11} />
-                    </button>
-                  </div>
-                {/each}
-              </div>
-            {/if}
           </div>
-        </div>
-
-        <div class="cfg-col">
-          <label class="f-block">
-            <span class="f-label">{$t('gateway.configDrawer.corsOrigins')}</span>
-            <textarea
-              class="cap-textarea mono"
-              rows="3"
-              bind:value={cfgCorsText}
-              placeholder={$t('gateway.configDrawer.corsPlaceholder')}
-            ></textarea>
-          </label>
-
-          <label class="f-block narrow-field">
-            <span class="f-label">{$t('gateway.configDrawer.maxLogs')}</span>
-            <input type="number" min="50" max="10000" class="cap-input mono tabular-nums" bind:value={cfgMaxLogs} />
-          </label>
-
-          <div class="switch-row">
-            <div>
-              <div class="f-label">{$t('gateway.configDrawer.capturePayloads')}</div>
-              <div class="f-hint">{$t('gateway.configDrawer.capturePayloadsHint')}</div>
+          <CodePayloadViewer
+            content={loadingOpenApi ? $t('gateway.openApiDrawer.loading') : openApiSpec}
+            emptyText={$t('gateway.openApiDrawer.empty')}
+            language="json"
+            filename="cap-gateway-openapi.json"
+            searchable={true}
+            compact={true}
+            maxHeight="240px"
+          />
+        {:else if opsDrawerTab === 'prometheus'}
+          <div class="ops-toolbar">
+            <div class="openapi-meta mono">
+              <span>{$t('gateway.promDrawer.liveEndpoint')}</span>
+              <span class="accent-text">{activeBaseUrl}/metrics/prometheus</span>
             </div>
-            <label class="switch">
-              <input type="checkbox" bind:checked={cfgCapturePayloads} />
-              <span class="switch-track"></span>
-            </label>
+            <div class="inline-actions">
+              <Button variant="ghost" size="xs" icon="refresh" loading={loadingProm} on:click={loadPromMetrics}>
+                {$t('gateway.promDrawer.refresh')}
+              </Button>
+              <Button variant="secondary" size="xs" icon="copy" disabled={!promMetrics} on:click={() => copyToClipboard(promMetrics, translate('gateway.toast.promCopied'))}>
+                {$t('gateway.promDrawer.copy')}
+              </Button>
+              <Button variant="primary" size="xs" icon="download" disabled={!promMetrics} on:click={downloadPromMetrics}>
+                {$t('gateway.promDrawer.download')}
+              </Button>
+            </div>
           </div>
-        </div>
-      </div>
-
-      <div class="drawer-foot">
-        <div class="ctrl-spacer"></div>
-        <Button variant="primary" size="sm" icon="save" loading={savingConfig} on:click={saveGatewayConfig}>
-          {$t('gateway.configDrawer.save')}
-        </Button>
-      </div>
-    </section>
-  {/if}
-
-  <!-- Collapsible Drawer: OpenAPI 3.0 Spec -->
-  {#if showOpenApiDrawer}
-    <section class="top-drawer cap-card">
-      <div class="drawer-head">
-        <div>
-          <div class="drawer-title">{$t('gateway.openApiDrawer.title')}</div>
-          <div class="drawer-sub">{$t('gateway.openApiDrawer.subtitle')}</div>
-        </div>
-        <div class="inline-actions">
-          <Button variant="ghost" size="xs" icon="refresh" loading={loadingOpenApi} on:click={loadOpenApiSpec}>
-            {$t('gateway.openApiDrawer.refresh')}
-          </Button>
-          <Button variant="secondary" size="xs" icon="copy" disabled={!openApiSpec} on:click={() => copyToClipboard(openApiSpec, translate('gateway.toast.openApiCopied'))}>
-            {$t('gateway.openApiDrawer.copyJson')}
-          </Button>
-          <Button variant="primary" size="xs" icon="download" disabled={!openApiSpec} on:click={downloadOpenApiSpec}>
-            {$t('gateway.openApiDrawer.downloadJson')}
-          </Button>
-          <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showOpenApiDrawer = false)} />
-        </div>
-      </div>
-
-      <div class="openapi-meta mono">
-        <span>{$t('gateway.openApiDrawer.liveEndpoint')}</span>
-        <span class="accent-text">{activeBaseUrl}/openapi.json</span>
-      </div>
-
-      <pre class="openapi-pre mono">{loadingOpenApi ? $t('gateway.openApiDrawer.loading') : (openApiSpec || $t('gateway.openApiDrawer.empty'))}</pre>
-    </section>
-  {/if}
-
-  <!-- Collapsible Drawer: Prometheus Metrics -->
-  {#if showPromDrawer}
-    <section class="top-drawer cap-card">
-      <div class="drawer-head">
-        <div>
-          <div class="drawer-title">{$t('gateway.promDrawer.title')}</div>
-          <div class="drawer-sub">{$t('gateway.promDrawer.subtitle')}</div>
-        </div>
-        <div class="inline-actions">
-          <Button variant="ghost" size="xs" icon="refresh" loading={loadingProm} on:click={loadPromMetrics}>
-            {$t('gateway.promDrawer.refresh')}
-          </Button>
-          <Button variant="secondary" size="xs" icon="copy" disabled={!promMetrics} on:click={() => copyToClipboard(promMetrics, translate('gateway.toast.promCopied'))}>
-            {$t('gateway.promDrawer.copy')}
-          </Button>
-          <Button variant="primary" size="xs" icon="download" disabled={!promMetrics} on:click={downloadPromMetrics}>
-            {$t('gateway.promDrawer.download')}
-          </Button>
-          <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showPromDrawer = false)} />
-        </div>
-      </div>
-
-      <div class="openapi-meta mono">
-        <span>{$t('gateway.promDrawer.liveEndpoint')}</span>
-        <span class="accent-text">{activeBaseUrl}/metrics/prometheus</span>
-      </div>
-
-      <pre class="openapi-pre mono">{loadingProm ? $t('gateway.promDrawer.loading') : (promMetrics || $t('gateway.promDrawer.empty'))}</pre>
-    </section>
-  {/if}
-
-  <!-- Collapsible Drawer: Docker / Headless Deployment Bundle -->
-  {#if showDockerDrawer}
-    <section class="top-drawer cap-card">
-      <div class="drawer-head">
-        <div>
-          <div class="drawer-title">{$t('gateway.dockerDrawer.title')}</div>
-          <div class="drawer-sub">{$t('gateway.dockerDrawer.subtitle')}</div>
-        </div>
-        <div class="inline-actions">
-          <Button variant="ghost" size="xs" icon="refresh" loading={loadingDocker} on:click={loadDockerBundle}>
-            {$t('gateway.dockerDrawer.regenerate')}
-          </Button>
-          <Button variant="secondary" size="xs" icon="copy" disabled={!activeDockerContent} on:click={copyActiveDockerFile}>
-            {$t('gateway.dockerDrawer.copyFile', { file: activeDockerFilename })}
-          </Button>
-          <Button variant="primary" size="xs" icon="download" disabled={!activeDockerContent} on:click={downloadActiveDockerFile}>
-            {$t('gateway.dockerDrawer.downloadFile', { file: activeDockerFilename })}
-          </Button>
-          <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showDockerDrawer = false)} />
-        </div>
-      </div>
-
-      <div class="docker-bar">
-        <div class="seg-mini">
-          <button type="button" class="seg-mini-btn mono" class:active={dockerTab === 'dockerfile'} on:click={() => (dockerTab = 'dockerfile')}>
-            {$t('gateway.dockerDrawer.dockerfileTab')}
-          </button>
-          <button type="button" class="seg-mini-btn mono" class:active={dockerTab === 'compose'} on:click={() => (dockerTab = 'compose')}>
-            {$t('gateway.dockerDrawer.composeTab')}
-          </button>
-        </div>
-        <div class="openapi-meta mono">
-          <span>{$t('gateway.dockerDrawer.listenMeta')}</span>
-          <span class="accent-text">{dockerBundle?.listen_addr || listenAddr}</span>
-          <span class="kpi-sep">·</span>
-          <span>{$t('gateway.dockerDrawer.headlessHint')}</span>
-          <span class="accent-text">cap gateway serve --addr {dockerBundle?.listen_addr || listenAddr}</span>
-        </div>
-      </div>
-
-      <pre class="openapi-pre mono">{loadingDocker ? $t('gateway.dockerDrawer.loading') : (activeDockerContent || $t('gateway.dockerDrawer.empty'))}</pre>
-    </section>
-  {/if}
-
-  <!-- 2. 5-KPI Telemetry Strip + Pro Telemetry Badges -->
-  <section class="kpi-strip">
-    <div class="kpi-card">
-      <div class="kpi-head">
-        <span class="kpi-label">{$t('gateway.kpi.totalRequests')}</span>
-        <Icon name="activity" size={13} />
-      </div>
-      <div class="kpi-val mono tabular-nums">{(stats.total_requests || 0).toLocaleString()}</div>
-      <div class="kpi-sub mono tabular-nums">
-        {$t('gateway.kpi.rateLimitedMeta', { rl: stats.rate_limited || 0, auth: stats.auth_failures || 0 })}
-      </div>
+          <CodePayloadViewer
+            content={loadingProm ? $t('gateway.promDrawer.loading') : promMetrics}
+            emptyText={$t('gateway.promDrawer.empty')}
+            language="text"
+            filename="cap-gateway-metrics.prom"
+            searchable={true}
+            compact={true}
+            maxHeight="240px"
+          />
+        {:else if opsDrawerTab === 'docker'}
+          <div class="docker-bar">
+            <div class="seg-mini">
+              <button type="button" class="seg-mini-btn mono" class:active={dockerTab === 'dockerfile'} on:click={() => (dockerTab = 'dockerfile')}>
+                {$t('gateway.dockerDrawer.dockerfileTab')}
+              </button>
+              <button type="button" class="seg-mini-btn mono" class:active={dockerTab === 'compose'} on:click={() => (dockerTab = 'compose')}>
+                {$t('gateway.dockerDrawer.composeTab')}
+              </button>
+            </div>
+            <div class="openapi-meta mono">
+              <span>{$t('gateway.dockerDrawer.listenMeta')}</span>
+              <span class="accent-text">{dockerBundle?.listen_addr || listenAddr}</span>
+              <span class="kpi-sep">·</span>
+              <span>{$t('gateway.dockerDrawer.headlessHint')}</span>
+              <span class="accent-text">cap gateway serve --addr {dockerBundle?.listen_addr || listenAddr}</span>
+            </div>
+            <div class="inline-actions">
+              <Button variant="ghost" size="xs" icon="refresh" loading={loadingDocker} on:click={loadDockerBundle}>
+                {$t('gateway.dockerDrawer.regenerate')}
+              </Button>
+              <Button variant="secondary" size="xs" icon="copy" disabled={!activeDockerContent} on:click={copyActiveDockerFile}>
+                {$t('gateway.dockerDrawer.copyFile', { file: activeDockerFilename })}
+              </Button>
+              <Button variant="primary" size="xs" icon="download" disabled={!activeDockerContent} on:click={downloadActiveDockerFile}>
+                {$t('gateway.dockerDrawer.downloadFile', { file: activeDockerFilename })}
+              </Button>
+            </div>
+          </div>
+          <CodePayloadViewer
+            content={loadingDocker ? $t('gateway.dockerDrawer.loading') : activeDockerContent}
+            emptyText={$t('gateway.dockerDrawer.empty')}
+            language={dockerTab === 'compose' ? 'yaml' : 'dockerfile'}
+            filename={activeDockerFilename}
+            searchable={true}
+            compact={true}
+            maxHeight="240px"
+          />
+        {/if}
+      </CollapsibleDrawer>
     </div>
 
-    <div class="kpi-card">
-      <div class="kpi-head">
-        <span class="kpi-label">{$t('gateway.kpi.successRate')}</span>
-        <Icon name="check-circle" size={13} />
-      </div>
-      <div class="kpi-val mono tabular-nums {successRateClass}">{successRateText}</div>
-      <div class="kpi-sub mono tabular-nums">
-        {$t('gateway.kpi.okErrMeta', { ok: stats.success_requests || 0, err: stats.error_requests || 0 })}
-      </div>
-    </div>
+  <!-- 2. Unified Single-Row Telemetry MetricStrip -->
+  <div class="gw-metrics-wrap">
+    <MetricStrip items={gatewayMetrics} compact={true}>
+      <svelte:fragment slot="right">
+        <Button
+          variant="ghost"
+          size="xs"
+          icon="refresh"
+          iconOnly
+          loading={refreshingAll}
+          title={$t('gateway.topbar.refreshAll')}
+          on:click={loadAllData}
+        />
+      </svelte:fragment>
+    </MetricStrip>
+  </div>
 
-    <div class="kpi-card">
-      <div class="kpi-head">
-        <span class="kpi-label">{$t('gateway.kpi.avgLatency')}</span>
-        <Icon name="clock" size={13} />
-      </div>
-      <div class="kpi-val mono tabular-nums">
-        {stats.total_requests > 0 ? formatDuration(stats.avg_latency_ms) : '—'}
-      </div>
-      <div class="kpi-sub">{$t('gateway.kpi.signerPipeline')}</div>
-    </div>
-
-    <div class="kpi-card">
-      <div class="kpi-head">
-        <span class="kpi-label">{$t('gateway.kpi.healthyProxies')}</span>
-        <Icon name="globe" size={13} />
-      </div>
-      <div class="kpi-val mono tabular-nums">
-        <span class:kpi-good={displayHealthyProxies > 0}>{displayHealthyProxies}</span><span class="kpi-slash">/{displayActiveProxies}</span>
-      </div>
-      <div class="kpi-sub mono tabular-nums">
-        {$t('gateway.kpi.activeNodesMeta', { enabled: displayActiveProxies, total: stats.proxy_total || proxies.length })}
-      </div>
-    </div>
-
-    <div class="kpi-card">
-      <div class="kpi-head">
-        <span class="kpi-label">{$t('gateway.kpi.devicesRoutes')}</span>
-        <Icon name="layers" size={13} />
-      </div>
-      <div class="kpi-val mono tabular-nums">
-        {stats.device_enabled || 0}<span class="kpi-slash">/{stats.device_total || devices.length}</span>
-        <span class="kpi-sep">·</span>
-        {stats.route_enabled || 0}<span class="kpi-slash">/{stats.route_total || routes.length}</span>
-      </div>
-      <div class="kpi-sub mono tabular-nums">
-        {$t('gateway.kpi.devicesRoutesMeta', {
-          devices: stats.device_total || devices.length,
-          routes: stats.route_total || routes.length,
-          signers: stats.signer_total || signers.length,
-        })}
-      </div>
-    </div>
-  </section>
-
-  <!-- Compact Pro Live Badges Strip -->
-  <section class="pro-kpi-strip">
-    <button type="button" class="pro-kpi-pill" on:click={() => (activeTab = 'accounts')}>
-      <Icon name="shield" size={12} />
-      <span class="pk-label">{$t('gateway.kpi.activeAccounts')}</span>
-      <Badge variant={displayActiveAccounts > 0 ? 'success' : 'neutral'} size="xs" mono>
-        {displayActiveAccounts}/{displayTotalAccounts}
-      </Badge>
-    </button>
-
-    <button type="button" class="pro-kpi-pill" on:click={() => { activeTab = 'workers'; loadWorkersAndStatuses() }}>
-      <Icon name="cpu" size={12} />
-      <span class="pk-label">{$t('gateway.kpi.healthyWorkers')}</span>
-      <Badge variant={displayHealthyWorkers > 0 ? 'success' : (displayTotalWorkers > 0 ? 'warning' : 'neutral')} size="xs" mono>
-        {displayHealthyWorkers}/{displayTotalWorkers}
-      </Badge>
-    </button>
-
-    <div class="pro-kpi-pill static">
-      <Icon name="database" size={12} />
-      <span class="pk-label">{$t('gateway.kpi.cacheHits')}</span>
-      <Badge variant={(stats.cache_hits || 0) > 0 ? 'info' : 'neutral'} size="xs" mono>
-        {$t('gateway.kpi.cacheRatio', { hits: stats.cache_hits || 0, misses: stats.cache_misses || 0 })}
-      </Badge>
-    </div>
-
-    <div class="pro-kpi-pill static">
-      <Icon name="alert-triangle" size={12} />
-      <span class="pk-label">{$t('gateway.kpi.openCircuits')}</span>
-      <Badge variant={displayOpenCircuits > 0 ? 'danger' : 'success'} size="xs" dot={displayOpenCircuits > 0} mono>
-        {displayOpenCircuits}
-      </Badge>
-    </div>
-  </section>
-
-  <!-- 3. Sub-tab Switcher Bar -->
-  <div class="subtab-bar" role="tablist">
-    <button type="button" role="tab" aria-selected={activeTab === 'routes'} class="subtab-btn" class:active={activeTab === 'routes'} on:click={() => (activeTab = 'routes')}>
-      <Icon name="link" size={13} />
-      <span>{$t('gateway.tabs.routes')}</span>
-      <span class="tab-cnt mono tabular-nums">{routes.length}</span>
-    </button>
-    <button type="button" role="tab" aria-selected={activeTab === 'proxies'} class="subtab-btn" class:active={activeTab === 'proxies'} on:click={() => (activeTab = 'proxies')}>
-      <Icon name="globe" size={13} />
-      <span>{$t('gateway.tabs.proxies')}</span>
-      <span class="tab-cnt mono tabular-nums">{displayHealthyProxies}/{proxies.length}</span>
-    </button>
-    <button type="button" role="tab" aria-selected={activeTab === 'devices'} class="subtab-btn" class:active={activeTab === 'devices'} on:click={() => (activeTab = 'devices')}>
-      <Icon name="smartphone" size={13} />
-      <span>{$t('gateway.tabs.devices')}</span>
-      <span class="tab-cnt mono tabular-nums">{devices.length}</span>
-    </button>
-    <button type="button" role="tab" aria-selected={activeTab === 'signers'} class="subtab-btn" class:active={activeTab === 'signers'} on:click={() => (activeTab = 'signers')}>
-      <Icon name="key" size={13} />
-      <span>{$t('gateway.tabs.signers')}</span>
-      <span class="tab-cnt mono tabular-nums">{signers.length}</span>
-    </button>
-    <button type="button" role="tab" aria-selected={activeTab === 'logs'} class="subtab-btn" class:active={activeTab === 'logs'} on:click={() => { activeTab = 'logs'; loadGatewayLogs() }}>
-      <Icon name="terminal" size={13} />
-      <span>{$t('gateway.tabs.logs')}</span>
-      <span class="tab-cnt mono tabular-nums">{logs.length}</span>
-      {#if logErrorCount > 0}
-        <span class="tab-err-dot"></span>
-      {/if}
-    </button>
-    <button type="button" role="tab" aria-selected={activeTab === 'accounts'} class="subtab-btn" class:active={activeTab === 'accounts'} on:click={() => (activeTab = 'accounts')}>
-      <Icon name="shield" size={13} />
-      <span>{$t('gateway.tabs.accounts')}</span>
-      <span class="tab-cnt mono tabular-nums">{displayActiveAccounts}/{accounts.length}</span>
-    </button>
-    <button type="button" role="tab" aria-selected={activeTab === 'workers'} class="subtab-btn" class:active={activeTab === 'workers'} on:click={() => { activeTab = 'workers'; loadWorkersAndStatuses() }}>
-      <Icon name="cpu" size={13} />
-      <span>{$t('gateway.tabs.workers')}</span>
-      <span class="tab-cnt mono tabular-nums">{displayHealthyWorkers}/{displayTotalWorkers}</span>
-    </button>
+  <!-- 3. Grouped 7-Tab Switcher Bar -->
+  <div class="subtab-bar">
+    <SegmentedTabs
+      items={gatewayTabs}
+      active={activeTab}
+      variant="underline"
+      size="sm"
+      on:change={(e) => handleGatewayTabChange(e.detail.id)}
+    />
   </div>
 
   <!-- 4. Active Sub-tab Workspace -->
@@ -4169,19 +4179,12 @@ rpc.exports = {
         <!-- Left: Published Routes + Flow Picker -->
         <div slot="primary" class="list-pane">
           <div class="pane-toolbar">
-            <div class="search-box">
-              <Icon name="search" size={12} />
-              <input
-                type="text"
-                class="search-input"
+            <div class="gw-search-flex">
+              <SearchInput
                 bind:value={routeSearch}
+                size="xs"
                 placeholder={$t('gateway.routes.searchPlaceholder')}
               />
-              {#if routeSearch}
-                <button type="button" class="clear-btn" on:click={() => (routeSearch = '')}>
-                  <Icon name="x" size={11} />
-                </button>
-              {/if}
             </div>
             <Button variant="primary" size="xs" icon="plus" on:click={createNewRoute}>
               {$t('gateway.routes.newRoute')}
@@ -4231,15 +4234,11 @@ rpc.exports = {
                 </div>
               </div>
 
-              <div class="search-box compact">
-                <Icon name="search" size={11} />
-                <input
-                  type="text"
-                  class="search-input"
-                  bind:value={flowSearch}
-                  placeholder={$t('gateway.routes.publishFlow.searchPlaceholder')}
-                />
-              </div>
+              <SearchInput
+                bind:value={flowSearch}
+                size="xs"
+                placeholder={$t('gateway.routes.publishFlow.searchPlaceholder')}
+              />
 
               <div class="flow-list">
                 {#if filteredFlows.length === 0}
@@ -4513,25 +4512,25 @@ rpc.exports = {
 
                     {#if vr?.body}
                       <div class="rw-preview-block">
-                        <span class="f-label">{$t('gateway.routes.publishFlow.resultRespPreview')}</span>
-                        <pre class="rw-code-preview mono">{String(vr.body).slice(0, 600)}</pre>
+                        <CodePayloadViewer
+                          title={$t('gateway.routes.publishFlow.resultRespPreview')}
+                          content={String(vr.body).slice(0, 2000)}
+                          language="json"
+                          compact={true}
+                          maxHeight="140px"
+                        />
                       </div>
                     {/if}
 
                     {#if publishResult.curl_example}
                       <div class="rw-preview-block">
-                        <div class="rw-row-between">
-                          <span class="f-label">{$t('gateway.routes.publishFlow.resultCurlLabel')}</span>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            icon="copy"
-                            on:click={() => copyToClipboard(publishResult.curl_example, translate('gateway.toast.curlCopied'))}
-                          >
-                            {$t('gateway.routes.tester.copyCurl')}
-                          </Button>
-                        </div>
-                        <pre class="rw-code-preview mono">{publishResult.curl_example}</pre>
+                        <CodePayloadViewer
+                          title={$t('gateway.routes.publishFlow.resultCurlLabel')}
+                          content={publishResult.curl_example}
+                          language="bash"
+                          compact={true}
+                          maxHeight="120px"
+                        />
                       </div>
                     {/if}
 
@@ -4985,13 +4984,12 @@ rpc.exports = {
                     {/if}
                   </div>
                   <div class="editor-head-actions">
-                    <label class="inline-switch">
-                      <span>{rEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}</span>
-                      <span class="switch">
-                        <input type="checkbox" bind:checked={rEnabled} />
-                        <span class="switch-track"></span>
-                      </span>
-                    </label>
+                    <ToggleSwitch
+                      bind:checked={rEnabled}
+                      size="xs"
+                      label={rEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}
+                      labelPosition="left"
+                    />
                     {#if selectedRoute && !isNewRoute}
                       {#if confirmDeleteRouteId === selectedRoute.id}
                         <Button variant="danger" size="xs" icon="trash" on:click={() => deleteCurrentRoute(selectedRoute.id)}>
@@ -5013,26 +5011,11 @@ rpc.exports = {
                 </div>
 
                 <div class="editor-scroll">
-                  <!-- Core Endpoint & Template Card -->
+                  <!-- Primary Core Card: Method + Upstream + Slug + Name + Signer (fits immediately without scroll) -->
                   <div class="form-card cap-card">
                     <div class="card-head">
                       <span class="card-title">{$t('gateway.routes.editor.sectionCore')}</span>
                       <span class="card-hint mono">{activeBaseUrl}/gw/{rSlug || 'slug'}</span>
-                    </div>
-
-                    <div class="grid-3">
-                      <label class="f-block">
-                        <span class="f-label">{$t('gateway.routes.editor.slug')}</span>
-                        <input type="text" class="cap-input mono" bind:value={rSlug} placeholder="search-items" />
-                      </label>
-                      <label class="f-block">
-                        <span class="f-label">{$t('gateway.routes.editor.name')}</span>
-                        <input type="text" class="cap-input" bind:value={rName} placeholder={$t('gateway.routes.editor.namePlaceholder')} />
-                      </label>
-                      <label class="f-block">
-                        <span class="f-label">{$t('gateway.routes.editor.description')}</span>
-                        <input type="text" class="cap-input" bind:value={rDescription} placeholder={$t('gateway.routes.editor.descriptionPlaceholder')} />
-                      </label>
                     </div>
 
                     <div class="method-url-row">
@@ -5057,90 +5040,15 @@ rpc.exports = {
                       </label>
                     </div>
 
-                    <!-- Clickable Template Variable Chips -->
-                    <div class="tpl-bar">
-                      <span class="tpl-label">{$t('gateway.routes.editor.templateChips')}</span>
-                      <div class="seg-mini">
-                        <button type="button" class="seg-mini-btn" class:active={templateTarget === 'url'} on:click={() => (templateTarget = 'url')}>
-                          {$t('gateway.routes.editor.targetUrl')}
-                        </button>
-                        <button type="button" class="seg-mini-btn" class:active={templateTarget === 'body'} on:click={() => (templateTarget = 'body')}>
-                          {$t('gateway.routes.editor.targetBody')}
-                        </button>
-                      </div>
-                      <div class="tpl-chips">
-                        {#each TEMPLATE_VARS as tv}
-                          <button type="button" class="tpl-chip mono" on:click={() => insertTemplateVar(tv)}>
-                            {tv}
-                          </button>
-                        {/each}
-                      </div>
-                    </div>
-
-                    <!-- Static Headers & Static Query KV Editors -->
-                    <div class="grid-2">
-                      <div class="kv-section">
-                        <div class="label-row">
-                          <span class="f-label">{$t('gateway.routes.editor.staticHeaders')}</span>
-                          <button type="button" class="mini-link" on:click={() => (rStaticHeaders = [...rStaticHeaders, { key: '', value: '' }])}>
-                            + {$t('gateway.routes.editor.addPair')}
-                          </button>
-                        </div>
-                        {#each rStaticHeaders as row, idx (idx)}
-                          <div class="kv-edit-row">
-                            <input type="text" class="cap-input mono kv-key" bind:value={row.key} placeholder={$t('gateway.routes.editor.keyPlaceholder')} />
-                            <input type="text" class="cap-input mono flex-1" bind:value={row.value} placeholder={$t('gateway.routes.editor.valPlaceholder')} />
-                            <button type="button" class="row-del" on:click={() => (rStaticHeaders = rStaticHeaders.filter((_, i) => i !== idx))}>
-                              <Icon name="x" size={12} />
-                            </button>
-                          </div>
-                        {/each}
-                      </div>
-
-                      <div class="kv-section">
-                        <div class="label-row">
-                          <span class="f-label">{$t('gateway.routes.editor.staticQuery')}</span>
-                          <button type="button" class="mini-link" on:click={() => (rStaticQuery = [...rStaticQuery, { key: '', value: '' }])}>
-                            + {$t('gateway.routes.editor.addPair')}
-                          </button>
-                        </div>
-                        {#each rStaticQuery as row, idx (idx)}
-                          <div class="kv-edit-row">
-                            <input type="text" class="cap-input mono kv-key" bind:value={row.key} placeholder={$t('gateway.routes.editor.keyPlaceholder')} />
-                            <input type="text" class="cap-input mono flex-1" bind:value={row.value} placeholder={$t('gateway.routes.editor.valPlaceholder')} />
-                            <button type="button" class="row-del" on:click={() => (rStaticQuery = rStaticQuery.filter((_, i) => i !== idx))}>
-                              <Icon name="x" size={12} />
-                            </button>
-                          </div>
-                        {/each}
-                      </div>
-                    </div>
-
-                    <div class="f-block">
-                      <div class="label-row">
-                        <span class="f-label">{$t('gateway.routes.editor.bodyTemplate')}</span>
-                        <button type="button" class="mini-link" on:click={formatRouteBodyJson}>
-                          {$t('gateway.routes.editor.formatJson')}
-                        </button>
-                      </div>
-                      <textarea
-                        bind:this={bodyInputEl}
-                        class="cap-textarea mono"
-                        rows="3"
-                        bind:value={rBodyTemplate}
-                        on:focus={() => (templateTarget = 'body')}
-                        placeholder={$t('gateway.routes.editor.bodyPlaceholder')}
-                      ></textarea>
-                    </div>
-                  </div>
-
-                  <!-- Pipeline Integration Card -->
-                  <div class="form-card cap-card">
-                    <div class="card-head">
-                      <span class="card-title">{$t('gateway.routes.editor.sectionPipeline')}</span>
-                    </div>
-
                     <div class="grid-3">
+                      <label class="f-block">
+                        <span class="f-label">{$t('gateway.routes.editor.slug')}</span>
+                        <input type="text" class="cap-input mono" bind:value={rSlug} placeholder="search-items" />
+                      </label>
+                      <label class="f-block">
+                        <span class="f-label">{$t('gateway.routes.editor.name')}</span>
+                        <input type="text" class="cap-input" bind:value={rName} placeholder={$t('gateway.routes.editor.namePlaceholder')} />
+                      </label>
                       <label class="f-block">
                         <span class="f-label">{$t('gateway.routes.editor.signer')}</span>
                         <select class="cap-input" bind:value={rSignerId}>
@@ -5150,48 +5058,180 @@ rpc.exports = {
                           {/each}
                         </select>
                       </label>
-
-                      <label class="f-block">
-                        <span class="f-label">{$t('gateway.routes.editor.rateLimitRps')}</span>
-                        <input type="number" min="0" step="0.5" class="cap-input mono tabular-nums" bind:value={rRateLimitRps} title={$t('gateway.routes.editor.rateLimitHint')} />
-                      </label>
-
-                      <label class="f-block">
-                        <span class="f-label">{$t('gateway.routes.editor.timeoutSec')}</span>
-                        <input type="number" min="1" max="120" class="cap-input mono tabular-nums" bind:value={rTimeoutSec} />
-                      </label>
                     </div>
 
-                    <div class="grid-2">
-                      <div class="pool-bind-box">
-                        <label class="f-block">
-                          <span class="f-label">{$t('gateway.routes.editor.deviceTags')}</span>
-                          <input type="text" class="cap-input mono" bind:value={rDeviceTags} placeholder={$t('gateway.routes.editor.tagsPlaceholder')} />
-                        </label>
-                        <label class="check-opt">
-                          <input type="checkbox" bind:checked={rRequireDevice} />
-                          <span>{$t('gateway.routes.editor.requireDevice')}</span>
-                        </label>
-                      </div>
-
-                      <div class="pool-bind-box">
-                        <label class="f-block">
-                          <span class="f-label">{$t('gateway.routes.editor.proxyTags')}</span>
-                          <input type="text" class="cap-input mono" bind:value={rProxyTags} placeholder={$t('gateway.routes.editor.tagsPlaceholder')} />
-                        </label>
-                        <label class="check-opt">
-                          <input type="checkbox" bind:checked={rRequireProxy} />
-                          <span>{$t('gateway.routes.editor.requireProxy')}</span>
-                        </label>
-                      </div>
-                    </div>
+                    <label class="f-block">
+                      <span class="f-label">{$t('gateway.routes.editor.description')}</span>
+                      <input type="text" class="cap-input" bind:value={rDescription} placeholder={$t('gateway.routes.editor.descriptionPlaceholder')} />
+                    </label>
                   </div>
 
-                  <!-- Production Controls: TLS Fingerprint & mTLS -->
-                  <div class="form-card cap-card prod-card">
-                    <button type="button" class="prod-head-btn" on:click={() => (openTlsSection = !openTlsSection)}>
-                      <span class="prod-head-left">
-                        <Icon name={openTlsSection ? 'chevron-down' : 'chevron-right'} size={13} />
+                  <!-- Accordion 1: Headers, Query, Body Template & Variables -->
+                  <details class="form-card cap-card adv-accordion">
+                    <summary class="adv-summary">
+                      <span class="adv-summary-left">
+                        <span class="adv-chev" aria-hidden="true"><Icon name="chevron-right" size={13} /></span>
+                        <Icon name="file-code" size={13} />
+                        <span class="card-title">{$t('gateway.routes.editor.payloadSection')}</span>
+                      </span>
+                      <span class="prod-head-badges">
+                        {#if rStaticHeaders.filter((x) => x.key?.trim()).length > 0}
+                          <Badge variant="neutral" size="xs" mono>H:{rStaticHeaders.filter((x) => x.key?.trim()).length}</Badge>
+                        {/if}
+                        {#if rStaticQuery.filter((x) => x.key?.trim()).length > 0}
+                          <Badge variant="neutral" size="xs" mono>Q:{rStaticQuery.filter((x) => x.key?.trim()).length}</Badge>
+                        {/if}
+                        {#if rBodyTemplate.trim()}
+                          <Badge variant="info" size="xs" mono>BODY</Badge>
+                        {/if}
+                      </span>
+                    </summary>
+
+                    <div class="prod-body">
+                      <!-- Clickable Template Variable Chips -->
+                      <div class="tpl-bar">
+                        <span class="tpl-label">{$t('gateway.routes.editor.templateChips')}</span>
+                        <div class="seg-mini">
+                          <button type="button" class="seg-mini-btn" class:active={templateTarget === 'url'} on:click={() => (templateTarget = 'url')}>
+                            {$t('gateway.routes.editor.targetUrl')}
+                          </button>
+                          <button type="button" class="seg-mini-btn" class:active={templateTarget === 'body'} on:click={() => (templateTarget = 'body')}>
+                            {$t('gateway.routes.editor.targetBody')}
+                          </button>
+                        </div>
+                        <div class="tpl-chips">
+                          {#each TEMPLATE_VARS as tv}
+                            <button type="button" class="tpl-chip mono" on:click={() => insertTemplateVar(tv)}>
+                              {tv}
+                            </button>
+                          {/each}
+                        </div>
+                      </div>
+
+                      <!-- Static Headers & Static Query KV Editors -->
+                      <div class="grid-2">
+                        <div class="kv-section">
+                          <div class="label-row">
+                            <span class="f-label">{$t('gateway.routes.editor.staticHeaders')}</span>
+                            <button type="button" class="mini-link" on:click={() => (rStaticHeaders = [...rStaticHeaders, { key: '', value: '' }])}>
+                              + {$t('gateway.routes.editor.addPair')}
+                            </button>
+                          </div>
+                          {#each rStaticHeaders as row, idx (idx)}
+                            <div class="kv-edit-row">
+                              <input type="text" class="cap-input mono kv-key" bind:value={row.key} placeholder={$t('gateway.routes.editor.keyPlaceholder')} />
+                              <input type="text" class="cap-input mono flex-1" bind:value={row.value} placeholder={$t('gateway.routes.editor.valPlaceholder')} />
+                              <button type="button" class="row-del" on:click={() => (rStaticHeaders = rStaticHeaders.filter((_, i) => i !== idx))}>
+                                <Icon name="x" size={12} />
+                              </button>
+                            </div>
+                          {/each}
+                        </div>
+
+                        <div class="kv-section">
+                          <div class="label-row">
+                            <span class="f-label">{$t('gateway.routes.editor.staticQuery')}</span>
+                            <button type="button" class="mini-link" on:click={() => (rStaticQuery = [...rStaticQuery, { key: '', value: '' }])}>
+                              + {$t('gateway.routes.editor.addPair')}
+                            </button>
+                          </div>
+                          {#each rStaticQuery as row, idx (idx)}
+                            <div class="kv-edit-row">
+                              <input type="text" class="cap-input mono kv-key" bind:value={row.key} placeholder={$t('gateway.routes.editor.keyPlaceholder')} />
+                              <input type="text" class="cap-input mono flex-1" bind:value={row.value} placeholder={$t('gateway.routes.editor.valPlaceholder')} />
+                              <button type="button" class="row-del" on:click={() => (rStaticQuery = rStaticQuery.filter((_, i) => i !== idx))}>
+                                <Icon name="x" size={12} />
+                              </button>
+                            </div>
+                          {/each}
+                        </div>
+                      </div>
+
+                      <div class="f-block">
+                        <div class="label-row">
+                          <span class="f-label">{$t('gateway.routes.editor.bodyTemplate')}</span>
+                          <button type="button" class="mini-link" on:click={formatRouteBodyJson}>
+                            {$t('gateway.routes.editor.formatJson')}
+                          </button>
+                        </div>
+                        <textarea
+                          bind:this={bodyInputEl}
+                          class="cap-textarea mono"
+                          rows="3"
+                          bind:value={rBodyTemplate}
+                          on:focus={() => (templateTarget = 'body')}
+                          placeholder={$t('gateway.routes.editor.bodyPlaceholder')}
+                        ></textarea>
+                      </div>
+                    </div>
+                  </details>
+
+                  <!-- Accordion 2: Rate Limit, Timeout & Device/Proxy Pool Affinity -->
+                  <details class="form-card cap-card adv-accordion">
+                    <summary class="adv-summary">
+                      <span class="adv-summary-left">
+                        <span class="adv-chev" aria-hidden="true"><Icon name="chevron-right" size={13} /></span>
+                        <Icon name="sliders" size={13} />
+                        <span class="card-title">{$t('gateway.routes.editor.sectionPipeline')}</span>
+                      </span>
+                      <span class="prod-head-badges">
+                        {#if rRateLimitRps > 0}
+                          <Badge variant="warning" size="xs" mono>{$t('gateway.routes.badges.rps', { rps: rRateLimitRps })}</Badge>
+                        {/if}
+                        {#if rRequireDevice || rDeviceTags.trim()}
+                          <Badge variant="accent" size="xs">{$t('gateway.routes.badges.device')}</Badge>
+                        {/if}
+                        {#if rRequireProxy || rProxyTags.trim()}
+                          <Badge variant="info" size="xs">{$t('gateway.routes.badges.proxy')}</Badge>
+                        {/if}
+                        <Badge variant="neutral" size="xs" mono>{rTimeoutSec}s</Badge>
+                      </span>
+                    </summary>
+
+                    <div class="prod-body">
+                      <div class="grid-2">
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.rateLimitRps')}</span>
+                          <input type="number" min="0" step="0.5" class="cap-input mono tabular-nums" bind:value={rRateLimitRps} title={$t('gateway.routes.editor.rateLimitHint')} />
+                        </label>
+
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.timeoutSec')}</span>
+                          <input type="number" min="1" max="120" class="cap-input mono tabular-nums" bind:value={rTimeoutSec} />
+                        </label>
+                      </div>
+
+                      <div class="grid-2">
+                        <div class="pool-bind-box">
+                          <label class="f-block">
+                            <span class="f-label">{$t('gateway.routes.editor.deviceTags')}</span>
+                            <input type="text" class="cap-input mono" bind:value={rDeviceTags} placeholder={$t('gateway.routes.editor.tagsPlaceholder')} />
+                          </label>
+                          <label class="check-opt">
+                            <input type="checkbox" bind:checked={rRequireDevice} />
+                            <span>{$t('gateway.routes.editor.requireDevice')}</span>
+                          </label>
+                        </div>
+
+                        <div class="pool-bind-box">
+                          <label class="f-block">
+                            <span class="f-label">{$t('gateway.routes.editor.proxyTags')}</span>
+                            <input type="text" class="cap-input mono" bind:value={rProxyTags} placeholder={$t('gateway.routes.editor.tagsPlaceholder')} />
+                          </label>
+                          <label class="check-opt">
+                            <input type="checkbox" bind:checked={rRequireProxy} />
+                            <span>{$t('gateway.routes.editor.requireProxy')}</span>
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  </details>
+
+                  <!-- Accordion 3: TLS Fingerprint & mTLS PEMs -->
+                  <details class="form-card cap-card adv-accordion">
+                    <summary class="adv-summary">
+                      <span class="adv-summary-left">
+                        <span class="adv-chev" aria-hidden="true"><Icon name="chevron-right" size={13} /></span>
                         <Icon name="shield-check" size={13} />
                         <span class="card-title">{$t('gateway.routes.editor.tlsSection')}</span>
                       </span>
@@ -5203,178 +5243,149 @@ rpc.exports = {
                           <Badge variant="info" size="xs" mono>mTLS</Badge>
                         {/if}
                       </span>
-                    </button>
+                    </summary>
 
-                    {#if openTlsSection}
-                      <div class="prod-body">
-                        <div class="grid-2">
-                          <label class="f-block">
-                            <span class="f-label">{$t('gateway.routes.editor.tlsProfile')}</span>
-                            <select
-                              class="cap-input mono"
-                              bind:value={rTlsProfile}
-                              on:change={() => loadJa3ForProfile(rTlsProfile)}
-                            >
-                              {#each effectiveTlsProfiles as tp (tp.id)}
-                                <option value={tp.id}>{tp.name} ({tp.id})</option>
-                              {/each}
-                            </select>
-                          </label>
-
-                          <div class="f-block">
-                            <span class="f-label">{$t('gateway.routes.editor.ja3Summary')}</span>
-                            <div class="ja3-bar mono">
-                              {#if loadingJa3 && !currentJa3}
-                                <span class="muted">…</span>
-                              {:else if currentJa3}
-                                <Badge variant="purple" size="xs" mono>JA3</Badge>
-                                <span class="ja3-hash truncate" title={currentJa3.ja3_string || currentJa3.ja3_hash}>
-                                  {currentJa3.ja3_hash || '—'}
-                                </span>
-                                <span class="ja3-meta">
-                                  {$t('gateway.routes.editor.ja3CiphersCurves', {
-                                    ciphers: currentJa3.cipher_count || 0,
-                                    curves: currentJa3.curve_count || 0,
-                                  })}
-                                </span>
-                                {#if currentJa3.ja3_hash}
-                                  <button
-                                    type="button"
-                                    class="chip-icon-btn"
-                                    title={$t('gateway.routes.editor.copyJa3')}
-                                    on:click={() => copyToClipboard(currentJa3.ja3_hash)}
-                                  >
-                                    <Icon name="copy" size={11} />
-                                  </button>
-                                {/if}
-                              {:else}
-                                <span class="muted">—</span>
-                              {/if}
-                            </div>
-                          </div>
-                        </div>
-
-                        <div class="mtls-row">
-                          <div class="f-block flex-1">
-                            <span class="f-label">{$t('gateway.routes.editor.mtlsCertPath')}</span>
-                            <div class="input-with-pick">
-                              <input
-                                type="text"
-                                class="cap-input mono flex-1"
-                                class:privacy-blur-target={$privacyConfig.enabled && Boolean(rMtlsCertPath)}
-                                bind:value={rMtlsCertPath}
-                                on:input={() => { mtlsValidateSeq++; mtlsValidation = null; validatingMtls = false }}
-                                placeholder={$t('gateway.routes.editor.mtlsCertPlaceholder')}
-                              />
-                              <button
-                                type="button"
-                                class="pick-icon-btn"
-                                title={$t('gateway.routes.editor.browsePemTitle')}
-                                on:click={() => browseMtlsPemFile('cert')}
-                              >
-                                <Icon name="folder" size={12} />
-                              </button>
-                            </div>
-                          </div>
-                          <div class="f-block flex-1">
-                            <span class="f-label">{$t('gateway.routes.editor.mtlsKeyPath')}</span>
-                            <div class="input-with-pick">
-                              <input
-                                type="text"
-                                class="cap-input mono flex-1"
-                                class:privacy-blur-target={$privacyConfig.enabled && Boolean(rMtlsKeyPath)}
-                                bind:value={rMtlsKeyPath}
-                                on:input={() => { mtlsValidateSeq++; mtlsValidation = null; validatingMtls = false }}
-                                placeholder={$t('gateway.routes.editor.mtlsKeyPlaceholder')}
-                              />
-                              <button
-                                type="button"
-                                class="pick-icon-btn"
-                                title={$t('gateway.routes.editor.browsePemTitle')}
-                                on:click={() => browseMtlsPemFile('key')}
-                              >
-                                <Icon name="folder" size={12} />
-                              </button>
-                            </div>
-                          </div>
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            icon="shield-check"
-                            loading={validatingMtls}
-                            disabled={!rMtlsCertPath.trim() || !rMtlsKeyPath.trim()}
-                            on:click={handleValidateMtlsPair}
+                    <div class="prod-body">
+                      <div class="grid-2">
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.tlsProfile')}</span>
+                          <select
+                            class="cap-input mono"
+                            bind:value={rTlsProfile}
+                            on:change={() => loadJa3ForProfile(rTlsProfile)}
                           >
-                            {validatingMtls ? $t('gateway.routes.editor.validatingPair') : $t('gateway.routes.editor.validatePair')}
-                          </Button>
-                        </div>
+                            {#each effectiveTlsProfiles as tp (tp.id)}
+                              <option value={tp.id}>{tp.name} ({tp.id})</option>
+                            {/each}
+                          </select>
+                        </label>
 
                         <div class="f-block">
-                          <span class="f-label">{$t('gateway.routes.editor.mtlsCaPath')}</span>
-                          <div class="input-with-pick">
-                            <input
-                              type="text"
-                              class="cap-input mono flex-1"
-                              class:privacy-blur-target={$privacyConfig.enabled && Boolean(rMtlsCaPath)}
-                              bind:value={rMtlsCaPath}
-                              placeholder={$t('gateway.routes.editor.mtlsCaPlaceholder')}
-                            />
-                            <button
-                              type="button"
-                              class="pick-icon-btn"
-                              title={$t('gateway.routes.editor.browsePemTitle')}
-                              on:click={() => browseMtlsPemFile('ca')}
-                            >
-                              <Icon name="folder" size={12} />
-                            </button>
+                          <span class="f-label">{$t('gateway.routes.editor.ja3Summary')}</span>
+                          <div class="ja3-bar mono">
+                            {#if loadingJa3 && !currentJa3}
+                              <span class="muted">…</span>
+                            {:else if currentJa3}
+                              <Badge variant="purple" size="xs" mono>JA3</Badge>
+                              <span class="ja3-hash truncate" title={currentJa3.ja3_string || currentJa3.ja3_hash}>
+                                {currentJa3.ja3_hash || '—'}
+                              </span>
+                              <span class="ja3-meta">
+                                {$t('gateway.routes.editor.ja3CiphersCurves', {
+                                  ciphers: currentJa3.cipher_count || 0,
+                                  curves: currentJa3.curve_count || 0,
+                                })}
+                              </span>
+                              {#if currentJa3.ja3_hash}
+                                <button
+                                  type="button"
+                                  class="chip-icon-btn"
+                                  title={$t('gateway.routes.editor.copyJa3')}
+                                  on:click={() => copyToClipboard(currentJa3.ja3_hash)}
+                                >
+                                  <Icon name="copy" size={11} />
+                                </button>
+                              {/if}
+                            {:else}
+                              <span class="muted">—</span>
+                            {/if}
                           </div>
                         </div>
+                      </div>
 
-                        {#if mtlsValidation}
-                          <div class="mtls-result" class:ok={mtlsValidation.valid} class:fail={!mtlsValidation.valid}>
-                            <div class="mtls-res-head">
-                              <Badge variant={mtlsValidation.valid ? 'success' : 'danger'} size="xs" dot>
-                                {mtlsValidation.valid ? $t('gateway.routes.editor.mtlsValid') : $t('gateway.routes.editor.mtlsInvalid')}
-                              </Badge>
-                              <Badge variant={mtlsValidation.key_pair_match ? 'success' : 'danger'} size="xs">
-                                {mtlsValidation.key_pair_match ? $t('gateway.routes.editor.mtlsMatchOk') : $t('gateway.routes.editor.mtlsMatchFail')}
-                              </Badge>
-                              {#if mtlsValidation.leaf}
-                                <span class="mono truncate">{mtlsValidation.leaf.common_name || mtlsValidation.leaf.subject}</span>
-                              {/if}
-                              {#if mtlsValidation.expired}
-                                <Badge variant="danger" size="xs">{$t('gateway.routes.editor.mtlsExpired')}</Badge>
-                              {:else if mtlsValidation.valid && Number.isFinite(mtlsValidation.expires_in_days)}
-                                <Badge variant="neutral" size="xs" mono>
-                                  {$t('gateway.routes.editor.mtlsExpiresDays', { days: mtlsValidation.expires_in_days })}
-                                </Badge>
-                              {/if}
-                              {#if mtlsValidation.has_client_auth_eku}
-                                <Badge variant="info" size="xs">{$t('gateway.routes.editor.mtlsClientAuthEku')}</Badge>
-                              {/if}
-                              {#if mtlsValidation.chain_length > 0}
-                                <Badge variant="neutral" size="xs" mono>
-                                  {$t('gateway.routes.editor.mtlsChainLen', { len: mtlsValidation.chain_length })}
-                                </Badge>
-                              {/if}
-                            </div>
-                            {#if mtlsValidation.error}
-                              <div class="mtls-msg mono">{mtlsValidation.error}</div>
+                      <div class="mtls-row">
+                        <div class="f-block flex-1">
+                          <span class="f-label">{$t('gateway.routes.editor.mtlsCertPath')}</span>
+                          <PathPickerInput
+                            bind:value={rMtlsCertPath}
+                            mode="file"
+                            exts={['pem', 'crt', 'cer', 'key']}
+                            dialogTitle={$t('gateway.routes.editor.browsePemTitle')}
+                            placeholder={$t('gateway.routes.editor.mtlsCertPlaceholder')}
+                            size="sm"
+                            on:change={resetMtlsValidation}
+                          />
+                        </div>
+                        <div class="f-block flex-1">
+                          <span class="f-label">{$t('gateway.routes.editor.mtlsKeyPath')}</span>
+                          <PathPickerInput
+                            bind:value={rMtlsKeyPath}
+                            mode="file"
+                            exts={['pem', 'crt', 'cer', 'key']}
+                            dialogTitle={$t('gateway.routes.editor.browsePemTitle')}
+                            placeholder={$t('gateway.routes.editor.mtlsKeyPlaceholder')}
+                            size="sm"
+                            on:change={resetMtlsValidation}
+                          />
+                        </div>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          icon="shield-check"
+                          loading={validatingMtls}
+                          disabled={!rMtlsCertPath.trim() || !rMtlsKeyPath.trim()}
+                          on:click={handleValidateMtlsPair}
+                        >
+                          {validatingMtls ? $t('gateway.routes.editor.validatingPair') : $t('gateway.routes.editor.validatePair')}
+                        </Button>
+                      </div>
+
+                      <div class="f-block">
+                        <span class="f-label">{$t('gateway.routes.editor.mtlsCaPath')}</span>
+                        <PathPickerInput
+                          bind:value={rMtlsCaPath}
+                          mode="file"
+                          exts={['pem', 'crt', 'cer']}
+                          dialogTitle={$t('gateway.routes.editor.browsePemTitle')}
+                          placeholder={$t('gateway.routes.editor.mtlsCaPlaceholder')}
+                          size="sm"
+                        />
+                      </div>
+
+                      {#if mtlsValidation}
+                        <div class="mtls-result" class:ok={mtlsValidation.valid} class:fail={!mtlsValidation.valid}>
+                          <div class="mtls-res-head">
+                            <Badge variant={mtlsValidation.valid ? 'success' : 'danger'} size="xs" dot>
+                              {mtlsValidation.valid ? $t('gateway.routes.editor.mtlsValid') : $t('gateway.routes.editor.mtlsInvalid')}
+                            </Badge>
+                            <Badge variant={mtlsValidation.key_pair_match ? 'success' : 'danger'} size="xs">
+                              {mtlsValidation.key_pair_match ? $t('gateway.routes.editor.mtlsMatchOk') : $t('gateway.routes.editor.mtlsMatchFail')}
+                            </Badge>
+                            {#if mtlsValidation.leaf}
+                              <span class="mono truncate">{mtlsValidation.leaf.common_name || mtlsValidation.leaf.subject}</span>
                             {/if}
-                            {#if mtlsValidation.warnings?.length}
-                              <div class="mtls-warn mono">{mtlsValidation.warnings.join(' · ')}</div>
+                            {#if mtlsValidation.expired}
+                              <Badge variant="danger" size="xs">{$t('gateway.routes.editor.mtlsExpired')}</Badge>
+                            {:else if mtlsValidation.valid && Number.isFinite(mtlsValidation.expires_in_days)}
+                              <Badge variant="neutral" size="xs" mono>
+                                {$t('gateway.routes.editor.mtlsExpiresDays', { days: mtlsValidation.expires_in_days })}
+                              </Badge>
+                            {/if}
+                            {#if mtlsValidation.has_client_auth_eku}
+                              <Badge variant="info" size="xs">{$t('gateway.routes.editor.mtlsClientAuthEku')}</Badge>
+                            {/if}
+                            {#if mtlsValidation.chain_length > 0}
+                              <Badge variant="neutral" size="xs" mono>
+                                {$t('gateway.routes.editor.mtlsChainLen', { len: mtlsValidation.chain_length })}
+                              </Badge>
                             {/if}
                           </div>
-                        {/if}
-                      </div>
-                    {/if}
-                  </div>
+                          {#if mtlsValidation.error}
+                            <div class="mtls-msg mono">{mtlsValidation.error}</div>
+                          {/if}
+                          {#if mtlsValidation.warnings?.length}
+                            <div class="mtls-warn mono">{mtlsValidation.warnings.join(' · ')}</div>
+                          {/if}
+                        </div>
+                      {/if}
+                    </div>
+                  </details>
 
-                  <!-- Production Controls: Account Pool & Auto-Refresh -->
-                  <div class="form-card cap-card prod-card">
-                    <button type="button" class="prod-head-btn" on:click={() => (openAccountSection = !openAccountSection)}>
-                      <span class="prod-head-left">
-                        <Icon name={openAccountSection ? 'chevron-down' : 'chevron-right'} size={13} />
+                  <!-- Accordion 4: Account Pool & Auto-Refresh -->
+                  <details class="form-card cap-card adv-accordion">
+                    <summary class="adv-summary">
+                      <span class="adv-summary-left">
+                        <span class="adv-chev" aria-hidden="true"><Icon name="chevron-right" size={13} /></span>
                         <Icon name="repeat" size={13} />
                         <span class="card-title">{$t('gateway.routes.editor.accountSection')}</span>
                       </span>
@@ -5386,97 +5397,95 @@ rpc.exports = {
                           <Badge variant="warning" size="xs">AUTO-REFRESH</Badge>
                         {/if}
                       </span>
-                    </button>
+                    </summary>
 
-                    {#if openAccountSection}
-                      <div class="prod-body">
-                        <div class="grid-2">
-                          <div class="pool-bind-box">
-                            <label class="f-block">
-                              <span class="f-label">{$t('gateway.routes.editor.accountTags')}</span>
-                              <input type="text" class="cap-input mono" bind:value={rAccountTags} placeholder={$t('gateway.routes.editor.accountTagsPlaceholder')} />
-                            </label>
-                            <label class="check-opt">
-                              <input type="checkbox" bind:checked={rRequireAccount} />
-                              <span>{$t('gateway.routes.editor.requireAccount')}</span>
-                            </label>
-                          </div>
-
-                          <div class="pool-bind-box">
-                            <label class="f-block">
-                              <span class="f-label">{$t('gateway.routes.editor.refreshRouteSlug')}</span>
-                              <select class="cap-input mono" bind:value={rRefreshRouteSlug}>
-                                <option value="">{$t('gateway.routes.editor.refreshRouteNone')}</option>
-                                {#each refreshRouteCandidates as cand (cand.id)}
-                                  <option value={cand.slug}>/gw/{cand.slug} — {cand.name || cand.slug}</option>
-                                {/each}
-                              </select>
-                            </label>
-                            <label class="check-opt">
-                              <input type="checkbox" bind:checked={rAutoRefresh} />
-                              <span>{$t('gateway.routes.editor.autoRefresh')}</span>
-                            </label>
-                          </div>
+                    <div class="prod-body">
+                      <div class="grid-2">
+                        <div class="pool-bind-box">
+                          <label class="f-block">
+                            <span class="f-label">{$t('gateway.routes.editor.accountTags')}</span>
+                            <input type="text" class="cap-input mono" bind:value={rAccountTags} placeholder={$t('gateway.routes.editor.accountTagsPlaceholder')} />
+                          </label>
+                          <label class="check-opt">
+                            <input type="checkbox" bind:checked={rRequireAccount} />
+                            <span>{$t('gateway.routes.editor.requireAccount')}</span>
+                          </label>
                         </div>
 
-                        <!-- Clickable Account Template Variable Chips -->
-                        <div class="tpl-bar">
-                          <span class="tpl-label">{$t('gateway.routes.editor.accountVars')}</span>
-                          <div class="seg-mini">
-                            <button type="button" class="seg-mini-btn" class:active={templateTarget === 'url'} on:click={() => (templateTarget = 'url')}>
-                              {$t('gateway.routes.editor.targetUrl')}
-                            </button>
-                            <button type="button" class="seg-mini-btn" class:active={templateTarget === 'body'} on:click={() => (templateTarget = 'body')}>
-                              {$t('gateway.routes.editor.targetBody')}
-                            </button>
-                          </div>
-                          <div class="tpl-chips">
-                            {#each ACCOUNT_TEMPLATE_VARS as av}
-                              <button type="button" class="tpl-chip mono" on:click={() => insertTemplateVar(av)}>
-                                {av}
-                              </button>
-                            {/each}
-                          </div>
-                        </div>
-
-                        <div class="grid-3">
+                        <div class="pool-bind-box">
                           <label class="f-block">
-                            <span class="f-label">{$t('gateway.routes.editor.refreshOnStatuses')}</span>
-                            <input
-                              type="text"
-                              class="cap-input mono"
-                              bind:value={rRefreshOnStatuses}
-                              placeholder={$t('gateway.routes.editor.refreshOnStatusesPlaceholder')}
-                            />
+                            <span class="f-label">{$t('gateway.routes.editor.refreshRouteSlug')}</span>
+                            <select class="cap-input mono" bind:value={rRefreshRouteSlug}>
+                              <option value="">{$t('gateway.routes.editor.refreshRouteNone')}</option>
+                              {#each refreshRouteCandidates as cand (cand.id)}
+                                <option value={cand.slug}>/gw/{cand.slug} — {cand.name || cand.slug}</option>
+                              {/each}
+                            </select>
                           </label>
-                          <label class="f-block">
-                            <span class="f-label">{$t('gateway.routes.editor.refreshOnBodySubstr')}</span>
-                            <input
-                              type="text"
-                              class="cap-input mono"
-                              bind:value={rRefreshOnBodySubstr}
-                              placeholder={$t('gateway.routes.editor.refreshOnBodyPlaceholder')}
-                            />
-                          </label>
-                          <label class="f-block">
-                            <span class="f-label">{$t('gateway.routes.editor.challengeWebhookUrl')}</span>
-                            <input
-                              type="text"
-                              class="cap-input mono"
-                              bind:value={rChallengeWebhookUrl}
-                              placeholder={$t('gateway.routes.editor.challengeWebhookPlaceholder')}
-                            />
+                          <label class="check-opt">
+                            <input type="checkbox" bind:checked={rAutoRefresh} />
+                            <span>{$t('gateway.routes.editor.autoRefresh')}</span>
                           </label>
                         </div>
                       </div>
-                    {/if}
-                  </div>
 
-                  <!-- Production Controls: TTL Cache & Circuit Breaker -->
-                  <div class="form-card cap-card prod-card">
-                    <button type="button" class="prod-head-btn" on:click={() => (openResilienceSection = !openResilienceSection)}>
-                      <span class="prod-head-left">
-                        <Icon name={openResilienceSection ? 'chevron-down' : 'chevron-right'} size={13} />
+                      <!-- Clickable Account Template Variable Chips -->
+                      <div class="tpl-bar">
+                        <span class="tpl-label">{$t('gateway.routes.editor.accountVars')}</span>
+                        <div class="seg-mini">
+                          <button type="button" class="seg-mini-btn" class:active={templateTarget === 'url'} on:click={() => (templateTarget = 'url')}>
+                            {$t('gateway.routes.editor.targetUrl')}
+                          </button>
+                          <button type="button" class="seg-mini-btn" class:active={templateTarget === 'body'} on:click={() => (templateTarget = 'body')}>
+                            {$t('gateway.routes.editor.targetBody')}
+                          </button>
+                        </div>
+                        <div class="tpl-chips">
+                          {#each ACCOUNT_TEMPLATE_VARS as av}
+                            <button type="button" class="tpl-chip mono" on:click={() => insertTemplateVar(av)}>
+                              {av}
+                            </button>
+                          {/each}
+                        </div>
+                      </div>
+
+                      <div class="grid-3">
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.refreshOnStatuses')}</span>
+                          <input
+                            type="text"
+                            class="cap-input mono"
+                            bind:value={rRefreshOnStatuses}
+                            placeholder={$t('gateway.routes.editor.refreshOnStatusesPlaceholder')}
+                          />
+                        </label>
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.refreshOnBodySubstr')}</span>
+                          <input
+                            type="text"
+                            class="cap-input mono"
+                            bind:value={rRefreshOnBodySubstr}
+                            placeholder={$t('gateway.routes.editor.refreshOnBodyPlaceholder')}
+                          />
+                        </label>
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.challengeWebhookUrl')}</span>
+                          <input
+                            type="text"
+                            class="cap-input mono"
+                            bind:value={rChallengeWebhookUrl}
+                            placeholder={$t('gateway.routes.editor.challengeWebhookPlaceholder')}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  </details>
+
+                  <!-- Accordion 5: TTL Cache & Circuit Breaker -->
+                  <details class="form-card cap-card adv-accordion">
+                    <summary class="adv-summary">
+                      <span class="adv-summary-left">
+                        <span class="adv-chev" aria-hidden="true"><Icon name="chevron-right" size={13} /></span>
                         <Icon name="database" size={13} />
                         <span class="card-title">{$t('gateway.routes.editor.resilienceSection')}</span>
                       </span>
@@ -5492,101 +5501,99 @@ rpc.exports = {
                           </Badge>
                         {/if}
                       </span>
-                    </button>
+                    </summary>
 
-                    {#if openResilienceSection}
-                      <div class="prod-body">
-                        <div class="grid-3">
-                          <label class="f-block">
-                            <span class="f-label">{$t('gateway.routes.editor.cacheTtlSec')}</span>
-                            <input
-                              type="number"
-                              min="0"
-                              max="86400"
-                              class="cap-input mono tabular-nums"
-                              bind:value={rCacheTtlSec}
-                              title={$t('gateway.routes.editor.cacheTtlHint')}
-                            />
-                          </label>
-                          <label class="f-block">
-                            <span class="f-label">{$t('gateway.routes.editor.cacheKeyFields')}</span>
-                            <input
-                              type="text"
-                              class="cap-input mono"
-                              bind:value={rCacheKeyFields}
-                              placeholder={$t('gateway.routes.editor.cacheKeyFieldsPlaceholder')}
-                            />
-                          </label>
-                          <label class="f-block">
-                            <span class="f-label">{$t('gateway.routes.editor.cacheMaxEntries')}</span>
-                            <input type="number" min="0" max="100000" class="cap-input mono tabular-nums" bind:value={rCacheMaxEntries} />
-                          </label>
-                        </div>
+                    <div class="prod-body">
+                      <div class="grid-3">
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.cacheTtlSec')}</span>
+                          <input
+                            type="number"
+                            min="0"
+                            max="86400"
+                            class="cap-input mono tabular-nums"
+                            bind:value={rCacheTtlSec}
+                            title={$t('gateway.routes.editor.cacheTtlHint')}
+                          />
+                        </label>
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.cacheKeyFields')}</span>
+                          <input
+                            type="text"
+                            class="cap-input mono"
+                            bind:value={rCacheKeyFields}
+                            placeholder={$t('gateway.routes.editor.cacheKeyFieldsPlaceholder')}
+                          />
+                        </label>
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.cacheMaxEntries')}</span>
+                          <input type="number" min="0" max="100000" class="cap-input mono tabular-nums" bind:value={rCacheMaxEntries} />
+                        </label>
+                      </div>
 
-                        <div class="grid-3">
-                          <label class="f-block">
-                            <span class="f-label">{$t('gateway.routes.editor.circuitFailThreshold')}</span>
-                            <input
-                              type="number"
-                              min="0"
-                              max="100"
-                              class="cap-input mono tabular-nums"
-                              bind:value={rCircuitFailThreshold}
-                              title={$t('gateway.routes.editor.circuitFailHint')}
-                            />
-                          </label>
-                          <label class="f-block">
-                            <span class="f-label">{$t('gateway.routes.editor.circuitCooldownSec')}</span>
-                            <input type="number" min="1" max="3600" class="cap-input mono tabular-nums" bind:value={rCircuitCooldownSec} />
-                          </label>
-                          <div class="f-block">
-                            <span class="f-label">{$t('gateway.routes.editor.circuitStateLabel')}</span>
-                            <div class="circuit-bar">
-                              <Badge
-                                variant={circuitStateVariant(currentRouteCircuit?.state || 'closed')}
-                                size="xs"
-                                dot
-                                mono
-                              >
-                                {$t(`gateway.routes.editor.circuitStates.${currentRouteCircuit?.state || 'closed'}`)}
-                              </Badge>
-                              {#if currentRouteCircuit}
-                                <span class="circuit-meta mono tabular-nums">
-                                  {$t('gateway.routes.editor.circuitMeta', {
-                                    fails: currentRouteCircuit.consecutive_failures || 0,
-                                    trips: currentRouteCircuit.trip_count || 0,
-                                  })}
-                                </span>
-                              {/if}
-                            </div>
+                      <div class="grid-3">
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.circuitFailThreshold')}</span>
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            class="cap-input mono tabular-nums"
+                            bind:value={rCircuitFailThreshold}
+                            title={$t('gateway.routes.editor.circuitFailHint')}
+                          />
+                        </label>
+                        <label class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.circuitCooldownSec')}</span>
+                          <input type="number" min="1" max="3600" class="cap-input mono tabular-nums" bind:value={rCircuitCooldownSec} />
+                        </label>
+                        <div class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.circuitStateLabel')}</span>
+                          <div class="circuit-bar">
+                            <Badge
+                              variant={circuitStateVariant(currentRouteCircuit?.state || 'closed')}
+                              size="xs"
+                              dot
+                              mono
+                            >
+                              {$t(`gateway.routes.editor.circuitStates.${currentRouteCircuit?.state || 'closed'}`)}
+                            </Badge>
+                            {#if currentRouteCircuit}
+                              <span class="circuit-meta mono tabular-nums">
+                                {$t('gateway.routes.editor.circuitMeta', {
+                                  fails: currentRouteCircuit.consecutive_failures || 0,
+                                  trips: currentRouteCircuit.trip_count || 0,
+                                })}
+                              </span>
+                            {/if}
                           </div>
                         </div>
-
-                        <div class="resilience-actions">
-                          <Button
-                            variant="secondary"
-                            size="xs"
-                            icon="trash"
-                            loading={clearingCache}
-                            disabled={isNewRoute || !activeRouteSlugKey}
-                            on:click={handleClearRouteCache}
-                          >
-                            {$t('gateway.routes.editor.clearCache')}
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            size="xs"
-                            icon="refresh"
-                            loading={resettingCircuit}
-                            disabled={isNewRoute || !activeRouteSlugKey}
-                            on:click={handleResetRouteCircuit}
-                          >
-                            {$t('gateway.routes.editor.resetCircuit')}
-                          </Button>
-                        </div>
                       </div>
-                    {/if}
-                  </div>
+
+                      <div class="resilience-actions">
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          icon="trash"
+                          loading={clearingCache}
+                          disabled={isNewRoute || !activeRouteSlugKey}
+                          on:click={handleClearRouteCache}
+                        >
+                          {$t('gateway.routes.editor.clearCache')}
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          icon="refresh"
+                          loading={resettingCircuit}
+                          disabled={isNewRoute || !activeRouteSlugKey}
+                          on:click={handleResetRouteCircuit}
+                        >
+                          {$t('gateway.routes.editor.resetCircuit')}
+                        </Button>
+                      </div>
+                    </div>
+                  </details>
                 </div>
               </div>
 
@@ -5701,15 +5708,28 @@ rpc.exports = {
                         <button type="button" class="mtab" class:active={testRespTab === 'signed'} on:click={() => (testRespTab = 'signed')}>
                           {$t('gateway.routes.tester.respSignedTab')}
                         </button>
+                        <button type="button" class="mtab" class:active={testRespTab === 'sdk'} on:click={() => (testRespTab = 'sdk')}>
+                          {$t('gateway.routes.tester.respSdkTab')}
+                        </button>
                       </div>
-                      {#if testResult?.body}
+                      {#if testResult?.body && testRespTab === 'body'}
                         <button type="button" class="mini-link" on:click={() => copyToClipboard(testResult.body)}>
                           {$t('gateway.routes.tester.copyBody')}
                         </button>
                       {/if}
                     </div>
 
-                    {#if testResult}
+                    {#if testRespTab === 'sdk'}
+                      <div class="tester-area scroll">
+                        <CodePayloadViewer
+                          content={currentSdkSnippet}
+                          language={sdkLang === 'curl' ? 'bash' : sdkLang}
+                          filename={`${activeRouteSlugKey || 'route'}.${sdkLang === 'python' ? 'py' : sdkLang === 'javascript' ? 'js' : sdkLang === 'go' ? 'go' : sdkLang === 'php' ? 'php' : 'sh'}`}
+                          compact={true}
+                          maxHeight="260px"
+                        />
+                      </div>
+                    {:else if testResult}
                       <div class="test-meta-strip mono tabular-nums">
                         <Badge status={testResult.status || 0} size="xs">{testResult.status || 'ERR'}</Badge>
                         <span>{$t('gateway.routes.tester.totalMs')}: <strong>{formatDuration(testResult.latency_ms)}</strong></span>
@@ -5747,7 +5767,14 @@ rpc.exports = {
 
                       <div class="tester-area scroll">
                         {#if testRespTab === 'body'}
-                          <pre class="resp-pre mono">{formatPrettyBody(testResult.body, testResult.data)}</pre>
+                          <CodePayloadViewer
+                            content={formatPrettyBody(testResult.body, testResult.data)}
+                            language="json"
+                            searchable={true}
+                            compact={true}
+                            filename={`${activeRouteSlugKey || 'route'}-response.json`}
+                            maxHeight="260px"
+                          />
                         {:else if testRespTab === 'headers'}
                           <div class="kv-readout mono">
                             {#each Object.entries(testResult.headers || {}) as [hk, hv] (hk)}
@@ -5993,9 +6020,8 @@ rpc.exports = {
 
         <!-- Table Filter Bar -->
         <div class="table-filter-bar">
-          <div class="search-box">
-            <Icon name="search" size={12} />
-            <input type="text" class="search-input" bind:value={proxySearch} placeholder={$t('gateway.proxies.filterSearch')} />
+          <div class="gw-search-flex">
+            <SearchInput bind:value={proxySearch} size="xs" placeholder={$t('gateway.proxies.filterSearch')} />
           </div>
           <div class="filter-pills">
             {#each ['all', 'healthy', 'unhealthy', 'disabled'] as pf}
@@ -6038,10 +6064,7 @@ rpc.exports = {
                   {@const hm = proxyHealthMeta(n)}
                   <tr class:row-muted={!n.enabled}>
                     <td>
-                      <label class="switch">
-                        <input type="checkbox" checked={n.enabled} on:change={() => toggleProxyEnabled(n)} />
-                        <span class="switch-track"></span>
-                      </label>
+                      <ToggleSwitch checked={n.enabled} size="xs" on:change={() => toggleProxyEnabled(n)} />
                     </td>
                     <td>
                       <div class="proxy-ep">
@@ -6105,9 +6128,8 @@ rpc.exports = {
       <div class="full-tab-shell">
         <!-- Device Pool Top Bar -->
         <div class="pool-bar-row device-topbar">
-          <div class="search-box">
-            <Icon name="search" size={12} />
-            <input type="text" class="search-input" bind:value={deviceSearch} placeholder={$t('gateway.devices.searchPlaceholder')} />
+          <div class="gw-search-flex">
+            <SearchInput bind:value={deviceSearch} size="xs" placeholder={$t('gateway.devices.searchPlaceholder')} />
           </div>
 
           <div class="filter-pills">
@@ -6231,13 +6253,12 @@ rpc.exports = {
                       <span class="editor-title truncate">{isNewDevice ? $t('gateway.devices.editor.newTitle') : dName || selectedDevice?.id}</span>
                     </div>
                     <div class="editor-head-actions">
-                      <label class="inline-switch">
-                        <span>{dEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}</span>
-                        <span class="switch">
-                          <input type="checkbox" bind:checked={dEnabled} />
-                          <span class="switch-track"></span>
-                        </span>
-                      </label>
+                      <ToggleSwitch
+                        bind:checked={dEnabled}
+                        size="xs"
+                        label={dEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}
+                        labelPosition="left"
+                      />
                       {#if selectedDevice && !isNewDevice}
                         {#if confirmDeleteDeviceId === selectedDevice.id}
                           <Button variant="danger" size="xs" icon="trash" on:click={() => deleteCurrentDevice(selectedDevice.id)}>
@@ -6474,9 +6495,8 @@ rpc.exports = {
         <!-- Left: Signers List -->
         <div slot="primary" class="list-pane">
           <div class="pane-toolbar">
-            <div class="search-box">
-              <Icon name="search" size={12} />
-              <input type="text" class="search-input" bind:value={signerSearch} placeholder={$t('gateway.signers.searchPlaceholder')} />
+            <div class="gw-search-flex">
+              <SearchInput bind:value={signerSearch} size="xs" placeholder={$t('gateway.signers.searchPlaceholder')} />
             </div>
             <Button variant="primary" size="xs" icon="plus" on:click={createNewSigner}>
               {$t('gateway.signers.newSigner')}
@@ -6536,13 +6556,12 @@ rpc.exports = {
                   <span class="editor-title truncate">{isNewSigner ? $t('gateway.signers.editor.newTitle') : sName || selectedSigner?.id}</span>
                 </div>
                 <div class="editor-head-actions">
-                  <label class="inline-switch">
-                    <span>{sEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}</span>
-                    <span class="switch">
-                      <input type="checkbox" bind:checked={sEnabled} />
-                      <span class="switch-track"></span>
-                    </span>
-                  </label>
+                  <ToggleSwitch
+                    bind:checked={sEnabled}
+                    size="xs"
+                    label={sEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}
+                    labelPosition="left"
+                  />
                   {#if selectedSigner && !isNewSigner}
                     {#if confirmDeleteSignerId === selectedSigner.id}
                       <Button variant="danger" size="xs" icon="trash" on:click={() => deleteCurrentSigner(selectedSigner.id)}>
@@ -6718,8 +6737,8 @@ rpc.exports = {
                           placeholder={$t('gateway.signers.editor.fridaSerialPlaceholder')}
                         />
                         <datalist id="gw-adb-serials">
-                          {#each devices.filter((d) => d.adb_serial) as dev (dev.id)}
-                            <option value={dev.adb_serial}>{dev.name}</option>
+                          {#each adbSerialOptions as opt (opt.serial)}
+                            <option value={opt.serial}>{opt.label}</option>
                           {/each}
                         </datalist>
                       </label>
@@ -6919,7 +6938,12 @@ rpc.exports = {
                         </div>
                       {/if}
                       {#if signerTestResult.raw}
-                        <pre class="resp-pre compact mono">{JSON.stringify(signerTestResult.raw, null, 2)}</pre>
+                        <CodePayloadViewer
+                          content={JSON.stringify(signerTestResult.raw, null, 2)}
+                          language="json"
+                          compact={true}
+                          maxHeight="200px"
+                        />
                       {/if}
                     </div>
                   {/if}
@@ -6966,9 +6990,8 @@ rpc.exports = {
             </button>
           </div>
 
-          <div class="search-box">
-            <Icon name="search" size={12} />
-            <input type="text" class="search-input" bind:value={logSearch} placeholder={$t('gateway.logs.searchPlaceholder')} />
+          <div class="gw-search-flex">
+            <SearchInput bind:value={logSearch} size="xs" placeholder={$t('gateway.logs.searchPlaceholder')} />
           </div>
 
           <Badge variant="success" size="xs" dot pulse={stats.running}>
@@ -7139,18 +7162,40 @@ rpc.exports = {
                             <div class="preview-box">
                               <div class="pb-title">{$t('gateway.logs.detail.reqPreview')}</div>
                               {#if rec.req_headers && Object.keys(rec.req_headers).length > 0}
-                                <div class="pb-sub-label">{$t('gateway.logs.detail.reqHeaders')}</div>
-                                <pre class="resp-pre compact mono">{JSON.stringify(rec.req_headers, null, 2)}</pre>
+                                <CodePayloadViewer
+                                  title={$t('gateway.logs.detail.reqHeaders')}
+                                  content={JSON.stringify(rec.req_headers, null, 2)}
+                                  language="json"
+                                  compact={true}
+                                  maxHeight="140px"
+                                />
                               {/if}
-                              <pre class="resp-pre compact mono">{rec.req_body || (preview ? JSON.stringify(preview.request || {}, null, 2) : '(empty)')}</pre>
+                              <CodePayloadViewer
+                                content={rec.req_body || (preview ? JSON.stringify(preview.request || {}, null, 2) : '')}
+                                emptyText="(empty)"
+                                language="json"
+                                compact={true}
+                                maxHeight="180px"
+                              />
                             </div>
                             <div class="preview-box">
                               <div class="pb-title">{$t('gateway.logs.detail.respPreview')}</div>
                               {#if rec.resp_headers && Object.keys(rec.resp_headers).length > 0}
-                                <div class="pb-sub-label">{$t('gateway.logs.detail.respHeaders')}</div>
-                                <pre class="resp-pre compact mono">{JSON.stringify(rec.resp_headers, null, 2)}</pre>
+                                <CodePayloadViewer
+                                  title={$t('gateway.logs.detail.respHeaders')}
+                                  content={JSON.stringify(rec.resp_headers, null, 2)}
+                                  language="json"
+                                  compact={true}
+                                  maxHeight="140px"
+                                />
                               {/if}
-                              <pre class="resp-pre compact mono">{rec.resp_body || (preview ? formatPrettyBody(preview.response?.body, preview.response?.data) : '(empty)')}</pre>
+                              <CodePayloadViewer
+                                content={rec.resp_body || (preview ? formatPrettyBody(preview.response?.body, preview.response?.data) : '')}
+                                emptyText="(empty)"
+                                language="json"
+                                compact={true}
+                                maxHeight="180px"
+                              />
                             </div>
                           </div>
                         {:else if !gwConfig.capture_payloads}
@@ -7177,9 +7222,8 @@ rpc.exports = {
     {:else if activeTab === 'accounts'}
       <div class="full-tab-shell">
         <div class="pool-bar-row device-topbar">
-          <div class="search-box">
-            <Icon name="search" size={12} />
-            <input type="text" class="search-input" bind:value={accountSearch} placeholder={$t('gateway.accounts.searchPlaceholder')} />
+          <div class="gw-search-flex">
+            <SearchInput bind:value={accountSearch} size="xs" placeholder={$t('gateway.accounts.searchPlaceholder')} />
           </div>
 
           <div class="filter-pills">
@@ -7371,13 +7415,12 @@ rpc.exports = {
                           {$t('gateway.accounts.markHealthy')}
                         </Button>
                       {/if}
-                      <label class="inline-switch">
-                        <span>{aEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}</span>
-                        <span class="switch">
-                          <input type="checkbox" bind:checked={aEnabled} />
-                          <span class="switch-track"></span>
-                        </span>
-                      </label>
+                      <ToggleSwitch
+                        bind:checked={aEnabled}
+                        size="xs"
+                        label={aEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}
+                        labelPosition="left"
+                      />
                       {#if selectedAccount && !isNewAccount}
                         {#if confirmDeleteAccountId === selectedAccount.id}
                           <Button variant="danger" size="xs" icon="trash" on:click={() => deleteCurrentAccount(selectedAccount.id)}>
@@ -7626,9 +7669,8 @@ rpc.exports = {
     {:else if activeTab === 'workers'}
       <div class="full-tab-shell">
         <div class="pool-bar-row device-topbar">
-          <div class="search-box">
-            <Icon name="search" size={12} />
-            <input type="text" class="search-input" bind:value={workerSearch} placeholder={$t('gateway.workers.searchPlaceholder')} />
+          <div class="gw-search-flex">
+            <SearchInput bind:value={workerSearch} size="xs" placeholder={$t('gateway.workers.searchPlaceholder')} />
           </div>
 
           <div class="ctrl-spacer"></div>
@@ -7779,13 +7821,12 @@ rpc.exports = {
                           {$t('gateway.workers.restart')}
                         </Button>
                       {/if}
-                      <label class="inline-switch">
-                        <span>{wEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}</span>
-                        <span class="switch">
-                          <input type="checkbox" bind:checked={wEnabled} />
-                          <span class="switch-track"></span>
-                        </span>
-                      </label>
+                      <ToggleSwitch
+                        bind:checked={wEnabled}
+                        size="xs"
+                        label={wEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}
+                        labelPosition="left"
+                      />
                       {#if selectedWorker && !isNewWorker}
                         {#if confirmDeleteWorkerId === selectedWorker.id}
                           <Button variant="danger" size="xs" icon="trash" on:click={() => deleteCurrentWorker(selectedWorker.id)}>
@@ -7838,10 +7879,15 @@ rpc.exports = {
                           <span class="f-label">{$t('gateway.workers.editor.command')}</span>
                           <input type="text" class="cap-input mono" bind:value={wCommand} placeholder={$t('gateway.workers.editor.commandPlaceholder')} />
                         </label>
-                        <label class="f-block">
+                        <div class="f-block">
                           <span class="f-label">{$t('gateway.workers.editor.workDir')}</span>
-                          <input type="text" class="cap-input mono" bind:value={wWorkDir} placeholder={$t('gateway.workers.editor.workDirPlaceholder')} />
-                        </label>
+                          <PathPickerInput
+                            bind:value={wWorkDir}
+                            mode="dir"
+                            size="sm"
+                            placeholder={$t('gateway.workers.editor.workDirPlaceholder')}
+                          />
+                        </div>
                       </div>
 
                       <label class="f-block">
@@ -8017,12 +8063,16 @@ rpc.exports = {
                                             <span>{inst.last_error}</span>
                                           </div>
                                         {/if}
-                                        <div class="pb-title">{$t('gateway.workers.health.stderrTitle')}</div>
-                                        {#if inst.stderr_tail}
-                                          <pre class="stderr-pre mono">{inst.stderr_tail}</pre>
-                                        {:else}
-                                          <div class="empty-inline">{$t('gateway.workers.health.stderrEmpty')}</div>
-                                        {/if}
+                                        <CodePayloadViewer
+                                          title={$t('gateway.workers.health.stderrTitle')}
+                                          content={inst.stderr_tail || ''}
+                                          emptyText={$t('gateway.workers.health.stderrEmpty')}
+                                          tone="terminal"
+                                          searchable={true}
+                                          compact={true}
+                                          filename={`${selectedWorker?.name || 'worker'}-${inst.index}-stderr.log`}
+                                          maxHeight="200px"
+                                        />
                                       </div>
                                     </td>
                                   </tr>
@@ -8116,8 +8166,35 @@ rpc.exports = {
     box-shadow: none;
   }
 
-  /* ==================== Collapsible Top Drawers ==================== */
-  .top-drawer,
+  /* ==================== Unified Ops Drawer & Inline Proxy Drawer ==================== */
+  .gw-ops-drawer-wrap {
+    padding: 0 14px;
+    flex-shrink: 0;
+  }
+
+  .gw-ops-drawer-wrap.open {
+    padding-top: 8px;
+    padding-bottom: 4px;
+  }
+
+  .ops-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+
+  .ops-config-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
   .inline-drawer {
     margin: 8px 14px 0;
     padding: 12px 14px;
@@ -8134,26 +8211,6 @@ rpc.exports = {
     align-items: flex-start;
     justify-content: space-between;
     gap: 10px;
-  }
-
-  .drawer-title {
-    font-size: var(--text-base);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .drawer-sub {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    margin-top: 2px;
-  }
-
-  .drawer-foot {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
   }
 
   .cfg-drawer-grid {
@@ -8231,68 +8288,7 @@ rpc.exports = {
     gap: 8px;
     font-size: 11px;
     color: var(--text-muted);
-  }
-
-  .openapi-pre {
-    max-height: 240px;
-    overflow: auto;
-    padding: 10px 12px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    font-size: 11px;
-    line-height: 1.5;
-    color: var(--text-secondary);
-  }
-
-  /* ==================== 5-KPI Telemetry Strip ==================== */
-  .kpi-strip {
-    display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 8px;
-    padding: 8px 14px;
-    background: var(--bg-surface);
-    border-bottom: 1px solid var(--border-subtle);
-    flex-shrink: 0;
-  }
-
-  .kpi-card {
-    padding: 8px 10px;
-    border-radius: var(--radius-md);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .kpi-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    color: var(--text-muted);
-    font-size: 11px;
-  }
-
-  .kpi-label {
-    font-weight: 500;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .kpi-val {
-    font-size: 16px;
-    font-weight: 700;
-    line-height: 1.25;
-    color: var(--text-primary);
-  }
-
-  .kpi-slash {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-muted);
+    flex-wrap: wrap;
   }
 
   .kpi-sep {
@@ -8300,56 +8296,23 @@ rpc.exports = {
     color: var(--text-faint);
   }
 
-  .kpi-sub {
-    font-size: 10.5px;
-    color: var(--text-muted);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  /* ==================== Single-Row Telemetry MetricStrip ==================== */
+  .gw-metrics-wrap {
+    padding: 4px 12px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
   }
-
-  .kpi-good { color: var(--status-success); }
-  .kpi-warn { color: var(--status-warning); }
-  .kpi-bad { color: var(--status-danger); }
 
   /* ==================== Sub-tab Navigation ==================== */
   .subtab-bar {
     display: flex;
     align-items: center;
-    gap: 2px;
     padding: 0 12px;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-default);
     flex-shrink: 0;
     overflow-x: auto;
-  }
-
-  .subtab-btn {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 36px;
-    padding: 0 12px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-sm);
-    font-weight: 600;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: color var(--transition-fast), border-color var(--transition-fast), background var(--transition-fast);
-  }
-
-  .subtab-btn:hover {
-    color: var(--text-primary);
-    background: var(--bg-subtle);
-  }
-
-  .subtab-btn.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
   }
 
   .tab-cnt {
@@ -8358,18 +8321,6 @@ rpc.exports = {
     border-radius: var(--radius-full);
     background: var(--bg-subtle);
     color: var(--text-muted);
-  }
-
-  .subtab-btn.active .tab-cnt {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .tab-err-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--status-danger);
   }
 
   /* ==================== Main Workspace Body ==================== */
@@ -9014,25 +8965,6 @@ rpc.exports = {
     color: var(--text-muted);
   }
 
-  .resp-pre {
-    margin: 0;
-    font-size: 11.5px;
-    line-height: 1.5;
-    color: var(--text-primary);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .resp-pre.compact {
-    max-height: 160px;
-    overflow: auto;
-    padding: 8px;
-    border-radius: var(--radius-xs);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    font-size: 11px;
-  }
-
   .kv-readout,
   .signed-readout {
     display: flex;
@@ -9473,41 +9405,9 @@ rpc.exports = {
   }
 
   /* ==================== Shared Micro-Widgets ==================== */
-  .search-box {
+  .gw-search-flex {
     flex: 1;
     min-width: 140px;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 28px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    color: var(--text-muted);
-  }
-
-  .search-box.compact {
-    height: 24px;
-  }
-
-  .search-input {
-    flex: 1;
-    min-width: 0;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    outline: none;
-  }
-
-  .clear-btn {
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    cursor: pointer;
-    display: inline-flex;
-    padding: 2px;
   }
 
   .filter-pills {
@@ -9590,59 +9490,6 @@ rpc.exports = {
     gap: 4px;
   }
 
-  .inline-switch {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
-  .switch {
-    position: relative;
-    display: inline-flex;
-    width: 30px;
-    height: 16px;
-    flex-shrink: 0;
-    cursor: pointer;
-  }
-
-  .switch input {
-    opacity: 0;
-    width: 0;
-    height: 0;
-  }
-
-  .switch-track {
-    position: absolute;
-    inset: 0;
-    border-radius: 999px;
-    background: var(--border-strong);
-    transition: background var(--transition-fast);
-  }
-
-  .switch-track::after {
-    content: '';
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 12px;
-    height: 12px;
-    border-radius: 50%;
-    background: var(--text-primary);
-    transition: transform var(--transition-fast);
-  }
-
-  .switch input:checked + .switch-track {
-    background: var(--accent);
-  }
-
-  .switch input:checked + .switch-track::after {
-    transform: translateX(14px);
-    background: var(--text-inverse);
-  }
-
   .error-banner {
     display: flex;
     align-items: flex-start;
@@ -9672,90 +9519,62 @@ rpc.exports = {
     color: var(--text-muted);
   }
 
-  /* ==================== Wave C Pro Controls & Pools ==================== */
+  /* ==================== Wave C Pro Controls & Accordions ==================== */
   .docker-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
+    margin-bottom: 8px;
   }
 
-  .pro-kpi-strip {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    padding: 5px 14px;
-    background: var(--bg-header);
-    border-bottom: 1px solid var(--border-subtle);
-    flex-shrink: 0;
-  }
-
-  .pro-kpi-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 24px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-elevated);
-    color: var(--text-secondary);
-    font-size: 11px;
-    cursor: pointer;
-    transition: border-color var(--transition-fast), background var(--transition-fast);
-  }
-
-  .pro-kpi-pill:hover {
-    border-color: var(--border-strong);
-    background: var(--bg-hover);
-  }
-
-  .pro-kpi-pill.static {
-    cursor: default;
-  }
-
-  .pro-kpi-pill.static:hover {
-    border-color: var(--border-subtle);
-    background: var(--bg-elevated);
-  }
-
-  .pk-label {
-    font-weight: 500;
-    color: var(--text-muted);
-  }
-
-  .prod-card {
+  .adv-accordion {
     gap: 0;
     padding: 0;
     overflow: hidden;
   }
 
-  .prod-head-btn {
+  .adv-summary {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
     width: 100%;
-    padding: 9px 12px;
-    border: none;
+    padding: 8px 12px;
     background: var(--bg-surface);
     color: var(--text-primary);
     cursor: pointer;
-    text-align: left;
+    list-style: none;
+    user-select: none;
+    transition: background var(--transition-fast);
   }
 
-  .prod-head-btn:hover {
+  .adv-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .adv-summary:hover {
     background: var(--bg-hover);
   }
 
-  .prod-head-left,
+  .adv-summary-left,
   .prod-head-badges {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     min-width: 0;
+  }
+
+  .adv-chev {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-muted);
+    transition: transform var(--transition-fast);
+  }
+
+  .adv-accordion[open] > .adv-summary .adv-chev {
+    transform: rotate(90deg);
   }
 
   .prod-body {
@@ -9953,21 +9772,6 @@ rpc.exports = {
     gap: 12px;
     font-size: 11px;
     color: var(--text-muted);
-  }
-
-  .stderr-pre {
-    margin: 0;
-    max-height: 180px;
-    overflow: auto;
-    padding: 8px 10px;
-    border-radius: var(--radius-xs);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    font-size: 11px;
-    line-height: 1.45;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-word;
   }
 
   .ws-scope-pill {
@@ -10531,20 +10335,6 @@ rpc.exports = {
     gap: 4px;
   }
 
-  .rw-code-preview {
-    padding: 9px 11px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-primary);
-    font-size: 11px;
-    line-height: 1.45;
-    white-space: pre-wrap;
-    word-break: break-all;
-    max-height: 180px;
-    overflow-y: auto;
-  }
-
   .rw-result-actions {
     display: flex;
     align-items: center;
@@ -10589,46 +10379,10 @@ rpc.exports = {
     color: var(--text-inverse);
   }
 
-  .input-with-pick {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-  }
-
-  .pick-icon-btn {
-    width: 28px;
-    height: 28px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    color: var(--text-muted);
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: all var(--transition-fast);
-  }
-
-  .pick-icon-btn:hover {
-    border-color: var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
   .sdk-copy-group {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-  }
-
-  .pb-sub-label {
-    font-size: 10px;
-    font-weight: 600;
-    color: var(--text-muted);
-    margin: 4px 0 2px;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
   }
 
   .capture-disabled-bar {

@@ -2,6 +2,7 @@
   import { tick, onDestroy } from 'svelte'
   import '../lib/locales/swarmMaster.js'
   import '../lib/locales/oneShotIntel.js'
+  import '../lib/locales/aiSwarm.js'
   import { t } from '../lib/i18n.js'
   import { formatTime } from '../lib/format.js'
   import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
@@ -22,6 +23,7 @@
     formatModulePhaseHandoff,
   } from '../lib/swarmPhaseState.js'
   import Icon from './Icon.svelte'
+  import SegmentedTabs from './ui/SegmentedTabs.svelte'
 
   export let compact = false
   export let fullscreen = false
@@ -56,7 +58,7 @@
   export let onBroadcastCommand = null
   export let onFocusRole = null
   export let onInspectStage = null
-  export let onOpenFullscreen = null
+  export let onApplyGoalPreset = null
   export let onPickAPK = null
   export let onToggleDevicePicker = null
 
@@ -128,6 +130,21 @@
   let railFocusTimer = null
   let confirmFreshRun = false
   let confirmFreshTimer = null
+  let intelPopoverOpen = false
+  let intelPopoverEl = null
+
+  function handleIntelPopoverOutside(e) {
+    if (!intelPopoverOpen) return
+    if (intelPopoverEl && !intelPopoverEl.contains(e.target)) {
+      intelPopoverOpen = false
+    }
+  }
+
+  function handleIntelPopoverKeydown(e) {
+    if (intelPopoverOpen && e.key === 'Escape') {
+      intelPopoverOpen = false
+    }
+  }
 
   onDestroy(() => {
     if (railFocusTimer) {
@@ -912,7 +929,21 @@
       handleBroadcastCommand()
     }
   }
+  $: execModeTabs = EXEC_MODES.map((m) => ({
+    id: m.id,
+    label: $t(m.labelKey),
+    title: $t(m.titleKey),
+    disabled: running || launching,
+  }))
+  $: activeIntelSourceCount = Array.isArray(normalizedIntelPolicy?.sources)
+    ? normalizedIntelPolicy.sources.length
+    : 0
 </script>
+
+<svelte:window
+  on:mousedown={handleIntelPopoverOutside}
+  on:keydown={handleIntelPopoverKeydown}
+/>
 
 <section
   class="mc-console"
@@ -955,20 +986,14 @@
     </div>
 
     <div class="mc-header-controls">
-      <div class="mc-mode-seg" role="group" aria-label={$t('swarmMaster.header.modeAdaptive')}>
-        {#each EXEC_MODES as mode}
-          <button
-            type="button"
-            class="mc-seg-btn"
-            class:active={executionMode === mode.id}
-            disabled={running || launching}
-            title={$t(mode.titleKey)}
-            on:click={() => selectExecutionMode(mode.id)}
-          >
-            {$t(mode.labelKey)}
-          </button>
-        {/each}
-      </div>
+      <SegmentedTabs
+        items={execModeTabs}
+        active={executionMode}
+        variant="segmented"
+        size="xs"
+        ariaLabel={$t('swarmMaster.header.modeAdaptive')}
+        on:change={(e) => selectExecutionMode(e.detail.id)}
+      />
 
       {#if !compact && executionMode !== 'staged'}
         <button
@@ -994,22 +1019,6 @@
       >
         {$t('swarmMaster.header.infiniteLabel')}
       </button>
-
-      {#if typeof onOpenFullscreen === 'function'}
-        <button
-          type="button"
-          class="mc-icon-btn"
-          title={fullscreen
-            ? $t('swarmMaster.header.fullscreenExit')
-            : $t('swarmMaster.header.fullscreenOpen')}
-          aria-label={fullscreen
-            ? $t('swarmMaster.header.fullscreenExit')
-            : $t('swarmMaster.header.fullscreenOpen')}
-          on:click={() => onOpenFullscreen()}
-        >
-          <Icon name={fullscreen ? 'minimize' : 'maximize'} size={13} />
-        </button>
-      {/if}
     </div>
   </header>
 
@@ -1020,9 +1029,22 @@
         <span class="mc-section-code">A</span>
         <span>{$t('swarmMaster.mission.sectionTitle')}</span>
       </div>
-      {#if !compact && !running}
-        <span class="mc-shortcut-hint">{$t('swarmMaster.mission.goalShortcutHint')}</span>
-      {/if}
+      <div class="mc-section-head-right">
+        {#if typeof onApplyGoalPreset === 'function' && !running}
+          <button
+            type="button"
+            class="mc-preset-btn"
+            disabled={launching}
+            on:click={() => onApplyGoalPreset()}
+          >
+            <Icon name="zap" size={11} />
+            <span>{$t('aiSwarm.setup.presetBtn')}</span>
+          </button>
+        {/if}
+        {#if !compact && !running}
+          <span class="mc-shortcut-hint">{$t('swarmMaster.mission.goalShortcutHint')}</span>
+        {/if}
+      </div>
     </div>
 
     <textarea
@@ -1099,50 +1121,6 @@
         {/if}
       </div>
     {/if}
-
-    <!-- Compact External Resource Lookup Policy Strip -->
-    <div class="mc-intel-strip" class:is-enabled={normalizedIntelPolicy.enabled}>
-      <button
-        type="button"
-        class="mc-intel-master-btn"
-        class:active={normalizedIntelPolicy.enabled}
-        disabled={running || launching}
-        aria-pressed={normalizedIntelPolicy.enabled}
-        on:click={handleToggleMasterIntel}
-      >
-        <Icon name="globe" size={11} />
-        <span>{$t('oneShotIntel.policy.masterToggle')}</span>
-      </button>
-
-      <div class="mc-intel-sources" role="group" aria-label={$t('oneShotIntel.policy.stripTitle')}>
-        {#each INTEL_SOURCES as src (src.id)}
-          {@const srcActive = isIntelSourceChecked(normalizedIntelPolicy, src.id)}
-          <button
-            type="button"
-            class="mc-intel-src-pill tone-{src.tone}"
-            class:active={srcActive}
-            disabled={running || launching}
-            aria-pressed={srcActive}
-            on:click={() => handleToggleIntelSource(src.id)}
-          >
-            <Icon name={src.icon} size={10} />
-            <span>{$t(src.labelKey)}</span>
-          </button>
-        {/each}
-      </div>
-
-      <button
-        type="button"
-        class="mc-intel-scout-btn"
-        class:active={normalizedIntelPolicy.auto_scout_first}
-        disabled={running || launching}
-        aria-pressed={normalizedIntelPolicy.auto_scout_first}
-        on:click={handleToggleAutoScout}
-      >
-        <Icon name="radar" size={10} />
-        <span>{$t('oneShotIntel.policy.autoScout')}</span>
-      </button>
-    </div>
 
     {#if hasResumableCheckpoint && !running}
       <div class="mc-checkpoint-strip">
@@ -1245,6 +1223,74 @@
           </div>
         {/if}
       {/if}
+
+      <!-- Compact External Intel Policy Popover -->
+      <div class="mc-intel-popover-wrap" bind:this={intelPopoverEl}>
+        <button
+          type="button"
+          class="mc-intel-trigger"
+          class:active={normalizedIntelPolicy.enabled}
+          class:open={intelPopoverOpen}
+          aria-haspopup="true"
+          aria-expanded={intelPopoverOpen}
+          title={$t('oneShotIntel.policy.stripTitle')}
+          on:click={() => (intelPopoverOpen = !intelPopoverOpen)}
+        >
+          <Icon name="globe" size={11} />
+          <span>{$t('oneShotIntel.policy.masterToggle')}</span>
+          <span class="mc-intel-count mono tabular-nums">
+            {normalizedIntelPolicy.enabled ? `${activeIntelSourceCount}/${INTEL_SOURCES.length}` : '0'}
+          </span>
+          <Icon name={intelPopoverOpen ? 'chevron-up' : 'chevron-down'} size={10} />
+        </button>
+
+        {#if intelPopoverOpen}
+          <div class="mc-intel-popover" role="dialog" aria-label={$t('oneShotIntel.policy.stripTitle')}>
+            <div class="mc-intel-strip" class:is-enabled={normalizedIntelPolicy.enabled}>
+              <button
+                type="button"
+                class="mc-intel-master-btn"
+                class:active={normalizedIntelPolicy.enabled}
+                disabled={running || launching}
+                aria-pressed={normalizedIntelPolicy.enabled}
+                on:click={handleToggleMasterIntel}
+              >
+                <Icon name="globe" size={11} />
+                <span>{$t('oneShotIntel.policy.masterToggle')}</span>
+              </button>
+
+              <button
+                type="button"
+                class="mc-intel-scout-btn"
+                class:active={normalizedIntelPolicy.auto_scout_first}
+                disabled={running || launching}
+                aria-pressed={normalizedIntelPolicy.auto_scout_first}
+                on:click={handleToggleAutoScout}
+              >
+                <Icon name="radar" size={10} />
+                <span>{$t('oneShotIntel.policy.autoScout')}</span>
+              </button>
+
+              <div class="mc-intel-sources" role="group" aria-label={$t('oneShotIntel.policy.stripTitle')}>
+                {#each INTEL_SOURCES as src (src.id)}
+                  {@const srcActive = isIntelSourceChecked(normalizedIntelPolicy, src.id)}
+                  <button
+                    type="button"
+                    class="mc-intel-src-pill tone-{src.tone}"
+                    class:active={srcActive}
+                    disabled={running || launching}
+                    aria-pressed={srcActive}
+                    on:click={() => handleToggleIntelSource(src.id)}
+                  >
+                    <Icon name={src.icon} size={10} />
+                    <span>{$t(src.labelKey)}</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          </div>
+        {/if}
+      </div>
     </div>
 
     {#if planSummary || planRecommendedMode}
@@ -1990,49 +2036,6 @@
     flex-shrink: 0;
   }
 
-  .mc-mode-seg {
-    display: inline-flex;
-    align-items: center;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    padding: 2px;
-    gap: 2px;
-  }
-
-  .mc-seg-btn {
-    height: 20px;
-    padding: 0 7px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-2xs);
-    font-weight: 500;
-    cursor: pointer;
-    transition:
-      background var(--transition-fast),
-      color var(--transition-fast),
-      border-color var(--transition-fast);
-  }
-
-  .mc-seg-btn:hover:not(:disabled) {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-  }
-
-  .mc-seg-btn.active {
-    background: var(--bg-active);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .mc-seg-btn:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
   .mc-chip-btn {
     display: inline-flex;
     align-items: center;
@@ -2096,29 +2099,6 @@
     cursor: not-allowed;
   }
 
-  .mc-icon-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 24px;
-    height: 24px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-elevated);
-    color: var(--text-secondary);
-    cursor: pointer;
-    transition:
-      background var(--transition-fast),
-      color var(--transition-fast),
-      border-color var(--transition-fast);
-  }
-
-  .mc-icon-btn:hover {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
-    color: var(--text-primary);
-  }
-
   /* ==================== Sections ==================== */
   .mc-section {
     display: flex;
@@ -2157,6 +2137,40 @@
     font-size: var(--text-2xs);
     font-weight: 700;
     color: var(--text-muted);
+  }
+
+  .mc-section-head-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .mc-preset-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .mc-preset-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .mc-preset-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
 
   .mc-shortcut-hint {
@@ -3546,16 +3560,75 @@
     flex: 1 1 auto;
   }
 
-  /* ==================== External Resource Lookup Policy Strip ==================== */
+  /* ==================== External Resource Lookup Policy Popover ==================== */
+  .mc-intel-popover-wrap {
+    position: relative;
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .mc-intel-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 28px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: var(--text-2xs);
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .mc-intel-trigger:hover,
+  .mc-intel-trigger.open {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .mc-intel-trigger.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .mc-intel-count {
+    padding: 0 4px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-size: 10px;
+  }
+
+  .mc-intel-trigger.active .mc-intel-count {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+  }
+
+  .mc-intel-popover {
+    position: absolute;
+    top: calc(100% + 5px);
+    right: 0;
+    z-index: var(--z-dropdown);
+    width: min(320px, 82vw);
+    box-shadow: var(--shadow-md);
+    border-radius: var(--radius-md);
+  }
+
   .mc-intel-strip {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 5px;
-    padding: 5px 8px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
   }
 
   .mc-intel-strip.is-enabled {

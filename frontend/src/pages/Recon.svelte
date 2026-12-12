@@ -5,6 +5,10 @@
   import { reconState as S, reconHandoff } from '../lib/reconState.js'
   import { openAIHealModal } from '../lib/aiState.js'
   import { openNoteDrawer } from '../lib/notebookState.js'
+  import { navigate } from '../lib/navigation.js'
+  import { copilotFlowFilter, setCopilotContextModule } from '../lib/copilotState.js'
+  import { openBreakthroughDiscover } from '../lib/breakthroughState.js'
+  import { state as captureState } from '../lib/captureState.js'
   import { toast } from '../lib/toast.js'
   import {
     copyToClipboard,
@@ -1486,6 +1490,82 @@
     runTlsInspect(clean)
   }
 
+  function filterTargetInFlows(rawTarget = '') {
+    const host = extractHost(cleanSanHost(rawTarget || target))
+    if (!host) {
+      toast.warning(translate('recon.toast.enterTarget'))
+      return
+    }
+    copilotFlowFilter.set({
+      query: '',
+      host,
+      method: '',
+      flow_ids: [],
+      reason: translate('recon.handoff.flowsReason', { host }),
+      appliedAt: Date.now(),
+    })
+    setCopilotContextModule('flows')
+    navigate('flows')
+    toast.success(translate('recon.toast.filteredInFlows', { host }))
+  }
+
+  async function sendTargetToScope(rawTarget = '') {
+    const host = extractHost(cleanSanHost(rawTarget || target))
+    if (!host) {
+      toast.warning(translate('recon.toast.enterTarget'))
+      return
+    }
+    const app = api()
+    if (!app?.SetDomainFilter && !app?.SetScopeConfig) {
+      toast.error(translate('recon.toast.scopeApiMissing'))
+      return
+    }
+    try {
+      let whitelist = []
+      let blacklist = []
+      if (app.GetDomainFilter) {
+        const df = await app.GetDomainFilter()
+        whitelist = Array.isArray(df?.whitelist) ? [...df.whitelist] : []
+        blacklist = Array.isArray(df?.blacklist) ? [...df.blacklist] : []
+      } else if (app.GetScopeConfig) {
+        const cfg = await app.GetScopeConfig()
+        whitelist = Array.isArray(cfg?.whitelist) ? [...cfg.whitelist] : []
+        blacklist = Array.isArray(cfg?.blacklist) ? [...cfg.blacklist] : []
+      }
+      const exists = whitelist.some((d) => String(d || '').trim().toLowerCase() === host.toLowerCase())
+      if (exists) {
+        toast.info(translate('recon.toast.alreadyInScope', { host }))
+        return
+      }
+      const nextWhitelist = [...whitelist, host]
+      if (app.SetDomainFilter) {
+        await app.SetDomainFilter(nextWhitelist, blacklist)
+      } else if (app.SetScopeConfig) {
+        await app.SetScopeConfig({ whitelist: nextWhitelist, blacklist })
+      }
+      captureState.whitelistText = nextWhitelist.join(', ')
+      toast.success(translate('recon.toast.addedToScope', { host }), {
+        action: { label: translate('recon.handoff.openCapture'), onClick: () => navigate('capture') },
+      })
+    } catch (e) {
+      toast.error(translate('recon.toast.scopeError', { err: e?.message || e }))
+    }
+  }
+
+  function startBreakthroughForTarget(rawTarget = '', detail = '') {
+    const clean = String(rawTarget || target || '').trim()
+    if (!clean) {
+      toast.warning(translate('recon.toast.enterTarget'))
+      return
+    }
+    const host = extractHost(cleanSanHost(clean)) || clean
+    const goal = detail
+      ? translate('recon.handoff.breakthroughGoalDetail', { target: host, detail })
+      : translate('recon.handoff.breakthroughGoal', { target: host })
+    openBreakthroughDiscover(goal, { autoRun: false })
+    toast.info(translate('recon.toast.breakthroughReady', { target: host }))
+  }
+
   // ==================== Events, Handoff & Shortcuts ====================
 
   function applyHandoff(h) {
@@ -2110,6 +2190,33 @@
                 <Button
                   variant="subtle"
                   size="xs"
+                  icon="activity"
+                  title={$t('recon.handoff.filterFlowsTitle')}
+                  on:click={() => filterTargetInFlows(domainReport.target)}
+                >
+                  {$t('recon.handoff.filterFlows')}
+                </Button>
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="filter"
+                  title={$t('recon.handoff.sendToScopeTitle')}
+                  on:click={() => sendTargetToScope(domainReport.target)}
+                >
+                  {$t('recon.handoff.sendToScope')}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  icon="target"
+                  title={$t('recon.handoff.startBreakthroughTitle')}
+                  on:click={() => startBreakthroughForTarget(domainReport.target)}
+                >
+                  {$t('recon.handoff.startBreakthrough')}
+                </Button>
+                <Button
+                  variant="subtle"
+                  size="xs"
                   icon="bookmark"
                   on:click={pinDomainToNotes}
                 >
@@ -2627,6 +2734,33 @@
                   on:click={() => pivotToPorts(siteProfile.final_url || siteProfile.target_url, false)}
                 >
                   {$t('recon.common.pivotPorts')}
+                </Button>
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="activity"
+                  title={$t('recon.handoff.filterFlowsTitle')}
+                  on:click={() => filterTargetInFlows(siteProfile.final_url || siteProfile.target_url)}
+                >
+                  {$t('recon.handoff.filterFlows')}
+                </Button>
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="filter"
+                  title={$t('recon.handoff.sendToScopeTitle')}
+                  on:click={() => sendTargetToScope(siteProfile.final_url || siteProfile.target_url)}
+                >
+                  {$t('recon.handoff.sendToScope')}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  icon="target"
+                  title={$t('recon.handoff.startBreakthroughTitle')}
+                  on:click={() => startBreakthroughForTarget(siteProfile.final_url || siteProfile.target_url, siteProfile.title || '')}
+                >
+                  {$t('recon.handoff.startBreakthrough')}
                 </Button>
                 <Button
                   variant="subtle"
@@ -3182,6 +3316,33 @@
 
               <div class="card-actions">
                 <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="activity"
+                  title={$t('recon.handoff.filterFlowsTitle')}
+                  on:click={() => filterTargetInFlows(subdomainReport.domain)}
+                >
+                  {$t('recon.handoff.filterFlows')}
+                </Button>
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="filter"
+                  title={$t('recon.handoff.sendToScopeTitle')}
+                  on:click={() => sendTargetToScope(subdomainReport.domain)}
+                >
+                  {$t('recon.handoff.sendToScope')}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  icon="target"
+                  title={$t('recon.handoff.startBreakthroughTitle')}
+                  on:click={() => startBreakthroughForTarget(subdomainReport.domain)}
+                >
+                  {$t('recon.handoff.startBreakthrough')}
+                </Button>
+                <Button
                   variant="secondary"
                   size="xs"
                   icon="copy"
@@ -3336,6 +3497,30 @@
                             >
                               {$t('recon.common.pivotPorts')}
                             </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon="activity"
+                              iconOnly
+                              title={$t('recon.handoff.filterFlowsTitle')}
+                              on:click={() => filterTargetInFlows(entry.hostname)}
+                            />
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon="filter"
+                              iconOnly
+                              title={$t('recon.handoff.sendToScopeTitle')}
+                              on:click={() => sendTargetToScope(entry.hostname)}
+                            />
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon="target"
+                              iconOnly
+                              title={$t('recon.handoff.startBreakthroughTitle')}
+                              on:click={() => startBreakthroughForTarget(entry.hostname)}
+                            />
                           </div>
                         </td>
                       </tr>
@@ -3540,6 +3725,33 @@
               </div>
 
               <div class="card-actions">
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="activity"
+                  title={$t('recon.handoff.filterFlowsTitle')}
+                  on:click={() => filterTargetInFlows(portScanResult.target)}
+                >
+                  {$t('recon.handoff.filterFlows')}
+                </Button>
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="filter"
+                  title={$t('recon.handoff.sendToScopeTitle')}
+                  on:click={() => sendTargetToScope(portScanResult.target)}
+                >
+                  {$t('recon.handoff.sendToScope')}
+                </Button>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  icon="target"
+                  title={$t('recon.handoff.startBreakthroughTitle')}
+                  on:click={() => startBreakthroughForTarget(portScanResult.target)}
+                >
+                  {$t('recon.handoff.startBreakthrough')}
+                </Button>
                 <Button
                   variant="subtle"
                   size="xs"

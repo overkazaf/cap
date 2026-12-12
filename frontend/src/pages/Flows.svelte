@@ -9,18 +9,21 @@
   import '../lib/locales/copilot.js'
   import { t, translate } from '../lib/i18n.js'
   import { flowsState as FS } from '../lib/captureState.js'
-  import { formatBytes, formatDuration, copyToClipboard } from '../lib/format.js'
+  import { formatBytes, formatDuration, formatTime, copyToClipboard } from '../lib/format.js'
   import { isEditableTarget } from '../lib/shortcuts.js'
   import { navigate } from '../lib/navigation.js'
   import { openGatewayPublishFlow } from '../lib/gatewayState.js'
   import { openRecon } from '../lib/reconState.js'
-  import { openNoteDrawer, activeRECase } from '../lib/notebookState.js'
+  import { openRELabCrypto } from '../lib/reLabState.js'
+  import { openFridaStudio } from '../lib/fridaState.js'
+  import { openNoteDrawer, openCase3DBlackboard, activeRECase } from '../lib/notebookState.js'
   import { openParityCheck } from '../lib/pipelineState.js'
   import { activeWorkspace, workspaceScopeFlows } from '../lib/workspaceState.js'
   import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import { openAICopilot } from '../lib/aiAgentState.js'
   import {
     breakthroughDossier,
+    deepTraceHandoff,
     openBreakthroughDiscover,
     openBreakthroughForFlow,
   } from '../lib/breakthroughState.js'
@@ -109,7 +112,7 @@
   let wordWrap = FS.wordWrap ?? true
 
   // Inspector sub-states
-  let bodyFormat = 'auto' // 'auto' | 'json' | 'xml' | 'proto' | 'hex' | 'raw'
+  let bodyFormat = 'auto' // 'auto' | 'json' | 'xml' | 'jwt' | 'b64' | 'proto' | 'hex' | 'raw'
   let bodySearch = ''
   let headerSearch = ''
   let reqHex = ''
@@ -118,6 +121,34 @@
   let respProto = ''
   let hexCache = {}
   let protoCache = {}
+
+  // WebSocket Frames & SSE Events
+  let wsFrames = []
+  let wsLoading = false
+  let wsDirFilter = 'all' // 'all' | 'client' | 'server'
+  let wsSearch = ''
+  let selectedWsFrameId = ''
+  let wsPreviewMode = 'text' // 'text' | 'hex' | 'proto'
+  let wsApiSupported = true
+
+  let sseEvents = []
+  let sseLoading = false
+  let sseSearch = ''
+  let ssePrettyJson = true
+  let sseApiSupported = true
+
+  // Multi-select & Sequence Replay
+  let checkedFlowIds = []
+  let showSequenceModal = false
+  let seqName = ''
+  let savedSequences = []
+  let seqListLoading = false
+  let seqSaving = false
+  let seqReplayingName = ''
+  let seqDeletingName = ''
+  let seqReplayResult = null
+  let seqReplayTarget = ''
+  let expandedSeqSteps = {}
 
   // Export
   let languages = ['curl', 'python', 'go', 'java', 'js']
@@ -136,6 +167,7 @@
   let replayBody = ''
   let replayHeaders = ''
   let replayResult = null
+  let showReplayHeaders = true
   let replaying = false
 
   // Compare / Diff
@@ -505,6 +537,7 @@
       await api.ClearFlows()
       flows = []
       apiGroups = []
+      checkedFlowIds = []
       selectedFlow = null
       exportCode = ''
       signResults = []
@@ -543,9 +576,13 @@
       respHex = ''
       reqProto = ''
       respProto = ''
+      wsFrames = []
+      sseEvents = []
+      selectedWsFrameId = ''
       if (activeTab === 'export') {
         generateExport()
       }
+      void loadFlowStreams(selectedFlow?.id)
     } catch (e) {
       toast.error(translate('core.flows.toast.loadDetailFailed', { id: f.id, err: e }))
     }
@@ -609,6 +646,22 @@
     }
   }
 
+  async function pickHarFile() {
+    const api = appApi()
+    if (!api?.OpenFileDialog) {
+      toast.info(translate('core.flows.toast.filePickerUnavailable'))
+      return
+    }
+    try {
+      const picked = await api.OpenFileDialog(translate('core.flows.harDialogTitle'), '*.har;*.json')
+      if (picked && String(picked).trim()) {
+        harPath = String(picked).trim()
+      }
+    } catch (e) {
+      toast.error(translate('core.flows.toast.filePickerFailed', { err: e?.message || e }))
+    }
+  }
+
   async function importHar() {
     const api = appApi()
     if (!api?.ImportHARFile || !harPath.trim()) return
@@ -623,6 +676,145 @@
       toast.error(translate('core.flows.toast.harFailed', { err: e }))
     }
     harImporting = false
+  }
+
+  async function publishFlowToGateway(flow) {
+    if (!flow?.id) return
+    let enriched = flow
+    const api = appApi()
+    if (!Array.isArray(flow.sign_params) && api?.GetFlowDetail) {
+      try {
+        const detail = await api.GetFlowDetail(flow.id)
+        if (detail) enriched = detail
+      } catch (_) {}
+    }
+    openGatewayPublishFlow({
+      ...enriched,
+      sig_count: Array.isArray(enriched?.sign_params) ? enriched.sign_params.length : 0,
+      caseId: $activeWorkspace?.id || $activeRECase?.id || '',
+    })
+  }
+
+  function sendFlowToDeepTrace(flow) {
+    if (!flow?.id) return
+    deepTraceHandoff.set({
+      ts: Date.now(),
+      flowId: flow.id,
+      host: flow.host || '',
+      path: flow.path || '',
+      signParams: Array.isArray(flow.sign_params) ? [...flow.sign_params] : [],
+      searchKeywords: [flow.path, flow.host].filter(Boolean),
+    })
+    navigate('trace')
+    toast.success(translate('core.flows.toast.sentToDeepTrace', { id: flow.id }))
+  }
+
+  function sendFlowToFrida(flow) {
+    if (!flow) return
+    const host = flow.host || extractFlowReconHost(flow) || ''
+    const path = flow.path || '/'
+    const signParams = Array.isArray(flow.sign_params) ? flow.sign_params : []
+    const safeMatch = JSON.stringify(path.slice(0, 64))
+    const safeHost = JSON.stringify(host)
+    const snippet = [
+      `// Flow #${flow.id || ''} · ${flow.method || 'HTTP'} ${host}${path}`,
+      signParams.length > 0 ? `// Sign params: ${signParams.join(', ')}` : '',
+      `Java.perform(function () {`,
+      `  const TARGET_HOST = ${safeHost};`,
+      `  const TARGET_PATH = ${safeMatch};`,
+      `  try {`,
+      `    const RealCall = Java.use('okhttp3.RealCall');`,
+      `    RealCall.execute.implementation = function () {`,
+      `      const req = this.request();`,
+      `      const url = req.url().toString();`,
+      `      if ((!TARGET_HOST || url.indexOf(TARGET_HOST) !== -1) && (!TARGET_PATH || url.indexOf(TARGET_PATH) !== -1)) {`,
+      `        console.log('[FLOW_HOOK] ' + req.method() + ' ' + url);`,
+      `        console.log('[FLOW_HEADERS] ' + req.headers().toString());`,
+      `      }`,
+      `      return this.execute();`,
+      `    };`,
+      `  } catch (e) {`,
+      `    console.log('[FLOW_HOOK] OkHttp hook skipped: ' + e);`,
+      `  }`,
+      `});`,
+    ]
+      .filter(Boolean)
+      .join('\n')
+
+    openFridaStudio({
+      target: String($activeRECase?.package_name || '').trim(),
+      mode: 'attach',
+      scriptName: `Flow Hook · ${(path || host || 'http').slice(0, 36)}`,
+      scriptCategory: 'trace',
+      scriptDescription: `Inspect ${flow.method || 'HTTP'} ${host}${path} at runtime`,
+      scriptCode: snippet,
+    })
+  }
+
+  async function pinFlowToBlackboard(flow) {
+    if (!flow) return
+    const api = appApi()
+    const caseId = String($activeRECase?.id || '').trim()
+    const signList = Array.isArray(flow.sign_params) && flow.sign_params.length > 0
+      ? `Sign params: ${flow.sign_params.join(', ')}`
+      : ''
+    const value = flow.url || `${flow.host || ''}${flow.path || ''}`
+    const title = `${flow.method || 'HTTP'} ${flow.path || flow.host || 'endpoint'}`.slice(0, 80)
+    const detail = [`Flow #${flow.id || ''}`, `HTTP ${flow.status || '-'}`, signList].filter(Boolean).join(' · ')
+
+    if (api?.AddAISwarmBlackboardEntry && caseId) {
+      try {
+        await api.AddAISwarmBlackboardEntry({
+          case_id: caseId,
+          phase: 'traffic',
+          kind: 'endpoint',
+          title,
+          value,
+          detail,
+          source: 'operator_flows',
+        })
+        toast.success(translate('core.flows.toast.pinnedBlackboard'), {
+          action: {
+            label: translate('core.flows.openBlackboardBtn'),
+            onClick: () => openCase3DBlackboard(caseId),
+          },
+        })
+        return
+      } catch (e) {
+        toast.warning(translate('core.flows.toast.blackboardFallback', { err: e?.message || e }))
+      }
+    }
+    pinFlowToNotes(flow)
+  }
+
+  function sendBodyToCryptoLab(rawBody, fmt, isReq) {
+    if (!rawBody) return
+    if (fmt === 'proto') {
+      const hexKey = `${selectedFlow?.id}-${isReq}`
+      const rawHex = hexCache[hexKey] && hexCache[hexKey] !== '(empty)' ? hexCache[hexKey] : ''
+      openRELabCrypto({
+        input: rawHex || rawBody,
+        inputEncoding: rawHex ? 'hex' : 'utf8',
+        mode: 'protobuf',
+        protoInput: rawHex || rawBody,
+      })
+      return
+    }
+    if (fmt === 'hex') {
+      const hexKey = `${selectedFlow?.id}-${isReq}`
+      const rawHex = hexCache[hexKey] && hexCache[hexKey] !== '(empty)' ? hexCache[hexKey] : ''
+      openRELabCrypto({
+        input: rawHex || rawBody,
+        inputEncoding: rawHex ? 'hex' : 'utf8',
+        mode: 'pipeline',
+      })
+      return
+    }
+    openRELabCrypto({
+      input: rawBody,
+      inputEncoding: 'utf8',
+      mode: 'pipeline',
+    })
   }
 
   async function analyzeSign() {
@@ -662,11 +854,25 @@
     const api = appApi()
     if (!api?.ReplayModified) return
     replaying = true
-    let setHeaders = {}
+    const setHeaders = {}
+    const editedKeysLower = new Set()
     if (replayHeaders.trim()) {
       for (const line of replayHeaders.split('\n')) {
         const idx = line.indexOf(':')
-        if (idx > 0) setHeaders[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
+        if (idx > 0) {
+          const k = line.slice(0, idx).trim()
+          const v = line.slice(idx + 1).trim()
+          if (k) {
+            setHeaders[k] = v
+            editedKeysLower.add(k.toLowerCase())
+          }
+        }
+      }
+    }
+    const delHeaders = []
+    for (const origKey of Object.keys(selectedFlow.req_headers || {})) {
+      if (!editedKeysLower.has(origKey.toLowerCase())) {
+        delHeaders.push(origKey)
       }
     }
     try {
@@ -675,7 +881,7 @@
         url: replayURL || '',
         method: replayMethod || '',
         set_headers: setHeaders,
-        del_headers: [],
+        del_headers: delHeaders,
         body: replayBody || '',
       })
       toast.success(translate('core.flows.toast.modifiedReplayed', { status: replayResult.status, ms: replayResult.latency_ms }))
@@ -729,8 +935,8 @@
 
   // ==================== Rules & Context Menu ====================
 
-  function matchingRule(f) {
-    return activeRules.find(
+  function matchingRule(f, rulesList = activeRules) {
+    return (rulesList || []).find(
       (r) =>
         r.enabled &&
         (!r.match?.method || r.match.method === f.method) &&
@@ -878,12 +1084,13 @@
     return sp.some((p) => p.toLowerCase() === String(key).toLowerCase())
   }
 
-  function escapeHtml(str) {
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
+  function getHeaderCI(headers, name) {
+    if (!headers || typeof headers !== 'object') return ''
+    const target = String(name || '').toLowerCase()
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === target) return String(v ?? '')
+    }
+    return ''
   }
 
   function formatXmlPretty(xml) {
@@ -942,81 +1149,622 @@
     return body
   }
 
-  function highlightJson(text) {
-    const escaped = escapeHtml(text)
-    return escaped.replace(
-      /(&quot;(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\&]|&(?!quot;))*&quot;(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g,
-      (match, _g1, isKey) => {
-        if (match.startsWith('&quot;')) {
-          if (isKey) return `<span class="hl-key">${match}</span>`
-          return `<span class="hl-str">${match}</span>`
+  function tokenizeJson(text) {
+    const str = String(text || '')
+    const re = /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g
+    const tokens = []
+    let last = 0
+    let m
+    while ((m = re.exec(str)) !== null) {
+      if (m.index > last) tokens.push({ text: str.slice(last, m.index), cls: '' })
+      const tok = m[0]
+      const isKey = Boolean(m[2])
+      let cls = 'hl-num'
+      if (tok.startsWith('"')) cls = isKey ? 'hl-key' : 'hl-str'
+      else if (tok === 'true' || tok === 'false') cls = 'hl-bool'
+      else if (tok === 'null') cls = 'hl-null'
+      tokens.push({ text: tok, cls })
+      last = re.lastIndex
+    }
+    if (last < str.length) tokens.push({ text: str.slice(last), cls: '' })
+    return tokens
+  }
+
+  function tokenizeXml(text) {
+    const str = String(text || '')
+    const tagRe = /(<\/?)([\w:-]+)([^<>]*?)(\/?>)/g
+    const attrRe = /([\w:-]+)(=)("[^"]*?")/g
+    const tokens = []
+    let last = 0
+    let m
+    while ((m = tagRe.exec(str)) !== null) {
+      if (m.index > last) tokens.push({ text: str.slice(last, m.index), cls: '' })
+      const [, open, tag, attrs, close] = m
+      tokens.push({ text: open, cls: 'hl-punct' })
+      tokens.push({ text: tag, cls: 'hl-tag' })
+      if (attrs) {
+        let aLast = 0
+        let am
+        attrRe.lastIndex = 0
+        while ((am = attrRe.exec(attrs)) !== null) {
+          if (am.index > aLast) tokens.push({ text: attrs.slice(aLast, am.index), cls: '' })
+          tokens.push({ text: am[1], cls: 'hl-key' })
+          tokens.push({ text: am[2], cls: '' })
+          tokens.push({ text: am[3], cls: 'hl-str' })
+          aLast = attrRe.lastIndex
         }
-        if (match === 'true' || match === 'false') return `<span class="hl-bool">${match}</span>`
-        if (match === 'null') return `<span class="hl-null">${match}</span>`
-        return `<span class="hl-num">${match}</span>`
+        if (aLast < attrs.length) tokens.push({ text: attrs.slice(aLast), cls: '' })
       }
-    )
+      tokens.push({ text: close, cls: 'hl-punct' })
+      last = tagRe.lastIndex
+    }
+    if (last < str.length) tokens.push({ text: str.slice(last), cls: '' })
+    return tokens
   }
 
-  function highlightXml(text) {
-    const escaped = escapeHtml(text)
-    return escaped.replace(
-      /(&lt;\/?)([\w:-]+)([^&]*?)(\/?&gt;)/g,
-      (_m, open, tag, attrs, close) => {
-        const hlAttrs = attrs.replace(
-          /([\w:-]+)(=)(&quot;[^&]*?&quot;)/g,
-          '<span class="hl-key">$1</span>$2<span class="hl-str">$3</span>'
-        )
-        return `<span class="hl-punct">${open}</span><span class="hl-tag">${tag}</span>${hlAttrs}<span class="hl-punct">${close}</span>`
-      }
-    )
-  }
-
-  function applySearchHighlight(escapedOrPlain, query, isPlain) {
-    const q = query.trim()
-    if (!q) return { html: isPlain ? escapeHtml(escapedOrPlain) : escapedOrPlain, matches: 0 }
+  function tokenizeSearch(text, query) {
+    const str = String(text || '')
+    const q = String(query || '').trim()
+    if (!q) return { tokens: [{ text: str, cls: '' }], matches: 0 }
     const safeQ = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const re = new RegExp(safeQ, 'gi')
-    let count = 0
-    if (isPlain) {
-      const parts = String(escapedOrPlain).split(re)
-      const matches = String(escapedOrPlain).match(re) || []
-      count = matches.length
-      let out = ''
-      for (let i = 0; i < parts.length; i++) {
-        out += escapeHtml(parts[i])
-        if (i < matches.length) {
-          out += `<mark class="hl-match">${escapeHtml(matches[i])}</mark>`
-        }
+    const tokens = []
+    let last = 0
+    let matches = 0
+    let m
+    while ((m = re.exec(str)) !== null) {
+      if (m.index > last) tokens.push({ text: str.slice(last, m.index), cls: '' })
+      tokens.push({ text: m[0], cls: 'hl-match' })
+      matches += 1
+      last = re.lastIndex
+      if (m[0].length === 0) {
+        re.lastIndex += 1
       }
-      return { html: out, matches: count }
     }
-    return { html: escapedOrPlain, matches: 0 }
+    if (last < str.length) tokens.push({ text: str.slice(last), cls: '' })
+    return { tokens, matches }
   }
 
   function renderHighlightedBody(body, contentType, fmt, query) {
-    if (!body) return { html: '', matches: 0, effective: 'raw' }
+    if (!body) return { tokens: [], matches: 0, effective: 'raw' }
     if (fmt === 'hex' || fmt === 'proto') {
-      const res = applySearchHighlight(body, query, true)
+      const res = tokenizeSearch(body, query)
       return { ...res, effective: fmt }
     }
     const formatted = getFormattedBodyText(body, contentType, fmt)
     const effective = fmt === 'auto' ? detectFormat(body, contentType) : fmt
     if (query.trim()) {
-      const res = applySearchHighlight(formatted, query, true)
+      const res = tokenizeSearch(formatted, query)
       return { ...res, effective }
     }
     // Performance guard for huge payloads (>250KB)
     if (formatted.length > 250000) {
-      return { html: escapeHtml(formatted), matches: 0, effective: 'raw' }
+      return { tokens: [{ text: formatted, cls: '' }], matches: 0, effective: 'raw' }
     }
     if (effective === 'json') {
-      return { html: highlightJson(formatted), matches: 0, effective }
+      return { tokens: tokenizeJson(formatted), matches: 0, effective }
     }
     if (effective === 'xml') {
-      return { html: highlightXml(formatted), matches: 0, effective }
+      return { tokens: tokenizeXml(formatted), matches: 0, effective }
     }
-    return { html: escapeHtml(formatted), matches: 0, effective }
+    return { tokens: [{ text: formatted, cls: '' }], matches: 0, effective }
+  }
+
+  // ==================== Inline JWT & Base64 Decoders ====================
+
+  function base64UrlToBytes(input) {
+    const clean = String(input || '').trim().replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '')
+    if (!clean || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) return null
+    const pad = clean.length % 4
+    if (pad === 1) return null
+    const padded = pad ? clean + '='.repeat(4 - pad) : clean
+    try {
+      const bin = atob(padded)
+      const bytes = new Uint8Array(bin.length)
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i)
+      }
+      return bytes
+    } catch (_) {
+      return null
+    }
+  }
+
+  function bytesToUtf8(bytes) {
+    if (!bytes) return ''
+    try {
+      return new TextDecoder('utf-8', { fatal: false }).decode(bytes)
+    } catch (_) {
+      let out = ''
+      for (let i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i])
+      return out
+    }
+  }
+
+  function bytesToHex(bytes) {
+    if (!bytes) return ''
+    let out = ''
+    for (let i = 0; i < bytes.length; i++) {
+      out += bytes[i].toString(16).padStart(2, '0')
+    }
+    return out
+  }
+
+  function decodeJwtToken(token, sourceLabel) {
+    const parts = String(token || '').trim().split('.')
+    if (parts.length !== 3) return null
+    const hdrBytes = base64UrlToBytes(parts[0])
+    const payBytes = base64UrlToBytes(parts[1])
+    if (!hdrBytes || !payBytes) return null
+    try {
+      const header = JSON.parse(bytesToUtf8(hdrBytes))
+      const payload = JSON.parse(bytesToUtf8(payBytes))
+      const sigBytes = base64UrlToBytes(parts[2])
+      const sigHex = sigBytes ? bytesToHex(sigBytes) : ''
+      const expMs = typeof payload?.exp === 'number' ? payload.exp * 1000 : null
+      const iatMs = typeof payload?.iat === 'number' ? payload.iat * 1000 : null
+      return {
+        source: sourceLabel,
+        raw: token,
+        alg: header?.alg || '',
+        headerJson: JSON.stringify(header, null, 2),
+        payloadJson: JSON.stringify(payload, null, 2),
+        signatureHex: sigHex,
+        expText: expMs ? new Date(expMs).toISOString() : '',
+        iatText: iatMs ? new Date(iatMs).toISOString() : '',
+        expired: expMs !== null ? expMs < Date.now() : false,
+      }
+    } catch (_) {
+      return null
+    }
+  }
+
+  function extractJwtDecodes(body, headers) {
+    const found = []
+    const seen = new Set()
+    const re = /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*/g
+
+    const scanText = (txt, label) => {
+      if (!txt) return
+      re.lastIndex = 0
+      let m
+      while ((m = re.exec(String(txt))) !== null) {
+        const tok = m[0]
+        if (seen.has(tok)) continue
+        const decoded = decodeJwtToken(tok, label)
+        if (decoded) {
+          seen.add(tok)
+          found.push(decoded)
+          if (found.length >= 6) return
+        }
+      }
+    }
+
+    scanText(body, 'body')
+    if (headers && typeof headers === 'object') {
+      for (const [k, v] of Object.entries(headers)) {
+        if (found.length >= 6) break
+        scanText(v, `header:${k}`)
+      }
+    }
+    return found
+  }
+
+  function decodeBase64Items(body) {
+    const raw = String(body || '').trim()
+    if (!raw) return []
+    const results = []
+    const seen = new Set()
+
+    const tryPush = (candidate, label) => {
+      const c = String(candidate || '').trim()
+      if (c.length < 8 || seen.has(c)) return
+      const bytes = base64UrlToBytes(c)
+      if (!bytes || bytes.length === 0) return
+      seen.add(c)
+      let text = bytesToUtf8(bytes)
+      let isJson = false
+      const tTrim = text.trim()
+      if ((tTrim.startsWith('{') && tTrim.endsWith('}')) || (tTrim.startsWith('[') && tTrim.endsWith(']'))) {
+        try {
+          text = JSON.stringify(JSON.parse(tTrim), null, 2)
+          isJson = true
+        } catch (_) {}
+      }
+      const rawHex = bytesToHex(bytes)
+      results.push({
+        label,
+        raw: c,
+        byteLen: bytes.length,
+        text,
+        isJson,
+        rawHex,
+        hexDump: formatHex(rawHex),
+      })
+    }
+
+    // 1. Try whole body directly
+    tryPush(raw, 'body')
+
+    // 2. If whole body wasn't base64, try JSON string values or standalone base64 blobs
+    if (results.length === 0) {
+      try {
+        const parsed = JSON.parse(raw)
+        if (parsed && typeof parsed === 'object') {
+          const stack = [[parsed, '']]
+          while (stack.length > 0 && results.length < 8) {
+            const [node, path] = stack.pop()
+            if (typeof node === 'string') {
+              if (node.length >= 16 && /^[A-Za-z0-9+/_-]{16,}={0,2}$/.test(node.trim())) {
+                tryPush(node, path || 'value')
+              }
+            } else if (Array.isArray(node)) {
+              for (let i = 0; i < Math.min(node.length, 20); i++) {
+                stack.push([node[i], `${path}[${i}]`])
+              }
+            } else if (node && typeof node === 'object') {
+              for (const [k, v] of Object.entries(node)) {
+                stack.push([v, path ? `${path}.${k}` : k])
+              }
+            }
+          }
+        }
+      } catch (_) {
+        const re = /\b[A-Za-z0-9+/_-]{24,}={0,2}\b/g
+        let m
+        while ((m = re.exec(raw)) !== null && results.length < 6) {
+          tryPush(m[0], `match#${results.length + 1}`)
+        }
+      }
+    }
+    return results
+  }
+
+  // ==================== WebSocket & SSE Helpers ====================
+
+  function normalizeWsDirection(dir) {
+    const d = String(dir || '').toLowerCase()
+    if (d === 'client' || d === 'send' || d === 'out' || d === 'tx' || d === 'c2s') return 'client'
+    return 'server'
+  }
+
+  function wsFrameBytes(frame) {
+    if (!frame) return new Uint8Array(0)
+    if (frame.payload_b64) {
+      const b = base64UrlToBytes(frame.payload_b64)
+      if (b) return b
+    }
+    if (typeof frame.payload === 'string' && frame.payload.length > 0) {
+      return new TextEncoder().encode(frame.payload)
+    }
+    return new Uint8Array(0)
+  }
+
+  function wsFrameTextPreview(frame) {
+    if (!frame) return ''
+    let raw = typeof frame.payload === 'string' && frame.payload.length > 0
+      ? frame.payload
+      : bytesToUtf8(wsFrameBytes(frame))
+    const trimmed = raw.trim()
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2)
+      } catch (_) {}
+    }
+    return raw
+  }
+
+  function decodeProtobufWireQuick(bytes) {
+    if (!bytes || bytes.length === 0) return '(empty)'
+    const lines = []
+    let pos = 0
+    const readVarint = () => {
+      let val = 0n
+      let shift = 0n
+      while (pos < bytes.length && shift < 70n) {
+        const b = bytes[pos++]
+        val |= BigInt(b & 0x7f) << shift
+        if ((b & 0x80) === 0) return val
+        shift += 7n
+      }
+      return null
+    }
+    let count = 0
+    while (pos < bytes.length && count < 120) {
+      const tag = readVarint()
+      if (tag === null) {
+        lines.push(`@0x${pos.toString(16)}: truncated tag`)
+        break
+      }
+      const fieldNum = Number(tag >> 3n)
+      const wireType = Number(tag & 7n)
+      if (fieldNum <= 0) {
+        lines.push(`(not valid protobuf wire format at byte ${pos})`)
+        break
+      }
+      if (wireType === 0) {
+        const v = readVarint()
+        if (v === null) break
+        lines.push(`field #${fieldNum} (varint): ${v.toString()}`)
+      } else if (wireType === 1) {
+        if (pos + 8 > bytes.length) break
+        const slice = bytes.slice(pos, pos + 8)
+        pos += 8
+        lines.push(`field #${fieldNum} (fixed64): 0x${bytesToHex(slice)}`)
+      } else if (wireType === 2) {
+        const lenBig = readVarint()
+        if (lenBig === null) break
+        const len = Number(lenBig)
+        if (len < 0 || pos + len > bytes.length) {
+          lines.push(`field #${fieldNum} (bytes, invalid len ${len})`)
+          break
+        }
+        const slice = bytes.slice(pos, pos + len)
+        pos += len
+        const txt = bytesToUtf8(slice)
+        const printable = /^[\x20-\x7e\r\n\t]*$/.test(txt)
+        lines.push(
+          printable && len > 0
+            ? `field #${fieldNum} (string, ${len}B): ${JSON.stringify(txt.slice(0, 160))}`
+            : `field #${fieldNum} (bytes, ${len}B): 0x${bytesToHex(slice.slice(0, 48))}${len > 48 ? '…' : ''}`
+        )
+      } else if (wireType === 5) {
+        if (pos + 4 > bytes.length) break
+        const slice = bytes.slice(pos, pos + 4)
+        pos += 4
+        lines.push(`field #${fieldNum} (fixed32): 0x${bytesToHex(slice)}`)
+      } else {
+        lines.push(`(unsupported wire type ${wireType} at byte ${pos})`)
+        break
+      }
+      count += 1
+    }
+    return lines.length > 0 ? lines.join('\n') : '(no protobuf fields decoded)'
+  }
+
+  function wsFramePreviewText(frame, mode) {
+    if (!frame) return ''
+    if (mode === 'hex') {
+      const hexStr = bytesToHex(wsFrameBytes(frame))
+      return hexStr ? formatHex(hexStr) : '(empty)'
+    }
+    if (mode === 'proto') {
+      return decodeProtobufWireQuick(wsFrameBytes(frame))
+    }
+    return wsFrameTextPreview(frame) || '(empty)'
+  }
+
+  function sendWsFrameToCryptoLab(frame, mode) {
+    if (!frame) return
+    const bytes = wsFrameBytes(frame)
+    const rawHex = bytesToHex(bytes)
+    if (mode === 'proto') {
+      openRELabCrypto({
+        input: rawHex || frame.payload || '',
+        inputEncoding: rawHex ? 'hex' : 'utf8',
+        mode: 'protobuf',
+        protoInput: rawHex || frame.payload || '',
+      })
+      return
+    }
+    if (mode === 'hex' || String(frame.opcode || '').toLowerCase() === 'binary') {
+      openRELabCrypto({
+        input: rawHex,
+        inputEncoding: 'hex',
+        mode: 'pipeline',
+      })
+      return
+    }
+    openRELabCrypto({
+      input: wsFrameTextPreview(frame),
+      inputEncoding: 'utf8',
+      mode: 'pipeline',
+    })
+  }
+
+  function formatSseEventData(data, pretty) {
+    const raw = String(data ?? '')
+    if (!pretty || !raw) return raw
+    const trimmed = raw.trim()
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        return JSON.stringify(JSON.parse(trimmed), null, 2)
+      } catch (_) {}
+    }
+    return raw
+  }
+
+  async function loadFlowStreams(flowId) {
+    if (!flowId) return
+    const api = appApi()
+    if (api?.GetFlowWSFrames) {
+      wsApiSupported = true
+      wsLoading = true
+      try {
+        const list = await api.GetFlowWSFrames(flowId)
+        if (selectedFlow?.id === flowId) {
+          wsFrames = Array.isArray(list) ? list : []
+          if (wsFrames.length > 0 && !selectedWsFrameId) {
+            selectedWsFrameId = wsFrames[0].id || '0'
+          }
+        }
+      } catch (_) {
+        if (selectedFlow?.id === flowId) wsFrames = []
+      } finally {
+        wsLoading = false
+      }
+    } else {
+      wsApiSupported = false
+    }
+
+    if (api?.GetFlowSSEEvents) {
+      sseApiSupported = true
+      sseLoading = true
+      try {
+        const list = await api.GetFlowSSEEvents(flowId)
+        if (selectedFlow?.id === flowId) {
+          sseEvents = Array.isArray(list) ? list : []
+        }
+      } catch (_) {
+        if (selectedFlow?.id === flowId) sseEvents = []
+      } finally {
+        sseLoading = false
+      }
+    } else {
+      sseApiSupported = false
+    }
+  }
+
+  // ==================== Multi-Select & Sequence Replay ====================
+
+  function isFlowChecked(flowId, checkedList) {
+    return checkedList.includes(flowId)
+  }
+
+  function flowCheckOrder(flowId, checkedList) {
+    const idx = checkedList.indexOf(flowId)
+    return idx >= 0 ? idx + 1 : 0
+  }
+
+  function toggleFlowCheck(flowId) {
+    if (!flowId) return
+    if (checkedFlowIds.includes(flowId)) {
+      checkedFlowIds = checkedFlowIds.filter((id) => id !== flowId)
+    } else {
+      checkedFlowIds = [...checkedFlowIds, flowId]
+    }
+  }
+
+  function toggleSelectAllVisible(visibleList, currentChecked) {
+    const visibleIds = visibleList.map((f) => f.id)
+    const allChecked = visibleIds.length > 0 && visibleIds.every((id) => currentChecked.includes(id))
+    if (allChecked) {
+      const visibleSet = new Set(visibleIds)
+      checkedFlowIds = currentChecked.filter((id) => !visibleSet.has(id))
+    } else {
+      const next = [...currentChecked]
+      for (const id of visibleIds) {
+        if (!next.includes(id)) next.push(id)
+      }
+      checkedFlowIds = next
+    }
+  }
+
+  function moveCheckedFlow(idx, delta) {
+    const targetIdx = idx + delta
+    if (targetIdx < 0 || targetIdx >= checkedFlowIds.length) return
+    const next = [...checkedFlowIds]
+    const [moved] = next.splice(idx, 1)
+    next.splice(targetIdx, 0, moved)
+    checkedFlowIds = next
+  }
+
+  function lookupFlowById(flowId, flowList) {
+    return flowList.find((f) => f.id === flowId) || null
+  }
+
+  async function loadSavedSequences() {
+    const api = appApi()
+    if (!api?.ListSequences) return
+    seqListLoading = true
+    try {
+      const list = await api.ListSequences()
+      savedSequences = Array.isArray(list) ? list : []
+    } catch (e) {
+      toast.error(translate('core.flows.toast.seqLoadFailed', { err: e?.message || e }))
+    } finally {
+      seqListLoading = false
+    }
+  }
+
+  function openSequenceModal() {
+    showSequenceModal = true
+    if (!seqName.trim() && checkedFlowIds.length > 0) {
+      seqName = `seq-${new Date().toISOString().slice(11, 19).replace(/:/g, '')}`
+    }
+    void loadSavedSequences()
+  }
+
+  async function saveNewSequence() {
+    const cleanName = seqName.trim()
+    if (!cleanName) {
+      toast.warning(translate('core.flows.toast.seqNameRequired'))
+      return
+    }
+    if (checkedFlowIds.length === 0) {
+      toast.warning(translate('core.flows.toast.seqFlowsRequired'))
+      return
+    }
+    const api = appApi()
+    if (!api?.CreateSequence) {
+      toast.error(translate('core.flows.toast.seqApiUnavailable'))
+      return
+    }
+    seqSaving = true
+    try {
+      await api.CreateSequence(cleanName, checkedFlowIds)
+      toast.success(translate('core.flows.toast.seqSaved', { name: cleanName, count: checkedFlowIds.length }))
+      seqName = ''
+      await loadSavedSequences()
+    } catch (e) {
+      toast.error(translate('core.flows.toast.seqSaveFailed', { err: e?.message || e }))
+    } finally {
+      seqSaving = false
+    }
+  }
+
+  async function runSavedSequence(name) {
+    if (!name) return
+    const api = appApi()
+    if (!api?.ReplaySequence) {
+      toast.error(translate('core.flows.toast.seqApiUnavailable'))
+      return
+    }
+    seqReplayingName = name
+    seqReplayTarget = name
+    seqReplayResult = null
+    expandedSeqSteps = {}
+    try {
+      const res = await api.ReplaySequence(name)
+      seqReplayResult = res
+      if (res?.success) {
+        toast.success(translate('core.flows.toast.seqReplayed', { name, count: res?.steps?.length || 0 }))
+      } else {
+        toast.warning(translate('core.flows.toast.seqReplayError', { name, err: res?.error || 'failed' }))
+      }
+    } catch (e) {
+      seqReplayResult = { success: false, error: String(e?.message || e), steps: [], variables: [] }
+      toast.error(translate('core.flows.toast.seqReplayError', { name, err: e?.message || e }))
+    } finally {
+      seqReplayingName = ''
+    }
+  }
+
+  async function deleteSavedSequence(name) {
+    if (!name) return
+    const api = appApi()
+    if (!api?.DeleteSequence) return
+    seqDeletingName = name
+    try {
+      await api.DeleteSequence(name)
+      savedSequences = savedSequences.filter((s) => s !== name)
+      if (seqReplayTarget === name) {
+        seqReplayTarget = ''
+        seqReplayResult = null
+      }
+      toast.info(translate('core.flows.toast.seqDeleted', { name }))
+    } catch (e) {
+      toast.error(translate('core.flows.toast.seqDeleteFailed', { err: e?.message || e }))
+    } finally {
+      seqDeletingName = ''
+    }
+  }
+
+  function toggleSeqStepExpand(stepIdx) {
+    expandedSeqSteps = {
+      ...expandedSeqSteps,
+      [stepIdx]: !expandedSeqSteps[stepIdx],
+    }
   }
 
   function formatHex(hexStr) {
@@ -1128,24 +1876,70 @@
     ''
 
   $: reqBodyView =
-    activeTab === 'req-body' && selectedFlow
+    activeTab === 'req-body' && selectedFlow && bodyFormat !== 'jwt' && bodyFormat !== 'b64'
       ? renderHighlightedBody(
           bodyFormat === 'hex' ? reqHex : bodyFormat === 'proto' ? reqProto : selectedFlow.req_body,
           reqContentType,
           bodyFormat,
           bodySearch
         )
-      : { html: '', matches: 0, effective: 'raw' }
+      : { tokens: [], matches: 0, effective: 'raw' }
 
   $: respBodyView =
-    activeTab === 'resp-body' && selectedFlow
+    activeTab === 'resp-body' && selectedFlow && bodyFormat !== 'jwt' && bodyFormat !== 'b64'
       ? renderHighlightedBody(
           bodyFormat === 'hex' ? respHex : bodyFormat === 'proto' ? respProto : selectedFlow.resp_body,
           respContentType,
           bodyFormat,
           bodySearch
         )
-      : { html: '', matches: 0, effective: 'raw' }
+      : { tokens: [], matches: 0, effective: 'raw' }
+
+  $: activeBodyJwtItems =
+    (activeTab === 'req-body' || activeTab === 'resp-body') && bodyFormat === 'jwt' && selectedFlow
+      ? extractJwtDecodes(
+          activeTab === 'req-body' ? selectedFlow.req_body : selectedFlow.resp_body,
+          activeTab === 'req-body' ? selectedFlow.req_headers : selectedFlow.resp_headers
+        )
+      : []
+
+  $: activeBodyB64Items =
+    (activeTab === 'req-body' || activeTab === 'resp-body') && bodyFormat === 'b64' && selectedFlow
+      ? decodeBase64Items(activeTab === 'req-body' ? selectedFlow.req_body : selectedFlow.resp_body)
+      : []
+
+  $: replayRespHeaderEntries = Object.entries(replayResult?.headers || {}).sort(([a], [b]) => a.localeCompare(b))
+  $: replayRespContentType = getHeaderCI(replayResult?.headers, 'content-type')
+
+  $: filteredWsFrames = wsFrames.filter((fr) => {
+    const dir = normalizeWsDirection(fr.direction)
+    if (wsDirFilter !== 'all' && dir !== wsDirFilter) return false
+    const q = wsSearch.trim().toLowerCase()
+    if (!q) return true
+    return (
+      String(fr.opcode || '').toLowerCase().includes(q) ||
+      String(fr.payload || '').toLowerCase().includes(q) ||
+      wsFrameTextPreview(fr).toLowerCase().includes(q)
+    )
+  })
+
+  $: selectedWsFrame =
+    filteredWsFrames.find((fr, idx) => String(fr.id || idx) === String(selectedWsFrameId)) ||
+    filteredWsFrames[0] ||
+    null
+
+  $: filteredSseEvents = sseEvents.filter((ev) => {
+    const q = sseSearch.trim().toLowerCase()
+    if (!q) return true
+    return (
+      String(ev.event || '').toLowerCase().includes(q) ||
+      String(ev.event_id || '').toLowerCase().includes(q) ||
+      String(ev.data || '').toLowerCase().includes(q)
+    )
+  })
+
+  $: allVisibleChecked =
+    filteredFlows.length > 0 && filteredFlows.every((f) => checkedFlowIds.includes(f.id))
 
   $: filteredReqHeaders = filterHeaderEntries(selectedFlow?.req_headers, headerSearch)
   $: filteredRespHeaders = filterHeaderEntries(selectedFlow?.resp_headers, headerSearch)
@@ -1154,6 +1948,8 @@
     activeTab = tabId
     if (tabId === 'export' && selectedFlow) {
       generateExport()
+    } else if ((tabId === 'ws' || tabId === 'sse') && selectedFlow) {
+      void loadFlowStreams(selectedFlow.id)
     }
   }
 
@@ -1665,6 +2461,10 @@
         pluginModal = null
         return
       }
+      if (showSequenceModal) {
+        showSequenceModal = false
+        return
+      }
       if (showHarImport) {
         showHarImport = false
         return
@@ -1774,6 +2574,26 @@
         if (typeof ev?.paused === 'boolean') capturePaused = ev.paused
       })
       if (typeof offCap === 'function') unsubs.push(offCap)
+
+      const offWs = window.runtime.EventsOn('flow:ws-frame', (frame) => {
+        if (!frame || !selectedFlow) return
+        if (String(frame.flow_id || '') !== String(selectedFlow.id)) return
+        wsApiSupported = true
+        const fid = String(frame.id || `${frame.timestamp || Date.now()}-${wsFrames.length}`)
+        if (wsFrames.some((existing) => String(existing.id || '') === fid)) return
+        wsFrames = [...wsFrames, { ...frame, id: fid }].slice(-2000)
+      })
+      if (typeof offWs === 'function') unsubs.push(offWs)
+
+      const offSse = window.runtime.EventsOn('flow:sse-event', (ev) => {
+        if (!ev || !selectedFlow) return
+        if (String(ev.flow_id || '') !== String(selectedFlow.id)) return
+        sseApiSupported = true
+        const eid = String(ev.id || `${ev.timestamp || Date.now()}-${sseEvents.length}`)
+        if (sseEvents.some((existing) => String(existing.id || '') === eid)) return
+        sseEvents = [...sseEvents, { ...ev, id: eid }].slice(-2000)
+      })
+      if (typeof offSse === 'function') unsubs.push(offSse)
     }
 
     pollInterval = setInterval(() => {
@@ -1949,6 +2769,17 @@
       <Button
         variant="ghost"
         size="xs"
+        icon="repeat"
+        active={showSequenceModal || checkedFlowIds.length > 0}
+        title={$t('core.flows.seqToolbarTitle')}
+        on:click={openSequenceModal}
+      >
+        {$t('core.flows.seqToolbarBtn')}{#if checkedFlowIds.length > 0} ({checkedFlowIds.length}){/if}
+      </Button>
+
+      <Button
+        variant="ghost"
+        size="xs"
         icon="upload"
         title={$t('core.flows.harTitle')}
         on:click={() => (showHarImport = !showHarImport)}
@@ -2031,6 +2862,19 @@
       </button>
     {/if}
 
+    {#if checkedFlowIds.length > 0}
+      <div class="seq-select-chip">
+        <Icon name="repeat" size={12} />
+        <span class="mono">{$t('core.flows.seqSelectedCount', { count: checkedFlowIds.length })}</span>
+        <button type="button" class="seq-chip-act" on:click={openSequenceModal}>
+          {$t('core.flows.seqCreateOpenBtn')}
+        </button>
+        <button type="button" title={$t('core.flows.seqClearSelection')} on:click={() => (checkedFlowIds = [])}>
+          <Icon name="x" size={11} />
+        </button>
+      </div>
+    {/if}
+
     {#if compareBaseId}
       <div class="compare-chip">
         <Icon name="diff" size={12} />
@@ -2054,6 +2898,9 @@
         placeholder={$t('core.flows.harPlaceholder')}
         on:keydown={(e) => e.key === 'Enter' && importHar()}
       />
+      <Button variant="secondary" size="xs" icon="folder" title={$t('core.flows.harBrowseTitle')} on:click={pickHarFile}>
+        {$t('core.flows.harBrowseBtn')}
+      </Button>
       <Button variant="primary" size="xs" loading={harImporting} on:click={importHar}>{$t('core.flows.harImportBtn')}</Button>
       <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.harCloseTitle')} on:click={() => (showHarImport = false)} />
     </div>
@@ -2115,6 +2962,15 @@
 
         {#if viewMode === 'list'}
           <div class="table-head mono">
+            <span class="c-chk" title={$t('core.flows.seqSelectAllTitle')}>
+              <input
+                type="checkbox"
+                checked={allVisibleChecked}
+                disabled={filteredFlows.length === 0}
+                aria-label={$t('core.flows.seqSelectAllTitle')}
+                on:change={() => toggleSelectAllVisible(filteredFlows, checkedFlowIds)}
+              />
+            </span>
             <span class="c-rule" title={$t('core.flows.colRuleTitle')}></span>
             <span class="c-id">#</span>
             <span class="c-method">{$t('core.flows.colMethod')}</span>
@@ -2188,41 +3044,57 @@
             </EmptyState>
           {:else}
             {#each filteredFlows as f (f.id)}
-              {@const rule = matchingRule(f)}
+              {@const rule = matchingRule(f, activeRules)}
               {@const parts = splitPathQuery(f)}
               {@const latPct = Math.min(100, Math.max(4, Math.round(((Number(f.latency_ms) || 0) / maxLatency) * 100)))}
-              <button
-                class="flow-row"
+              {@const checked = isFlowChecked(f.id, checkedFlowIds)}
+              {@const seqOrder = flowCheckOrder(f.id, checkedFlowIds)}
+              <div
+                class="flow-row-wrap"
                 class:selected={selectedFlow && selectedFlow.id === f.id}
                 class:has-rule={Boolean(rule)}
                 class:is-base={compareBaseId === f.id}
+                class:is-checked={checked}
                 data-flow-id={f.id}
-                type="button"
-                on:click={() => selectFlow(f)}
-                on:contextmenu={(e) => showContextMenu(e, f)}
+                role="row"
               >
-                <span class="c-rule" title={rule ? $t('core.flows.ruleTooltip', { name: rule.name }) : ''}>
-                  {#if rule}
-                    <Icon name={ruleIconName(rule)} size={11} />
-                  {/if}
+                <span class="c-chk" title={seqOrder ? $t('core.flows.seqStepBadge', { n: seqOrder }) : $t('core.flows.seqToggleTitle')}>
+                  <input
+                    type="checkbox"
+                    {checked}
+                    aria-label={$t('core.flows.seqToggleTitle')}
+                    on:change={() => toggleFlowCheck(f.id)}
+                  />
                 </span>
-                <span class="c-id mono tabular-nums">{f.id}</span>
-                <span class="c-method">
-                  <Badge method={f.method} size="xs" />
-                </span>
-                <span class="c-status">
-                  <Badge status={f.status} size="xs" />
-                </span>
-                <span class="c-endpoint mono" title={f.url}>
-                  <span class="ep-host">{f.host}</span><span class="ep-p">{parts.path}</span>{#if parts.query}<span class="ep-q">{parts.query}</span>{/if}
-                </span>
-                <span class="c-type mono">{shortContentType(f.body_type)}</span>
-                <span class="c-lat mono tabular-nums lat-{latencyTone(f.latency_ms)}">
-                  <span class="lat-val">{formatDuration(f.latency_ms)}</span>
-                  <span class="lat-track"><span class="lat-fill" style="width:{latPct}%"></span></span>
-                </span>
-                <span class="c-time mono tabular-nums">{f.time}</span>
-              </button>
+                <button
+                  class="flow-row"
+                  type="button"
+                  on:click={() => selectFlow(f)}
+                  on:contextmenu={(e) => showContextMenu(e, f)}
+                >
+                  <span class="c-rule" title={rule ? $t('core.flows.ruleTooltip', { name: rule.name }) : ''}>
+                    {#if rule}
+                      <Icon name={ruleIconName(rule)} size={11} />
+                    {/if}
+                  </span>
+                  <span class="c-id mono tabular-nums">{f.id}</span>
+                  <span class="c-method">
+                    <Badge method={f.method} size="xs" />
+                  </span>
+                  <span class="c-status">
+                    <Badge status={f.status} size="xs" />
+                  </span>
+                  <span class="c-endpoint mono" title={f.url}>
+                    <span class="ep-host">{f.host}</span><span class="ep-p">{parts.path}</span>{#if parts.query}<span class="ep-q">{parts.query}</span>{/if}
+                  </span>
+                  <span class="c-type mono">{shortContentType(f.body_type)}</span>
+                  <span class="c-lat mono tabular-nums lat-{latencyTone(f.latency_ms)}">
+                    <span class="lat-val">{formatDuration(f.latency_ms)}</span>
+                    <span class="lat-track"><span class="lat-fill" style="width:{latPct}%"></span></span>
+                  </span>
+                  <span class="c-time mono tabular-nums">{f.time}</span>
+                </button>
+              </div>
             {/each}
           {/if}
         </div>
@@ -2563,13 +3435,36 @@
                     size="xs"
                     icon="globe"
                     title={$t('core.flows.publishGatewayTitle')}
-                    on:click={() => openGatewayPublishFlow({
-                      ...selectedFlow,
-                      sig_count: selectedFlow?.sign_params?.length || 0,
-                      caseId: $activeWorkspace?.id || $activeRECase?.id || '',
-                    })}
+                    on:click={() => publishFlowToGateway(selectedFlow)}
                   >
                     {$t('core.flows.publishGatewayBtn')}
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    icon="git-branch"
+                    title={$t('core.flows.sendDeepTraceTitle')}
+                    on:click={() => sendFlowToDeepTrace(selectedFlow)}
+                  >
+                    {$t('core.flows.sendDeepTraceBtn')}
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    icon="zap"
+                    title={$t('core.flows.sendFridaTitle')}
+                    on:click={() => sendFlowToFrida(selectedFlow)}
+                  >
+                    {$t('core.flows.sendFridaBtn')}
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    icon="layers"
+                    title={$t('core.flows.pinBlackboardTitle')}
+                    on:click={() => pinFlowToBlackboard(selectedFlow)}
+                  >
+                    {$t('core.flows.pinBlackboardBtn')}
                   </Button>
                   <Button variant="subtle" size="xs" on:click={() => openFlowInRecon(selectedFlow)}>
                     <Icon name="radar" size={13} />
@@ -2637,14 +3532,43 @@
                     {/if}
                   </div>
                   <div class="rr-right">
+                    {#if replayRespHeaderEntries.length > 0}
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        icon={showReplayHeaders ? 'chevron-up' : 'chevron-down'}
+                        on:click={() => (showReplayHeaders = !showReplayHeaders)}
+                      >
+                        {$t('core.flows.replayHeadersCount', { count: replayRespHeaderEntries.length })}
+                      </Button>
+                    {/if}
                     {#if replayResult.body}
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        icon="key"
+                        title={$t('core.flows.sendCryptoLabTitle')}
+                        on:click={() => openRELabCrypto({ input: replayResult.body, mode: 'pipeline' })}
+                      >
+                        {$t('core.flows.cryptoLabShort')}
+                      </Button>
                       <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('core.flows.copyReplayBodyTitle')} on:click={() => copyToClipboard(replayResult.body, translate('core.flows.copiedReplayBody'))} />
                     {/if}
                     <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.dismissReplayTitle')} on:click={() => (replayResult = null)} />
                   </div>
                 </div>
+                {#if showReplayHeaders && replayRespHeaderEntries.length > 0}
+                  <div class="rr-headers mono">
+                    {#each replayRespHeaderEntries as [hk, hv] (hk)}
+                      <div class="rr-hdr-row">
+                        <span class="rr-hdr-k">{hk}:</span>
+                        <span class="rr-hdr-v">{hv}</span>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
                 {#if replayResult.body}
-                  <pre class="rr-body mono">{getFormattedBodyText(replayResult.body, 'application/json', 'auto')}</pre>
+                  <pre class="rr-body mono">{getFormattedBodyText(replayResult.body, replayRespContentType, 'auto')}</pre>
                 {/if}
               </div>
             {/if}
@@ -2716,6 +3640,17 @@
                       <span class="sr-algs">{(sr.possible_algs || []).join(', ') || $t('core.flows.signUnknown')}</span>
                       <Badge variant={sr.confidence >= 0.7 ? 'success' : 'warning'} size="xs" mono>{Math.round((sr.confidence || 0) * 100)}%</Badge>
                       {#if sr.input_guess}<span class="sr-guess truncate" title={sr.input_guess}>{sr.input_guess}</span>{/if}
+                      {#if sr.value || sr.input_guess}
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon="key"
+                          title={$t('core.flows.sendCryptoLabTitle')}
+                          on:click={() => openRELabCrypto({ input: sr.value || sr.input_guess || '', mode: 'pipeline' })}
+                        >
+                          {$t('core.flows.cryptoLabShort')}
+                        </Button>
+                      {/if}
                     </div>
                   {/each}
                 </div>
@@ -2730,6 +3665,8 @@
                 { id: 'req-body', label: $t('core.flows.tabs.reqBody'), size: reqBodySize },
                 { id: 'resp-headers', label: $t('core.flows.tabs.respHeaders'), count: respHeaderCount },
                 { id: 'resp-body', label: $t('core.flows.tabs.respBody'), size: respBodySize },
+                { id: 'ws', label: $t('core.flows.tabs.wsFrames'), count: wsFrames.length },
+                { id: 'sse', label: $t('core.flows.tabs.sseEvents'), count: sseEvents.length },
                 { id: 'raw', label: $t('core.flows.tabs.raw') },
                 { id: 'timing', label: $t('core.flows.tabs.timing') },
                 { id: 'export', label: $t('core.flows.tabs.export') },
@@ -2790,9 +3727,19 @@
                           {#if signed}<Badge variant="warning" size="xs">{$t('core.flows.signTag')}</Badge>{/if}
                         </span>
                         <span class="kv-val mono">{p.value}</span>
-                        <button class="kv-copy" type="button" title={$t('core.flows.copyValTitle')} on:click={() => copyToClipboard(p.value, translate('core.flows.copiedKey', { key: p.key }))}>
-                          <Icon name="copy" size={12} />
-                        </button>
+                        <div class="kv-row-acts">
+                          <button
+                            class="kv-copy"
+                            type="button"
+                            title={$t('core.flows.sendCryptoLabTitle')}
+                            on:click={() => openRELabCrypto({ input: p.value, mode: 'pipeline' })}
+                          >
+                            <Icon name="key" size={12} />
+                          </button>
+                          <button class="kv-copy" type="button" title={$t('core.flows.copyValTitle')} on:click={() => copyToClipboard(p.value, translate('core.flows.copiedKey', { key: p.key }))}>
+                            <Icon name="copy" size={12} />
+                          </button>
+                        </div>
                       </div>
                     {/each}
                   </div>
@@ -2847,7 +3794,7 @@
                 {@const view = isReq ? reqBodyView : respBodyView}
                 <div class="sub-toolbar body-tb">
                   <div class="fmt-pills">
-                    {#each ['auto', 'json', 'xml', 'proto', 'hex', 'raw'] as fmt}
+                    {#each ['auto', 'json', 'xml', 'jwt', 'b64', 'proto', 'hex', 'raw'] as fmt}
                       <button
                         class="fmt-pill"
                         class:active={bodyFormat === fmt}
@@ -2859,19 +3806,33 @@
                     {/each}
                   </div>
 
-                  <div class="inline-search">
-                    <Icon name="search" size={12} />
-                    <input type="text" bind:value={bodySearch} placeholder={$t('core.flows.findInBodyPlaceholder')} />
-                    {#if bodySearch}
-                      <span class="match-cnt mono tabular-nums">{view.matches}</span>
-                      <button type="button" class="clear-x" on:click={() => (bodySearch = '')}><Icon name="x" size={11} /></button>
-                    {/if}
-                  </div>
+                  {#if bodyFormat !== 'jwt' && bodyFormat !== 'b64'}
+                    <div class="inline-search">
+                      <Icon name="search" size={12} />
+                      <input type="text" bind:value={bodySearch} placeholder={$t('core.flows.findInBodyPlaceholder')} />
+                      {#if bodySearch}
+                        <span class="match-cnt mono tabular-nums">{view.matches}</span>
+                        <button type="button" class="clear-x" on:click={() => (bodySearch = '')}><Icon name="x" size={11} /></button>
+                      {/if}
+                    </div>
+                  {/if}
 
                   <div class="tb-right">
-                    <Button variant="ghost" size="xs" active={wordWrap} title={$t('core.flows.wrapTitle')} on:click={() => (wordWrap = !wordWrap)}>
-                      {$t('core.flows.wrapBtn')}
+                    <Button
+                      variant="subtle"
+                      size="xs"
+                      icon="key"
+                      disabled={!rawBody}
+                      title={$t('core.flows.sendCryptoLabTitle')}
+                      on:click={() => sendBodyToCryptoLab(rawBody, bodyFormat, isReq)}
+                    >
+                      {$t('core.flows.cryptoLabShort')}
                     </Button>
+                    {#if bodyFormat !== 'jwt' && bodyFormat !== 'b64'}
+                      <Button variant="ghost" size="xs" active={wordWrap} title={$t('core.flows.wrapTitle')} on:click={() => (wordWrap = !wordWrap)}>
+                        {$t('core.flows.wrapBtn')}
+                      </Button>
+                    {/if}
                     <Button
                       variant="ghost"
                       size="xs"
@@ -2884,10 +3845,281 @@
                   </div>
                 </div>
 
-                {#if !rawBody}
+                {#if bodyFormat === 'jwt'}
+                  {#if activeBodyJwtItems.length === 0}
+                    <EmptyState icon="key" title={$t('core.flows.jwtEmptyTitle')} description={$t('core.flows.jwtEmptyDesc')} compact />
+                  {:else}
+                    <div class="decode-scroll">
+                      {#each activeBodyJwtItems as jwt, idx (idx)}
+                        <div class="decode-card">
+                          <div class="decode-head">
+                            <div class="decode-head-left">
+                              <Badge variant="accent" size="xs" mono>JWT #{idx + 1}</Badge>
+                              <Badge variant="neutral" size="xs" mono>{jwt.source}</Badge>
+                              {#if jwt.alg}<Badge variant="info" size="xs" mono>{jwt.alg}</Badge>{/if}
+                              {#if jwt.expText}
+                                <Badge variant={jwt.expired ? 'danger' : 'success'} size="xs" mono>
+                                  {jwt.expired ? $t('core.flows.jwtExpired') : $t('core.flows.jwtValid')}
+                                </Badge>
+                              {/if}
+                            </div>
+                            <div class="decode-head-right">
+                              <Button
+                                variant="subtle"
+                                size="xs"
+                                icon="key"
+                                on:click={() => openRELabCrypto({ input: jwt.raw, mode: 'pipeline' })}
+                              >
+                                {$t('core.flows.cryptoLabShort')}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                icon="copy"
+                                iconOnly
+                                title={$t('core.flows.copyBtn')}
+                                on:click={() => copyToClipboard(jwt.payloadJson, translate('core.flows.copiedJwtPayload'))}
+                              />
+                            </div>
+                          </div>
+                          <div class="decode-grid">
+                            <div class="decode-block">
+                              <div class="decode-label">{$t('core.flows.jwtHeaderLabel')}</div>
+                              <pre class="decode-pre mono">{jwt.headerJson}</pre>
+                            </div>
+                            <div class="decode-block">
+                              <div class="decode-label">
+                                {$t('core.flows.jwtPayloadLabel')}
+                                {#if jwt.expText}
+                                  <span class="decode-meta mono">exp: {jwt.expText}</span>
+                                {/if}
+                              </div>
+                              <pre class="decode-pre mono">{jwt.payloadJson}</pre>
+                            </div>
+                          </div>
+                          {#if jwt.signatureHex}
+                            <div class="decode-sig mono">
+                              <span class="decode-label">{$t('core.flows.jwtSigHexLabel')}:</span>
+                              <span class="decode-sig-val">{jwt.signatureHex}</span>
+                            </div>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                {:else if bodyFormat === 'b64'}
+                  {#if !rawBody}
+                    <EmptyState icon="file-code" title={$t('core.flows.emptyBodyTitle')} description={isReq ? $t('core.flows.emptyReqBodyDesc') : $t('core.flows.emptyRespBodyDesc')} compact />
+                  {:else if activeBodyB64Items.length === 0}
+                    <EmptyState icon="code" title={$t('core.flows.b64EmptyTitle')} description={$t('core.flows.b64EmptyDesc')} compact />
+                  {:else}
+                    <div class="decode-scroll">
+                      {#each activeBodyB64Items as item, idx (idx)}
+                        <div class="decode-card">
+                          <div class="decode-head">
+                            <div class="decode-head-left">
+                              <Badge variant="info" size="xs" mono>{item.label}</Badge>
+                              <Badge variant="neutral" size="xs" mono>{formatBytes(item.byteLen)}</Badge>
+                              {#if item.isJson}<Badge variant="success" size="xs" mono>JSON</Badge>{/if}
+                            </div>
+                            <div class="decode-head-right">
+                              <Button
+                                variant="subtle"
+                                size="xs"
+                                icon="key"
+                                on:click={() => openRELabCrypto({ input: item.text, mode: 'pipeline' })}
+                              >
+                                {$t('core.flows.cryptoLabShort')}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                icon="copy"
+                                on:click={() => copyToClipboard(item.text, translate('core.flows.copiedDecodedText'))}
+                              >
+                                {$t('core.flows.copyBtn')}
+                              </Button>
+                            </div>
+                          </div>
+                          <div class="decode-block">
+                            <div class="decode-label">{$t('core.flows.b64Utf8Label')}</div>
+                            <pre class="decode-pre mono">{item.text}</pre>
+                          </div>
+                          <div class="decode-block">
+                            <div class="decode-label">{$t('core.flows.b64HexLabel')}</div>
+                            <pre class="decode-pre mono">{item.hexDump}</pre>
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                {:else if !rawBody}
                   <EmptyState icon="file-code" title={$t('core.flows.emptyBodyTitle')} description={isReq ? $t('core.flows.emptyReqBodyDesc') : $t('core.flows.emptyRespBodyDesc')} compact />
                 {:else}
-                  <pre class="code-viewer mono" class:wrap={wordWrap}>{@html view.html}</pre>
+                  <pre class="code-viewer mono" class:wrap={wordWrap}>{#each view.tokens as tok}{#if tok.cls === 'hl-match'}<mark class="hl-match">{tok.text}</mark>{:else if tok.cls}<span class={tok.cls}>{tok.text}</span>{:else}{tok.text}{/if}{/each}</pre>
+                {/if}
+
+              {:else if activeTab === 'ws'}
+                <div class="sub-toolbar">
+                  <div class="fmt-pills">
+                    {#each ['all', 'client', 'server'] as dir}
+                      <button
+                        type="button"
+                        class="fmt-pill"
+                        class:active={wsDirFilter === dir}
+                        on:click={() => (wsDirFilter = dir)}
+                      >
+                        {$t(`core.flows.ws.dir.${dir}`)}
+                      </button>
+                    {/each}
+                  </div>
+                  <div class="inline-search">
+                    <Icon name="search" size={12} />
+                    <input type="text" bind:value={wsSearch} placeholder={$t('core.flows.ws.searchPlaceholder')} />
+                    {#if wsSearch}
+                      <button type="button" class="clear-x" on:click={() => (wsSearch = '')}><Icon name="x" size={11} /></button>
+                    {/if}
+                  </div>
+                  <div class="tb-right">
+                    <Button variant="ghost" size="xs" icon="refresh" loading={wsLoading} on:click={() => loadFlowStreams(selectedFlow.id)}>
+                      {$t('core.flows.ws.refresh')}
+                    </Button>
+                  </div>
+                </div>
+
+                {#if !wsApiSupported && wsFrames.length === 0}
+                  <EmptyState icon="radio" title={$t('core.flows.ws.unavailableTitle')} description={$t('core.flows.ws.unavailableDesc')} compact />
+                {:else if filteredWsFrames.length === 0}
+                  <EmptyState icon="radio" title={$t('core.flows.ws.emptyTitle')} description={$t('core.flows.ws.emptyDesc')} compact />
+                {:else}
+                  <div class="stream-split">
+                    <div class="ws-list">
+                      {#each filteredWsFrames as fr, idx (`${fr.id || idx}`)}
+                        {@const dir = normalizeWsDirection(fr.direction)}
+                        {@const activeKey = String(fr.id || idx)}
+                        <button
+                          type="button"
+                          class="ws-row"
+                          class:selected={selectedWsFrame && String(selectedWsFrame.id || '') === String(fr.id || '')}
+                          on:click={() => (selectedWsFrameId = activeKey)}
+                        >
+                          <span class="ws-dir dir-{dir}">
+                            <Icon name={dir === 'client' ? 'arrow-up' : 'arrow-down'} size={11} />
+                            <span>{dir}</span>
+                          </span>
+                          <Badge variant={fr.opcode === 'binary' ? 'purple' : fr.opcode === 'close' ? 'danger' : 'neutral'} size="xs" mono>
+                            {fr.opcode || 'text'}
+                          </Badge>
+                          <span class="ws-preview mono truncate">{wsFrameTextPreview(fr).replace(/\s+/g, ' ').slice(0, 96) || '(binary)'}</span>
+                          <span class="ws-size mono tabular-nums">{formatBytes(fr.size || wsFrameBytes(fr).length)}</span>
+                          <span class="ws-time mono tabular-nums">{fr.timestamp ? formatTime(fr.timestamp) : ''}</span>
+                        </button>
+                      {/each}
+                    </div>
+
+                    {#if selectedWsFrame}
+                      <div class="ws-detail">
+                        <div class="sub-toolbar">
+                          <div class="fmt-pills">
+                            {#each ['text', 'hex', 'proto'] as mode}
+                              <button
+                                type="button"
+                                class="fmt-pill"
+                                class:active={wsPreviewMode === mode}
+                                on:click={() => (wsPreviewMode = mode)}
+                              >
+                                {$t(`core.flows.ws.mode.${mode}`)}
+                              </button>
+                            {/each}
+                          </div>
+                          <div class="tb-right">
+                            <Button
+                              variant="subtle"
+                              size="xs"
+                              icon="key"
+                              on:click={() => sendWsFrameToCryptoLab(selectedWsFrame, wsPreviewMode)}
+                            >
+                              {$t('core.flows.sendCryptoLabBtn')}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon="copy"
+                              on:click={() => copyToClipboard(wsFramePreviewText(selectedWsFrame, wsPreviewMode), translate('core.flows.copiedBody'))}
+                            >
+                              {$t('core.flows.copyBtn')}
+                            </Button>
+                          </div>
+                        </div>
+                        <pre class="code-viewer mono wrap">{wsFramePreviewText(selectedWsFrame, wsPreviewMode)}</pre>
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+
+              {:else if activeTab === 'sse'}
+                <div class="sub-toolbar">
+                  <div class="inline-search">
+                    <Icon name="search" size={12} />
+                    <input type="text" bind:value={sseSearch} placeholder={$t('core.flows.sse.searchPlaceholder')} />
+                    {#if sseSearch}
+                      <button type="button" class="clear-x" on:click={() => (sseSearch = '')}><Icon name="x" size={11} /></button>
+                    {/if}
+                  </div>
+                  <div class="tb-right">
+                    <Button variant="ghost" size="xs" active={ssePrettyJson} on:click={() => (ssePrettyJson = !ssePrettyJson)}>
+                      {$t('core.flows.sse.prettyJson')}
+                    </Button>
+                    <Button variant="ghost" size="xs" icon="refresh" loading={sseLoading} on:click={() => loadFlowStreams(selectedFlow.id)}>
+                      {$t('core.flows.ws.refresh')}
+                    </Button>
+                  </div>
+                </div>
+
+                {#if !sseApiSupported && sseEvents.length === 0}
+                  <EmptyState icon="activity" title={$t('core.flows.sse.unavailableTitle')} description={$t('core.flows.sse.unavailableDesc')} compact />
+                {:else if filteredSseEvents.length === 0}
+                  <EmptyState icon="activity" title={$t('core.flows.sse.emptyTitle')} description={$t('core.flows.sse.emptyDesc')} compact />
+                {:else}
+                  <div class="decode-scroll">
+                    {#each filteredSseEvents as ev, idx (`${ev.id || idx}`)}
+                      <div class="decode-card">
+                        <div class="decode-head">
+                          <div class="decode-head-left">
+                            <Badge variant="accent" size="xs" mono>{ev.event || 'message'}</Badge>
+                            {#if ev.event_id}
+                              <Badge variant="neutral" size="xs" mono>id: {ev.event_id}</Badge>
+                            {/if}
+                            {#if ev.retry}
+                              <Badge variant="info" size="xs" mono>retry: {ev.retry}ms</Badge>
+                            {/if}
+                            {#if ev.timestamp}
+                              <span class="sse-ts mono tabular-nums">{formatTime(ev.timestamp)}</span>
+                            {/if}
+                          </div>
+                          <div class="decode-head-right">
+                            <Button
+                              variant="subtle"
+                              size="xs"
+                              icon="key"
+                              on:click={() => openRELabCrypto({ input: String(ev.data || ''), mode: 'pipeline' })}
+                            >
+                              {$t('core.flows.cryptoLabShort')}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon="copy"
+                              iconOnly
+                              title={$t('core.flows.copyBtn')}
+                              on:click={() => copyToClipboard(String(ev.data || ''), translate('core.flows.copiedBody'))}
+                            />
+                          </div>
+                        </div>
+                        <pre class="decode-pre mono">{formatSseEventData(ev.data, ssePrettyJson)}</pre>
+                      </div>
+                    {/each}
+                  </div>
                 {/if}
 
               {:else if activeTab === 'raw'}
@@ -3054,7 +4286,16 @@
     <button class="ctx-item" type="button" on:click={() => { copyAsCurl(ctxMenu.flow.id); hideContextMenu() }}>
       <Icon name="code" size={13} /> <span>{$t('core.flows.ctx.copyCurl')}</span>
     </button>
-    <button class="ctx-item" type="button" on:click={() => { replayFlow(ctxMenu.flow.id); hideContextMenu() }}>
+    <button
+      class="ctx-item"
+      type="button"
+      on:click={async () => {
+        const f = ctxMenu.flow
+        hideContextMenu()
+        await selectFlow(f, { forceDetail: true })
+        await replayFlow(f.id)
+      }}
+    >
       <Icon name="play" size={13} /> <span>{$t('core.flows.ctx.replay')}</span>
     </button>
     <button class="ctx-item" type="button" on:click={() => { const f = ctxMenu.flow; hideContextMenu(); selectFlow(f, { openPlugins: true }) }}>
@@ -3067,14 +4308,43 @@
       on:click={() => {
         const f = ctxMenu.flow
         hideContextMenu()
-        openGatewayPublishFlow({
-          ...f,
-          sig_count: f?.sign_params?.length || 0,
-          caseId: $activeWorkspace?.id || $activeRECase?.id || '',
-        })
+        void publishFlowToGateway(f)
       }}
     >
       <Icon name="globe" size={13} /> <span>{$t('core.flows.ctx.publishGateway')}</span>
+    </button>
+    <button
+      class="ctx-item"
+      type="button"
+      on:click={() => {
+        const f = ctxMenu.flow
+        hideContextMenu()
+        sendFlowToDeepTrace(f)
+      }}
+    >
+      <Icon name="git-branch" size={13} /> <span>{$t('core.flows.ctx.sendDeepTrace')}</span>
+    </button>
+    <button
+      class="ctx-item"
+      type="button"
+      on:click={() => {
+        const f = ctxMenu.flow
+        hideContextMenu()
+        sendFlowToFrida(f)
+      }}
+    >
+      <Icon name="zap" size={13} /> <span>{$t('core.flows.ctx.sendFrida')}</span>
+    </button>
+    <button
+      class="ctx-item"
+      type="button"
+      on:click={() => {
+        const f = ctxMenu.flow
+        hideContextMenu()
+        void pinFlowToBlackboard(f)
+      }}
+    >
+      <Icon name="layers" size={13} /> <span>{$t('core.flows.ctx.pinBlackboard')}</span>
     </button>
 
     <div class="ctx-sep"></div>
@@ -3146,6 +4416,214 @@
           {$t('core.flows.copyOutput')}
         </Button>
         <Button variant="primary" size="xs" on:click={() => (pluginModal = null)}>{$t('core.flows.closeBtn')}</Button>
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Multi-Step Sequence Replay Modal -->
+{#if showSequenceModal}
+  <!-- svelte-ignore a11y-click-events-have-key-events -->
+  <!-- svelte-ignore a11y-no-static-element-interactions -->
+  <div class="modal-backdrop" on:click={() => (showSequenceModal = false)}>
+    <div class="modal-card seq-modal cap-card" on:click|stopPropagation>
+      <div class="modal-head">
+        <div class="modal-title">
+          <Icon name="repeat" size={14} />
+          <span>{$t('core.flows.seq.modalTitle')}</span>
+          <Badge variant="neutral" size="xs" mono>{savedSequences.length}</Badge>
+        </div>
+        <div class="rr-right">
+          <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={seqListLoading} title={$t('core.flows.ws.refresh')} on:click={loadSavedSequences} />
+          <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.closeModalTitle')} on:click={() => (showSequenceModal = false)} />
+        </div>
+      </div>
+
+      <div class="modal-body seq-modal-body">
+        <!-- Create Sequence from Checked Flows -->
+        <div class="seq-section">
+          <div class="seq-sec-head">
+            <span class="seq-sec-title">{$t('core.flows.seq.createTitle', { count: checkedFlowIds.length })}</span>
+            {#if checkedFlowIds.length > 0}
+              <Button variant="ghost" size="xs" on:click={() => (checkedFlowIds = [])}>
+                {$t('core.flows.seqClearSelection')}
+              </Button>
+            {/if}
+          </div>
+
+          <div class="seq-create-bar">
+            <input
+              type="text"
+              class="cap-input mono flex-1"
+              bind:value={seqName}
+              placeholder={$t('core.flows.seq.namePlaceholder')}
+              on:keydown={(e) => e.key === 'Enter' && saveNewSequence()}
+            />
+            <Button
+              variant="primary"
+              size="xs"
+              icon="save"
+              disabled={checkedFlowIds.length === 0 || !seqName.trim()}
+              loading={seqSaving}
+              on:click={saveNewSequence}
+            >
+              {$t('core.flows.seq.saveBtn')}
+            </Button>
+          </div>
+
+          {#if checkedFlowIds.length === 0}
+            <div class="seq-hint">{$t('core.flows.seq.selectHint')}</div>
+          {:else}
+            <div class="seq-selected-list">
+              {#each checkedFlowIds as fid, idx (fid)}
+                {@const fObj = lookupFlowById(fid, flows)}
+                <div class="seq-step-pill mono">
+                  <Badge variant="accent" size="xs" mono>#{idx + 1}</Badge>
+                  {#if fObj}
+                    <Badge method={fObj.method} size="xs" />
+                    <span class="truncate flex-1" title={fObj.url}>{fObj.host}{fObj.path}</span>
+                  {:else}
+                    <span class="truncate flex-1">Flow #{fid}</span>
+                  {/if}
+                  <div class="seq-step-ctrl">
+                    <button type="button" class="seq-mini-btn" disabled={idx === 0} on:click={() => moveCheckedFlow(idx, -1)}>
+                      <Icon name="chevron-up" size={11} />
+                    </button>
+                    <button type="button" class="seq-mini-btn" disabled={idx === checkedFlowIds.length - 1} on:click={() => moveCheckedFlow(idx, 1)}>
+                      <Icon name="chevron-down" size={11} />
+                    </button>
+                    <button type="button" class="seq-mini-btn" on:click={() => toggleFlowCheck(fid)}>
+                      <Icon name="x" size={11} />
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
+        <!-- Saved Sequences -->
+        <div class="seq-section">
+          <div class="seq-sec-head">
+            <span class="seq-sec-title">{$t('core.flows.seq.savedTitle')}</span>
+          </div>
+          {#if savedSequences.length === 0}
+            <div class="seq-hint">{$t('core.flows.seq.emptySaved')}</div>
+          {:else}
+            <div class="seq-saved-list">
+              {#each savedSequences as sName (sName)}
+                <div class="seq-saved-row" class:active={seqReplayTarget === sName}>
+                  <span class="mono fw-600 truncate flex-1">{sName}</span>
+                  <div class="seq-saved-actions">
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      icon="play"
+                      loading={seqReplayingName === sName}
+                      disabled={Boolean(seqReplayingName && seqReplayingName !== sName)}
+                      on:click={() => runSavedSequence(sName)}
+                    >
+                      {$t('core.flows.seq.replayBtn')}
+                    </Button>
+                    {#if typeof window !== 'undefined' && window?.go?.wailsgui?.App?.DeleteSequence}
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        icon="trash"
+                        iconOnly
+                        loading={seqDeletingName === sName}
+                        title={$t('core.flows.seq.deleteBtn')}
+                        on:click={() => deleteSavedSequence(sName)}
+                      />
+                    {/if}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
+        <!-- Sequence Replay Results -->
+        {#if seqReplayResult}
+          <div class="seq-section">
+            <div class="seq-sec-head">
+              <div class="rr-left">
+                <span class="seq-sec-title">{$t('core.flows.seq.resultTitle', { name: seqReplayTarget })}</span>
+                <Badge variant={seqReplayResult.success ? 'success' : 'danger'} size="xs">
+                  {seqReplayResult.success ? $t('core.flows.seq.statusOk') : $t('core.flows.seq.statusFailed')}
+                </Badge>
+              </div>
+              <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (seqReplayResult = null)} />
+            </div>
+
+            {#if seqReplayResult.error}
+              <div class="seq-err-banner mono">{seqReplayResult.error}</div>
+            {/if}
+
+            {#if seqReplayResult.variables?.length > 0}
+              <div class="seq-vars">
+                <div class="decode-label">{$t('core.flows.seq.variablesTitle', { count: seqReplayResult.variables.length })}</div>
+                <div class="seq-var-list">
+                  {#each seqReplayResult.variables as v (v.name)}
+                    <div class="seq-var-chip mono">
+                      <span class="seq-var-k">{v.name}=</span>
+                      <span class="seq-var-v truncate" title={v.value}>{v.value}</span>
+                      <button type="button" class="seq-mini-btn" title={$t('core.flows.sendCryptoLabTitle')} on:click={() => openRELabCrypto({ input: v.value, mode: 'pipeline' })}>
+                        <Icon name="key" size={10} />
+                      </button>
+                      <button type="button" class="seq-mini-btn" title={$t('core.flows.copyValTitle')} on:click={() => copyToClipboard(v.value, translate('core.flows.copiedKey', { key: v.name }))}>
+                        <Icon name="copy" size={10} />
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+
+            <div class="seq-steps-res">
+              {#each seqReplayResult.steps || [] as step (step.step_index)}
+                {@const isExp = Boolean(expandedSeqSteps[step.step_index])}
+                {@const stepCT = getHeaderCI(step.headers, 'content-type')}
+                <div class="seq-res-card">
+                  <button type="button" class="seq-res-head" on:click={() => toggleSeqStepExpand(step.step_index)}>
+                    <Badge variant="neutral" size="xs" mono>Step #{step.step_index + 1}</Badge>
+                    {#if step.status}
+                      <Badge status={step.status} size="xs" />
+                    {/if}
+                    <span class="mono tabular-nums rr-lat">{formatDuration(step.latency_ms)}</span>
+                    {#if step.error}
+                      <Badge variant="danger" size="xs">{step.error}</Badge>
+                    {/if}
+                    <span class="seq-res-chev">
+                      <Icon name={isExp ? 'chevron-up' : 'chevron-down'} size={12} />
+                    </span>
+                  </button>
+                  {#if isExp}
+                    <div class="seq-res-body">
+                      {#if step.headers && Object.keys(step.headers).length > 0}
+                        <div class="rr-headers mono">
+                          {#each Object.entries(step.headers) as [hk, hv] (hk)}
+                            <div class="rr-hdr-row">
+                              <span class="rr-hdr-k">{hk}:</span>
+                              <span class="rr-hdr-v">{hv}</span>
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                      {#if step.body}
+                        <pre class="rr-body mono">{getFormattedBodyText(step.body, stepCT, 'auto')}</pre>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          </div>
+        {/if}
+      </div>
+
+      <div class="modal-foot">
+        <Button variant="primary" size="xs" on:click={() => (showSequenceModal = false)}>{$t('core.flows.closeBtn')}</Button>
       </div>
     </div>
   </div>
@@ -3595,7 +5073,7 @@
 
   .table-head {
     display: grid;
-    grid-template-columns: 16px 38px 58px 44px minmax(120px, 1fr) 44px 66px 70px;
+    grid-template-columns: 20px 16px 38px 58px 44px minmax(120px, 1fr) 44px 66px 70px;
     gap: 6px;
     align-items: center;
     padding: 6px 10px;
@@ -3615,39 +5093,63 @@
     overflow-y: auto;
   }
 
+  .flow-row-wrap {
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr);
+    gap: 6px;
+    align-items: center;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    border-left: 2px solid transparent;
+    transition: background var(--transition-fast);
+  }
+
+  .flow-row-wrap:hover {
+    background: var(--bg-hover);
+  }
+
+  .flow-row-wrap.has-rule {
+    border-left-color: var(--status-warning);
+  }
+
+  .flow-row-wrap.is-base {
+    border-left-color: var(--status-purple);
+  }
+
+  .flow-row-wrap.is-checked {
+    background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
+  }
+
+  .flow-row-wrap.selected {
+    background: var(--bg-active);
+    border-left-color: var(--accent);
+  }
+
+  .c-chk {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .c-chk input {
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+
   .flow-row {
     display: grid;
     grid-template-columns: 16px 38px 58px 44px minmax(120px, 1fr) 44px 66px 70px;
     gap: 6px;
     align-items: center;
     width: 100%;
-    padding: 5px 10px;
+    padding: 5px 0;
     border: none;
-    border-bottom: 1px solid var(--border-subtle);
-    border-left: 2px solid transparent;
     background: transparent;
     color: var(--text-primary);
     font-size: var(--text-xs);
     text-align: left;
     cursor: pointer;
-    transition: background var(--transition-fast);
-  }
-
-  .flow-row:hover {
-    background: var(--bg-hover);
-  }
-
-  .flow-row.has-rule {
-    border-left-color: var(--status-warning);
-  }
-
-  .flow-row.is-base {
-    border-left-color: var(--status-purple);
-  }
-
-  .flow-row.selected {
-    background: var(--bg-active);
-    border-left-color: var(--accent);
   }
 
   .c-rule {
@@ -3930,6 +5432,7 @@
     display: flex;
     align-items: center;
     gap: 5px;
+    flex-wrap: wrap;
   }
 
   /* Drawers (Replay, Compare, Sign) */
@@ -4295,9 +5798,16 @@
 
   .params-grid {
     display: grid;
-    grid-template-columns: 62px minmax(110px, 180px) minmax(0, 1fr) 26px;
+    grid-template-columns: 62px minmax(110px, 180px) minmax(0, 1fr) 50px;
     gap: 8px;
     align-items: center;
+  }
+
+  .kv-row-acts {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 2px;
   }
 
   .hdr-grid {
@@ -4951,7 +6461,10 @@
 
   /* Responsive polish at 900x650 */
   @media (max-width: 1020px) {
-    .table-head,
+    .table-head {
+      grid-template-columns: 20px 14px 34px 54px 40px minmax(100px, 1fr) 58px;
+    }
+
     .flow-row {
       grid-template-columns: 14px 34px 54px 40px minmax(100px, 1fr) 58px;
     }
@@ -4962,9 +6475,434 @@
     }
 
     .rf-grid,
-    .timing-grid {
+    .timing-grid,
+    .decode-grid {
       grid-template-columns: 1fr;
     }
+  }
+
+  /* Replay Response Headers */
+  .rr-headers {
+    max-height: 110px;
+    overflow-y: auto;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    font-size: 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .rr-hdr-row {
+    display: flex;
+    gap: 6px;
+    word-break: break-all;
+  }
+
+  .rr-hdr-k {
+    color: var(--accent);
+    font-weight: 500;
+    flex-shrink: 0;
+  }
+
+  .rr-hdr-v {
+    color: var(--text-secondary);
+  }
+
+  /* Inline JWT, Base64 & SSE Cards */
+  .decode-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    background: var(--bg-app);
+  }
+
+  .decode-card {
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .decode-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .decode-head-left,
+  .decode-head-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .decode-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .decode-block {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .decode-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+  }
+
+  .decode-meta {
+    text-transform: none;
+    font-weight: 400;
+    color: var(--text-faint);
+  }
+
+  .decode-pre {
+    margin: 0;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-app);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    line-height: 1.5;
+    max-height: 220px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+    user-select: text;
+  }
+
+  .decode-sig {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    padding-top: 4px;
+    border-top: 1px dashed var(--border-subtle);
+  }
+
+  .decode-sig-val {
+    color: var(--text-secondary);
+    word-break: break-all;
+    user-select: text;
+  }
+
+  .sse-ts {
+    font-size: 10.5px;
+    color: var(--text-faint);
+  }
+
+  /* WebSocket Frames Split */
+  .stream-split {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-rows: minmax(110px, 46%) minmax(120px, 54%);
+  }
+
+  .ws-list {
+    overflow-y: auto;
+    border-bottom: 1px solid var(--border-default);
+    background: var(--bg-surface);
+  }
+
+  .ws-row {
+    display: grid;
+    grid-template-columns: 62px 56px minmax(80px, 1fr) 58px 66px;
+    gap: 6px;
+    align-items: center;
+    width: 100%;
+    padding: 5px 10px;
+    border: none;
+    border-bottom: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 11px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .ws-row:hover {
+    background: var(--bg-hover);
+  }
+
+  .ws-row.selected {
+    background: var(--bg-active);
+  }
+
+  .ws-dir {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+  }
+
+  .ws-dir.dir-client {
+    color: var(--status-info);
+  }
+
+  .ws-dir.dir-server {
+    color: var(--status-success);
+  }
+
+  .ws-preview {
+    color: var(--text-secondary);
+  }
+
+  .ws-size,
+  .ws-time {
+    font-size: 10.5px;
+    color: var(--text-faint);
+    text-align: right;
+  }
+
+  .ws-detail {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  /* Sequence Selection Chip & Modal */
+  .seq-select-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .seq-select-chip button {
+    border: none;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    padding: 0 2px;
+  }
+
+  .seq-chip-act {
+    font-size: 10.5px;
+    font-weight: 600;
+    text-decoration: underline;
+  }
+
+  .seq-modal {
+    width: min(740px, 100%);
+    max-height: 84vh;
+  }
+
+  .seq-modal-body {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .seq-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .seq-sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .seq-sec-title {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary);
+  }
+
+  .seq-create-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .seq-hint {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .seq-selected-list,
+  .seq-saved-list,
+  .seq-steps-res {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+
+  .seq-step-pill,
+  .seq-saved-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-app);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-primary);
+  }
+
+  .seq-saved-row.active {
+    border-color: var(--accent-border);
+    background: color-mix(in srgb, var(--accent-soft) 35%, var(--bg-app));
+  }
+
+  .seq-step-ctrl,
+  .seq-saved-actions {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .seq-mini-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px;
+    border-radius: var(--radius-xs);
+  }
+
+  .seq-mini-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .seq-mini-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  .seq-err-banner {
+    padding: 6px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--status-danger-bg);
+    border: 1px solid var(--status-danger-border);
+    color: var(--status-danger);
+    font-size: 11px;
+  }
+
+  .seq-vars {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .seq-var-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .seq-var-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    padding: 3px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-app);
+    border: 1px solid var(--border-subtle);
+    font-size: 11px;
+  }
+
+  .seq-var-k {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .seq-var-v {
+    color: var(--text-secondary);
+    max-width: 220px;
+  }
+
+  .seq-res-card {
+    border-radius: var(--radius-sm);
+    background: var(--bg-app);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+
+  .seq-res-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 11.5px;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .seq-res-head:hover {
+    background: var(--bg-hover);
+  }
+
+  .seq-res-chev {
+    margin-left: auto;
+    color: var(--text-muted);
+    display: inline-flex;
+  }
+
+  .seq-res-body {
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .fw-600 {
+    font-weight: 600;
   }
 
   .ws-scope-pill {

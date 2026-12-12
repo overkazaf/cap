@@ -297,32 +297,49 @@ type IOSPlistInfo struct {
 	RawFormat               string   `json:"raw_format,omitempty"` // "xml" | "bplist"
 }
 
+// IOSEntitlements captures parsed provisioning profile metadata and entitlements
+// extracted from embedded.mobileprovision.
+type IOSEntitlements struct {
+	AppIDName            string         `json:"app_id_name,omitempty"`
+	TeamName             string         `json:"team_name,omitempty"`
+	TeamIdentifiers      []string       `json:"team_identifiers,omitempty"`
+	ProfileName          string         `json:"profile_name,omitempty"`
+	ApplicationID        string         `json:"application_id,omitempty"`
+	GetTaskAllow         bool           `json:"get_task_allow"`
+	APSEnvironment       string         `json:"aps_environment,omitempty"`
+	KeychainAccessGroups []string       `json:"keychain_access_groups,omitempty"`
+	AppGroups            []string       `json:"app_groups,omitempty"`
+	AssociatedDomains    []string       `json:"associated_domains,omitempty"`
+	Raw                  map[string]any `json:"raw,omitempty"`
+}
+
 // IOSBinaryReport aggregates static analysis findings for a standalone Mach-O,
 // Universal Fat Mach-O, or .ipa archive.
 type IOSBinaryReport struct {
-	FilePath          string        `json:"file_path"`
-	FileName          string        `json:"file_name"`
-	FileKind          string        `json:"file_kind"` // "macho" | "fat-macho" | "ipa"
-	FileSize          int64         `json:"file_size"`
-	MainBinaryName    string        `json:"main_binary_name,omitempty"`
-	IsUniversal       bool          `json:"is_universal"`
-	Architectures     []IOSArchInfo `json:"architectures"`
-	PIE               bool          `json:"pie"`
-	NX                bool          `json:"nx"`
-	ARC               bool          `json:"arc"`
-	StackCanary       bool          `json:"stack_canary"`
-	FairPlayEncrypted bool          `json:"fairplay_encrypted"`
-	CryptID           uint32        `json:"crypt_id"`
-	MinOS             string        `json:"min_os,omitempty"`
-	LinkedDylibs      []string      `json:"linked_dylibs"`
-	Frameworks        []string      `json:"frameworks"`
-	ObjCClasses       []string      `json:"objc_classes"`
-	ObjCSelectors     []string      `json:"objc_selectors"`
-	ExportedSymbols   []string      `json:"exported_symbols,omitempty"`
-	InfoPlist         *IOSPlistInfo `json:"info_plist,omitempty"`
-	Warnings          []string      `json:"warnings,omitempty"`
-	Summary           string        `json:"summary"`
-	AnalyzedAt        string        `json:"analyzed_at"`
+	FilePath          string           `json:"file_path"`
+	FileName          string           `json:"file_name"`
+	FileKind          string           `json:"file_kind"` // "macho" | "fat-macho" | "ipa"
+	FileSize          int64            `json:"file_size"`
+	MainBinaryName    string           `json:"main_binary_name,omitempty"`
+	IsUniversal       bool             `json:"is_universal"`
+	Architectures     []IOSArchInfo    `json:"architectures"`
+	PIE               bool             `json:"pie"`
+	NX                bool             `json:"nx"`
+	ARC               bool             `json:"arc"`
+	StackCanary       bool             `json:"stack_canary"`
+	FairPlayEncrypted bool             `json:"fairplay_encrypted"`
+	CryptID           uint32           `json:"crypt_id"`
+	MinOS             string           `json:"min_os,omitempty"`
+	LinkedDylibs      []string         `json:"linked_dylibs"`
+	Frameworks        []string         `json:"frameworks"`
+	ObjCClasses       []string         `json:"objc_classes"`
+	ObjCSelectors     []string         `json:"objc_selectors"`
+	ExportedSymbols   []string         `json:"exported_symbols,omitempty"`
+	InfoPlist         *IOSPlistInfo    `json:"info_plist,omitempty"`
+	Entitlements      *IOSEntitlements `json:"entitlements,omitempty"`
+	Warnings          []string         `json:"warnings,omitempty"`
+	Summary           string           `json:"summary"`
+	AnalyzedAt        string           `json:"analyzed_at"`
 }
 
 // UnidbgIOSOptions configures GenerateUnidbgIOSHarness.

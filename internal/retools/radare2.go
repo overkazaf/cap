@@ -135,7 +135,7 @@ func InspectFunction(ctx context.Context, binaryPath, funcNameOrAddr, r2Path str
 
 	resolvedR2 := resolveR2Binary(r2Path)
 	if resolvedR2 == "" {
-		return inspectFunctionPureGoELF(binaryPath, target)
+		return inspectFunctionPureGo(binaryPath, target)
 	}
 
 	runCtx, cancel := withDefaultTimeout(ctx, defaultR2CmdTimeout)
@@ -174,7 +174,7 @@ func InspectFunction(ctx context.Context, binaryPath, funcNameOrAddr, r2Path str
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if fb, fbErr := inspectFunctionPureGoELF(binaryPath, target); fbErr == nil {
+		if fb, fbErr := inspectFunctionPureGo(binaryPath, target); fbErr == nil {
 			fb.Warnings = append(fb.Warnings, fmt.Sprintf("radare2 inspect failed (%v); returned pure-Go symbol info", err))
 			return fb, nil
 		}
@@ -1315,6 +1315,13 @@ func analyzeBinaryPureGoELF(binaryPath string, fileSize int64) (*BinaryAnalysis,
 		}
 	}
 
+	// Pure-Go ARM64 string XRefs (ADRP+ADD / ADR -> .rodata) and RegisterNatives
+	// (JNINativeMethod triple scanner in .data / .data.rel.ro).
+	if ef.Machine == elf.EM_AARCH64 {
+		scanELFARM64StringXRefs(ef, res)
+	}
+	scanELFRegisterNatives(ef, rawFile, fileSize, res)
+
 	return res, nil
 }
 
@@ -1913,12 +1920,38 @@ func extractPTLoadPrioritizedStrings(progs []*elf.Prog, r io.ReaderAt, fileSize 
 	return out
 }
 
+func openMachOOrFat(binaryPath string) (mf *macho.File, closeFn func(), isFat bool, sliceCount int, err error) {
+	if fat, ferr := macho.OpenFat(binaryPath); ferr == nil {
+		if len(fat.Arches) == 0 {
+			_ = fat.Close()
+			return nil, nil, true, 0, fmt.Errorf("fat Mach-O contains zero architecture slices")
+		}
+		picked := fat.Arches[0].File
+		for _, a := range fat.Arches {
+			if a.Cpu == macho.CpuArm64 && a.File != nil {
+				picked = a.File
+				break
+			}
+		}
+		if picked == nil {
+			_ = fat.Close()
+			return nil, nil, true, len(fat.Arches), fmt.Errorf("fat Mach-O selected slice is nil")
+		}
+		return picked, func() { _ = fat.Close() }, true, len(fat.Arches), nil
+	}
+	thin, merr := macho.Open(binaryPath)
+	if merr != nil {
+		return nil, nil, false, 0, merr
+	}
+	return thin, func() { _ = thin.Close() }, false, 1, nil
+}
+
 func analyzeBinaryPureGoMachO(binaryPath string, fileSize int64) (*BinaryAnalysis, error) {
-	mf, err := macho.Open(binaryPath)
+	mf, closeFn, isFat, sliceCount, err := openMachOOrFat(binaryPath)
 	if err != nil {
 		return nil, err
 	}
-	defer mf.Close()
+	defer closeFn()
 
 	bits := 64
 	format := "macho64"
@@ -1961,10 +1994,14 @@ func analyzeBinaryPureGoMachO(binaryPath string, fileSize int64) (*BinaryAnalysi
 		Engine:     EnginePureGoMO,
 		AnalyzedAt: nowRFC3339(),
 	}
+	if isFat {
+		res.BinaryType = "FAT_UNIVERSAL"
+		res.Warnings = append(res.Warnings, fmt.Sprintf("Universal Fat Mach-O (%d slices): analyzed %s slice", sliceCount, arch))
+	}
 
 	if mf.Symtab != nil {
 		for _, s := range mf.Symtab.Syms {
-			if s.Name == "" {
+			if s.Name == "" || (s.Type&0xe0) != 0 {
 				continue
 			}
 			if s.Name == "___stack_chk_fail" || s.Name == "__stack_chk_fail" {
@@ -1992,6 +2029,13 @@ func analyzeBinaryPureGoMachO(binaryPath string, fileSize int64) (*BinaryAnalysi
 		}
 	}
 
+	sort.Slice(res.Functions, func(i, j int) bool {
+		if res.Functions[i].Offset != res.Functions[j].Offset {
+			return res.Functions[i].Offset < res.Functions[j].Offset
+		}
+		return res.Functions[i].Name < res.Functions[j].Name
+	})
+
 	if sec := mf.Section("__cstring"); sec != nil {
 		if data, err := io.ReadAll(io.LimitReader(sec.Open(), maxPureGoSectionBytes)); err == nil {
 			for _, run := range extractASCIIPrintable(data, minPrintableStringLen) {
@@ -2011,7 +2055,569 @@ func analyzeBinaryPureGoMachO(binaryPath string, fileSize int64) (*BinaryAnalysi
 		}
 	}
 
+	if mf.Cpu == macho.CpuArm64 {
+		scanMachOARM64StringXRefs(mf, res)
+	}
+
 	return res, nil
+}
+
+func inspectFunctionPureGo(binaryPath, target string) (*FunctionDetail, error) {
+	if ef, err := elf.Open(binaryPath); err == nil {
+		_ = ef.Close()
+		return inspectFunctionPureGoELF(binaryPath, target)
+	}
+	return inspectFunctionPureGoMachO(binaryPath, target)
+}
+
+func parseFunctionTargetAddr(target string) (uint64, bool) {
+	t := strings.TrimSpace(target)
+	if v, ok := parseHexUint64(t); ok {
+		return v, true
+	}
+	low := strings.ToLower(t)
+	for _, prefix := range []string{"sub_", "fcn.", "loc_", "func_"} {
+		if strings.HasPrefix(low, prefix) {
+			hexPart := strings.TrimPrefix(low, prefix)
+			hexPart = strings.TrimPrefix(hexPart, "0x")
+			if hexPart != "" {
+				if v, err := strconv.ParseUint(hexPart, 16, 64); err == nil {
+					return v, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+type roStringRegion struct {
+	vaddr uint64
+	data  []byte
+}
+
+func (r roStringRegion) readCString(vaddr uint64) (string, bool) {
+	if vaddr < r.vaddr {
+		return "", false
+	}
+	off := vaddr - r.vaddr
+	if off >= uint64(len(r.data)) {
+		return "", false
+	}
+	s := readCStringASCII(r.data, off)
+	if len(s) < minPrintableStringLen {
+		return "", false
+	}
+	return s, true
+}
+
+func lookupStringInRegions(regions []roStringRegion, vaddr uint64) (string, bool) {
+	for _, reg := range regions {
+		if s, ok := reg.readCString(vaddr); ok {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+func collectELFStringRegions(ef *elf.File) []roStringRegion {
+	var regions []roStringRegion
+	for _, sec := range ef.Sections {
+		if sec == nil || sec.Size == 0 || sec.Type == elf.SHT_NOBITS || sec.Addr == 0 {
+			continue
+		}
+		if sec.Name != ".rodata" && !strings.HasPrefix(sec.Name, ".rodata.") && sec.Name != ".dynstr" {
+			continue
+		}
+		r := sec.Open()
+		if r == nil {
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(r, maxPureGoSectionBytes))
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		regions = append(regions, roStringRegion{vaddr: sec.Addr, data: data})
+	}
+	return regions
+}
+
+func collectMachOStringRegions(mf *macho.File) []roStringRegion {
+	var regions []roStringRegion
+	for _, sec := range mf.Sections {
+		if sec == nil || sec.Size == 0 || sec.Addr == 0 {
+			continue
+		}
+		if sec.Name != "__cstring" && sec.Name != "__const" {
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(sec.Open(), maxPureGoSectionBytes))
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		regions = append(regions, roStringRegion{vaddr: sec.Addr, data: data})
+	}
+	return regions
+}
+
+func findEnclosingFuncName(funcs []BinaryFunction, pc uint64) string {
+	if len(funcs) == 0 {
+		return fmt.Sprintf("sub_%x", pc)
+	}
+	// Binary search last function with Offset <= pc
+	idx := sort.Search(len(funcs), func(i int) bool {
+		return funcs[i].Offset > pc
+	}) - 1
+	if idx >= 0 {
+		fn := funcs[idx]
+		if fn.Size > 0 {
+			if pc >= fn.Offset && pc < fn.Offset+fn.Size {
+				return fn.Name
+			}
+		} else if pc >= fn.Offset && pc-fn.Offset < 0x10000 {
+			return fn.Name
+		}
+	}
+	return fmt.Sprintf("sub_%x", pc)
+}
+
+func truncateXRefText(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen-3] + "..."
+}
+
+func scanARM64CodeForStringXRefs(code []byte, codeAddr uint64, regions []roStringRegion, funcs []BinaryFunction, out *[]BinaryXRef) {
+	if len(code) < 4 || len(regions) == 0 {
+		return
+	}
+	const maxStringXRefs = 1000
+	var adrpPage [32]uint64
+	var adrpPC [32]uint64
+	var adrpValid [32]bool
+	seen := make(map[string]bool)
+
+	n := len(code) / 4
+	for i := 0; i < n && len(*out) < maxStringXRefs; i++ {
+		pc := codeAddr + uint64(i*4)
+		raw := binary.LittleEndian.Uint32(code[i*4 : i*4+4])
+		dec := DecodeARM64(pc, raw)
+
+		if dec.IsADRP && dec.Rd >= 0 && dec.Rd < 31 {
+			adrpPage[dec.Rd] = dec.Target
+			adrpPC[dec.Rd] = pc
+			adrpValid[dec.Rd] = true
+			continue
+		}
+		if dec.IsAddImm && dec.Rn >= 0 && dec.Rn < 31 && adrpValid[dec.Rn] && pc-adrpPC[dec.Rn] <= 64 {
+			target := adrpPage[dec.Rn] + dec.Imm
+			if strVal, ok := lookupStringInRegions(regions, target); ok {
+				key := fmt.Sprintf("%x->%x", pc, target)
+				if !seen[key] {
+					seen[key] = true
+					*out = append(*out, BinaryXRef{
+						From:     fmt.Sprintf("0x%x", pc),
+						FromName: findEnclosingFuncName(funcs, pc),
+						To:       fmt.Sprintf("0x%x", target),
+						ToName:   strVal,
+						Type:     "STR",
+						Opcode:   fmt.Sprintf("adrp+add -> %q", truncateXRefText(strVal, 80)),
+					})
+				}
+			}
+			if dec.Rd == dec.Rn {
+				adrpValid[dec.Rn] = false
+			}
+			continue
+		}
+		if dec.IsADR && dec.HasTarget {
+			if strVal, ok := lookupStringInRegions(regions, dec.Target); ok {
+				key := fmt.Sprintf("%x->%x", pc, dec.Target)
+				if !seen[key] {
+					seen[key] = true
+					*out = append(*out, BinaryXRef{
+						From:     fmt.Sprintf("0x%x", pc),
+						FromName: findEnclosingFuncName(funcs, pc),
+						To:       fmt.Sprintf("0x%x", dec.Target),
+						ToName:   strVal,
+						Type:     "STR",
+						Opcode:   fmt.Sprintf("adr -> %q", truncateXRefText(strVal, 80)),
+					})
+				}
+			}
+		}
+		if dec.Rd >= 0 && dec.Rd < 31 {
+			adrpValid[dec.Rd] = false
+		}
+		if dec.Type == "ret" {
+			adrpValid = [32]bool{}
+		}
+	}
+}
+
+func scanELFARM64StringXRefs(ef *elf.File, res *BinaryAnalysis) {
+	textSec := ef.Section(".text")
+	if textSec == nil || textSec.Size == 0 || textSec.Type == elf.SHT_NOBITS {
+		return
+	}
+	regions := collectELFStringRegions(ef)
+	if len(regions) == 0 {
+		return
+	}
+	r := textSec.Open()
+	if r == nil {
+		return
+	}
+	code, err := io.ReadAll(io.LimitReader(r, maxPureGoSectionBytes))
+	if err != nil || len(code) < 4 {
+		return
+	}
+	scanARM64CodeForStringXRefs(code, textSec.Addr, regions, res.Functions, &res.XRefs)
+}
+
+func scanMachOARM64StringXRefs(mf *macho.File, res *BinaryAnalysis) {
+	textSec := mf.Section("__text")
+	if textSec == nil || textSec.Size == 0 {
+		return
+	}
+	regions := collectMachOStringRegions(mf)
+	if len(regions) == 0 {
+		return
+	}
+	code, err := io.ReadAll(io.LimitReader(textSec.Open(), maxPureGoSectionBytes))
+	if err != nil || len(code) < 4 {
+		return
+	}
+	scanARM64CodeForStringXRefs(code, textSec.Addr, regions, res.Functions, &res.XRefs)
+}
+
+type execVAddrRange struct {
+	start uint64
+	end   uint64
+}
+
+func isValidJavaMethodName(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidJNISignature(s string) bool {
+	if len(s) < 3 || len(s) > 512 || s[0] != '(' {
+		return false
+	}
+	closeIdx := strings.IndexByte(s, ')')
+	if closeIdx < 1 || closeIdx >= len(s)-1 {
+		return false
+	}
+	// Every character must be valid inside a JNI descriptor.
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '(' || c == ')' || c == '[' || c == ';' || c == '/' || c == '_' || c == '$'
+		if !ok {
+			return false
+		}
+	}
+	ret := s[closeIdx+1:]
+	// Strip leading array dimensions '['
+	ret = strings.TrimLeft(ret, "[")
+	if len(ret) == 0 {
+		return false
+	}
+	if len(ret) == 1 {
+		switch ret[0] {
+		case 'V', 'Z', 'B', 'C', 'S', 'I', 'J', 'F', 'D':
+			return true
+		default:
+			return false
+		}
+	}
+	return ret[0] == 'L' && ret[len(ret)-1] == ';' && len(ret) >= 3
+}
+
+// scanELFRegisterNatives scans .data and .data.rel.ro sections (with .rela.dyn
+// RELATIVE relocation overlay for PIE binaries) for JNINativeMethod triples
+// `{ const char *name; const char *signature; void *fnPtr; }` and surfaces
+// recovered JNI bindings in res.Functions and res.XRefs.
+func scanELFRegisterNatives(ef *elf.File, rawFile io.ReaderAt, fileSize int64, res *BinaryAnalysis) {
+	if ef == nil || res == nil {
+		return
+	}
+	ptrSize := uint64(8)
+	if ef.Class == elf.ELFCLASS32 {
+		ptrSize = 4
+	}
+	bo := ef.ByteOrder
+	if bo == nil {
+		bo = binary.LittleEndian
+	}
+
+	// Collect executable (.text) address ranges.
+	var execRanges []execVAddrRange
+	if textSec := ef.Section(".text"); textSec != nil && textSec.Size > 0 {
+		execRanges = append(execRanges, execVAddrRange{start: textSec.Addr, end: textSec.Addr + textSec.Size})
+	} else {
+		for _, sec := range ef.Sections {
+			if sec != nil && sec.Size > 0 && (sec.Flags&elf.SHF_EXECINSTR) != 0 && sec.Name != ".plt" {
+				execRanges = append(execRanges, execVAddrRange{start: sec.Addr, end: sec.Addr + sec.Size})
+			}
+		}
+	}
+	if len(execRanges) == 0 {
+		for _, p := range ef.Progs {
+			if p != nil && p.Type == elf.PT_LOAD && (p.Flags&elf.PF_X) != 0 && p.Memsz > 0 {
+				execRanges = append(execRanges, execVAddrRange{start: p.Vaddr, end: p.Vaddr + p.Memsz})
+			}
+		}
+	}
+	if len(execRanges) == 0 {
+		return
+	}
+	inText := func(addr uint64) bool {
+		if addr == 0 {
+			return false
+		}
+		checkAddr := addr
+		if ef.Machine == elf.EM_ARM {
+			checkAddr &^= 1 // Clear Thumb bit
+		} else if ef.Machine == elf.EM_AARCH64 && (checkAddr&3) != 0 {
+			return false
+		}
+		for _, r := range execRanges {
+			if checkAddr >= r.start && checkAddr < r.end {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Load candidate string sections for fast vaddr->CString resolution.
+	var strRegions []roStringRegion
+	for _, sec := range ef.Sections {
+		if sec == nil || sec.Size == 0 || sec.Type == elf.SHT_NOBITS || sec.Addr == 0 {
+			continue
+		}
+		if sec.Name == ".rodata" || strings.HasPrefix(sec.Name, ".rodata.") || sec.Name == ".data" || sec.Name == ".dynstr" {
+			if r := sec.Open(); r != nil {
+				if data, err := io.ReadAll(io.LimitReader(r, maxPureGoSectionBytes)); err == nil && len(data) > 0 {
+					strRegions = append(strRegions, roStringRegion{vaddr: sec.Addr, data: data})
+				}
+			}
+		}
+	}
+	var loadMapper elfLoadMapper
+	if rawFile != nil && fileSize > 0 {
+		loadMapper = newELFLoadMapper(ef.Progs, uint64(fileSize))
+	}
+	readCStrAtVAddr := func(vaddr uint64) string {
+		if vaddr == 0 {
+			return ""
+		}
+		for _, reg := range strRegions {
+			if vaddr >= reg.vaddr && vaddr-reg.vaddr < uint64(len(reg.data)) {
+				return readCStringASCII(reg.data, vaddr-reg.vaddr)
+			}
+		}
+		if rawFile != nil && fileSize > 0 {
+			if fOff, avail, ok := loadMapper.vaddrSpanToFileOffset(vaddr); ok && avail > 0 {
+				want := avail
+				if want > 512 {
+					want = 512
+				}
+				buf := readUpToAt(rawFile, uint64(fileSize), fOff, want)
+				return readCStringASCII(buf, 0)
+			}
+		}
+		return ""
+	}
+
+	// Collect RELATIVE relocations from .rela.dyn (for PIE binaries where .data.rel.ro
+	// stores pointers in relocation addends rather than inline section bytes).
+	relAddends := make(map[uint64]uint64)
+	if ef.Class == elf.ELFCLASS64 {
+		for _, sec := range ef.Sections {
+			if sec == nil || sec.Type != elf.SHT_RELA || sec.Size == 0 {
+				continue
+			}
+			r := sec.Open()
+			if r == nil {
+				continue
+			}
+			data, err := io.ReadAll(io.LimitReader(r, maxPureGoSectionBytes))
+			if err != nil {
+				continue
+			}
+			for off := 0; off+24 <= len(data); off += 24 {
+				rOff := bo.Uint64(data[off : off+8])
+				rInfo := bo.Uint64(data[off+8 : off+16])
+				rAddend := bo.Uint64(data[off+16 : off+24])
+				rType := uint32(rInfo)
+				// R_AARCH64_RELATIVE (1027) or R_X86_64_RELATIVE (8)
+				if rType == 1027 || rType == 8 {
+					relAddends[rOff] = rAddend
+				}
+			}
+		}
+	}
+
+	readPtr := func(secData []byte, secAddr uint64, relOff uint64) uint64 {
+		vaddr := secAddr + relOff
+		if addend, ok := relAddends[vaddr]; ok && addend != 0 {
+			return addend
+		}
+		if ptrSize == 8 {
+			return bo.Uint64(secData[relOff : relOff+8])
+		}
+		return uint64(bo.Uint32(secData[relOff : relOff+4]))
+	}
+
+	fnByAddr := make(map[uint64]int, len(res.Functions))
+	for i, fn := range res.Functions {
+		fnByAddr[fn.Offset] = i
+	}
+	seenBinding := make(map[string]bool)
+	const maxRecoveredJNI = 512
+	recovered := 0
+
+	for _, sec := range ef.Sections {
+		if sec == nil || sec.Size < 3*ptrSize || sec.Type == elf.SHT_NOBITS {
+			continue
+		}
+		if sec.Name != ".data" && sec.Name != ".data.rel.ro" && sec.Name != ".data.rel.ro.local" &&
+			!strings.HasPrefix(sec.Name, ".data.rel.ro.") && sec.Name != ".rodata" {
+			continue
+		}
+		r := sec.Open()
+		if r == nil {
+			continue
+		}
+		data, err := io.ReadAll(io.LimitReader(r, maxPureGoSectionBytes))
+		if err != nil || uint64(len(data)) < 3*ptrSize {
+			continue
+		}
+
+		for off := uint64(0); off+3*ptrSize <= uint64(len(data)) && recovered < maxRecoveredJNI; {
+			namePtr := readPtr(data, sec.Addr, off)
+			sigPtr := readPtr(data, sec.Addr, off+ptrSize)
+			fnPtr := readPtr(data, sec.Addr, off+2*ptrSize)
+
+			if !inText(fnPtr) {
+				off += ptrSize
+				continue
+			}
+			sig := readCStrAtVAddr(sigPtr)
+			if !isValidJNISignature(sig) {
+				off += ptrSize
+				continue
+			}
+			name := readCStrAtVAddr(namePtr)
+			if !isValidJavaMethodName(name) {
+				off += ptrSize
+				continue
+			}
+
+			key := fmt.Sprintf("%s|%s|%x", name, sig, fnPtr)
+			if !seenBinding[key] {
+				seenBinding[key] = true
+				recovered++
+				if idx, exists := fnByAddr[fnPtr]; exists {
+					res.Functions[idx].IsJNI = true
+					if res.Functions[idx].Signature == "" {
+						res.Functions[idx].Signature = sig
+					}
+				} else if len(res.Functions) < maxExtractedFunctions {
+					fnByAddr[fnPtr] = len(res.Functions)
+					res.Functions = append(res.Functions, BinaryFunction{
+						Name:      name,
+						Addr:      fmt.Sprintf("0x%x", fnPtr),
+						Offset:    fnPtr,
+						Signature: sig,
+						IsJNI:     true,
+					})
+				}
+				res.XRefs = append(res.XRefs, BinaryXRef{
+					From:     fmt.Sprintf("0x%x", sec.Addr+off),
+					FromName: "JNINativeMethod",
+					To:       fmt.Sprintf("0x%x", fnPtr),
+					ToName:   name + sig,
+					Type:     "JNI_REGISTER",
+					Opcode:   fmt.Sprintf("RegisterNatives(%s, %s)", name, sig),
+				})
+			}
+			off += 3 * ptrSize
+		}
+	}
+}
+
+func formatPureGoFunctionBytes(detail *FunctionDetail, startAddr uint64, rawBytes []byte, isARM64 bool, stringRegions []roStringRegion) {
+	if len(rawBytes) == 0 {
+		return
+	}
+	if isARM64 && len(rawBytes) >= 4 {
+		alignedLen := (len(rawBytes) / 4) * 4
+		lines := DisassembleARM64(rawBytes[:alignedLen], startAddr)
+
+		// Annotate ADRP+ADD string XRefs and BL call targets inside this function.
+		var adrpPage [32]uint64
+		var adrpPC [32]uint64
+		var adrpValid [32]bool
+		for i := 0; i < len(lines); i++ {
+			pc := startAddr + uint64(i*4)
+			word := binary.LittleEndian.Uint32(rawBytes[i*4 : i*4+4])
+			dec := DecodeARM64(pc, word)
+			if dec.IsADRP && dec.Rd >= 0 && dec.Rd < 31 {
+				adrpPage[dec.Rd] = dec.Target
+				adrpPC[dec.Rd] = pc
+				adrpValid[dec.Rd] = true
+			} else if dec.IsAddImm && dec.Rn >= 0 && dec.Rn < 31 && adrpValid[dec.Rn] && pc-adrpPC[dec.Rn] <= 64 {
+				target := adrpPage[dec.Rn] + dec.Imm
+				if strVal, ok := lookupStringInRegions(stringRegions, target); ok {
+					lines[i].Comment = fmt.Sprintf("%q", truncateXRefText(strVal, 64))
+					detail.XRefsFrom = append(detail.XRefsFrom, BinaryXRef{
+						From:     fmt.Sprintf("0x%x", pc),
+						FromName: detail.Name,
+						To:       fmt.Sprintf("0x%x", target),
+						ToName:   strVal,
+						Type:     "STR",
+						Opcode:   dec.Text,
+					})
+				}
+				if dec.Rd == dec.Rn {
+					adrpValid[dec.Rn] = false
+				}
+			} else if dec.Type == "call" && dec.HasTarget {
+				detail.XRefsFrom = append(detail.XRefsFrom, BinaryXRef{
+					From:     fmt.Sprintf("0x%x", pc),
+					FromName: detail.Name,
+					To:       fmt.Sprintf("0x%x", dec.Target),
+					Type:     "CALL",
+					Opcode:   dec.Text,
+				})
+			} else if dec.Rd >= 0 && dec.Rd < 31 {
+				adrpValid[dec.Rd] = false
+			}
+		}
+
+		detail.DisasmLines = lines
+		detail.Disasm = fmt.Sprintf("; pure-go arm64 disassembly @ 0x%x (%d raw bytes)\n%s",
+			startAddr, len(rawBytes), FormatARM64Disasm(lines))
+		return
+	}
+	detail.Disasm = fmt.Sprintf("; raw bytes @ 0x%x (%d bytes, install r2 to disassemble)\n%s",
+		startAddr, len(rawBytes), hex.Dump(rawBytes))
 }
 
 func inspectFunctionPureGoELF(binaryPath, target string) (*FunctionDetail, error) {
@@ -2022,7 +2628,7 @@ func inspectFunctionPureGoELF(binaryPath, target string) (*FunctionDetail, error
 	defer ef.Close()
 
 	cleanTarget := stripR2SymPrefix(target)
-	targetAddr, isAddr := parseHexUint64(target)
+	targetAddr, isAddr := parseFunctionTargetAddr(target)
 
 	var matched *elf.Symbol
 	search := func(list []elf.Symbol) {
@@ -2067,66 +2673,208 @@ func inspectFunctionPureGoELF(binaryPath, target string) (*FunctionDetail, error
 		}
 	}
 
+	isARM64 := ef.Machine == elf.EM_AARCH64
+	stringRegions := collectELFStringRegions(ef)
+
 	detail := &FunctionDetail{
 		Name:      target,
 		Engine:    EnginePureGoELF,
 		XRefsTo:   []BinaryXRef{},
 		XRefsFrom: []BinaryXRef{},
-		Warnings:  []string{"radare2 (r2) not found; install radare2 for full disassembly, pseudo-C (pdg/pdc), and xrefs"},
+		Warnings:  []string{"radare2 (r2) not found; using pure-Go static disassembly (install radare2 for full pseudo-C pdg/pdc)"},
 	}
 	if recoveredViaPTDyn {
 		detail.Warnings = append(detail.Warnings, "ELF section headers missing/tampered; recovered dynamic symbols via PT_DYNAMIC")
+	}
+
+	readELFBytesAt := func(addr uint64, secIdx elf.SectionIndex, wantLen uint64) []byte {
+		if wantLen == 0 {
+			wantLen = 128
+		}
+		if wantLen > 2048 {
+			wantLen = 2048
+		}
+		if int(secIdx) > 0 && int(secIdx) < len(ef.Sections) {
+			sec := ef.Sections[secIdx]
+			if sec != nil && sec.Type != elf.SHT_NOBITS && addr >= sec.Addr && addr < sec.Addr+sec.Size {
+				relOff := addr - sec.Addr
+				readLen := wantLen
+				if relOff+readLen > sec.Size {
+					readLen = sec.Size - relOff
+				}
+				buf := make([]byte, readLen)
+				n, readErr := sec.ReadAt(buf, int64(relOff))
+				if n > 0 && (readErr == nil || errors.Is(readErr, io.EOF)) {
+					return buf[:n]
+				}
+			}
+		}
+		for _, sec := range ef.Sections {
+			if sec == nil || sec.Type == elf.SHT_NOBITS || sec.Size == 0 {
+				continue
+			}
+			if addr >= sec.Addr && addr < sec.Addr+sec.Size {
+				relOff := addr - sec.Addr
+				readLen := wantLen
+				if relOff+readLen > sec.Size {
+					readLen = sec.Size - relOff
+				}
+				buf := make([]byte, readLen)
+				n, readErr := sec.ReadAt(buf, int64(relOff))
+				if n > 0 && (readErr == nil || errors.Is(readErr, io.EOF)) {
+					return buf[:n]
+				}
+			}
+		}
+		if rawFile != nil && rawSize > 0 {
+			mapper := newELFLoadMapper(ef.Progs, uint64(rawSize))
+			if fileOff, avail, ok := mapper.vaddrSpanToFileOffset(addr); ok && avail > 0 {
+				readLen := wantLen
+				if readLen > avail {
+					readLen = avail
+				}
+				if b := readUpToAt(rawFile, uint64(rawSize), fileOff, readLen); len(b) > 0 {
+					return b
+				}
+			}
+			// Raw file offset fallback for stripped binaries where caller supplied a file offset.
+			if addr < uint64(rawSize) {
+				if b := readUpToAt(rawFile, uint64(rawSize), addr, wantLen); len(b) > 0 {
+					return b
+				}
+			}
+		}
+		return nil
 	}
 
 	if matched != nil {
 		detail.Name = matched.Name
 		detail.Addr = fmt.Sprintf("0x%x", matched.Value)
 		detail.Size = matched.Size
-		if int(matched.Section) > 0 && int(matched.Section) < len(ef.Sections) {
-			sec := ef.Sections[matched.Section]
-			if sec != nil && sec.Type != elf.SHT_NOBITS && matched.Value >= sec.Addr {
-				relOff := matched.Value - sec.Addr
-				if relOff < sec.Size {
-					readLen := matched.Size
-					if readLen == 0 || readLen > 128 {
-						readLen = 64
-					}
-					if relOff+readLen > sec.Size {
-						readLen = sec.Size - relOff
-					}
-					buf := make([]byte, readLen)
-					n, readErr := sec.ReadAt(buf, int64(relOff))
-					if n > 0 && (readErr == nil || errors.Is(readErr, io.EOF)) {
-						rawBytes := buf[:n]
-						detail.Disasm = fmt.Sprintf("; raw bytes @ 0x%x (%d bytes, install r2 to disassemble)\n%s",
-							matched.Value, len(rawBytes), hex.Dump(rawBytes))
-					}
-				}
-			}
-		} else if rawFile != nil && rawSize > 0 && matched.Value > 0 {
-			mapper := newELFLoadMapper(ef.Progs, uint64(rawSize))
-			if fileOff, avail, ok := mapper.vaddrSpanToFileOffset(matched.Value); ok && avail > 0 {
-				readLen := matched.Size
-				if readLen == 0 || readLen > 128 {
-					readLen = 64
-				}
-				if readLen > avail {
-					readLen = avail
-				}
-				if rawBytes := readUpToAt(rawFile, uint64(rawSize), fileOff, readLen); len(rawBytes) > 0 {
-					detail.Disasm = fmt.Sprintf("; raw bytes @ 0x%x (%d bytes, install r2 to disassemble)\n%s",
-						matched.Value, len(rawBytes), hex.Dump(rawBytes))
-				}
-			}
+		readLen := matched.Size
+		if readLen == 0 {
+			readLen = 128
+		}
+		if rawBytes := readELFBytesAt(matched.Value, matched.Section, readLen); len(rawBytes) > 0 {
+			formatPureGoFunctionBytes(detail, matched.Value, rawBytes, isARM64, stringRegions)
 		}
 		return detail, nil
 	}
 
 	if isAddr {
 		detail.Addr = fmt.Sprintf("0x%x", targetAddr)
+		if rawBytes := readELFBytesAt(targetAddr, 0, 256); len(rawBytes) > 0 {
+			detail.Size = uint64(len(rawBytes))
+			formatPureGoFunctionBytes(detail, targetAddr, rawBytes, isARM64, stringRegions)
+		}
 		return detail, nil
 	}
 	return nil, fmt.Errorf("symbol %q not found in ELF %s (radare2 unavailable)", target, filepath.Base(binaryPath))
+}
+
+func inspectFunctionPureGoMachO(binaryPath, target string) (*FunctionDetail, error) {
+	mf, closeFn, isFat, sliceCount, err := openMachOOrFat(binaryPath)
+	if err != nil {
+		return nil, fmt.Errorf("radare2 not available and pure-Go Mach-O open failed: %w", err)
+	}
+	defer closeFn()
+
+	cleanTarget := stripR2SymPrefix(target)
+	targetAddr, isAddr := parseFunctionTargetAddr(target)
+
+	var matched *macho.Symbol
+	if mf.Symtab != nil {
+		for i := range mf.Symtab.Syms {
+			s := mf.Symtab.Syms[i]
+			if s.Sect == 0 || (s.Type&0xe0) != 0 {
+				continue
+			}
+			noLead := strings.TrimPrefix(s.Name, "_")
+			if (isAddr && s.Value == targetAddr) || s.Name == target || s.Name == cleanTarget || noLead == cleanTarget || noLead == target {
+				cp := s
+				matched = &cp
+				break
+			}
+		}
+	}
+
+	isARM64 := mf.Cpu == macho.CpuArm64
+	stringRegions := collectMachOStringRegions(mf)
+
+	detail := &FunctionDetail{
+		Name:      target,
+		Engine:    EnginePureGoMO,
+		XRefsTo:   []BinaryXRef{},
+		XRefsFrom: []BinaryXRef{},
+		Warnings:  []string{"radare2 (r2) not found; using pure-Go Mach-O static disassembly"},
+	}
+	if isFat {
+		detail.Warnings = append(detail.Warnings, fmt.Sprintf("Universal Fat Mach-O (%d slices): inspected selected slice", sliceCount))
+	}
+
+	readMachOBytesAt := func(addr uint64, sectNum uint8, wantLen uint64) []byte {
+		if wantLen == 0 {
+			wantLen = 256
+		}
+		if wantLen > 2048 {
+			wantLen = 2048
+		}
+		trySec := func(sec *macho.Section) []byte {
+			if sec == nil || sec.Size == 0 || addr < sec.Addr || addr >= sec.Addr+sec.Size {
+				return nil
+			}
+			relOff := addr - sec.Addr
+			readLen := wantLen
+			if relOff+readLen > sec.Size {
+				readLen = sec.Size - relOff
+			}
+			buf := make([]byte, readLen)
+			n, rerr := sec.ReadAt(buf, int64(relOff))
+			if n > 0 && (rerr == nil || errors.Is(rerr, io.EOF)) {
+				return buf[:n]
+			}
+			return nil
+		}
+		if sectNum > 0 && int(sectNum) <= len(mf.Sections) {
+			if b := trySec(mf.Sections[sectNum-1]); len(b) > 0 {
+				return b
+			}
+		}
+		for _, sec := range mf.Sections {
+			if b := trySec(sec); len(b) > 0 {
+				return b
+			}
+		}
+		// Raw file offset fallback for stripped thin Mach-O when caller passes file offset.
+		if f, ferr := os.Open(binaryPath); ferr == nil {
+			defer f.Close()
+			if fi, serr := f.Stat(); serr == nil && addr < uint64(fi.Size()) {
+				return readUpToAt(f, uint64(fi.Size()), addr, wantLen)
+			}
+		}
+		return nil
+	}
+
+	if matched != nil {
+		detail.Name = matched.Name
+		detail.Addr = fmt.Sprintf("0x%x", matched.Value)
+		if rawBytes := readMachOBytesAt(matched.Value, matched.Sect, 256); len(rawBytes) > 0 {
+			detail.Size = uint64(len(rawBytes))
+			formatPureGoFunctionBytes(detail, matched.Value, rawBytes, isARM64, stringRegions)
+		}
+		return detail, nil
+	}
+
+	if isAddr {
+		detail.Addr = fmt.Sprintf("0x%x", targetAddr)
+		if rawBytes := readMachOBytesAt(targetAddr, 0, 256); len(rawBytes) > 0 {
+			detail.Size = uint64(len(rawBytes))
+			formatPureGoFunctionBytes(detail, targetAddr, rawBytes, isARM64, stringRegions)
+		}
+		return detail, nil
+	}
+
+	return nil, fmt.Errorf("symbol %q not found in Mach-O %s (radare2 unavailable)", target, filepath.Base(binaryPath))
 }
 
 // BuiltinR2Projects returns built-in radare2 static-analysis starter projects.

@@ -112,6 +112,7 @@ func analyzeIPA(ipaPath string, report *IOSBinaryReport) error {
 
 	var appDir string
 	var plistEntry *zip.File
+	var mobileProvisionEntry *zip.File
 	filesByCleanName := make(map[string]*zip.File, len(zr.File))
 
 	for _, zf := range zr.File {
@@ -122,10 +123,15 @@ func analyzeIPA(ipaPath string, report *IOSBinaryReport) error {
 		filesByCleanName[cleanName] = zf
 
 		parts := strings.Split(cleanName, "/")
-		if len(parts) == 3 && parts[0] == "Payload" && strings.HasSuffix(parts[1], ".app") && parts[2] == "Info.plist" {
-			if plistEntry == nil {
+		if len(parts) == 3 && parts[0] == "Payload" && strings.HasSuffix(parts[1], ".app") {
+			if parts[2] == "Info.plist" && plistEntry == nil {
 				appDir = parts[0] + "/" + parts[1]
 				plistEntry = zf
+			} else if parts[2] == "embedded.mobileprovision" && mobileProvisionEntry == nil {
+				if appDir == "" {
+					appDir = parts[0] + "/" + parts[1]
+				}
+				mobileProvisionEntry = zf
 			}
 		} else if appDir == "" && len(parts) >= 2 && parts[0] == "Payload" && strings.HasSuffix(parts[1], ".app") {
 			appDir = parts[0] + "/" + parts[1]
@@ -153,6 +159,17 @@ func analyzeIPA(ipaPath string, report *IOSBinaryReport) error {
 		}
 	} else {
 		report.Warnings = append(report.Warnings, "Payload/*.app/Info.plist not found in IPA")
+	}
+
+	if mobileProvisionEntry != nil {
+		mpBytes, merr := readZipFileBounded(mobileProvisionEntry, maxIPAPlistBytes)
+		if merr != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("read embedded.mobileprovision failed: %v", merr))
+		} else if ent, eerr := ParseMobileProvision(mpBytes); eerr != nil {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("parse embedded.mobileprovision failed: %v", eerr))
+		} else {
+			report.Entitlements = ent
+		}
 	}
 
 	// Validate executable name to ensure no traversal within the archive lookup.
@@ -634,11 +651,15 @@ func extractFrameworkName(libPath string) string {
 	return prefix
 }
 
-// --- XML Info.plist Parser ---------------------------------------------------
+// --- Binary (bplist00) & XML Info.plist Parser -------------------------------
 
 func parseInfoPlist(data []byte) (*IOSPlistInfo, string) {
 	if bytes.HasPrefix(data, []byte("bplist")) {
-		return &IOSPlistInfo{RawFormat: "bplist"}, "Info.plist is in binary plist (bplist) format; XML metadata extraction skipped"
+		rootDict, err := ParseBinaryPlist(data)
+		if err != nil {
+			return &IOSPlistInfo{RawFormat: "bplist"}, fmt.Sprintf("parse binary Info.plist (bplist): %v", err)
+		}
+		return buildIOSPlistInfo(rootDict, "bplist"), ""
 	}
 
 	dec := xml.NewDecoder(bytes.NewReader(data))
@@ -646,9 +667,12 @@ func parseInfoPlist(data []byte) (*IOSPlistInfo, string) {
 	if err != nil {
 		return nil, fmt.Sprintf("parse XML Info.plist: %v", err)
 	}
+	return buildIOSPlistInfo(rootDict, "xml"), ""
+}
 
+func buildIOSPlistInfo(rootDict map[string]any, rawFormat string) *IOSPlistInfo {
 	info := &IOSPlistInfo{
-		RawFormat:        "xml",
+		RawFormat:        rawFormat,
 		BundleID:         plistString(rootDict["CFBundleIdentifier"]),
 		BundleName:       plistString(rootDict["CFBundleName"]),
 		DisplayName:      plistString(rootDict["CFBundleDisplayName"]),
@@ -700,7 +724,7 @@ func parseInfoPlist(data []byte) (*IOSPlistInfo, string) {
 		}
 	}
 
-	return info, ""
+	return info
 }
 
 func parseXMLPlistRoot(dec *xml.Decoder) (map[string]any, error) {
@@ -805,10 +829,18 @@ func parseXMLPlistValue(dec *xml.Decoder, start xml.StartElement, depth int) (an
 }
 
 func plistString(v any) string {
-	if s, ok := v.(string); ok {
-		return s
+	switch val := v.(type) {
+	case string:
+		return val
+	case int64:
+		return fmt.Sprintf("%d", val)
+	case uint64:
+		return fmt.Sprintf("%d", val)
+	case float64:
+		return fmt.Sprintf("%g", val)
+	default:
+		return ""
 	}
-	return ""
 }
 
 func finalizeIOSReportSummary(r *IOSBinaryReport) {

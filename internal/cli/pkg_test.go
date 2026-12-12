@@ -3,7 +3,12 @@ package cli
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/pbkdf2"
+	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -168,5 +173,91 @@ func TestPkgCLISmokeWorkflow(t *testing.T) {
 	}
 	if _, err := os.Stat(imported.FilePath); !os.IsNotExist(err) {
 		t.Fatalf("expected managed APK deleted from vault, stat err=%v", err)
+	}
+}
+
+func buildCLITestWxapkg(t *testing.T, name string, payload []byte) []byte {
+	t.Helper()
+	indexLen := uint32(4 + 4 + len(name) + 8)
+	var out bytes.Buffer
+	out.WriteByte(0xBE)
+	_ = binary.Write(&out, binary.BigEndian, uint32(0))
+	_ = binary.Write(&out, binary.BigEndian, indexLen)
+	_ = binary.Write(&out, binary.BigEndian, uint32(len(payload)))
+	out.WriteByte(0xED)
+	_ = binary.Write(&out, binary.BigEndian, uint32(1))
+	_ = binary.Write(&out, binary.BigEndian, uint32(len(name)))
+	out.WriteString(name)
+	_ = binary.Write(&out, binary.BigEndian, uint32(14)+indexLen)
+	_ = binary.Write(&out, binary.BigEndian, uint32(len(payload)))
+	out.Write(payload)
+	return out.Bytes()
+}
+
+func encryptCLITestV1MMWX(t *testing.T, plain []byte, wxid string) []byte {
+	t.Helper()
+	key, err := pbkdf2.Key(sha1.New, wxid, []byte("saltiest"), 1000, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padLen := 16 - (len(plain) % 16)
+	padded := append(append([]byte{}, plain...), bytes.Repeat([]byte{byte(padLen)}, padLen)...)
+	ct := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(blk, []byte("the iv: 16 bytes")).CryptBlocks(ct, padded)
+	return append([]byte("V1MMWX"), ct...)
+}
+
+func TestPkgCLIUnpackSubcommand(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	workDir := t.TempDir()
+
+	// 1. Unpack V1MMWX encrypted .wxapkg by path with --wxid
+	wxid := "wxabcdef0123456789"
+	plainWx := buildCLITestWxapkg(t, "/app-config.json", []byte(`{"appid":"wxabcdef0123456789"}`))
+	encWx := encryptCLITestV1MMWX(t, plainWx, wxid)
+	wxPath := filepath.Join(workDir, "encrypted.wxapkg")
+	if err := os.WriteFile(wxPath, encWx, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wxOutDir := filepath.Join(workDir, "wx_out")
+	out := runCLICmd(t, "pkg", "unpack", wxPath, "--out", wxOutDir, "--wxid", wxid, "--json")
+	var wxRes pkgvault.WxapkgUnpackResult
+	if err := json.Unmarshal([]byte(out), &wxRes); err != nil {
+		t.Fatalf("unmarshal wxapkg unpack JSON: %v\nraw:\n%s", err, out)
+	}
+	if !wxRes.Decrypted || wxRes.FileCount != 1 {
+		t.Fatalf("unexpected wxapkg unpack result: %+v", wxRes)
+	}
+	cfgBytes, err := os.ReadFile(filepath.Join(wxOutDir, "app-config.json"))
+	if err != nil || !strings.Contains(string(cfgBytes), wxid) {
+		t.Fatalf("expected unpacked app-config.json containing %s, got %q (err=%v)", wxid, string(cfgBytes), err)
+	}
+
+	// 2. Import APK into vault, then unpack by vault ID
+	apkPath := filepath.Join(workDir, "vault_target.apk")
+	writeCLITestAPK(t, apkPath, "com.cli.unpackdemo", "Unpack Demo")
+	impOut := runCLICmd(t, "pkg", "import", apkPath, "--json")
+	var item pkgvault.PackageItem
+	if err := json.Unmarshal([]byte(impOut), &item); err != nil {
+		t.Fatalf("unmarshal import JSON: %v", err)
+	}
+
+	apkOutDir := filepath.Join(workDir, "apk_out")
+	apkUnpackOut := runCLICmd(t, "pkg", "unpack", item.ID, "--out", apkOutDir, "--json")
+	var apkRes pkgvault.WxapkgUnpackResult
+	if err := json.Unmarshal([]byte(apkUnpackOut), &apkRes); err != nil {
+		t.Fatalf("unmarshal apk unpack JSON: %v", err)
+	}
+	if apkRes.FileCount != 2 || apkRes.Decrypted {
+		t.Fatalf("unexpected apk unpack result: %+v", apkRes)
+	}
+	if _, err := os.Stat(filepath.Join(apkOutDir, "AndroidManifest.xml")); err != nil {
+		t.Fatalf("expected unpacked AndroidManifest.xml: %v", err)
 	}
 }

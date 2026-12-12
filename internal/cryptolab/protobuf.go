@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"sort"
 	"unicode"
 	"unicode/utf8"
 )
@@ -468,4 +469,219 @@ func zigzagDecode64(u uint64) int64 {
 
 func zigzagEncode64(s int64) uint64 {
 	return uint64((s << 1) ^ (s >> 63))
+}
+
+// ─── Wire-Level Structural Protobuf Diff ─────────────────────────────────────
+
+// ProtobufDiffEntry represents one field-level comparison entry between two
+// raw Protobuf wire messages.
+type ProtobufDiffEntry struct {
+	Path        string `json:"path"`
+	FieldNumber int    `json:"field_number"`
+	WireTypeA   string `json:"wire_type_a,omitempty"`
+	WireTypeB   string `json:"wire_type_b,omitempty"`
+	KindA       string `json:"kind_a,omitempty"`
+	KindB       string `json:"kind_b,omitempty"`
+	ValueA      string `json:"value_a,omitempty"`
+	ValueB      string `json:"value_b,omitempty"`
+	RawHexA     string `json:"raw_hex_a,omitempty"`
+	RawHexB     string `json:"raw_hex_b,omitempty"`
+	Status      string `json:"status"` // "added" | "removed" | "changed" | "unchanged"
+	Detail      string `json:"detail,omitempty"`
+}
+
+// ProtobufDiffResult summarizes the structural wire-level diff between two
+// Protobuf messages.
+type ProtobufDiffResult struct {
+	Added     []ProtobufDiffEntry `json:"added"`
+	Removed   []ProtobufDiffEntry `json:"removed"`
+	Changed   []ProtobufDiffEntry `json:"changed"`
+	Unchanged []ProtobufDiffEntry `json:"unchanged"`
+	Summary   string              `json:"summary"`
+}
+
+// DiffProtobufRawHex decodes two hex-encoded raw Protobuf payloads and
+// recursively compares their wire fields and nested messages.
+func DiffProtobufRawHex(hexA, hexB string) (*ProtobufDiffResult, error) {
+	dataA, err := HexDecode([]byte(hexA))
+	if err != nil {
+		return nil, fmt.Errorf("protobuf diff payload A: %w", err)
+	}
+	dataB, err := HexDecode([]byte(hexB))
+	if err != nil {
+		return nil, fmt.Errorf("protobuf diff payload B: %w", err)
+	}
+	return DiffProtobufRaw(dataA, dataB)
+}
+
+// DiffProtobufRaw decodes two raw binary Protobuf messages and recursively
+// compares their fields, wire types, scalar values, and nested messages.
+func DiffProtobufRaw(dataA, dataB []byte) (*ProtobufDiffResult, error) {
+	msgA, err := DecodeProtobufRaw(dataA)
+	if err != nil {
+		return nil, fmt.Errorf("protobuf diff decode A: %w", err)
+	}
+	msgB, err := DecodeProtobufRaw(dataB)
+	if err != nil {
+		return nil, fmt.Errorf("protobuf diff decode B: %w", err)
+	}
+	res := &ProtobufDiffResult{
+		Added:     []ProtobufDiffEntry{},
+		Removed:   []ProtobufDiffEntry{},
+		Changed:   []ProtobufDiffEntry{},
+		Unchanged: []ProtobufDiffEntry{},
+	}
+	diffProtoMessages(msgA, msgB, "", res)
+	res.Summary = fmt.Sprintf("added=%d, removed=%d, changed=%d, unchanged=%d",
+		len(res.Added), len(res.Removed), len(res.Changed), len(res.Unchanged))
+	return res, nil
+}
+
+func protoFieldDisplayValue(f ProtoFieldNode) string {
+	switch f.WireType {
+	case protoWireVarint:
+		if f.VarintU64 != nil {
+			return fmt.Sprintf("%d", *f.VarintU64)
+		}
+	case protoWireFixed64:
+		if f.Fixed64U != nil {
+			return fmt.Sprintf("0x%016x", *f.Fixed64U)
+		}
+	case protoWireFixed32:
+		if f.Fixed32U != nil {
+			return fmt.Sprintf("0x%08x", *f.Fixed32U)
+		}
+	case protoWireBytes:
+		switch f.Kind {
+		case "string":
+			return f.StringVal
+		case "message":
+			if f.Nested != nil {
+				return fmt.Sprintf("message(%d fields, %dB)", len(f.Nested.Fields), f.ByteLen)
+			}
+		}
+		return f.BytesHex
+	}
+	return f.RawHex
+}
+
+func groupProtoFields(msg *ProtoMessageNode) (map[int][]ProtoFieldNode, []int) {
+	groups := make(map[int][]ProtoFieldNode)
+	if msg == nil {
+		return groups, nil
+	}
+	for _, f := range msg.Fields {
+		groups[f.FieldNumber] = append(groups[f.FieldNumber], f)
+	}
+	nums := make([]int, 0, len(groups))
+	for k := range groups {
+		nums = append(nums, k)
+	}
+	sort.Ints(nums)
+	return groups, nums
+}
+
+func diffProtoMessages(msgA, msgB *ProtoMessageNode, prefix string, out *ProtobufDiffResult) {
+	grpA, numsA := groupProtoFields(msgA)
+	grpB, numsB := groupProtoFields(msgB)
+
+	numSet := make(map[int]struct{}, len(numsA)+len(numsB))
+	for _, n := range numsA {
+		numSet[n] = struct{}{}
+	}
+	for _, n := range numsB {
+		numSet[n] = struct{}{}
+	}
+	allNums := make([]int, 0, len(numSet))
+	for n := range numSet {
+		allNums = append(allNums, n)
+	}
+	sort.Ints(allNums)
+
+	for _, fNum := range allNums {
+		listA := grpA[fNum]
+		listB := grpB[fNum]
+		maxLen := len(listA)
+		if len(listB) > maxLen {
+			maxLen = len(listB)
+		}
+		for idx := 0; idx < maxLen; idx++ {
+			path := fmt.Sprintf("%s%d", prefix, fNum)
+			if maxLen > 1 {
+				path = fmt.Sprintf("%s%d[%d]", prefix, fNum, idx)
+			}
+			hasA := idx < len(listA)
+			hasB := idx < len(listB)
+
+			switch {
+			case !hasA && hasB:
+				fb := listB[idx]
+				out.Added = append(out.Added, ProtobufDiffEntry{
+					Path:        path,
+					FieldNumber: fNum,
+					WireTypeB:   fb.WireTypeName,
+					KindB:       fb.Kind,
+					ValueB:      protoFieldDisplayValue(fb),
+					RawHexB:     fb.RawHex,
+					Status:      "added",
+					Detail:      fmt.Sprintf("field %s added (%s)", path, fb.Kind),
+				})
+			case hasA && !hasB:
+				fa := listA[idx]
+				out.Removed = append(out.Removed, ProtobufDiffEntry{
+					Path:        path,
+					FieldNumber: fNum,
+					WireTypeA:   fa.WireTypeName,
+					KindA:       fa.Kind,
+					ValueA:      protoFieldDisplayValue(fa),
+					RawHexA:     fa.RawHex,
+					Status:      "removed",
+					Detail:      fmt.Sprintf("field %s removed (%s)", path, fa.Kind),
+				})
+			default:
+				fa := listA[idx]
+				fb := listB[idx]
+				if fa.WireType == protoWireBytes && fb.WireType == protoWireBytes &&
+					fa.Kind == "message" && fb.Kind == "message" &&
+					fa.Nested != nil && fb.Nested != nil {
+					diffProtoMessages(fa.Nested, fb.Nested, path+".", out)
+					continue
+				}
+				if fa.WireType != fb.WireType || fa.RawHex != fb.RawHex {
+					detail := fmt.Sprintf("value changed: %q -> %q", protoFieldDisplayValue(fa), protoFieldDisplayValue(fb))
+					if fa.WireType != fb.WireType {
+						detail = fmt.Sprintf("wire type changed: %s -> %s", fa.WireTypeName, fb.WireTypeName)
+					}
+					out.Changed = append(out.Changed, ProtobufDiffEntry{
+						Path:        path,
+						FieldNumber: fNum,
+						WireTypeA:   fa.WireTypeName,
+						WireTypeB:   fb.WireTypeName,
+						KindA:       fa.Kind,
+						KindB:       fb.Kind,
+						ValueA:      protoFieldDisplayValue(fa),
+						ValueB:      protoFieldDisplayValue(fb),
+						RawHexA:     fa.RawHex,
+						RawHexB:     fb.RawHex,
+						Status:      "changed",
+						Detail:      detail,
+					})
+				} else {
+					out.Unchanged = append(out.Unchanged, ProtobufDiffEntry{
+						Path:        path,
+						FieldNumber: fNum,
+						WireTypeA:   fa.WireTypeName,
+						WireTypeB:   fb.WireTypeName,
+						KindA:       fa.Kind,
+						KindB:       fb.Kind,
+						ValueA:      protoFieldDisplayValue(fa),
+						ValueB:      protoFieldDisplayValue(fb),
+						RawHexA:     fa.RawHex,
+						RawHexB:     fb.RawHex,
+						Status:      "unchanged",
+					})
+				}
+			}
+		}
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
+	"crypto/sha3"
 	"crypto/sha512"
 	"encoding/base32"
 	"encoding/base64"
@@ -17,7 +18,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash"
+	"hash/adler32"
 	"hash/crc32"
+	"hash/fnv"
 	"io"
 	"math"
 	"math/bits"
@@ -714,7 +717,7 @@ func SHA1Sum(data []byte) [20]byte { return sha1.Sum(data) }
 // SHA512Sum returns the SHA-512 digest of data.
 func SHA512Sum(data []byte) [64]byte { return sha512.Sum512(data) }
 
-// HMACSum computes HMAC using md5, sha1, sha256, or sha512.
+// HMACSum computes HMAC using md5, sha1, sha256, sha512, or sm3.
 func HMACSum(algo string, data, key []byte) ([]byte, error) {
 	var fn func() hash.Hash
 	switch strings.ToLower(strings.TrimSpace(algo)) {
@@ -726,6 +729,8 @@ func HMACSum(algo string, data, key []byte) ([]byte, error) {
 		fn = sha256.New
 	case "sha512", "hmac_sha512":
 		fn = sha512.New
+	case "sm3", "hmac_sm3":
+		fn = NewSM3
 	default:
 		return nil, fmt.Errorf("unsupported hmac algorithm %q", algo)
 	}
@@ -746,6 +751,234 @@ func CRC32Sum(data []byte, poly string) (uint32, error) {
 	default:
 		return 0, fmt.Errorf("unsupported crc32 polynomial %q (want ieee, castagnoli, or koopman)", poly)
 	}
+}
+
+// Murmur3Sum32 computes the canonical x86 32-bit MurmurHash3 of data with seed.
+func Murmur3Sum32(data []byte, seed uint32) uint32 {
+	const (
+		c1 = uint32(0xcc9e2d51)
+		c2 = uint32(0x1b873593)
+	)
+	h1 := seed
+	nblocks := len(data) / 4
+	for i := 0; i < nblocks; i++ {
+		k1 := binary.LittleEndian.Uint32(data[i*4 : i*4+4])
+		k1 *= c1
+		k1 = bits.RotateLeft32(k1, 15)
+		k1 *= c2
+
+		h1 ^= k1
+		h1 = bits.RotateLeft32(h1, 13)
+		h1 = h1*5 + 0xe6546b64
+	}
+
+	tail := data[nblocks*4:]
+	var k1 uint32
+	switch len(tail) {
+	case 3:
+		k1 ^= uint32(tail[2]) << 16
+		fallthrough
+	case 2:
+		k1 ^= uint32(tail[1]) << 8
+		fallthrough
+	case 1:
+		k1 ^= uint32(tail[0])
+		k1 *= c1
+		k1 = bits.RotateLeft32(k1, 15)
+		k1 *= c2
+		h1 ^= k1
+	}
+
+	h1 ^= uint32(len(data))
+	h1 ^= h1 >> 16
+	h1 *= 0x85ebca6b
+	h1 ^= h1 >> 13
+	h1 *= 0xc2b2ae35
+	h1 ^= h1 >> 16
+	return h1
+}
+
+// FNV1a32 computes the 32-bit FNV-1a hash of data.
+func FNV1a32(data []byte) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write(data)
+	return h.Sum32()
+}
+
+// FNV1a64 computes the 64-bit FNV-1a hash of data.
+func FNV1a64(data []byte) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write(data)
+	return h.Sum64()
+}
+
+// Adler32Sum computes the RFC 1950 Adler-32 checksum of data.
+func Adler32Sum(data []byte) uint32 {
+	return adler32.Checksum(data)
+}
+
+// CRC16Sum computes a CRC-16 checksum supporting "ccitt" (CCITT-FALSE, default),
+// "xmodem", "modbus", and "ibm"/"arc".
+func CRC16Sum(data []byte, variant string) (uint16, error) {
+	switch strings.ToLower(strings.TrimSpace(variant)) {
+	case "", "ccitt", "ccitt_false", "ccitt-false":
+		crc := uint16(0xFFFF)
+		for _, b := range data {
+			crc ^= uint16(b) << 8
+			for i := 0; i < 8; i++ {
+				if (crc & 0x8000) != 0 {
+					crc = (crc << 1) ^ 0x1021
+				} else {
+					crc <<= 1
+				}
+			}
+		}
+		return crc, nil
+	case "xmodem":
+		crc := uint16(0x0000)
+		for _, b := range data {
+			crc ^= uint16(b) << 8
+			for i := 0; i < 8; i++ {
+				if (crc & 0x8000) != 0 {
+					crc = (crc << 1) ^ 0x1021
+				} else {
+					crc <<= 1
+				}
+			}
+		}
+		return crc, nil
+	case "modbus":
+		crc := uint16(0xFFFF)
+		for _, b := range data {
+			crc ^= uint16(b)
+			for i := 0; i < 8; i++ {
+				if (crc & 0x0001) != 0 {
+					crc = (crc >> 1) ^ 0xA001
+				} else {
+					crc >>= 1
+				}
+			}
+		}
+		return crc, nil
+	case "ibm", "arc":
+		crc := uint16(0x0000)
+		for _, b := range data {
+			crc ^= uint16(b)
+			for i := 0; i < 8; i++ {
+				if (crc & 0x0001) != 0 {
+					crc = (crc >> 1) ^ 0xA001
+				} else {
+					crc >>= 1
+				}
+			}
+		}
+		return crc, nil
+	default:
+		return 0, fmt.Errorf("unsupported crc16 variant %q (want ccitt, xmodem, modbus, or ibm)", variant)
+	}
+}
+
+// SHA3_256Sum computes the FIPS 202 SHA3-256 digest of data.
+func SHA3_256Sum(data []byte) [32]byte {
+	return sha3.Sum256(data)
+}
+
+// ─── Pure-Go RFC 7693 BLAKE2b-256 ────────────────────────────────────────────
+
+var blake2bIV = [8]uint64{
+	0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+	0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+}
+
+var blake2bSigma = [12][16]uint8{
+	{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+	{14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
+	{11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4},
+	{7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8},
+	{9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13},
+	{2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9},
+	{12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11},
+	{13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10},
+	{6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5},
+	{10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0},
+	{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+	{14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3},
+}
+
+func blake2bG(v *[16]uint64, a, b, c, d int, x, y uint64) {
+	v[a] = v[a] + v[b] + x
+	v[d] = bits.RotateLeft64(v[d]^v[a], -32)
+	v[c] = v[c] + v[d]
+	v[b] = bits.RotateLeft64(v[b]^v[c], -24)
+	v[a] = v[a] + v[b] + y
+	v[d] = bits.RotateLeft64(v[d]^v[a], -16)
+	v[c] = v[c] + v[d]
+	v[b] = bits.RotateLeft64(v[b]^v[c], -63)
+}
+
+func blake2bCompress(h *[8]uint64, block [128]byte, tLo, tHi uint64, last bool) {
+	var m [16]uint64
+	for i := 0; i < 16; i++ {
+		m[i] = binary.LittleEndian.Uint64(block[i*8 : i*8+8])
+	}
+	var v [16]uint64
+	copy(v[0:8], h[:])
+	copy(v[8:16], blake2bIV[:])
+	v[12] ^= tLo
+	v[13] ^= tHi
+	if last {
+		v[14] = ^v[14]
+	}
+	for r := 0; r < 12; r++ {
+		s := &blake2bSigma[r]
+		blake2bG(&v, 0, 4, 8, 12, m[s[0]], m[s[1]])
+		blake2bG(&v, 1, 5, 9, 13, m[s[2]], m[s[3]])
+		blake2bG(&v, 2, 6, 10, 14, m[s[4]], m[s[5]])
+		blake2bG(&v, 3, 7, 11, 15, m[s[6]], m[s[7]])
+		blake2bG(&v, 0, 5, 10, 15, m[s[8]], m[s[9]])
+		blake2bG(&v, 1, 6, 11, 12, m[s[10]], m[s[11]])
+		blake2bG(&v, 2, 7, 8, 13, m[s[12]], m[s[13]])
+		blake2bG(&v, 3, 4, 9, 14, m[s[14]], m[s[15]])
+	}
+	for i := 0; i < 8; i++ {
+		h[i] ^= v[i] ^ v[i+8]
+	}
+}
+
+// BLAKE2b256Sum computes the unkeyed RFC 7693 BLAKE2b-256 digest of data.
+func BLAKE2b256Sum(data []byte) [32]byte {
+	h := blake2bIV
+	h[0] ^= 0x01010020 // fanout=1, depth=1, digest_len=32
+
+	var tLo, tHi uint64
+	var block [128]byte
+	off := 0
+	for len(data)-off > 128 {
+		copy(block[:], data[off:off+128])
+		off += 128
+		prev := tLo
+		tLo += 128
+		if tLo < prev {
+			tHi++
+		}
+		blake2bCompress(&h, block, tLo, tHi, false)
+	}
+
+	rem := data[off:]
+	block = [128]byte{}
+	copy(block[:], rem)
+	prev := tLo
+	tLo += uint64(len(rem))
+	if tLo < prev {
+		tHi++
+	}
+	blake2bCompress(&h, block, tLo, tHi, true)
+
+	var out [32]byte
+	for i := 0; i < 4; i++ {
+		binary.LittleEndian.PutUint64(out[i*8:i*8+8], h[i])
+	}
+	return out
 }
 
 // ─── Shannon Entropy & Payload Auto-Identifier ───────────────────────────────

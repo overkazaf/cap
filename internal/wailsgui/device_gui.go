@@ -442,6 +442,20 @@ func (a *App) GetCACertInfo() (*CACertInfo, error) {
 	return info, nil
 }
 
+// GetCACertPEM returns the PEM-encoded local MITM CA certificate contents for
+// direct export/copy without requiring ADB.
+func (a *App) GetCACertPEM() (string, error) {
+	certPath, _, err := proxy.EnsureCA(a.capBaseDir())
+	if err != nil {
+		return "", fmt.Errorf("ensure CA cert: %w", err)
+	}
+	data, err := os.ReadFile(certPath)
+	if err != nil {
+		return "", fmt.Errorf("read CA cert %s: %w", certPath, err)
+	}
+	return string(data), nil
+}
+
 // teardownTrackedDevices cleans up all devices actively tracked by App (e.g.
 // when StopProxy is called) so no phone is left pointing at a stopped proxy.
 func (a *App) teardownTrackedDevices(reason string) {
@@ -1520,11 +1534,47 @@ func (a *App) DeepTrace(flowID, packageName string) (*captrace.TraceResult, erro
 }
 
 func (a *App) GetTraceMermaid(flowID, packageName string) (string, error) {
-	result, err := a.DeepTrace(flowID, packageName)
+	cleanFlowID := strings.TrimSpace(flowID)
+	cleanPkg := strings.TrimSpace(packageName)
+
+	// Reuse cached DeepTrace result when available instead of blindly
+	// re-running synchronous DeepTrace() on every Mermaid export click.
+	a.traceMu.Lock()
+	if st := a.traceState; st != nil && st.Result != nil && strings.TrimSpace(st.Result.Mermaid) != "" {
+		flowMatches := cleanFlowID == "" || strings.EqualFold(strings.TrimSpace(st.FlowID), cleanFlowID)
+		pkgMatches := cleanPkg == "" ||
+			strings.EqualFold(strings.TrimSpace(st.Package), cleanPkg) ||
+			strings.EqualFold(strings.TrimSpace(st.Result.Package), cleanPkg)
+		if flowMatches && pkgMatches {
+			mermaid := st.Result.Mermaid
+			a.traceMu.Unlock()
+			return mermaid, nil
+		}
+	}
+	a.traceMu.Unlock()
+
+	result, err := a.DeepTrace(cleanFlowID, cleanPkg)
 	if err != nil {
 		return "", err
 	}
-	return result.Mermaid, nil
+	if result != nil {
+		a.traceMu.Lock()
+		if a.traceState == nil || !a.traceState.Running {
+			a.traceState = &DeepTraceState{
+				RunID:       fmt.Sprintf("trace-cached-%d", time.Now().UnixNano()),
+				FlowID:      cleanFlowID,
+				Package:     firstNonEmpty(cleanPkg, result.Package),
+				Status:      "done",
+				Running:     false,
+				Percent:     100,
+				StartedAtMs: time.Now().UnixMilli(),
+				Result:      result,
+			}
+		}
+		a.traceMu.Unlock()
+		return result.Mermaid, nil
+	}
+	return "", nil
 }
 
 // ==================== Device Screen ====================

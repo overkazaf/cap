@@ -1,22 +1,26 @@
 package wailsgui
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/overkazaf/cap/internal/compare"
 	"github.com/overkazaf/cap/internal/export/agent"
 	"github.com/overkazaf/cap/internal/export/codegen"
 	"github.com/overkazaf/cap/internal/grouping"
+	"github.com/overkazaf/cap/internal/httpcodec"
 	"github.com/overkazaf/cap/internal/importer"
 	"github.com/overkazaf/cap/internal/proto"
 	"github.com/overkazaf/cap/internal/replay"
 	"github.com/overkazaf/cap/internal/sequence"
 	"github.com/overkazaf/cap/internal/sign"
 	"github.com/overkazaf/cap/internal/stats"
+	"github.com/overkazaf/cap/internal/store"
 	"github.com/overkazaf/cap/internal/types"
 )
 
@@ -74,6 +78,8 @@ func (a *App) GetFlowDetail(id string) (*FlowDetail, error) {
 	if err != nil {
 		return nil, err
 	}
+	reqBody, _, _ := httpcodec.DecodeBody(f.ReqHeaders, f.ReqBody)
+	respBody, _, _ := httpcodec.DecodeBody(f.RespHeaders, f.RespBody)
 	detail := &FlowDetail{
 		FlowSummary: FlowSummary{
 			ID:       f.ID,
@@ -87,9 +93,9 @@ func (a *App) GetFlowDetail(id string) (*FlowDetail, error) {
 			Time:     f.Timestamp.Format("15:04:05.000"),
 		},
 		ReqHeaders:  f.ReqHeaders,
-		ReqBody:     string(f.ReqBody),
+		ReqBody:     string(reqBody),
 		RespHeaders: f.RespHeaders,
-		RespBody:    string(f.RespBody),
+		RespBody:    string(respBody),
 		Tags:        f.Tags,
 		SignParams:  f.SignParams,
 		SourceRef:   f.SourceRef,
@@ -103,6 +109,46 @@ func (a *App) GetFlowDetail(id string) (*FlowDetail, error) {
 	}
 
 	return detail, nil
+}
+
+// GetFlowWSFrames returns captured WebSocket frames associated with flowID.
+func (a *App) GetFlowWSFrames(flowID string) ([]*types.WSFrame, error) {
+	cleanID := strings.TrimSpace(flowID)
+	if cleanID == "" || a.store == nil {
+		return []*types.WSFrame{}, nil
+	}
+	ss, ok := a.store.(store.StreamStore)
+	if !ok || ss == nil {
+		return []*types.WSFrame{}, nil
+	}
+	frames, err := ss.GetWSFrames(context.Background(), cleanID)
+	if err != nil {
+		return nil, err
+	}
+	if frames == nil {
+		return []*types.WSFrame{}, nil
+	}
+	return frames, nil
+}
+
+// GetFlowSSEEvents returns captured Server-Sent Events associated with flowID.
+func (a *App) GetFlowSSEEvents(flowID string) ([]*types.SSEEvent, error) {
+	cleanID := strings.TrimSpace(flowID)
+	if cleanID == "" || a.store == nil {
+		return []*types.SSEEvent{}, nil
+	}
+	ss, ok := a.store.(store.StreamStore)
+	if !ok || ss == nil {
+		return []*types.SSEEvent{}, nil
+	}
+	events, err := ss.GetSSEEvents(context.Background(), cleanID)
+	if err != nil {
+		return nil, err
+	}
+	if events == nil {
+		return []*types.SSEEvent{}, nil
+	}
+	return events, nil
 }
 
 func (a *App) ClearFlows() error {
@@ -174,10 +220,15 @@ func (a *App) ReplayFlow(flowID string) (*ReplayResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	decodedBody, _, _ := httpcodec.DecodeBody(result.Replayed.RespHeaders, result.Replayed.RespBody)
+	headers := result.Replayed.RespHeaders
+	if headers == nil {
+		headers = map[string]string{}
+	}
 	rr := &ReplayResult{
 		Status:  result.Replayed.Status,
-		Headers: result.Replayed.RespHeaders,
-		Body:    string(result.Replayed.RespBody),
+		Headers: headers,
+		Body:    string(decodedBody),
 		Latency: result.Replayed.LatencyMs,
 	}
 	if result.Diff != nil {
@@ -214,10 +265,15 @@ func (a *App) ReplayModified(req ModifyRequest) (*ReplayResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	decodedBody, _, _ := httpcodec.DecodeBody(result.Replayed.RespHeaders, result.Replayed.RespBody)
+	headers := result.Replayed.RespHeaders
+	if headers == nil {
+		headers = map[string]string{}
+	}
 	rr := &ReplayResult{
 		Status:  result.Replayed.Status,
-		Headers: result.Replayed.RespHeaders,
-		Body:    string(result.Replayed.RespBody),
+		Headers: headers,
+		Body:    string(decodedBody),
 		Latency: result.Replayed.LatencyMs,
 	}
 	if result.Diff != nil {
@@ -340,17 +396,47 @@ func (a *App) CreateSequence(name string, flowIDs []string) error {
 		flows = append(flows, f)
 	}
 	seq := sequence.FromFlows(name, flows)
-	return sequence.Save(seq, filepath.Join(a.certDir, "sequences"))
+	return sequence.Save(seq, filepath.Join(a.capBaseDir(), "sequences"))
 }
 
 func (a *App) ListSequences() ([]string, error) {
-	return sequence.ListSaved(filepath.Join(a.certDir, "sequences"))
+	return sequence.ListSaved(filepath.Join(a.capBaseDir(), "sequences"))
 }
 
 func (a *App) ReplaySequence(name string) (*sequence.ReplayResult, error) {
-	seq, err := sequence.Load(name, filepath.Join(a.certDir, "sequences"))
+	seq, err := sequence.Load(name, filepath.Join(a.capBaseDir(), "sequences"))
 	if err != nil {
 		return nil, err
 	}
 	return sequence.Replay(seq, sequence.ReplayOptions{Timeout: 30 * time.Second})
+}
+
+// DeleteSequence removes a saved flow sequence JSON file by name/ID safely.
+func (a *App) DeleteSequence(id string) error {
+	clean := strings.TrimSpace(id)
+	if clean == "" {
+		return fmt.Errorf("sequence name is required")
+	}
+	seqDir := filepath.Join(a.capBaseDir(), "sequences")
+	var b strings.Builder
+	for _, r := range clean {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	safeName := b.String()
+	if safeName == "" {
+		return fmt.Errorf("invalid sequence name %q", id)
+	}
+	target := filepath.Join(seqDir, safeName+".json")
+	if err := os.Remove(target); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("sequence %q not found", clean)
+		}
+		return fmt.Errorf("delete sequence %q: %w", clean, err)
+	}
+	return nil
 }

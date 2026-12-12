@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/overkazaf/cap/internal/android"
 	"github.com/overkazaf/cap/internal/frida"
@@ -438,6 +439,46 @@ func (a *App) ClearFridaSessionLogs() {
 	if mgr, err := a.ensureFridaManager(); err == nil {
 		mgr.ClearLogs()
 	}
+}
+
+// ListFridaRPCExports queries the active Frida script's rpc.exports names.
+func (a *App) ListFridaRPCExports(sessionID string) ([]string, error) {
+	mgr, err := a.ensureFridaManager()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(a.appBaseContext(), 15*time.Second)
+	defer cancel()
+	exports, err := mgr.ListRPCExports(ctx, strings.TrimSpace(sessionID))
+	if err != nil {
+		return nil, err
+	}
+	if exports == nil {
+		return []string{}, nil
+	}
+	return exports, nil
+}
+
+// CallFridaRPC invokes method on the live Frida script's rpc.exports with JSON args.
+func (a *App) CallFridaRPC(sessionID string, method string, argsJSON string) (map[string]any, error) {
+	mgr, err := a.ensureFridaManager()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(a.appBaseContext(), 30*time.Second)
+	defer cancel()
+	return mgr.CallRPC(ctx, strings.TrimSpace(sessionID), strings.TrimSpace(method), argsJSON)
+}
+
+// EvalFridaJS evaluates an interactive JavaScript snippet inside the live Frida session.
+func (a *App) EvalFridaJS(sessionID string, code string) (map[string]any, error) {
+	mgr, err := a.ensureFridaManager()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(a.appBaseContext(), 30*time.Second)
+	defer cancel()
+	return mgr.EvalJS(ctx, strings.TrimSpace(sessionID), code)
 }
 
 // ==================== CodeShare & App Fingerprinting ====================

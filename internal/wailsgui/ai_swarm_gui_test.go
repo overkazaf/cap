@@ -233,7 +233,7 @@ func TestSwarmGUILifecycleRoleScopingAndWriteupHydration(t *testing.T) {
 	}
 
 	// 5. StartAISwarm -> verify completion, hydration, real tool execution, blackboard, synthesis & events.
-	sess, err := app.StartAISwarm(ai.SwarmRunRequest{
+	sess, err := startAISwarmAndWait(t, app, ai.SwarmRunRequest{
 		CaseID:           createdCase.ID,
 		Goal:             "Recover X-Sign from libswarmlab.so and verify parity",
 		ExecutionMode:    ai.SwarmExecStaged,
@@ -360,16 +360,14 @@ func TestCancelAISwarmInFlight(t *testing.T) {
 		t.Fatalf("SetActiveAIProfile: %v", err)
 	}
 
-	doneCh := make(chan *ai.SwarmSession, 1)
-	go func() {
-		sess, _ := app.StartAISwarm(ai.SwarmRunRequest{
-			CaseID:           "case-cancel-swarm",
-			Goal:             "Long running swarm to cancel",
-			Roles:            []string{ai.SwarmRoleStatic},
-			MaxStepsPerAgent: 2,
-		})
-		doneCh <- sess
-	}()
+	if _, err := app.StartAISwarm(ai.SwarmRunRequest{
+		CaseID:           "case-cancel-swarm",
+		Goal:             "Long running swarm to cancel",
+		Roles:            []string{ai.SwarmRoleStatic},
+		MaxStepsPerAgent: 2,
+	}); err != nil {
+		t.Fatalf("StartAISwarm: %v", err)
+	}
 
 	select {
 	case <-startedCh:
@@ -385,13 +383,12 @@ func TestCancelAISwarmInFlight(t *testing.T) {
 		t.Fatal("expected CancelAISwarm to return true for active run")
 	}
 
-	select {
-	case sess := <-doneCh:
-		if sess != nil && sess.Status != ai.SwarmStatusCancelled {
-			t.Fatalf("expected cancelled status, got %q", sess.Status)
-		}
-	case <-time.After(3 * time.Second):
+	if !app.waitAISwarm("case-cancel-swarm", 3*time.Second) {
 		t.Fatal("timed out waiting for cancelled swarm to exit")
+	}
+	sess, _ := app.GetAISwarmSession("case-cancel-swarm")
+	if sess != nil && sess.Status != ai.SwarmStatusCancelled {
+		t.Fatalf("expected cancelled status, got %q", sess.Status)
 	}
 
 	// Cancelling again when idle returns false, nil.
@@ -399,6 +396,22 @@ func TestCancelAISwarmInFlight(t *testing.T) {
 	if err != nil || again {
 		t.Fatalf("expected (false, nil) on idle CancelAISwarm, got (%v, %v)", again, err)
 	}
+}
+
+func startAISwarmAndWait(t *testing.T, app *App, req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
+	t.Helper()
+	sess, err := app.StartAISwarm(req)
+	if err != nil {
+		return sess, err
+	}
+	caseID := req.CaseID
+	if sess != nil && sess.CaseID != "" {
+		caseID = sess.CaseID
+	}
+	if !app.waitAISwarm(caseID, 30*time.Second) {
+		t.Fatalf("timed out waiting for async StartAISwarm(%q) to finish", caseID)
+	}
+	return app.GetAISwarmSession(caseID)
 }
 
 func TestWails22ToolsSteeringAndDeployScriptBundling(t *testing.T) {
@@ -411,10 +424,10 @@ func TestWails22ToolsSteeringAndDeployScriptBundling(t *testing.T) {
 		}
 	}()
 
-	// 1. Confirm 22-tool registry wiring & V2 role scoping.
+	// 1. Confirm 31-tool registry wiring & V2 role scoping.
 	allSpecs := allExpertToolSpecs()
-	if len(allSpecs) != 22 {
-		t.Fatalf("allExpertToolSpecs() len = %d, want 22", len(allSpecs))
+	if len(allSpecs) != 31 {
+		t.Fatalf("allExpertToolSpecs() len = %d, want 31", len(allSpecs))
 	}
 	toolCtx := newAgentToolContext(ai.AgentRunRequest{CaseID: "case-deploy-bundle"})
 	provider := app.makeSwarmToolProvider(toolCtx)
@@ -607,19 +620,14 @@ func TestWails22ToolsSteeringAndDeployScriptBundling(t *testing.T) {
 	_ = app.SetActiveAIProfile("p-wails-steer")
 
 	// 3a. SteerAISwarm in-flight
-	swDone := make(chan *ai.SwarmSession, 1)
-	go func() {
-		s, runErr := app.StartAISwarm(ai.SwarmRunRequest{
-			CaseID:           "case-wails-steer-swarm",
-			Goal:             "Test Wails SteerAISwarm",
-			Roles:            []string{ai.SwarmRoleStatic},
-			MaxStepsPerAgent: 4,
-		})
-		if runErr != nil {
-			t.Errorf("StartAISwarm: %v", runErr)
-		}
-		swDone <- s
-	}()
+	if _, runErr := app.StartAISwarm(ai.SwarmRunRequest{
+		CaseID:           "case-wails-steer-swarm",
+		Goal:             "Test Wails SteerAISwarm",
+		Roles:            []string{ai.SwarmRoleStatic},
+		MaxStepsPerAgent: 4,
+	}); runErr != nil {
+		t.Fatalf("StartAISwarm: %v", runErr)
+	}
 	select {
 	case <-swarmBlocked:
 	case <-time.After(3 * time.Second):
@@ -630,9 +638,7 @@ func TestWails22ToolsSteeringAndDeployScriptBundling(t *testing.T) {
 		t.Fatalf("SteerAISwarm = (%v, %v), want (true, nil)", okSwarm, err)
 	}
 	close(swarmRelease)
-	select {
-	case <-swDone:
-	case <-time.After(3 * time.Second):
+	if !app.waitAISwarm("case-wails-steer-swarm", 3*time.Second) {
 		t.Fatal("timed out waiting for steered swarm completion")
 	}
 	if !sawSwarmSteer.Load() {
@@ -786,19 +792,14 @@ func TestAISwarmTriggerReportRPC(t *testing.T) {
 	}
 
 	const caseID = "case-wails-trigger-report"
-	doneCh := make(chan *ai.SwarmSession, 1)
-	go func() {
-		sess, err := app.StartAISwarm(ai.SwarmRunRequest{
-			CaseID:           caseID,
-			Goal:             "Test Wails TriggerAISwarmReport RPC",
-			Roles:            []string{ai.SwarmRoleStatic},
-			MaxStepsPerAgent: 2,
-		})
-		if err != nil {
-			t.Errorf("StartAISwarm: %v", err)
-		}
-		doneCh <- sess
-	}()
+	if _, err := app.StartAISwarm(ai.SwarmRunRequest{
+		CaseID:           caseID,
+		Goal:             "Test Wails TriggerAISwarmReport RPC",
+		Roles:            []string{ai.SwarmRoleStatic},
+		MaxStepsPerAgent: 2,
+	}); err != nil {
+		t.Fatalf("StartAISwarm: %v", err)
+	}
 
 	select {
 	case <-inFlightCh:
@@ -816,13 +817,12 @@ func TestAISwarmTriggerReportRPC(t *testing.T) {
 	}
 
 	close(releaseCh)
-	select {
-	case sess := <-doneCh:
-		if sess == nil || sess.Status != ai.SwarmStatusCompleted {
-			t.Fatalf("expected completed swarm, got %+v", sess)
-		}
-	case <-time.After(3 * time.Second):
+	if !app.waitAISwarm(caseID, 3*time.Second) {
 		t.Fatal("timed out waiting for swarm completion")
+	}
+	sess, _ := app.GetAISwarmSession(caseID)
+	if sess == nil || sess.Status != ai.SwarmStatusCompleted {
+		t.Fatalf("expected completed swarm, got %+v", sess)
 	}
 
 	// 2. Post-completion manual RPC trigger on persisted session.
@@ -975,7 +975,7 @@ func TestSwarmGUIMaterialOverrideSelectiveResumeAndPickAPKFile(t *testing.T) {
 
 	// Run 1: hydrates old Case APK; dynamic pauses with PendingQuestion.
 	reporterOff := false
-	sess1, err := app.StartAISwarm(ai.SwarmRunRequest{
+	sess1, err := startAISwarmAndWait(t, app, ai.SwarmRunRequest{
 		CaseID:           createdCase.ID,
 		Goal:             "Analyze and hook libsign.so",
 		ExecutionMode:    ai.SwarmExecConcurrent,
@@ -996,7 +996,7 @@ func TestSwarmGUIMaterialOverrideSelectiveResumeAndPickAPKFile(t *testing.T) {
 	dynamicAfterRun1 := dynamicCalls.Load()
 
 	// Run 2: explicit TargetAPK + DeviceSerial MUST override cached Case APK, and TargetRoles must preserve static!
-	sess2, err := app.StartAISwarm(ai.SwarmRunRequest{
+	sess2, err := startAISwarmAndWait(t, app, ai.SwarmRunRequest{
 		CaseID:           createdCase.ID,
 		Resume:           true,
 		TargetRoles:      []string{ai.SwarmRoleDynamic},
@@ -1186,7 +1186,7 @@ func TestAISwarmUpdateBlackboardRPC(t *testing.T) {
 
 	const caseID = "case-wails-bb-rpc"
 	reporterOff := false
-	sess1, err := app.StartAISwarm(ai.SwarmRunRequest{
+	sess1, err := startAISwarmAndWait(t, app, ai.SwarmRunRequest{
 		CaseID:           caseID,
 		Goal:             "Recover X-Sign from libsign.so",
 		ExecutionMode:    ai.SwarmExecStaged,
@@ -1289,7 +1289,7 @@ func TestAISwarmUpdateBlackboardRPC(t *testing.T) {
 	// 4. Trigger targeted downstream rerun using returned RerunRoles & RerunPrompt.
 	staticBeforeRerun := staticCalls.Load()
 	algoBeforeRerun := algoCalls.Load()
-	sess2, err := app.StartAISwarm(ai.SwarmRunRequest{
+	sess2, err := startAISwarmAndWait(t, app, ai.SwarmRunRequest{
 		CaseID:           caseID,
 		Resume:           true,
 		TargetRoles:      okRes.RerunRoles,
@@ -1482,7 +1482,7 @@ func TestAISwarmArchiveAndVerifyRPC(t *testing.T) {
 
 	// 4. StartAISwarm should auto-archive deterministically on completion!
 	reporterOff := false
-	sess, err := app.StartAISwarm(ai.SwarmRunRequest{
+	sess, err := startAISwarmAndWait(t, app, ai.SwarmRunRequest{
 		CaseID:           caseID,
 		Goal:             "Recover SHA-256 signer and verify artifacts",
 		ExecutionMode:    ai.SwarmExecStaged,
@@ -1916,24 +1916,19 @@ func TestAISwarmPlanTasksAndCancelRoleRPCs(t *testing.T) {
 
 	// 5. Launch StartAISwarm with RoleTasks and cancel ONLY dynamic-debugger via CancelAISwarmRole RPC.
 	reporterOff := false
-	type swarmOut struct {
-		sess *ai.SwarmSession
-		err  error
+	if _, runErr := app.StartAISwarm(ai.SwarmRunRequest{
+		CaseID:           createdCase.ID,
+		Goal:             livePlan.Goal,
+		ExecutionMode:    ai.SwarmExecConcurrent,
+		Roles:            []string{ai.SwarmRoleStatic, ai.SwarmRoleDynamic},
+		RoleTasks:        livePlan.RoleTasks,
+		MaxConcurrency:   2,
+		MaxStepsPerAgent: 2,
+		ReporterEnabled:  &reporterOff,
+	}); runErr != nil {
+		close(staticRelease)
+		t.Fatalf("StartAISwarm: %v", runErr)
 	}
-	doneCh := make(chan swarmOut, 1)
-	go func() {
-		s, runErr := app.StartAISwarm(ai.SwarmRunRequest{
-			CaseID:           createdCase.ID,
-			Goal:             livePlan.Goal,
-			ExecutionMode:    ai.SwarmExecConcurrent,
-			Roles:            []string{ai.SwarmRoleStatic, ai.SwarmRoleDynamic},
-			RoleTasks:        livePlan.RoleTasks,
-			MaxConcurrency:   2,
-			MaxStepsPerAgent: 2,
-			ReporterEnabled:  &reporterOff,
-		})
-		doneCh <- swarmOut{sess: s, err: runErr}
-	}()
 
 	select {
 	case <-dynInFlight:
@@ -1949,17 +1944,15 @@ func TestAISwarmPlanTasksAndCancelRoleRPCs(t *testing.T) {
 	}
 	close(staticRelease)
 
-	var out swarmOut
-	select {
-	case out = <-doneCh:
-	case <-time.After(5 * time.Second):
+	if !app.waitAISwarm(createdCase.ID, 5*time.Second) {
 		t.Fatal("timed out waiting for StartAISwarm to finish after CancelAISwarmRole")
 	}
-	if out.err != nil || out.sess == nil || out.sess.Status != ai.SwarmStatusCompleted {
-		t.Fatalf("expected completed swarm after isolated role cancel, got err=%v sess=%+v", out.err, out.sess)
+	finishedSess, finErr := app.GetAISwarmSession(createdCase.ID)
+	if finErr != nil || finishedSess == nil || finishedSess.Status != ai.SwarmStatusCompleted {
+		t.Fatalf("expected completed swarm after isolated role cancel, got err=%v sess=%+v", finErr, finishedSess)
 	}
 	lanesByRole := make(map[string]ai.SwarmAgentLane)
-	for _, ln := range out.sess.Lanes {
+	for _, ln := range finishedSess.Lanes {
 		lanesByRole[ln.Role] = ln
 	}
 	if lanesByRole[ai.SwarmRoleStatic].Status != ai.SwarmLaneStatusCompleted {
@@ -1981,7 +1974,7 @@ func TestAISwarmPlanTasksAndCancelRoleRPCs(t *testing.T) {
 	// 6. Single-role StartAISwarm dispatch with TargetRoles=[dynamic-debugger] & RoleTasks preserves static lane!
 	staticBeforeRun2 := staticCalls.Load()
 	dynBeforeRun2 := dynCalls.Load()
-	sess2, err := app.StartAISwarm(ai.SwarmRunRequest{
+	sess2, err := startAISwarmAndWait(t, app, ai.SwarmRunRequest{
 		CaseID:           createdCase.ID,
 		TargetRoles:      []string{ai.SwarmRoleDynamic},
 		RoleTasks:        map[string]string{ai.SwarmRoleDynamic: "Re-hook NetSigner.sign after Frida server restart"},

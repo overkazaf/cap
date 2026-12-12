@@ -429,7 +429,7 @@ func TestLiveAISwarmMiniSignEndToEnd(t *testing.T) {
 
 	// Step 7: Execute the live 4-phase Adaptive DAG Swarm!
 	runStart := time.Now()
-	sess, err := app.StartAISwarm(ai.SwarmRunRequest{
+	_, err = app.StartAISwarm(ai.SwarmRunRequest{
 		CaseID:              reCase.ID,
 		Goal:                goal,
 		ExecutionMode:       ai.SwarmExecAdaptive,
@@ -445,9 +445,16 @@ func TestLiveAISwarmMiniSignEndToEnd(t *testing.T) {
 		ReporterProfileID:   pickProfile("glm", "deepseek", "glm-5.3"),
 		Locale:              "en",
 	})
-	elapsed := time.Since(runStart)
 	if err != nil {
-		t.Fatalf("StartAISwarm returned error after %s: %v", elapsed.Round(time.Millisecond), err)
+		t.Fatalf("StartAISwarm returned error after %s: %v", time.Since(runStart).Round(time.Millisecond), err)
+	}
+	if !app.waitAISwarm(reCase.ID, 15*time.Minute) {
+		t.Fatalf("StartAISwarm timed out waiting for completion")
+	}
+	elapsed := time.Since(runStart)
+	sess, err := app.GetAISwarmSession(reCase.ID)
+	if err != nil {
+		t.Fatalf("GetAISwarmSession after StartAISwarm: %v", err)
 	}
 
 	// Step 8: Dump rich live telemetry summary.

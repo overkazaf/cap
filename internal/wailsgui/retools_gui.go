@@ -449,3 +449,55 @@ func (a *App) ExportExecTrace(sessionID, format string) (string, error) {
 	}
 	return mgr.ExportTrace(sessionID, format)
 }
+
+// ImportExecTraceFromFrida imports buffered [CAP_TRACE] lines directly from a
+// live or recently completed Frida session into the ExecTrace store.
+func (a *App) ImportExecTraceFromFrida(sessionID string, name string) (*exectrace.ExecTraceSession, error) {
+	fridaMgr, err := a.ensureFridaManager()
+	if err != nil {
+		return nil, err
+	}
+	lines := fridaMgr.GetTraceLines(strings.TrimSpace(sessionID))
+	if len(lines) == 0 {
+		return nil, fmt.Errorf("no [CAP_TRACE] lines captured for Frida session %q", strings.TrimSpace(sessionID))
+	}
+	execMgr, err := a.ensureExecTraceManager()
+	if err != nil {
+		return nil, err
+	}
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		if sid := strings.TrimSpace(sessionID); sid != "" {
+			cleanName = "frida-trace-" + sid
+		} else {
+			cleanName = "frida-trace"
+		}
+	}
+	return execMgr.ImportTrace(cleanName, "auto", strings.Join(lines, "\n"), 0)
+}
+
+// ImportExecTraceFromREJob imports buffered [CAP_TRACE] lines directly from an
+// RE emulation job (Unidbg/Qiling/angr) into the ExecTrace store.
+func (a *App) ImportExecTraceFromREJob(jobID string, name string) (*exectrace.ExecTraceSession, error) {
+	rtMgr, err := a.ensureRetoolsManager()
+	if err != nil {
+		return nil, err
+	}
+	lines := rtMgr.GetJobTraceLines(strings.TrimSpace(jobID))
+	if len(lines) == 0 {
+		return nil, fmt.Errorf("no [CAP_TRACE] lines captured for RE job %q", strings.TrimSpace(jobID))
+	}
+	execMgr, err := a.ensureExecTraceManager()
+	if err != nil {
+		return nil, err
+	}
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		if jid := strings.TrimSpace(jobID); jid != "" {
+			cleanName = "rejob-trace-" + jid
+		} else {
+			cleanName = "rejob-trace"
+		}
+	}
+	return execMgr.ImportTrace(cleanName, "auto", strings.Join(lines, "\n"), 0)
+}

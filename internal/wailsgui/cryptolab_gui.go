@@ -3,6 +3,7 @@ package wailsgui
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -96,6 +97,84 @@ func (a *App) EncodeProtobufRawHex(node cryptolab.ProtoMessageNode) (string, err
 		return "", err
 	}
 	return hex.EncodeToString(raw), nil
+}
+
+func decodeProtobufWireInput(hexOrB64 string) ([]byte, error) {
+	trimmed := strings.TrimSpace(hexOrB64)
+	if trimmed == "" {
+		return nil, fmt.Errorf("protobuf payload is empty")
+	}
+	if rawHex, err := cryptolab.HexDecode([]byte(trimmed)); err == nil && len(rawHex) > 0 {
+		if _, perr := cryptolab.DecodeProtobufRaw(rawHex); perr == nil {
+			return rawHex, nil
+		}
+	}
+	compact := strings.Map(func(r rune) rune {
+		switch r {
+		case ' ', '\t', '\r', '\n':
+			return -1
+		default:
+			return r
+		}
+	}, trimmed)
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	for _, enc := range encodings {
+		rawB64, err := enc.DecodeString(compact)
+		if err != nil || len(rawB64) == 0 {
+			continue
+		}
+		if _, perr := cryptolab.DecodeProtobufRaw(rawB64); perr == nil {
+			return rawB64, nil
+		}
+	}
+	return nil, fmt.Errorf("protobuf payload could not be decoded as hex or base64")
+}
+
+// DiffProtobufRawHex performs a recursive wire-level structural diff between
+// two schema-less Protobuf payloads (hex or Base64).
+func (a *App) DiffProtobufRawHex(hexA string, hexB string) (*cryptolab.ProtobufDiffResult, error) {
+	if res, err := cryptolab.DiffProtobufRawHex(hexA, hexB); err == nil {
+		return res, nil
+	}
+	rawA, err := decodeProtobufWireInput(hexA)
+	if err != nil {
+		return nil, fmt.Errorf("payload A: %w", err)
+	}
+	rawB, err := decodeProtobufWireInput(hexB)
+	if err != nil {
+		return nil, fmt.Errorf("payload B: %w", err)
+	}
+	return cryptolab.DiffProtobufRaw(rawA, rawB)
+}
+
+// ExportCryptoRecipeCode exports a CryptoLab transformation pipeline as runnable
+// source code in python, go, js, or frida.
+func (a *App) ExportCryptoRecipeCode(req map[string]any) (string, error) {
+	if req == nil {
+		return "", fmt.Errorf("recipe export request is required")
+	}
+	lang, _ := req["lang"].(string)
+	lang = strings.TrimSpace(lang)
+	if lang == "" {
+		lang = "python"
+	}
+
+	var steps []cryptolab.PipelineStep
+	if rawSteps, ok := req["steps"]; ok && rawSteps != nil {
+		b, err := json.Marshal(rawSteps)
+		if err != nil {
+			return "", fmt.Errorf("encode steps: %w", err)
+		}
+		if err := json.Unmarshal(b, &steps); err != nil {
+			return "", fmt.Errorf("decode steps: %w", err)
+		}
+	}
+	return cryptolab.ExportRecipeCode(steps, lang)
 }
 
 // SolveAES128DFA recovers the AES-128 Round-10 subkey and Master Key via Round-9 DFA.

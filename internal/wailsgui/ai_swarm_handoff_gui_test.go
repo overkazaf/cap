@@ -196,7 +196,7 @@ func TestGetAISwarmStageDossierAndCuratedHandoffRPC(t *testing.T) {
 	}
 
 	// 1. Run static-analyst via StartAISwarm.
-	if _, err := app.StartAISwarm(ai.SwarmRunRequest{
+	if _, err := startAISwarmAndWait(t, app, ai.SwarmRunRequest{
 		CaseID:        createdCase.ID,
 		Goal:          "Analyze libhandoff.so signing logic",
 		ExecutionMode: ai.SwarmExecAdaptive,
@@ -248,7 +248,7 @@ func TestGetAISwarmStageDossierAndCuratedHandoffRPC(t *testing.T) {
 	}
 
 	// 3. Re-run dynamic-debugger via StartAISwarm with CuratedContext from the dossier.
-	if _, err := app.StartAISwarm(ai.SwarmRunRequest{
+	if _, err := startAISwarmAndWait(t, app, ai.SwarmRunRequest{
 		CaseID:      createdCase.ID,
 		TargetRoles: []string{ai.SwarmRoleDynamic},
 		CuratedContext: &ai.SwarmCuratedContext{

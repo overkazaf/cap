@@ -105,6 +105,15 @@ type App struct {
 	aiHealCancel context.CancelFunc
 	aiHealDone   chan struct{}
 	aiHealSeq    uint64
+
+	aiDiagMu     sync.Mutex
+	aiDiagCancel context.CancelFunc
+
+	termMu   sync.Mutex
+	termRuns map[string]*activeTerminalRun
+
+	swarmRunMu sync.Mutex
+	swarmRuns  map[string]chan struct{}
 }
 
 const maxConcurrentAutoPlugins = 4
@@ -169,11 +178,15 @@ func NewApp(st store.Store) *App {
 			},
 		)
 	}
+	rulesEngine := rules.NewEngine()
+	if loadedRules, rErr := rules.LoadRules(filepath.Join(capDir, "rules.json")); rErr == nil && len(loadedRules) > 0 {
+		rulesEngine.SetRules(loadedRules)
+	}
 	app := &App{
 		store:            st,
 		certDir:          capDir,
 		plugins:          pluginEngine,
-		rulesEngine:      rules.NewEngine(),
+		rulesEngine:      rulesEngine,
 		events:           events,
 		settings:         settings,
 		tlsErrors:        make(map[string]int),
@@ -190,6 +203,8 @@ func NewApp(st store.Store) *App {
 		aiMgr:            aiMgr,
 		intelClient:      intel.NewClient(),
 		notesMgr:         notesMgr,
+		termRuns:         make(map[string]*activeTerminalRun),
+		swarmRuns:        make(map[string]chan struct{}),
 	}
 	if app.aiMgr != nil {
 		app.aiMgr.SetWorkspaceDirResolver(app.resolveWorkspaceDir)
@@ -202,19 +217,28 @@ func (a *App) Startup(ctx context.Context) {
 	a.mu.Lock()
 	a.ctx = ctx
 	certDir := a.certDir
+	re := a.rulesEngine
 	a.mu.Unlock()
 	a.events.SetEmitter(func(event string, data ...interface{}) {
 		runtime.EventsEmit(ctx, event, data...)
 	})
+	if re != nil && len(re.ListRules()) == 0 && strings.TrimSpace(certDir) != "" {
+		if loadedRules, err := rules.LoadRules(filepath.Join(certDir, "rules.json")); err == nil && len(loadedRules) > 0 {
+			re.SetRules(loadedRules)
+		}
+	}
 	proxy.EnsureCA(certDir)
 }
 
 func (a *App) Shutdown(ctx context.Context) {
-	// Cancel any active DeepTrace run, AI Auto-Heal loop, Frida session,
-	// RE jobs, Recon jobs, Gateway server, and auto-run plugin scripts cleanly.
+	// Cancel any active DeepTrace run, AI Auto-Heal loop, single-shot AI
+	// diagnosis, terminal subprocesses, Frida session, RE jobs, Recon jobs,
+	// Gateway server, and auto-run plugin scripts cleanly.
 	_ = a.CancelDeepTrace()
 	_ = a.CancelAIAutoHeal()
+	_ = a.CancelAIDiagnose()
 	_ = a.CancelCaptureAIDoctor()
+	a.killAllTerminalCommands()
 
 	a.mu.Lock()
 	aiMgr := a.aiMgr
@@ -231,6 +255,7 @@ func (a *App) Shutdown(ctx context.Context) {
 		aiMgr.CancelAllHarnesses()
 		aiMgr.CancelAllCopilots()
 	}
+	a.waitAllAISwarms(2 * time.Second)
 	a.releaseCopilotRunner()
 	a.releaseNotifyManager()
 	if pipelineMgr != nil {
@@ -246,6 +271,9 @@ func (a *App) Shutdown(ctx context.Context) {
 		reconMgr.Shutdown()
 	}
 	if gatewayMgr != nil {
+		if execPool := gatewayMgr.SignerExecutor(); execPool != nil {
+			execPool.Close()
+		}
 		_ = gatewayMgr.Shutdown()
 	}
 	if a.pluginCancel != nil {
@@ -447,13 +475,34 @@ func (a *App) runAutoPlugins(f *types.Flow) {
 
 // ==================== Intercept Rules ====================
 
+func (a *App) rulesFilePath() string {
+	dir := strings.TrimSpace(a.capBaseDir())
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, "rules.json")
+}
+
+func (a *App) persistRules() {
+	if a.rulesEngine == nil {
+		return
+	}
+	p := a.rulesFilePath()
+	if p == "" {
+		return
+	}
+	_ = rules.PersistRules(p, a.rulesEngine.ListRules())
+}
+
 func (a *App) AddRule(rule rules.Rule) error {
 	a.rulesEngine.AddRule(&rule)
+	a.persistRules()
 	return nil
 }
 
 func (a *App) RemoveRule(id string) {
 	a.rulesEngine.RemoveRule(id)
+	a.persistRules()
 }
 
 func (a *App) ListRules() []*rules.Rule {
@@ -466,6 +515,29 @@ func (a *App) SetRules(ruleList []rules.Rule) {
 		ptrs[i] = &ruleList[i]
 	}
 	a.rulesEngine.SetRules(ptrs)
+	a.persistRules()
+}
+
+func (a *App) ToggleRule(id string) error {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return fmt.Errorf("rule id is required")
+	}
+	list := a.rulesEngine.ListRules()
+	found := false
+	for _, r := range list {
+		if r != nil && r.ID == cleanID {
+			r.Enabled = !r.Enabled
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("rule %q not found", cleanID)
+	}
+	a.rulesEngine.SetRules(list)
+	a.persistRules()
+	return nil
 }
 
 func (a *App) GetPendingBreakpoints() []*rules.PendingBreakpoint {
@@ -581,12 +653,19 @@ func (a *App) SetSetting(key string, value interface{}) error {
 	if isReconToolchainSettingKey(key) && reconMgr != nil {
 		reconMgr.SetToolchainConfig(reconCfg)
 	}
-	if key == "gateway_addr" && gatewayMgr != nil {
+	if key == "gateway_addr" {
 		if addr := strings.TrimSpace(strVal); addr != "" {
-			cfg := gatewayMgr.GetConfig()
-			if cfg.ListenAddr != addr {
-				cfg.ListenAddr = addr
-				_ = gatewayMgr.UpdateConfig(cfg)
+			if gatewayMgr == nil {
+				if ensured, gErr := a.ensureGatewayManager(); gErr == nil {
+					gatewayMgr = ensured
+				}
+			}
+			if gatewayMgr != nil {
+				cfg := gatewayMgr.GetConfig()
+				if cfg.ListenAddr != addr {
+					cfg.ListenAddr = addr
+					_ = gatewayMgr.UpdateConfig(cfg)
+				}
 			}
 		}
 	}
@@ -611,6 +690,9 @@ func loadSettings(path string) map[string]string {
 		"frida_python_path":     "",
 		"frida_cli_path":        "",
 		"frida_default_port":    "27042",
+		"re_adb_path":           "",
+		"re_jadx_path":          "",
+		"re_apktool_path":       "",
 		"re_r2_path":            "",
 		"re_java_path":          "",
 		"re_mvn_path":           "",

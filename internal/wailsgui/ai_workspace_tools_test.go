@@ -30,11 +30,11 @@ func TestAllExpertToolSpecsAndRoleFiltersV2(t *testing.T) {
 
 	specs := allExpertToolSpecs()
 	exported := AllExpertToolSpecs()
-	if len(specs) != 22 {
-		t.Fatalf("allExpertToolSpecs() len = %d, want 22", len(specs))
+	if len(specs) != 31 {
+		t.Fatalf("allExpertToolSpecs() len = %d, want 31", len(specs))
 	}
-	if len(exported) != 22 {
-		t.Fatalf("AllExpertToolSpecs() len = %d, want 22", len(exported))
+	if len(exported) != 31 {
+		t.Fatalf("AllExpertToolSpecs() len = %d, want 31", len(exported))
 	}
 
 	seen := make(map[string]bool, len(specs))
@@ -48,7 +48,11 @@ func TestAllExpertToolSpecsAndRoleFiltersV2(t *testing.T) {
 		seen[sp.Name] = true
 	}
 
-	for _, name := range []string{"workspace_file", "workspace_run", "http_probe"} {
+	for _, name := range []string{
+		"workspace_file", "workspace_run", "http_probe",
+		"pkgvault_inspect", "wxapkg_read", "deep_trace", "exec_trace_query",
+		"tls_scan_apk", "ios_analyze", "frida_rpc_call", "unidbg_autostub", "flow_streams",
+	} {
 		if !seen[name] {
 			t.Errorf("allExpertToolSpecs() missing %q", name)
 		}
@@ -70,33 +74,34 @@ func TestAllExpertToolSpecsAndRoleFiltersV2(t *testing.T) {
 		{
 			role: "static-analyst",
 			want: []string{
-				"apk_intake", "crypto_analyze", "deobf_scan", "disasm_function",
-				"jadx_search_source", "record_finding", "shell_probe", "static_analyze_so",
-				"workspace_file",
+				"apk_intake", "crypto_analyze", "deep_trace", "deobf_scan", "disasm_function",
+				"ios_analyze", "jadx_search_source", "pkgvault_inspect", "record_finding",
+				"shell_probe", "static_analyze_so", "tls_scan_apk", "workspace_file", "wxapkg_read",
 			},
 		},
 		{
 			role: "dynamic-debugger",
 			want: []string{
-				"device_connect", "device_install_launch", "device_status", "flow_detail",
-				"flows_inspect", "frida_run_hook", "frida_status", "record_finding", "shell_probe",
-				"workspace_file",
+				"device_connect", "device_install_launch", "device_status", "exec_trace_query",
+				"flow_detail", "flow_streams", "flows_inspect", "frida_rpc_call", "frida_run_hook",
+				"frida_status", "pkgvault_inspect", "record_finding", "shell_probe", "workspace_file",
 			},
 		},
 		{
 			role: "algo-restorer",
 			want: []string{
-				"crypto_analyze", "disasm_function", "emulate_run", "flow_detail",
-				"flows_inspect", "http_probe", "jadx_search_source", "record_finding",
-				"static_analyze_so", "verify_parity", "workspace_file", "workspace_run",
+				"crypto_analyze", "deep_trace", "disasm_function", "emulate_run", "exec_trace_query",
+				"flow_detail", "flow_streams", "flows_inspect", "frida_rpc_call", "http_probe",
+				"ios_analyze", "jadx_search_source", "record_finding", "static_analyze_so",
+				"unidbg_autostub", "verify_parity", "workspace_file", "workspace_run", "wxapkg_read",
 			},
 		},
 		{
 			role: "service-deployer",
 			want: []string{
-				"export_deployment", "flow_detail", "flows_inspect", "http_probe",
-				"promote_gateway", "record_finding", "verify_parity", "workspace_file",
-				"workspace_run",
+				"export_deployment", "flow_detail", "flow_streams", "flows_inspect", "http_probe",
+				"pkgvault_inspect", "promote_gateway", "record_finding", "verify_parity",
+				"workspace_file", "workspace_run",
 			},
 		},
 	}
@@ -113,11 +118,11 @@ func TestAllExpertToolSpecsAndRoleFiltersV2(t *testing.T) {
 		}
 	}
 
-	// Fallback / unknown / single-agent roles receive all 22 tools.
+	// Fallback / unknown / single-agent roles receive all 31 tools.
 	for _, fallback := range []string{"", "single-agent", "unknown-role"} {
 		got := filterToolsForRoleV2(fallback, specs)
-		if len(got) != 22 {
-			t.Errorf("filterToolsForRoleV2(%q) len = %d, want 22", fallback, len(got))
+		if len(got) != 31 {
+			t.Errorf("filterToolsForRoleV2(%q) len = %d, want 31", fallback, len(got))
 		}
 	}
 

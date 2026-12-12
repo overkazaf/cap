@@ -142,8 +142,36 @@ func (a *App) DiagnoseAndFixWithAI(req ai.DiagnoseRequest) (*ai.DiagnoseResult, 
 	}
 	timeoutSec := resolveProfileTimeoutSec(mgr, req.ProfileID)
 	ctx, cancel := context.WithTimeout(a.appBaseContext(), time.Duration(timeoutSec+15)*time.Second)
-	defer cancel()
+
+	a.aiDiagMu.Lock()
+	prevCancel := a.aiDiagCancel
+	a.aiDiagCancel = cancel
+	a.aiDiagMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	defer func() {
+		cancel()
+		a.aiDiagMu.Lock()
+		a.aiDiagCancel = nil
+		a.aiDiagMu.Unlock()
+	}()
 	return mgr.DiagnoseAndFix(ctx, req)
+}
+
+// CancelAIDiagnose cancels an in-flight one-shot DiagnoseAndFixWithAI call,
+// returning true if an active diagnosis was cancelled.
+func (a *App) CancelAIDiagnose() bool {
+	a.aiDiagMu.Lock()
+	cancel := a.aiDiagCancel
+	a.aiDiagCancel = nil
+	a.aiDiagMu.Unlock()
+	if cancel == nil {
+		return false
+	}
+	cancel()
+	return true
 }
 
 // ApplyAIConfigChanges filters proposed setting updates via ai.SanitizeConfigChanges,

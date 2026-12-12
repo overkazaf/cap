@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/overkazaf/cap/internal/export/agent"
 	"github.com/overkazaf/cap/internal/gateway"
+	"github.com/overkazaf/cap/internal/httpcodec"
 	"github.com/overkazaf/cap/internal/notify"
 	"github.com/overkazaf/cap/internal/pipeline"
 	"github.com/overkazaf/cap/internal/sign"
@@ -25,18 +27,50 @@ import (
 
 // ==================== Open API Gateway ====================
 
+func (a *App) configuredFridaPythonPath() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.settings == nil {
+		return ""
+	}
+	return firstNonEmpty(
+		strings.TrimSpace(a.settings["frida_python_path"]),
+		strings.TrimSpace(a.settings["re_frida_python"]),
+		strings.TrimSpace(a.settings["re_python_path"]),
+	)
+}
+
 func (a *App) ensureGatewayManager() (*gateway.Manager, error) {
 	a.mu.Lock()
 	mgr := a.gatewayMgr
 	capDir := a.certDir
+	settingAddr := ""
+	if a.settings != nil {
+		settingAddr = strings.TrimSpace(a.settings["gateway_addr"])
+	}
 	a.mu.Unlock()
 
 	if mgr != nil {
 		return mgr, nil
 	}
+	gwCfgPath := ""
+	hadGatewayFile := false
+	if strings.TrimSpace(capDir) != "" {
+		gwCfgPath = filepath.Join(capDir, "gateway", "gateway.json")
+		if _, err := os.Stat(gwCfgPath); err == nil {
+			hadGatewayFile = true
+		}
+	}
 	created, err := gateway.NewManager(capDir)
 	if err != nil {
 		return nil, err
+	}
+	if settingAddr != "" {
+		cfg := created.GetConfig()
+		if (!hadGatewayFile || cfg.ListenAddr == "" || cfg.ListenAddr == gateway.DefaultListenAddr) && cfg.ListenAddr != settingAddr {
+			cfg.ListenAddr = settingAddr
+			_ = created.UpdateConfig(cfg)
+		}
 	}
 	if a.events != nil {
 		created.SetCallbacks(
@@ -360,6 +394,9 @@ func (a *App) SaveGatewaySigner(s gateway.SignerProvider) (*gateway.SignerProvid
 	if err != nil {
 		return nil, err
 	}
+	if strings.EqualFold(strings.TrimSpace(s.Kind), gateway.SignerKindFridaRPC) && strings.TrimSpace(s.FridaPythonPath) == "" {
+		s.FridaPythonPath = a.configuredFridaPythonPath()
+	}
 	return mgr.SaveSigner(s)
 }
 
@@ -369,12 +406,18 @@ func (a *App) DeleteGatewaySigner(id string) error {
 	if err != nil {
 		return err
 	}
+	if execPool := mgr.SignerExecutor(); execPool != nil {
+		execPool.CloseFridaSigner(id)
+	}
 	return mgr.DeleteSigner(id)
 }
 
 // TestGatewaySigner validates and executes a signer provider (including unsaved/disabled drafts)
 // against sampleInput.
 func (a *App) TestGatewaySigner(s gateway.SignerProvider, sampleInput gateway.SignerInput) (*gateway.SignerOutput, error) {
+	if strings.EqualFold(strings.TrimSpace(s.Kind), gateway.SignerKindFridaRPC) && strings.TrimSpace(s.FridaPythonPath) == "" {
+		s.FridaPythonPath = a.configuredFridaPythonPath()
+	}
 	if err := gateway.ValidateSigner(&s); err != nil {
 		return nil, err
 	}
@@ -396,13 +439,75 @@ func (a *App) ListGatewayRoutes() []gateway.ServiceRoute {
 	return mgr.ListRoutes()
 }
 
-// SaveGatewayRoute validates and persists a service route.
+// SaveGatewayRoute validates and persists a service route, maintaining
+// restoration_mode integrity when signer_id is bound or unbound and clearing
+// stale verification status whenever signer_id, upstream_url, or method changes.
 func (a *App) SaveGatewayRoute(r gateway.ServiceRoute) (*gateway.ServiceRoute, error) {
 	mgr, err := a.ensureGatewayManager()
 	if err != nil {
 		return nil, err
 	}
+	var prev *gateway.ServiceRoute
+	if cleanID := strings.TrimSpace(r.ID); cleanID != "" {
+		for _, existing := range mgr.ListRoutes() {
+			if existing.ID == cleanID {
+				cp := existing
+				prev = &cp
+				break
+			}
+		}
+	}
+	reconcileGatewayRouteIntegrity(&r, prev)
 	return mgr.SaveRoute(r)
+}
+
+// UpdateGatewayRoute updates an existing gateway route while enforcing
+// restoration_mode recalculation and stale verification clearing.
+func (a *App) UpdateGatewayRoute(r gateway.ServiceRoute) (*gateway.ServiceRoute, error) {
+	return a.SaveGatewayRoute(r)
+}
+
+func reconcileGatewayRouteIntegrity(r *gateway.ServiceRoute, prev *gateway.ServiceRoute) {
+	if r == nil {
+		return
+	}
+	newSigner := strings.TrimSpace(r.SignerID)
+	curMode := strings.TrimSpace(r.RestorationMode)
+	hasDetectedSigs := len(r.DetectedSigParams) > 0
+	if !hasDetectedSigs && prev != nil && len(prev.DetectedSigParams) > 0 {
+		hasDetectedSigs = true
+	}
+
+	if newSigner != "" {
+		r.RestorationMode = gateway.RestorationModeRestoredSigner
+	} else {
+		wasSigned := prev != nil && strings.TrimSpace(prev.SignerID) != ""
+		if wasSigned || curMode == gateway.RestorationModeRestoredSigner || curMode == "" {
+			if hasDetectedSigs {
+				r.RestorationMode = gateway.RestorationModeDraftUnrestored
+			} else {
+				r.RestorationMode = gateway.RestorationModeDirectNoSig
+			}
+		}
+	}
+
+	if prev != nil {
+		signerChanged := strings.TrimSpace(prev.SignerID) != newSigner
+		urlChanged := strings.TrimSpace(prev.UpstreamURL) != strings.TrimSpace(r.UpstreamURL)
+		prevMethod := strings.ToUpper(strings.TrimSpace(prev.UpstreamMethod))
+		if prevMethod == "" {
+			prevMethod = http.MethodGet
+		}
+		newMethod := strings.ToUpper(strings.TrimSpace(r.UpstreamMethod))
+		if newMethod == "" {
+			newMethod = http.MethodGet
+		}
+		methodChanged := prevMethod != newMethod
+		if signerChanged || urlChanged || methodChanged {
+			r.VerifiedStatus = 0
+			r.VerifiedAt = ""
+		}
+	}
 }
 
 // DeleteGatewayRoute removes a service route by ID.
@@ -521,14 +626,30 @@ type RestoredGatewayPublishRequest struct {
 	AutoStartGateway     bool              `json:"auto_start_gateway,omitempty"`
 }
 
+// GatewayParityDiff compares a live gateway verification response against the
+// baseline captured flow, detecting HTTP status mismatches, mobile API business
+// error envelopes inside HTTP 200 responses, and JSON schema key drift.
+type GatewayParityDiff struct {
+	BaselineStatus int      `json:"baseline_status"`
+	LiveStatus     int      `json:"live_status"`
+	StatusMatch    bool     `json:"status_match"`
+	BusinessOK     bool     `json:"business_ok"`
+	BusinessCode   string   `json:"business_code,omitempty"`
+	BusinessMsg    string   `json:"business_msg,omitempty"`
+	KeyOverlapPct  float64  `json:"key_overlap_pct"`
+	MissingKeys    []string `json:"missing_keys"`
+	ExtraKeys      []string `json:"extra_keys"`
+}
+
 // RestoredGatewayPublishResult returns the published callable & monitorable
-// route, bound signer, live verification evidence, and a runnable cURL example.
+// route, bound signer, live verification evidence, parity diff, and cURL example.
 type RestoredGatewayPublishResult struct {
 	Route          *gateway.ServiceRoute     `json:"route"`
 	Signer         *gateway.SignerProvider   `json:"signer,omitempty"`
 	EndpointURL    string                    `json:"endpoint_url"`
 	GatewayRunning bool                      `json:"gateway_running"`
 	VerifyResult   *gateway.TestInvokeResult `json:"verify_result,omitempty"`
+	ParityDiff     *GatewayParityDiff        `json:"parity_diff,omitempty"`
 	CurlExample    string                    `json:"curl_example"`
 	DetectedSigCnt int                       `json:"detected_sig_count"`
 }
@@ -728,8 +849,8 @@ func (a *App) PublishRestoredFlowToGateway(req RestoredGatewayPublishRequest) (*
 	}
 
 	var (
-		boundSigner     *gateway.SignerProvider
-		routeMode       string
+		boundSigner      *gateway.SignerProvider
+		routeMode        string
 		suggestedSlug, _ = deriveGatewayFlowIdentity(flow)
 	)
 	targetSlug := strings.TrimSpace(req.Slug)
@@ -835,6 +956,7 @@ func (a *App) PublishRestoredFlowToGateway(req RestoredGatewayPublishRequest) (*
 	}
 
 	var verifyResult *gateway.TestInvokeResult
+	var parityDiff *GatewayParityDiff
 	if req.VerifyBeforePublish {
 		res, _ := gwMgr.InvokeRoute(context.Background(), route.Slug, gateway.TestInvokeRequest{
 			RouteSlug:   route.Slug,
@@ -842,7 +964,11 @@ func (a *App) PublishRestoredFlowToGateway(req RestoredGatewayPublishRequest) (*
 			BypassCache: true,
 		})
 		verifyResult = res
-		if res != nil && res.Status >= 200 && res.Status < 300 {
+		if res != nil {
+			parityDiff = computeGatewayParityDiff(flow, res)
+		}
+		businessOK := parityDiff == nil || parityDiff.BusinessOK
+		if res != nil && res.Status >= 200 && res.Status < 300 && res.Error == "" && businessOK {
 			route.VerifiedAt = time.Now().UTC().Format(time.RFC3339)
 			route.VerifiedStatus = res.Status
 			if saved, sErr := gwMgr.SaveRoute(*route); sErr == nil && saved != nil {
@@ -857,11 +983,14 @@ func (a *App) PublishRestoredFlowToGateway(req RestoredGatewayPublishRequest) (*
 	verifyStatus := "skipped"
 	pubSeverity := notify.SeveritySuccess
 	if verifyResult != nil {
-		if verifyResult.Status >= 200 && verifyResult.Status < 300 {
-			verifyStatus = fmt.Sprintf("passed (HTTP %d)", verifyResult.Status)
-		} else if verifyResult.Error != "" {
+		if verifyResult.Error != "" {
 			verifyStatus = fmt.Sprintf("failed (%s)", verifyResult.Error)
 			pubSeverity = notify.SeverityWarning
+		} else if parityDiff != nil && !parityDiff.BusinessOK {
+			verifyStatus = fmt.Sprintf("business error (code=%s, %s)", parityDiff.BusinessCode, parityDiff.BusinessMsg)
+			pubSeverity = notify.SeverityWarning
+		} else if verifyResult.Status >= 200 && verifyResult.Status < 300 {
+			verifyStatus = fmt.Sprintf("passed (HTTP %d)", verifyResult.Status)
 		} else {
 			verifyStatus = fmt.Sprintf("HTTP %d", verifyResult.Status)
 			pubSeverity = notify.SeverityWarning
@@ -887,6 +1016,7 @@ func (a *App) PublishRestoredFlowToGateway(req RestoredGatewayPublishRequest) (*
 		EndpointURL:    endpointURL,
 		GatewayRunning: gwMgr.IsRunning(),
 		VerifyResult:   verifyResult,
+		ParityDiff:     parityDiff,
 		CurlExample:    curlExample,
 		DetectedSigCnt: len(detectedSigs),
 	}, nil
@@ -902,6 +1032,14 @@ func (a *App) promoteLocalSignerForPublish(
 	scriptCode := req.ScriptCode
 	endpointURL := strings.TrimSpace(req.EndpointURL)
 	wsRelPath := strings.TrimSpace(req.WorkspaceScriptPath)
+
+	// Prioritize explicit endpoint_url over any workspace_script_path when
+	// promoting an external HTTP or Unidbg HTTP signer service.
+	preferEndpoint := (engine == pipeline.EngineUnidbg || engine == pipeline.EngineHTTP) && endpointURL != ""
+	if preferEndpoint {
+		wsRelPath = ""
+		scriptCode = ""
+	}
 
 	if strings.TrimSpace(scriptCode) == "" && wsRelPath != "" {
 		if caseID == "" {
@@ -1556,37 +1694,288 @@ func formatGatewayEndpointURL(listenAddr, slug string) string {
 	return fmt.Sprintf("%s://%s/gw/%s", scheme, addr, strings.TrimPrefix(slug, "/"))
 }
 
-func buildGatewayCurlExample(route *gateway.ServiceRoute, endpointURL string, sampleInputs map[string]string, requireAuth bool) string {
-	if route == nil {
+var gwBusinessErrorMsgRe = regexp.MustCompile(`(?i)invalid\s*sign|sign(?:ature)?\s*(?:error|fail|invalid|expired|mismatch)|unauthorized|risk\s*control|forbidden|token\s*(?:invalid|expired)|illegal\s*request`)
+
+func computeGatewayParityDiff(baseline *types.Flow, live *gateway.TestInvokeResult) *GatewayParityDiff {
+	diff := &GatewayParityDiff{
+		BusinessOK:  true,
+		MissingKeys: []string{},
+		ExtraKeys:   []string{},
+	}
+	if baseline != nil {
+		diff.BaselineStatus = baseline.Status
+	}
+	if live != nil {
+		diff.LiveStatus = live.Status
+	}
+	diff.StatusMatch = diff.BaselineStatus == diff.LiveStatus && diff.LiveStatus > 0
+
+	if live == nil {
+		diff.BusinessOK = false
+		diff.BusinessMsg = "no verification response"
+		return diff
+	}
+	if strings.TrimSpace(live.Error) != "" {
+		diff.BusinessOK = false
+		diff.BusinessMsg = strings.TrimSpace(live.Error)
+	} else if live.Status < 200 || live.Status >= 300 {
+		diff.BusinessOK = false
+		diff.BusinessCode = strconv.Itoa(live.Status)
+		diff.BusinessMsg = fmt.Sprintf("HTTP %d", live.Status)
+	}
+
+	var baseBytes []byte
+	if baseline != nil && len(baseline.RespBody) > 0 {
+		baseBytes, _, _ = httpcodec.DecodeBody(baseline.RespHeaders, baseline.RespBody)
+	}
+	baseObj := parseJSONObjectMap(baseBytes)
+	liveObj := parseJSONObjectMap([]byte(live.Body))
+
+	if liveObj != nil {
+		codeVal, hasCode := lookupAnyKey(liveObj, "code", "ret", "errcode", "errno", "status")
+		msgVal := extractStringKey(liveObj, "msg", "message", "errmsg", "error")
+
+		if hasCode {
+			codeStr := formatJSONScalar(codeVal)
+			if num, isNum := parseJSONInt(codeVal); isNum {
+				if num != 0 && num != 200 {
+					diff.BusinessOK = false
+					diff.BusinessCode = codeStr
+					if msgVal != "" {
+						diff.BusinessMsg = msgVal
+					} else {
+						diff.BusinessMsg = fmt.Sprintf("code=%d", num)
+					}
+				} else if diff.BusinessCode == "" {
+					diff.BusinessCode = codeStr
+				}
+			} else if codeStr != "" {
+				lowCode := strings.ToLower(codeStr)
+				if lowCode == "fail" || lowCode == "error" || lowCode == "false" || lowCode == "denied" {
+					diff.BusinessOK = false
+					diff.BusinessCode = codeStr
+					diff.BusinessMsg = firstNonEmpty(msgVal, "status="+codeStr)
+				}
+			}
+		}
+
+		if diff.BusinessOK {
+			if succ, ok := liveObj["success"].(bool); ok && !succ {
+				diff.BusinessOK = false
+				diff.BusinessCode = firstNonEmpty(diff.BusinessCode, "false")
+				diff.BusinessMsg = firstNonEmpty(msgVal, "success=false")
+			} else if okFlag, ok := liveObj["ok"].(bool); ok && !okFlag {
+				diff.BusinessOK = false
+				diff.BusinessCode = firstNonEmpty(diff.BusinessCode, "false")
+				diff.BusinessMsg = firstNonEmpty(msgVal, "ok=false")
+			} else if msgVal != "" && gwBusinessErrorMsgRe.MatchString(msgVal) {
+				diff.BusinessOK = false
+				diff.BusinessCode = firstNonEmpty(diff.BusinessCode, "err")
+				diff.BusinessMsg = msgVal
+			}
+		}
+	}
+
+	baseKeys := collectFlatJSONKeys(baseObj, "", 2)
+	liveKeys := collectFlatJSONKeys(liveObj, "", 2)
+	if len(baseKeys) > 0 {
+		shared := 0
+		for k := range baseKeys {
+			if _, exists := liveKeys[k]; exists {
+				shared++
+			} else {
+				diff.MissingKeys = append(diff.MissingKeys, k)
+			}
+		}
+		for k := range liveKeys {
+			if _, exists := baseKeys[k]; !exists {
+				diff.ExtraKeys = append(diff.ExtraKeys, k)
+			}
+		}
+		sort.Strings(diff.MissingKeys)
+		sort.Strings(diff.ExtraKeys)
+		diff.KeyOverlapPct = math.Round((float64(shared)*100.0/float64(len(baseKeys)))*10) / 10
+	} else if len(liveKeys) == 0 && diff.StatusMatch && diff.BusinessOK {
+		diff.KeyOverlapPct = 100.0
+	} else if len(liveKeys) > 0 {
+		for k := range liveKeys {
+			diff.ExtraKeys = append(diff.ExtraKeys, k)
+		}
+		sort.Strings(diff.ExtraKeys)
+	}
+
+	return diff
+}
+
+func parseJSONObjectMap(raw []byte) map[string]any {
+	trimmed := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil
+	}
+	var obj map[string]any
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil {
+		return nil
+	}
+	return obj
+}
+
+func lookupAnyKey(m map[string]any, keys ...string) (any, bool) {
+	for _, want := range keys {
+		if v, ok := m[want]; ok && v != nil {
+			return v, true
+		}
+		for k, v := range m {
+			if strings.EqualFold(k, want) && v != nil {
+				return v, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func extractStringKey(m map[string]any, keys ...string) string {
+	v, ok := lookupAnyKey(m, keys...)
+	if !ok {
 		return ""
 	}
+	if s, isStr := v.(string); isStr {
+		return strings.TrimSpace(s)
+	}
+	return strings.TrimSpace(formatJSONScalar(v))
+}
+
+func formatJSONScalar(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case json.Number:
+		return x.String()
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case bool:
+		return strconv.FormatBool(x)
+	default:
+		return ""
+	}
+}
+
+func parseJSONInt(v any) (int64, bool) {
+	switch x := v.(type) {
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return n, true
+		}
+		if f, err := x.Float64(); err == nil && f == math.Trunc(f) {
+			return int64(f), true
+		}
+	case float64:
+		if x == math.Trunc(x) {
+			return int64(x), true
+		}
+	case int:
+		return int64(x), true
+	case int64:
+		return x, true
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func collectFlatJSONKeys(obj map[string]any, prefix string, maxDepth int) map[string]struct{} {
+	out := make(map[string]struct{})
+	if obj == nil || maxDepth <= 0 {
+		return out
+	}
+	for k, v := range obj {
+		full := k
+		if prefix != "" {
+			full = prefix + "." + k
+		}
+		out[full] = struct{}{}
+		if maxDepth > 1 {
+			if sub, ok := v.(map[string]any); ok {
+				for sk := range collectFlatJSONKeys(sub, full, maxDepth-1) {
+					out[sk] = struct{}{}
+				}
+			}
+		}
+	}
+	return out
+}
+
+type gatewayCallSpec struct {
+	Method      string
+	EndpointURL string
+	TargetURL   string
+	QueryVals   url.Values
+	BodyKind    string // "none" | "json" | "form" | "raw"
+	ContentType string
+	BodyMap     map[string]string
+	FormVals    url.Values
+	RawBody     string
+	RequireAuth bool
+}
+
+func buildGatewayCallSpec(route *gateway.ServiceRoute, endpointURL string, sampleInputs map[string]string, requireAuth bool) gatewayCallSpec {
 	method := strings.ToUpper(strings.TrimSpace(route.UpstreamMethod))
 	if method == "" {
 		method = http.MethodGet
 	}
 
-	parts := []string{"curl"}
-	if method != http.MethodGet {
-		parts = append(parts, "-X", method)
+	contentType := ""
+	for k, v := range route.StaticHeaders {
+		if strings.EqualFold(strings.TrimSpace(k), "Content-Type") {
+			contentType = strings.TrimSpace(v)
+			break
+		}
 	}
-	if requireAuth {
-		parts = append(parts, "-H", "'X-API-Key: <YOUR_API_KEY>'")
-	}
-
-	dynKeys := route.DynamicParams
-	hasBody := strings.TrimSpace(route.BodyTemplate) != "" && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch)
+	ctLow := strings.ToLower(contentType)
+	bodyTmpl := strings.TrimSpace(route.BodyTemplate)
+	methodAllowsBody := method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch
+	hasBodyTemplate := methodAllowsBody && bodyTmpl != ""
 
 	queryVals := url.Values{}
-	bodyPayload := make(map[string]string)
-	for _, k := range dynKeys {
+	bodyMap := make(map[string]string)
+	formVals := url.Values{}
+
+	isFormBody := hasBodyTemplate && (strings.Contains(ctLow, "application/x-www-form-urlencoded") ||
+		(!strings.Contains(ctLow, "json") && !strings.HasPrefix(bodyTmpl, "{") && !strings.HasPrefix(bodyTmpl, "[") && strings.Contains(bodyTmpl, "=")))
+	isJSONBody := hasBodyTemplate && !isFormBody && (strings.Contains(ctLow, "json") || strings.HasPrefix(bodyTmpl, "{") || strings.HasPrefix(bodyTmpl, "["))
+
+	for _, k := range route.DynamicParams {
 		val := sampleInputs[k]
 		if val == "" {
 			val = "<" + k + ">"
 		}
-		if _, inQuery := route.StaticQuery[k]; inQuery || !hasBody {
+		placeholder := "{{input." + k + "}}"
+		inBodyTmpl := hasBodyTemplate && strings.Contains(bodyTmpl, placeholder)
+		_, inStaticQuery := route.StaticQuery[k]
+		inURLTmpl := strings.Contains(route.UpstreamURL, placeholder)
+
+		switch {
+		case inBodyTmpl:
+			if isFormBody {
+				formVals.Set(k, val)
+			} else {
+				bodyMap[k] = val
+			}
+		case inStaticQuery || inURLTmpl || !hasBodyTemplate:
 			queryVals.Set(k, val)
-		} else {
-			bodyPayload[k] = val
+		default:
+			if isFormBody {
+				formVals.Set(k, val)
+			} else {
+				bodyMap[k] = val
+			}
 		}
 	}
 
@@ -1595,16 +1984,324 @@ func buildGatewayCurlExample(route *gateway.ServiceRoute, endpointURL string, sa
 		targetURL = endpointURL + "?" + queryVals.Encode()
 	}
 
-	if hasBody && len(bodyPayload) > 0 {
-		parts = append(parts, "-H", "'Content-Type: application/json'")
-		rawJSON, _ := json.Marshal(bodyPayload)
-		escaped := strings.ReplaceAll(string(rawJSON), "'", `'\''`)
-		parts = append(parts, "-d", "'"+escaped+"'")
+	bodyKind := "none"
+	rawBody := ""
+	effectiveCT := contentType
+	if hasBodyTemplate {
+		switch {
+		case isFormBody && len(formVals) > 0:
+			bodyKind = "form"
+			if effectiveCT == "" {
+				effectiveCT = "application/x-www-form-urlencoded"
+			}
+			rawBody = formVals.Encode()
+		case isJSONBody && len(bodyMap) > 0:
+			bodyKind = "json"
+			if effectiveCT == "" {
+				effectiveCT = "application/json"
+			}
+			b, _ := json.Marshal(bodyMap)
+			rawBody = string(b)
+		case len(bodyMap) > 0:
+			bodyKind = "raw"
+			rendered := bodyTmpl
+			for k, v := range bodyMap {
+				rendered = strings.ReplaceAll(rendered, "{{input."+k+"}}", v)
+			}
+			rawBody = rendered
+		}
 	}
 
-	escapedURL := strings.ReplaceAll(targetURL, "'", `'\''`)
-	parts = append(parts, "'"+escapedURL+"'")
+	return gatewayCallSpec{
+		Method:      method,
+		EndpointURL: endpointURL,
+		TargetURL:   targetURL,
+		QueryVals:   queryVals,
+		BodyKind:    bodyKind,
+		ContentType: effectiveCT,
+		BodyMap:     bodyMap,
+		FormVals:    formVals,
+		RawBody:     rawBody,
+		RequireAuth: requireAuth,
+	}
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func buildGatewayCurlExample(route *gateway.ServiceRoute, endpointURL string, sampleInputs map[string]string, requireAuth bool) string {
+	if route == nil {
+		return ""
+	}
+	spec := buildGatewayCallSpec(route, endpointURL, sampleInputs, requireAuth)
+	parts := []string{"curl"}
+	if spec.Method != http.MethodGet {
+		parts = append(parts, "-X", spec.Method)
+	}
+	if spec.RequireAuth {
+		parts = append(parts, "-H", shellSingleQuote("X-API-Key: <YOUR_API_KEY>"))
+	}
+	switch spec.BodyKind {
+	case "json":
+		parts = append(parts, "-H", shellSingleQuote("Content-Type: "+spec.ContentType))
+		parts = append(parts, "-d", shellSingleQuote(spec.RawBody))
+	case "form":
+		parts = append(parts, "-H", shellSingleQuote("Content-Type: "+spec.ContentType))
+		parts = append(parts, "--data", shellSingleQuote(spec.RawBody))
+	case "raw":
+		if spec.ContentType != "" {
+			parts = append(parts, "-H", shellSingleQuote("Content-Type: "+spec.ContentType))
+		}
+		parts = append(parts, "--data-raw", shellSingleQuote(spec.RawBody))
+	}
+	parts = append(parts, shellSingleQuote(spec.TargetURL))
 	return strings.Join(parts, " ")
+}
+
+// ExportGatewayRouteSDK generates clean, runnable, Content-Type-aware client
+// code for routeID (matching route ID or slug) in curl, python, node, go, or typescript.
+func (a *App) ExportGatewayRouteSDK(routeID string, lang string) (string, error) {
+	cleanID := strings.TrimSpace(routeID)
+	if cleanID == "" {
+		return "", fmt.Errorf("route_id is required")
+	}
+	mgr, err := a.ensureGatewayManager()
+	if err != nil {
+		return "", err
+	}
+	var route *gateway.ServiceRoute
+	for _, r := range mgr.ListRoutes() {
+		if r.ID == cleanID || strings.EqualFold(r.Slug, cleanID) {
+			cp := r
+			route = &cp
+			break
+		}
+	}
+	if route == nil {
+		return "", fmt.Errorf("gateway route %q not found", cleanID)
+	}
+
+	sampleInputs := make(map[string]string)
+	if a.store != nil && strings.TrimSpace(route.SourceFlowID) != "" {
+		if fl, fErr := a.store.GetFlow(route.SourceFlowID); fErr == nil && fl != nil {
+			sampleInputs = collectFlowParamSamples(fl)
+		}
+	}
+
+	endpointURL := formatGatewayEndpointURL(mgr.ListenAddr(), route.Slug)
+	requireAuth := mgr.GetConfig().RequireAuth
+	spec := buildGatewayCallSpec(route, endpointURL, sampleInputs, requireAuth)
+
+	normLang := strings.ToLower(strings.TrimSpace(lang))
+	if normLang == "" {
+		normLang = "curl"
+	}
+	switch normLang {
+	case "curl":
+		return buildGatewayCurlExample(route, endpointURL, sampleInputs, requireAuth), nil
+	case "python", "py":
+		return renderGatewaySDKPython(spec), nil
+	case "node", "nodejs", "js", "javascript":
+		return renderGatewaySDKNode(spec, false), nil
+	case "typescript", "ts":
+		return renderGatewaySDKNode(spec, true), nil
+	case "go", "golang":
+		return renderGatewaySDKGo(spec), nil
+	default:
+		return "", fmt.Errorf("unsupported SDK language %q (expected curl, python, node, go, or typescript)", lang)
+	}
+}
+
+func renderGatewaySDKPython(spec gatewayCallSpec) string {
+	var b strings.Builder
+	b.WriteString("import requests\n\n")
+	fmt.Fprintf(&b, "url = %q\n", spec.EndpointURL)
+
+	if len(spec.QueryVals) > 0 {
+		qMap := make(map[string]string, len(spec.QueryVals))
+		for k, vals := range spec.QueryVals {
+			if len(vals) > 0 {
+				qMap[k] = vals[0]
+			}
+		}
+		qJSON, _ := json.MarshalIndent(qMap, "", "    ")
+		fmt.Fprintf(&b, "params = %s\n", string(qJSON))
+	}
+
+	headers := map[string]string{}
+	if spec.RequireAuth {
+		headers["X-API-Key"] = "<YOUR_API_KEY>"
+	}
+	if spec.BodyKind == "raw" && spec.ContentType != "" {
+		headers["Content-Type"] = spec.ContentType
+	}
+	if len(headers) > 0 {
+		hJSON, _ := json.MarshalIndent(headers, "", "    ")
+		fmt.Fprintf(&b, "headers = %s\n", string(hJSON))
+	}
+
+	args := []string{fmt.Sprintf("%q", spec.Method), "url"}
+	if len(spec.QueryVals) > 0 {
+		args = append(args, "params=params")
+	}
+	if len(headers) > 0 {
+		args = append(args, "headers=headers")
+	}
+	switch spec.BodyKind {
+	case "json":
+		pJSON, _ := json.MarshalIndent(spec.BodyMap, "", "    ")
+		fmt.Fprintf(&b, "payload = %s\n", string(pJSON))
+		args = append(args, "json=payload")
+	case "form":
+		fMap := make(map[string]string, len(spec.FormVals))
+		for k, vals := range spec.FormVals {
+			if len(vals) > 0 {
+				fMap[k] = vals[0]
+			}
+		}
+		fJSON, _ := json.MarshalIndent(fMap, "", "    ")
+		fmt.Fprintf(&b, "form_data = %s\n", string(fJSON))
+		args = append(args, "data=form_data")
+	case "raw":
+		fmt.Fprintf(&b, "body = %q\n", spec.RawBody)
+		args = append(args, "data=body")
+	}
+	args = append(args, "timeout=30")
+	fmt.Fprintf(&b, "\nresp = requests.request(%s)\n", strings.Join(args, ", "))
+	b.WriteString("print(resp.status_code, resp.text)\n")
+	return b.String()
+}
+
+func renderGatewaySDKNode(spec gatewayCallSpec, typescript bool) string {
+	var b strings.Builder
+	if typescript {
+		b.WriteString("async function callGateway(): Promise<void> {\n")
+	} else {
+		b.WriteString("async function callGateway() {\n")
+	}
+	fmt.Fprintf(&b, "  const url = new URL(%q);\n", spec.EndpointURL)
+	if len(spec.QueryVals) > 0 {
+		keys := make([]string, 0, len(spec.QueryVals))
+		for k := range spec.QueryVals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "  url.searchParams.set(%q, %q);\n", k, spec.QueryVals.Get(k))
+		}
+	}
+
+	headers := map[string]string{}
+	if spec.RequireAuth {
+		headers["X-API-Key"] = "<YOUR_API_KEY>"
+	}
+	if spec.BodyKind != "none" && spec.ContentType != "" {
+		headers["Content-Type"] = spec.ContentType
+	}
+	if typescript {
+		b.WriteString("  const headers: Record<string, string> = ")
+	} else {
+		b.WriteString("  const headers = ")
+	}
+	hJSON, _ := json.Marshal(headers)
+	b.Write(hJSON)
+	b.WriteString(";\n")
+
+	bodyExpr := ""
+	switch spec.BodyKind {
+	case "json":
+		pJSON, _ := json.Marshal(spec.BodyMap)
+		fmt.Fprintf(&b, "  const body = JSON.stringify(%s);\n", string(pJSON))
+		bodyExpr = "body"
+	case "form":
+		b.WriteString("  const body = new URLSearchParams({\n")
+		keys := make([]string, 0, len(spec.FormVals))
+		for k := range spec.FormVals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "    %q: %q,\n", k, spec.FormVals.Get(k))
+		}
+		b.WriteString("  });\n")
+		bodyExpr = "body"
+	case "raw":
+		fmt.Fprintf(&b, "  const body = %q;\n", spec.RawBody)
+		bodyExpr = "body"
+	}
+
+	fmt.Fprintf(&b, "  const resp = await fetch(url.toString(), {\n    method: %q,\n    headers,\n", spec.Method)
+	if bodyExpr != "" {
+		fmt.Fprintf(&b, "    body: %s,\n", bodyExpr)
+	}
+	b.WriteString("  });\n")
+	b.WriteString("  const text = await resp.text();\n")
+	b.WriteString("  console.log(resp.status, text);\n")
+	b.WriteString("}\n\ncallGateway().catch(console.error);\n")
+	return b.String()
+}
+
+func renderGatewaySDKGo(spec gatewayCallSpec) string {
+	var b strings.Builder
+	b.WriteString("package main\n\nimport (\n\t\"fmt\"\n\t\"io\"\n\t\"net/http\"\n")
+	needURL := len(spec.QueryVals) > 0 || spec.BodyKind == "form"
+	needStrings := spec.BodyKind != "none"
+	if needURL {
+		b.WriteString("\t\"net/url\"\n")
+	}
+	if needStrings {
+		b.WriteString("\t\"strings\"\n")
+	}
+	b.WriteString(")\n\nfunc main() {\n")
+	if len(spec.QueryVals) > 0 {
+		fmt.Fprintf(&b, "\tu, _ := url.Parse(%q)\n\tq := u.Query()\n", spec.EndpointURL)
+		keys := make([]string, 0, len(spec.QueryVals))
+		for k := range spec.QueryVals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "\tq.Set(%q, %q)\n", k, spec.QueryVals.Get(k))
+		}
+		b.WriteString("\tu.RawQuery = q.Encode()\n\ttargetURL := u.String()\n")
+	} else {
+		fmt.Fprintf(&b, "\ttargetURL := %q\n", spec.EndpointURL)
+	}
+
+	bodyArg := "nil"
+	switch spec.BodyKind {
+	case "json", "raw":
+		fmt.Fprintf(&b, "\tbodyReader := strings.NewReader(%q)\n", spec.RawBody)
+		bodyArg = "bodyReader"
+	case "form":
+		b.WriteString("\tform := url.Values{}\n")
+		keys := make([]string, 0, len(spec.FormVals))
+		for k := range spec.FormVals {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&b, "\tform.Set(%q, %q)\n", k, spec.FormVals.Get(k))
+		}
+		b.WriteString("\tbodyReader := strings.NewReader(form.Encode())\n")
+		bodyArg = "bodyReader"
+	}
+
+	fmt.Fprintf(&b, "\treq, err := http.NewRequest(%q, targetURL, %s)\n", spec.Method, bodyArg)
+	b.WriteString("\tif err != nil {\n\t\tpanic(err)\n\t}\n")
+	if spec.RequireAuth {
+		b.WriteString("\treq.Header.Set(\"X-API-Key\", \"<YOUR_API_KEY>\")\n")
+	}
+	if spec.BodyKind != "none" && spec.ContentType != "" {
+		fmt.Fprintf(&b, "\treq.Header.Set(\"Content-Type\", %q)\n", spec.ContentType)
+	}
+	b.WriteString("\tresp, err := http.DefaultClient.Do(req)\n")
+	b.WriteString("\tif err != nil {\n\t\tpanic(err)\n\t}\n")
+	b.WriteString("\tdefer resp.Body.Close()\n")
+	b.WriteString("\tbody, _ := io.ReadAll(resp.Body)\n")
+	b.WriteString("\tfmt.Println(resp.StatusCode, string(body))\n}\n")
+	return b.String()
 }
 
 // TestGatewayRoute invokes a published route directly in-process and returns its envelope.

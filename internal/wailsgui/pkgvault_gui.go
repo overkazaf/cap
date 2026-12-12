@@ -2,6 +2,8 @@ package wailsgui
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -515,4 +517,118 @@ func (a *App) pkgVaultBaseContext() context.Context {
 		return context.Background()
 	}
 	return ctx
+}
+
+const defaultWxapkgReadLimit = 256 * 1024
+
+func (a *App) resolveWxapkgTarget(pkgIDOrPath string) (filePath string, safeID string, wxidHint string, err error) {
+	raw := strings.TrimSpace(pkgIDOrPath)
+	if raw == "" {
+		return "", "", "", errors.New("pkgvault: package ID or path is required")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", "", "", errors.New("pkgvault: target contains invalid control characters")
+		}
+	}
+
+	if mgr, mErr := a.ensurePkgVault(); mErr == nil && mgr != nil {
+		if item, gErr := mgr.Get(raw); gErr == nil && item != nil && strings.TrimSpace(item.FilePath) != "" {
+			fp := filepath.Clean(strings.TrimSpace(item.FilePath))
+			if _, sErr := os.Stat(fp); sErr != nil {
+				return "", "", "", fmt.Errorf("pkgvault: package file unavailable: %w", sErr)
+			}
+			hint := ""
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(item.PackageName)), "wx") {
+				hint = strings.TrimSpace(item.PackageName)
+			}
+			return fp, sanitizeWxapkgDirID(item.ID), hint, nil
+		}
+	}
+
+	expanded := expandLeadingTilde(raw)
+	clean := filepath.Clean(expanded)
+	fi, sErr := os.Stat(clean)
+	if sErr != nil {
+		return "", "", "", fmt.Errorf("pkgvault: wxapkg file %q not found: %w", raw, sErr)
+	}
+	if fi.IsDir() {
+		return "", "", "", fmt.Errorf("pkgvault: %q is a directory, expected a .wxapkg file", raw)
+	}
+	sum := sha256.Sum256([]byte(clean))
+	base := strings.TrimSuffix(filepath.Base(clean), filepath.Ext(clean))
+	return clean, sanitizeWxapkgDirID(base + "-" + hex.EncodeToString(sum[:4])), "", nil
+}
+
+func sanitizeWxapkgDirID(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteRune('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_-")
+	if out == "" {
+		return "wxapkg"
+	}
+	if len(out) > 80 {
+		out = out[:80]
+	}
+	return out
+}
+
+// ListWxapkgFiles lists all file entries inside a vaulted or local .wxapkg package.
+func (a *App) ListWxapkgFiles(pkgIDOrPath string) ([]pkgvault.WxapkgFileEntry, error) {
+	filePath, _, wxidHint, err := a.resolveWxapkgTarget(pkgIDOrPath)
+	if err != nil {
+		return nil, err
+	}
+	var entries []pkgvault.WxapkgFileEntry
+	if wxidHint != "" {
+		entries, err = pkgvault.ListWxapkgFilesWithKey(filePath, wxidHint)
+	} else {
+		entries, err = pkgvault.ListWxapkgFiles(filePath)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if entries == nil {
+		return []pkgvault.WxapkgFileEntry{}, nil
+	}
+	return entries, nil
+}
+
+// ReadWxapkgEntry reads a single file entry from a vaulted or local .wxapkg
+// archive (bounded to 256 KiB).
+func (a *App) ReadWxapkgEntry(pkgIDOrPath string, entryPath string) (string, error) {
+	filePath, _, wxidHint, err := a.resolveWxapkgTarget(pkgIDOrPath)
+	if err != nil {
+		return "", err
+	}
+	cleanEntry := strings.TrimSpace(entryPath)
+	if cleanEntry == "" {
+		return "", errors.New("pkgvault: entry path is required")
+	}
+	if wxidHint != "" {
+		return pkgvault.ReadWxapkgEntryWithKey(filePath, cleanEntry, wxidHint, defaultWxapkgReadLimit)
+	}
+	return pkgvault.ReadWxapkgEntry(filePath, cleanEntry, defaultWxapkgReadLimit)
+}
+
+// UnpackWxapkg unpacks a vaulted or local .wxapkg archive (optionally decrypting
+// PC WeChat V1MMWX encryption with wxid) into ~/.cap/pkgvault/unpacked/<safeID>/.
+func (a *App) UnpackWxapkg(pkgIDOrPath string, wxid string) (*pkgvault.WxapkgUnpackResult, error) {
+	filePath, safeID, wxidHint, err := a.resolveWxapkgTarget(pkgIDOrPath)
+	if err != nil {
+		return nil, err
+	}
+	effectiveWxid := strings.TrimSpace(wxid)
+	if effectiveWxid == "" {
+		effectiveWxid = wxidHint
+	}
+	outDir := filepath.Join(a.capBaseDir(), "pkgvault", "unpacked", safeID)
+	return pkgvault.UnpackWxapkg(filePath, outDir, effectiveWxid)
 }

@@ -1,11 +1,13 @@
 package wailsgui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/overkazaf/cap/internal/proxy"
+	"github.com/overkazaf/cap/internal/store"
 	"github.com/overkazaf/cap/internal/types"
 )
 
@@ -45,11 +47,21 @@ func (a *App) StartProxy(addr string) error {
 	a.byteCount = 0
 	a.lastRateTS = time.Now()
 
+	var startID int64
+	if ss, ok := a.store.(store.StreamStore); ok && ss != nil {
+		if maxSeq, seqErr := ss.MaxFlowSeq(context.Background()); seqErr == nil && maxSeq > 0 {
+			startID = maxSeq
+		}
+	}
+
 	p, err := proxy.New(proxy.Options{
 		Addr:                addr,
 		CertDir:             a.certDir,
+		StartID:             startID,
 		RequestInterceptor:  a.rulesEngine.RequestHandler(),
 		ResponseInterceptor: a.rulesEngine.ResponseHandler(),
+		OnStreamEvent:       a.handleProxyStreamEvent,
+		OnTLSError:          a.recordTLSError,
 		OnFlow: func(f *types.Flow) {
 			if !a.shouldCapture(f.Host) {
 				return
@@ -220,6 +232,68 @@ func (a *App) shouldCapture(host string) bool {
 type TLSError struct {
 	Host  string `json:"host"`
 	Count int    `json:"count"`
+}
+
+type TLSErrorEvent struct {
+	Host      string `json:"host"`
+	Error     string `json:"error"`
+	Count     int    `json:"count"`
+	Timestamp string `json:"timestamp"`
+}
+
+func (a *App) handleProxyStreamEvent(ev proxy.StreamEvent) {
+	switch ev.Type {
+	case proxy.StreamEventWebSocketFrame:
+		frame := ev.ToWSFrame()
+		if frame == nil {
+			return
+		}
+		if ss, ok := a.store.(store.StreamStore); ok && ss != nil {
+			_ = ss.SaveWSFrame(context.Background(), frame)
+		}
+		if a.events != nil {
+			a.events.Emit(EventFlowWSFrame, frame)
+		}
+	case proxy.StreamEventSSE:
+		sse := ev.ToSSEEvent()
+		if sse == nil {
+			return
+		}
+		if ss, ok := a.store.(store.StreamStore); ok && ss != nil {
+			_ = ss.SaveSSEEvent(context.Background(), sse)
+		}
+		if a.events != nil {
+			a.events.Emit(EventFlowSSEEvent, sse)
+		}
+	}
+}
+
+func (a *App) recordTLSError(host string, tlsErr error) {
+	cleanHost := strings.TrimSpace(host)
+	if cleanHost == "" {
+		cleanHost = "unknown"
+	}
+	errMsg := ""
+	if tlsErr != nil {
+		errMsg = strings.TrimSpace(tlsErr.Error())
+	}
+
+	a.tlsErrorsMu.Lock()
+	if a.tlsErrors == nil {
+		a.tlsErrors = make(map[string]int)
+	}
+	a.tlsErrors[cleanHost]++
+	count := a.tlsErrors[cleanHost]
+	a.tlsErrorsMu.Unlock()
+
+	if a.events != nil {
+		a.events.Emit(EventTLSError, TLSErrorEvent{
+			Host:      cleanHost,
+			Error:     errMsg,
+			Count:     count,
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
+		})
+	}
 }
 
 func (a *App) GetTLSErrors() []TLSError {

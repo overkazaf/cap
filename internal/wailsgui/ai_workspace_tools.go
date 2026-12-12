@@ -23,6 +23,7 @@ import (
 
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/fsutil"
+	"github.com/overkazaf/cap/internal/httpcodec"
 	"github.com/overkazaf/cap/internal/intel"
 	"github.com/overkazaf/cap/internal/redaction"
 )
@@ -90,24 +91,26 @@ func workspaceToolSpecs() []ai.AgentToolSpec {
 		},
 		{
 			Name:        "http_probe",
-			Description: "Send a controlled HTTP/HTTPS probe request to test reconstructed API signatures or local gateway endpoints, with optional status/substring assertions, bounded 16 KiB response preview, and automatic header/secret redaction.",
-			ArgsHint:    `{"method": "GET|POST|PUT|PATCH|HEAD|OPTIONS", "url": "https://api.example.com/v1/test", "headers": {"X-Sign": "..."}, "body": "optional string <=256 KiB", "timeout_sec": 15, "follow_redirects": false, "insecure_tls": false, "expect_status": 200, "expect_contains": "optional substring"}`,
+			Description: "Send a controlled HTTP/HTTPS probe request to test reconstructed API signatures or local gateway endpoints (with optional proxy_url, automatic gzip/deflate decompression, status/substring assertions, bounded 16 KiB response preview, and automatic header/secret redaction).",
+			ArgsHint:    `{"method": "GET|POST|PUT|PATCH|HEAD|OPTIONS", "url": "https://api.example.com/v1/test", "headers": {"X-Sign": "..."}, "body": "optional string <=256 KiB", "proxy_url": "optional http(s)://host:port", "timeout_sec": 15, "follow_redirects": false, "insecure_tls": false, "expect_status": 200, "expect_contains": "optional substring"}`,
 		},
 	}
 }
 
-// allExpertToolSpecs returns the full 22-tool CAP AI expert registry
-// (19 existing expert tools + 3 workspace & HTTP probe tools).
+// allExpertToolSpecs returns the full 31-tool CAP AI expert registry
+// (19 existing expert tools + 3 workspace & HTTP probe tools + 9 RE domain tools).
 func allExpertToolSpecs() []ai.AgentToolSpec {
 	base := expertToolSpecs()
-	extra := workspaceToolSpecs()
-	out := make([]ai.AgentToolSpec, 0, len(base)+len(extra))
+	ws := workspaceToolSpecs()
+	reExt := reExtExpertToolSpecs()
+	out := make([]ai.AgentToolSpec, 0, len(base)+len(ws)+len(reExt))
 	out = append(out, base...)
-	out = append(out, extra...)
+	out = append(out, ws...)
+	out = append(out, reExt...)
 	return out
 }
 
-// AllExpertToolSpecs returns the full 22-tool CAP AI expert registry for
+// AllExpertToolSpecs returns the full 31-tool CAP AI expert registry for
 // single-agent and multi-agent Swarm orchestrators.
 func AllExpertToolSpecs() []ai.AgentToolSpec {
 	return allExpertToolSpecs()
@@ -124,6 +127,11 @@ var expertRoleToolAllowlistV2 = map[string]map[string]struct{}{
 		"record_finding":     {},
 		"shell_probe":        {},
 		"workspace_file":     {},
+		"pkgvault_inspect":   {},
+		"wxapkg_read":        {},
+		"deep_trace":         {},
+		"tls_scan_apk":       {},
+		"ios_analyze":        {},
 	},
 	"dynamic-debugger": {
 		"device_status":         {},
@@ -131,8 +139,12 @@ var expertRoleToolAllowlistV2 = map[string]map[string]struct{}{
 		"device_install_launch": {},
 		"frida_status":          {},
 		"frida_run_hook":        {},
+		"frida_rpc_call":        {},
 		"flows_inspect":         {},
 		"flow_detail":           {},
+		"flow_streams":          {},
+		"exec_trace_query":      {},
+		"pkgvault_inspect":      {},
 		"record_finding":        {},
 		"shell_probe":           {},
 		"workspace_file":        {},
@@ -143,6 +155,7 @@ var expertRoleToolAllowlistV2 = map[string]map[string]struct{}{
 		"static_analyze_so":  {},
 		"flow_detail":        {},
 		"flows_inspect":      {},
+		"flow_streams":       {},
 		"crypto_analyze":     {},
 		"emulate_run":        {},
 		"verify_parity":      {},
@@ -150,10 +163,18 @@ var expertRoleToolAllowlistV2 = map[string]map[string]struct{}{
 		"workspace_file":     {},
 		"workspace_run":      {},
 		"http_probe":         {},
+		"wxapkg_read":        {},
+		"deep_trace":         {},
+		"exec_trace_query":   {},
+		"ios_analyze":        {},
+		"frida_rpc_call":     {},
+		"unidbg_autostub":    {},
 	},
 	"service-deployer": {
 		"flows_inspect":     {},
 		"flow_detail":       {},
+		"flow_streams":      {},
+		"pkgvault_inspect":  {},
 		"verify_parity":     {},
 		"promote_gateway":   {},
 		"export_deployment": {},
@@ -211,6 +232,9 @@ func (a *App) makeAllExpertToolHandler(toolCtx *agentToolContext) ai.AgentToolHa
 		case "http_probe":
 			return a.toolHTTPProbe(ctx, args)
 		default:
+			if out, handled, err := a.dispatchREExtExpertTool(ctx, toolCtx, toolName, args); handled {
+				return out, err
+			}
 			return base(ctx, call)
 		}
 	}
@@ -828,6 +852,23 @@ func (a *App) toolHTTPProbe(ctx context.Context, args map[string]any) (string, e
 
 	followRedirects := argBool(args, "follow_redirects", false)
 	insecureTLS := argBool(args, "insecure_tls", false)
+	rawProxyURL := strings.TrimSpace(argRawString(args, "proxy_url"))
+	var proxyFunc func(*http.Request) (*url.URL, error)
+	if rawProxyURL != "" {
+		if containsControlChar(rawProxyURL) {
+			return "", errors.New("invalid proxy_url: control characters are not allowed")
+		}
+		parsedProxy, pErr := url.Parse(rawProxyURL)
+		if pErr != nil || parsedProxy == nil || strings.TrimSpace(parsedProxy.Host) == "" {
+			return "", fmt.Errorf("invalid proxy_url %q", redactProbeURLForErr(rawProxyURL))
+		}
+		switch strings.ToLower(strings.TrimSpace(parsedProxy.Scheme)) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return "", fmt.Errorf("unsupported proxy_url scheme %q (expected http, https, socks5, or socks5h)", parsedProxy.Scheme)
+		}
+		proxyFunc = http.ProxyURL(parsedProxy)
+	}
 
 	expectStatus := 0
 	hasExpectStatus := false
@@ -840,6 +881,7 @@ func (a *App) toolHTTPProbe(ctx context.Context, args map[string]any) (string, e
 	expectContains := argRawString(args, "expect_contains")
 
 	transport := &http.Transport{
+		Proxy: proxyFunc,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: insecureTLS, //nolint:gosec // Explicitly requested for local MITM/self-signed staging probes.
 		},
@@ -915,8 +957,9 @@ func (a *App) toolHTTPProbe(ctx context.Context, args map[string]any) (string, e
 	redactedReqHeaders := redactProbeHeaderMap(reqHeaders, activeSecrets, &redactedTotal)
 	redactedRespHeaders := redactHTTPResponseHeaders(resp.Header, activeSecrets, &redactedTotal)
 
+	decodedCaptured, contentEncoding, _ := httpcodec.DecodeBodyFromHTTPHeader(resp.Header, captured)
 	bodyForAssert, bodyPreview, isBinary, bodyTruncated := formatProbeResponseBody(
-		captured, totalBodyBytes, activeSecrets, &redactedTotal,
+		decodedCaptured, totalBodyBytes, activeSecrets, &redactedTotal,
 	)
 
 	assertions := make([]httpProbeAssertion, 0, 2)
@@ -962,6 +1005,7 @@ func (a *App) toolHTTPProbe(ctx context.Context, args map[string]any) (string, e
 		"status_code":      resp.StatusCode,
 		"duration_ms":      durationMs,
 		"content_type":     strings.TrimSpace(resp.Header.Get("Content-Type")),
+		"content_encoding": contentEncoding,
 		"body_bytes":       totalBodyBytes,
 		"body_binary":      isBinary,
 		"body_truncated":   bodyTruncated,

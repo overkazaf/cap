@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/intel"
@@ -74,12 +75,12 @@ func newOfflineTestIntelServers(t *testing.T) (*intel.Client, func()) {
 }
 
 func TestIntelToolInjectionPolicyAndAllExpertToolSpecsPreserved(t *testing.T) {
-	// Core registry MUST stay at exact 22 tools.
-	if got := len(allExpertToolSpecs()); got != 22 {
-		t.Fatalf("allExpertToolSpecs() len = %d, want 22", got)
+	// Core registry stays at exact 31 tools (intel_search/intel_fetch are injected per policy).
+	if got := len(allExpertToolSpecs()); got != 31 {
+		t.Fatalf("allExpertToolSpecs() len = %d, want 31", got)
 	}
-	if got := len(AllExpertToolSpecs()); got != 22 {
-		t.Fatalf("AllExpertToolSpecs() len = %d, want 22", got)
+	if got := len(AllExpertToolSpecs()); got != 31 {
+		t.Fatalf("AllExpertToolSpecs() len = %d, want 31", got)
 	}
 
 	app := newTestAIAgentApp(t)
@@ -355,7 +356,7 @@ func TestOneShotReverseRPCEndToEndAndPreviewStageArtifact(t *testing.T) {
 	}
 
 	// Launch StartOneShotReverse with empty CaseID and pre-selected GitHub lead!
-	sess, err := app.StartOneShotReverse(ai.OneShotReverseRequest{
+	startedSess, err := app.StartOneShotReverse(ai.OneShotReverseRequest{
 		Goal:        "Recover and verify X-Sign HMAC-SHA256 algorithm purely statically",
 		PackageName: "com.demo.oneshot",
 		TargetSO:    "libsign.so",
@@ -373,6 +374,16 @@ func TestOneShotReverseRPCEndToEndAndPreviewStageArtifact(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("StartOneShotReverse failed: %v", err)
+	}
+	if startedSess == nil || startedSess.CaseID == "" {
+		t.Fatalf("expected initial running session with CaseID, got %+v", startedSess)
+	}
+	if !app.waitAISwarm(startedSess.CaseID, 15*time.Second) {
+		t.Fatalf("timed out waiting for async StartOneShotReverse(%q)", startedSess.CaseID)
+	}
+	sess, err := app.GetAISwarmSession(startedSess.CaseID)
+	if err != nil {
+		t.Fatalf("GetAISwarmSession after StartOneShotReverse: %v", err)
 	}
 
 	if sess.ExecutionMode != ai.SwarmExecOneShot {

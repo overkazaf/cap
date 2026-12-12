@@ -86,6 +86,32 @@ type FridaScriptAssistResult struct {
 	LatencyMs     int64    `json:"latency_ms"`
 }
 
+func normalizeFridaEvidenceBlackboardKind(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "hook_finding":
+		return "hook_finding"
+	case "crypto_key":
+		return "crypto_key"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+func notesArtifactKindForBlackboardKind(bbKind string) string {
+	switch strings.ToLower(strings.TrimSpace(bbKind)) {
+	case "crypto_key", "crypto", "signature_algo":
+		return notes.ArtifactKindKey
+	case "endpoint", "api":
+		return notes.ArtifactKindAPI
+	case "symbol", "jni":
+		return notes.ArtifactKindSymbol
+	case "hook_finding", "hook", "":
+		return notes.ArtifactKindHook
+	default:
+		return notes.ArtifactKindHook
+	}
+}
+
 // AddAISwarmBlackboardEntry pins a new human-verified evidence card directly onto
 // a Case's Swarm Evidence Blackboard (even before an AI Swarm has run yet).
 func (a *App) AddAISwarmBlackboardEntry(req ai.BlackboardAddRequest) (*ai.BlackboardAddResult, error) {
@@ -99,6 +125,7 @@ func (a *App) AddAISwarmBlackboardEntry(req ai.BlackboardAddRequest) (*ai.Blackb
 		}
 	}
 	req.CaseID = a.resolveAgentCaseID(req.CaseID)
+	req.Kind = strings.TrimSpace(req.Kind)
 	return mgr.AddSwarmBlackboardEntry(a.appBaseContext(), req, a.emitSwarmEvent)
 }
 
@@ -256,8 +283,9 @@ func (a *App) SaveFridaDynamicEvidence(req FridaDynamicEvidenceRequest) (*FridaD
 		artifactNoteParts = append(artifactNoteParts, "NoteID: "+savedNote.ID)
 	}
 
+	bbKind := normalizeFridaEvidenceBlackboardKind(req.BlackboardKind)
 	savedArtifact, err := notesMgr.UpsertArtifact(caseID, notes.UpsertArtifactRequest{
-		Kind:   notes.ArtifactKindHook,
+		Kind:   notesArtifactKindForBlackboardKind(bbKind),
 		Label:  title,
 		Value:  artifactValue,
 		Module: "frida",
@@ -282,10 +310,6 @@ func (a *App) SaveFridaDynamicEvidence(req FridaDynamicEvidenceRequest) (*FridaD
 		aiMgr, aiErr := a.ensureAIManager()
 		if aiErr != nil {
 			return nil, fmt.Errorf("ensure AI manager for blackboard: %w", aiErr)
-		}
-		bbKind := strings.TrimSpace(req.BlackboardKind)
-		if bbKind == "" {
-			bbKind = "hook_finding"
 		}
 		bbValue := buildFridaBlackboardValue(summary, boundedLogs, scriptRelPath, logRelPath)
 		var bbDetailParts []string

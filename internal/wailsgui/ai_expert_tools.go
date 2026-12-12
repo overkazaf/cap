@@ -26,6 +26,7 @@ import (
 	"github.com/overkazaf/cap/internal/export/agent"
 	"github.com/overkazaf/cap/internal/fsutil"
 	"github.com/overkazaf/cap/internal/gateway"
+	"github.com/overkazaf/cap/internal/httpcodec"
 	"github.com/overkazaf/cap/internal/pipeline"
 	"github.com/overkazaf/cap/internal/redaction"
 	"github.com/overkazaf/cap/internal/repro"
@@ -91,7 +92,7 @@ func withDeviceLock(ctx context.Context, fn func() (string, error)) (string, err
 
 func isDeviceLockedTool(toolName string) bool {
 	switch toolName {
-	case "device_connect", "device_install_launch", "frida_run_hook", "frida_status":
+	case "device_connect", "device_install_launch", "frida_run_hook", "frida_status", "frida_rpc_call":
 		return true
 	default:
 		return false
@@ -498,20 +499,20 @@ func (a *App) toolDisasmFunction(ctx context.Context, toolCtx *agentToolContext,
 	}
 
 	out := map[string]any{
-		"binary_path":       resolvedPath,
-		"name":              detail.Name,
-		"addr":              detail.Addr,
-		"size":              detail.Size,
-		"engine":            detail.Engine,
-		"pseudo_c_engine":   detail.PseudoCEngine,
-		"disasm_line_count": totalDisasmLines,
-		"disasm_truncated":  disasmTruncated,
-		"disasm":            disasmText,
-		"pseudo_c":          pseudoC,
+		"binary_path":        resolvedPath,
+		"name":               detail.Name,
+		"addr":               detail.Addr,
+		"size":               detail.Size,
+		"engine":             detail.Engine,
+		"pseudo_c_engine":    detail.PseudoCEngine,
+		"disasm_line_count":  totalDisasmLines,
+		"disasm_truncated":   disasmTruncated,
+		"disasm":             disasmText,
+		"pseudo_c":           pseudoC,
 		"pseudo_c_truncated": pseudoTruncated,
-		"xrefs_to":          xrefsTo,
-		"xrefs_from":        xrefsFrom,
-		"warnings":          capStrings(detail.Warnings, 8),
+		"xrefs_to":           xrefsTo,
+		"xrefs_from":         xrefsFrom,
+		"warnings":           capStrings(detail.Warnings, 8),
 	}
 	return boundJSONMap(out, maxExpertDisasmOutputBytes), nil
 }
@@ -561,8 +562,10 @@ func (a *App) toolFlowDetail(_ context.Context, args map[string]any) (string, er
 		}
 	}
 
-	reqBodyExcerpt, reqBodyBinary, reqBodyTruncated := formatRedactedBodyExcerpt(f.ReqBody, maxExpertFlowBodyBytes, &redactedTotal)
-	respBodyExcerpt, respBodyBinary, respBodyTruncated := formatRedactedBodyExcerpt(f.RespBody, maxExpertFlowBodyBytes, &redactedTotal)
+	reqDecoded, _, _ := httpcodec.DecodeBody(f.ReqHeaders, f.ReqBody)
+	respDecoded, _, _ := httpcodec.DecodeBody(f.RespHeaders, f.RespBody)
+	reqBodyExcerpt, reqBodyBinary, reqBodyTruncated := formatRedactedBodyExcerpt(reqDecoded, maxExpertFlowBodyBytes, &redactedTotal)
+	respBodyExcerpt, respBodyBinary, respBodyTruncated := formatRedactedBodyExcerpt(respDecoded, maxExpertFlowBodyBytes, &redactedTotal)
 
 	signParams := f.SignParams
 	if len(signParams) == 0 {

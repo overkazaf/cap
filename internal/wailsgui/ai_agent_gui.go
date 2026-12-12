@@ -344,8 +344,8 @@ func agentToolSpecs() []ai.AgentToolSpec {
 		},
 		{
 			Name:        "frida_run_hook",
-			Description: "Run a built-in or inline Frida JavaScript hook against a target package for a bounded capture window (default 8s, max 20s) and return captured hook events and logs. Automatically defaults to spawn mode if the target process is not running.",
-			ArgsHint:    `{"serial": "optional", "target": "com.example.app", "mode": "spawn|attach", "script_id": "optional-builtin-id", "script_code": "optional-inline-js", "timeout_sec": 8}`,
+			Description: "Run a built-in or inline Frida JavaScript hook against a target package for a bounded capture window (default 8s, max 20s) and return captured hook events and logs. Supports spawn, attach, and launch_attach modes.",
+			ArgsHint:    `{"serial": "optional", "target": "com.example.app", "mode": "spawn|attach|launch_attach", "script_id": "optional-builtin-id", "script_code": "optional-inline-js", "timeout_sec": 8}`,
 		},
 		{
 			Name:        "flows_inspect",
@@ -758,7 +758,7 @@ Java.perform(function () {
 	remoteHost := argString(args, "remote_host")
 
 	mode := strings.ToLower(strings.TrimSpace(argString(args, "mode")))
-	if mode != frida.ModeSpawn && mode != frida.ModeAttach {
+	if mode != frida.ModeSpawn && mode != frida.ModeAttach && mode != frida.ModeLaunchAttach {
 		// Default to "spawn" when the target process is not running, otherwise "attach".
 		mode = frida.ModeSpawn
 		if procs, listErr := a.ListFridaProcesses(serial, remoteHost); listErr == nil {

@@ -16,6 +16,7 @@ import (
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/export/agent"
 	"github.com/overkazaf/cap/internal/frida"
+	"github.com/overkazaf/cap/internal/httpcodec"
 	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/notify"
 	"github.com/overkazaf/cap/internal/types"
@@ -501,6 +502,46 @@ func copilotToolSpecs() []ai.AgentToolSpec {
 			Description: "Inspect CAP Open API Gateway running state, configured service routes, proxy pool health, device profiles, and signer backends.",
 			ArgsHint:    `{"include_routes": true}`,
 		},
+		{
+			Name:        "pkgvault_inspect",
+			Description: "List or inspect target packages (APK, IPA, wxapkg, HAR, native binaries) indexed in CAP's Package Vault.",
+			ArgsHint:    `{"action": "list|get", "id": "optional", "platform": "optional", "search": "optional", "limit": 20}`,
+		},
+		{
+			Name:        "wxapkg_read",
+			Description: "List or read WeChat MiniApp .wxapkg archive entries (bounded preview).",
+			ArgsHint:    `{"action": "list|read", "target": "pkg ID or path", "entry_path": "optional", "wxid": "optional"}`,
+		},
+		{
+			Name:        "deep_trace",
+			Description: "Query pure-Go DEX bytecode call graph, native declarations, and string XRefs for an APK or cached trace.",
+			ArgsHint:    `{"apk_path": "optional", "flow_id": "optional", "query": "optional keywords"}`,
+		},
+		{
+			Name:        "exec_trace_query",
+			Description: "List or query imported dynamic execution trace sessions, hot functions, crypto hits, and instruction events.",
+			ArgsHint:    `{"action": "list|summary|events", "session_id": "optional", "limit": 40}`,
+		},
+		{
+			Name:        "tls_scan_apk",
+			Description: "Scan an APK archive for embedded certificates, keystores, network_security_config pins, and mTLS indicators.",
+			ArgsHint:    `{"apk_path": "optional"}`,
+		},
+		{
+			Name:        "ios_analyze",
+			Description: "Statically inspect an iOS .ipa or Mach-O binary (Info.plist, entitlements, URL schemes, ATS, ObjC).",
+			ArgsHint:    `{"file_path": "path to .ipa or Mach-O"}`,
+		},
+		{
+			Name:        "unidbg_autostub",
+			Description: "Diagnose Unidbg JNI/file/sysprop/library error logs and generate Java stub snippets.",
+			ArgsHint:    `{"raw_log": "optional log text", "from_last_job": true}`,
+		},
+		{
+			Name:        "flow_streams",
+			Description: "Query captured WebSocket frames and Server-Sent Events (SSE) for a captured flow_id.",
+			ArgsHint:    `{"flow_id": "flow ID", "kind": "all|ws|sse", "limit": 50}`,
+		},
 	}
 }
 
@@ -533,6 +574,26 @@ func (a *App) makeCopilotToolHandler(toolCtx *agentToolContext, req ai.CopilotCh
 			out, err = a.copilotToolReadCaseNotes(ctx, req.CaseID, args)
 		case "gateway_status":
 			out, err = a.copilotToolGatewayStatus(ctx, args)
+		case "pkgvault_inspect":
+			out, err = a.toolPkgVaultInspect(ctx, args)
+		case "wxapkg_read":
+			// Restrict Copilot to read-only list/read on wxapkg archives.
+			if strings.EqualFold(strings.TrimSpace(argString(args, "action")), "unpack") {
+				return "", errors.New("wxapkg_read action=unpack is not allowed in read-only Copilot mode (use list or read)")
+			}
+			out, err = a.toolWxapkgRead(ctx, args)
+		case "deep_trace":
+			out, err = a.toolDeepTrace(ctx, toolCtx, args)
+		case "exec_trace_query":
+			out, err = a.toolExecTraceQuery(ctx, args)
+		case "tls_scan_apk":
+			out, err = a.toolTLSScanAPK(ctx, toolCtx, args)
+		case "ios_analyze":
+			out, err = a.toolIOSAnalyze(ctx, toolCtx, args)
+		case "unidbg_autostub":
+			out, err = a.toolUnidbgAutoStub(ctx, args)
+		case "flow_streams":
+			out, err = a.toolFlowStreams(ctx, args)
 		default:
 			return "", fmt.Errorf("unknown copilot tool %q", call.Tool)
 		}
@@ -649,13 +710,19 @@ func (a *App) copilotToolFlowsSearch(_ context.Context, args map[string]any) (st
 		hay.WriteString(strings.Join(f.Tags, " "))
 		hay.WriteByte(' ')
 		hay.WriteString(strings.Join(signParams, " "))
-		if len(f.ReqBody) > 0 && utf8.Valid(f.ReqBody) {
-			hay.WriteByte(' ')
-			hay.WriteString(truncateCopilotUTF8(string(f.ReqBody), 1024))
+		if len(f.ReqBody) > 0 {
+			reqDec, _, _ := httpcodec.DecodeBody(f.ReqHeaders, f.ReqBody)
+			if len(reqDec) > 0 && utf8.Valid(reqDec) {
+				hay.WriteByte(' ')
+				hay.WriteString(truncateCopilotUTF8(string(reqDec), 1024))
+			}
 		}
-		if len(f.RespBody) > 0 && utf8.Valid(f.RespBody) {
-			hay.WriteByte(' ')
-			hay.WriteString(truncateCopilotUTF8(string(f.RespBody), 1024))
+		if len(f.RespBody) > 0 {
+			respDec, _, _ := httpcodec.DecodeBody(f.RespHeaders, f.RespBody)
+			if len(respDec) > 0 && utf8.Valid(respDec) {
+				hay.WriteByte(' ')
+				hay.WriteString(truncateCopilotUTF8(string(respDec), 1024))
+			}
 		}
 		hayStr := hay.String()
 		hayLower := strings.ToLower(hayStr)
@@ -1015,7 +1082,7 @@ func (a *App) copilotToolFridaEnvCheck(ctx context.Context, toolCtx *agentToolCo
 		} else if fridaProcs == "" {
 			msg := fmt.Sprintf("No running frida-server process detected on device %s", serial)
 			issues = append(issues, msg)
-			fixes = append(fixes, "Deploy and start frida-server matching device ABI (" + firstNonEmpty(deviceABI, "arm64-v8a") + ").")
+			fixes = append(fixes, "Deploy and start frida-server matching device ABI ("+firstNonEmpty(deviceABI, "arm64-v8a")+").")
 			if likelyStuck == "" {
 				likelyStuck = msg
 			}

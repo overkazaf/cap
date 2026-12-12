@@ -6,6 +6,9 @@ import (
 	"fmt"
 	goruntime "runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/notify"
@@ -266,8 +269,11 @@ func (a *App) PreviewStageArtifact(caseID, artifactPath string) (*ai.SwarmArtifa
 	return ai.PreviewSwarmStageArtifact(sess, caseObj, wsDir, artifactPath), nil
 }
 
-// StartAISwarm hydrates case context and launches, resumes, or continues a 4-phase
-// concurrent multi-agent RE swarm campaign, streaming live EventAISwarm ("ai:agent-swarm") updates.
+// StartAISwarm validates request/provider/workspace synchronously, guards
+// duplicate concurrent runs for the same case, launches RunSwarm in a managed
+// goroutine streaming live EventAISwarm ("ai:agent-swarm") updates, and
+// returns immediately with the initialized running SwarmSession snapshot so
+// frontend UI controls never block.
 func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
 	mgr, err := a.ensureAIManager()
 	if err != nil {
@@ -283,6 +289,21 @@ func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
 		}
 	}
 	req = a.hydrateSwarmRequest(req, existing)
+	caseID := strings.TrimSpace(req.CaseID)
+
+	// Guard duplicate concurrent launches for the same case before spawning.
+	done := make(chan struct{})
+	a.swarmRunMu.Lock()
+	if a.swarmRuns == nil {
+		a.swarmRuns = make(map[string]chan struct{})
+	}
+	if _, alreadyRunning := a.swarmRuns[caseID]; alreadyRunning {
+		a.swarmRunMu.Unlock()
+		return nil, fmt.Errorf("swarm is already running for case %q", caseID)
+	}
+	a.swarmRuns[caseID] = done
+	a.swarmRunMu.Unlock()
+
 	toolCtx := newAgentToolContext(ai.AgentRunRequest{
 		CaseID:       req.CaseID,
 		CaseName:     req.CaseName,
@@ -293,7 +314,115 @@ func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
 	})
 	effectivePolicy := ai.ResolveEffectiveSwarmIntelPolicy(req, existing)
 	provider := a.makeSwarmToolProviderWithPolicy(toolCtx, effectivePolicy)
-	return mgr.RunSwarm(a.appBaseContext(), req, provider, a.emitSwarmEvent)
+
+	startedCh := make(chan *ai.SwarmSession, 1)
+	earlyErrCh := make(chan error, 1)
+	var startOnce sync.Once
+	var sawTerminal atomic.Bool
+
+	wrappedEmit := func(ev ai.SwarmEvent) {
+		switch ev.Phase {
+		case ai.SwarmEventStarted:
+			startOnce.Do(func() {
+				var snap *ai.SwarmSession
+				if ev.Session != nil {
+					snap = ev.Session.Clone()
+				}
+				startedCh <- snap
+			})
+		case ai.SwarmEventCompleted, ai.SwarmEventError, ai.SwarmEventCancelled:
+			sawTerminal.Store(true)
+		}
+		a.emitSwarmEvent(ev)
+	}
+
+	baseCtx := a.appBaseContext()
+	go func() {
+		defer func() {
+			a.swarmRunMu.Lock()
+			if a.swarmRuns[caseID] == done {
+				delete(a.swarmRuns, caseID)
+			}
+			a.swarmRunMu.Unlock()
+			close(done)
+		}()
+
+		sess, runErr := mgr.RunSwarm(baseCtx, req, provider, wrappedEmit)
+		if runErr != nil {
+			sentEarly := false
+			startOnce.Do(func() {
+				earlyErrCh <- runErr
+				sentEarly = true
+			})
+			if !sentEarly && !sawTerminal.Load() {
+				a.emitSwarmEvent(ai.SwarmEvent{
+					CaseID:    caseID,
+					Phase:     ai.SwarmEventError,
+					Message:   runErr.Error(),
+					Session:   sess,
+					Timestamp: time.Now().UTC().Format(time.RFC3339),
+				})
+			}
+			return
+		}
+		startOnce.Do(func() {
+			var snap *ai.SwarmSession
+			if sess != nil {
+				snap = sess.Clone()
+			}
+			startedCh <- snap
+		})
+	}()
+
+	select {
+	case snap := <-startedCh:
+		return snap, nil
+	case earlyErr := <-earlyErrCh:
+		return nil, earlyErr
+	case <-baseCtx.Done():
+		return nil, baseCtx.Err()
+	}
+}
+
+func (a *App) waitAISwarm(caseID string, timeout time.Duration) bool {
+	resolved := a.resolveAgentCaseID(caseID)
+	a.swarmRunMu.Lock()
+	done := a.swarmRuns[resolved]
+	a.swarmRunMu.Unlock()
+	if done == nil {
+		return true
+	}
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
+}
+
+func (a *App) waitAllAISwarms(timeout time.Duration) {
+	a.swarmRunMu.Lock()
+	chans := make([]chan struct{}, 0, len(a.swarmRuns))
+	for _, ch := range a.swarmRuns {
+		chans = append(chans, ch)
+	}
+	a.swarmRunMu.Unlock()
+	if len(chans) == 0 {
+		return
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for _, ch := range chans {
+		select {
+		case <-ch:
+		case <-deadline.C:
+			return
+		}
+	}
 }
 
 // apkFileDialogFilters builds native OpenFileDialog filters for Android APK

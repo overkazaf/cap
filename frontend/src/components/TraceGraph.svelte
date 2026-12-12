@@ -3,9 +3,11 @@
   import '../lib/locales/traceGraph.js'
   import { t, translate } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
+  import { saveTextArtifact } from '../lib/exportUtils.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
   import EmptyState from './EmptyState.svelte'
+  import SegmentedTabs from './ui/SegmentedTabs.svelte'
 
   /** @type {{ nodes?: any[], edges?: any[], sequence?: any[] } | null} */
   export let graph = null
@@ -207,8 +209,39 @@
 
   $: norm = normalizeGraphData(graph, callGraph)
 
+  function routeBezierEdge(src, dst, { minDx = 40, factor = 0.5, backOffsetY = 12, fixedArc = 0, arcLabelRatio = 0.78 } = {}) {
+    if (src.colIdx < dst.colIdx) {
+      const x1 = src.x + src.w
+      const x2 = dst.x
+      const dx = Math.max(minDx, (x2 - x1) * factor)
+      return {
+        d: `M ${x1} ${src.cy} C ${x1 + dx} ${src.cy}, ${x2 - dx} ${dst.cy}, ${x2} ${dst.cy}`,
+        lx: (x1 + x2) / 2,
+        ly: (src.cy + dst.cy) / 2,
+      }
+    }
+    if (src.colIdx > dst.colIdx) {
+      const x1 = src.x
+      const x2 = dst.x + dst.w
+      const dx = Math.max(minDx, (x1 - x2) * factor)
+      return {
+        d: `M ${x1} ${src.cy} C ${x1 - dx} ${src.cy}, ${x2 + dx} ${dst.cy}, ${x2} ${dst.cy}`,
+        lx: (x1 + x2) / 2,
+        ly: (src.cy + dst.cy) / 2 - backOffsetY,
+      }
+    }
+    const x1 = src.x + src.w
+    const x2 = dst.x + dst.w
+    const arc = fixedArc || 34 + Math.min(28, Math.abs(dst.rowIdx - src.rowIdx) * 10)
+    return {
+      d: `M ${x1} ${src.cy} C ${x1 + arc} ${src.cy}, ${x2 + arc} ${dst.cy}, ${x2} ${dst.cy}`,
+      lx: x1 + arc * arcLabelRatio,
+      ly: (src.cy + dst.cy) / 2,
+    }
+  }
+
   // ==================== Perspective 1: Execution Flow Swimlane DAG ====================
-  function computeFlowLayout(nodes, edges) {
+  function computeFlowLayout(nodes, edges, tr = translate) {
     if (!nodes.length) {
       return { width: 800, height: 420, lanes: [], placed: [], edges: [], nodeById: new Map() }
     }
@@ -307,47 +340,10 @@
       const src = nodeById.get(e.from)
       const dst = nodeById.get(e.to)
       if (!src || !dst) return null
-
-      let d = ''
-      let lx = 0
-      let ly = 0
-
-      if (src.colIdx < dst.colIdx) {
-        const x1 = src.x + src.w
-        const y1 = src.cy
-        const x2 = dst.x
-        const y2 = dst.cy
-        const dx = Math.max(40, (x2 - x1) * 0.5)
-        d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
-        lx = (x1 + x2) / 2
-        ly = (y1 + y2) / 2
-      } else if (src.colIdx > dst.colIdx) {
-        const x1 = src.x
-        const y1 = src.cy
-        const x2 = dst.x + dst.w
-        const y2 = dst.cy
-        const dx = Math.max(40, (x1 - x2) * 0.5)
-        d = `M ${x1} ${y1} C ${x1 - dx} ${y1}, ${x2 + dx} ${y2}, ${x2} ${y2}`
-        lx = (x1 + x2) / 2
-        ly = (y1 + y2) / 2 - 12
-      } else {
-        // Same swimlane: clean right-side arc
-        const x1 = src.x + src.w
-        const y1 = src.cy
-        const x2 = dst.x + dst.w
-        const y2 = dst.cy
-        const arc = 34 + Math.min(28, Math.abs(dst.rowIdx - src.rowIdx) * 10)
-        d = `M ${x1} ${y1} C ${x1 + arc} ${y1}, ${x2 + arc} ${y2}, ${x2} ${y2}`
-        lx = x1 + arc * 0.78
-        ly = (y1 + y2) / 2
-      }
-
       return {
         ...e,
-        d,
-        lx,
-        ly,
-        displayLabel: trunc(e.label || translate(`traceGraph.edgeTypes.${e.type}`), 20),
+        ...routeBezierEdge(src, dst),
+        displayLabel: trunc(e.label || tr(`traceGraph.edgeTypes.${e.type}`), 20),
       }
     }).filter(Boolean)
 
@@ -355,7 +351,7 @@
   }
 
   // ==================== Perspective 2: Module Architecture Map ====================
-  function computeModuleLayout(rawModules, nodes, edges) {
+  function computeModuleLayout(rawModules, nodes, edges, tr = translate) {
     const modList = []
     const modMap = new Map()
 
@@ -390,7 +386,7 @@
       if (!modMap.has(mid)) {
         const syn = {
           id: mid,
-          name: n.layer === 'http' ? (n.label || 'HTTP Wire') : translate(`traceGraph.layers.${n.layer}`),
+          name: n.layer === 'http' ? (n.label || 'HTTP Wire') : tr(`traceGraph.layers.${n.layer}`),
           layer: n.layer,
           package_prefix: n.sublabel || '',
           role: n.layer === 'http' ? (n.sublabel || 'Target Endpoint') : '',
@@ -487,49 +483,12 @@
       const src = modById.get(e.from)
       const dst = modById.get(e.to)
       if (!src || !dst) return null
-
-      let d = ''
-      let lx = 0
-      let ly = 0
-
-      if (src.colIdx < dst.colIdx) {
-        const x1 = src.x + src.w
-        const y1 = src.cy
-        const x2 = dst.x
-        const y2 = dst.cy
-        const dx = Math.max(44, (x2 - x1) * 0.48)
-        d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
-        lx = (x1 + x2) / 2
-        ly = (y1 + y2) / 2
-      } else if (src.colIdx > dst.colIdx) {
-        const x1 = src.x
-        const y1 = src.cy
-        const x2 = dst.x + dst.w
-        const y2 = dst.cy
-        const dx = Math.max(44, (x1 - x2) * 0.48)
-        d = `M ${x1} ${y1} C ${x1 - dx} ${y1}, ${x2 + dx} ${y2}, ${x2} ${y2}`
-        lx = (x1 + x2) / 2
-        ly = (y1 + y2) / 2 - 14
-      } else {
-        const x1 = src.x + src.w
-        const y1 = src.cy
-        const x2 = dst.x + dst.w
-        const y2 = dst.cy
-        const arc = 40
-        d = `M ${x1} ${y1} C ${x1 + arc} ${y1}, ${x2 + arc} ${y2}, ${x2} ${y2}`
-        lx = x1 + arc * 0.8
-        ly = (y1 + y2) / 2
-      }
-
-      const typeLabel = translate(`traceGraph.edgeTypes.${e.type}`)
-      const displayLabel = e.weight > 1 ? `${typeLabel} ×${e.weight}` : typeLabel
+      const typeLabel = tr(`traceGraph.edgeTypes.${e.type}`)
       return {
         ...e,
-        d,
-        lx,
-        ly,
+        ...routeBezierEdge(src, dst, { minDx: 44, factor: 0.48, backOffsetY: 14, fixedArc: 40, arcLabelRatio: 0.8 }),
         strokeWidth: Math.min(3.2, 1.5 + Math.log2(e.weight + 1) * 0.65),
-        displayLabel,
+        displayLabel: e.weight > 1 ? `${typeLabel} ×${e.weight}` : typeLabel,
       }
     }).filter(Boolean)
 
@@ -537,7 +496,7 @@
   }
 
   // ==================== Perspective 3: Call Sequence UML Diagram ====================
-  function computeSequenceLayout(sequence, nodes, edges) {
+  function computeSequenceLayout(sequence, nodes, edges, tr = translate) {
     let steps = Array.isArray(sequence) ? [...sequence] : []
 
     // Fallback synthesis if backend didn't emit explicit sequence
@@ -552,7 +511,7 @@
           from_layer: sn?.layer || 'business',
           to: dn?.label || e.to,
           to_layer: dn?.layer || 'http',
-          action: e.label || translate(`traceGraph.edgeTypes.${e.type}`),
+          action: e.label || tr(`traceGraph.edgeTypes.${e.type}`),
           detail: dn?.sublabel || '',
           evidence: '',
         }
@@ -646,9 +605,15 @@
     return { width: Math.max(680, totalW), height: Math.max(360, totalH), actors, steps: laidSteps, topY: TOP_Y, bottomY }
   }
 
-  $: flowLayout = computeFlowLayout(norm.nodes, norm.edges)
-  $: moduleLayout = computeModuleLayout(modules, norm.nodes, norm.edges)
-  $: seqLayout = computeSequenceLayout(norm.sequence, norm.nodes, norm.edges)
+  $: perspectiveTabs = [
+    { id: 'flow', label: $t('traceGraph.perspectives.flow'), icon: 'git-branch' },
+    { id: 'modules', label: $t('traceGraph.perspectives.modules'), icon: 'layers' },
+    { id: 'sequence', label: $t('traceGraph.perspectives.sequence'), icon: 'activity' },
+  ]
+
+  $: flowLayout = computeFlowLayout(norm.nodes, norm.edges, $t)
+  $: moduleLayout = computeModuleLayout(modules, norm.nodes, norm.edges, $t)
+  $: seqLayout = computeSequenceLayout(norm.sequence, norm.nodes, norm.edges, $t)
 
   $: activeCanvas =
     perspective === 'flow'
@@ -855,7 +820,7 @@
   }
 
   // ==================== Standalone SVG Export ====================
-  function exportStandaloneSvg() {
+  async function exportStandaloneSvg() {
     if (!svgEl) return
     try {
       const clone = svgEl.cloneNode(true)
@@ -887,16 +852,12 @@
         return val || '#888888'
       })
 
-      const blob = new Blob([serialized], { type: 'image/svg+xml;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `cap-deeptrace-${perspective}.svg`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
-      toast.success(translate('traceGraph.toast.svgExported'))
+      await saveTextArtifact({
+        filename: `cap-deeptrace-${perspective}.svg`,
+        content: serialized,
+        mime: 'image/svg+xml;charset=utf-8',
+        toastLabel: translate('traceGraph.toast.svgExported'),
+      })
     } catch (_) {
       toast.error(translate('traceGraph.toast.svgExportFailed'))
     }
@@ -917,41 +878,12 @@
 <div class="trace-graph">
   <!-- Top Commercial Graph Toolbar -->
   <div class="tg-toolbar">
-    <div class="tg-perspectives" role="tablist">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={perspective === 'flow'}
-        class="persp-btn"
-        class:active={perspective === 'flow'}
-        on:click={() => (perspective = 'flow')}
-      >
-        <Icon name="git-branch" size={13} />
-        <span>{$t('traceGraph.perspectives.flow')}</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={perspective === 'modules'}
-        class="persp-btn"
-        class:active={perspective === 'modules'}
-        on:click={() => (perspective = 'modules')}
-      >
-        <Icon name="layers" size={13} />
-        <span>{$t('traceGraph.perspectives.modules')}</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={perspective === 'sequence'}
-        class="persp-btn"
-        class:active={perspective === 'sequence'}
-        on:click={() => (perspective = 'sequence')}
-      >
-        <Icon name="activity" size={13} />
-        <span>{$t('traceGraph.perspectives.sequence')}</span>
-      </button>
-    </div>
+    <SegmentedTabs
+      items={perspectiveTabs}
+      bind:active={perspective}
+      variant="segmented"
+      size="xs"
+    />
 
     <div class="tg-stats mono tabular-nums">
       {#if perspective === 'flow'}
@@ -1460,49 +1392,11 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 7px 10px;
+    padding: 5px 10px;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-default);
     flex-wrap: wrap;
     flex-shrink: 0;
-  }
-
-  .tg-perspectives {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 2px;
-    background: var(--bg-app);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-  }
-
-  .persp-btn {
-    height: 24px;
-    padding: 0 9px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11.5px;
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .persp-btn:hover {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-  }
-
-  .persp-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    font-weight: 600;
   }
 
   .tg-stats {
@@ -1619,8 +1513,8 @@
     gap: 10px;
     padding: 4px 10px;
     border-radius: var(--radius-full);
-    background: color-mix(in srgb, var(--bg-elevated) 88%, transparent);
-    backdrop-filter: blur(6px);
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-sm);
     border: 1px solid var(--border-default);
     font-size: 10.5px;
     color: var(--text-secondary);

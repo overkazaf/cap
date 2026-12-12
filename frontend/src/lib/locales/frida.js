@@ -25,9 +25,15 @@ registerMessages('frida', {
       compatCaution: 'Caution ({count})',
       compatSafe: 'Compatible',
       compatTitle: 'Toggle Device Compatibility & Anti-Reboot Advisor',
+      serverEnvTitle: 'Toggle Server, Compatibility & Runtime drawer',
       fullscreen: 'Fullscreen',
       exitFullscreen: 'Exit Fullscreen',
       fullscreenTitle: 'Toggle Frida Studio fullscreen mode (Esc to exit)',
+    },
+    drawerTabs: {
+      compat: 'Compat',
+      deploy: 'Deploy',
+      runtime: 'Runtime',
     },
     compat: {
       title: 'Frida Stability & Compatibility Advisor',
@@ -63,6 +69,7 @@ registerMessages('frida', {
       startupLogTitle: 'Server Startup / Crash Diagnostics',
       noIssuesSummary: 'No known reboot or version conflicts detected for {device}.',
       issueCountSummary: '{count} stability issue(s) detected on {device}.',
+      noReport: 'Select an ADB device and click Re-check to diagnose frida-server stability & compatibility.',
     },
     deploy: {
       title: 'Deploy frida-server to Device',
@@ -226,6 +233,7 @@ registerMessages('frida', {
       emptyDesc: 'Start frida-server on your device, pick a target app, and press Run Hook to stream live structured send() payloads and console logs.',
       binaryData: 'Binary Data (hex)',
       stackTrace: 'Stack Trace',
+      payloadTitle: 'Payload',
     },
     rpc: {
       title: 'Interactive RPC & Live JS Eval',
@@ -414,9 +422,15 @@ registerMessages('frida', {
       compatCaution: '稳定性提示 ({count})',
       compatSafe: '环境兼容',
       compatTitle: '展开/收起设备兼容性与防重启诊断卡片',
+      serverEnvTitle: '展开/收起服务部署、兼容性与运行环境抽屉',
       fullscreen: '全屏',
       exitFullscreen: '退出全屏',
       fullscreenTitle: '切换 Frida Studio 全屏模式（按 Esc 退出）',
+    },
+    drawerTabs: {
+      compat: '兼容性',
+      deploy: '部署',
+      runtime: '运行环境',
     },
     compat: {
       title: '设备兼容性与防重启诊断',
@@ -452,6 +466,7 @@ registerMessages('frida', {
       startupLogTitle: '服务端启动 / 崩溃诊断日志',
       noIssuesSummary: '当前设备（{device}）未检测到已知重启或版本冲突风险。',
       issueCountSummary: '在 {device} 上检测到 {count} 项稳定性风险。',
+      noReport: '请选择 ADB 设备并点击「重新检测」以诊断 frida-server 稳定性与兼容性。',
     },
     deploy: {
       title: '部署 frida-server 到设备',
@@ -615,6 +630,7 @@ registerMessages('frida', {
       emptyDesc: '在设备上启动 frida-server、选择目标应用并点击「运行 Hook」，即可实时查看结构化 send() 事件与控制台日志。',
       binaryData: '二进制数据 (Hex)',
       stackTrace: '调用堆栈',
+      payloadTitle: '载荷数据',
     },
     rpc: {
       title: '交互式 RPC 与实时 JS 求值',

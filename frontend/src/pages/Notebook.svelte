@@ -29,7 +29,8 @@
   import { openAICopilot, openAISwarmDrawer } from '../lib/aiAgentState.js'
   import { pendingPlatformCopilotPrompt } from '../lib/platformWorkflow.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard, formatBytes, formatTime } from '../lib/format.js'
+  import { formatBytes, formatTime } from '../lib/format.js'
+  import { copyTextWithFeedback, revealPathInSystem } from '../lib/exportUtils.js'
   import { hasPrimaryMod } from '../lib/shortcuts.js'
   import { registerCommands } from '../lib/commandPalette.js'
 
@@ -39,6 +40,12 @@
   import EmptyState from '../components/EmptyState.svelte'
   import Kbd from '../components/Kbd.svelte'
   import CaseBlackboard3D from '../components/CaseBlackboard3D.svelte'
+  import PathPickerInput from '../components/ui/PathPickerInput.svelte'
+  import SearchInput from '../components/ui/SearchInput.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
+  import REHandoffBar from '../components/ui/REHandoffBar.svelte'
+  import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
+  import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
 
   const api = () => window?.go?.wailsgui?.App
 
@@ -56,7 +63,9 @@
   let loadingCases = false
   let unregisterCmds = null
 
-  // Left Rail state
+  // Left Rail state (auto-collapsed when an active case is selected)
+  let railOpen = false
+  let railTouched = false
   let caseSearch = ''
   let caseStatusFilter = 'all' // 'all' | 'active' | 'archived'
   let switchingCaseId = ''
@@ -70,7 +79,6 @@
   let scanningApk = false
   let apkScanInfo = null
   let savingCase = false
-  let apkInputEl = null
 
   // Guide step toggling state
   let togglingStepId = ''
@@ -220,6 +228,110 @@
   })
 
   $: sortedNativeLibs = sortNativeLibs(caseForm.native_libs)
+
+  // Auto-collapse rail when a case is already active; expand if cases exist but none selected
+  $: if (!railTouched && !loadingCases) {
+    if (currentCase?.id) {
+      railOpen = false
+    } else if (($reCases || []).length > 0) {
+      railOpen = true
+    }
+  }
+
+  $: caseStatusTabs = [
+    { id: 'all', label: $t('notebook.rail.filterAll') },
+    { id: 'active', label: $t('notebook.rail.filterActive') },
+    { id: 'archived', label: $t('notebook.rail.filterArchived') },
+  ]
+
+  $: notebookSubtabs = [
+    {
+      id: 'guide',
+      label: $t('notebook.tabs.guide'),
+      icon: 'target',
+      count: `${stepsDoneCount}/${stepsTotalCount}`,
+      dot: stepsDoneCount === stepsTotalCount,
+      dotTone: 'success',
+    },
+    {
+      id: 'blackboard3d',
+      label: $t('notebook.tabs.blackboard3d'),
+      icon: 'layers',
+      count: total3DCards,
+    },
+    {
+      id: 'artifacts',
+      label: $t('notebook.tabs.artifacts'),
+      icon: 'pin',
+      count: allArtifacts.length,
+    },
+    {
+      id: 'notes',
+      label: $t('notebook.tabs.notes'),
+      icon: 'file-text',
+      count: allNotes.length,
+    },
+  ]
+
+  function toggleCaseRail() {
+    railTouched = true
+    railOpen = !railOpen
+  }
+
+  function handleSelectNotebookTab(e) {
+    const id = e?.detail?.id
+    if (!id) return
+    notebookTab.set(id)
+    if (id === 'blackboard3d' && currentCase?.id) {
+      void loadAISwarmSession(currentCase.id)
+    }
+  }
+
+  function buildStepHandoffActions(step, isNext, activeCaseObj, tr) {
+    const actions = [
+      {
+        id: 'launch',
+        label: tr('notebook.guide.launchModule'),
+        icon: stepIcon(step.id),
+        primary: true,
+        tone: isNext ? 'primary' : 'secondary',
+        onClick: () => launchGuideStep(step, activeCaseObj),
+      },
+    ]
+    if (step.id === 'step-1-defense') {
+      actions.push({
+        id: 'tls',
+        label: tr('notebook.guide.openTls'),
+        icon: 'lock',
+        tone: 'subtle',
+        onClick: () => launchGuideStep(step, activeCaseObj, { deobfView: 'tls' }),
+      })
+    } else if (step.id === 'step-2-static') {
+      actions.push({
+        id: 'jadx',
+        label: tr('notebook.guide.openJadx'),
+        icon: 'code',
+        tone: 'subtle',
+        onClick: () => launchGuideStep(step, activeCaseObj, { targetSubTab: 'jadx' }),
+      })
+    } else if (step.id === 'step-5-emulate') {
+      actions.push({
+        id: 'crypto',
+        label: tr('notebook.guide.openCrypto'),
+        icon: 'key',
+        tone: 'subtle',
+        onClick: () => launchGuideStep(step, activeCaseObj, { targetPage: 're-crypto' }),
+      })
+    }
+    actions.push({
+      id: 'quick-note',
+      label: tr('notebook.guide.quickNoteBtn'),
+      icon: 'edit',
+      tone: 'ghost',
+      onClick: () => handleStepQuickNote(step),
+    })
+    return actions
+  }
 
   // Reset case-scoped local selections when active case changes
   let lastCaseId = '__init__'
@@ -517,7 +629,7 @@
     showCaseModal = true
     if (focusApk) {
       await tick()
-      apkInputEl?.focus?.()
+      document.getElementById('case-apk-path')?.focus?.()
     }
   }
 
@@ -546,73 +658,17 @@
     scanningApk = false
   }
 
-  async function handlePickCaseTargetFile() {
-    const a = api()
-    try {
-      let picked = ''
-      if (typeof a?.OpenFileDialog === 'function') {
-        picked = String(
-          (await a.OpenFileDialog(translate('notebook.caseModal.pickTargetTitle'), [
-            '*.apk',
-            '*.xapk',
-            '*.apks',
-            '*.ipa',
-            '*.wxapkg',
-            '*.har',
-            '*.so',
-            '*.dylib',
-            '*.dll',
-            '*.exe',
-          ])) || '',
-        ).trim()
-      } else if (typeof a?.PickAPKFile === 'function') {
-        picked = String((await a.PickAPKFile()) || '').trim()
-      } else {
-        toast.warning(translate('notebook.errors.filePickerUnavailable'))
-        return
-      }
-      if (destroyed || !picked) return
-      const suggestedName = basename(picked).replace(
-        /\.(apk|xapk|apks|ipa|wxapkg|har|so|dylib|dll|exe)$/i,
-        '',
-      )
-      caseForm = {
-        ...caseForm,
-        target_apk: picked,
-        name: caseForm.name.trim() ? caseForm.name : suggestedName,
-      }
-    } catch (e) {
-      if (!destroyed) {
-        toast.error(translate('notebook.errors.apkScanFailed', { error: e?.message || e }))
-      }
-    }
-  }
-
-  async function handlePickCaseBinaryFile() {
-    const a = api()
-    if (typeof a?.OpenFileDialog !== 'function') {
-      toast.warning(translate('notebook.errors.filePickerUnavailable'))
-      return
-    }
-    try {
-      const picked = String(
-        (await a.OpenFileDialog(translate('notebook.caseModal.pickBinaryTitle'), [
-          '*.so',
-          '*.dylib',
-          '*.dll',
-          '*.dex',
-          '*.bin',
-        ])) || '',
-      ).trim()
-      if (destroyed || !picked) return
-      caseForm = {
-        ...caseForm,
-        target_so: picked,
-      }
-    } catch (e) {
-      if (!destroyed) {
-        toast.error(String(e?.message || e))
-      }
+  function handleCaseTargetPicked(e) {
+    const picked = String(e?.detail?.value || '').trim()
+    if (!picked) return
+    const suggestedName = basename(picked).replace(
+      /\.(apk|xapk|apks|ipa|wxapkg|har|so|dylib|dll|exe)$/i,
+      '',
+    )
+    caseForm = {
+      ...caseForm,
+      target_apk: picked,
+      name: caseForm.name.trim() ? caseForm.name : suggestedName,
     }
   }
 
@@ -620,7 +676,7 @@
     const apkPath = String(caseForm.target_apk || '').trim()
     if (!apkPath) {
       toast.warning(translate('notebook.errors.apkPathRequired'))
-      apkInputEl?.focus?.()
+      document.getElementById('case-apk-path')?.focus?.()
       return
     }
     const a = api()
@@ -1049,7 +1105,7 @@
 
   async function handleCopyExportMarkdown() {
     if (!exportMarkdown) return
-    await copyToClipboard(exportMarkdown, translate('notebook.toast.reportCopied'))
+    await copyTextWithFeedback(exportMarkdown, { label: translate('notebook.toast.reportCopied') })
   }
 
   async function handleSaveReportToFile() {
@@ -1176,122 +1232,113 @@
 <svelte:window on:keydown={handleKeydown} />
 
 <div class="notebook-page">
-  <!-- LEFT CASE RAIL (260px) -->
-  <aside class="case-rail">
-    <div class="rail-header">
-      <div class="rail-title-row">
-        <div class="rail-title">
-          <Icon name="bookmark" size={15} />
-          <span>{$t('notebook.rail.title')}</span>
+  <!-- COLLAPSIBLE LEFT CASE RAIL (260px) -->
+  {#if railOpen}
+    <aside class="case-rail">
+      <div class="rail-header">
+        <div class="rail-title-row">
+          <div class="rail-title">
+            <Icon name="bookmark" size={14} />
+            <span>{$t('notebook.rail.title')}</span>
+          </div>
+          <div class="rail-head-actions">
+            <Button
+              variant="primary"
+              size="xs"
+              icon="plus"
+              on:click={() => openCreateCaseModal(true)}
+            >
+              {$t('notebook.rail.newCase')}
+            </Button>
+            <Button
+              variant="ghost"
+              size="xs"
+              iconOnly
+              icon="x"
+              title={$t('ui.collapse')}
+              aria-label={$t('ui.collapse')}
+              on:click={toggleCaseRail}
+            />
+          </div>
         </div>
-        <Button
-          variant="primary"
-          size="xs"
-          icon="plus"
-          on:click={() => openCreateCaseModal(true)}
-        >
-          {$t('notebook.rail.newCase')}
-        </Button>
-      </div>
 
-      <div class="rail-search-wrap">
-        <span class="search-icon"><Icon name="search" size={13} /></span>
-        <input
-          type="text"
-          class="cap-input rail-search"
+        <SearchInput
+          size="xs"
           bind:value={caseSearch}
           placeholder={$t('notebook.rail.searchPlaceholder')}
-          aria-label={$t('notebook.rail.searchPlaceholder')}
+          ariaLabel={$t('notebook.rail.searchPlaceholder')}
         />
-        {#if caseSearch}
-          <button
-            type="button"
-            class="search-clear"
-            aria-label={$t('notebook.caseModal.cancelBtn')}
-            on:click={() => (caseSearch = '')}
-          >
-            <Icon name="x" size={12} />
-          </button>
+
+        <SegmentedTabs
+          variant="segmented"
+          size="xs"
+          items={caseStatusTabs}
+          active={caseStatusFilter}
+          ariaLabel={$t('notebook.rail.title')}
+          on:change={(e) => (caseStatusFilter = e.detail.id)}
+        />
+      </div>
+
+      <div class="rail-list">
+        {#if filteredCases.length === 0}
+          <div class="rail-empty">
+            <Icon name="folder" size={20} />
+            <span>{$t('notebook.rail.emptyCases')}</span>
+          </div>
+        {:else}
+          {#each filteredCases as item (item.id)}
+            {@const isSelected = currentCase?.id === item.id}
+            {@const pct = progressRatio(item.steps_done, item.steps_total)}
+            <button
+              type="button"
+              class="case-card"
+              class:selected={isSelected}
+              disabled={switchingCaseId === item.id}
+              on:click={() => handleSelectCase(item.id)}
+            >
+              <div class="case-card-top">
+                <span class="case-card-name truncate">{item.name}</span>
+                {#if item.status === 'archived'}
+                  <Badge variant="neutral" size="xs">{$t('notebook.rail.archivedBadge')}</Badge>
+                {:else if isSelected}
+                  <Badge variant="accent" size="xs" dot>{$t('notebook.rail.activeBadge')}</Badge>
+                {/if}
+              </div>
+
+              {#if item.package_name}
+                <div class="case-pkg-pill mono truncate">{item.package_name}</div>
+              {:else if item.target_domain}
+                <div class="case-pkg-pill mono truncate">{item.target_domain}</div>
+              {/if}
+
+              <div class="case-progress-row">
+                <div class="case-progress-track">
+                  <div class="case-progress-fill" style="width: {pct}%"></div>
+                </div>
+                <span class="case-progress-text tabular-nums">
+                  {$t('notebook.rail.stepsProgress', {
+                    done: item.steps_done || 0,
+                    total: item.steps_total || 6,
+                  })}
+                </span>
+              </div>
+
+              <div class="case-card-counts">
+                <span class="count-chip">
+                  <Icon name="pin" size={11} />
+                  <span>{$t('notebook.rail.artifactsCount', { count: item.artifact_count || 0 })}</span>
+                </span>
+                <span class="count-chip">
+                  <Icon name="file-text" size={11} />
+                  <span>{$t('notebook.rail.notesCount', { count: item.note_count || 0 })}</span>
+                </span>
+              </div>
+            </button>
+          {/each}
         {/if}
       </div>
-
-      <div class="rail-filters">
-        {#each ['all', 'active', 'archived'] as st}
-          <button
-            type="button"
-            class="filter-pill"
-            class:active={caseStatusFilter === st}
-            on:click={() => (caseStatusFilter = st)}
-          >
-            {st === 'all'
-              ? $t('notebook.rail.filterAll')
-              : st === 'active'
-                ? $t('notebook.rail.filterActive')
-                : $t('notebook.rail.filterArchived')}
-          </button>
-        {/each}
-      </div>
-    </div>
-
-    <div class="rail-list">
-      {#if filteredCases.length === 0}
-        <div class="rail-empty">
-          <Icon name="folder" size={20} />
-          <span>{$t('notebook.rail.emptyCases')}</span>
-        </div>
-      {:else}
-        {#each filteredCases as item (item.id)}
-          {@const isSelected = currentCase?.id === item.id}
-          {@const pct = progressRatio(item.steps_done, item.steps_total)}
-          <button
-            type="button"
-            class="case-card"
-            class:selected={isSelected}
-            disabled={switchingCaseId === item.id}
-            on:click={() => handleSelectCase(item.id)}
-          >
-            <div class="case-card-top">
-              <span class="case-card-name truncate">{item.name}</span>
-              {#if item.status === 'archived'}
-                <Badge variant="neutral" size="xs">{$t('notebook.rail.archivedBadge')}</Badge>
-              {:else if isSelected}
-                <Badge variant="accent" size="xs" dot>{$t('notebook.rail.activeBadge')}</Badge>
-              {/if}
-            </div>
-
-            {#if item.package_name}
-              <div class="case-pkg-pill mono truncate">{item.package_name}</div>
-            {:else if item.target_domain}
-              <div class="case-pkg-pill mono truncate">{item.target_domain}</div>
-            {/if}
-
-            <div class="case-progress-row">
-              <div class="case-progress-track">
-                <div class="case-progress-fill" style="width: {pct}%"></div>
-              </div>
-              <span class="case-progress-text tabular-nums">
-                {$t('notebook.rail.stepsProgress', {
-                  done: item.steps_done || 0,
-                  total: item.steps_total || 6,
-                })}
-              </span>
-            </div>
-
-            <div class="case-card-counts">
-              <span class="count-chip">
-                <Icon name="pin" size={11} />
-                <span>{$t('notebook.rail.artifactsCount', { count: item.artifact_count || 0 })}</span>
-              </span>
-              <span class="count-chip">
-                <Icon name="file-text" size={11} />
-                <span>{$t('notebook.rail.notesCount', { count: item.note_count || 0 })}</span>
-              </span>
-            </div>
-          </button>
-        {/each}
-      {/if}
-    </div>
-  </aside>
+    </aside>
+  {/if}
 
   <!-- RIGHT MAIN WORKSPACE -->
   <section class="workspace">
@@ -1353,15 +1400,32 @@
         title={$t('notebook.page.title')}
         description={$t('notebook.header.noCaseSelected')}
       >
-        <Button variant="primary" size="sm" icon="plus" on:click={() => openCreateCaseModal(true)}>
-          {$t('notebook.rail.newCase')}
-        </Button>
+        <div class="empty-actions-row">
+          {#if !railOpen}
+            <Button variant="secondary" size="sm" icon="panel-left" on:click={toggleCaseRail}>
+              {$t('notebook.rail.title')} ({($reCases || []).length})
+            </Button>
+          {/if}
+          <Button variant="primary" size="sm" icon="plus" on:click={() => openCreateCaseModal(true)}>
+            {$t('notebook.rail.newCase')}
+          </Button>
+        </div>
       </EmptyState>
     {:else}
-      <!-- WORKSPACE HEADER -->
+      <!-- COMPACT WORKSPACE HEADER -->
       <header class="ws-header">
-        <div class="ws-header-main">
+        <div class="ws-header-top">
           <div class="ws-title-row">
+            <Button
+              variant="ghost"
+              size="xs"
+              iconOnly
+              icon="panel-left"
+              active={railOpen}
+              title={$t('notebook.rail.title')}
+              aria-label={$t('notebook.rail.title')}
+              on:click={toggleCaseRail}
+            />
             <h2 class="ws-title truncate">{currentCase.name}</h2>
             <Badge
               variant={currentCase.status === 'archived' ? 'neutral' : 'success'}
@@ -1372,11 +1436,70 @@
                 ? $t('notebook.header.statusArchived')
                 : $t('notebook.header.statusActive')}
             </Badge>
+            {#if currentCase.description}
+              <span class="ws-desc truncate" title={currentCase.description}>
+                {currentCase.description}
+              </span>
+            {/if}
           </div>
-          {#if currentCase.description}
-            <p class="ws-desc truncate" title={currentCase.description}>{currentCase.description}</p>
-          {/if}
 
+          <div class="ws-header-actions">
+            <Button
+              variant="subtle"
+              size="xs"
+              icon="plus"
+              on:click={() => openNoteDrawer({ tab: 'note', module: 'general' })}
+            >
+              {$t('notebook.header.quickNote')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="xs"
+              icon="download"
+              on:click={openExportModal}
+            >
+              {$t('notebook.header.exportMd')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="xs"
+              icon="edit"
+              on:click={openEditCaseModal}
+            >
+              {$t('notebook.header.editCase')}
+            </Button>
+            {#if confirmDeleteCase}
+              <Button
+                variant="danger"
+                size="xs"
+                icon="trash"
+                loading={deletingCase}
+                on:click={handleDeleteCase}
+              >
+                {$t('notebook.header.confirmDelete')}
+              </Button>
+              <Button
+                variant="ghost"
+                size="xs"
+                on:click={() => (confirmDeleteCase = false)}
+              >
+                {$t('notebook.header.cancelDelete')}
+              </Button>
+            {:else}
+              <Button
+                variant="ghost"
+                size="xs"
+                iconOnly
+                icon="trash"
+                title={$t('notebook.header.deleteCase')}
+                aria-label={$t('notebook.header.deleteCase')}
+                on:click={() => (confirmDeleteCase = true)}
+              />
+            {/if}
+          </div>
+        </div>
+
+        {#if currentCase.target_apk || currentCase.package_name || currentCase.target_so || currentCase.target_domain || currentCase.apk_sha256 || (Array.isArray(currentCase.native_libs) && currentCase.native_libs.length > 0)}
           <div class="meta-pills">
             {#if currentCase.target_apk}
               <button
@@ -1384,15 +1507,16 @@
                 class="meta-pill"
                 title={currentCase.target_apk}
                 on:click={() =>
-                  copyToClipboard(
-                    currentCase.target_apk,
-                    translate('notebook.toast.copied', { label: translate('notebook.header.metaApk') }),
-                  )}
+                  copyTextWithFeedback(currentCase.target_apk, {
+                    label: translate('notebook.toast.copied', {
+                      label: translate('notebook.header.metaApk'),
+                    }),
+                  })}
               >
-                <Icon name="box" size={12} />
+                <Icon name="box" size={11} />
                 <span class="meta-k">{$t('notebook.header.metaApk')}</span>
                 <span class="meta-v mono truncate">{basename(currentCase.target_apk)}</span>
-                <Icon name="copy" size={11} />
+                <Icon name="copy" size={10} />
               </button>
             {/if}
 
@@ -1402,15 +1526,16 @@
                 class="meta-pill accent"
                 title={$t('notebook.header.copyValue', { label: currentCase.package_name })}
                 on:click={() =>
-                  copyToClipboard(
-                    currentCase.package_name,
-                    translate('notebook.toast.copied', { label: translate('notebook.header.metaPackage') }),
-                  )}
+                  copyTextWithFeedback(currentCase.package_name, {
+                    label: translate('notebook.toast.copied', {
+                      label: translate('notebook.header.metaPackage'),
+                    }),
+                  })}
               >
-                <Icon name="layers" size={12} />
+                <Icon name="layers" size={11} />
                 <span class="meta-k">{$t('notebook.header.metaPackage')}</span>
                 <span class="meta-v mono truncate">{currentCase.package_name}</span>
-                <Icon name="copy" size={11} />
+                <Icon name="copy" size={10} />
               </button>
             {/if}
 
@@ -1420,15 +1545,16 @@
                 class="meta-pill"
                 title={currentCase.target_so}
                 on:click={() =>
-                  copyToClipboard(
-                    currentCase.target_so,
-                    translate('notebook.toast.copied', { label: translate('notebook.header.metaSo') }),
-                  )}
+                  copyTextWithFeedback(currentCase.target_so, {
+                    label: translate('notebook.toast.copied', {
+                      label: translate('notebook.header.metaSo'),
+                    }),
+                  })}
               >
-                <Icon name="cpu" size={12} />
+                <Icon name="cpu" size={11} />
                 <span class="meta-k">{$t('notebook.header.metaSo')}</span>
                 <span class="meta-v mono truncate">{basename(currentCase.target_so)}</span>
-                <Icon name="copy" size={11} />
+                <Icon name="copy" size={10} />
               </button>
             {/if}
 
@@ -1439,15 +1565,16 @@
                   class="meta-pill"
                   title={$t('notebook.header.copyValue', { label: currentCase.target_domain })}
                   on:click={() =>
-                    copyToClipboard(
-                      currentCase.target_domain,
-                      translate('notebook.toast.copied', { label: translate('notebook.header.metaDomain') }),
-                    )}
+                    copyTextWithFeedback(currentCase.target_domain, {
+                      label: translate('notebook.toast.copied', {
+                        label: translate('notebook.header.metaDomain'),
+                      }),
+                    })}
                 >
-                  <Icon name="globe" size={12} />
+                  <Icon name="globe" size={11} />
                   <span class="meta-k">{$t('notebook.header.metaDomain')}</span>
                   <span class="meta-v mono truncate">{currentCase.target_domain}</span>
-                  <Icon name="copy" size={11} />
+                  <Icon name="copy" size={10} />
                 </button>
                 <button
                   type="button"
@@ -1455,7 +1582,7 @@
                   title={$t('notebook.header.pivotRecon')}
                   on:click={() => openRecon({ target: currentCase.target_domain, tab: 'domain' })}
                 >
-                  <Icon name="radar" size={12} />
+                  <Icon name="radar" size={11} />
                 </button>
               </div>
             {/if}
@@ -1466,10 +1593,11 @@
                 class="meta-pill subtle"
                 title={currentCase.apk_sha256}
                 on:click={() =>
-                  copyToClipboard(
-                    currentCase.apk_sha256,
-                    translate('notebook.toast.copied', { label: translate('notebook.header.metaSha256') }),
-                  )}
+                  copyTextWithFeedback(currentCase.apk_sha256, {
+                    label: translate('notebook.toast.copied', {
+                      label: translate('notebook.header.metaSha256'),
+                    }),
+                  })}
               >
                 <span class="meta-k">{$t('notebook.header.metaSha256')}</span>
                 <span class="meta-v mono">{shortHash(currentCase.apk_sha256)}</span>
@@ -1483,116 +1611,19 @@
               </span>
             {/if}
           </div>
-        </div>
-
-        <div class="ws-header-actions">
-          <Button
-            variant="subtle"
-            size="sm"
-            icon="plus"
-            on:click={() => openNoteDrawer({ tab: 'note', module: 'general' })}
-          >
-            {$t('notebook.header.quickNote')}
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon="download"
-            on:click={openExportModal}
-          >
-            {$t('notebook.header.exportMd')}
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            icon="edit"
-            on:click={openEditCaseModal}
-          >
-            {$t('notebook.header.editCase')}
-          </Button>
-          {#if confirmDeleteCase}
-            <Button
-              variant="danger"
-              size="sm"
-              icon="trash"
-              loading={deletingCase}
-              on:click={handleDeleteCase}
-            >
-              {$t('notebook.header.confirmDelete')}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              on:click={() => (confirmDeleteCase = false)}
-            >
-              {$t('notebook.header.cancelDelete')}
-            </Button>
-          {:else}
-            <Button
-              variant="ghost"
-              size="sm"
-              iconOnly
-              icon="trash"
-              title={$t('notebook.header.deleteCase')}
-              aria-label={$t('notebook.header.deleteCase')}
-              on:click={() => (confirmDeleteCase = true)}
-            />
-          {/if}
-        </div>
+        {/if}
       </header>
 
       <!-- 4-TAB SUB-NAVIGATION -->
       <nav class="subnav" aria-label={$t('notebook.page.title')}>
-        <button
-          type="button"
-          class="subnav-tab"
-          class:active={activeTab === 'guide'}
-          on:click={() => notebookTab.set('guide')}
-        >
-          <Icon name="target" size={14} />
-          <span>{$t('notebook.tabs.guide')}</span>
-          <Badge variant={stepsDoneCount === stepsTotalCount ? 'success' : 'accent'} size="xs" mono>
-            {stepsDoneCount}/{stepsTotalCount}
-          </Badge>
-        </button>
-
-        <button
-          type="button"
-          class="subnav-tab"
-          class:active={activeTab === 'blackboard3d'}
-          on:click={() => {
-            notebookTab.set('blackboard3d')
-            if (currentCase?.id) void loadAISwarmSession(currentCase.id)
-          }}
-        >
-          <Icon name="layers" size={14} />
-          <span>{$t('notebook.tabs.blackboard3d')}</span>
-          <Badge variant={activeTab === 'blackboard3d' ? 'accent' : 'neutral'} size="xs" mono>
-            {total3DCards}
-          </Badge>
-        </button>
-
-        <button
-          type="button"
-          class="subnav-tab"
-          class:active={activeTab === 'artifacts'}
-          on:click={() => notebookTab.set('artifacts')}
-        >
-          <Icon name="pin" size={14} />
-          <span>{$t('notebook.tabs.artifacts')}</span>
-          <Badge variant="neutral" size="xs" mono>{allArtifacts.length}</Badge>
-        </button>
-
-        <button
-          type="button"
-          class="subnav-tab"
-          class:active={activeTab === 'notes'}
-          on:click={() => notebookTab.set('notes')}
-        >
-          <Icon name="file-text" size={14} />
-          <span>{$t('notebook.tabs.notes')}</span>
-          <Badge variant="neutral" size="xs" mono>{allNotes.length}</Badge>
-        </button>
+        <SegmentedTabs
+          variant="underline"
+          size="sm"
+          items={notebookSubtabs}
+          active={activeTab}
+          ariaLabel={$t('notebook.page.title')}
+          on:change={handleSelectNotebookTab}
+        />
       </nav>
 
       <!-- TAB 1: 6-STEP APK GUIDED WORKFLOW -->
@@ -1693,53 +1724,12 @@
                   </div>
 
                   <div class="step-actions">
-                    <Button
-                      variant={isNext ? 'primary' : 'secondary'}
+                    <REHandoffBar
+                      align="left"
                       size="sm"
-                      icon={stepIcon(step.id)}
-                      iconRight="arrow-right"
-                      on:click={() => launchGuideStep(step, currentCase)}
-                    >
-                      {$t('notebook.guide.launchModule')}
-                    </Button>
-
-                    {#if step.id === 'step-1-defense'}
-                      <Button
-                        variant="subtle"
-                        size="sm"
-                        icon="lock"
-                        on:click={() => launchGuideStep(step, currentCase, { deobfView: 'tls' })}
-                      >
-                        {$t('notebook.guide.openTls')}
-                      </Button>
-                    {:else if step.id === 'step-2-static'}
-                      <Button
-                        variant="subtle"
-                        size="sm"
-                        icon="code"
-                        on:click={() => launchGuideStep(step, currentCase, { targetSubTab: 'jadx' })}
-                      >
-                        {$t('notebook.guide.openJadx')}
-                      </Button>
-                    {:else if step.id === 'step-5-emulate'}
-                      <Button
-                        variant="subtle"
-                        size="sm"
-                        icon="key"
-                        on:click={() => launchGuideStep(step, currentCase, { targetPage: 're-crypto' })}
-                      >
-                        {$t('notebook.guide.openCrypto')}
-                      </Button>
-                    {/if}
-
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      icon="edit"
-                      on:click={() => handleStepQuickNote(step)}
-                    >
-                      {$t('notebook.guide.quickNoteBtn')}
-                    </Button>
+                      maxVisible={4}
+                      actions={buildStepHandoffActions(step, isNext, currentCase, $t)}
+                    />
                   </div>
                 </div>
               </article>
@@ -1860,14 +1850,12 @@
             </div>
 
             <div class="toolbar-right">
-              <div class="inline-search">
-                <span class="search-icon"><Icon name="search" size={13} /></span>
-                <input
-                  type="text"
-                  class="cap-input search-input"
+              <div class="artifact-search-box">
+                <SearchInput
+                  size="xs"
                   bind:value={artifactSearch}
                   placeholder={$t('notebook.artifacts.searchPlaceholder')}
-                  aria-label={$t('notebook.artifacts.searchPlaceholder')}
+                  ariaLabel={$t('notebook.artifacts.searchPlaceholder')}
                 />
               </div>
               <Button
@@ -1991,10 +1979,9 @@
                         title={$t('notebook.artifacts.copyAction')}
                         aria-label={$t('notebook.artifacts.copyAction')}
                         on:click={() =>
-                          copyToClipboard(
-                            art.value,
-                            translate('notebook.toast.copied', { label: art.label }),
-                          )}
+                          copyTextWithFeedback(art.value, {
+                            label: translate('notebook.toast.copied', { label: art.label }),
+                          })}
                       />
                       <Button
                         variant="ghost"
@@ -2043,14 +2030,12 @@
         <div class="notes-workspace">
           <!-- Notes Filter Toolbar -->
           <div class="notes-toolbar">
-            <div class="inline-search notes-search">
-              <span class="search-icon"><Icon name="search" size={13} /></span>
-              <input
-                type="text"
-                class="cap-input search-input"
+            <div class="notes-search">
+              <SearchInput
+                size="xs"
                 bind:value={noteSearch}
                 placeholder={$t('notebook.notes.searchPlaceholder')}
-                aria-label={$t('notebook.notes.searchPlaceholder')}
+                ariaLabel={$t('notebook.notes.searchPlaceholder')}
               />
             </div>
 
@@ -2195,10 +2180,11 @@
                         size="xs"
                         icon="copy"
                         on:click={() =>
-                          copyToClipboard(
-                            noteForm.content,
-                            translate('notebook.toast.copied', { label: noteForm.title || 'Note' }),
-                          )}
+                          copyTextWithFeedback(noteForm.content, {
+                            label: translate('notebook.toast.copied', {
+                              label: noteForm.title || 'Note',
+                            }),
+                          })}
                       >
                         {$t('notebook.notes.copyContentBtn')}
                       </Button>
@@ -2355,22 +2341,19 @@
         <div class="field-col">
           <label class="field-label" for="case-apk-path">{$t('notebook.caseModal.apkPathLabel')}</label>
           <div class="apk-scan-row">
-            <input
-              id="case-apk-path"
-              bind:this={apkInputEl}
-              type="text"
-              class="cap-input mono apk-input"
-              bind:value={caseForm.target_apk}
-              placeholder={$t('notebook.caseModal.apkPathPlaceholder')}
-            />
-            <Button
-              variant="secondary"
-              size="sm"
-              icon="folder"
-              on:click={handlePickCaseTargetFile}
-            >
-              {$t('notebook.caseModal.browseBtn')}
-            </Button>
+            <div class="apk-picker-wrap">
+              <PathPickerInput
+                inputId="case-apk-path"
+                mode="file"
+                exts={['*.apk', '*.xapk', '*.apks', '*.ipa', '*.wxapkg', '*.har', '*.so', '*.dylib', '*.dll', '*.exe']}
+                title={$t('notebook.caseModal.pickTargetTitle')}
+                bind:value={caseForm.target_apk}
+                placeholder={$t('notebook.caseModal.apkPathPlaceholder')}
+                icon="box"
+                showCopy
+                on:pick={handleCaseTargetPicked}
+              />
+            </div>
             <Button
               variant="secondary"
               size="sm"
@@ -2463,23 +2446,16 @@
               {/each}
             </select>
           {/if}
-          <div class="apk-scan-row">
-            <input
-              id="case-so-input"
-              type="text"
-              class="cap-input mono apk-input"
-              bind:value={caseForm.target_so}
-              placeholder={$t('notebook.caseModal.targetSoPlaceholder')}
-            />
-            <Button
-              variant="secondary"
-              size="sm"
-              icon="folder"
-              on:click={handlePickCaseBinaryFile}
-            >
-              {$t('notebook.caseModal.browseBtn')}
-            </Button>
-          </div>
+          <PathPickerInput
+            inputId="case-so-input"
+            mode="file"
+            exts={['*.so', '*.dylib', '*.dll', '*.dex', '*.bin']}
+            title={$t('notebook.caseModal.pickBinaryTitle')}
+            bind:value={caseForm.target_so}
+            placeholder={$t('notebook.caseModal.targetSoPlaceholder')}
+            icon="cpu"
+            showCopy
+          />
         </div>
 
         <div class="modal-grid-2">
@@ -2564,46 +2540,64 @@
       </header>
 
       <div class="modal-body export-body">
-        <label class="checkbox-row redact-toggle">
-          <input
-            type="checkbox"
+        <div class="redact-toggle">
+          <ToggleSwitch
             bind:checked={exportRedactSecrets}
+            label={$t('notebook.exportModal.redactLabel')}
+            size="sm"
             on:change={handleToggleExportRedact}
           />
-          <Icon name="shield-check" size={14} />
-          <span>{$t('notebook.exportModal.redactLabel')}</span>
-        </label>
-
-        <div class="export-preview-box">
-          {#if loadingExport}
-            <div class="export-loading">
-              <Icon name="refresh" size={16} />
-              <span>{$t('notebook.exportModal.loadingPreview')}</span>
-            </div>
-          {:else}
-            <pre class="export-pre mono">{exportMarkdown}</pre>
-          {/if}
         </div>
+
+        {#if loadingExport}
+          <div class="export-loading">
+            <Icon name="refresh" size={16} />
+            <span>{$t('notebook.exportModal.loadingPreview')}</span>
+          </div>
+        {:else}
+          <CodePayloadViewer
+            content={exportMarkdown}
+            language="markdown"
+            title={currentCase?.name || ''}
+            filename={`${String(currentCase?.name || 'case-report').replace(/[^\w.-]+/g, '_')}.md`}
+            searchable
+            maxHeight="42vh"
+            compact
+          />
+        {/if}
 
         <div class="field-col">
           <label class="field-label" for="export-out-path">
             {$t('notebook.exportModal.outPathLabel')}
           </label>
-          <input
-            id="export-out-path"
-            type="text"
-            class="cap-input mono"
+          <PathPickerInput
+            inputId="export-out-path"
+            mode="file"
+            exts={['*.md']}
+            title={$t('notebook.exportModal.outPathLabel')}
             bind:value={exportOutPath}
             placeholder={$t('notebook.exportModal.outPathPlaceholder')}
+            icon="file-text"
+            showCopy
+            showReveal={Boolean(exportOutPath)}
           />
         </div>
 
         {#if exportSavedPath}
           <div class="saved-notice">
             <Icon name="check-circle" size={14} />
-            <span class="mono truncate">
+            <span class="mono truncate saved-notice-path">
               {$t('notebook.exportModal.savedNotice', { path: exportSavedPath })}
             </span>
+            <Button
+              variant="ghost"
+              size="xs"
+              icon="folder"
+              title={$t('ui.openInSystem')}
+              on:click={() => revealPathInSystem(exportSavedPath)}
+            >
+              {$t('ui.reveal')}
+            </Button>
           </div>
         {/if}
       </div>
@@ -2662,11 +2656,11 @@
   }
 
   .rail-header {
-    padding: 12px;
+    padding: 10px;
     border-bottom: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 7px;
     flex-shrink: 0;
   }
 
@@ -2674,7 +2668,13 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
+  }
+
+  .rail-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
 
   .rail-title {
@@ -2686,75 +2686,10 @@
     color: var(--text-primary);
   }
 
-  .rail-search-wrap,
-  .inline-search {
-    position: relative;
-    display: flex;
+  .empty-actions-row {
+    display: inline-flex;
     align-items: center;
-  }
-
-  .search-icon {
-    position: absolute;
-    left: 8px;
-    color: var(--text-faint);
-    display: inline-flex;
-    pointer-events: none;
-  }
-
-  .rail-search,
-  .search-input {
-    width: 100%;
-    padding-left: 26px;
-    padding-right: 24px;
-  }
-
-  .search-clear {
-    position: absolute;
-    right: 6px;
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    cursor: pointer;
-    display: inline-flex;
-    padding: 2px;
-    border-radius: var(--radius-xs);
-  }
-
-  .search-clear:hover {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-  }
-
-  .rail-filters {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 4px;
-    background: var(--bg-input);
-    padding: 3px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .filter-pill {
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    padding: 4px 6px;
-    border-radius: var(--radius-xs);
-    cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .filter-pill:hover {
-    color: var(--text-primary);
-  }
-
-  .filter-pill.active {
-    background: var(--bg-elevated);
-    color: var(--accent);
-    font-weight: 600;
+    gap: 8px;
   }
 
   .rail-list {
@@ -2978,73 +2913,84 @@
     line-height: var(--leading-normal);
   }
 
-  /* Workspace Header */
+  /* Compact Workspace Header */
   .ws-header {
-    padding: 12px 18px;
+    padding: 8px 16px;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-default);
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 14px;
-    flex-shrink: 0;
-    flex-wrap: wrap;
-  }
-
-  .ws-header-main {
-    display: flex;
     flex-direction: column;
     gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .ws-header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
     min-width: 0;
-    flex: 1;
+    flex-wrap: wrap;
   }
 
   .ws-title-row {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     min-width: 0;
+    flex: 1;
   }
 
   .ws-title {
-    font-size: var(--text-lg);
+    font-size: var(--text-base);
     font-weight: 600;
     color: var(--text-primary);
+    flex-shrink: 0;
+    max-width: 280px;
   }
 
   .ws-desc {
     font-size: var(--text-xs);
     color: var(--text-muted);
-    max-width: 720px;
+    min-width: 0;
+    flex: 1;
   }
 
   .meta-pills {
     display: flex;
     align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: 2px;
+    flex-wrap: nowrap;
+    gap: 5px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 1px;
+  }
+
+  .meta-pills::-webkit-scrollbar {
+    display: none;
   }
 
   .meta-pill-group {
     display: inline-flex;
     align-items: center;
     gap: 2px;
+    flex-shrink: 0;
   }
 
   .meta-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    max-width: 260px;
-    height: 24px;
-    padding: 0 8px;
+    gap: 4px;
+    max-width: 240px;
+    height: 22px;
+    padding: 0 7px;
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
     border: 1px solid var(--border-default);
     color: var(--text-secondary);
     font-size: var(--text-xs);
     cursor: pointer;
+    flex-shrink: 0;
     transition: border-color var(--transition-fast), color var(--transition-fast), background var(--transition-fast);
   }
 
@@ -3078,8 +3024,8 @@
   }
 
   .meta-pivot-btn {
-    height: 24px;
-    width: 24px;
+    height: 22px;
+    width: 22px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -3088,6 +3034,7 @@
     background: var(--bg-surface);
     color: var(--accent);
     cursor: pointer;
+    flex-shrink: 0;
     transition: background var(--transition-fast), border-color var(--transition-fast);
   }
 
@@ -3100,19 +3047,20 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 24px;
-    padding: 0 8px;
+    height: 22px;
+    padding: 0 7px;
     border-radius: var(--radius-sm);
     background: var(--bg-subtle);
     border: 1px solid var(--border-subtle);
     color: var(--text-muted);
     font-size: var(--text-xs);
+    flex-shrink: 0;
   }
 
   .ws-header-actions {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     flex-shrink: 0;
     flex-wrap: wrap;
   }
@@ -3121,47 +3069,10 @@
   .subnav {
     display: flex;
     align-items: center;
-    gap: 4px;
-    padding: 0 18px;
+    padding: 0 16px;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-default);
     flex-shrink: 0;
-  }
-
-  .subnav-tab {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    height: 38px;
-    padding: 0 12px;
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    cursor: pointer;
-    transition: color var(--transition-fast);
-  }
-
-  .subnav-tab:hover {
-    color: var(--text-primary);
-  }
-
-  .subnav-tab.active {
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .subnav-tab.active::after {
-    content: '';
-    position: absolute;
-    left: 8px;
-    right: 8px;
-    bottom: 0;
-    height: 2px;
-    border-radius: var(--radius-full);
-    background: var(--accent);
   }
 
   /* Tab Content Containers */
@@ -3508,7 +3419,7 @@
     flex-wrap: wrap;
   }
 
-  .toolbar-right .inline-search {
+  .toolbar-right .artifact-search-box {
     width: 220px;
   }
 
@@ -3910,7 +3821,7 @@
     gap: 8px;
   }
 
-  .apk-input {
+  .apk-picker-wrap {
     flex: 1;
     min-width: 0;
   }
@@ -4003,44 +3914,34 @@
     color: var(--text-primary);
   }
 
-  .export-preview-box {
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-md);
-    min-height: 260px;
-    max-height: 46vh;
-    overflow: auto;
-  }
-
   .export-loading {
-    height: 240px;
+    height: 200px;
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 8px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-md);
     color: var(--text-muted);
     font-size: var(--text-sm);
-  }
-
-  .export-pre {
-    padding: 12px 14px;
-    font-size: var(--text-xs);
-    line-height: var(--leading-relaxed);
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-word;
   }
 
   .saved-notice {
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 8px 10px;
+    padding: 6px 10px;
     border-radius: var(--radius-sm);
     background: var(--status-success-bg);
     border: 1px solid var(--status-success-border);
     color: var(--status-success);
     font-size: var(--text-xs);
+  }
+
+  .saved-notice-path {
+    flex: 1;
+    min-width: 0;
   }
 
   @media (max-width: 980px) {

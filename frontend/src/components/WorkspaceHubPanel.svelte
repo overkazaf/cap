@@ -4,7 +4,8 @@
   import '../lib/locales/pipeline.js'
   import { t, translate } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard, formatBytes, formatCount, formatTime } from '../lib/format.js'
+  import { formatBytes, formatCount, formatTime } from '../lib/format.js'
+  import { copyTextWithFeedback, revealPathInSystem } from '../lib/exportUtils.js'
   import {
     TARGET_PLATFORMS,
     activeTargetPlatform,
@@ -26,8 +27,6 @@
     switchWorkspace,
     updateWorkspaceConfig,
     deleteWorkspace,
-    pickWorkspaceDirectory,
-    pickAPKFile,
     refreshWorkspaceFiles,
     readWorkspaceFile,
     openWorkspaceInFinder,
@@ -44,6 +43,13 @@
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
   import EmptyState from './EmptyState.svelte'
+  import SegmentedTabs from './ui/SegmentedTabs.svelte'
+  import SearchInput from './ui/SearchInput.svelte'
+  import PathPickerInput from './ui/PathPickerInput.svelte'
+  import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
+
+  const WS_TARGET_EXTS = ['apk', 'xapk', 'apks', 'ipa', 'wxapkg', 'har', 'so', 'dylib', 'dll', 'exe']
+  const WS_BINARY_EXTS = ['so', 'dylib', 'dll', 'dex', 'bin']
 
   export let onOpenSwarm = null
   export let onOpenTerminal = null
@@ -231,12 +237,24 @@
   $: selectedFileEntry =
     allFileEntries.find((e) => e.rel_path === selectedFilePath) || null
 
-  $: previewLines =
-    filePreview && !filePreview.is_binary && typeof filePreview.content === 'string'
-      ? filePreview.content.length === 0
-        ? []
-        : filePreview.content.split(/\r?\n/)
-      : []
+  $: selectedFileName = selectedFilePath
+    ? selectedFilePath.split(/[\\/]/).pop() || 'workspace-file.txt'
+    : 'workspace-file.txt'
+
+  $: subViewTabItems = [
+    {
+      id: 'board',
+      label: $t('workspace.hub.views.board'),
+      icon: 'layers',
+      count: $workspacesList.length,
+    },
+    {
+      id: 'files',
+      label: $t('workspace.hub.views.files'),
+      icon: 'folder',
+      count: $activeWorkspace ? $activeWorkspace.total_files : undefined,
+    },
+  ]
 
   // Modal derived helpers
   $: parsedModalDomains = parseScopedDomains(formDomainsText)
@@ -500,18 +518,18 @@
     }
   }
 
-  async function handlePickFolder() {
-    try {
-      const picked = await pickWorkspaceDirectory()
-      if (picked) {
-        formDirMode = 'custom'
-        formWorkspaceDir = picked
-        formError = ''
-      }
-    } catch (err) {
-      toast.error(
-        translate('workspace.toast.actionFailed', { error: err?.message || String(err) }),
-      )
+  async function handleOpenActiveDir() {
+    const dir = String($activeWorkspace?.workspace_dir || '').trim()
+    if (!dir) return
+    await revealPathInSystem(dir)
+  }
+
+  function handleModalDirPicked(e) {
+    const picked = String(e?.detail?.value || '').trim()
+    if (picked) {
+      formDirMode = 'custom'
+      formWorkspaceDir = picked
+      formError = ''
     }
   }
 
@@ -531,72 +549,20 @@
     return ''
   }
 
-  async function handlePickApk() {
-    try {
-      const app = window?.go?.wailsgui?.App
-      let picked = ''
-      if (typeof app?.OpenFileDialog === 'function') {
-        picked = String(
-          (await app.OpenFileDialog(translate('pipeline.modal.pickTargetTitle'), [
-            '*.apk',
-            '*.xapk',
-            '*.apks',
-            '*.ipa',
-            '*.wxapkg',
-            '*.har',
-            '*.so',
-            '*.dylib',
-            '*.dll',
-            '*.exe',
-          ])) || '',
-        ).trim()
-      } else {
-        picked = await pickAPKFile()
-      }
-      if (picked) {
-        formTargetApk = picked
-        const inferred = inferPlatformFromPath(picked)
-        if (inferred) {
-          formPlatform = inferred
-        }
-        if (!formName.trim()) {
-          const base = apkBasename(picked).replace(
-            /\.(apk|xapk|apks|aab|ipa|wxapkg|har|so|dylib|dll|exe)$/i,
-            '',
-          )
-          if (base) formName = base
-        }
-      }
-    } catch (err) {
-      toast.error(
-        translate('workspace.toast.actionFailed', { error: err?.message || String(err) }),
-      )
+  function handleModalApkPicked(e) {
+    const picked = String(e?.detail?.value || '').trim()
+    if (!picked) return
+    formTargetApk = picked
+    const inferred = inferPlatformFromPath(picked)
+    if (inferred) {
+      formPlatform = inferred
     }
-  }
-
-  async function handlePickTargetSo() {
-    try {
-      const app = window?.go?.wailsgui?.App
-      if (typeof app?.OpenFileDialog !== 'function') {
-        toast.warning(translate('pipeline.errors.filePickerUnavailable'))
-        return
-      }
-      const picked = String(
-        (await app.OpenFileDialog(translate('pipeline.modal.pickBinaryTitle'), [
-          '*.so',
-          '*.dylib',
-          '*.dll',
-          '*.dex',
-          '*.bin',
-        ])) || '',
-      ).trim()
-      if (picked) {
-        formTargetSo = picked
-      }
-    } catch (err) {
-      toast.error(
-        translate('workspace.toast.actionFailed', { error: err?.message || String(err) }),
+    if (!formName.trim()) {
+      const base = apkBasename(picked).replace(
+        /\.(apk|xapk|apks|aab|ipa|wxapkg|har|so|dylib|dll|exe)$/i,
+        '',
       )
+      if (base) formName = base
     }
   }
 
@@ -714,131 +680,18 @@
 <svelte:window on:keydown={handleWindowKeydown} />
 
 <section class="ws-hub">
-  <!-- Top Header Strip -->
-  <header class="hub-header">
-    <div class="header-left">
-      <div class="title-row">
-        <span class="title-icon" aria-hidden="true">
-          <Icon name="layers" size={16} strokeWidth={1.8} />
-        </span>
-        <h2 class="hub-title">{$t('workspace.hub.title')}</h2>
-        <span class="count-pill mono tabular-nums">
-          {$t('workspace.hub.countBadge', { count: $workspacesList.length })}
-        </span>
-      </div>
-      <p class="hub-subtitle">{$t('workspace.hub.subtitle')}</p>
-    </div>
+  <!-- Single Unified 38px Workspace Toolbar -->
+  <header class="ws-toolbar">
+    <div class="toolbar-left">
+      <SegmentedTabs
+        items={subViewTabItems}
+        bind:active={activeSubView}
+        variant="segmented"
+        size="xs"
+        ariaLabel={$t('workspace.hub.views.ariaLabel')}
+      />
 
-    <div class="header-right">
-      {#if $activeWorkspace?.workspace_dir}
-        <div
-          class="active-dir-pill"
-          title={maskTooltipPath($activeWorkspace.workspace_dir, $privacyConfig, { isDir: true })}
-        >
-          <Icon name="folder" size={13} />
-          <span class="dir-label">{$t('workspace.hub.activeFolderLabel')}:</span>
-          <button
-            type="button"
-            class="dir-path-btn mono truncate"
-            class:privacy-blur-target={$privacyConfig.enabled}
-            title={$t('workspace.hub.copyPath')}
-            on:click={() =>
-              copyToClipboard(
-                $activeWorkspace.workspace_dir,
-                translate('workspace.toast.pathCopied'),
-              )}
-          >
-            {$privacyConfig.enabled
-              ? maskLocalPath($activeWorkspace.workspace_dir, $privacyConfig, { isDir: true })
-              : shortenWorkspacePath($activeWorkspace.workspace_dir, 42)}
-          </button>
-          <button
-            type="button"
-            class="dir-mini-btn"
-            title={$t('workspace.hub.copyPath')}
-            aria-label={$t('workspace.hub.copyPath')}
-            on:click={() =>
-              copyToClipboard(
-                $activeWorkspace.workspace_dir,
-                translate('workspace.toast.pathCopied'),
-              )}
-          >
-            <Icon name="copy" size={12} />
-          </button>
-          <button
-            type="button"
-            class="dir-mini-btn"
-            title={$t('workspace.hub.openFinder')}
-            aria-label={$t('workspace.hub.openFinder')}
-            on:click={() => handleOpenFinder($activeWorkspace)}
-          >
-            <Icon name="external-link" size={12} />
-          </button>
-          {#if typeof onOpenTerminal === 'function'}
-            <button
-              type="button"
-              class="dir-mini-btn"
-              title={$t('workspace.hub.openTerminal')}
-              aria-label={$t('workspace.hub.openTerminal')}
-              on:click={() => handleOpenTerminal($activeWorkspace)}
-            >
-              <Icon name="terminal" size={12} />
-            </button>
-          {/if}
-        </div>
-      {/if}
-
-      <div class="header-actions">
-        <Button
-          variant="secondary"
-          size="sm"
-          icon="refresh"
-          loading={$workspacesLoading}
-          on:click={handleRefreshAll}
-        >
-          {$t('workspace.hub.refresh')}
-        </Button>
-        <Button variant="primary" size="sm" icon="plus" on:click={openCreateModal}>
-          {$t('workspace.hub.createBtn')}
-        </Button>
-      </div>
-    </div>
-  </header>
-
-  <!-- Sub-View Switcher Strip -->
-  <div class="subview-bar">
-    <div class="segmented" role="tablist" aria-label={$t('workspace.hub.views.ariaLabel')}>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeSubView === 'board'}
-        class="seg-btn"
-        class:active={activeSubView === 'board'}
-        on:click={() => (activeSubView = 'board')}
-      >
-        <Icon name="layers" size={13} />
-        <span>{$t('workspace.hub.views.board')}</span>
-        <span class="seg-badge mono tabular-nums">{$workspacesList.length}</span>
-      </button>
-
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeSubView === 'files'}
-        class="seg-btn"
-        class:active={activeSubView === 'files'}
-        on:click={() => (activeSubView = 'files')}
-      >
-        <Icon name="folder" size={13} />
-        <span>{$t('workspace.hub.views.files')}</span>
-        {#if $activeWorkspace}
-          <span class="seg-badge mono tabular-nums">{$activeWorkspace.total_files}</span>
-        {/if}
-      </button>
-    </div>
-
-    {#if activeSubView === 'board'}
-      <div class="board-controls">
+      {#if activeSubView === 'board'}
         <div class="filter-pills">
           <button
             type="button"
@@ -877,42 +730,77 @@
             <span class="pill-num mono tabular-nums">{boardCounts.completed}</span>
           </button>
         </div>
-
-        <div class="search-box">
-          <span class="search-ico" aria-hidden="true">
-            <Icon name="search" size={13} />
+      {:else if $activeWorkspace}
+        <div class="files-ws-meta">
+          <span class="ws-meta-name truncate">{$activeWorkspace.name}</span>
+          <span class="ws-meta-stats mono tabular-nums">
+            {$t('workspace.hub.files.statsSummary', {
+              files: $workspaceFiles?.stats?.total_files ?? allFileEntries.length,
+              size: formatBytes($workspaceFiles?.stats?.total_bytes ?? $activeWorkspace.total_bytes),
+            })}
           </span>
-          <input
-            type="text"
-            class="cap-input search-input"
+        </div>
+      {/if}
+    </div>
+
+    <div class="toolbar-right">
+      {#if activeSubView === 'board'}
+        <div class="toolbar-search">
+          <SearchInput
             bind:value={boardSearch}
+            size="xs"
             placeholder={$t('workspace.hub.board.searchPlaceholder')}
           />
-          {#if boardSearch}
-            <button
-              type="button"
-              class="search-clear"
-              aria-label={$t('workspace.hub.board.resetFilter')}
-              on:click={() => (boardSearch = '')}
-            >
-              <Icon name="x" size={12} />
-            </button>
-          {/if}
         </div>
-      </div>
-    {:else if $activeWorkspace}
-      <div class="files-ws-meta">
-        <span class="ws-meta-label">{$t('workspace.hub.files.workspaceLabel')}:</span>
-        <span class="ws-meta-name">{$activeWorkspace.name}</span>
-        <span class="ws-meta-stats mono tabular-nums">
-          {$t('workspace.hub.files.statsSummary', {
-            files: $workspaceFiles?.stats?.total_files ?? allFileEntries.length,
-            size: formatBytes($workspaceFiles?.stats?.total_bytes ?? $activeWorkspace.total_bytes),
-          })}
-        </span>
-      </div>
-    {/if}
-  </div>
+      {:else if $activeWorkspace}
+        <div class="toolbar-search">
+          <SearchInput
+            bind:value={fileSearch}
+            size="xs"
+            placeholder={$t('workspace.hub.files.searchPlaceholder')}
+          />
+        </div>
+      {/if}
+
+      <Button
+        variant="secondary"
+        size="xs"
+        icon="folder"
+        disabled={!$activeWorkspace?.workspace_dir}
+        title={$t('workspace.hub.openFinder')}
+        on:click={handleOpenActiveDir}
+      >
+        {$t('workspace.hub.openFinder')}
+      </Button>
+
+      {#if typeof onOpenTerminal === 'function' && $activeWorkspace}
+        <Button
+          variant="ghost"
+          size="xs"
+          icon="terminal"
+          iconOnly={true}
+          title={$t('workspace.hub.openTerminal')}
+          aria-label={$t('workspace.hub.openTerminal')}
+          on:click={() => handleOpenTerminal($activeWorkspace)}
+        />
+      {/if}
+
+      <Button
+        variant="ghost"
+        size="xs"
+        icon="refresh"
+        iconOnly={true}
+        loading={$workspacesLoading || $workspaceFilesLoading}
+        title={$t('workspace.hub.refresh')}
+        aria-label={$t('workspace.hub.refresh')}
+        on:click={handleRefreshAll}
+      />
+
+      <Button variant="primary" size="xs" icon="plus" on:click={openCreateModal}>
+        {$t('workspace.hub.createBtn')}
+      </Button>
+    </div>
+  </header>
 
   <!-- Main Content Region -->
   {#if activeSubView === 'board'}
@@ -1101,10 +989,10 @@
                         : '—'}
                       on:click={() =>
                         ws.workspace_dir &&
-                        copyToClipboard(
-                          ws.workspace_dir,
-                          translate('workspace.toast.pathCopied'),
-                        )}
+                        copyTextWithFeedback(ws.workspace_dir, {
+                          maskPrivacy: true,
+                          label: translate('workspace.toast.pathCopied'),
+                        })}
                     >
                       {ws.workspace_dir
                         ? ($privacyConfig.enabled
@@ -1272,7 +1160,7 @@
           </Button>
         </EmptyState>
       {:else}
-        <!-- File Explorer Toolbar -->
+        <!-- File Category Filter Strip -->
         <div class="files-toolbar">
           <div class="cat-pills">
             {#each FILE_CATEGORY_TABS as cat (cat)}
@@ -1299,50 +1187,6 @@
                 <span class="pill-num mono tabular-nums">{fileCategoryCounts.root}</span>
               </button>
             {/if}
-          </div>
-
-          <div class="files-toolbar-right">
-            <div class="search-box compact">
-              <span class="search-ico" aria-hidden="true">
-                <Icon name="search" size={12} />
-              </span>
-              <input
-                type="text"
-                class="cap-input search-input"
-                bind:value={fileSearch}
-                placeholder={$t('workspace.hub.files.searchPlaceholder')}
-              />
-              {#if fileSearch}
-                <button
-                  type="button"
-                  class="search-clear"
-                  aria-label={$t('workspace.hub.board.resetFilter')}
-                  on:click={() => (fileSearch = '')}
-                >
-                  <Icon name="x" size={11} />
-                </button>
-              {/if}
-            </div>
-
-            <Button
-              variant="secondary"
-              size="xs"
-              icon="refresh"
-              loading={$workspaceFilesLoading}
-              on:click={() => loadFilesForActive($activeWorkspace.id)}
-            >
-              {$t('workspace.hub.files.refreshFiles')}
-            </Button>
-
-            <Button
-              variant="secondary"
-              size="xs"
-              icon="external-link"
-              disabled={!$activeWorkspace.workspace_dir}
-              on:click={() => handleOpenFinder($activeWorkspace)}
-            >
-              {$t('workspace.hub.files.openFinder')}
-            </Button>
           </div>
         </div>
 
@@ -1423,77 +1267,39 @@
                 title={$t('workspace.hub.files.selectFileTitle')}
                 description={$t('workspace.hub.files.selectFileDesc')}
               />
-            {:else}
-              <div class="preview-header">
-                <div class="preview-path-block">
-                  <div class="preview-path-row">
-                    <Icon
-                      name={selectedFileEntry ? fileIconName(selectedFileEntry) : 'file-text'}
-                      size={14}
-                    />
-                    <span class="preview-rel-path mono truncate" title={selectedFilePath}>
-                      {selectedFilePath}
-                    </span>
-                    {#if filePreview?.category || selectedFileEntry?.category}
-                      <span class="soft-pill tone-neutral mono">
-                        {filePreview?.category || selectedFileEntry?.category}
-                      </span>
-                    {/if}
-                  </div>
-                  <div class="preview-meta mono tabular-nums">
-                    <span>
-                      {formatBytes(filePreview?.size_bytes ?? selectedFileEntry?.size_bytes ?? 0)}
-                    </span>
-                    {#if !filePreview?.is_binary && previewLines.length > 0}
-                      <span>·</span>
-                      <span>
-                        {$t('workspace.hub.files.linesCount', { count: previewLines.length })}
-                      </span>
-                    {/if}
-                    {#if filePreview?.mod_time || selectedFileEntry?.mod_time}
-                      <span>·</span>
-                      <span>{formatTime(filePreview?.mod_time || selectedFileEntry?.mod_time)}</span>
-                    {/if}
-                  </div>
-                </div>
-
-                <div class="preview-actions">
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    icon="copy"
-                    on:click={() =>
-                      copyToClipboard(
-                        fullSelectedFilePath(),
-                        translate('workspace.toast.pathCopied'),
-                      )}
-                  >
-                    {$t('workspace.hub.files.copyPath')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    icon="file-text"
-                    disabled={!filePreview || filePreview.is_binary}
-                    on:click={() =>
-                      copyToClipboard(
-                        filePreview?.content || '',
-                        translate('workspace.toast.contentCopied'),
-                      )}
-                  >
-                    {$t('workspace.hub.files.copyContent')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    icon="external-link"
-                    on:click={() => handleOpenFinder($activeWorkspace, selectedFilePath)}
-                  >
-                    {$t('workspace.hub.files.revealFinder')}
-                  </Button>
-                </div>
+            {:else if filePreviewLoading}
+              <div class="preview-status">
+                <span class="preview-spinner" aria-hidden="true"></span>
+                <span>{$t('workspace.hub.files.loadingFile')}</span>
               </div>
-
+            {:else if filePreviewError}
+              <div class="preview-error">
+                <Icon name="alert-circle" size={16} />
+                <span>
+                  {$t('workspace.hub.files.readError', { error: filePreviewError })}
+                </span>
+              </div>
+            {:else if filePreview?.is_binary}
+              <div class="binary-card">
+                <div class="binary-icon">
+                  <Icon name="box" size={24} strokeWidth={1.6} />
+                </div>
+                <h4 class="binary-title">{$t('workspace.hub.files.binaryTitle')}</h4>
+                <p class="binary-desc">
+                  {$t('workspace.hub.files.binaryDesc', {
+                    size: formatBytes(filePreview.size_bytes),
+                  })}
+                </p>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  icon="external-link"
+                  on:click={() => handleOpenFinder($activeWorkspace, selectedFilePath)}
+                >
+                  {$t('workspace.hub.files.revealFinder')}
+                </Button>
+              </div>
+            {:else}
               {#if filePreview?.truncated}
                 <div class="preview-notice">
                   <Icon name="info" size={13} />
@@ -1501,53 +1307,47 @@
                 </div>
               {/if}
 
-              <div class="preview-body">
-                {#if filePreviewLoading}
-                  <div class="preview-status">
-                    <span class="preview-spinner" aria-hidden="true"></span>
-                    <span>{$t('workspace.hub.files.loadingFile')}</span>
-                  </div>
-                {:else if filePreviewError}
-                  <div class="preview-error">
-                    <Icon name="alert-circle" size={16} />
-                    <span>
-                      {$t('workspace.hub.files.readError', { error: filePreviewError })}
+              <div class="preview-viewer-wrap">
+                <CodePayloadViewer
+                  content={filePreview?.content || ''}
+                  title={selectedFilePath}
+                  language={filePreview?.category || selectedFileEntry?.category || ''}
+                  filename={selectedFileName}
+                  lineNumbers={true}
+                  searchable={true}
+                  privacyMask={true}
+                  maxHeight="100%"
+                  emptyText={$t('workspace.hub.files.emptyFileContent')}
+                >
+                  <svelte:fragment slot="actions">
+                    <span class="preview-meta-chip mono tabular-nums">
+                      {formatBytes(filePreview?.size_bytes ?? selectedFileEntry?.size_bytes ?? 0)}
+                      {#if filePreview?.mod_time || selectedFileEntry?.mod_time}
+                        · {formatTime(filePreview?.mod_time || selectedFileEntry?.mod_time)}
+                      {/if}
                     </span>
-                  </div>
-                {:else if filePreview?.is_binary}
-                  <div class="binary-card">
-                    <div class="binary-icon">
-                      <Icon name="box" size={24} strokeWidth={1.6} />
-                    </div>
-                    <h4 class="binary-title">{$t('workspace.hub.files.binaryTitle')}</h4>
-                    <p class="binary-desc">
-                      {$t('workspace.hub.files.binaryDesc', {
-                        size: formatBytes(filePreview.size_bytes),
-                      })}
-                    </p>
                     <Button
-                      variant="secondary"
-                      size="sm"
+                      variant="ghost"
+                      size="xs"
+                      icon="copy"
+                      on:click={() =>
+                        copyTextWithFeedback(fullSelectedFilePath(), {
+                          maskPrivacy: true,
+                          label: translate('workspace.toast.pathCopied'),
+                        })}
+                    >
+                      {$t('workspace.hub.files.copyPath')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
                       icon="external-link"
                       on:click={() => handleOpenFinder($activeWorkspace, selectedFilePath)}
                     >
                       {$t('workspace.hub.files.revealFinder')}
                     </Button>
-                  </div>
-                {:else if previewLines.length === 0}
-                  <div class="preview-empty-text">
-                    {$t('workspace.hub.files.emptyFileContent')}
-                  </div>
-                {:else}
-                  <div class="code-viewer mono">
-                    {#each previewLines as line, idx (idx)}
-                      <div class="code-line">
-                        <span class="line-no tabular-nums">{idx + 1}</span>
-                        <span class="line-text">{maskPathsInText(line, $privacyConfig) || ' '}</span>
-                      </div>
-                    {/each}
-                  </div>
-                {/if}
+                  </svelte:fragment>
+                </CodePayloadViewer>
               </div>
             {/if}
           </div>
@@ -1639,19 +1439,16 @@
           </div>
 
           {#if formDirMode === 'custom'}
-            <div class="path-picker-row">
-              <input
-                type="text"
-                class="cap-input full-input mono"
-                class:privacy-blur-target={$privacyConfig.enabled && Boolean(formWorkspaceDir)}
-                bind:value={formWorkspaceDir}
-                placeholder={$t('workspace.hub.modal.dirPathPlaceholder')}
-                aria-label={$t('workspace.hub.modal.dirPathLabel')}
-              />
-              <Button variant="secondary" size="sm" icon="folder" on:click={handlePickFolder}>
-                {$t('workspace.hub.modal.pickFolderBtn')}
-              </Button>
-            </div>
+            <PathPickerInput
+              bind:value={formWorkspaceDir}
+              mode="dir"
+              icon="folder"
+              size="sm"
+              title={$t('workspace.hub.modal.pickFolderBtn')}
+              placeholder={$t('workspace.hub.modal.dirPathPlaceholder')}
+              ariaLabel={$t('workspace.hub.modal.dirPathLabel')}
+              on:pick={handleModalDirPicked}
+            />
           {/if}
 
           {#if showMigrateCheckbox}
@@ -1686,19 +1483,17 @@
             {$t('workspace.hub.modal.apkLabel')}
             <span class="opt-tag">{$t('workspace.hub.modal.optionalTag')}</span>
           </label>
-          <div class="path-picker-row">
-            <input
-              id="ws-apk-input"
-              type="text"
-              class="cap-input full-input mono"
-              class:privacy-blur-target={$privacyConfig.enabled && Boolean(formTargetApk)}
-              bind:value={formTargetApk}
-              placeholder={$t('pipeline.modal.apkPathPlaceholder')}
-            />
-            <Button variant="secondary" size="sm" icon="folder" on:click={handlePickApk}>
-              {$t('pipeline.modal.browseBtn')}
-            </Button>
-          </div>
+          <PathPickerInput
+            bind:value={formTargetApk}
+            mode="file"
+            exts={WS_TARGET_EXTS}
+            icon="box"
+            size="sm"
+            inputId="ws-apk-input"
+            title={$t('pipeline.modal.pickTargetTitle')}
+            placeholder={$t('pipeline.modal.apkPathPlaceholder')}
+            on:pick={handleModalApkPicked}
+          />
         </div>
 
         <div class="form-row-2">
@@ -1721,23 +1516,16 @@
               {$t('workspace.hub.modal.targetSoLabel')}
               <span class="opt-tag">{$t('workspace.hub.modal.optionalTag')}</span>
             </label>
-            <div class="path-picker-row">
-              <input
-                id="ws-so-input"
-                type="text"
-                class="cap-input full-input mono"
-                bind:value={formTargetSo}
-                placeholder={$t('workspace.hub.modal.targetSoPlaceholder')}
-              />
-              <Button
-                variant="secondary"
-                size="sm"
-                icon="folder"
-                iconOnly={true}
-                title={$t('pipeline.modal.pickBinaryTitle')}
-                on:click={handlePickTargetSo}
-              />
-            </div>
+            <PathPickerInput
+              bind:value={formTargetSo}
+              mode="file"
+              exts={WS_BINARY_EXTS}
+              icon="cpu"
+              size="sm"
+              inputId="ws-so-input"
+              title={$t('pipeline.modal.pickBinaryTitle')}
+              placeholder={$t('workspace.hub.modal.targetSoPlaceholder')}
+            />
           </div>
         </div>
 
@@ -1820,204 +1608,36 @@
     color: var(--text-primary);
   }
 
-  /* Header Strip */
-  .hub-header {
+  /* Single Unified 38px Workspace Toolbar */
+  .ws-toolbar {
     flex-shrink: 0;
-    padding: 14px 18px 12px;
-    border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 14px;
-    flex-wrap: wrap;
-  }
-
-  .header-left {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    min-width: 0;
-  }
-
-  .title-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .title-icon {
-    width: 26px;
-    height: 26px;
-    border-radius: var(--radius-sm);
-    background: var(--accent-soft);
-    color: var(--accent);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-
-  .hub-title {
-    font-size: var(--text-md);
-    font-weight: 600;
-    letter-spacing: -0.01em;
-    color: var(--text-primary);
-  }
-
-  .count-pill {
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--text-secondary);
-    background: var(--bg-subtle);
-    padding: 2px 8px;
-    border-radius: var(--radius-full);
-  }
-
-  .hub-subtitle {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    padding-left: 34px;
-  }
-
-  .header-right {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-
-  .active-dir-pill {
-    height: 28px;
-    padding: 0 6px 0 9px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-app);
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    max-width: 420px;
-  }
-
-  .active-dir-pill :global(.cap-icon) {
-    color: var(--text-muted);
-  }
-
-  .dir-label {
-    color: var(--text-muted);
-    white-space: nowrap;
-  }
-
-  .dir-path-btn {
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    cursor: pointer;
-    max-width: 220px;
-    padding: 0;
-    text-align: left;
-  }
-
-  .dir-path-btn:hover {
-    color: var(--accent);
-  }
-
-  .dir-mini-btn {
-    width: 20px;
-    height: 20px;
-    border: none;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .dir-mini-btn:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .header-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  /* Sub-View Switcher Bar */
-  .subview-bar {
-    flex-shrink: 0;
-    padding: 9px 18px;
+    min-height: 38px;
+    padding: 5px 14px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-header);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-
-  .segmented {
-    display: inline-flex;
-    align-items: center;
-    padding: 3px;
-    border-radius: var(--radius-md);
-    background: var(--bg-app);
-    border: 1px solid var(--border-subtle);
-    gap: 2px;
-  }
-
-  .seg-btn {
-    height: 26px;
-    padding: 0 11px;
-    border: none;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .seg-btn:hover {
-    color: var(--text-primary);
-  }
-
-  .seg-btn.active {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    box-shadow: var(--shadow-sm);
-    font-weight: 600;
-  }
-
-  .seg-btn.active :global(.cap-icon) {
-    color: var(--accent);
-  }
-
-  .seg-badge {
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-    background: var(--bg-subtle);
-    padding: 1px 5px;
-    border-radius: var(--radius-full);
-  }
-
-  .board-controls {
-    display: flex;
-    align-items: center;
     gap: 10px;
     flex-wrap: wrap;
+  }
+
+  .toolbar-left,
+  .toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .toolbar-right {
+    margin-left: auto;
+  }
+
+  .toolbar-search {
+    width: 210px;
+    min-width: 150px;
   }
 
   .filter-pills,
@@ -2060,65 +1680,19 @@
     opacity: 0.8;
   }
 
-  .search-box {
-    position: relative;
-    width: 240px;
-  }
-
-  .search-box.compact {
-    width: 200px;
-  }
-
-  .search-ico {
-    position: absolute;
-    left: 9px;
-    top: 50%;
-    transform: translateY(-50%);
-    color: var(--text-muted);
-    display: inline-flex;
-    pointer-events: none;
-  }
-
-  .search-input {
-    width: 100%;
-    height: 26px;
-    padding: 0 24px 0 28px;
-    font-size: var(--text-xs);
-  }
-
-  .search-clear {
-    position: absolute;
-    right: 5px;
-    top: 50%;
-    transform: translateY(-50%);
-    width: 18px;
-    height: 18px;
-    border: none;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-  }
-
-  .search-clear:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
   .files-ws-meta {
     display: inline-flex;
     align-items: center;
     gap: 8px;
     font-size: var(--text-xs);
     color: var(--text-muted);
+    min-width: 0;
   }
 
   .ws-meta-name {
     font-weight: 600;
     color: var(--text-primary);
+    max-width: 180px;
   }
 
   .ws-meta-stats {
@@ -2651,20 +2225,13 @@
 
   .files-toolbar {
     flex-shrink: 0;
-    padding: 8px 16px;
+    padding: 6px 14px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-
-  .files-toolbar-right {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
+    gap: 8px;
     flex-wrap: wrap;
   }
 
@@ -2820,63 +2387,9 @@
     background: var(--bg-app);
   }
 
-  .preview-header {
-    flex-shrink: 0;
-    padding: 10px 14px;
-    border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-
-  .preview-path-block {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    min-width: 0;
-    flex: 1;
-  }
-
-  .preview-path-row {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    min-width: 0;
-    color: var(--text-primary);
-  }
-
-  .preview-path-row :global(.cap-icon) {
-    color: var(--accent);
-  }
-
-  .preview-rel-path {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    min-width: 0;
-  }
-
-  .preview-meta {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-    padding-left: 21px;
-  }
-
-  .preview-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-
   .preview-notice {
     flex-shrink: 0;
-    padding: 7px 14px;
+    padding: 6px 12px;
     background: var(--status-warning-bg);
     border-bottom: 1px solid var(--status-warning-border);
     color: var(--status-warning);
@@ -2886,11 +2399,29 @@
     gap: 7px;
   }
 
-  .preview-body {
+  .preview-viewer-wrap {
     flex: 1;
     min-height: 0;
-    overflow: auto;
-    padding: 10px 0;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .preview-viewer-wrap > :global(.code-viewer) {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .preview-viewer-wrap :global(.viewer-body) {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .preview-meta-chip {
+    font-size: 10px;
+    color: var(--text-muted);
+    white-space: nowrap;
   }
 
   .preview-status {
@@ -2962,42 +2493,6 @@
     color: var(--text-muted);
     line-height: var(--leading-normal);
     margin-bottom: 6px;
-  }
-
-  .preview-empty-text {
-    padding: 24px;
-    font-size: var(--text-xs);
-    color: var(--text-faint);
-    text-align: center;
-  }
-
-  .code-viewer {
-    font-size: var(--text-xs);
-    line-height: var(--leading-relaxed);
-    min-width: max-content;
-  }
-
-  .code-line {
-    display: flex;
-    padding: 0 16px 0 0;
-  }
-
-  .code-line:hover {
-    background: var(--bg-subtle);
-  }
-
-  .line-no {
-    width: 48px;
-    padding-right: 12px;
-    text-align: right;
-    color: var(--text-faint);
-    user-select: none;
-    flex-shrink: 0;
-  }
-
-  .line-text {
-    white-space: pre;
-    color: var(--text-primary);
   }
 
   /* ==================== Modal Overlay ==================== */
@@ -3115,29 +2610,6 @@
     height: 32px;
   }
 
-  .cap-textarea {
-    width: 100%;
-    padding: 8px 10px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    color: var(--text-primary);
-    font-size: var(--text-sm);
-    line-height: var(--leading-normal);
-    resize: vertical;
-    outline: none;
-    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
-  }
-
-  .cap-textarea::placeholder {
-    color: var(--text-faint);
-  }
-
-  .cap-textarea:focus {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
   .dir-mode-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
@@ -3188,12 +2660,6 @@
     font-size: var(--text-2xs);
     color: var(--text-muted);
     line-height: var(--leading-tight);
-  }
-
-  .path-picker-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
   }
 
   .migrate-check {

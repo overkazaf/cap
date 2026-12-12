@@ -12,8 +12,10 @@
     openWorkspaceInFinder,
     shortenWorkspacePath,
   } from '../lib/workspaceState.js'
+  import { activeRECase } from '../lib/notebookState.js'
   import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
   import Icon from './Icon.svelte'
+  import SearchInput from './ui/SearchInput.svelte'
 
   export let onManageAll = null
   export let onOpenCreate = null
@@ -57,6 +59,10 @@
 
   $: activeHasBlockers = Boolean($activeWorkspace && $activeWorkspace.pending_blockers > 0)
 
+  $: displayContextName =
+    $activeWorkspace?.name || $activeRECase?.name || $t('workspace.switcher.emptyName')
+  $: hasActiveContext = Boolean($activeWorkspace || $activeRECase?.name)
+
   $: triggerTooltip = $activeWorkspace
     ? $t('workspace.switcher.tooltipWithPath', {
         name: $activeWorkspace.name,
@@ -64,7 +70,9 @@
           ? maskTooltipPath($activeWorkspace.workspace_dir, $privacyConfig, { isDir: true }) || '—'
           : shortenWorkspacePath($activeWorkspace.workspace_dir, 56) || '—',
       })
-    : $t('workspace.switcher.tooltipEmpty')
+    : $activeRECase?.name
+      ? $activeRECase.name
+      : $t('workspace.switcher.tooltipEmpty')
 
   async function toggleOpen() {
     open = !open
@@ -181,7 +189,7 @@
     type="button"
     class="ws-trigger"
     class:open
-    class:has-active={Boolean($activeWorkspace)}
+    class:has-active={hasActiveContext}
     aria-haspopup="menu"
     aria-expanded={open}
     aria-label={$t('workspace.switcher.triggerAria')}
@@ -189,11 +197,11 @@
     on:click|stopPropagation={toggleOpen}
   >
     <span class="trigger-icon" aria-hidden="true">
-      <Icon name={$activeWorkspace ? 'folder' : 'layers'} size={13} strokeWidth={1.8} />
+      <Icon name={hasActiveContext ? 'folder' : 'layers'} size={13} strokeWidth={1.8} />
     </span>
 
     <span class="trigger-name truncate">
-      {$activeWorkspace?.name || $t('workspace.switcher.emptyName')}
+      {displayContextName}
     </span>
 
     {#if $activeWorkspace}
@@ -249,26 +257,12 @@
 
       {#if showSearch}
         <div class="pop-search-wrap">
-          <span class="search-icon" aria-hidden="true">
-            <Icon name="search" size={12} />
-          </span>
-          <input
-            bind:this={searchInputEl}
-            type="text"
-            class="pop-search-input"
+          <SearchInput
             bind:value={searchQuery}
+            bind:inputEl={searchInputEl}
+            size="xs"
             placeholder={$t('workspace.switcher.searchPlaceholder')}
           />
-          {#if searchQuery}
-            <button
-              type="button"
-              class="search-clear"
-              aria-label={$t('workspace.hub.board.resetFilter')}
-              on:click={() => (searchQuery = '')}
-            >
-              <Icon name="x" size={11} />
-            </button>
-          {/if}
         </div>
       {/if}
 
@@ -421,16 +415,16 @@
   }
 
   .ws-trigger {
-    height: 28px;
-    max-width: 224px;
-    padding: 0 8px 0 9px;
+    height: 26px;
+    max-width: 220px;
+    padding: 0 7px 0 8px;
     border: 1px solid var(--border-default);
     border-radius: var(--radius-full);
     background: var(--bg-surface);
     color: var(--text-secondary);
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     font-size: var(--text-xs);
     font-weight: 500;
     cursor: pointer;
@@ -587,61 +581,8 @@
   }
 
   .pop-search-wrap {
-    padding: 8px 10px 6px;
+    padding: 7px 10px 6px;
     border-bottom: 1px solid var(--border-subtle);
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    position: relative;
-  }
-
-  .search-icon {
-    position: absolute;
-    left: 18px;
-    display: inline-flex;
-    color: var(--text-muted);
-    pointer-events: none;
-  }
-
-  .pop-search-input {
-    width: 100%;
-    height: 28px;
-    padding: 0 26px 0 26px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-input);
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    outline: none;
-    transition: border-color var(--transition-fast);
-  }
-
-  .pop-search-input::placeholder {
-    color: var(--text-faint);
-  }
-
-  .pop-search-input:focus {
-    border-color: var(--accent-border);
-  }
-
-  .search-clear {
-    position: absolute;
-    right: 16px;
-    width: 18px;
-    height: 18px;
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    border-radius: var(--radius-xs);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-  }
-
-  .search-clear:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
   }
 
   .pop-list {

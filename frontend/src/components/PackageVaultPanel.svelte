@@ -3,7 +3,9 @@
   import '../lib/locales/pkgVault.js'
   import { t, translate } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard, formatDuration } from '../lib/format.js'
+  import { formatDuration } from '../lib/format.js'
+  import { copyTextWithFeedback, revealPathInSystem } from '../lib/exportUtils.js'
+  import { refreshDevicesShared } from '../lib/workbenchContext.js'
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
   import { refreshPipelineSnapshot, jumpToPipelineStage } from '../lib/pipelineState.js'
   import { openRELab } from '../lib/reLabState.js'
@@ -34,6 +36,7 @@
     refreshPackages,
     pickAndImportPackage,
     downloadPackageURL,
+    scanPackageDir,
     pickAndScanPackageDir,
     listDeviceApps,
     pullDeviceAPK,
@@ -43,7 +46,6 @@
     deletePkg,
     openPkgFolder,
     bindPkgToCase,
-    listConnectedAndroidDevices,
     subscribePkgDownloadProgress,
     hasWxapkgRpc,
     listWxapkgFiles,
@@ -56,12 +58,23 @@
   import Badge from './Badge.svelte'
   import Button from './Button.svelte'
   import EmptyState from './EmptyState.svelte'
+  import MetricStrip from './ui/MetricStrip.svelte'
+  import SegmentedTabs from './ui/SegmentedTabs.svelte'
+  import SearchInput from './ui/SearchInput.svelte'
+  import CollapsibleDrawer from './ui/CollapsibleDrawer.svelte'
+  import PathPickerInput from './ui/PathPickerInput.svelte'
+  import ToggleSwitch from './ui/ToggleSwitch.svelte'
+  import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
+  import REHandoffBar from './ui/REHandoffBar.svelte'
 
   export let onBindAndIntake = null
   export let onLaunchSwarm = null
 
   let destroyed = false
   let unsubDownload = null
+  let importMenuOpen = false
+  let importMenuEl = null
+  let importOptionsOpen = false
 
   // Filter state
   let activePlatform = 'all'
@@ -223,13 +236,184 @@
       : selectedPkg.native_libs.slice(0, 8)
     : []
 
-  $: maskedVaultDir = $pkgVaultDir
-    ? maskLocalPath($pkgVaultDir, $privacyConfig, { isDir: true })
-    : ''
+  $: vaultMetricItems = [
+    {
+      id: 'all',
+      label: $t('pkgVault.metrics.total'),
+      value: $pkgVaultCounts.total,
+      icon: 'layers',
+      tone: 'accent',
+      onClick: () => (activePlatform = 'all'),
+    },
+    {
+      id: 'android',
+      label: $t('pkgVault.metrics.android'),
+      value: $pkgVaultCounts.platforms.android || 0,
+      icon: 'smartphone',
+      tone: 'success',
+      onClick: () => (activePlatform = 'android'),
+    },
+    {
+      id: 'ios',
+      label: $t('pkgVault.metrics.ios'),
+      value: $pkgVaultCounts.platforms.ios || 0,
+      icon: 'cpu',
+      tone: 'purple',
+      onClick: () => (activePlatform = 'ios'),
+    },
+    {
+      id: 'other',
+      label: $t('pkgVault.metrics.other'),
+      value: otherPlatformsCount,
+      icon: 'globe',
+      tone: 'info',
+      onClick: () => (activePlatform = activePlatform === 'miniapp' ? 'web' : 'miniapp'),
+    },
+  ]
 
-  $: maskedVaultDirTooltip = $pkgVaultDir
-    ? maskTooltipPath($pkgVaultDir, $privacyConfig, { isDir: true })
-    : ''
+  $: platformTabItems = PKG_PLATFORMS.map((plat) => {
+    const meta = getPlatformBadgeMeta(plat)
+    return {
+      id: plat,
+      label: $t(meta.labelKey),
+      icon: meta.icon,
+      count: platformCount(plat, $pkgVaultCounts, $pkgVaultItems),
+    }
+  })
+
+  $: pullScopeItems = [
+    { id: 'third', label: $t('pkgVault.pullDrawer.thirdPartyOnly') },
+    { id: 'all', label: $t('pkgVault.pullDrawer.allApps') },
+  ]
+
+  $: pkgQuickActions = buildPkgQuickActions(
+    selectedPkg,
+    bindingAction,
+    wxListing,
+    importingHar,
+    $t,
+  )
+
+  $: wxFileName = wxSelectedPath ? wxSelectedPath.split('/').pop() || 'wx-entry.js' : ''
+
+  function buildPkgQuickActions(pkg, curBindingAction, curWxListing, curImportingHar, _t) {
+    if (!pkg) return []
+    const busy = Boolean(curBindingAction)
+    const swarmAction = {
+      id: 'swarm',
+      label: _t('pkgVault.pipelineActions.launchSwarmBtn'),
+      icon: 'sparkles',
+      primary: true,
+      tone: 'secondary',
+      loading: curBindingAction === 'swarm',
+      disabled: busy && curBindingAction !== 'swarm',
+      onClick: () => handlePipelineAction('swarm'),
+    }
+    if (pkg.platform === 'android') {
+      return [
+        {
+          id: 'intake',
+          label: _t('pkgVault.pipelineActions.bindAndIntakeBtn'),
+          icon: 'play',
+          primary: true,
+          tone: 'primary',
+          loading: curBindingAction === 'intake',
+          disabled: busy && curBindingAction !== 'intake',
+          onClick: () => handlePipelineAction('intake'),
+        },
+        swarmAction,
+        {
+          id: 'static',
+          label: _t('pkgVault.pipelineActions.staticReBtn'),
+          icon: 'file-code',
+          primary: true,
+          loading: curBindingAction === 'static',
+          disabled: busy && curBindingAction !== 'static',
+          onClick: () => handlePipelineAction('static'),
+        },
+        {
+          id: 'defense',
+          label: _t('pkgVault.pipelineActions.defenseAuditBtn'),
+          icon: 'shield',
+          loading: curBindingAction === 'defense',
+          disabled: busy && curBindingAction !== 'defense',
+          onClick: () => handlePipelineAction('defense'),
+        },
+      ]
+    }
+    if (pkg.platform === 'ios') {
+      return [
+        {
+          id: 'ios_analyze',
+          label: _t('pkgVault.pipelineActions.analyzeIosBtn'),
+          icon: 'cpu',
+          primary: true,
+          tone: 'primary',
+          loading: curBindingAction === 'ios_analyze',
+          disabled: busy && curBindingAction !== 'ios_analyze',
+          onClick: () => handlePipelineAction('ios_analyze'),
+        },
+        swarmAction,
+      ]
+    }
+    if (pkg.platform === 'miniapp') {
+      return [
+        {
+          id: 'wx_unpack',
+          label: _t('pkgVault.pipelineActions.wxapkgUnpackActionBtn'),
+          icon: 'puzzle',
+          primary: true,
+          tone: 'primary',
+          loading: curWxListing,
+          onClick: () => {
+            wxBrowserOpen = true
+            if (wxFiles.length === 0) void handleListWxFiles()
+          },
+        },
+        swarmAction,
+      ]
+    }
+    if (pkg.platform === 'web') {
+      return [
+        isHarPackage(pkg)
+          ? {
+              id: 'import_har',
+              label: curImportingHar
+                ? _t('pkgVault.pipelineActions.importingHarBtn')
+                : _t('pkgVault.pipelineActions.importHarBtn'),
+              icon: 'activity',
+              primary: true,
+              tone: 'primary',
+              loading: curImportingHar,
+              onClick: handleImportHarToFlows,
+            }
+          : {
+              id: 'web_recon',
+              label: _t('pkgVault.pipelineActions.webReconBtn'),
+              icon: 'globe',
+              primary: true,
+              tone: 'primary',
+              loading: curBindingAction === 'web_recon',
+              disabled: busy && curBindingAction !== 'web_recon',
+              onClick: () => handlePipelineAction('web_recon'),
+            },
+        swarmAction,
+      ]
+    }
+    return [
+      {
+        id: 'desktop_r2',
+        label: _t('pkgVault.pipelineActions.nativeStaticReBtn'),
+        icon: 'file-code',
+        primary: true,
+        tone: 'primary',
+        loading: curBindingAction === 'desktop_r2',
+        disabled: busy && curBindingAction !== 'desktop_r2',
+        onClick: () => handlePipelineAction('desktop_r2'),
+      },
+      swarmAction,
+    ]
+  }
 
   // ==================== Helpers ====================
   function syncEditorFromItem(item) {
@@ -487,17 +671,57 @@
     }
   }
 
+  async function handleScanSpecificDir(dirPath) {
+    const cleanDir = String(dirPath || '').trim()
+    if (!cleanDir || scanningDir) return
+    scanningDir = true
+    try {
+      const cat = defaultImportCategory !== 'all' ? defaultImportCategory : 'other'
+      const res = await scanPackageDir({
+        dir_path: cleanDir,
+        category: cat,
+        copy_into_vault: copyIntoVault,
+      })
+      if (destroyed || !res) return
+      if (res.packages?.length > 0) {
+        selectPackage(res.packages[0])
+      }
+      if (res.imported > 0) {
+        toast.success(
+          translate('pkgVault.toast.scanned', {
+            imported: res.imported,
+            skipped: res.skipped,
+            scanned: res.scanned,
+          }),
+        )
+      } else {
+        toast.info(
+          translate('pkgVault.toast.scanSkippedOnly', {
+            scanned: res.scanned,
+            skipped: res.skipped,
+          }),
+        )
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('pkgVault.errors.scanFailed', { error: safeErrorMessage(err) }))
+      }
+    } finally {
+      if (!destroyed) scanningDir = false
+    }
+  }
+
   async function loadAdbDevices() {
     if (loadingDevices) return
     loadingDevices = true
     try {
-      const list = await listConnectedAndroidDevices()
+      const list = await refreshDevicesShared({ force: true })
       if (!destroyed) {
-        adbDevices = list
-        if (pullSerial && !list.some((d) => d.serial === pullSerial)) {
+        adbDevices = Array.isArray(list) ? list : []
+        if (pullSerial && !adbDevices.some((d) => d.serial === pullSerial)) {
           pullSerial = ''
         }
-        if (installSerial && !list.some((d) => d.serial === installSerial)) {
+        if (installSerial && !adbDevices.some((d) => d.serial === installSerial)) {
           installSerial = ''
         }
       }
@@ -890,19 +1114,7 @@
   async function handleOpenWxOutDir(outDir) {
     const clean = String(outDir || '').trim()
     if (!clean) return
-    const app = window?.go?.wailsgui?.App
-    if (typeof app?.OpenFileInSystem === 'function') {
-      try {
-        await app.OpenFileInSystem(clean)
-        return
-      } catch (err) {
-        if (!destroyed) {
-          toast.error(translate('pkgVault.errors.openFolderFailed', { error: safeErrorMessage(err) }))
-        }
-        return
-      }
-    }
-    await copyToClipboard(clean, translate('pkgVault.toast.copiedPath'))
+    await revealPathInSystem(clean)
   }
 
   async function handleInstallToAndroid() {
@@ -938,9 +1150,17 @@
     }
   }
 
+  function handleWindowClick(e) {
+    if (importMenuOpen && importMenuEl && !importMenuEl.contains(e.target)) {
+      importMenuOpen = false
+    }
+  }
+
   function handleWindowKeydown(e) {
     if (e.key === 'Escape') {
-      if (confirmDeleteOpen) {
+      if (importMenuOpen) {
+        importMenuOpen = false
+      } else if (confirmDeleteOpen) {
         confirmDeleteOpen = false
       } else if (activeDrawer) {
         activeDrawer = ''
@@ -965,173 +1185,208 @@
   })
 </script>
 
-<svelte:window on:keydown={handleWindowKeydown} />
+<svelte:window on:keydown={handleWindowKeydown} on:click={handleWindowClick} />
 
 <div class="vault-root">
-  <!-- ==================== Top Header & Acquisition Bar ==================== -->
-  <section class="cap-card vault-hero">
-    <div class="hero-top">
-      <div class="hero-title-col">
-        <div class="hero-title-row">
-          <span class="hero-icon-badge">
-            <Icon name="box" size={16} />
-          </span>
-          <h2 class="hero-title">{$t('pkgVault.header.title')}</h2>
-          <Badge variant="accent" size="xs" mono={true}>
-            {$pkgVaultCounts.total}
-          </Badge>
-        </div>
-        <p class="hero-subtitle">{$t('pkgVault.header.subtitle')}</p>
+  <!-- ==================== Single 40px Action Toolbar ==================== -->
+  <header class="vault-toolbar">
+    <div class="toolbar-left">
+      <div class="import-split" bind:this={importMenuEl}>
+        <Button
+          variant="primary"
+          size="sm"
+          icon="upload"
+          loading={importingFile}
+          on:click={handleImportPackage}
+        >
+          {$t('pkgVault.actions.importBtn')}
+        </Button>
+        <button
+          type="button"
+          class="split-caret-btn"
+          class:open={importMenuOpen}
+          aria-haspopup="menu"
+          aria-expanded={importMenuOpen}
+          aria-label={$t('ui.more')}
+          title={$t('ui.more')}
+          on:click|stopPropagation={() => (importMenuOpen = !importMenuOpen)}
+        >
+          <Icon name="chevron-down" size={12} />
+        </button>
 
-        {#if $pkgVaultDir}
-          <div class="vault-dir-chip">
-            <Icon name="folder" size={12} />
-            <span class="vault-dir-label">{$t('pkgVault.header.vaultDirLabel')}:</span>
-            <code
-              class="vault-dir-path truncate"
-              class:privacy-blur-target={$privacyConfig.enabled}
-              title={maskedVaultDirTooltip}
-            >{maskedVaultDir}</code>
+        {#if importMenuOpen}
+          <div class="import-menu" role="menu">
             <button
               type="button"
-              class="mini-icon-btn"
-              title={$t('pkgVault.header.copyVaultDir')}
-              aria-label={$t('pkgVault.header.copyVaultDir')}
-              on:click={() => copyToClipboard($pkgVaultDir, $t('pkgVault.toast.copiedPath'))}
+              role="menuitem"
+              class="import-menu-item"
+              disabled={importingFile}
+              on:click={() => {
+                importMenuOpen = false
+                handleImportPackage()
+              }}
             >
-              <Icon name="copy" size={11} />
+              <Icon name="upload" size={13} />
+              <span>{$t('pkgVault.actions.importBtn')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="import-menu-item"
+              disabled={scanningDir}
+              on:click={() => {
+                importMenuOpen = false
+                handleScanFolder()
+              }}
+            >
+              <Icon name="folder" size={13} />
+              <span>{$t('pkgVault.actions.scanFolderBtn')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="import-menu-item"
+              class:active={activeDrawer === 'pull'}
+              on:click={() => {
+                importMenuOpen = false
+                toggleDrawer('pull')
+              }}
+            >
+              <Icon name="usb" size={13} />
+              <span>{$t('pkgVault.actions.pullDeviceBtn')}</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="import-menu-item"
+              class:active={activeDrawer === 'download'}
+              on:click={() => {
+                importMenuOpen = false
+                toggleDrawer('download')
+              }}
+            >
+              <Icon name="download" size={13} />
+              <span>{$t('pkgVault.actions.downloadUrlBtn')}</span>
             </button>
           </div>
         {/if}
       </div>
 
-      <div class="hero-controls">
-        <div class="import-defaults-row">
-          <label class="inline-select-wrap" for="vault-default-cat">
-            <span class="inline-select-label">{$t('pkgVault.filters.defaultCategoryLabel')}</span>
-            <select
-              id="vault-default-cat"
-              class="cap-input compact-select"
-              bind:value={defaultImportCategory}
-            >
-              {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
-                <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
-              {/each}
-            </select>
-          </label>
-
-          <label class="copy-vault-toggle" title={$t('pkgVault.filters.copyIntoVaultHint')}>
-            <input type="checkbox" bind:checked={copyIntoVault} />
-            <span>{$t('pkgVault.filters.copyIntoVault')}</span>
-          </label>
-        </div>
-
-        <div class="acquisition-btns">
-          <Button
-            variant="primary"
-            size="sm"
-            icon="upload"
-            loading={importingFile}
-            on:click={handleImportPackage}
-          >
-            {$t('pkgVault.actions.importBtn')}
-          </Button>
-
-          <Button
-            variant="secondary"
-            size="sm"
-            icon="folder"
-            loading={scanningDir}
-            on:click={handleScanFolder}
-          >
-            {$t('pkgVault.actions.scanFolderBtn')}
-          </Button>
-
-          <Button
-            variant="secondary"
-            size="sm"
-            icon="usb"
-            active={activeDrawer === 'pull'}
-            on:click={() => toggleDrawer('pull')}
-          >
-            {$t('pkgVault.actions.pullDeviceBtn')}
-          </Button>
-
-          <Button
-            variant="secondary"
-            size="sm"
-            icon="download"
-            active={activeDrawer === 'download'}
-            on:click={() => toggleDrawer('download')}
-          >
-            {$t('pkgVault.actions.downloadUrlBtn')}
-          </Button>
-
-          <Button
-            variant="ghost"
-            size="sm"
-            icon="refresh"
-            iconOnly={true}
-            loading={$pkgVaultLoading}
-            title={$t('pkgVault.header.refreshTooltip')}
-            on:click={handleRefresh}
-          />
-        </div>
-      </div>
+      <Button
+        variant="secondary"
+        size="sm"
+        icon="sliders"
+        active={importOptionsOpen}
+        on:click={() => (importOptionsOpen = !importOptionsOpen)}
+      >
+        {$t('ui.importOptions')}
+      </Button>
     </div>
 
-    <!-- Summary Metrics Strip -->
-    <div class="metrics-strip">
-      <div class="metric-tile">
-        <span class="metric-icon tone-accent"><Icon name="layers" size={14} /></span>
-        <div class="metric-body">
-          <span class="metric-val mono tabular-nums">{$pkgVaultCounts.total}</span>
-          <span class="metric-label">{$t('pkgVault.metrics.total')}</span>
-        </div>
+    <div class="toolbar-right">
+      <div class="toolbar-search-wrap">
+        <SearchInput
+          bind:value={searchQuery}
+          size="sm"
+          placeholder={$t('pkgVault.filters.searchPlaceholder')}
+        />
       </div>
 
-      <div class="metric-tile">
-        <span class="metric-icon tone-success"><Icon name="smartphone" size={14} /></span>
-        <div class="metric-body">
-          <span class="metric-val mono tabular-nums">{$pkgVaultCounts.platforms.android || 0}</span>
-          <span class="metric-label">{$t('pkgVault.metrics.android')}</span>
-        </div>
-      </div>
+      <button
+        type="button"
+        class="star-filter-btn"
+        class:active={starredOnly}
+        on:click={() => (starredOnly = !starredOnly)}
+      >
+        <Icon name="bookmark" size={12} />
+        <span>{$t('pkgVault.filters.starredOnly')}</span>
+      </button>
 
-      <div class="metric-tile">
-        <span class="metric-icon tone-purple"><Icon name="cpu" size={14} /></span>
-        <div class="metric-body">
-          <span class="metric-val mono tabular-nums">{$pkgVaultCounts.platforms.ios || 0}</span>
-          <span class="metric-label">{$t('pkgVault.metrics.ios')}</span>
-        </div>
-      </div>
+      <Button
+        variant="ghost"
+        size="sm"
+        icon="refresh"
+        iconOnly={true}
+        loading={$pkgVaultLoading}
+        title={$t('pkgVault.header.refreshTooltip')}
+        on:click={handleRefresh}
+      />
+    </div>
+  </header>
 
-      <div class="metric-tile">
-        <span class="metric-icon tone-info"><Icon name="globe" size={14} /></span>
-        <div class="metric-body">
-          <span class="metric-val mono tabular-nums">{otherPlatformsCount}</span>
-          <span class="metric-label">{$t('pkgVault.metrics.other')}</span>
-        </div>
+  <!-- ==================== Sleek 32px MetricStrip ==================== -->
+  <MetricStrip items={vaultMetricItems} compact={true}>
+    <svelte:fragment slot="right">
+      <span class="count-hint mono tabular-nums">
+        {$t('pkgVault.filters.showingCount', {
+          shown: filteredPackages.length,
+          total: $pkgVaultItems.length,
+        })}
+      </span>
+      {#if hasActiveFilters}
+        <Button variant="ghost" size="xs" on:click={resetFilters}>
+          {$t('pkgVault.filters.resetFilters')}
+        </Button>
+      {/if}
+    </svelte:fragment>
+  </MetricStrip>
+
+  <!-- ==================== Collapsible Import Options Drawer ==================== -->
+  <CollapsibleDrawer
+    bind:open={importOptionsOpen}
+    title={$t('ui.importOptions')}
+    icon="sliders"
+    compact={true}
+  >
+    <div class="import-options-grid">
+      <label class="inline-select-wrap" for="vault-default-cat">
+        <span class="inline-select-label">{$t('pkgVault.filters.defaultCategoryLabel')}</span>
+        <select
+          id="vault-default-cat"
+          class="cap-input compact-select"
+          bind:value={defaultImportCategory}
+        >
+          {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
+            <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
+          {/each}
+        </select>
+      </label>
+
+      <ToggleSwitch
+        bind:checked={copyIntoVault}
+        size="xs"
+        label={$t('pkgVault.filters.copyIntoVault')}
+        description={$t('pkgVault.filters.copyIntoVaultHint')}
+      />
+
+      <div class="vault-dir-picker">
+        <span class="inline-select-label">{$t('pkgVault.header.vaultDirLabel')}</span>
+        <PathPickerInput
+          value={$pkgVaultDir || ''}
+          mode="dir"
+          icon="folder"
+          size="xs"
+          readonly={true}
+          showCopy={true}
+          showReveal={true}
+          showClear={false}
+          title={$t('pkgVault.header.vaultDirLabel')}
+          on:pick={(e) => handleScanSpecificDir(e.detail.value)}
+        />
       </div>
     </div>
-  </section>
+  </CollapsibleDrawer>
 
   <!-- ==================== Inline Acquisition Drawer: Pull from Device ==================== -->
-  {#if activeDrawer === 'pull'}
-    <section class="cap-card acq-drawer">
-      <div class="drawer-head">
-        <div class="drawer-title-group">
-          <Icon name="usb" size={15} />
-          <div>
-            <h3 class="drawer-title">{$t('pkgVault.pullDrawer.title')}</h3>
-            <p class="drawer-sub">{$t('pkgVault.pullDrawer.subtitle')}</p>
-          </div>
-        </div>
-        <Button variant="ghost" size="xs" icon="x" on:click={() => (activeDrawer = '')}>
-          {$t('pkgVault.pullDrawer.closeBtn')}
-        </Button>
-      </div>
-
+  <CollapsibleDrawer
+    open={activeDrawer === 'pull'}
+    title={$t('pkgVault.pullDrawer.title')}
+    subtitle={$t('pkgVault.pullDrawer.subtitle')}
+    icon="usb"
+    compact={true}
+    on:close={() => (activeDrawer = '')}
+  >
+    <div class="drawer-stack">
       <div class="pull-toolbar">
         <div class="field-inline">
           <label class="field-label" for="pull-device-select">{$t('pkgVault.pullDrawer.deviceLabel')}</label>
@@ -1184,44 +1439,21 @@
       </div>
 
       <div class="pull-filter-bar">
-        <div class="search-box flex-grow">
-          <Icon name="search" size={13} />
-          <input
-            type="text"
-            class="search-input"
+        <div class="flex-grow">
+          <SearchInput
             bind:value={pullSearch}
+            size="sm"
             placeholder={$t('pkgVault.pullDrawer.searchPlaceholder')}
           />
-          {#if pullSearch}
-            <button
-              type="button"
-              class="mini-icon-btn"
-              aria-label={$t('pkgVault.filters.clearSearch')}
-              on:click={() => (pullSearch = '')}
-            >
-              <Icon name="x" size={12} />
-            </button>
-          {/if}
         </div>
 
-        <div class="seg-toggle" role="group">
-          <button
-            type="button"
-            class="seg-btn"
-            class:active={pullThirdPartyOnly}
-            on:click={() => handleSetPullScope(true)}
-          >
-            {$t('pkgVault.pullDrawer.thirdPartyOnly')}
-          </button>
-          <button
-            type="button"
-            class="seg-btn"
-            class:active={!pullThirdPartyOnly}
-            on:click={() => handleSetPullScope(false)}
-          >
-            {$t('pkgVault.pullDrawer.allApps')}
-          </button>
-        </div>
+        <SegmentedTabs
+          items={pullScopeItems}
+          active={pullThirdPartyOnly ? 'third' : 'all'}
+          variant="segmented"
+          size="xs"
+          on:change={(e) => handleSetPullScope(e.detail.id === 'third')}
+        />
 
         <span class="count-hint mono tabular-nums">
           {$t('pkgVault.pullDrawer.countLabel', {
@@ -1282,25 +1514,18 @@
           {/each}
         {/if}
       </div>
-    </section>
-  {/if}
+    </div>
+  </CollapsibleDrawer>
 
   <!-- ==================== Inline Acquisition Drawer: Download URL ==================== -->
-  {#if activeDrawer === 'download'}
-    <section class="cap-card acq-drawer">
-      <div class="drawer-head">
-        <div class="drawer-title-group">
-          <Icon name="download" size={15} />
-          <div>
-            <h3 class="drawer-title">{$t('pkgVault.downloadDrawer.title')}</h3>
-            <p class="drawer-sub">{$t('pkgVault.downloadDrawer.subtitle')}</p>
-          </div>
-        </div>
-        <Button variant="ghost" size="xs" icon="x" on:click={() => (activeDrawer = '')}>
-          {$t('pkgVault.downloadDrawer.cancelBtn')}
-        </Button>
-      </div>
-
+  <CollapsibleDrawer
+    open={activeDrawer === 'download'}
+    title={$t('pkgVault.downloadDrawer.title')}
+    subtitle={$t('pkgVault.downloadDrawer.subtitle')}
+    icon="download"
+    compact={true}
+    on:close={() => (activeDrawer = '')}
+  >
       <div class="dl-form">
         <div class="dl-url-row">
           <div class="field-group flex-grow">
@@ -1443,94 +1668,32 @@
           </div>
         {/if}
       </div>
-    </section>
-  {/if}
+  </CollapsibleDrawer>
 
-  <!-- ==================== Multi-Dimensional Classification & Filtering Bar ==================== -->
+  <!-- ==================== Compact Platform & Category Filter Strip ==================== -->
   <section class="cap-card filter-bar">
-    <!-- Platform Tabs -->
-    <div class="platform-tabs" role="tablist">
-      {#each PKG_PLATFORMS as plat (plat)}
-        {@const meta = getPlatformBadgeMeta(plat)}
-        {@const cnt = platformCount(plat, $pkgVaultCounts, $pkgVaultItems)}
+    <SegmentedTabs
+      items={platformTabItems}
+      bind:active={activePlatform}
+      variant="pill"
+      size="xs"
+    />
+
+    <div class="category-chips">
+      {#each PKG_CATEGORIES as cat (cat)}
+        {@const cnt = categoryCount(cat, $pkgVaultCounts, $pkgVaultItems)}
         <button
           type="button"
-          role="tab"
-          aria-selected={activePlatform === plat}
-          class="platform-tab"
-          class:active={activePlatform === plat}
-          on:click={() => (activePlatform = plat)}
+          class="cat-chip"
+          class:active={activeCategory === cat}
+          on:click={() => (activeCategory = cat)}
         >
-          <Icon name={meta.icon} size={13} />
-          <span>{$t(meta.labelKey)}</span>
-          <span class="tab-pill mono tabular-nums">{cnt}</span>
+          <span>{$t(getCategoryLabelKey(cat))}</span>
+          {#if cat !== 'all' && cnt > 0}
+            <span class="chip-count mono tabular-nums">{cnt}</span>
+          {/if}
         </button>
       {/each}
-    </div>
-
-    <!-- Category Chips + Starred + Live Search -->
-    <div class="filter-subrow">
-      <div class="category-chips">
-        {#each PKG_CATEGORIES as cat (cat)}
-          {@const cnt = categoryCount(cat, $pkgVaultCounts, $pkgVaultItems)}
-          <button
-            type="button"
-            class="cat-chip"
-            class:active={activeCategory === cat}
-            on:click={() => (activeCategory = cat)}
-          >
-            <span>{$t(getCategoryLabelKey(cat))}</span>
-            {#if cat !== 'all' && cnt > 0}
-              <span class="chip-count mono tabular-nums">{cnt}</span>
-            {/if}
-          </button>
-        {/each}
-      </div>
-
-      <div class="search-controls">
-        <button
-          type="button"
-          class="star-filter-btn"
-          class:active={starredOnly}
-          on:click={() => (starredOnly = !starredOnly)}
-        >
-          <Icon name="bookmark" size={12} />
-          <span>{$t('pkgVault.filters.starredOnly')}</span>
-        </button>
-
-        <div class="search-box">
-          <Icon name="search" size={13} />
-          <input
-            type="text"
-            class="search-input"
-            bind:value={searchQuery}
-            placeholder={$t('pkgVault.filters.searchPlaceholder')}
-          />
-          {#if searchQuery}
-            <button
-              type="button"
-              class="mini-icon-btn"
-              aria-label={$t('pkgVault.filters.clearSearch')}
-              on:click={() => (searchQuery = '')}
-            >
-              <Icon name="x" size={12} />
-            </button>
-          {/if}
-        </div>
-
-        <span class="count-hint mono tabular-nums">
-          {$t('pkgVault.filters.showingCount', {
-            shown: filteredPackages.length,
-            total: $pkgVaultItems.length,
-          })}
-        </span>
-
-        {#if hasActiveFilters}
-          <Button variant="ghost" size="xs" on:click={resetFilters}>
-            {$t('pkgVault.filters.resetFilters')}
-          </Button>
-        {/if}
-      </div>
     </div>
   </section>
 
@@ -1755,7 +1918,7 @@
                       type="button"
                       class="mini-icon-btn"
                       aria-label={$t('pkgVault.inspector.copyValue')}
-                      on:click={() => copyToClipboard(selectedPkg.package_name)}
+                      on:click={() => copyTextWithFeedback(selectedPkg.package_name)}
                     >
                       <Icon name="copy" size={11} />
                     </button>
@@ -1865,7 +2028,7 @@
                       type="button"
                       class="mini-icon-btn"
                       aria-label={$t('pkgVault.inspector.copyValue')}
-                      on:click={() => copyToClipboard(selectedPkg.primary_so)}
+                      on:click={() => copyTextWithFeedback(selectedPkg.primary_so)}
                     >
                       <Icon name="copy" size={11} />
                     </button>
@@ -1885,7 +2048,7 @@
                       class="mini-icon-btn"
                       title={$t('pkgVault.inspector.copySha256')}
                       aria-label={$t('pkgVault.inspector.copySha256')}
-                      on:click={() => copyToClipboard(selectedPkg.sha256, $t('pkgVault.toast.copiedSha'))}
+                      on:click={() => copyTextWithFeedback(selectedPkg.sha256, { label: $t('pkgVault.toast.copiedSha') })}
                     >
                       <Icon name="copy" size={11} />
                     </button>
@@ -1926,7 +2089,7 @@
                       type="button"
                       class="mini-icon-btn"
                       aria-label={$t('pkgVault.inspector.copyValue')}
-                      on:click={() => copyToClipboard(selectedPkg.file_path, $t('pkgVault.toast.copiedPath'))}
+                      on:click={() => copyTextWithFeedback(selectedPkg.file_path, { maskPrivacy: true, label: $t('pkgVault.toast.copiedPath') })}
                     >
                       <Icon name="copy" size={11} />
                     </button>
@@ -2035,178 +2198,15 @@
             {/if}
           </section>
 
-          <!-- 2. 1-Click Reverse Pipeline Actions (Platform-Branched) -->
+          <!-- 2. 1-Click Reverse Pipeline Actions (Platform-Branched via REHandoffBar) -->
           <section class="insp-section">
             <div class="insp-section-head">
               <Icon name="zap" size={13} />
               <span>{$t('pkgVault.pipelineActions.title')}</span>
             </div>
 
-            <div class="pipeline-action-grid">
-              {#if selectedPkg.platform === 'android'}
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon="play"
-                  fullWidth={true}
-                  loading={bindingAction === 'intake'}
-                  disabled={Boolean(bindingAction) && bindingAction !== 'intake'}
-                  on:click={() => handlePipelineAction('intake')}
-                >
-                  {$t('pkgVault.pipelineActions.bindAndIntakeBtn')}
-                </Button>
-
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon="sparkles"
-                  fullWidth={true}
-                  loading={bindingAction === 'swarm'}
-                  disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
-                  on:click={() => handlePipelineAction('swarm')}
-                >
-                  {$t('pkgVault.pipelineActions.launchSwarmBtn')}
-                </Button>
-
-                <div class="two-btn-row">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    icon="file-code"
-                    fullWidth={true}
-                    loading={bindingAction === 'static'}
-                    disabled={Boolean(bindingAction) && bindingAction !== 'static'}
-                    on:click={() => handlePipelineAction('static')}
-                  >
-                    {$t('pkgVault.pipelineActions.staticReBtn')}
-                  </Button>
-
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    icon="shield"
-                    fullWidth={true}
-                    loading={bindingAction === 'defense'}
-                    disabled={Boolean(bindingAction) && bindingAction !== 'defense'}
-                    on:click={() => handlePipelineAction('defense')}
-                  >
-                    {$t('pkgVault.pipelineActions.defenseAuditBtn')}
-                  </Button>
-                </div>
-              {:else if selectedPkg.platform === 'ios'}
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon="cpu"
-                  fullWidth={true}
-                  loading={bindingAction === 'ios_analyze'}
-                  disabled={Boolean(bindingAction) && bindingAction !== 'ios_analyze'}
-                  on:click={() => handlePipelineAction('ios_analyze')}
-                >
-                  {$t('pkgVault.pipelineActions.analyzeIosBtn')}
-                </Button>
-
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon="sparkles"
-                  fullWidth={true}
-                  loading={bindingAction === 'swarm'}
-                  disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
-                  on:click={() => handlePipelineAction('swarm')}
-                >
-                  {$t('pkgVault.pipelineActions.launchSwarmBtn')}
-                </Button>
-              {:else if selectedPkg.platform === 'miniapp'}
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon="puzzle"
-                  fullWidth={true}
-                  loading={wxListing}
-                  on:click={() => {
-                    wxBrowserOpen = true
-                    if (wxFiles.length === 0) void handleListWxFiles()
-                  }}
-                >
-                  {$t('pkgVault.pipelineActions.wxapkgUnpackActionBtn')}
-                </Button>
-
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon="sparkles"
-                  fullWidth={true}
-                  loading={bindingAction === 'swarm'}
-                  disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
-                  on:click={() => handlePipelineAction('swarm')}
-                >
-                  {$t('pkgVault.pipelineActions.launchSwarmBtn')}
-                </Button>
-              {:else if selectedPkg.platform === 'web'}
-                {#if isHarPackage(selectedPkg)}
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    icon="activity"
-                    fullWidth={true}
-                    loading={importingHar}
-                    on:click={handleImportHarToFlows}
-                  >
-                    {importingHar
-                      ? $t('pkgVault.pipelineActions.importingHarBtn')
-                      : $t('pkgVault.pipelineActions.importHarBtn')}
-                  </Button>
-                {:else}
-                  <Button
-                    variant="primary"
-                    size="sm"
-                    icon="globe"
-                    fullWidth={true}
-                    loading={bindingAction === 'web_recon'}
-                    disabled={Boolean(bindingAction) && bindingAction !== 'web_recon'}
-                    on:click={() => handlePipelineAction('web_recon')}
-                  >
-                    {$t('pkgVault.pipelineActions.webReconBtn')}
-                  </Button>
-                {/if}
-
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon="sparkles"
-                  fullWidth={true}
-                  loading={bindingAction === 'swarm'}
-                  disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
-                  on:click={() => handlePipelineAction('swarm')}
-                >
-                  {$t('pkgVault.pipelineActions.launchSwarmBtn')}
-                </Button>
-              {:else}
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon="file-code"
-                  fullWidth={true}
-                  loading={bindingAction === 'desktop_r2'}
-                  disabled={Boolean(bindingAction) && bindingAction !== 'desktop_r2'}
-                  on:click={() => handlePipelineAction('desktop_r2')}
-                >
-                  {$t('pkgVault.pipelineActions.nativeStaticReBtn')}
-                </Button>
-
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon="sparkles"
-                  fullWidth={true}
-                  loading={bindingAction === 'swarm'}
-                  disabled={Boolean(bindingAction) && bindingAction !== 'swarm'}
-                  on:click={() => handlePipelineAction('swarm')}
-                >
-                  {$t('pkgVault.pipelineActions.launchSwarmBtn')}
-                </Button>
-              {/if}
+            <div class="pipeline-action-bar">
+              <REHandoffBar actions={pkgQuickActions} maxVisible={3} size="sm" align="left" />
             </div>
 
             {#if selectedPkg.platform === 'miniapp' && wxBrowserOpen}
@@ -2296,13 +2296,13 @@
 
                 {#if wxFiles.length > 0}
                   <div class="wx-filter-row">
-                    <input
-                      type="text"
-                      class="cap-input mono flex-grow"
-                      bind:value={wxSearch}
-                      placeholder={$t('pkgVault.inspector.wxSearchPlaceholder')}
-                      aria-label={$t('pkgVault.inspector.wxSearchPlaceholder')}
-                    />
+                    <div class="flex-grow">
+                      <SearchInput
+                        bind:value={wxSearch}
+                        size="xs"
+                        placeholder={$t('pkgVault.inspector.wxSearchPlaceholder')}
+                      />
+                    </div>
                     <span class="wx-count mono tabular-nums">
                       {filteredWxFiles.length}/{wxFiles.length}
                     </span>
@@ -2327,26 +2327,19 @@
                 {/if}
 
                 {#if wxSelectedPath}
-                  <div class="wx-source-card">
-                    <div class="wx-source-head">
-                      <code class="wx-source-path truncate" title={wxSelectedPath}>{wxSelectedPath}</code>
-                      {#if wxEntryContent}
-                        <button
-                          type="button"
-                          class="text-action-btn"
-                          on:click={() => copyToClipboard(wxEntryContent, $t('pkgVault.toast.wxSourceCopied'))}
-                        >
-                          <Icon name="copy" size={11} />
-                          <span>{$t('pkgVault.inspector.wxCopySourceBtn')}</span>
-                        </button>
-                      {/if}
-                    </div>
-                    {#if wxReadingEntry}
-                      <div class="wx-empty-hint">{$t('pkgVault.inspector.wxLoadingEntry')}</div>
-                    {:else}
-                      <pre class="wx-source-pre mono"><code>{wxEntryContent}</code></pre>
-                    {/if}
-                  </div>
+                  {#if wxReadingEntry}
+                    <div class="wx-empty-hint">{$t('pkgVault.inspector.wxLoadingEntry')}</div>
+                  {:else}
+                    <CodePayloadViewer
+                      content={wxEntryContent}
+                      title={wxSelectedPath}
+                      filename={wxFileName}
+                      searchable={true}
+                      lineNumbers={true}
+                      compact={true}
+                      maxHeight="240px"
+                    />
+                  {/if}
                 {/if}
               </div>
             {/if}
@@ -2396,7 +2389,13 @@
                       </span>
                     </div>
                     {#if lastInstallResult.output}
-                      <pre class="install-output-pre mono">{maskPathsInText(lastInstallResult.output, $privacyConfig)}</pre>
+                      <CodePayloadViewer
+                        content={lastInstallResult.output}
+                        tone={lastInstallResult.ok ? 'terminal' : 'error'}
+                        privacyMask={true}
+                        compact={true}
+                        maxHeight="110px"
+                      />
                     {/if}
                   </div>
                 {/if}
@@ -2555,101 +2554,127 @@
     min-width: 0;
   }
 
-  /* ==================== Header & Metrics ==================== */
-  .vault-hero {
-    padding: 14px 16px;
+  /* ==================== Slim 40px Action Toolbar ==================== */
+  .vault-toolbar {
+    min-height: 40px;
+    padding: 5px 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
     display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .hero-top {
-    display: flex;
-    align-items: flex-start;
+    align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 10px;
     flex-wrap: wrap;
   }
 
-  .hero-title-col {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    min-width: 0;
-    flex: 1 1 320px;
-  }
-
-  .hero-title-row {
+  .toolbar-left,
+  .toolbar-right {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
   }
 
-  .hero-icon-badge {
-    width: 28px;
+  .toolbar-right {
+    flex: 1 1 280px;
+    justify-content: flex-end;
+  }
+
+  .toolbar-search-wrap {
+    flex: 1 1 210px;
+    max-width: 340px;
+    min-width: 170px;
+  }
+
+  .import-split {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+  }
+
+  .split-caret-btn {
     height: 28px;
+    width: 24px;
     border-radius: var(--radius-sm);
-    background: var(--accent-soft);
     border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
     color: var(--accent);
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    flex-shrink: 0;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
   }
 
-  .hero-title {
-    font-size: var(--text-md);
-    font-weight: 600;
-    color: var(--text-primary);
-    letter-spacing: -0.01em;
+  .split-caret-btn:hover,
+  .split-caret-btn.open {
+    background: var(--accent);
+    color: var(--text-inverse);
   }
 
-  .hero-subtitle {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    line-height: var(--leading-normal);
-  }
-
-  .vault-dir-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    max-width: 100%;
-    padding: 4px 8px;
-    margin-top: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    width: fit-content;
-  }
-
-  .vault-dir-label {
-    flex-shrink: 0;
-    color: var(--text-muted);
-  }
-
-  .vault-dir-path {
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
-    max-width: 420px;
-  }
-
-  .hero-controls {
+  .import-menu {
+    position: absolute;
+    top: calc(100% + 5px);
+    left: 0;
+    min-width: 184px;
+    padding: 4px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-lg);
+    z-index: var(--z-dropdown);
     display: flex;
     flex-direction: column;
-    align-items: flex-end;
-    gap: 8px;
-    flex-shrink: 0;
+    gap: 2px;
   }
 
-  .import-defaults-row {
+  .import-menu-item {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 9px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .import-menu-item:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  .import-menu-item.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .import-menu-item:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .import-options-grid {
+    display: flex;
+    align-items: center;
+    gap: 14px;
     flex-wrap: wrap;
+  }
+
+  .vault-dir-picker {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 1 1 320px;
+    min-width: 0;
   }
 
   .inline-select-wrap {
@@ -2670,127 +2695,10 @@
     padding: 0 8px;
   }
 
-  .copy-vault-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-    cursor: pointer;
-    user-select: none;
-  }
-
-  .copy-vault-toggle input {
-    accent-color: var(--accent);
-  }
-
-  .acquisition-btns {
+  .drawer-stack {
     display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  .metrics-strip {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 8px;
-  }
-
-  .metric-tile {
-    display: flex;
-    align-items: center;
+    flex-direction: column;
     gap: 10px;
-    padding: 9px 11px;
-    border-radius: var(--radius-md);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .metric-icon {
-    width: 28px;
-    height: 28px;
-    border-radius: var(--radius-sm);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-  }
-
-  .metric-icon.tone-accent {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .metric-icon.tone-success {
-    background: var(--status-success-bg);
-    color: var(--status-success);
-  }
-
-  .metric-icon.tone-purple {
-    background: var(--status-purple-bg);
-    color: var(--status-purple);
-  }
-
-  .metric-icon.tone-info {
-    background: var(--status-info-bg);
-    color: var(--status-info);
-  }
-
-  .metric-body {
-    display: flex;
-    flex-direction: column;
-    min-width: 0;
-  }
-
-  .metric-val {
-    font-size: var(--text-md);
-    font-weight: 700;
-    color: var(--text-primary);
-    line-height: 1.15;
-  }
-
-  .metric-label {
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  /* ==================== Acquisition Drawers ==================== */
-  .acq-drawer {
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    border-color: var(--accent-border);
-  }
-
-  .drawer-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-  }
-
-  .drawer-title-group {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    color: var(--accent);
-  }
-
-  .drawer-title {
-    font-size: var(--text-base);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .drawer-sub {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    margin-top: 2px;
   }
 
   .pull-toolbar {
@@ -2821,38 +2729,6 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
-  }
-
-  .seg-toggle {
-    display: inline-flex;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    gap: 2px;
-  }
-
-  .seg-btn {
-    height: 24px;
-    padding: 0 9px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .seg-btn:hover {
-    color: var(--text-primary);
-  }
-
-  .seg-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    font-weight: 600;
   }
 
   .pull-list {
@@ -3026,71 +2902,10 @@
 
   /* ==================== Filter Bar ==================== */
   .filter-bar {
-    padding: 10px 12px;
+    padding: 7px 10px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-  }
-
-  .platform-tabs {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    border-bottom: 1px solid var(--border-subtle);
-    padding-bottom: 8px;
-  }
-
-  .platform-tab {
-    height: 28px;
-    padding: 0 10px;
-    border-radius: var(--radius-sm);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    transition:
-      background var(--transition-fast),
-      color var(--transition-fast),
-      border-color var(--transition-fast);
-  }
-
-  .platform-tab:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .platform-tab.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .tab-pill {
-    padding: 1px 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    color: var(--text-muted);
-    font-size: 10px;
-  }
-
-  .platform-tab.active .tab-pill {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .filter-subrow {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
+    gap: 7px;
   }
 
   .category-chips {
@@ -3101,7 +2916,7 @@
   }
 
   .cat-chip {
-    height: 24px;
+    height: 22px;
     padding: 0 8px;
     border-radius: var(--radius-full);
     border: 1px solid var(--border-default);
@@ -3135,15 +2950,6 @@
     opacity: 0.78;
   }
 
-  .search-controls {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    flex: 1 1 280px;
-    justify-content: flex-end;
-  }
-
   .star-filter-btn {
     height: 28px;
     padding: 0 9px;
@@ -3172,40 +2978,6 @@
     border-color: var(--status-warning-border);
     color: var(--status-warning);
     font-weight: 600;
-  }
-
-  .search-box {
-    height: 28px;
-    min-width: 210px;
-    max-width: 340px;
-    flex: 1 1 210px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    color: var(--text-muted);
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .search-box:focus-within {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
-  .search-input {
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    outline: none;
-    width: 100%;
-    min-width: 0;
-  }
-
-  .search-input::placeholder {
-    color: var(--text-faint);
   }
 
   .count-hint {
@@ -3621,16 +3393,9 @@
   }
 
   /* Pipeline Actions */
-  .pipeline-action-grid {
+  .pipeline-action-bar {
     display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
-
-  .two-btn-row {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 7px;
+    align-items: center;
   }
 
   .android-install-box {
@@ -3684,15 +3449,6 @@
     color: var(--status-danger);
   }
 
-  .install-output-pre {
-    font-size: var(--text-2xs);
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-word;
-    max-height: 110px;
-    overflow-y: auto;
-  }
-
   /* Editor */
   .editor-stack {
     display: flex;
@@ -3717,24 +3473,6 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
-  }
-
-  .cap-textarea {
-    width: 100%;
-    padding: 7px 9px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
-    resize: vertical;
-    outline: none;
-  }
-
-  .cap-textarea:focus {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
   }
 
   .editor-btn-row {
@@ -3921,41 +3659,6 @@
     padding: 6px 2px;
   }
 
-  .wx-source-card {
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-xs);
-    background: var(--bg-surface);
-    overflow: hidden;
-  }
-
-  .wx-source-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    padding: 5px 8px;
-    border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-elevated);
-  }
-
-  .wx-source-path {
-    font-size: 11px;
-    color: var(--text-primary);
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-
-  .wx-source-pre {
-    margin: 0;
-    padding: 8px;
-    max-height: 240px;
-    overflow: auto;
-    font-size: 11px;
-    line-height: 1.45;
-    color: var(--text-primary);
-    white-space: pre;
-  }
-
   /* Shared utility */
   .flex-grow {
     flex: 1 1 180px;
@@ -3998,16 +3701,8 @@
   }
 
   @media (max-width: 720px) {
-    .metrics-strip {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
     .dl-grid {
       grid-template-columns: minmax(0, 1fr);
-    }
-
-    .hero-controls {
-      align-items: flex-start;
     }
   }
 </style>

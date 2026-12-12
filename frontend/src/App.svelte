@@ -91,6 +91,9 @@
     syncPrivacyFromSettings,
   } from './lib/privacyState.js'
 
+  import { openExternalURL } from './lib/exportUtils.js'
+  import { workbenchDevices, refreshDevicesShared } from './lib/workbenchContext.js'
+  import ToggleSwitch from './components/ui/ToggleSwitch.svelte'
   import PipelineHub from './pages/PipelineHub.svelte'
   import Capture from './pages/Capture.svelte'
   import Flows from './pages/Flows.svelte'
@@ -122,7 +125,6 @@
   let rate = { req_per_sec: 0, byte_per_sec: 0, total_reqs: 0, total_bytes: 0 }
   let pendingBreakpoints = 0
   let activeRuleCount = 0
-  let deviceCount = 0
   let fridaRunning = false
   let reJobRunning = false
   let reJobEngine = ''
@@ -138,12 +140,7 @@
   const runtimeApi = () => window?.runtime
 
   function openExternal(url) {
-    const rt = runtimeApi()
-    if (rt?.BrowserOpenURL) {
-      rt.BrowserOpenURL(url)
-      return
-    }
-    window.open(url, '_blank', 'noopener,noreferrer')
+    openExternalURL(url)
   }
 
   function toggleSidebar() {
@@ -167,21 +164,10 @@
     toast.info(translate('common.toast.themeSwitched', { theme: translate(`common.themes.${target}`) }))
   }
 
-  async function handlePickTheme(mode) {
-    const target = mode === 'light' ? 'light' : 'dark'
-    const isCurrentlyLight = $currentTheme === 'light'
-    if ((target === 'light') !== isCurrentlyLight) {
-      await selectTheme(target)
-      toast.info(translate('common.toast.themeSwitched', { theme: translate(`common.themes.${target}`) }))
-    }
-    utilityMenuOpen = false
-  }
-
   function handleSelectLocale(code) {
     const next = setLocale(code)
     const meta = getLocaleMeta(next)
     toast.info(translate('common.toast.languageSwitched', { lang: meta.nativeLabel }))
-    utilityMenuOpen = false
   }
 
   function toggleUtilityMenu() {
@@ -277,12 +263,7 @@
   }
 
   async function refreshDeviceCount() {
-    const api = appApi()
-    if (!api?.ListDevices) return
-    try {
-      const devs = await api.ListDevices()
-      deviceCount = Array.isArray(devs) ? devs.length : 0
-    } catch (_) {}
+    await refreshDevicesShared({ ttlMs: 4000 }).catch(() => {})
   }
 
   async function toggleProxyQuick() {
@@ -555,6 +536,7 @@
     unsubs = []
   })
 
+  $: deviceCount = $workbenchDevices.length
   $: activeMeta = getPageMeta($currentPage)
   let lastSyncedCaseId = ''
   $: {
@@ -1115,7 +1097,7 @@
           </button>
         {/if}
 
-        <!-- 3. Unified Workspace Switcher + Quick Note Pill -->
+        <!-- 3. Single Workspace/Case Context Pill + Compact Quick Note Icon Button -->
         <WorkspaceSwitcher
           onManageAll={() => navigate('pipeline', { hubTab: 'workspaces' })}
           onOpenCreate={() => {
@@ -1126,20 +1108,21 @@
         />
 
         <button
-          class="quick-note-pill"
+          type="button"
+          class="topbar-icon-btn quick-note-btn"
           data-tour="topbar-note"
           class:active={$noteDrawerOpen}
           class:has-case={Boolean($activeRECase?.name)}
+          aria-label={$t('ui.quickNote')}
           title={$activeRECase?.name
             ? $t('common.topbar.quickNoteCaseTooltip', { name: $activeRECase.name, mod: MOD_LABEL })
             : $t('common.topbar.quickNoteTooltip', { mod: MOD_LABEL })}
           on:click={toggleQuickNoteDrawer}
         >
           <Icon name="bookmark" size={14} />
-          <span class="quick-note-text truncate">
-            {$activeRECase?.name || $t('common.topbar.quickNoteLabel')}
-          </span>
-          <Kbd keys={['Mod', 'J']} size="xs" />
+          {#if $activeRECase?.name}
+            <span class="note-case-dot" aria-hidden="true"></span>
+          {/if}
         </button>
 
         <!-- 4. One-click Screen-Recording Privacy Path Masking Toggle -->
@@ -1160,7 +1143,7 @@
           {/if}
         </button>
 
-        <!-- 5. Compact Utility Menu Popover (Language / Theme / Guide) -->
+        <!-- 5. Compact Utility Menu Popover (Onboarding / Privacy / Docs) -->
         <div class="utility-menu-wrap" bind:this={utilityMenuEl}>
           <button
             type="button"
@@ -1177,56 +1160,6 @@
 
           {#if utilityMenuOpen}
             <div class="utility-popover" role="menu" aria-label={$t('common.topbar.utilityMenuAria')}>
-              <div class="util-section">
-                <div class="util-section-label">{$t('common.topbar.menuLanguageLabel')}</div>
-                <div class="util-seg-group">
-                  {#each SUPPORTED_LOCALES as lang (lang.id)}
-                    <button
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={$locale === lang.id}
-                      class="util-seg-btn"
-                      class:active={$locale === lang.id}
-                      on:click={() => handleSelectLocale(lang.id)}
-                    >
-                      <span>{lang.nativeLabel}</span>
-                    </button>
-                  {/each}
-                </div>
-              </div>
-
-              <div class="util-divider" aria-hidden="true"></div>
-
-              <div class="util-section">
-                <div class="util-section-label">{$t('common.topbar.menuThemeLabel')}</div>
-                <div class="util-seg-group">
-                  <button
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={$currentTheme === 'light'}
-                    class="util-seg-btn"
-                    class:active={$currentTheme === 'light'}
-                    on:click={() => handlePickTheme('light')}
-                  >
-                    <Icon name="sun" size={12} />
-                    <span>{$t('common.topbar.menuThemeLight')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={$currentTheme !== 'light'}
-                    class="util-seg-btn"
-                    class:active={$currentTheme !== 'light'}
-                    on:click={() => handlePickTheme('dark')}
-                  >
-                    <Icon name="moon" size={12} />
-                    <span>{$t('common.topbar.menuThemeDark')}</span>
-                  </button>
-                </div>
-              </div>
-
-              <div class="util-divider" aria-hidden="true"></div>
-
               <div class="util-section">
                 <div class="util-section-label">{$t('common.topbar.menuGuideLabel')}</div>
                 <button
@@ -1252,6 +1185,75 @@
                 >
                   <Icon name="target" size={13} />
                   <span>{$t('common.topbar.menuStartTour')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="util-menu-item"
+                  on:click={() => {
+                    utilityMenuOpen = false
+                    launchDemoSandbox({ reset: false, startTourNow: true })
+                  }}
+                >
+                  <Icon name="play" size={13} />
+                  <span>{$t('onboarding.commands.loadDemo')}</span>
+                </button>
+              </div>
+
+              <div class="util-divider" aria-hidden="true"></div>
+
+              <div class="util-section">
+                <div class="util-privacy-row">
+                  <ToggleSwitch
+                    checked={$privacyMaskEnabled}
+                    size="xs"
+                    label={$t('privacy.palette.toggle')}
+                    on:change={handleTogglePrivacyMask}
+                  />
+                </div>
+                <div class="util-seg-group">
+                  {#each PRIVACY_STYLES as st (st)}
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={$privacyMaskStyle === st}
+                      class="util-seg-btn"
+                      class:active={$privacyMaskStyle === st}
+                      on:click={() => handleSelectPrivacyStyle(st)}
+                    >
+                      <span>{$t(`privacy.styles.${st}.short`)}</span>
+                    </button>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="util-divider" aria-hidden="true"></div>
+
+              <div class="util-section">
+                <div class="util-section-label">{$t('common.palette.categories.links')}</div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="util-menu-item"
+                  on:click={() => {
+                    utilityMenuOpen = false
+                    openExternal(GITHUB_REPO_URL)
+                  }}
+                >
+                  <Icon name="external-link" size={13} />
+                  <span>{$t('common.palette.commands.openGithub')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="util-menu-item"
+                  on:click={() => {
+                    utilityMenuOpen = false
+                    openExternal(DISCORD_COMMUNITY_URL)
+                  }}
+                >
+                  <Icon name="send" size={13} />
+                  <span>{$t('common.palette.commands.joinDiscord')}</span>
                 </button>
               </div>
             </div>
@@ -1831,8 +1833,8 @@
   .palette-trigger {
     width: 100%;
     max-width: 268px;
-    height: 28px;
-    padding: 0 8px 0 10px;
+    height: 26px;
+    padding: 0 8px 0 9px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-default);
     background: var(--bg-input);
@@ -1861,20 +1863,20 @@
   .topbar-right {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex-shrink: 0;
   }
 
   .ai-agent-pill {
-    height: 28px;
-    padding: 0 7px 0 9px;
+    height: 26px;
+    padding: 0 7px 0 8px;
     border: 1px solid var(--accent-border);
     border-radius: var(--radius-full);
     background: var(--accent-soft);
     color: var(--text-primary);
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     font-size: var(--text-xs);
     font-weight: 600;
     cursor: pointer;
@@ -1902,66 +1904,42 @@
   }
 
   .agent-live-dot {
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
     background: var(--accent);
     flex-shrink: 0;
     animation: cap-pulse 1.5s ease-in-out infinite;
   }
 
-  .quick-note-pill {
-    height: 28px;
-    max-width: 210px;
-    padding: 0 7px 0 9px;
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-full);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  .quick-note-btn {
+    position: relative;
   }
 
-  .quick-note-pill:hover {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
-    color: var(--text-primary);
-  }
-
-  .quick-note-pill.has-case {
+  .quick-note-btn.has-case {
     border-color: var(--accent-border);
-    color: var(--text-primary);
-  }
-
-  .quick-note-pill.has-case :global(.cap-icon) {
     color: var(--accent);
   }
 
-  .quick-note-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent);
-    color: var(--accent);
-  }
-
-  .quick-note-text {
-    max-width: 118px;
-    min-width: 0;
+  .note-case-dot {
+    position: absolute;
+    top: 3px;
+    right: 3px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--accent);
   }
 
   .proxy-pill {
-    height: 28px;
-    padding: 0 6px 0 10px;
+    height: 26px;
+    padding: 0 6px 0 9px;
     border-radius: var(--radius-full);
     border: 1px solid var(--border-default);
     background: var(--bg-surface);
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
     font-size: var(--text-xs);
   }
 
@@ -2071,9 +2049,9 @@
   }
 
   .privacy-toggle-btn {
-    height: 28px;
-    min-width: 28px;
-    padding: 0 7px;
+    height: 26px;
+    min-width: 26px;
+    padding: 0 6px;
     border: 1px solid var(--border-default);
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
@@ -2098,7 +2076,7 @@
   }
 
   .privacy-toggle-btn.active {
-    padding: 0 9px;
+    padding: 0 8px;
     border-radius: var(--radius-full);
     background: var(--status-warning-bg);
     border-color: var(--status-warning-border);
@@ -2115,8 +2093,8 @@
   }
 
   .topbar-icon-btn {
-    width: 28px;
-    height: 28px;
+    width: 26px;
+    height: 26px;
     border: 1px solid var(--border-default);
     border-radius: var(--radius-sm);
     background: var(--bg-surface);
@@ -2133,6 +2111,10 @@
     background: var(--bg-hover);
     border-color: var(--accent-border);
     color: var(--accent);
+  }
+
+  .util-privacy-row {
+    padding: 2px 4px;
   }
 
   .utility-popover {
@@ -2168,8 +2150,8 @@
 
   .util-seg-group {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 4px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 3px;
     padding: 2px;
     border-radius: var(--radius-sm);
     background: var(--bg-input);

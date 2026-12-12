@@ -4,7 +4,18 @@
   import '../lib/locales/reHarness.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
+  import { formatCount, formatDuration, formatTime } from '../lib/format.js'
+  import {
+    saveTextArtifact,
+    revealPathInSystem,
+    copyTextWithFeedback,
+    openExternalURL,
+  } from '../lib/exportUtils.js'
+  import {
+    workbenchDevices,
+    refreshDevicesShared,
+    pickPreferredDevice,
+  } from '../lib/workbenchContext.js'
   import {
     aiConfig,
     activeAIProfile,
@@ -13,7 +24,6 @@
   } from '../lib/aiState.js'
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
   import { navigate } from '../lib/navigation.js'
-  import { listConnectedAndroidDevices } from '../lib/pkgVaultState.js'
   import { state as captureState } from '../lib/captureState.js'
   import {
     privacyConfig,
@@ -54,9 +64,12 @@
   import Badge from './Badge.svelte'
   import Button from './Button.svelte'
   import EmptyState from './EmptyState.svelte'
+  import PathPickerInput from './ui/PathPickerInput.svelte'
+  import SegmentedTabs from './ui/SegmentedTabs.svelte'
+  import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
+  import ToggleSwitch from './ui/ToggleSwitch.svelte'
 
   const MAX_SELECTED_MODELS = 6
-  const OUTPUT_PREVIEW_LIMIT = 420
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
@@ -69,12 +82,12 @@
   let selectedProfileIds = []
   let profilesInitialized = false
   let goal = ''
+  let targetApkOverride = ''
   let maxStepsPerModel = 15
   let parallel = false
   let synthesisProfileId = ''
   let autoWriteup = false
   let autoWriteupSkillId = ''
-  let connectedDevices = []
   let selectedDeviceSerial = ''
   let selectedHistoryRunKey = ''
 
@@ -87,7 +100,6 @@
 
   // Per-trial UI expand state
   let expandedTrials = {}
-  let expandedOutputs = {}
 
   // Writeup studio state
   let writeupSkillId = ''
@@ -119,13 +131,46 @@
   $: run = $reHarnessRun
   $: runsHistory = Array.isArray($reHarnessRunsList) ? $reHarnessRunsList : []
   $: viewingHistoryRun = Boolean(selectedHistoryRunKey)
+  $: connectedDevices = Array.isArray($workbenchDevices) ? $workbenchDevices : []
   $: autoResolvedDeviceSerial =
-    String(captureState?.selectedDevice || '').trim() ||
-    connectedDevices.find((d) => d?.state === 'device')?.serial ||
-    connectedDevices[0]?.serial ||
-    String(run?.device_serial || '').trim() ||
+    pickPreferredDevice(
+      connectedDevices,
+      String(captureState?.selectedDevice || run?.device_serial || '').trim(),
+    ) ||
+    String(captureState?.selectedDevice || run?.device_serial || '').trim() ||
     ''
   $: effectiveDeviceSerial = String(selectedDeviceSerial || autoResolvedDeviceSerial || '').trim()
+  $: stepOptionTabs = HARNESS_STEPS_OPTIONS.map((opt) => {
+    const isUnlimited = opt === HARNESS_MAX_STEPS_UNLIMITED
+    return {
+      id: String(opt),
+      label: isUnlimited ? $t('reHarness.harness.config.stepsUnlimited') : String(opt),
+      title: isUnlimited ? $t('reHarness.harness.config.stepsUnlimitedTitle') : String(opt),
+      disabled: $reHarnessRunning,
+    }
+  })
+  $: execModeTabs = [
+    {
+      id: 'sequential',
+      label: $t('reHarness.harness.config.modeSequential'),
+      icon: 'rows',
+      disabled: $reHarnessRunning,
+    },
+    {
+      id: 'parallel',
+      label: $t('reHarness.harness.config.modeParallel'),
+      icon: 'columns',
+      disabled: $reHarnessRunning,
+    },
+  ]
+  $: htmlViewTabs = [
+    { id: 'preview', label: $t('reHarness.harness.writeup.previewTab'), icon: 'eye' },
+    { id: 'source', label: $t('reHarness.harness.writeup.sourceTab'), icon: 'code' },
+  ]
+  $: mdViewTabs = [
+    { id: 'preview', label: $t('reHarness.harness.writeup.mdPreviewTab'), icon: 'eye' },
+    { id: 'source', label: $t('reHarness.harness.writeup.mdSourceTab'), icon: 'code' },
+  ]
   $: trials = Array.isArray(run?.trials) ? run.trials : []
   $: consensus = run?.consensus || null
   $: writeups = Array.isArray(run?.writeups) ? run.writeups : []
@@ -302,18 +347,15 @@
     return `${name} [${st}${trialCount > 0 ? ` · ${trialCount}` : ''}]${ts}`
   }
 
-  async function loadConnectedDevices() {
-    try {
-      const list = await listConnectedAndroidDevices()
-      if (destroyed) return
-      connectedDevices = Array.isArray(list) ? list : []
-      if (!selectedDeviceSerial) {
-        const capSerial = String(captureState?.selectedDevice || '').trim()
-        if (capSerial && connectedDevices.some((d) => d.serial === capSerial)) {
-          selectedDeviceSerial = capSerial
-        }
-      }
-    } catch (_) {}
+  function buildWriteupFilename(writeup) {
+    const ext = writeup?.format === 'html_arxiv' ? 'html' : 'md'
+    const safeSlug =
+      String(writeup?.title || writeup?.skill_id || 're-writeup')
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 64) || 're-writeup'
+    return `${safeSlug}.${ext}`
   }
 
   async function handleSelectHistoryRun(e) {
@@ -339,21 +381,6 @@
     selectedHistoryRunKey = ''
     confirmClear = false
     await loadREHarnessRun(currentCaseId)
-  }
-
-  function handleOpenExternalUrl(rawUrl) {
-    const clean = String(rawUrl || '').trim()
-    if (!/^https?:\/\/[^\s"'<>]+$/i.test(clean)) return
-    const rt = runtimeApi()
-    if (typeof rt?.BrowserOpenURL === 'function') {
-      try {
-        rt.BrowserOpenURL(clean)
-        return
-      } catch (_) {}
-    }
-    if (typeof window !== 'undefined' && typeof window.open === 'function') {
-      window.open(clean, '_blank', 'noopener,noreferrer')
-    }
   }
 
   function basenameOf(path) {
@@ -393,13 +420,6 @@
     }
   }
 
-  function toggleStepOutput(key) {
-    expandedOutputs = {
-      ...expandedOutputs,
-      [key]: !expandedOutputs[key],
-    }
-  }
-
   async function handleRefreshRun() {
     if (refreshingRun) return
     refreshingRun = true
@@ -408,7 +428,7 @@
         refreshAIConfig(),
         refreshRESkills(),
         listREHarnessRuns(),
-        loadConnectedDevices(),
+        refreshDevicesShared({ force: true }),
         selectedHistoryRunKey ? Promise.resolve() : loadREHarnessRun(currentCaseId),
       ])
     } finally {
@@ -436,7 +456,7 @@
         case_id: currentCaseId,
         case_name: currentCaseName,
         goal: cleanGoal,
-        target_apk: currentCase?.target_apk || '',
+        target_apk: String(targetApkOverride || '').trim() || currentCase?.target_apk || '',
         package_name: currentCase?.package_name || '',
         target_so: currentCase?.target_so || '',
         device_serial: effectiveDeviceSerial,
@@ -492,7 +512,6 @@
       confirmDeleteWriteupId = ''
       confirmDeleteSource = ''
       expandedTrials = {}
-      expandedOutputs = {}
       toast.success(translate('reHarness.harness.toast.cleared'))
     } catch (err) {
       if (!destroyed) {
@@ -559,14 +578,6 @@
       writeupSkillId = targetSkillId
     }
     await handleGenerateWriteup(targetSkillId)
-  }
-
-  async function copyCodeBlock(code, isMermaid = false) {
-    if (!code) return
-    const msgKey = isMermaid
-      ? 'reHarness.harness.toast.copiedMermaid'
-      : 'reHarness.harness.toast.copiedCode'
-    await copyToClipboard(code, translate(msgKey))
   }
 
   function selectHistoryWriteup(item) {
@@ -639,49 +650,14 @@
   async function downloadWriteup(writeup) {
     if (!writeup?.content) return
     const isHtml = writeup.format === 'html_arxiv'
-    const ext = isHtml ? 'html' : 'md'
-    const safeSlug = String(writeup.title || writeup.skill_id || 're-writeup')
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, 64) || 're-writeup'
-    const filename = `${safeSlug}.${ext}`
-    const app = api()
-
-    if (typeof app?.SaveTextWithDialog === 'function') {
-      try {
-        const savedPath = await app.SaveTextWithDialog(filename, writeup.content)
-        if (!destroyed && savedPath) {
-          toast.success(
-            translate('reHarness.harness.toast.downloaded', {
-              filename: basenameOf(savedPath) || filename,
-            }),
-          )
-        }
-        return
-      } catch (err) {
-        if (!destroyed) {
-          toast.error(String(err?.message || err))
-        }
-        return
-      }
-    }
-
+    const filename = buildWriteupFilename(writeup)
     const mime = isHtml ? 'text/html;charset=utf-8' : 'text/markdown;charset=utf-8'
-    try {
-      const blob = new Blob([writeup.content], { type: mime })
-      const url = URL.createObjectURL(blob)
-      const anchor = document.createElement('a')
-      anchor.href = url
-      anchor.download = filename
-      document.body.appendChild(anchor)
-      anchor.click()
-      document.body.removeChild(anchor)
-      URL.revokeObjectURL(url)
-      toast.success(translate('reHarness.harness.toast.downloaded', { filename }))
-    } catch (err) {
-      toast.error(String(err?.message || err))
-    }
+    await saveTextArtifact({
+      filename,
+      content: writeup.content,
+      mime,
+      toastLabel: translate('reHarness.harness.toast.downloaded', { filename }),
+    })
   }
 
   async function copyWriteupContent(writeup) {
@@ -690,25 +666,13 @@
       writeup.format === 'html_arxiv'
         ? 'reHarness.harness.toast.copiedHtml'
         : 'reHarness.harness.toast.copiedMd'
-    await copyToClipboard(writeup.content, translate(msgKey))
+    await copyTextWithFeedback(writeup.content, { label: translate(msgKey) })
   }
 
   async function handleOpenSavedFile(path) {
     const cleanPath = String(path || '').trim()
     if (!cleanPath) return
-    const app = api()
-    if (app?.OpenFileInSystem) {
-      try {
-        await app.OpenFileInSystem(cleanPath)
-        return
-      } catch (err) {
-        if (!destroyed) {
-          toast.error(translate('reHarness.harness.toast.openFileFailed', { error: err?.message || err }))
-        }
-        return
-      }
-    }
-    await copyToClipboard(cleanPath, translate('reHarness.harness.toast.copiedPath'))
+    await revealPathInSystem(cleanPath)
   }
 
   async function handleSaveWriteupToNote(writeup) {
@@ -758,7 +722,7 @@
     refreshRESkills()
     refreshRECases()
     void listREHarnessRuns()
-    void loadConnectedDevices()
+    void refreshDevicesShared()
 
     const rt = runtimeApi()
     if (rt?.EventsOn) {
@@ -1082,48 +1046,27 @@
       <!-- Steps / Model -->
       <div class="control-group">
         <span class="block-label">{$t('reHarness.harness.config.stepsLabel')}</span>
-        <div class="segmented-pills">
-          {#each HARNESS_STEPS_OPTIONS as opt (opt)}
-            {@const isUnlimited = opt === HARNESS_MAX_STEPS_UNLIMITED}
-            <button
-              type="button"
-              class="seg-pill mono"
-              class:active={maxStepsPerModel === opt}
-              disabled={$reHarnessRunning}
-              title={isUnlimited ? $t('reHarness.harness.config.stepsUnlimitedTitle') : String(opt)}
-              on:click={() => (maxStepsPerModel = opt)}
-            >
-              {isUnlimited ? $t('reHarness.harness.config.stepsUnlimited') : opt}
-            </button>
-          {/each}
-        </div>
+        <SegmentedTabs
+          variant="segmented"
+          size="xs"
+          items={stepOptionTabs}
+          active={String(maxStepsPerModel)}
+          ariaLabel={$t('reHarness.harness.config.stepsLabel')}
+          on:change={(e) => (maxStepsPerModel = Number(e.detail.id))}
+        />
       </div>
 
       <!-- Execution Mode -->
       <div class="control-group">
         <span class="block-label">{$t('reHarness.harness.config.modeLabel')}</span>
-        <div class="segmented-pills">
-          <button
-            type="button"
-            class="seg-pill"
-            class:active={!parallel}
-            disabled={$reHarnessRunning}
-            on:click={() => (parallel = false)}
-          >
-            <Icon name="rows" size={12} />
-            <span>{$t('reHarness.harness.config.modeSequential')}</span>
-          </button>
-          <button
-            type="button"
-            class="seg-pill"
-            class:active={parallel}
-            disabled={$reHarnessRunning}
-            on:click={() => (parallel = true)}
-          >
-            <Icon name="columns" size={12} />
-            <span>{$t('reHarness.harness.config.modeParallel')}</span>
-          </button>
-        </div>
+        <SegmentedTabs
+          variant="segmented"
+          size="xs"
+          items={execModeTabs}
+          active={parallel ? 'parallel' : 'sequential'}
+          ariaLabel={$t('reHarness.harness.config.modeLabel')}
+          on:change={(e) => (parallel = e.detail.id === 'parallel')}
+        />
         <span class="control-hint">
           {parallel
             ? $t('reHarness.harness.config.modeParallelHint')
@@ -1170,15 +1113,37 @@
           {/each}
         </select>
       </div>
+
+      <!-- Optional Target Binary / APK Override -->
+      <div class="control-group target-override-group">
+        <label class="block-label" for="re-harness-target-apk">
+          {$t('reHarness.harness.contextApk')}
+        </label>
+        <PathPickerInput
+          inputId="re-harness-target-apk"
+          mode="file"
+          size="xs"
+          exts={['*.apk', '*.xapk', '*.apks', '*.ipa', '*.so', '*.dylib']}
+          title={$t('ui.pickApk')}
+          placeholder={currentCase?.target_apk || $t('ui.pickApk')}
+          caseApkPath={currentCase?.target_apk || ''}
+          icon="box"
+          disabled={$reHarnessRunning}
+          showCopy
+          bind:value={targetApkOverride}
+        />
+      </div>
     </div>
 
     <!-- Auto Writeup & Launch Action Row -->
     <div class="launch-bar">
       <div class="auto-writeup-controls">
-        <label class="inline-check">
-          <input type="checkbox" disabled={$reHarnessRunning} bind:checked={autoWriteup} />
-          <span>{$t('reHarness.harness.config.autoWriteupLabel')}</span>
-        </label>
+        <ToggleSwitch
+          bind:checked={autoWriteup}
+          label={$t('reHarness.harness.config.autoWriteupLabel')}
+          size="xs"
+          disabled={$reHarnessRunning}
+        />
 
         {#if autoWriteup}
           <div class="auto-skill-select">
@@ -1425,9 +1390,6 @@
                     <div class="no-steps">{$t('reHarness.harness.trials.noStepsYet')}</div>
                   {:else}
                     {#each steps as step (step.index)}
-                      {@const outKey = `${trialKey}:${step.index}`}
-                      {@const outLong = (step.output || '').length > OUTPUT_PREVIEW_LIMIT}
-                      {@const outExpanded = Boolean(expandedOutputs[outKey])}
                       <div class="step-item">
                         <div class="step-item-head">
                           <span class="step-idx mono">
@@ -1465,27 +1427,14 @@
                         {/if}
 
                         {#if step.output}
-                          <div class="step-detail">
-                            <div class="step-out-head">
-                              <span class="step-detail-label">
-                                {$t('reHarness.harness.trials.toolOutputLabel')}
-                              </span>
-                              {#if outLong}
-                                <button
-                                  type="button"
-                                  class="link-btn"
-                                  on:click={() => toggleStepOutput(outKey)}
-                                >
-                                  {outExpanded
-                                    ? $t('reHarness.harness.trials.showLessOutput')
-                                    : $t('reHarness.harness.trials.showMoreOutput')}
-                                </button>
-                              {/if}
-                            </div>
-                            <pre class="step-output mono">{outLong && !outExpanded
-                              ? `${step.output.slice(0, OUTPUT_PREVIEW_LIMIT)}…`
-                              : step.output}</pre>
-                          </div>
+                          <CodePayloadViewer
+                            content={step.output}
+                            title={$t('reHarness.harness.trials.toolOutputLabel')}
+                            tone="terminal"
+                            maxHeight="180px"
+                            privacyMask
+                            compact
+                          />
                         {/if}
 
                         {#if step.error}
@@ -1719,14 +1668,18 @@
 
       <div class="writeup-trigger-row">
         <div class="writeup-toggles">
-          <label class="inline-check">
-            <input type="checkbox" disabled={generatingWriteup} bind:checked={writeupRedactSecrets} />
-            <span>{$t('reHarness.harness.writeup.redactLabel')}</span>
-          </label>
-          <label class="inline-check">
-            <input type="checkbox" disabled={generatingWriteup} bind:checked={writeupSaveToDisk} />
-            <span>{$t('reHarness.harness.writeup.saveToDiskLabel')}</span>
-          </label>
+          <ToggleSwitch
+            bind:checked={writeupRedactSecrets}
+            label={$t('reHarness.harness.writeup.redactLabel')}
+            size="xs"
+            disabled={generatingWriteup}
+          />
+          <ToggleSwitch
+            bind:checked={writeupSaveToDisk}
+            label={$t('reHarness.harness.writeup.saveToDiskLabel')}
+            size="xs"
+            disabled={generatingWriteup}
+          />
         </div>
 
         <Button
@@ -1854,26 +1807,13 @@
 
           <div class="viewer-actions">
             {#if activeWriteup.format === 'html_arxiv'}
-              <div class="segmented-pills">
-                <button
-                  type="button"
-                  class="seg-pill"
-                  class:active={htmlViewMode === 'preview'}
-                  on:click={() => (htmlViewMode = 'preview')}
-                >
-                  <Icon name="eye" size={12} />
-                  <span>{$t('reHarness.harness.writeup.previewTab')}</span>
-                </button>
-                <button
-                  type="button"
-                  class="seg-pill"
-                  class:active={htmlViewMode === 'source'}
-                  on:click={() => (htmlViewMode = 'source')}
-                >
-                  <Icon name="code" size={12} />
-                  <span>{$t('reHarness.harness.writeup.sourceTab')}</span>
-                </button>
-              </div>
+              <SegmentedTabs
+                variant="segmented"
+                size="xs"
+                items={htmlViewTabs}
+                active={htmlViewMode}
+                on:change={(e) => (htmlViewMode = e.detail.id)}
+              />
 
               <Button
                 variant="secondary"
@@ -1884,26 +1824,13 @@
                 {$t('reHarness.harness.writeup.fullscreenBtn')}
               </Button>
             {:else}
-              <div class="segmented-pills">
-                <button
-                  type="button"
-                  class="seg-pill"
-                  class:active={mdViewMode === 'preview'}
-                  on:click={() => (mdViewMode = 'preview')}
-                >
-                  <Icon name="eye" size={12} />
-                  <span>{$t('reHarness.harness.writeup.mdPreviewTab')}</span>
-                </button>
-                <button
-                  type="button"
-                  class="seg-pill"
-                  class:active={mdViewMode === 'source'}
-                  on:click={() => (mdViewMode = 'source')}
-                >
-                  <Icon name="code" size={12} />
-                  <span>{$t('reHarness.harness.writeup.mdSourceTab')}</span>
-                </button>
-              </div>
+              <SegmentedTabs
+                variant="segmented"
+                size="xs"
+                items={mdViewTabs}
+                active={mdViewMode}
+                on:change={(e) => (mdViewMode = e.detail.id)}
+              />
             {/if}
 
             <Button
@@ -1991,10 +1918,9 @@
               class:privacy-blur-target={$privacyConfig.enabled}
               title={maskTooltipPath(activeWriteup.saved_path, $privacyConfig, { isDir: false })}
               on:click={() =>
-                copyToClipboard(
-                  activeWriteup.saved_path,
-                  translate('reHarness.harness.toast.copiedPath'),
-                )}
+                copyTextWithFeedback(activeWriteup.saved_path, {
+                  label: translate('reHarness.harness.toast.copiedPath'),
+                })}
             >
               {maskLocalPath(activeWriteup.saved_path, $privacyConfig, { isDir: false })}
             </button>
@@ -2102,25 +2028,25 @@
                 {#if block.level === 1}
                   <h1 class="md-h1">
                     {#each parseInlineTokens(block.text) as tok, ti (ti)}
-                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => handleOpenExternalUrl(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
+                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => openExternalURL(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
                     {/each}
                   </h1>
                 {:else if block.level === 2}
                   <h2 class="md-h2">
                     {#each parseInlineTokens(block.text) as tok, ti (ti)}
-                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => handleOpenExternalUrl(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
+                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => openExternalURL(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
                     {/each}
                   </h2>
                 {:else if block.level === 3}
                   <h3 class="md-h3">
                     {#each parseInlineTokens(block.text) as tok, ti (ti)}
-                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => handleOpenExternalUrl(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
+                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => openExternalURL(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
                     {/each}
                   </h3>
                 {:else}
                   <h4 class="md-h4">
                     {#each parseInlineTokens(block.text) as tok, ti (ti)}
-                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => handleOpenExternalUrl(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
+                      {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => openExternalURL(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
                     {/each}
                   </h4>
                 {/if}
@@ -2132,7 +2058,7 @@
                         {#each block.headers as header, ci (ci)}
                           <th style="text-align: {block.alignments[ci] || 'left'}">
                             {#each parseInlineTokens(header) as tok, ti (ti)}
-                              {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => handleOpenExternalUrl(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
+                              {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => openExternalURL(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
                             {/each}
                           </th>
                         {/each}
@@ -2144,7 +2070,7 @@
                           {#each row as cell, ci (ci)}
                             <td style="text-align: {block.alignments[ci] || 'left'}">
                               {#each parseInlineTokens(cell) as tok, ti (ti)}
-                                {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => handleOpenExternalUrl(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
+                                {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => openExternalURL(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
                               {/each}
                             </td>
                           {/each}
@@ -2154,51 +2080,26 @@
                   </table>
                 </div>
               {:else if block.type === 'mermaid'}
-                <div class="md-diagram-card">
-                  <div class="md-card-head">
-                    <div class="md-card-head-left">
-                      <Icon name="layers" size={12} />
-                      <Badge variant="purple" size="xs" dot>
-                        {$t('reHarness.harness.writeup.mermaidBadge')}
-                      </Badge>
-                    </div>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      icon="copy"
-                      on:click={() => copyCodeBlock(block.code, true)}
-                    >
-                      {$t('reHarness.harness.writeup.copyCodeBtn')}
-                    </Button>
-                  </div>
-                  <pre class="md-code-pre mono"><code>{block.code}</code></pre>
-                </div>
+                <CodePayloadViewer
+                  content={block.code}
+                  title={$t('reHarness.harness.writeup.mermaidBadge')}
+                  language="mermaid"
+                  maxHeight="420px"
+                  compact
+                />
               {:else if block.type === 'code'}
-                <div class="md-code-card">
-                  <div class="md-card-head">
-                    <div class="md-card-head-left">
-                      <Icon name="code" size={12} />
-                      <Badge variant="neutral" size="xs" mono>
-                        {block.lang || $t('reHarness.harness.writeup.codePlainLabel')}
-                      </Badge>
-                    </div>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      icon="copy"
-                      on:click={() => copyCodeBlock(block.code, false)}
-                    >
-                      {$t('reHarness.harness.writeup.copyCodeBtn')}
-                    </Button>
-                  </div>
-                  <pre class="md-code-pre mono"><code>{block.code}</code></pre>
-                </div>
+                <CodePayloadViewer
+                  content={block.code}
+                  language={block.lang || $t('reHarness.harness.writeup.codePlainLabel')}
+                  maxHeight="420px"
+                  compact
+                />
               {:else if block.type === 'blockquote'}
                 <blockquote class="md-blockquote">
                   {#each block.paragraphs as para, pi (pi)}
                     <p>
                       {#each parseInlineTokens(para) as tok, ti (ti)}
-                        {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => handleOpenExternalUrl(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
+                        {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => openExternalURL(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
                       {/each}
                     </p>
                   {/each}
@@ -2209,7 +2110,7 @@
                     {#each block.items as item, ii (ii)}
                       <li>
                         {#each parseInlineTokens(item) as tok, ti (ti)}
-                          {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => handleOpenExternalUrl(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
+                          {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => openExternalURL(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
                         {/each}
                       </li>
                     {/each}
@@ -2219,7 +2120,7 @@
                     {#each block.items as item, ii (ii)}
                       <li>
                         {#each parseInlineTokens(item) as tok, ti (ti)}
-                          {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => handleOpenExternalUrl(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
+                          {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => openExternalURL(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
                         {/each}
                       </li>
                     {/each}
@@ -2230,14 +2131,23 @@
               {:else if block.type === 'paragraph'}
                 <p class="md-p">
                   {#each parseInlineTokens(block.text) as tok, ti (ti)}
-                    {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => handleOpenExternalUrl(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
+                    {#if tok.type === 'code'}<code class="md-inline-code mono">{tok.text}</code>{:else if tok.type === 'bold'}<strong>{tok.text}</strong>{:else if tok.type === 'bold_code'}<strong><code class="md-inline-code mono">{tok.text}</code></strong>{:else if tok.type === 'italic'}<em>{tok.text}</em>{:else if tok.type === 'link'}<button type="button" class="md-link" title={tok.href} on:click={() => openExternalURL(tok.href)}>{tok.text}</button>{:else}{tok.text}{/if}
                   {/each}
                 </p>
               {/if}
             {/each}
           </article>
         {:else}
-          <pre class="writeup-source mono"><code>{maskPathsInText(activeWriteup.content, $privacyConfig)}</code></pre>
+          <CodePayloadViewer
+            content={activeWriteup.content}
+            title={activeWriteup.title || activeWriteup.skill_name || activeWriteup.skill_id}
+            language={activeWriteup.format === 'html_arxiv' ? 'html' : 'markdown'}
+            filename={buildWriteupFilename(activeWriteup)}
+            searchable
+            lineNumbers
+            privacyMask
+            maxHeight="720px"
+          />
         {/if}
       </div>
     {/if}
@@ -2338,7 +2248,7 @@
             title: activeWriteup.title || activeWriteup.skill_name || 'arXiv',
           })}
           sandbox=""
-          srcdoc={activeWriteup.content}
+          srcdoc={maskPathsInText(activeWriteup.content, $privacyConfig)}
         ></iframe>
       </div>
     </div>
@@ -2366,11 +2276,11 @@
 
   /* Banner */
   .case-banner {
-    padding: 16px 18px;
+    padding: 12px 16px;
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 14px;
+    gap: 12px;
     flex-wrap: wrap;
   }
 
@@ -2760,31 +2670,6 @@
     cursor: not-allowed;
   }
 
-  .cap-textarea {
-    width: 100%;
-    padding: 9px 11px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-md);
-    color: var(--text-primary);
-    font-size: var(--text-sm);
-    line-height: var(--leading-normal);
-    resize: vertical;
-    min-height: 66px;
-    outline: none;
-    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
-  }
-
-  .cap-textarea:focus {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
-  .cap-textarea:disabled {
-    opacity: 0.6;
-    cursor: not-allowed;
-  }
-
   /* Controls Row */
   .controls-grid {
     display: grid;
@@ -2798,55 +2683,14 @@
     gap: 6px;
   }
 
+  .target-override-group {
+    grid-column: 1 / -1;
+  }
+
   .control-hint {
     font-size: var(--text-2xs);
     color: var(--text-muted);
     line-height: var(--leading-tight);
-  }
-
-  .segmented-pills {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px;
-    gap: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    width: fit-content;
-  }
-
-  .seg-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 9px;
-    border-radius: var(--radius-xs);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-    transition:
-      background var(--transition-fast),
-      color var(--transition-fast);
-  }
-
-  .seg-pill:hover:not(:disabled) {
-    color: var(--text-primary);
-  }
-
-  .seg-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .seg-pill:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
   }
 
   /* Launch Bar */
@@ -2865,20 +2709,6 @@
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
-  }
-
-  .inline-check {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-size: var(--text-xs);
-    font-weight: 500;
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
-  .inline-check input[type='checkbox'] {
-    accent-color: var(--accent);
   }
 
   .auto-skill-select select {
@@ -3179,32 +3009,12 @@
     color: var(--text-muted);
   }
 
-  .step-out-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
   .step-thinking,
   .step-plan {
     font-size: var(--text-xs);
     color: var(--text-secondary);
     line-height: var(--leading-normal);
     white-space: pre-wrap;
-  }
-
-  .step-output {
-    font-size: var(--text-2xs);
-    color: var(--text-secondary);
-    background: var(--bg-app);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-xs);
-    padding: 6px 8px;
-    white-space: pre-wrap;
-    word-break: break-word;
-    max-height: 160px;
-    overflow-y: auto;
   }
 
   .step-error {
@@ -3941,55 +3751,6 @@
     background: var(--bg-hover);
   }
 
-  .md-code-card,
-  .md-diagram-card {
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border-default);
-    background: var(--bg-app);
-    overflow: hidden;
-  }
-
-  .md-diagram-card {
-    border-color: var(--status-purple-border);
-    background: color-mix(in srgb, var(--status-purple-bg) 30%, var(--bg-app));
-  }
-
-  .md-card-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 10px;
-    background: var(--bg-elevated);
-    border-bottom: 1px solid var(--border-subtle);
-  }
-
-  .md-diagram-card .md-card-head {
-    background: var(--status-purple-bg);
-    border-bottom-color: var(--status-purple-border);
-  }
-
-  .md-card-head-left {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--text-muted);
-  }
-
-  .md-diagram-card .md-card-head-left {
-    color: var(--status-purple);
-  }
-
-  .md-code-pre {
-    margin: 0;
-    padding: 12px 14px;
-    font-size: var(--text-xs);
-    line-height: var(--leading-relaxed);
-    color: var(--text-primary);
-    overflow-x: auto;
-    white-space: pre;
-  }
-
   .md-blockquote {
     margin: 0;
     padding: 10px 14px;
@@ -4033,21 +3794,6 @@
     border: none;
     border-top: 1px solid var(--border-default);
     margin: 4px 0;
-  }
-
-  .writeup-source {
-    margin: 0;
-    padding: 14px 16px;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-app);
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    line-height: var(--leading-relaxed);
-    white-space: pre-wrap;
-    word-break: break-word;
-    max-height: 760px;
-    overflow: auto;
   }
 
   /* Fullscreen arXiv HTML Paper Reading Modal */

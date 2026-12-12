@@ -2,7 +2,6 @@
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/pipeline.js'
   import '../lib/locales/pkgVault.js'
-  import '../lib/locales/copilot.js'
   import '../lib/locales/breakthrough.js'
   import '../lib/locales/platform.js'
   import { t, translate, locale } from '../lib/i18n.js'
@@ -12,7 +11,6 @@
     setActiveTargetPlatform,
     syncPlatformForWorkspace,
   } from '../lib/platformWorkflow.js'
-  import { MOD_LABEL } from '../lib/shortcuts.js'
   import {
     pipelineSnapshot,
     pipelineIntakeRunning,
@@ -31,8 +29,7 @@
     selectRECase,
   } from '../lib/notebookState.js'
   import { isAIConfigured } from '../lib/aiState.js'
-  import { promptGoalAfterAPKImport, openAISwarmDrawer, openAICopilot } from '../lib/aiAgentState.js'
-  import { copilotRunning } from '../lib/copilotState.js'
+  import { promptGoalAfterAPKImport, openAISwarmDrawer } from '../lib/aiAgentState.js'
   import { reHarnessRunning } from '../lib/reHarnessState.js'
   import { navigate } from '../lib/navigation.js'
   import {
@@ -55,12 +52,16 @@
     advanceToSwarmAutomation,
   } from '../lib/breakthroughState.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard, formatBytes, formatDuration, formatTime } from '../lib/format.js'
+  import { formatBytes, formatDuration, formatTime } from '../lib/format.js'
+  import { copyTextWithFeedback } from '../lib/exportUtils.js'
   import { registerCommands } from '../lib/commandPalette.js'
 
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
   import Button from '../components/Button.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
+  import PathPickerInput from '../components/ui/PathPickerInput.svelte'
+  import REHandoffBar from '../components/ui/REHandoffBar.svelte'
   import REHarnessPanel from '../components/REHarnessPanel.svelte'
   import WorkspaceHubPanel from '../components/WorkspaceHubPanel.svelte'
   import PackageVaultPanel from '../components/PackageVaultPanel.svelte'
@@ -276,7 +277,9 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   let scanningNewApk = false
   let newApkScanInfo = null
   let savingNewCase = false
-  let modalApkInputEl = null
+
+  const CASE_TARGET_EXTS = ['apk', 'xapk', 'apks', 'ipa', 'wxapkg', 'har', 'so', 'dylib', 'dll', 'exe']
+  const CASE_BINARY_EXTS = ['so', 'dylib', 'dll', 'dex', 'bin']
 
   function emptyCaseForm() {
     return {
@@ -326,6 +329,125 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   $: firstDiffOffset = activeParity && !activeParity.matched
     ? findFirstDiffIndex(activeParity.expected_value, activeParity.actual_value)
     : -1
+
+  $: hubTabItems = [
+    {
+      id: 'overview',
+      label: $t('pipeline.tabs.overview'),
+      icon: 'layers',
+      dot: $pipelineIntakeRunning,
+      dotTone: 'accent',
+      pulse: $pipelineIntakeRunning,
+    },
+    {
+      id: 'workspaces',
+      label: $t('workspace.pipelineTab.label'),
+      icon: 'folder',
+      count: $workspacesList?.length > 0 ? $workspacesList.length : undefined,
+    },
+    {
+      id: 'packages',
+      label: $t('pipeline.tabs.packages'),
+      icon: 'box',
+      count: $pkgVaultItems?.length > 0 ? $pkgVaultItems.length : undefined,
+    },
+    {
+      id: 'harness',
+      label: $t('pipeline.tabs.harness'),
+      icon: 'columns',
+      dot: $reHarnessRunning,
+      dotTone: 'accent',
+      pulse: $reHarnessRunning,
+    },
+    {
+      id: 'notebook',
+      label: $t('pipeline.tabs.notebook'),
+      icon: 'bookmark',
+      count: $reCases?.length > 0 ? $reCases.length : undefined,
+    },
+    {
+      id: 'parity',
+      label: $t('pipeline.tabs.parity'),
+      icon: 'shield-check',
+      dot: hasParityIndicator,
+      dotTone: 'success',
+    },
+    {
+      id: 'marketplace',
+      label: $t('pipeline.tabs.marketplace'),
+      icon: 'box',
+      count: $t('pipeline.tabs.previewPill'),
+    },
+  ]
+
+  $: entryModeItems = [
+    { id: 'apk-only', label: $t('pipeline.topbar.modeApkOnly'), icon: 'box', disabled: switchingMode },
+    { id: 'live-device', label: $t('pipeline.topbar.modeLiveDevice'), icon: 'smartphone', disabled: switchingMode },
+  ]
+
+  $: missionTabItems = [
+    { id: 'oneshot', label: $t('pipeline.overview.tabOneShot'), icon: 'zap' },
+    {
+      id: 'breakthrough',
+      label: $t('pipeline.overview.tabBreakthrough'),
+      icon: 'target',
+      dot: Boolean(lockedBreakthroughDossier),
+      dotTone: 'success',
+    },
+  ]
+
+  $: platformTabItems = TARGET_PLATFORMS.map((plat) => ({
+    id: plat.id,
+    label: $t(plat.shortLabelKey),
+    icon: plat.icon,
+    title: $t(plat.taglineKey),
+  }))
+
+  $: paritySourceItems = [
+    { id: 'direct', label: $t('pipeline.parity.sourceDirect') },
+    { id: 'signer', label: $t('pipeline.parity.sourceSigner') },
+  ]
+
+  $: lockedBreakthroughActions = lockedBreakthroughDossier
+    ? [
+        {
+          id: 'dossier',
+          label: $t('breakthrough.hubCard.viewDossierBtn'),
+          icon: 'layers',
+          primary: true,
+          tone: 'primary',
+          onClick: () =>
+            openBreakthroughForFlow(lockedBreakthroughDossier.flow_id, { autoAnalyze: false }),
+        },
+        {
+          id: 'static',
+          label: $t('breakthrough.hubCard.staticBtn'),
+          icon: 'code',
+          primary: true,
+          onClick: () => advanceToStaticWorkspace(lockedBreakthroughDossier),
+        },
+        {
+          id: 'dynamic',
+          label: $t('breakthrough.hubCard.dynamicBtn'),
+          icon: 'zap',
+          primary: true,
+          onClick: () => advanceToDynamicDebug(lockedBreakthroughDossier),
+        },
+        {
+          id: 'blackboard',
+          label: $t('breakthrough.hubCard.blackboardBtn'),
+          icon: 'pin',
+          onClick: () =>
+            advanceTo3DBlackboard(lockedBreakthroughDossier, $activeRECase?.id || ''),
+        },
+        {
+          id: 'swarm',
+          label: $t('breakthrough.hubCard.swarmBtn'),
+          icon: 'cpu',
+          onClick: () => advanceToSwarmAutomation(lockedBreakthroughDossier),
+        },
+      ]
+    : []
 
   // Sync intake inputs when active case changes
   $: {
@@ -1047,8 +1169,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     newCaseForm = emptyCaseForm()
     newApkScanInfo = null
     showNewCaseModal = true
-    await tick()
-    modalApkInputEl?.focus?.()
   }
 
   function closeNewCaseModal() {
@@ -1060,7 +1180,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     const apkPath = String(newCaseForm.target_apk || '').trim()
     if (!apkPath) {
       toast.warning(translate('pipeline.errors.apkPathRequired'))
-      modalApkInputEl?.focus?.()
       return
     }
     const a = api()
@@ -1147,73 +1266,17 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     }
   }
 
-  async function handlePickNewCaseTarget() {
-    const a = api()
-    try {
-      let picked = ''
-      if (typeof a?.OpenFileDialog === 'function') {
-        picked = String(
-          (await a.OpenFileDialog(translate('pipeline.modal.pickTargetTitle'), [
-            '*.apk',
-            '*.xapk',
-            '*.apks',
-            '*.ipa',
-            '*.wxapkg',
-            '*.har',
-            '*.so',
-            '*.dylib',
-            '*.dll',
-            '*.exe',
-          ])) || '',
-        ).trim()
-      } else if (typeof a?.PickAPKFile === 'function') {
-        picked = String((await a.PickAPKFile()) || '').trim()
-      } else {
-        toast.warning(translate('pipeline.errors.filePickerUnavailable'))
-        return
-      }
-      if (destroyed || !picked) return
-      const suggestedName = basename(picked).replace(
-        /\.(apk|xapk|apks|ipa|wxapkg|har|so|dylib|dll|exe)$/i,
-        '',
-      )
-      newCaseForm = {
-        ...newCaseForm,
-        target_apk: picked,
-        name: newCaseForm.name.trim() ? newCaseForm.name : suggestedName,
-      }
-    } catch (e) {
-      if (!destroyed) {
-        toast.error(translate('pipeline.errors.apkScanFailed', { error: e?.message || e }))
-      }
-    }
-  }
-
-  async function handlePickNewCaseBinary() {
-    const a = api()
-    if (typeof a?.OpenFileDialog !== 'function') {
-      toast.warning(translate('pipeline.errors.filePickerUnavailable'))
-      return
-    }
-    try {
-      const picked = String(
-        (await a.OpenFileDialog(translate('pipeline.modal.pickBinaryTitle'), [
-          '*.so',
-          '*.dylib',
-          '*.dll',
-          '*.dex',
-          '*.bin',
-        ])) || '',
-      ).trim()
-      if (destroyed || !picked) return
-      newCaseForm = {
-        ...newCaseForm,
-        target_so: picked,
-      }
-    } catch (e) {
-      if (!destroyed) {
-        toast.error(String(e?.message || e))
-      }
+  function handleNewCaseTargetPicked(e) {
+    const picked = String(e?.detail?.value || '').trim()
+    if (!picked) return
+    const suggestedName = basename(picked).replace(
+      /\.(apk|xapk|apks|ipa|wxapkg|har|so|dylib|dll|exe)$/i,
+      '',
+    )
+    newCaseForm = {
+      ...newCaseForm,
+      target_apk: picked,
+      name: newCaseForm.name.trim() ? newCaseForm.name : suggestedName,
     }
   }
 
@@ -1310,219 +1373,38 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
 <svelte:window on:keydown={handleWindowKeydown} />
 
 <div class="pipeline-hub">
-  <!-- ==================== Top Command Bar ==================== -->
-  <header class="cmd-bar">
-    <div class="cmd-bar-top">
-      <div class="cmd-left">
-        <!-- Active Case Picker -->
-        <div class="case-picker-wrap">
-          <Icon name="box" size={13} />
-          <select
-            class="cap-input case-select"
-            aria-label={$t('pipeline.topbar.caseSelectAria')}
-            value={$activeRECase?.id || ''}
-            disabled={switchingCase}
-            on:change={handleCaseChange}
-          >
-            {#if !$reCases || $reCases.length === 0}
-              <option value="">{$t('pipeline.topbar.noCaseOption')}</option>
-            {:else}
-              {#if !$activeRECase?.id}
-                <option value="">{$t('pipeline.topbar.noCaseOption')}</option>
-              {/if}
-              {#each $reCases as c (c.id)}
-                <option value={c.id}>
-                  {c.name}{c.package_name ? ` (${c.package_name})` : ''}
-                </option>
-              {/each}
-            {/if}
-          </select>
-        </div>
-
-        <!-- Mode Segmented Toggle -->
-        <div class="mode-toggle" role="group" aria-label={$t('pipeline.topbar.modeLabel')} data-tour="pipeline-mode">
-          <button
-            type="button"
-            class="mode-seg"
-            class:active={entryMode === 'apk-only'}
-            disabled={switchingMode}
-            on:click={() => handleSetEntryMode('apk-only')}
-          >
-            <Icon name="box" size={12} />
-            <span>{$t('pipeline.topbar.modeApkOnly')}</span>
-          </button>
-          <button
-            type="button"
-            class="mode-seg"
-            class:active={entryMode === 'live-device'}
-            disabled={switchingMode}
-            on:click={() => handleSetEntryMode('live-device')}
-          >
-            <Icon name="smartphone" size={12} />
-            <span>{$t('pipeline.topbar.modeLiveDevice')}</span>
-          </button>
-        </div>
-      </div>
-
-      <div class="cmd-right">
-        {#if healthSummary}
-          <Badge
-            variant={healthSummary.ready ? 'success' : 'warning'}
-            size="sm"
-            dot={true}
-            mono={true}
-          >
-            {healthSummary.ready
-              ? $t('pipeline.topbar.healthReady')
-              : $t('pipeline.topbar.healthPartial', {
-                  ready: healthSummary.readyCount,
-                  total: healthSummary.totalCount,
-                })}
-          </Badge>
-        {/if}
-
-        <button
-          type="button"
-          class="hub-copilot-btn"
-          class:running={$copilotRunning}
-          title={$t('copilot.summon.tooltip', {
-            module: $t('copilot.modules.pipeline'),
-            mod: MOD_LABEL,
-          })}
-          on:click={() => openAICopilot({ caseId: $activeRECase?.id || '', module: 'pipeline' })}
-        >
-          <Icon name="sparkles" size={13} />
-          <span>{$t('copilot.summon.label')}</span>
-          {#if $copilotRunning}
-            <span class="hub-copilot-dot" aria-hidden="true"></span>
-          {/if}
-        </button>
-
-        <Button
-          variant="primary"
-          size="sm"
-          icon="plus"
-          on:click={openNewCaseModal}
-        >
-          {$t('pipeline.topbar.newImportApk')}
-        </Button>
-
-        <Button
-          variant="secondary"
-          size="sm"
-          icon="refresh"
-          iconOnly={true}
-          loading={refreshing}
-          title={$t('pipeline.topbar.refreshTooltip')}
-          on:click={loadAllData}
-        />
-      </div>
+  <!-- ==================== Single-Row 36px Hub Tab Bar ==================== -->
+  <header class="hub-bar" data-tour="pipeline-tabs">
+    <div class="hub-bar-tabs">
+      <SegmentedTabs
+        items={hubTabItems}
+        active={activeTab}
+        variant="pill"
+        size="sm"
+        ariaLabel={$t('pipeline.tabs.overview')}
+        on:change={(e) => pipelineHubTab.set(e.detail.id)}
+      />
     </div>
 
-    <!-- Top Sub-Tabs -->
-    <div class="hub-tab-row" role="tablist" data-tour="pipeline-tabs">
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'overview'}
-        class="hub-tab"
-        class:active={activeTab === 'overview'}
-        on:click={() => pipelineHubTab.set('overview')}
+    <div class="hub-bar-actions">
+      <Button
+        variant="primary"
+        size="xs"
+        icon="plus"
+        on:click={openNewCaseModal}
       >
-        <Icon name="layers" size={13} />
-        <span>{$t('pipeline.tabs.overview')}</span>
-        {#if $pipelineIntakeRunning}
-          <span class="tab-pulse" aria-hidden="true"></span>
-        {/if}
-      </button>
+        {$t('pipeline.topbar.newImportApk')}
+      </Button>
 
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'workspaces'}
-        class="hub-tab"
-        class:active={activeTab === 'workspaces'}
-        on:click={() => pipelineHubTab.set('workspaces')}
-      >
-        <Icon name="folder" size={13} />
-        <span>{$t('workspace.pipelineTab.label')}</span>
-        {#if $workspacesList?.length > 0}
-          <span class="tab-badge mono tabular-nums">{$workspacesList.length}</span>
-        {/if}
-      </button>
-
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'packages'}
-        class="hub-tab"
-        class:active={activeTab === 'packages'}
-        on:click={() => pipelineHubTab.set('packages')}
-      >
-        <Icon name="box" size={13} />
-        <span>{$t('pipeline.tabs.packages')}</span>
-        {#if $pkgVaultItems?.length > 0}
-          <span class="tab-badge mono tabular-nums">{$pkgVaultItems.length}</span>
-        {/if}
-      </button>
-
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'harness'}
-        class="hub-tab"
-        class:active={activeTab === 'harness'}
-        on:click={() => pipelineHubTab.set('harness')}
-      >
-        <Icon name="columns" size={13} />
-        <span>{$t('pipeline.tabs.harness')}</span>
-        {#if $reHarnessRunning}
-          <span class="tab-pulse" aria-hidden="true"></span>
-        {/if}
-      </button>
-
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'notebook'}
-        class="hub-tab"
-        class:active={activeTab === 'notebook'}
-        on:click={() => pipelineHubTab.set('notebook')}
-      >
-        <Icon name="bookmark" size={13} />
-        <span>{$t('pipeline.tabs.notebook')}</span>
-        {#if $reCases?.length > 0}
-          <span class="tab-badge mono tabular-nums">{$reCases.length}</span>
-        {/if}
-      </button>
-
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'parity'}
-        class="hub-tab"
-        class:active={activeTab === 'parity'}
-        on:click={() => pipelineHubTab.set('parity')}
-      >
-        <Icon name="shield-check" size={13} />
-        <span>{$t('pipeline.tabs.parity')}</span>
-        {#if hasParityIndicator}
-          <span class="tab-ok-dot" aria-hidden="true"></span>
-        {/if}
-      </button>
-
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'marketplace'}
-        class="hub-tab"
-        class:active={activeTab === 'marketplace'}
-        on:click={() => pipelineHubTab.set('marketplace')}
-      >
-        <Icon name="box" size={13} />
-        <span>{$t('pipeline.tabs.marketplace')}</span>
-        <span class="tab-preview-pill">{$t('pipeline.tabs.previewPill')}</span>
-      </button>
+      <Button
+        variant="ghost"
+        size="xs"
+        icon="refresh"
+        iconOnly={true}
+        loading={refreshing}
+        title={$t('pipeline.topbar.refreshTooltip')}
+        on:click={loadAllData}
+      />
     </div>
   </header>
 
@@ -1537,36 +1419,73 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           aria-label={$t('pipeline.overview.missionDeckAria')}
         >
           <div class="mission-deck-head">
-            <div class="mission-switcher" role="tablist" aria-label={$t('pipeline.overview.missionDeckAria')}>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={missionMode === 'oneshot'}
-                class="mission-tab"
-                class:active={missionMode === 'oneshot'}
-                on:click={() => (missionMode = 'oneshot')}
-              >
-                <Icon name="zap" size={12} />
-                <span>{$t('pipeline.overview.tabOneShot')}</span>
-              </button>
+            <div class="mission-head-left">
+              <SegmentedTabs
+                items={missionTabItems}
+                active={missionMode}
+                variant="segmented"
+                size="xs"
+                ariaLabel={$t('pipeline.overview.missionDeckAria')}
+                on:change={(e) => (missionMode = e.detail.id)}
+              />
 
-              <button
-                type="button"
-                role="tab"
-                aria-selected={missionMode === 'breakthrough'}
-                class="mission-tab"
-                class:active={missionMode === 'breakthrough'}
-                on:click={() => (missionMode = 'breakthrough')}
-              >
-                <Icon name="target" size={12} />
-                <span>{$t('pipeline.overview.tabBreakthrough')}</span>
-                {#if lockedBreakthroughDossier}
-                  <span class="mission-locked-dot" aria-hidden="true"></span>
-                {/if}
-              </button>
+              <span class="zone-sep" aria-hidden="true"></span>
+
+              <!-- Case Picker (Overview Zone 1 only) -->
+              <div class="case-picker-wrap">
+                <Icon name="box" size={12} />
+                <select
+                  class="cap-input case-select"
+                  aria-label={$t('pipeline.topbar.caseSelectAria')}
+                  value={$activeRECase?.id || ''}
+                  disabled={switchingCase}
+                  on:change={handleCaseChange}
+                >
+                  {#if !$reCases || $reCases.length === 0}
+                    <option value="">{$t('pipeline.topbar.noCaseOption')}</option>
+                  {:else}
+                    {#if !$activeRECase?.id}
+                      <option value="">{$t('pipeline.topbar.noCaseOption')}</option>
+                    {/if}
+                    {#each $reCases as c (c.id)}
+                      <option value={c.id}>
+                        {c.name}{c.package_name ? ` (${c.package_name})` : ''}
+                      </option>
+                    {/each}
+                  {/if}
+                </select>
+              </div>
+
+              <!-- Entry Mode Toggle (APK Only / Live Device) -->
+              <div data-tour="pipeline-mode">
+                <SegmentedTabs
+                  items={entryModeItems}
+                  active={entryMode}
+                  variant="segmented"
+                  size="xs"
+                  ariaLabel={$t('pipeline.topbar.modeLabel')}
+                  on:change={(e) => handleSetEntryMode(e.detail.id)}
+                />
+              </div>
             </div>
 
             <div class="mission-head-right">
+              {#if healthSummary}
+                <Badge
+                  variant={healthSummary.ready ? 'success' : 'warning'}
+                  size="xs"
+                  dot={true}
+                  mono={true}
+                >
+                  {healthSummary.ready
+                    ? $t('pipeline.topbar.healthReady')
+                    : $t('pipeline.topbar.healthPartial', {
+                        ready: healthSummary.readyCount,
+                        total: healthSummary.totalCount,
+                      })}
+                </Badge>
+              {/if}
+
               {#if missionMode === 'oneshot'}
                 {#if lockedBreakthroughDossier}
                   <button
@@ -1580,8 +1499,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                     <span class="locked-pill-v mono truncate">{lockedBreakthroughPillText}</span>
                     <Icon name="chevron-right" size={11} />
                   </button>
-                {:else}
-                  <span class="mission-quiet-hint">{$t('oneShotIntel.card.badge')}</span>
                 {/if}
               {:else if lockedBreakthroughDossier}
                 <span class="locked-status-tag">
@@ -1596,8 +1513,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                 >
                   {$t('breakthrough.hubCard.rediscoverBtn')}
                 </Button>
-              {:else}
-                <span class="mission-quiet-hint">{$t('breakthrough.hubCard.badge')}</span>
               {/if}
             </div>
           </div>
@@ -1635,48 +1550,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                 </div>
 
                 <div class="bt-locked-actions">
-                  <Button
-                    variant="primary"
-                    size="xs"
-                    icon="layers"
-                    on:click={() =>
-                      openBreakthroughForFlow(lockedBreakthroughDossier.flow_id, { autoAnalyze: false })}
-                  >
-                    {$t('breakthrough.hubCard.viewDossierBtn')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    icon="code"
-                    on:click={() => advanceToStaticWorkspace(lockedBreakthroughDossier)}
-                  >
-                    {$t('breakthrough.hubCard.staticBtn')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    icon="zap"
-                    on:click={() => advanceToDynamicDebug(lockedBreakthroughDossier)}
-                  >
-                    {$t('breakthrough.hubCard.dynamicBtn')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    icon="pin"
-                    on:click={() =>
-                      advanceTo3DBlackboard(lockedBreakthroughDossier, $activeRECase?.id || '')}
-                  >
-                    {$t('breakthrough.hubCard.blackboardBtn')}
-                  </Button>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon="cpu"
-                    on:click={() => advanceToSwarmAutomation(lockedBreakthroughDossier)}
-                  >
-                    {$t('breakthrough.hubCard.swarmBtn')}
-                  </Button>
+                  <REHandoffBar actions={lockedBreakthroughActions} maxVisible={3} size="xs" />
                 </div>
               </div>
             {:else}
@@ -1723,27 +1597,14 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
               <h2 class="zone-title">{$t('pipeline.dag.title')}</h2>
               <span class="zone-sep" aria-hidden="true"></span>
 
-              <div
-                class="plat-pill-bar"
-                role="tablist"
-                aria-label={$t('platform.header.selectorLabel')}
-              >
-                {#each TARGET_PLATFORMS as plat (plat.id)}
-                  {@const selected = plat.id === $activeTargetPlatform}
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    class="plat-pill"
-                    class:active={selected}
-                    title={$t(plat.taglineKey)}
-                    on:click={() => handleSelectOverviewPlatform(plat.id)}
-                  >
-                    <Icon name={plat.icon} size={11} />
-                    <span>{$t(plat.shortLabelKey)}</span>
-                  </button>
-                {/each}
-              </div>
+              <SegmentedTabs
+                items={platformTabItems}
+                active={$activeTargetPlatform}
+                variant="segmented"
+                size="xs"
+                ariaLabel={$t('platform.header.selectorLabel')}
+                on:change={(e) => handleSelectOverviewPlatform(e.detail.id)}
+              />
             </div>
 
             <div class="zone-head-right">
@@ -2036,23 +1897,16 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                 <!-- Compact Idle Single-Row Input + Run CTA -->
                 <div class="intake-idle-body">
                   <div class="intake-quick-row">
-                    <div class="intake-quick-input-wrap">
-                      <Icon name="box" size={13} />
-                      <input
-                        id="intake-apk-path-compact"
-                        type="text"
-                        class="intake-quick-input mono"
-                        class:privacy-blur-target={$privacyConfig.enabled && Boolean(intakeApkPath)}
+                    <div class="flex-1">
+                      <PathPickerInput
                         bind:value={intakeApkPath}
+                        mode="apk"
+                        icon="box"
+                        size="sm"
+                        inputId="intake-apk-path-compact"
                         placeholder={$t('pipeline.intake.apkPathPlaceholder')}
-                        aria-label={$t('pipeline.intake.apkPathLabel')}
+                        ariaLabel={$t('pipeline.intake.apkPathLabel')}
                         disabled={$pipelineIntakeRunning}
-                        on:keydown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault()
-                            handleRunIntake()
-                          }
-                        }}
                       />
                     </div>
                     <Button
@@ -2084,12 +1938,12 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
               <div class="intake-form-grid">
                 <div class="field-group field-wide">
                   <label class="field-label" for="intake-apk-path">{$t('pipeline.intake.apkPathLabel')}</label>
-                  <input
-                    id="intake-apk-path"
-                    type="text"
-                    class="cap-input mono"
-                    class:privacy-blur-target={$privacyConfig.enabled && Boolean(intakeApkPath)}
+                  <PathPickerInput
                     bind:value={intakeApkPath}
+                    mode="apk"
+                    icon="box"
+                    size="sm"
+                    inputId="intake-apk-path"
                     placeholder={$t('pipeline.intake.apkPathPlaceholder')}
                     disabled={$pipelineIntakeRunning}
                   />
@@ -2317,7 +2171,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                           type="button"
                           class="mini-icon-btn"
                           title={$t('pipeline.intake.copyPathTooltip')}
-                          on:click={() => copyToClipboard(activeIntake.extracted_so_path)}
+                          on:click={() => copyTextWithFeedback(activeIntake.extracted_so_path, { maskPrivacy: true })}
                         >
                           <Icon name="copy" size={11} />
                         </button>
@@ -2466,24 +2320,13 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
 
               <div class="field-group">
                 <span class="field-label">{$t('pipeline.parity.candidateSourceLabel')}</span>
-                <div class="seg-mini">
-                  <button
-                    type="button"
-                    class="seg-mini-btn"
-                    class:active={paritySource === 'direct'}
-                    on:click={() => (paritySource = 'direct')}
-                  >
-                    {$t('pipeline.parity.sourceDirect')}
-                  </button>
-                  <button
-                    type="button"
-                    class="seg-mini-btn"
-                    class:active={paritySource === 'signer'}
-                    on:click={() => (paritySource = 'signer')}
-                  >
-                    {$t('pipeline.parity.sourceSigner')}
-                  </button>
-                </div>
+                <SegmentedTabs
+                  items={paritySourceItems}
+                  bind:active={paritySource}
+                  variant="segmented"
+                  size="sm"
+                  ariaLabel={$t('pipeline.parity.candidateSourceLabel')}
+                />
               </div>
             </div>
 
@@ -2828,7 +2671,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                   <div class="kv-row">
                     <span class="kv-k">{$t('pipeline.parity.promotedSignerId')}</span>
                     <code class="kv-v">{showSignerId}</code>
-                    <button type="button" class="mini-icon-btn" on:click={() => copyToClipboard(showSignerId)}>
+                    <button type="button" class="mini-icon-btn" on:click={() => copyTextWithFeedback(showSignerId)}>
                       <Icon name="copy" size={11} />
                     </button>
                   </div>
@@ -2837,7 +2680,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                   <div class="kv-row">
                     <span class="kv-k">{$t('pipeline.parity.promotedEndpoint')}</span>
                     <code class="kv-v accent">{showEndpoint}</code>
-                    <button type="button" class="mini-icon-btn" on:click={() => copyToClipboard(showEndpoint)}>
+                    <button type="button" class="mini-icon-btn" on:click={() => copyTextWithFeedback(showEndpoint)}>
                       <Icon name="copy" size={11} />
                     </button>
                   </div>
@@ -2850,7 +2693,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                       class:privacy-blur-target={$privacyConfig.enabled}
                       title={maskTooltipPath(promoteResult.script_path, $privacyConfig, { isDir: false })}
                     >{maskLocalPath(promoteResult.script_path, $privacyConfig, { isDir: false })}</code>
-                    <button type="button" class="mini-icon-btn" on:click={() => copyToClipboard(promoteResult.script_path)}>
+                    <button type="button" class="mini-icon-btn" on:click={() => copyTextWithFeedback(promoteResult.script_path, { maskPrivacy: true })}>
                       <Icon name="copy" size={11} />
                     </button>
                   </div>
@@ -2919,22 +2762,19 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         <div class="field-group">
           <label class="field-label" for="modal-apk-path">{$t('pipeline.modal.apkPathLabel')}</label>
           <div class="inline-action-row">
-            <input
-              id="modal-apk-path"
-              bind:this={modalApkInputEl}
-              type="text"
-              class="cap-input mono flex-1"
-              bind:value={newCaseForm.target_apk}
-              placeholder={$t('pipeline.modal.apkPathPlaceholder')}
-            />
-            <Button
-              variant="secondary"
-              size="sm"
-              icon="folder"
-              on:click={handlePickNewCaseTarget}
-            >
-              {$t('pipeline.modal.browseBtn')}
-            </Button>
+            <div class="flex-1">
+              <PathPickerInput
+                bind:value={newCaseForm.target_apk}
+                mode="file"
+                title={$t('pipeline.modal.pickTargetTitle')}
+                exts={CASE_TARGET_EXTS}
+                icon="box"
+                size="sm"
+                inputId="modal-apk-path"
+                placeholder={$t('pipeline.modal.apkPathPlaceholder')}
+                on:pick={handleNewCaseTargetPicked}
+              />
+            </div>
             <Button
               variant="secondary"
               size="sm"
@@ -2985,23 +2825,16 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         <div class="two-col">
           <div class="field-group">
             <label class="field-label" for="modal-target-so">{$t('pipeline.modal.targetSoLabel')}</label>
-            <div class="inline-action-row">
-              <input
-                id="modal-target-so"
-                type="text"
-                class="cap-input mono flex-1"
-                bind:value={newCaseForm.target_so}
-                placeholder={$t('pipeline.modal.targetSoPlaceholder')}
-              />
-              <Button
-                variant="secondary"
-                size="sm"
-                icon="folder"
-                on:click={handlePickNewCaseBinary}
-              >
-                {$t('pipeline.modal.browseBtn')}
-              </Button>
-            </div>
+            <PathPickerInput
+              bind:value={newCaseForm.target_so}
+              mode="file"
+              title={$t('pipeline.modal.pickBinaryTitle')}
+              exts={CASE_BINARY_EXTS}
+              icon="cpu"
+              size="sm"
+              inputId="modal-target-so"
+              placeholder={$t('pipeline.modal.targetSoPlaceholder')}
+            />
           </div>
           <div class="field-group">
             <label class="field-label" for="modal-domain">{$t('pipeline.modal.domainLabel')}</label>
@@ -3039,222 +2872,58 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     background: var(--bg-app);
   }
 
-  /* ==================== Top Command Bar ==================== */
-  .cmd-bar {
+  /* ==================== Single-Row 36px Hub Tab Bar ==================== */
+  .hub-bar {
+    height: 36px;
     flex-shrink: 0;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-subtle);
-    padding: 0 20px;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .cmd-bar-top {
-    min-height: 44px;
-    padding: 7px 0;
+    padding: 0 14px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
+    gap: 10px;
+    user-select: none;
   }
 
-  .cmd-left {
+  .hub-bar-tabs {
     display: flex;
     align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
     min-width: 0;
+    flex: 1;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .hub-bar-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .hub-bar-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
   }
 
   .case-picker-wrap {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     color: var(--text-muted);
   }
 
   .case-select {
-    min-width: 190px;
-    max-width: 270px;
-    height: 28px;
-    padding-right: 22px;
+    min-width: 150px;
+    max-width: 230px;
+    height: 24px;
+    padding: 0 20px 0 7px;
     font-size: var(--text-xs);
     border-color: var(--border-subtle);
   }
 
   .case-select:hover:not(:disabled) {
     border-color: var(--border-default);
-  }
-
-  .mode-toggle {
-    display: inline-flex;
-    align-items: center;
-    height: 28px;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    gap: 2px;
-  }
-
-  .mode-seg {
-    height: 22px;
-    padding: 0 9px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    transition:
-      background var(--transition-fast),
-      color var(--transition-fast),
-      border-color var(--transition-fast);
-  }
-
-  .mode-seg:hover:not(:disabled) {
-    color: var(--text-primary);
-  }
-
-  .mode-seg.active {
-    background: var(--bg-elevated);
-    border-color: var(--border-default);
-    color: var(--text-primary);
-    font-weight: 600;
-  }
-
-  .cmd-right {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-  }
-
-  .hub-copilot-btn {
-    height: 28px;
-    padding: 0 10px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-elevated);
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    white-space: nowrap;
-    transition:
-      background var(--transition-fast),
-      border-color var(--transition-fast),
-      color var(--transition-fast);
-  }
-
-  .hub-copilot-btn:hover {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
-
-  .hub-copilot-btn.running {
-    border-color: var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .hub-copilot-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--accent);
-    animation: cap-pulse 1.5s ease-in-out infinite;
-    flex-shrink: 0;
-  }
-
-  .hub-tab-row {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    border-top: 1px solid var(--border-subtle);
-    overflow-x: auto;
-  }
-
-  .hub-tab {
-    position: relative;
-    height: 33px;
-    padding: 0 10px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .hub-tab:hover {
-    color: var(--text-primary);
-  }
-
-  .hub-tab.active {
-    color: var(--text-primary);
-    border-bottom-color: var(--accent);
-    font-weight: 600;
-  }
-
-  .tab-pulse {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--accent);
-    animation: cap-pulse 1.4s ease-in-out infinite;
-  }
-
-  .tab-ok-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--status-success);
-  }
-
-  .tab-badge {
-    height: 15px;
-    min-width: 16px;
-    padding: 0 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    font-size: 10px;
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  .hub-tab.active .tab-badge {
-    color: var(--text-secondary);
-  }
-
-  .tab-preview-pill {
-    height: 15px;
-    padding: 0 5px;
-    border-radius: var(--radius-full);
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: 9.5px;
-    font-weight: 600;
-    letter-spacing: 0.02em;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
   }
 
   /* ==================== Scroll Area & 3-Zone Overview Layout ==================== */
@@ -3319,74 +2988,30 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   }
 
   .mission-deck-head {
-    min-height: 40px;
-    padding: 6px 14px;
+    min-height: 38px;
+    padding: 6px 12px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 10px;
     flex-wrap: wrap;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-subtle);
   }
 
-  .mission-switcher {
-    display: inline-flex;
+  .mission-head-left {
+    display: flex;
     align-items: center;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    gap: 2px;
-  }
-
-  .mission-tab {
-    height: 24px;
-    padding: 0 10px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .mission-tab:hover:not(.active) {
-    color: var(--text-primary);
-  }
-
-  .mission-tab.active {
-    background: var(--bg-elevated);
-    border-color: var(--border-default);
-    color: var(--text-primary);
-    font-weight: 600;
-  }
-
-  .mission-locked-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--status-success);
-    flex-shrink: 0;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
   }
 
   .mission-head-right {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     min-width: 0;
-  }
-
-  .mission-quiet-hint {
-    font-size: var(--text-xs);
-    color: var(--text-faint);
-    white-space: nowrap;
   }
 
   .locked-inline-pill {
@@ -3475,45 +3100,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     height: 14px;
     background: var(--border-default);
     flex-shrink: 0;
-  }
-
-  .plat-pill-bar {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    gap: 2px;
-    flex-wrap: wrap;
-  }
-
-  .plat-pill {
-    height: 22px;
-    padding: 0 8px;
-    border-radius: var(--radius-xs);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .plat-pill:hover:not(.active) {
-    color: var(--text-primary);
-  }
-
-  .plat-pill.active {
-    background: var(--bg-elevated);
-    border-color: var(--border-default);
-    color: var(--text-primary);
-    font-weight: 600;
   }
 
   .zone-head-right {
@@ -4032,45 +3618,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     gap: 8px;
   }
 
-  .intake-quick-input-wrap {
-    flex: 1;
-    min-width: 0;
-    height: 30px;
-    padding: 0 9px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    color: var(--text-muted);
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
-  }
-
-  .intake-quick-input-wrap:hover {
-    border-color: var(--border-strong);
-  }
-
-  .intake-quick-input-wrap:focus-within {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
-  .intake-quick-input {
-    flex: 1;
-    min-width: 0;
-    height: 100%;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    outline: none;
-  }
-
-  .intake-quick-input::placeholder {
-    color: var(--text-faint);
-  }
-
   .intake-idle-meta {
     display: flex;
     align-items: center;
@@ -4475,25 +4022,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     gap: 10px;
   }
 
-  .cap-textarea {
-    width: 100%;
-    padding: 8px 10px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
-    resize: vertical;
-    outline: none;
-    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
-  }
-
-  .cap-textarea:focus {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
   .code-area {
     background: var(--terminal-bg);
     color: var(--text-primary);
@@ -4536,35 +4064,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--accent);
-  }
-
-  .seg-mini {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    height: 30px;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    gap: 2px;
-  }
-
-  .seg-mini-btn {
-    border: 1px solid transparent;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .seg-mini-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    font-weight: 600;
   }
 
   .parity-footer-row {

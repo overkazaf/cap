@@ -17,7 +17,8 @@
     maskTooltipPath,
     maskPathsInText,
   } from '../lib/privacyState.js'
-  import { copyToClipboard, formatBytes } from '../lib/format.js'
+  import { formatBytes } from '../lib/format.js'
+  import { copyTextWithFeedback } from '../lib/exportUtils.js'
   import { toast } from '../lib/toast.js'
   import {
     INTEL_SOURCES,
@@ -35,12 +36,18 @@
   } from '../lib/intelState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
+  import SegmentedTabs from './ui/SegmentedTabs.svelte'
+  import CollapsibleDrawer from './ui/CollapsibleDrawer.svelte'
+  import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
+  import ToggleSwitch from './ui/ToggleSwitch.svelte'
 
   export let embedded = false
 
   let destroyed = false
   let goalInputEl = null
   let cardEl = null
+  let intelMenuEl = null
+  let intelPopoverOpen = false
 
   let goal = ''
   let includeDynamic = false
@@ -88,6 +95,33 @@
   $: selectedIntelList = Object.values(selectedIntelMap)
   $: selectedIntelCount = selectedIntelList.length
   $: previewItems = Array.isArray(previewResult?.items) ? previewResult.items : []
+  $: activeSourceCount = Array.isArray(intelPolicy?.sources) ? intelPolicy.sources.length : 0
+  $: modeTabItems = [
+    {
+      id: 'static',
+      label: embedded ? $t('oneShotIntel.card.modePureStaticShort') : $t('oneShotIntel.card.modePureStatic'),
+      icon: 'shield-check',
+      title: $t('oneShotIntel.card.modePureStatic'),
+    },
+    {
+      id: 'dynamic',
+      label: embedded ? $t('oneShotIntel.card.modeWithDynamicShort') : $t('oneShotIntel.card.modeWithDynamic'),
+      icon: 'smartphone',
+      title: $t('oneShotIntel.card.modeWithDynamic'),
+    },
+  ]
+
+  function handleWindowClick(e) {
+    if (intelPopoverOpen && intelMenuEl && !intelMenuEl.contains(e.target)) {
+      intelPopoverOpen = false
+    }
+  }
+
+  function handleWindowKeydown(e) {
+    if (intelPopoverOpen && e.key === 'Escape') {
+      intelPopoverOpen = false
+    }
+  }
 
   function isAndroidPackageTarget(filePath, platform = '') {
     const cleanPath = String(filePath || '').trim().toLowerCase()
@@ -198,7 +232,12 @@
   }
 
   function handleToggleAutoScout(e) {
-    const checked = Boolean(e?.currentTarget?.checked)
+    const checked =
+      typeof e === 'boolean'
+        ? e
+        : typeof e?.detail?.checked === 'boolean'
+          ? e.detail.checked
+          : Boolean(e?.currentTarget?.checked)
     const cur = normalizeIntelPolicy(intelPolicy)
     const nextSources =
       checked && cur.sources.length === 0
@@ -325,7 +364,7 @@
   function handleCopyUrl(url) {
     const clean = String(url || '').trim()
     if (!clean) return
-    void copyToClipboard(clean, translate('oneShotIntel.card.openUrlBtn'))
+    void copyTextWithFeedback(clean, { label: translate('ui.urlCopied') })
   }
 
   async function handleLaunchOneShot() {
@@ -411,6 +450,8 @@
   }
 </script>
 
+<svelte:window on:click={handleWindowClick} on:keydown={handleWindowKeydown} />
+
 <section
   bind:this={cardEl}
   class:os-card={!embedded}
@@ -469,62 +510,60 @@
     <!-- Embedded Mode: Single Quiet Low-Contrast Control Bar -->
     <div class="os-emb-toolbar">
       <div class="os-emb-bar-left">
-        <div class="os-emb-seg" role="group" aria-label={$t('oneShotIntel.card.modeLabel')}>
-          <button
-            type="button"
-            class="os-emb-seg-btn"
-            class:active={!includeDynamic}
-            aria-pressed={!includeDynamic}
-            title={$t('oneShotIntel.card.modePureStatic')}
-            on:click={() => (includeDynamic = false)}
-          >
-            <Icon name="shield-check" size={11} />
-            <span>{$t('oneShotIntel.card.modePureStaticShort')}</span>
-          </button>
-          <button
-            type="button"
-            class="os-emb-seg-btn"
-            class:active={includeDynamic}
-            aria-pressed={includeDynamic}
-            title={$t('oneShotIntel.card.modeWithDynamic')}
-            on:click={() => (includeDynamic = true)}
-          >
-            <Icon name="smartphone" size={11} />
-            <span>{$t('oneShotIntel.card.modeWithDynamicShort')}</span>
-          </button>
-        </div>
+        <SegmentedTabs
+          items={modeTabItems}
+          active={includeDynamic ? 'dynamic' : 'static'}
+          variant="segmented"
+          size="xs"
+          ariaLabel={$t('oneShotIntel.card.modeLabel')}
+          on:change={(e) => (includeDynamic = e.detail.id === 'dynamic')}
+        />
 
         <span class="os-emb-sep" aria-hidden="true"></span>
 
-        <label class="os-emb-check" title={$t('oneShotIntel.card.autoScoutFirst')}>
-          <input
-            type="checkbox"
-            class="os-native-check"
-            checked={intelPolicy.auto_scout_first}
-            on:change={handleToggleAutoScout}
-          />
-          <span class="os-check-box" class:checked={intelPolicy.auto_scout_first} aria-hidden="true">
-            {#if intelPolicy.auto_scout_first}
-              <Icon name="check" size={9} strokeWidth={2.5} />
-            {/if}
-          </span>
-          <span>{$t('oneShotIntel.card.autoScoutShort')}</span>
-        </label>
+        <div class="os-intel-pop-wrap" bind:this={intelMenuEl}>
+          <button
+            type="button"
+            class="os-intel-chip-btn"
+            class:active={intelPopoverOpen || (intelPolicy.auto_scout_first && activeSourceCount > 0)}
+            aria-expanded={intelPopoverOpen}
+            aria-haspopup="true"
+            title={$t('oneShotIntel.card.autoScoutFirst')}
+            on:click|stopPropagation={() => (intelPopoverOpen = !intelPopoverOpen)}
+          >
+            <Icon name="globe" size={11} />
+            <span>{$t('oneShotIntel.card.autoScoutShort')}</span>
+            <span class="os-intel-count mono tabular-nums">{activeSourceCount}</span>
+            <Icon name={intelPopoverOpen ? 'chevron-up' : 'chevron-down'} size={11} />
+          </button>
 
-        <div class="os-emb-sources" role="group" aria-label={$t('oneShotIntel.card.intelRowLabel')}>
-          {#each INTEL_SOURCES as src (src.id)}
-            {@const active = isSourceActive(intelPolicy, src.id)}
-            <button
-              type="button"
-              class="os-emb-src"
-              class:active
-              aria-pressed={active}
-              on:click={() => handleToggleSource(src.id)}
-            >
-              <Icon name={src.icon} size={10} />
-              <span>{$t(src.labelKey)}</span>
-            </button>
-          {/each}
+          {#if intelPopoverOpen}
+            <div class="os-intel-popover" role="group" aria-label={$t('oneShotIntel.card.intelRowLabel')}>
+              <div class="os-intel-pop-toggle">
+                <ToggleSwitch
+                  checked={intelPolicy.auto_scout_first}
+                  size="xs"
+                  label={$t('oneShotIntel.card.autoScoutFirst')}
+                  on:change={handleToggleAutoScout}
+                />
+              </div>
+              <div class="os-intel-pop-sources">
+                {#each INTEL_SOURCES as src (src.id)}
+                  {@const active = isSourceActive(intelPolicy, src.id)}
+                  <button
+                    type="button"
+                    class="os-src-chip tone-{src.tone}"
+                    class:active
+                    aria-pressed={active}
+                    on:click={() => handleToggleSource(src.id)}
+                  >
+                    <Icon name={src.icon} size={11} />
+                    <span>{$t(src.labelKey)}</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
         </div>
       </div>
 
@@ -715,46 +754,23 @@
     <div class="os-controls-bar">
       <div class="os-controls-left">
         <!-- Mode Toggle Pill -->
-        <div class="os-mode-seg" role="group" aria-label={$t('oneShotIntel.card.modeLabel')}>
-          <button
-            type="button"
-            class="os-mode-btn"
-            class:active={!includeDynamic}
-            aria-pressed={!includeDynamic}
-            on:click={() => (includeDynamic = false)}
-          >
-            <Icon name="shield-check" size={12} />
-            <span>{$t('oneShotIntel.card.modePureStatic')}</span>
-          </button>
-          <button
-            type="button"
-            class="os-mode-btn"
-            class:active={includeDynamic}
-            aria-pressed={includeDynamic}
-            on:click={() => (includeDynamic = true)}
-          >
-            <Icon name="smartphone" size={12} />
-            <span>{$t('oneShotIntel.card.modeWithDynamic')}</span>
-          </button>
-        </div>
+        <SegmentedTabs
+          items={modeTabItems}
+          active={includeDynamic ? 'dynamic' : 'static'}
+          variant="segmented"
+          size="xs"
+          ariaLabel={$t('oneShotIntel.card.modeLabel')}
+          on:change={(e) => (includeDynamic = e.detail.id === 'dynamic')}
+        />
 
         <!-- External Resource Lookup Toggle & Source Chips -->
         <div class="os-intel-row">
-          <label class="os-check-label">
-            <input
-              type="checkbox"
-              class="os-native-check"
-              checked={intelPolicy.auto_scout_first}
-              on:change={handleToggleAutoScout}
-            />
-            <span class="os-check-box" class:checked={intelPolicy.auto_scout_first} aria-hidden="true">
-              {#if intelPolicy.auto_scout_first}
-                <Icon name="check" size={10} strokeWidth={2.5} />
-              {/if}
-            </span>
-            <Icon name="globe" size={12} />
-            <span>{$t('oneShotIntel.card.autoScoutFirst')}</span>
-          </label>
+          <ToggleSwitch
+            checked={intelPolicy.auto_scout_first}
+            size="xs"
+            label={$t('oneShotIntel.card.autoScoutFirst')}
+            on:change={handleToggleAutoScout}
+          />
 
           <div class="os-source-chips" role="group" aria-label={$t('oneShotIntel.card.intelRowLabel')}>
             {#each INTEL_SOURCES as src (src.id)}
@@ -800,45 +816,29 @@
   {/if}
 
   <!-- Expandable Inline Ranked Intel Preview Drawer -->
-  {#if previewOpen}
-    <div class="os-preview-drawer">
-      <div class="os-preview-head">
-        <div class="os-preview-title-wrap">
-          <Icon name="globe" size={12} />
-          <span class="os-preview-title">{$t('oneShotIntel.card.previewDrawerTitle')}</span>
-          {#if previewResult}
-            <span class="os-meta-pill mono tabular-nums">
-              {$t('oneShotIntel.card.previewCount', { count: previewItems.length })}
-            </span>
-            {#if previewResult.cached}
-              <span class="os-meta-pill tone-info">{$t('oneShotIntel.card.previewCached')}</span>
-            {/if}
-          {/if}
-        </div>
-
-        <div class="os-preview-actions">
-          {#if previewItems.length > 0}
-            <button type="button" class="os-mini-link" on:click={selectAllPreviewIntel}>
-              {$t('oneShotIntel.card.selectAllIntel')}
-            </button>
-            {#if selectedIntelCount > 0}
-              <span class="os-dot" aria-hidden="true">·</span>
-              <button type="button" class="os-mini-link" on:click={clearSelectedIntel}>
-                {$t('oneShotIntel.card.clearIntelSelection')}
-              </button>
-            {/if}
-          {/if}
-          <button
-            type="button"
-            class="os-collapse-btn"
-            aria-label={$t('oneShotIntel.card.previewCollapse')}
-            on:click={() => (previewOpen = false)}
-          >
-            <Icon name="chevron-up" size={12} />
-            <span>{$t('oneShotIntel.card.previewCollapse')}</span>
+  <CollapsibleDrawer
+    bind:open={previewOpen}
+    title={$t('oneShotIntel.card.previewDrawerTitle')}
+    subtitle={previewResult ? $t('oneShotIntel.card.previewCount', { count: previewItems.length }) : ''}
+    icon="globe"
+    compact={true}
+  >
+    <svelte:fragment slot="headerActions">
+      {#if previewResult?.cached}
+        <span class="os-meta-pill tone-info">{$t('oneShotIntel.card.previewCached')}</span>
+      {/if}
+      {#if previewItems.length > 0}
+        <button type="button" class="os-mini-link" on:click={selectAllPreviewIntel}>
+          {$t('oneShotIntel.card.selectAllIntel')}
+        </button>
+        {#if selectedIntelCount > 0}
+          <span class="os-dot" aria-hidden="true">·</span>
+          <button type="button" class="os-mini-link" on:click={clearSelectedIntel}>
+            {$t('oneShotIntel.card.clearIntelSelection')}
           </button>
-        </div>
-      </div>
+        {/if}
+      {/if}
+    </svelte:fragment>
 
       {#if searchingIntel}
         <div class="os-preview-loading">
@@ -963,22 +963,23 @@
                   {:else if docEntry?.error}
                     <div class="os-doc-error">{maskPathsInText(docEntry.error, $privacyConfig)}</div>
                   {:else if docEntry?.data}
-                    <div class="os-doc-head">
-                      <span class="os-doc-title truncate">
-                        {maskPathsInText(docEntry.data.title || item.title, $privacyConfig)}
-                      </span>
-                      {#if docEntry.data.truncated}
-                        <span class="os-meta-pill tone-warning mono">
-                          {$t('oneShotIntel.card.docTruncated', {
-                            bytes: formatBytes(docEntry.data.bytes_read || 0),
-                          })}
-                        </span>
-                      {/if}
-                    </div>
-                    <pre class="os-doc-pre mono">{maskPathsInText(
-                        docEntry.data.content || '',
-                        $privacyConfig,
-                      )}</pre>
+                    <CodePayloadViewer
+                      content={docEntry.data.content || ''}
+                      title={maskPathsInText(docEntry.data.title || item.title, $privacyConfig)}
+                      privacyMask={true}
+                      compact={true}
+                      maxHeight="200px"
+                    >
+                      <svelte:fragment slot="actions">
+                        {#if docEntry.data.truncated}
+                          <span class="os-meta-pill tone-warning mono">
+                            {$t('oneShotIntel.card.docTruncated', {
+                              bytes: formatBytes(docEntry.data.bytes_read || 0),
+                            })}
+                          </span>
+                        {/if}
+                      </svelte:fragment>
+                    </CodePayloadViewer>
                   {/if}
                 </div>
               {/if}
@@ -986,8 +987,7 @@
           {/each}
         </div>
       {/if}
-    </div>
-  {/if}
+  </CollapsibleDrawer>
 </section>
 
 <style>
@@ -1096,44 +1096,6 @@
     min-width: 0;
   }
 
-  .os-emb-seg {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    gap: 2px;
-  }
-
-  .os-emb-seg-btn {
-    height: 21px;
-    padding: 0 8px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .os-emb-seg-btn:hover:not(.active) {
-    color: var(--text-primary);
-  }
-
-  .os-emb-seg-btn.active {
-    background: var(--bg-elevated);
-    border-color: var(--border-default);
-    color: var(--text-primary);
-    font-weight: 600;
-  }
-
   .os-emb-sep {
     width: 1px;
     height: 14px;
@@ -1141,55 +1103,73 @@
     flex-shrink: 0;
   }
 
-  .os-emb-check {
+  .os-intel-pop-wrap {
     position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    font-size: var(--text-xs);
+  }
+
+  .os-intel-chip-btn {
+    height: 24px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
     color: var(--text-muted);
-    cursor: pointer;
-    user-select: none;
-    white-space: nowrap;
-  }
-
-  .os-emb-check:hover {
-    color: var(--text-secondary);
-  }
-
-  .os-emb-sources {
-    display: inline-flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 3px;
-  }
-
-  .os-emb-src {
-    height: 22px;
-    padding: 0 7px;
-    border-radius: var(--radius-xs);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-faint);
     font-size: var(--text-xs);
     font-weight: 500;
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     cursor: pointer;
     white-space: nowrap;
     transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
   }
 
-  .os-emb-src:hover {
-    color: var(--text-secondary);
+  .os-intel-chip-btn:hover {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .os-intel-chip-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .os-intel-count {
+    font-size: 10px;
+    padding: 0 4px;
+    border-radius: var(--radius-full);
     background: var(--bg-subtle);
   }
 
-  .os-emb-src.active {
+  .os-intel-popover {
+    position: absolute;
+    top: calc(100% + 5px);
+    left: 0;
+    min-width: 276px;
+    padding: 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
     background: var(--bg-elevated);
-    border-color: var(--border-subtle);
-    color: var(--text-secondary);
+    box-shadow: var(--shadow-lg);
+    z-index: var(--z-dropdown);
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .os-intel-pop-toggle {
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .os-intel-pop-sources {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
   }
 
   .os-emb-target {
@@ -1480,43 +1460,6 @@
     gap: 10px;
   }
 
-  .os-mode-seg {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    gap: 2px;
-  }
-
-  .os-mode-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 25px;
-    padding: 0 9px;
-    border-radius: var(--radius-xs);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 550;
-    cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .os-mode-btn:hover {
-    color: var(--text-primary);
-  }
-
-  .os-mode-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    font-weight: 650;
-  }
-
   .os-intel-row {
     display: flex;
     align-items: center;
@@ -1524,7 +1467,6 @@
     gap: 8px;
   }
 
-  .os-check-label,
   .os-check-wrap {
     position: relative;
     display: inline-flex;
@@ -1622,43 +1564,7 @@
     margin-left: auto;
   }
 
-  /* ==================== Expandable Preview Drawer ==================== */
-  .os-preview-drawer {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-md);
-  }
-
-  .os-preview-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .os-preview-title-wrap {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--text-primary);
-  }
-
-  .os-preview-title {
-    font-size: var(--text-xs);
-    font-weight: 650;
-  }
-
-  .os-preview-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-  }
-
+  /* ==================== Expandable Preview Drawer Helpers ==================== */
   .os-mini-link {
     background: transparent;
     border: none;
@@ -1675,25 +1581,6 @@
 
   .os-dot {
     color: var(--text-faint);
-  }
-
-  .os-collapse-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 22px;
-    padding: 0 7px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-default);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    font-size: var(--text-2xs);
-    cursor: pointer;
-  }
-
-  .os-collapse-btn:hover {
-    border-color: var(--border-strong);
-    color: var(--text-primary);
   }
 
   .os-preview-loading {
@@ -1928,37 +1815,9 @@
   }
 
   .os-doc-pane {
-    padding: 8px 10px;
-    border-radius: var(--radius-xs);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
     display: flex;
     flex-direction: column;
     gap: 6px;
-  }
-
-  .os-doc-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .os-doc-title {
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .os-doc-pre {
-    margin: 0;
-    max-height: 200px;
-    overflow: auto;
-    white-space: pre-wrap;
-    word-break: break-word;
-    font-size: 11px;
-    line-height: 1.45;
-    color: var(--text-secondary);
   }
 
   .os-doc-error {

@@ -50,8 +50,10 @@
     aiSwarmRunning,
     applySwarmEvent,
     closeSwarmExpandedPane,
-    startAISwarm,
+    buildHydratedSwarmRequest,
+    launchAISwarmAsync,
   } from '../lib/aiSwarmState.js'
+  import { openFridaStudio } from '../lib/fridaState.js'
   import {
     EVENT_AI_COPILOT,
     copilotRunning,
@@ -932,6 +934,10 @@
       if (!destroyed && ok) {
         toast.info(translate('aiAgent.toast.stopped'))
       }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiAgent.toast.stopFailed', { error: err?.message || err }))
+      }
     } finally {
       if (!destroyed) stopping = false
     }
@@ -1014,16 +1020,42 @@
     }
   }
 
+  function handleCopilotCheckFrida(payload = {}) {
+    aiDrawerFullscreen.set(false)
+    closeSwarmExpandedPane()
+    openFridaStudio({
+      target: String(payload?.package_name || '').trim(),
+      mode: String(payload?.mode || '').trim(),
+    })
+  }
+
   async function handleCopilotResumeSwarm(payload = {}) {
     const cid = String(payload?.case_id || currentCaseId || '').trim()
     aiDrawerMode.set('swarm')
     await tick()
-    await startAISwarm({
-      case_id: cid,
-      resume: true,
-      target_roles: Array.isArray(payload?.target_roles) ? payload.target_roles : [],
-      follow_up: String(payload?.follow_up || '').trim(),
-    })
+    try {
+      const req = buildHydratedSwarmRequest({
+        case_id: cid,
+        resume: true,
+        target_roles: Array.isArray(payload?.target_roles) ? payload.target_roles : [],
+        follow_up: String(payload?.follow_up || '').trim(),
+        skill_ids: Array.isArray($selectedAgentSkillIds) && $selectedAgentSkillIds.length > 0
+          ? $selectedAgentSkillIds
+          : undefined,
+      })
+      await launchAISwarmAsync(req, {
+        onAsyncError: (err) => {
+          if (!destroyed) {
+            toast.error(translate('aiSwarm.toast.startFailed', { error: err?.message || err }))
+          }
+        },
+      })
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('aiSwarm.toast.startFailed', { error: err?.message || err }))
+      }
+      throw err
+    }
   }
 
   onMount(() => {
@@ -1044,6 +1076,7 @@
             caseId: String($activeRECase?.id || '').trim(),
             onSwitchToSwarm: () => aiDrawerMode.set('swarm'),
             onResumeSwarm: handleCopilotResumeSwarm,
+            onCheckFrida: handleCopilotCheckFrida,
           })
         }
       })
@@ -1265,6 +1298,7 @@
             compact={!$aiDrawerFullscreen}
             onSwitchToSwarm={() => aiDrawerMode.set('swarm')}
             onResumeSwarm={handleCopilotResumeSwarm}
+            onCheckFrida={handleCopilotCheckFrida}
           />
         </div>
       {:else if $aiDrawerMode === 'swarm'}

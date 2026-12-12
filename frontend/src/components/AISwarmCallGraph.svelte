@@ -10,6 +10,12 @@
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatTime } from '../lib/format.js'
   import {
+    privacyConfig,
+    maskPathsInText,
+    maskLocalPath,
+    maskTooltipPath,
+  } from '../lib/privacyState.js'
+  import {
     buildSwarmCallGraph,
     exportCallGraphHTML,
     formatCompactTokens,
@@ -925,11 +931,18 @@
   }
 
   // ==================== Standalone Interactive HTML Export ====================
-  function handleExportHTML() {
+  async function handleExportHTML() {
     if (!hasData) return
     try {
       const currentLocale = $locale || 'zh-CN'
-      const html = exportCallGraphHTML(session, graph, currentLocale)
+      const pCfg = $privacyConfig
+      const maskOptions = pCfg?.enabled
+        ? {
+            maskText: (txt) => maskPathsInText(txt, pCfg),
+            maskPath: (p) => maskLocalPath(p, pCfg, { isDir: false }),
+          }
+        : null
+      const html = exportCallGraphHTML(session, graph, currentLocale, maskOptions)
       const slug = String(graph.meta?.packageName || graph.meta?.targetApkName || 'session')
         .replace(/[^a-zA-Z0-9._-]+/g, '-')
         .replace(/^-+|-+$/g, '')
@@ -937,7 +950,7 @@
       const filename = `cap-callchain-${slug}.html`
 
       if (typeof onExportHTML === 'function') {
-        onExportHTML({ html, filename, graph, session })
+        await onExportHTML({ html, filename, graph, session })
         return
       }
 
@@ -1392,14 +1405,16 @@
               {@const isDim = nodePhaseDimmed(node) || (causalHL && !isCausalHl && !selectedEdgeId)}
               {@const stColor = statusColor(node.status)}
               {@const stBg = statusBg(node.status)}
-              {@const subLines = splitTwoLines(node.subtitle, 29)}
+              {@const safeNodeTitle = maskPathsInText(node.title, $privacyConfig)}
+              {@const safeNodeSubtitle = maskPathsInText(node.subtitle, $privacyConfig)}
+              {@const subLines = splitTwoLines(safeNodeSubtitle, 29)}
               {@const catLabel = $t(`callGraph.categories.${node.category}`)}
               <g
                 class="cg-node"
                 data-node-id={node.id}
                 role="button"
                 tabindex="0"
-                aria-label={`${catLabel}: ${node.title}`}
+                aria-label={`${catLabel}: ${safeNodeTitle}`}
                 style="opacity: {isDim ? 0.22 : 1};"
                 on:mouseenter={() => (hoveredNodeId = node.id)}
                 on:mouseleave={() => { if (hoveredNodeId === node.id) hoveredNodeId = '' }}
@@ -1507,7 +1522,7 @@
                   font-weight="650"
                   font-family="var(--font-sans)"
                 >
-                  {trunc(node.title, 24)}
+                  {trunc(safeNodeTitle, 24)}
                 </text>
 
                 <!-- 1-2 Line Subtitle / Telemetry -->
@@ -1611,7 +1626,7 @@
               </span>
               {#if activeWalkthroughNode}
                 <span class="wt-title truncate">
-                  {$t(`callGraph.categories.${activeWalkthroughNode.category}`)} ({activeWalkthroughNode.title})
+                  {$t(`callGraph.categories.${activeWalkthroughNode.category}`)} ({maskPathsInText(activeWalkthroughNode.title, $privacyConfig)})
                 </span>
               {/if}
             </div>
@@ -1677,11 +1692,11 @@
                 {#if selectedEdge}
                   {edgeDisplayLabel(selectedEdge, $t)}
                 {:else}
-                  {selectedNode.title}
+                  {maskPathsInText(selectedNode.title, $privacyConfig)}
                 {/if}
               </h3>
               {#if selectedNode?.subtitle}
-                <p class="ins-subtitle mono">{selectedNode.subtitle}</p>
+                <p class="ins-subtitle mono">{maskPathsInText(selectedNode.subtitle, $privacyConfig)}</p>
               {/if}
             </div>
 
@@ -1820,7 +1835,7 @@
                     on:click={() => selectedEdgeSrc && selectNode(selectedEdgeSrc, { ignorePan: true, focusViewport: true })}
                   >
                     <span class="handoff-dir">{$t('callGraph.inspector.upstreamLabel')}</span>
-                    <span class="handoff-name">{selectedEdgeSrc?.title || selectedEdge.from}</span>
+                    <span class="handoff-name">{maskPathsInText(selectedEdgeSrc?.title || selectedEdge.from, $privacyConfig)}</span>
                   </button>
                   <span class="handoff-arrow" aria-hidden="true">
                     <Icon name="arrow-right" size={13} />
@@ -1831,7 +1846,7 @@
                     on:click={() => selectedEdgeDst && selectNode(selectedEdgeDst, { ignorePan: true, focusViewport: true })}
                   >
                     <span class="handoff-dir">{$t('callGraph.inspector.downstreamLabel')}</span>
-                    <span class="handoff-name">{selectedEdgeDst?.title || selectedEdge.to}</span>
+                    <span class="handoff-name">{maskPathsInText(selectedEdgeDst?.title || selectedEdge.to, $privacyConfig)}</span>
                   </button>
                 </div>
               </div>
@@ -1851,7 +1866,7 @@
                     <Icon name="file-text" size={12} />
                     <span>{$t('callGraph.inspector.summarySection')}</span>
                   </div>
-                  <p class="ins-summary">{selectedEdge.detail}</p>
+                  <p class="ins-summary">{maskPathsInText(selectedEdge.detail, $privacyConfig)}</p>
                 </div>
               {/if}
 
@@ -1905,10 +1920,10 @@
                                       <span class="ev-kind mono" style="color: {kindColor(ev.kind)}; background: {kindBg(ev.kind)};">
                                         {kindLabel(ev.kind, $t)}
                                       </span>
-                                      <span class="ev-title">{ev.title}</span>
+                                      <span class="ev-title">{maskPathsInText(ev.title, $privacyConfig)}</span>
                                     </span>
                                     {#if !isOpen}
-                                      <span class="acc-preview mono">{oneLinePreview(ev.value, 84)}</span>
+                                      <span class="acc-preview mono">{oneLinePreview(maskPathsInText(ev.value, $privacyConfig), 84)}</span>
                                     {/if}
                                   </span>
                                 </button>
@@ -1917,16 +1932,16 @@
                                   class="row-copy-btn"
                                   title={$t('callGraph.inspector.copyBtn')}
                                   aria-label={$t('callGraph.inspector.copyBtn')}
-                                  on:click={() => copyToClipboard(ev.value, $t('callGraph.toast.copied'))}
+                                  on:click={() => copyToClipboard(maskPathsInText(ev.value, $privacyConfig), $t('callGraph.toast.copied'))}
                                 >
                                   <Icon name="copy" size={11} />
                                 </button>
                               </div>
                               {#if isOpen}
                                 <div class="acc-body">
-                                  <pre class="ins-code mono">{ev.value}</pre>
+                                  <pre class="ins-code mono">{maskPathsInText(ev.value, $privacyConfig)}</pre>
                                   {#if ev.evidence}
-                                    <div class="ev-note">{ev.evidence}</div>
+                                    <div class="ev-note">{maskPathsInText(ev.evidence, $privacyConfig)}</div>
                                   {/if}
                                 </div>
                               {/if}
@@ -1989,10 +2004,10 @@
                                       <span class="ev-kind mono" style="color: {kindColor(ev.kind)}; background: {kindBg(ev.kind)};">
                                         {kindLabel(ev.kind, $t)}
                                       </span>
-                                      <span class="ev-title">{ev.title}</span>
+                                      <span class="ev-title">{maskPathsInText(ev.title, $privacyConfig)}</span>
                                     </span>
                                     {#if !isOpen}
-                                      <span class="acc-preview mono">{oneLinePreview(ev.value, 84)}</span>
+                                      <span class="acc-preview mono">{oneLinePreview(maskPathsInText(ev.value, $privacyConfig), 84)}</span>
                                     {/if}
                                   </span>
                                 </button>
@@ -2001,16 +2016,16 @@
                                   class="row-copy-btn"
                                   title={$t('callGraph.inspector.copyBtn')}
                                   aria-label={$t('callGraph.inspector.copyBtn')}
-                                  on:click={() => copyToClipboard(ev.value, $t('callGraph.toast.copied'))}
+                                  on:click={() => copyToClipboard(maskPathsInText(ev.value, $privacyConfig), $t('callGraph.toast.copied'))}
                                 >
                                   <Icon name="copy" size={11} />
                                 </button>
                               </div>
                               {#if isOpen}
                                 <div class="acc-body">
-                                  <pre class="ins-code mono">{ev.value}</pre>
+                                  <pre class="ins-code mono">{maskPathsInText(ev.value, $privacyConfig)}</pre>
                                   {#if ev.evidence}
-                                    <div class="ev-note">{ev.evidence}</div>
+                                    <div class="ev-note">{maskPathsInText(ev.evidence, $privacyConfig)}</div>
                                   {/if}
                                 </div>
                               {/if}
@@ -2052,7 +2067,7 @@
                     <Icon name="alert-triangle" size={12} />
                     <span>{$t('callGraph.inspector.blockerLabel')}</span>
                   </div>
-                  <p class="ins-summary">{selectedNode.blockerReason}</p>
+                  <p class="ins-summary">{maskPathsInText(selectedNode.blockerReason, $privacyConfig)}</p>
                 </div>
               {/if}
 
@@ -2063,7 +2078,7 @@
                     <Icon name="sparkles" size={12} />
                     <span>{$t('callGraph.inspector.summarySection')}</span>
                   </div>
-                  <p class="ins-summary">{selectedNode.summary}</p>
+                  <p class="ins-summary">{maskPathsInText(selectedNode.summary, $privacyConfig)}</p>
                 </div>
               {/if}
 
@@ -2078,13 +2093,13 @@
                     <button
                       type="button"
                       class="mini-action-btn"
-                      on:click={() => copyToClipboard(selectedNode.formula, $t('callGraph.toast.copied'))}
+                      on:click={() => copyToClipboard(maskPathsInText(selectedNode.formula, $privacyConfig), $t('callGraph.toast.copied'))}
                     >
                       <Icon name="copy" size={11} />
                       <span>{$t('callGraph.inspector.copyBtn')}</span>
                     </button>
                   </div>
-                  <pre class="ins-code mono">{selectedNode.formula}</pre>
+                  <pre class="ins-code mono">{maskPathsInText(selectedNode.formula, $privacyConfig)}</pre>
                 </div>
               {/if}
 
@@ -2180,7 +2195,7 @@
                                       >
                                         {kindLabel(ev.kind, $t)}
                                       </span>
-                                      <span class="ev-title">{ev.title}</span>
+                                      <span class="ev-title">{maskPathsInText(ev.title, $privacyConfig)}</span>
                                       {#if ev.revision > 0}
                                         <span class="ev-rev-pill mono">
                                           {$t('callGraph.inspector.revisionLabel', { rev: ev.revision })}
@@ -2188,7 +2203,7 @@
                                       {/if}
                                     </span>
                                     {#if !isEvOpen}
-                                      <span class="acc-preview mono">{oneLinePreview(ev.value, inspectorWide ? 140 : 78)}</span>
+                                      <span class="acc-preview mono">{oneLinePreview(maskPathsInText(ev.value, $privacyConfig), inspectorWide ? 140 : 78)}</span>
                                     {/if}
                                   </span>
                                 </button>
@@ -2198,7 +2213,7 @@
                                   class="row-copy-btn"
                                   title={$t('callGraph.inspector.copyBtn')}
                                   aria-label={$t('callGraph.inspector.copyBtn')}
-                                  on:click={() => copyToClipboard(ev.value, $t('callGraph.toast.copied'))}
+                                  on:click={() => copyToClipboard(maskPathsInText(ev.value, $privacyConfig), $t('callGraph.toast.copied'))}
                                 >
                                   <Icon name="copy" size={11} />
                                 </button>
@@ -2212,13 +2227,13 @@
                                       <button
                                         type="button"
                                         class="mini-action-btn"
-                                        on:click={() => copyToClipboard(ev.value, $t('callGraph.toast.copied'))}
+                                        on:click={() => copyToClipboard(maskPathsInText(ev.value, $privacyConfig), $t('callGraph.toast.copied'))}
                                       >
                                         <Icon name="copy" size={10} />
                                         <span>{$t('callGraph.inspector.copyBtn')}</span>
                                       </button>
                                     </div>
-                                    <pre class="ins-code mono acc-code">{ev.value}</pre>
+                                    <pre class="ins-code mono acc-code">{maskPathsInText(ev.value, $privacyConfig)}</pre>
                                   </div>
 
                                   {#if ev.evidence}
@@ -2226,7 +2241,7 @@
                                       <div class="acc-sub-head">
                                         <span>{$t('callGraph.inspector.provenance')}</span>
                                       </div>
-                                      <p class="ev-provenance">{ev.evidence}</p>
+                                      <p class="ev-provenance">{maskPathsInText(ev.evidence, $privacyConfig)}</p>
                                     </div>
                                   {/if}
 
@@ -2258,14 +2273,14 @@
                                         </span>
                                       </div>
                                       {#if ev.update_reason}
-                                        <p class="ev-rev-reason">{ev.update_reason}</p>
+                                        <p class="ev-rev-reason">{maskPathsInText(ev.update_reason, $privacyConfig)}</p>
                                       {/if}
                                       {#if ev.previous_value}
                                         <div class="acc-sub-block">
                                           <div class="acc-sub-head">
                                             <span>{$t('callGraph.inspector.previousValue')}</span>
                                           </div>
-                                          <pre class="ins-code mono ev-prev-code">{ev.previous_value}</pre>
+                                          <pre class="ins-code mono ev-prev-code">{maskPathsInText(ev.previous_value, $privacyConfig)}</pre>
                                         </div>
                                       {/if}
                                     </div>
@@ -2361,7 +2376,7 @@
                                       {/if}
                                     </span>
                                     {#if !isTcOpen && tc.plan}
-                                      <span class="acc-preview">{oneLinePreview(tc.plan, inspectorWide ? 140 : 78)}</span>
+                                      <span class="acc-preview">{oneLinePreview(maskPathsInText(tc.plan, $privacyConfig), inspectorWide ? 140 : 78)}</span>
                                     {/if}
                                   </span>
                                 </button>
@@ -2374,7 +2389,7 @@
                                       <div class="acc-sub-head">
                                         <span>{$t('callGraph.inspector.toolPlan')}</span>
                                       </div>
-                                      <div class="tool-plan">{tc.plan}</div>
+                                      <div class="tool-plan">{maskPathsInText(tc.plan, $privacyConfig)}</div>
                                     </div>
                                   {/if}
 
@@ -2390,7 +2405,7 @@
                                         <span>{$t('callGraph.inspector.toolThinking')}</span>
                                       </button>
                                       {#if isThinkOpen}
-                                        <pre class="ins-code mono thinking-pre">{tc.thinking}</pre>
+                                        <pre class="ins-code mono thinking-pre">{maskPathsInText(tc.thinking, $privacyConfig)}</pre>
                                       {/if}
                                     </div>
                                   {/if}
@@ -2402,13 +2417,13 @@
                                         <button
                                           type="button"
                                           class="mini-action-btn"
-                                          on:click={() => copyToClipboard(tc.args, $t('callGraph.toast.copied'))}
+                                          on:click={() => copyToClipboard(maskPathsInText(tc.args, $privacyConfig), $t('callGraph.toast.copied'))}
                                         >
                                           <Icon name="copy" size={10} />
                                           <span>{$t('callGraph.inspector.copyBtn')}</span>
                                         </button>
                                       </div>
-                                      <pre class="ins-code mono acc-code">{tc.args}</pre>
+                                      <pre class="ins-code mono acc-code">{maskPathsInText(tc.args, $privacyConfig)}</pre>
                                     </div>
                                   {/if}
 
@@ -2419,13 +2434,13 @@
                                         <button
                                           type="button"
                                           class="mini-action-btn"
-                                          on:click={() => copyToClipboard(tc.output, $t('callGraph.toast.copied'))}
+                                          on:click={() => copyToClipboard(maskPathsInText(tc.output, $privacyConfig), $t('callGraph.toast.copied'))}
                                         >
                                           <Icon name="copy" size={10} />
                                           <span>{$t('callGraph.inspector.copyBtn')}</span>
                                         </button>
                                       </div>
-                                      <pre class="ins-code mono acc-code">{tc.output}</pre>
+                                      <pre class="ins-code mono acc-code">{maskPathsInText(tc.output, $privacyConfig)}</pre>
                                     </div>
                                   {/if}
 
@@ -2436,13 +2451,13 @@
                                         <button
                                           type="button"
                                           class="mini-action-btn"
-                                          on:click={() => copyToClipboard(tc.error, $t('callGraph.toast.copied'))}
+                                          on:click={() => copyToClipboard(maskPathsInText(tc.error, $privacyConfig), $t('callGraph.toast.copied'))}
                                         >
                                           <Icon name="copy" size={10} />
                                           <span>{$t('callGraph.inspector.copyBtn')}</span>
                                         </button>
                                       </div>
-                                      <pre class="ins-code mono error-code">{tc.error}</pre>
+                                      <pre class="ins-code mono error-code">{maskPathsInText(tc.error, $privacyConfig)}</pre>
                                     </div>
                                   {/if}
 
@@ -2510,10 +2525,15 @@
                                 <span class="acc-head-content">
                                   <span class="acc-head-top">
                                     <span class="art-cat-pill mono">{artifactCatLabel(art.category, $t)}</span>
-                                    <span class="ev-title mono">{art.label}</span>
+                                    <span class="ev-title mono">{maskPathsInText(art.label, $privacyConfig)}</span>
                                   </span>
                                   {#if !isArtOpen}
-                                    <span class="acc-preview mono">{art.path}</span>
+                                    <span
+                                      class="acc-preview mono"
+                                      title={maskTooltipPath(art.path, $privacyConfig, { isDir: false })}
+                                    >
+                                      {maskLocalPath(art.path, $privacyConfig, { isDir: false })}
+                                    </span>
                                   {/if}
                                 </span>
                               </button>
@@ -2523,7 +2543,7 @@
                                 class="row-copy-btn"
                                 title={$t('callGraph.inspector.copyPath')}
                                 aria-label={$t('callGraph.inspector.copyPath')}
-                                on:click={() => copyToClipboard(art.path, $t('callGraph.toast.copied'))}
+                                on:click={() => copyToClipboard($privacyConfig.enabled ? maskLocalPath(art.path, $privacyConfig, { isDir: false }) : art.path, $t('callGraph.toast.copied'))}
                               >
                                 <Icon name="copy" size={11} />
                               </button>
@@ -2537,20 +2557,20 @@
                                     <button
                                       type="button"
                                       class="mini-action-btn"
-                                      on:click={() => copyToClipboard(art.path, $t('callGraph.toast.copied'))}
+                                      on:click={() => copyToClipboard($privacyConfig.enabled ? maskLocalPath(art.path, $privacyConfig, { isDir: false }) : art.path, $t('callGraph.toast.copied'))}
                                     >
                                       <Icon name="copy" size={10} />
                                       <span>{$t('callGraph.inspector.copyPath')}</span>
                                     </button>
                                   </div>
-                                  <pre class="ins-code mono">{art.path}</pre>
+                                  <pre class="ins-code mono">{maskLocalPath(art.path, $privacyConfig, { isDir: false })}</pre>
                                 </div>
                                 {#if art.detail}
                                   <div class="acc-sub-block">
                                     <div class="acc-sub-head">
                                       <span>{$t('callGraph.inspector.artifactDetail')}</span>
                                     </div>
-                                    <p class="ev-provenance">{art.detail}</p>
+                                    <p class="ev-provenance">{maskPathsInText(art.detail, $privacyConfig)}</p>
                                   </div>
                                 {/if}
                               </div>
@@ -2601,7 +2621,7 @@
                             >
                               <span class="conn-dot" style="background: {statusColor(edge.status)};"></span>
                               <span class="conn-main">
-                                <span class="conn-node-title truncate">{srcNode?.title || edge.from}</span>
+                                <span class="conn-node-title truncate">{maskPathsInText(srcNode?.title || edge.from, $privacyConfig)}</span>
                                 <span class="conn-edge-meta mono">
                                   {edgeDisplayLabel(edge, $t)}
                                   {#if edge.latencyMs > 0}
@@ -2629,7 +2649,7 @@
                             >
                               <span class="conn-dot" style="background: {statusColor(edge.status)};"></span>
                               <span class="conn-main">
-                                <span class="conn-node-title truncate">{dstNode?.title || edge.to}</span>
+                                <span class="conn-node-title truncate">{maskPathsInText(dstNode?.title || edge.to, $privacyConfig)}</span>
                                 <span class="conn-edge-meta mono">
                                   {edgeDisplayLabel(edge, $t)}
                                   {#if edge.latencyMs > 0}

@@ -5,7 +5,10 @@
 <script>
   import { onMount, onDestroy } from 'svelte'
   import '../lib/locales/captureDoctor.js'
-  import { t, locale } from '../lib/i18n.js'
+  import { t, translate, locale } from '../lib/i18n.js'
+  import { copyToClipboard } from '../lib/format.js'
+  import { toast } from '../lib/toast.js'
+  import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import { isAIConfigured, activeAIProfile, refreshAIConfig } from '../lib/aiState.js'
   import { copilotCaptureDoctorTrigger } from '../lib/copilotState.js'
   import Icon from './Icon.svelte'
@@ -33,7 +36,9 @@
 
   let autoFix = true
   let running = false
+  let cancelling = false
   let probing = false
+  let destroyed = false
   let livePhase = ''
   let liveRound = 0
   let liveMessage = ''
@@ -130,7 +135,7 @@
   }
 
   function handleDoctorEvent(ev) {
-    if (!ev || typeof ev !== 'object') return
+    if (destroyed || !ev || typeof ev !== 'object') return
     if (ev.phase) livePhase = ev.phase
     if (typeof ev.round === 'number' && ev.round > 0) liveRound = ev.round
     if (typeof ev.message === 'string' && ev.message.trim() !== '') {
@@ -156,8 +161,9 @@
         liveSteps = ev.result.steps
       }
     }
-    if (ev.phase === 'done' || ev.phase === 'error') {
+    if (ev.phase === 'done' || ev.phase === 'error' || ev.phase === 'cancelled') {
       running = false
+      cancelling = false
     }
   }
 
@@ -171,14 +177,16 @@
     probing = true
     try {
       const snap = await api.ProbeDeviceCapture(selectedSerial || '')
+      if (destroyed) return
       snapshot = snap
       if (typeof onRefreshDevices === 'function') {
         onRefreshDevices()
       }
     } catch (err) {
+      if (destroyed) return
       errorText = $t('captureDoctor.errors.probeFailed', { error: err?.message || String(err) })
     } finally {
-      probing = false
+      if (!destroyed) probing = false
     }
   }
 
@@ -190,6 +198,7 @@
     }
     errorText = ''
     running = true
+    cancelling = false
     livePhase = 'probing'
     liveRound = 1
     liveMessage = ''
@@ -209,6 +218,7 @@
         max_rounds: 3,
         locale: $locale || 'zh-CN',
       })
+      if (destroyed) return
       result = res
       if (res?.after) {
         snapshot = res.after
@@ -222,17 +232,78 @@
         onRefreshDevices()
       }
     } catch (err) {
+      if (destroyed) return
       errorText = $t('captureDoctor.errors.diagnoseFailed', { error: err?.message || String(err) })
     } finally {
-      running = false
+      if (!destroyed) {
+        running = false
+        cancelling = false
+      }
     }
   }
 
   async function cancelDoctor() {
+    if (cancelling || !running) return
     const api = appApi()
+    if (!api?.CancelCaptureAIDoctor) {
+      errorText = translate('captureDoctor.errors.apiUnavailable')
+      return
+    }
+    cancelling = true
     try {
-      await api?.CancelCaptureAIDoctor?.()
-    } catch (_) {}
+      await api.CancelCaptureAIDoctor()
+    } catch (err) {
+      if (!destroyed) {
+        const msg = translate('captureDoctor.errors.cancelFailed', { error: err?.message || String(err) })
+        errorText = msg
+        toast.error(msg)
+      }
+    } finally {
+      if (!destroyed) cancelling = false
+    }
+  }
+
+  function copyDiagnosticBundle() {
+    if (!snapshot && !result) return
+    const lines = [
+      '# CAP Capture AI Doctor Diagnostic Bundle',
+      `- Status: ${statusKey}`,
+      `- Device: ${snapshot?.device_model ? `${snapshot.device_model} (${snapshot.device_serial || 'unknown'})` : (snapshot?.device_serial || selectedSerial || 'none')}`,
+    ]
+    if (targetPackage) {
+      lines.push(`- Target Package: ${targetPackage}`)
+    }
+    lines.push('')
+    lines.push('## 8-Point Health Probe')
+    for (const item of CHECK_ORDER) {
+      const chk = checkMap[item.id]
+      const st = chk?.status || 'skip'
+      const summary = chk?.summary || '-'
+      const detail = chk?.detail ? ` | ${chk.detail}` : ''
+      lines.push(`- [${st.toUpperCase()}] ${item.id}: ${summary}${detail}`)
+    }
+    if (result?.root_cause || result?.summary) {
+      lines.push('')
+      lines.push('## AI Analysis')
+      if (result.root_cause) lines.push(`- Root Cause: ${result.root_cause}`)
+      if (result.summary) lines.push(`- Summary: ${result.summary}`)
+      if (result.user_action_needed) lines.push(`- User Action Needed: ${result.user_action_needed}`)
+    }
+    if (displaySteps.length > 0) {
+      lines.push('')
+      lines.push('## Remediation Timeline')
+      for (const st of displaySteps) {
+        const outcome = !st.executed ? (st.error ? 'BLOCKED' : 'SKIPPED') : st.success ? 'APPLIED' : 'FAILED'
+        lines.push(`- [R${st.round || 1}][${outcome}] ${st.action || 'step'}${st.error ? ` — error: ${st.error}` : ''}`)
+        if (st.output) {
+          lines.push(`  ${String(st.output).trim().slice(0, 400)}`)
+        }
+      }
+    }
+    const rawText = lines.join('\n')
+    const pCfg = $privacyConfig
+    const safeText = pCfg?.enabled ? maskPathsInText(rawText, pCfg) : rawText
+    copyToClipboard(safeText, translate('captureDoctor.toast.bundleCopied'))
   }
 
   function handleRecheckAfterUserAction() {
@@ -271,6 +342,7 @@
   })
 
   onDestroy(() => {
+    destroyed = true
     if (typeof unsubEvent === 'function') {
       try {
         unsubEvent()
@@ -328,14 +400,28 @@
         {$t('captureDoctor.controls.probeOnly')}
       </Button>
 
+      {#if snapshot || result}
+        <Button
+          variant="ghost"
+          size="xs"
+          icon="copy"
+          title={$t('captureDoctor.controls.copyBundleTitle')}
+          on:click={copyDiagnosticBundle}
+        >
+          {$t('captureDoctor.controls.copyBundle')}
+        </Button>
+      {/if}
+
       {#if running}
         <Button
           variant="danger"
           size="xs"
           icon="square"
+          loading={cancelling}
+          disabled={cancelling}
           on:click={cancelDoctor}
         >
-          {$t('captureDoctor.controls.stop')}
+          {cancelling ? $t('captureDoctor.controls.stopping') : $t('captureDoctor.controls.stop')}
         </Button>
       {:else}
         <Button

@@ -1,5 +1,6 @@
 <script>
   import { t } from '../lib/i18n.js'
+  import { privacyConfig, maskLocalPath, maskPathsInText } from '../lib/privacyState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
 
@@ -14,6 +15,8 @@
   export let onSaveToNote = () => {}
   export let onOpenWriteup = () => {}
   export let onOpenCallGraph = null
+  export let onOpenInGateway = null
+  export let onOpenInRELab = null
   export let isZoomed = false
   export let onToggleZoom = null
 
@@ -23,11 +26,11 @@
     return 'neutral'
   }
 
-  function formatVerdictText(verdict) {
+  function formatVerdictText(verdict, translate) {
     const clean = String(verdict || '').toLowerCase()
     if (!clean) return ''
     const key = `aiSwarm.verdicts.${clean}`
-    const translated = $t(key)
+    const translated = translate(key)
     return translated === key ? clean : translated
   }
 
@@ -44,7 +47,7 @@
       <span class="section-title">{$t('aiSwarm.synthesis.title')}</span>
       {#if synthesis?.overall_verdict}
         <span class="tonal-pill v-{verdictBadgeVariant(synthesis.overall_verdict)}">
-          {formatVerdictText(synthesis.overall_verdict)}
+          {formatVerdictText(synthesis.overall_verdict, $t)}
         </span>
       {/if}
       {#if synthesis}
@@ -92,7 +95,7 @@
       {#if synthesis.executive_summary}
         <div class="synth-block">
           <div class="sub-label">{$t('aiSwarm.synthesis.executiveSummary')}</div>
-          <p class="exec-summary">{synthesis.executive_summary}</p>
+          <p class="exec-summary">{maskPathsInText(synthesis.executive_summary, $privacyConfig)}</p>
         </div>
       {/if}
 
@@ -130,15 +133,28 @@
             {#each synthesis.verified_endpoints as ep, idx (`ep-${idx}`)}
               <div class="copy-row">
                 <code class="mono truncate">{ep}</code>
-                <button
-                  type="button"
-                  class="row-copy-btn always-soft"
-                  title={$t('aiSwarm.blackboard.copyValue')}
-                  aria-label={$t('aiSwarm.blackboard.copyValue')}
-                  on:click={() => onCopyText(ep, false)}
-                >
-                  <Icon name="copy" size={11} />
-                </button>
+                <div class="row-actions">
+                  {#if typeof onOpenInGateway === 'function'}
+                    <button
+                      type="button"
+                      class="row-action-chip"
+                      title={$t('aiSwarm.synthesis.openGatewayTitle')}
+                      on:click={() => onOpenInGateway(ep)}
+                    >
+                      <Icon name="globe" size={11} />
+                      <span>{$t('aiSwarm.synthesis.openGateway')}</span>
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="row-copy-btn always-soft"
+                    title={$t('aiSwarm.blackboard.copyValue')}
+                    aria-label={$t('aiSwarm.blackboard.copyValue')}
+                    on:click={() => onCopyText(ep, false)}
+                  >
+                    <Icon name="copy" size={11} />
+                  </button>
+                </div>
               </div>
             {/each}
           </div>
@@ -153,16 +169,29 @@
               <Icon name="code" size={12} />
               <span>{$t('aiSwarm.synthesis.recoveredAlgo')}</span>
             </span>
-            <button
-              type="button"
-              class="subtle-action-btn"
-              on:click={() => onCopyText(synthesis.recovered_algo, false)}
-            >
-              <Icon name="copy" size={11} />
-              <span>{$t('aiSwarm.synthesis.copyAlgo')}</span>
-            </button>
+            <div class="row-actions">
+              {#if typeof onOpenInRELab === 'function'}
+                <button
+                  type="button"
+                  class="subtle-action-btn accent-link"
+                  title={$t('aiSwarm.synthesis.openRELabTitle')}
+                  on:click={() => onOpenInRELab(synthesis.recovered_algo)}
+                >
+                  <Icon name="cpu" size={11} />
+                  <span>{$t('aiSwarm.synthesis.openRELab')}</span>
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="subtle-action-btn"
+                on:click={() => onCopyText(synthesis.recovered_algo, false)}
+              >
+                <Icon name="copy" size={11} />
+                <span>{$t('aiSwarm.synthesis.copyAlgo')}</span>
+              </button>
+            </div>
           </div>
-          <pre class="algo-pre mono">{synthesis.recovered_algo}</pre>
+          <pre class="algo-pre mono">{maskPathsInText(synthesis.recovered_algo, $privacyConfig)}</pre>
         </div>
       {/if}
 
@@ -177,7 +206,7 @@
             {#each synthesis.deployment_paths as pathItem, idx (`path-${idx}`)}
               <div class="copy-row deploy-row">
                 <Icon name="file-code" size={12} />
-                <code class="mono truncate">{pathItem}</code>
+                <code class="mono truncate">{maskLocalPath(pathItem, $privacyConfig)}</code>
                 <button
                   type="button"
                   class="row-copy-btn always-soft"
@@ -587,6 +616,39 @@
   .deploy-row {
     color: var(--status-success);
     background: color-mix(in srgb, var(--status-success) 8%, transparent);
+  }
+
+  .row-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .row-action-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    color: var(--accent);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .row-action-chip:hover {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  }
+
+  .subtle-action-btn.accent-link {
+    color: var(--accent);
   }
 
   .row-copy-btn {

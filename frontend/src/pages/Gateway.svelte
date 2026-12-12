@@ -3,6 +3,7 @@
   import '../lib/locales/gateway.js'
   import { t, translate } from '../lib/i18n.js'
   import { gatewayState as S, gatewayHandoff } from '../lib/gatewayState.js'
+  import { executeCopilotUIAction } from '../lib/copilotState.js'
   import { openAIHealModal } from '../lib/aiState.js'
   import { openAISwarmDrawer } from '../lib/aiAgentState.js'
   import { activeRECase } from '../lib/notebookState.js'
@@ -162,6 +163,7 @@ rpc.exports = {
     api_keys: [],
     cors_origins: ['*'],
     max_logs: 500,
+    capture_payloads: true,
   }
   let serverBusy = false
   let refreshingAll = false
@@ -174,6 +176,7 @@ rpc.exports = {
   let cfgRevealKeys = false
   let cfgCorsText = '*'
   let cfgMaxLogs = 500
+  let cfgCapturePayloads = true
   let savingConfig = false
 
   let showOpenApiDrawer = false
@@ -232,6 +235,7 @@ rpc.exports = {
   let rTlsProfile = 'go_default'
   let rMtlsCertPath = ''
   let rMtlsKeyPath = ''
+  let rMtlsCaPath = ''
   let mtlsValidation = null
   let validatingMtls = false
   let mtlsValidateSeq = 0
@@ -278,6 +282,7 @@ rpc.exports = {
   let publishSignerName = ''
   let publishInjectTarget = 'query' // 'query' | 'header' | 'body_json'
   let publishTargetField = ''
+  let publishOptionalBindSigner = false
   let publishAllowDraft = false
   let publishAutoStart = true
   let publishVerifyBefore = true
@@ -285,6 +290,15 @@ rpc.exports = {
   let publishResult = null
 
   // Live Route Test Console
+  const SDK_LANGS = [
+    { id: 'curl', label: 'cURL' },
+    { id: 'python', label: 'Python' },
+    { id: 'node', label: 'Node.js' },
+    { id: 'go', label: 'Go' },
+    { id: 'typescript', label: 'TypeScript' },
+  ]
+  let sdkLang = 'curl'
+  let copyingSdk = false
   let testInputTab = 'input' // 'input' | 'body' | 'headers'
   let testRespTab = 'body' // 'body' | 'headers' | 'signed'
   let testInputJson = S.testInputJson || '{\n  "keyword": "cap"\n}'
@@ -412,6 +426,9 @@ rpc.exports = {
   let sTestMethod = 'GET'
   let sTestUrl = 'https://api.example.com/v1/search'
   let sTestQueryJson = '{\n  "keyword": "cap",\n  "page": "1"\n}'
+  let sTestHeadersJson = '{}'
+  let sTestDeviceId = ''
+  let sTestAccountId = ''
   let sTestBody = ''
   let testingSigner = false
   let signerTestResult = null
@@ -437,6 +454,8 @@ rpc.exports = {
       max_refresh_attempts: 1,
     },
   }
+  let showAccountRefreshPolicy = false
+  let acctRefreshStatusesDraft = '401, 403'
   let savingAccountCfg = false
   let accountSearch = S.accountSearch || ''
   let accountStatusFilter = S.accountStatusFilter || 'all'
@@ -1030,6 +1049,7 @@ rpc.exports = {
           api_keys: Array.isArray(cfg.api_keys) ? cfg.api_keys : [],
           cors_origins: Array.isArray(cfg.cors_origins) ? cfg.cors_origins : [],
           max_logs: Number(cfg.max_logs) || 500,
+          capture_payloads: cfg.capture_payloads === undefined ? true : Boolean(cfg.capture_payloads),
         }
         if (!stats.running && cfg.listen_addr) {
           listenAddr = cfg.listen_addr
@@ -1067,10 +1087,18 @@ rpc.exports = {
       circuitStates = cStates && typeof cStates === 'object' ? cStates : {}
       accounts = Array.isArray(aList) ? aList : []
       if (aCfg) {
+        const ref = aCfg.refresh || {}
         accountPoolConfig = {
           strategy: aCfg.strategy || 'round_robin',
-          refresh: aCfg.refresh || {},
+          refresh: {
+            refresh_route_slug: ref.refresh_route_slug || '',
+            refresh_on_statuses: Array.isArray(ref.refresh_on_statuses) ? ref.refresh_on_statuses : [],
+            refresh_on_body_substr: ref.refresh_on_body_substr || '',
+            challenge_webhook_url: ref.challenge_webhook_url || '',
+            max_refresh_attempts: Number(ref.max_refresh_attempts) || 1,
+          },
         }
+        acctRefreshStatusesDraft = formatStatusCodesInput(accountPoolConfig.refresh.refresh_on_statuses)
       }
       workers = Array.isArray(wList) ? wList : []
       workerStatuses = Array.isArray(wStatuses) ? wStatuses : []
@@ -1142,6 +1170,7 @@ rpc.exports = {
     cfgApiKeys = [...(gwConfig.api_keys || [])]
     cfgCorsText = (gwConfig.cors_origins || []).join('\n')
     cfgMaxLogs = Number(gwConfig.max_logs) || 500
+    cfgCapturePayloads = gwConfig.capture_payloads === undefined ? true : Boolean(gwConfig.capture_payloads)
   }
 
   function toggleConfigDrawer() {
@@ -1189,6 +1218,7 @@ rpc.exports = {
         api_keys: cfgApiKeys,
         cors_origins: cors,
         max_logs: Math.max(50, Number(cfgMaxLogs) || 500),
+        capture_payloads: Boolean(cfgCapturePayloads),
       }
       const updated = await app.UpdateGatewayConfig(payload)
       if (updated) {
@@ -1198,8 +1228,12 @@ rpc.exports = {
           api_keys: Array.isArray(updated.api_keys) ? updated.api_keys : [],
           cors_origins: Array.isArray(updated.cors_origins) ? updated.cors_origins : [],
           max_logs: Number(updated.max_logs) || 500,
+          capture_payloads:
+            updated.capture_payloads === undefined ? payload.capture_payloads : Boolean(updated.capture_payloads),
         }
         syncConfigDrawerDraft()
+      } else {
+        gwConfig = { ...gwConfig, capture_payloads: payload.capture_payloads }
       }
       toast.success(translate('gateway.toast.configSaved'))
       showConfigDrawer = false
@@ -1207,6 +1241,34 @@ rpc.exports = {
       toast.error(translate('gateway.toast.configFailed', { err: e?.message || e }))
     } finally {
       savingConfig = false
+    }
+  }
+
+  async function toggleCapturePayloads(nextEnabled = !gwConfig.capture_payloads) {
+    const app = api()
+    const desired = Boolean(nextEnabled)
+    gwConfig = { ...gwConfig, capture_payloads: desired }
+    cfgCapturePayloads = desired
+    if (!app?.UpdateGatewayConfig) return
+    try {
+      const updated = await app.UpdateGatewayConfig({
+        listen_addr: gwConfig.listen_addr || listenAddr.trim() || '127.0.0.1:9090',
+        require_auth: Boolean(gwConfig.require_auth),
+        api_keys: Array.isArray(gwConfig.api_keys) ? gwConfig.api_keys : [],
+        cors_origins: Array.isArray(gwConfig.cors_origins) ? gwConfig.cors_origins : [],
+        max_logs: Math.max(50, Number(gwConfig.max_logs) || 500),
+        capture_payloads: desired,
+      })
+      if (updated) {
+        gwConfig = {
+          ...gwConfig,
+          capture_payloads: updated.capture_payloads === undefined ? desired : Boolean(updated.capture_payloads),
+        }
+        cfgCapturePayloads = gwConfig.capture_payloads
+      }
+      toast.info(translate(desired ? 'gateway.toast.capturePayloadsOn' : 'gateway.toast.capturePayloadsOff'))
+    } catch (e) {
+      toast.error(translate('gateway.toast.configFailed', { err: e?.message || e }))
     }
   }
 
@@ -1356,6 +1418,7 @@ rpc.exports = {
     rTlsProfile = r.tls_profile || 'go_default'
     rMtlsCertPath = r.mtls_cert_path || ''
     rMtlsKeyPath = r.mtls_key_path || ''
+    rMtlsCaPath = r.mtls_ca_path || ''
     mtlsValidateSeq++
     mtlsValidation = null
     validatingMtls = false
@@ -1407,6 +1470,7 @@ rpc.exports = {
     rTlsProfile = 'go_default'
     rMtlsCertPath = ''
     rMtlsKeyPath = ''
+    rMtlsCaPath = ''
     mtlsValidateSeq++
     mtlsValidation = null
     validatingMtls = false
@@ -1551,11 +1615,83 @@ rpc.exports = {
     }
   }
 
+  function openSourceFlowInFlows(flowId) {
+    const clean = String(flowId || '').trim()
+    if (!clean) return
+    void executeCopilotUIAction({
+      kind: 'select_flow',
+      params: { flow_id: clean },
+    })
+  }
+
+  async function browseMtlsPemFile(field) {
+    const app = api()
+    if (typeof app?.OpenFileDialog !== 'function') {
+      toast.info(translate('gateway.routes.editor.browsePemTitle'))
+      return
+    }
+    const title =
+      field === 'cert'
+        ? translate('gateway.routes.editor.mtlsCertPath')
+        : field === 'key'
+          ? translate('gateway.routes.editor.mtlsKeyPath')
+          : translate('gateway.routes.editor.mtlsCaPath')
+    try {
+      const picked = await app.OpenFileDialog(title, ['pem', 'crt', 'cer', 'key'])
+      const clean = String(picked || '').trim()
+      if (!clean) return
+      if (field === 'cert') {
+        rMtlsCertPath = clean
+        mtlsValidateSeq++
+        mtlsValidation = null
+        validatingMtls = false
+      } else if (field === 'key') {
+        rMtlsKeyPath = clean
+        mtlsValidateSeq++
+        mtlsValidation = null
+        validatingMtls = false
+      } else if (field === 'ca') {
+        rMtlsCaPath = clean
+      }
+    } catch (e) {
+      toast.error(translate('gateway.toast.actionFailed', { err: e?.message || e }))
+    }
+  }
+
   async function saveCurrentRoute() {
     const app = api()
     if (!app?.SaveGatewayRoute || savingRoute) return
     savingRoute = true
     try {
+      const nextSignerId = String(rSignerId || '').trim()
+      const prevRoute = !isNewRoute ? selectedRoute : null
+      const prevSignerId = String(prevRoute?.signer_id || '').trim()
+      const prevMode = String(rRestorationMode || prevRoute?.restoration_mode || '').trim()
+
+      let nextRestorationMode = prevMode
+      if (nextSignerId) {
+        nextRestorationMode = 'restored_signer'
+      } else if (prevMode === 'restored_signer' || prevSignerId || (Array.isArray(rDetectedSigParams) && rDetectedSigParams.length > 0)) {
+        nextRestorationMode = 'draft_unrestored'
+      } else if (!nextRestorationMode) {
+        nextRestorationMode = 'direct_nosig'
+      }
+
+      const nextHeaders = rowsToMap(rStaticHeaders)
+      const nextQuery = rowsToMap(rStaticQuery)
+      const coreChanged =
+        isNewRoute ||
+        !prevRoute ||
+        prevSignerId !== nextSignerId ||
+        String(prevRoute.upstream_method || 'GET') !== String(rMethod || 'GET') ||
+        String(prevRoute.upstream_url || '').trim() !== rUpstreamUrl.trim() ||
+        String(prevRoute.body_template || '') !== String(rBodyTemplate || '') ||
+        JSON.stringify(prevRoute.static_headers || {}) !== JSON.stringify(nextHeaders) ||
+        JSON.stringify(prevRoute.static_query || {}) !== JSON.stringify(nextQuery)
+
+      const nextVerifiedStatus = coreChanged || !nextSignerId && nextRestorationMode === 'draft_unrestored' ? 0 : (rVerifiedStatus || 0)
+      const nextVerifiedAt = nextVerifiedStatus > 0 ? (rVerifiedAt || '') : ''
+
       const payload = {
         id: isNewRoute ? '' : rId,
         slug: rSlug.trim(),
@@ -1564,10 +1700,10 @@ rpc.exports = {
         enabled: rEnabled,
         upstream_method: rMethod || 'GET',
         upstream_url: rUpstreamUrl.trim(),
-        static_headers: rowsToMap(rStaticHeaders),
-        static_query: rowsToMap(rStaticQuery),
+        static_headers: nextHeaders,
+        static_query: nextQuery,
         body_template: rBodyTemplate,
-        signer_id: rSignerId || '',
+        signer_id: nextSignerId,
         device_tags: parseTagsInput(rDeviceTags),
         proxy_tags: parseTagsInput(rProxyTags),
         require_device: rRequireDevice,
@@ -1582,6 +1718,7 @@ rpc.exports = {
         tls_profile: rTlsProfile || 'go_default',
         mtls_cert_path: rMtlsCertPath.trim(),
         mtls_key_path: rMtlsKeyPath.trim(),
+        mtls_ca_path: rMtlsCaPath.trim(),
         cache_ttl_sec: Math.max(0, Number(rCacheTtlSec) || 0),
         cache_key_fields: parseTagsInput(rCacheKeyFields),
         cache_max_entries: Math.max(0, Number(rCacheMaxEntries) || 0),
@@ -1590,9 +1727,9 @@ rpc.exports = {
         rate_limit_rps: Number(rRateLimitRps) || 0,
         timeout_sec: Math.max(1, Number(rTimeoutSec) || 15),
         source_flow_id: rSourceFlowId || '',
-        restoration_mode: rSignerId ? (rRestorationMode || 'restored_signer') : rRestorationMode,
-        verified_at: rVerifiedAt || '',
-        verified_status: rVerifiedStatus || 0,
+        restoration_mode: nextRestorationMode,
+        verified_at: nextVerifiedAt,
+        verified_status: nextVerifiedStatus,
         dynamic_params: rDynamicParams,
         detected_sig_params: rDetectedSigParams,
       }
@@ -1667,17 +1804,18 @@ rpc.exports = {
   function routeRestorationBadge(r) {
     if (!r) return null
     const mode = String(r.restoration_mode || '').trim()
+    const hasSigner = Boolean(String(r.signer_id || '').trim())
     const vStatus = Number(r.verified_status) || 0
-    if (mode === 'restored_signer' && vStatus >= 200 && vStatus < 300) {
+    if (mode === 'restored_signer' && hasSigner && vStatus >= 200 && vStatus < 300) {
       return { variant: 'success', key: 'gateway.routes.badges.restoredVerified', icon: 'shield-check', draft: false }
     }
-    if (mode === 'restored_signer' || r.signer_id) {
+    if (hasSigner) {
       return { variant: 'purple', key: 'gateway.routes.badges.signerBound', icon: 'key', draft: false }
     }
     if (mode === 'direct_nosig') {
       return { variant: 'info', key: 'gateway.routes.badges.directNoSig', icon: 'check-circle', draft: false }
     }
-    if (mode === 'draft_unrestored') {
+    if (mode === 'draft_unrestored' || mode === 'restored_signer') {
       return { variant: 'warning', key: 'gateway.routes.badges.draftUnrestored', icon: 'alert-triangle', draft: true }
     }
     return null
@@ -1696,9 +1834,17 @@ rpc.exports = {
     publishSignerName = ''
     publishInjectTarget = 'query'
     publishTargetField = ''
+    publishOptionalBindSigner = false
     publishAllowDraft = false
     publishVerifyInputs = {}
     publishResult = null
+  }
+
+  function handlePublishEngineChange(nextEngine) {
+    publishScriptEngine = nextEngine || 'python'
+    if (publishScriptEngine === 'http' || publishScriptEngine === 'unidbg') {
+      publishWorkspaceScript = ''
+    }
   }
 
   async function openFlowPicker(prefill = null) {
@@ -1707,11 +1853,15 @@ rpc.exports = {
     if (prefill) {
       if (prefill.caseId) publishCaseId = prefill.caseId
       else publishCaseId = $activeWorkspace?.id || $activeRECase?.id || ''
-      if (prefill.flowId) selectedFlowId = prefill.flowId
-      if (prefill.slug) publishSlug = prefill.slug
-      if (prefill.name) publishName = prefill.name
+      selectedFlowId = prefill.flowId || ''
+      publishSlug = prefill.slug || ''
+      publishName = prefill.name || ''
     } else {
+      selectedFlowId = ''
+      publishSlug = ''
+      publishName = ''
       publishCaseId = $activeWorkspace?.id || $activeRECase?.id || ''
+      resetWizardDraftState()
     }
     const flowsPromise = loadRecentFlows()
     if (selectedFlowId) {
@@ -1888,6 +2038,49 @@ rpc.exports = {
     })
   }
 
+  function inspectPublishVerification(res) {
+    const vr = res?.verify_result || null
+    const pd = res?.parity_diff || null
+    const httpOk = Boolean(vr && vr.status >= 200 && vr.status < 300 && !vr.error)
+    let businessOk = pd && typeof pd.business_ok === 'boolean' ? pd.business_ok : true
+    let businessCode = pd?.business_code ?? ''
+    let businessMsg = String(pd?.business_msg || '').trim()
+
+    if (businessOk && vr?.body && typeof vr.body === 'string') {
+      try {
+        const parsed = JSON.parse(vr.body)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const codeVal = parsed.code ?? parsed.errcode ?? parsed.errno ?? parsed.ret
+          const msgVal = String(parsed.msg ?? parsed.message ?? parsed.errmsg ?? parsed.error ?? '').trim()
+          const numCode = typeof codeVal === 'number' ? codeVal : (typeof codeVal === 'string' && /^-?\d+$/.test(codeVal.trim()) ? Number(codeVal) : null)
+          if (numCode !== null && numCode !== 0 && numCode !== 200) {
+            businessOk = false
+            businessCode = String(numCode)
+            businessMsg = msgVal || `code=${numCode}`
+          } else if (parsed.success === false || parsed.ok === false) {
+            businessOk = false
+            businessCode = codeVal !== undefined ? String(codeVal) : 'false'
+            businessMsg = msgVal || 'success=false'
+          } else if (msgVal && /invalid\s*sign|sign(?:ature)?\s*(?:error|fail|invalid|expired)|unauthorized|risk\s*control|forbidden/i.test(msgVal)) {
+            businessOk = false
+            businessCode = codeVal !== undefined ? String(codeVal) : 'err'
+            businessMsg = msgVal
+          }
+        }
+      } catch (_) {}
+    }
+
+    return {
+      vr,
+      pd,
+      httpOk,
+      businessOk,
+      businessCode,
+      businessMsg,
+      verifiedClean: Boolean(vr && httpOk && businessOk),
+    }
+  }
+
   async function handlePublishFlow() {
     const app = api()
     if (!selectedFlowId) {
@@ -1919,6 +2112,7 @@ rpc.exports = {
     }
 
     const requiresRestore = Boolean(flowAssessment?.requires_restoration)
+    const optionalBindActive = !requiresRestore && Boolean(publishOptionalBindSigner)
     let restorationMode = 'direct_nosig'
     if (requiresRestore) {
       if (wizardHasRestorationReady) {
@@ -1930,8 +2124,12 @@ rpc.exports = {
         return
       }
     } else if (
-      (publishBindTab === 'bind_existing_signer' && String(publishSignerId || '').trim()) ||
-      (publishBindTab === 'promote_local_script' && (String(publishWorkspaceScript || '').trim() || String(publishScriptCode || '').trim() || String(publishEndpointUrl || '').trim()))
+      optionalBindActive &&
+      ((publishBindTab === 'bind_existing_signer' && String(publishSignerId || '').trim()) ||
+        (publishBindTab === 'promote_local_script' &&
+          (String(publishWorkspaceScript || '').trim() ||
+            String(publishScriptCode || '').trim() ||
+            String(publishEndpointUrl || '').trim())))
     ) {
       restorationMode = publishBindTab
     }
@@ -1943,6 +2141,10 @@ rpc.exports = {
       }
     }
 
+    const useRemoteEndpoint =
+      publishScriptEngine === 'http' ||
+      (publishScriptEngine === 'unidbg' && Boolean(publishEndpointUrl.trim()))
+
     const reqPayload = {
       flow_id: selectedFlowId,
       case_id: String(publishCaseId || flowAssessment?.case_id || $activeWorkspace?.id || $activeRECase?.id || '').trim(),
@@ -1952,8 +2154,10 @@ rpc.exports = {
       restoration_mode: restorationMode,
       signer_id: restorationMode === 'bind_existing_signer' ? publishSignerId.trim() : '',
       script_engine: restorationMode === 'promote_local_script' ? publishScriptEngine : '',
-      workspace_script_path: restorationMode === 'promote_local_script' ? publishWorkspaceScript.trim() : '',
-      script_code: restorationMode === 'promote_local_script' ? publishScriptCode : '',
+      workspace_script_path:
+        restorationMode === 'promote_local_script' && !useRemoteEndpoint ? publishWorkspaceScript.trim() : '',
+      script_code:
+        restorationMode === 'promote_local_script' && !useRemoteEndpoint ? publishScriptCode : '',
       endpoint_url: restorationMode === 'promote_local_script' ? publishEndpointUrl.trim() : '',
       signer_name: restorationMode === 'promote_local_script' ? publishSignerName.trim() : '',
       target_field: restorationMode === 'promote_local_script' ? publishTargetField.trim() : '',
@@ -1980,13 +2184,37 @@ rpc.exports = {
       if (res?.route) {
         const syncedRoute = routes.find((x) => x.id === res.route.id) || res.route
         selectRoute(syncedRoute)
-        if (res.verify_result?.status >= 200 && res.verify_result?.status < 300) {
-          toast.success(translate('gateway.toast.flowPublishedVerified', {
-            slug: syncedRoute.slug,
-            status: res.verify_result.status,
-          }))
-        } else {
+        const check = inspectPublishVerification(res)
+        if (!check.vr) {
           toast.success(translate('gateway.toast.flowPublished', { slug: syncedRoute.slug }))
+        } else if (check.verifiedClean) {
+          toast.success(
+            translate('gateway.toast.flowPublishedVerified', {
+              slug: syncedRoute.slug,
+              status: check.vr.status,
+            }),
+          )
+        } else if (!check.businessOk) {
+          toast.warning(
+            translate('gateway.toast.flowPublishedBusinessWarn', {
+              slug: syncedRoute.slug,
+              msg: check.businessMsg || `code=${check.businessCode}`,
+            }),
+          )
+        } else if (check.vr.status > 0) {
+          toast.warning(
+            translate('gateway.toast.flowPublishedVerifyWarn', {
+              slug: syncedRoute.slug,
+              status: check.vr.status,
+            }),
+          )
+        } else {
+          toast.error(
+            translate('gateway.toast.flowPublishedVerifyErr', {
+              slug: syncedRoute.slug,
+              err: check.vr.error || 'verification failed',
+            }),
+          )
         }
       }
     } catch (e) {
@@ -2091,9 +2319,41 @@ rpc.exports = {
     }
   }
 
-  function copyRouteCurl() {
+  function resolveRouteContentMode() {
+    const method = (rMethod || 'GET').toUpperCase()
+    const staticHdrs = rowsToMap(rStaticHeaders)
+    const extraHdrs = parseHeadersTextarea(testExtraHeaders)
+    const merged = { ...staticHdrs, ...extraHdrs }
+    let ct = ''
+    for (const [k, v] of Object.entries(merged)) {
+      if (k.toLowerCase() === 'content-type') {
+        ct = String(v || '').trim().toLowerCase()
+      }
+    }
+    const hasExplicitBody = Boolean(testOverrideBody.trim()) || Boolean(String(rBodyTemplate || '').trim())
+    const isBodyMethod = method === 'POST' || method === 'PUT' || method === 'PATCH'
+    if (ct.includes('application/x-www-form-urlencoded')) {
+      return { kind: 'form', contentType: 'application/x-www-form-urlencoded', hasBody: true }
+    }
+    if (ct.includes('application/json')) {
+      return { kind: 'json', contentType: 'application/json', hasBody: isBodyMethod || hasExplicitBody }
+    }
+    if (hasExplicitBody) {
+      const sample = (testOverrideBody.trim() || String(rBodyTemplate || '').trim())
+      const looksJson = sample.startsWith('{') || sample.startsWith('[')
+      return {
+        kind: looksJson ? 'json' : 'raw',
+        contentType: ct || (looksJson ? 'application/json' : 'text/plain'),
+        hasBody: true,
+      }
+    }
+    // POST/PUT/PATCH with no body template and no JSON Content-Type: keep params in query string!
+    return { kind: 'query', contentType: ct, hasBody: false }
+  }
+
+  function buildClientFallbackSnippet(lang = 'curl') {
     const slug = (selectedRoute?.slug || rSlug || '').trim()
-    if (!slug) return
+    if (!slug) return ''
     const method = (rMethod || 'GET').toUpperCase()
     let parsedInput = {}
     try {
@@ -2106,41 +2366,153 @@ rpc.exports = {
     } catch (_) {
       urlObj = new URL(`http://127.0.0.1:9090/gw/${encodeURIComponent(slug)}`)
     }
-    const sendBody = method === 'POST' || method === 'PUT' || method === 'PATCH' || Boolean(testOverrideBody.trim())
-    if (!sendBody && parsedInput && typeof parsedInput === 'object') {
+
+    const mode = resolveRouteContentMode()
+    const headers = {}
+    if (gwConfig.require_auth) {
+      headers['X-API-Key'] = gwConfig.api_keys?.[0] || '<YOUR_API_KEY>'
+    }
+    if (testDeviceId) headers['X-Cap-Device-ID'] = testDeviceId
+    if (testProxyId) headers['X-Cap-Proxy-ID'] = testProxyId
+    if (testAccountId) headers['X-Cap-Account-ID'] = testAccountId
+    if (testBypassCache) headers['Cache-Control'] = 'no-cache'
+    const extra = parseHeadersTextarea(testExtraHeaders)
+    for (const [k, v] of Object.entries(extra)) {
+      headers[k] = v
+    }
+
+    let bodyStr = ''
+    if (mode.hasBody) {
+      if (mode.kind === 'form') {
+        headers['Content-Type'] = 'application/x-www-form-urlencoded'
+        if (testOverrideBody.trim()) {
+          bodyStr = testOverrideBody.trim()
+        } else {
+          const params = new URLSearchParams()
+          if (parsedInput && typeof parsedInput === 'object') {
+            for (const [k, v] of Object.entries(parsedInput)) {
+              params.set(k, typeof v === 'string' ? v : JSON.stringify(v))
+            }
+          }
+          bodyStr = params.toString()
+        }
+      } else if (mode.kind === 'json') {
+        headers['Content-Type'] = 'application/json'
+        bodyStr = testOverrideBody.trim() || JSON.stringify(parsedInput)
+      } else {
+        if (mode.contentType) headers['Content-Type'] = mode.contentType
+        bodyStr = testOverrideBody.trim() || String(rBodyTemplate || '')
+      }
+    } else if (parsedInput && typeof parsedInput === 'object') {
       for (const [k, v] of Object.entries(parsedInput)) {
         urlObj.searchParams.set(k, typeof v === 'string' ? v : JSON.stringify(v))
       }
     }
     if (testRaw) urlObj.searchParams.set('raw', '1')
 
-    const parts = [`curl -X ${method} ${shellSingleQuote(urlObj.toString())}`]
-    if (gwConfig.require_auth) {
-      const key = gwConfig.api_keys?.[0] || '<YOUR_API_KEY>'
-      parts.push(`-H ${shellSingleQuote(`X-API-Key: ${key}`)}`)
+    const finalUrl = urlObj.toString()
+
+    if (lang === 'python') {
+      const lines = ['import requests', '']
+      lines.push(`url = ${JSON.stringify(finalUrl)}`)
+      lines.push(`headers = ${JSON.stringify(headers, null, 2)}`)
+      if (mode.hasBody && mode.kind === 'json') {
+        lines.push(`payload = ${JSON.stringify(parsedInput, null, 2)}`)
+        lines.push(`resp = requests.request(${JSON.stringify(method)}, url, headers=headers, json=payload, timeout=15)`)
+      } else if (mode.hasBody) {
+        lines.push(`data = ${JSON.stringify(bodyStr)}`)
+        lines.push(`resp = requests.request(${JSON.stringify(method)}, url, headers=headers, data=data, timeout=15)`)
+      } else {
+        lines.push(`resp = requests.request(${JSON.stringify(method)}, url, headers=headers, timeout=15)`)
+      }
+      lines.push('print(resp.status_code, resp.text)')
+      return lines.join('\n')
     }
-    if (testDeviceId) {
-      parts.push(`-H ${shellSingleQuote(`X-Cap-Device-ID: ${testDeviceId}`)}`)
+
+    if (lang === 'node' || lang === 'typescript') {
+      const isTs = lang === 'typescript'
+      const lines = [
+        `const url${isTs ? ': string' : ''} = ${JSON.stringify(finalUrl)};`,
+        `const headers${isTs ? ': Record<string, string>' : ''} = ${JSON.stringify(headers, null, 2)};`,
+        `const res = await fetch(url, {`,
+        `  method: ${JSON.stringify(method)},`,
+        `  headers,`,
+      ]
+      if (mode.hasBody) {
+        lines.push(`  body: ${JSON.stringify(bodyStr)},`)
+      }
+      lines.push('});')
+      lines.push('console.log(res.status, await res.text());')
+      return lines.join('\n')
     }
-    if (testProxyId) {
-      parts.push(`-H ${shellSingleQuote(`X-Cap-Proxy-ID: ${testProxyId}`)}`)
+
+    if (lang === 'go') {
+      const hdrLines = Object.entries(headers)
+        .map(([k, v]) => `\treq.Header.Set(${JSON.stringify(k)}, ${JSON.stringify(v)})`)
+        .join('\n')
+      const bodyExpr = mode.hasBody ? `strings.NewReader(${JSON.stringify(bodyStr)})` : 'nil'
+      return [
+        'package main',
+        '',
+        'import (',
+        '\t"fmt"',
+        '\t"io"',
+        '\t"net/http"',
+        ...(mode.hasBody ? ['\t"strings"'] : []),
+        ')',
+        '',
+        'func main() {',
+        `\treq, err := http.NewRequest(${JSON.stringify(method)}, ${JSON.stringify(finalUrl)}, ${bodyExpr})`,
+        '\tif err != nil { panic(err) }',
+        ...(hdrLines ? [hdrLines] : []),
+        '\tresp, err := http.DefaultClient.Do(req)',
+        '\tif err != nil { panic(err) }',
+        '\tdefer resp.Body.Close()',
+        '\tbody, _ := io.ReadAll(resp.Body)',
+        '\tfmt.Println(resp.StatusCode, string(body))',
+        '}',
+      ].join('\n')
     }
-    if (testAccountId) {
-      parts.push(`-H ${shellSingleQuote(`X-Cap-Account-ID: ${testAccountId}`)}`)
-    }
-    if (testBypassCache) {
-      parts.push(`-H 'Cache-Control: no-cache'`)
-    }
-    const extra = parseHeadersTextarea(testExtraHeaders)
-    for (const [k, v] of Object.entries(extra)) {
+
+    const parts = [`curl -X ${method} ${shellSingleQuote(finalUrl)}`]
+    for (const [k, v] of Object.entries(headers)) {
       parts.push(`-H ${shellSingleQuote(`${k}: ${v}`)}`)
     }
-    if (sendBody) {
-      parts.push(`-H 'Content-Type: application/json'`)
-      const bodyStr = testOverrideBody.trim() || JSON.stringify(parsedInput)
+    if (mode.hasBody && bodyStr) {
       parts.push(`-d ${shellSingleQuote(bodyStr)}`)
     }
-    copyToClipboard(parts.join(' \\\n  '), translate('gateway.toast.curlCopied'))
+    return parts.join(' \\\n  ')
+  }
+
+  async function copyRouteSdk(lang = sdkLang) {
+    const slug = (selectedRoute?.slug || rSlug || '').trim()
+    if (!slug || copyingSdk) return
+    const targetLang = String(lang || 'curl').toLowerCase()
+    const langLabel = SDK_LANGS.find((l) => l.id === targetLang)?.label || targetLang
+    const app = api()
+    copyingSdk = true
+    try {
+      let code = ''
+      if (selectedRoute?.id && !isNewRoute && typeof app?.ExportGatewayRouteSDK === 'function') {
+        try {
+          const exported = await app.ExportGatewayRouteSDK(selectedRoute.id, targetLang)
+          if (typeof exported === 'string' && exported.trim()) {
+            code = exported.trim()
+          }
+        } catch (_) {}
+      }
+      if (!code) {
+        code = buildClientFallbackSnippet(targetLang)
+      }
+      if (!code) return
+      if (targetLang === 'curl') {
+        copyToClipboard(code, translate('gateway.toast.curlCopied'))
+      } else {
+        copyToClipboard(code, translate('gateway.toast.sdkCopied', { lang: langLabel }))
+      }
+    } finally {
+      copyingSdk = false
+    }
   }
 
   // ==================== Sub-tab 2: Proxy IP Pool ====================
@@ -2705,7 +3077,7 @@ rpc.exports = {
         test_method: sTestMethod || 'GET',
         test_url: sTestUrl || '',
       },
-      undoKey: `signer:${selectedSignerId || sName.trim() || 'draft'}`,
+      undoKey: `signer:${sId || S.selectedSignerId || selectedSigner?.id || sName.trim() || 'draft'}`,
       onApplyPatch: canEditScript
         ? (patchedCode) => {
             applyPatchedSignerCode(patchedCode)
@@ -2739,21 +3111,41 @@ rpc.exports = {
       }
     }
 
+    let headersObj = {}
+    if (sTestHeadersJson.trim()) {
+      try {
+        const parsedH = JSON.parse(sTestHeadersJson)
+        if (parsedH && typeof parsedH === 'object' && !Array.isArray(parsedH)) {
+          for (const [k, v] of Object.entries(parsedH)) {
+            headersObj[k] = typeof v === 'string' ? v : JSON.stringify(v)
+          }
+        }
+      } catch (e) {
+        toast.error(translate('gateway.toast.invalidJson', { err: e?.message || e }))
+        return
+      }
+    }
+
     let pathStr = '/'
     try {
       pathStr = new URL(sTestUrl).pathname || '/'
     } catch (_) {}
+
+    const matchedDev = sTestDeviceId ? devices.find((d) => d.id === sTestDeviceId) || null : null
+    const matchedAcc = sTestAccountId ? accounts.find((a) => a.id === sTestAccountId) || null : null
 
     const sampleInput = {
       method: sTestMethod || 'GET',
       url: sTestUrl.trim() || 'https://api.example.com/v1/search',
       path: pathStr,
       query: queryObj,
-      headers: {},
+      headers: headersObj,
       body: sTestBody || '',
       timestamp: Math.floor(Date.now() / 1000),
       nonce: randomHex(8),
       input: queryObj,
+      ...(matchedDev ? { device: matchedDev } : {}),
+      ...(matchedAcc ? { account: matchedAcc } : {}),
     }
 
     testingSigner = true
@@ -2885,20 +3277,37 @@ rpc.exports = {
     if (!app?.UpdateAccountPoolConfig || savingAccountCfg) return
     savingAccountCfg = true
     try {
-      await app.UpdateAccountPoolConfig({
+      const ref = accountPoolConfig.refresh || {}
+      const payload = {
         strategy: accountPoolConfig.strategy || 'round_robin',
-        refresh: accountPoolConfig.refresh || {},
-      })
+        refresh: {
+          refresh_route_slug: String(ref.refresh_route_slug || '').trim(),
+          refresh_on_statuses: parseStatusCodesInput(acctRefreshStatusesDraft),
+          refresh_on_body_substr: String(ref.refresh_on_body_substr || '').trim(),
+          challenge_webhook_url: String(ref.challenge_webhook_url || '').trim(),
+          max_refresh_attempts: Math.max(0, Number(ref.max_refresh_attempts) || 0),
+        },
+      }
+      accountPoolConfig = payload
+      await app.UpdateAccountPoolConfig(payload)
       toast.success(translate('gateway.toast.accountConfigSaved'))
     } catch (e) {
       toast.error(translate('gateway.toast.accountOpFailed', { err: e?.message || e }))
       try {
         const fresh = await app.GetAccountPoolConfig?.()
         if (fresh && !destroyed) {
+          const ref = fresh.refresh || {}
           accountPoolConfig = {
             strategy: fresh.strategy || 'round_robin',
-            refresh: fresh.refresh || {},
+            refresh: {
+              refresh_route_slug: ref.refresh_route_slug || '',
+              refresh_on_statuses: Array.isArray(ref.refresh_on_statuses) ? ref.refresh_on_statuses : [],
+              refresh_on_body_substr: ref.refresh_on_body_substr || '',
+              challenge_webhook_url: ref.challenge_webhook_url || '',
+              max_refresh_attempts: Number(ref.max_refresh_attempts) || 1,
+            },
           }
+          acctRefreshStatusesDraft = formatStatusCodesInput(accountPoolConfig.refresh.refresh_on_statuses)
         }
       } catch (_) {}
     } finally {
@@ -3478,6 +3887,17 @@ rpc.exports = {
             <span class="f-label">{$t('gateway.configDrawer.maxLogs')}</span>
             <input type="number" min="50" max="10000" class="cap-input mono tabular-nums" bind:value={cfgMaxLogs} />
           </label>
+
+          <div class="switch-row">
+            <div>
+              <div class="f-label">{$t('gateway.configDrawer.capturePayloads')}</div>
+              <div class="f-hint">{$t('gateway.configDrawer.capturePayloadsHint')}</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" bind:checked={cfgCapturePayloads} />
+              <span class="switch-track"></span>
+            </label>
+          </div>
         </div>
       </div>
 
@@ -3982,12 +4402,14 @@ rpc.exports = {
                   />
                 {:else if publishResult}
                   <!-- STEP 3: Callable & Monitorable Confirmation Card -->
-                  {@const vr = publishResult.verify_result}
-                  {@const verifyOk = Boolean(vr && vr.status >= 200 && vr.status < 300)}
+                  {@const verifyInfo = inspectPublishVerification(publishResult)}
+                  {@const vr = verifyInfo.vr}
+                  {@const pd = verifyInfo.pd}
+                  {@const verifyOk = verifyInfo.verifiedClean}
                   <div class="cap-card rw-card rw-result-card">
                     <div class="rw-result-head">
                       <div class="rw-result-title-wrap">
-                        <Icon name="check-circle" size={18} />
+                        <Icon name={verifyOk || !vr ? 'check-circle' : 'alert-triangle'} size={18} />
                         <div>
                           <div class="rw-card-title">{$t('gateway.routes.publishFlow.resultTitle')}</div>
                           <div class="rw-card-sub mono">{publishResult.route?.name || publishResult.route?.slug}</div>
@@ -4004,6 +4426,11 @@ rpc.exports = {
                             <Badge variant="success" size="xs" mono>
                               <Icon name="check" size={10} />
                               {$t('gateway.routes.publishFlow.resultVerifiedOk', { status: vr.status, ms: vr.latency_ms || 0 })}
+                            </Badge>
+                          {:else if !verifyInfo.businessOk}
+                            <Badge variant="warning" size="xs" mono>
+                              <Icon name="alert-triangle" size={10} />
+                              HTTP {vr.status} · code={verifyInfo.businessCode || 'err'}
                             </Badge>
                           {:else if vr.status > 0}
                             <Badge variant="warning" size="xs" mono>
@@ -4032,7 +4459,7 @@ rpc.exports = {
                           icon="copy"
                           on:click={() => copyToClipboard(publishResult.endpoint_url, translate('gateway.toast.endpointCopied'))}
                         >
-                          {$t('common.copy')}
+                          {$t('common.actions.copy')}
                         </Button>
                       </div>
                     </div>
@@ -4041,6 +4468,46 @@ rpc.exports = {
                       <div class="rw-alert rw-alert-danger">
                         <Icon name="x-circle" size={14} />
                         <span class="mono">{vr.error}</span>
+                      </div>
+                    {/if}
+
+                    {#if !verifyInfo.businessOk}
+                      <div class="rw-alert rw-alert-warning">
+                        <Icon name="alert-triangle" size={14} />
+                        <span class="mono">
+                          {$t('gateway.routes.publishFlow.parityBusinessErr', {
+                            code: verifyInfo.businessCode || 'err',
+                            msg: verifyInfo.businessMsg || 'business error',
+                          })}
+                        </span>
+                      </div>
+                    {/if}
+
+                    {#if pd}
+                      <div class="rw-alert {pd.status_match && pd.business_ok !== false ? 'rw-alert-info' : 'rw-alert-warning'}">
+                        <Icon name={pd.status_match && pd.business_ok !== false ? 'check-circle' : 'alert-triangle'} size={14} />
+                        <div class="rw-alert-body">
+                          <div class="rw-alert-title">{$t('gateway.routes.publishFlow.parityTitle')}</div>
+                          <div class="rw-alert-desc mono">
+                            {$t('gateway.routes.publishFlow.parityStatus', {
+                              base: pd.baseline_status || '-',
+                              live: pd.live_status || '-',
+                            })}
+                            {#if typeof pd.key_overlap_pct === 'number'}
+                              · {$t('gateway.routes.publishFlow.parityOverlap', { pct: Math.round(pd.key_overlap_pct) })}
+                            {/if}
+                          </div>
+                          {#if Array.isArray(pd.missing_keys) && pd.missing_keys.length > 0}
+                            <div class="rw-alert-desc mono">
+                              {$t('gateway.routes.publishFlow.parityMissing', { keys: pd.missing_keys.join(', ') })}
+                            </div>
+                          {/if}
+                          {#if Array.isArray(pd.extra_keys) && pd.extra_keys.length > 0}
+                            <div class="rw-alert-desc mono">
+                              {$t('gateway.routes.publishFlow.parityExtra', { keys: pd.extra_keys.join(', ') })}
+                            </div>
+                          {/if}
+                        </div>
                       </div>
                     {/if}
 
@@ -4163,7 +4630,25 @@ rpc.exports = {
                             {$t('gateway.routes.publishFlow.aiSwarmCtaBtn')}
                           </Button>
                         </div>
+                      {:else}
+                        <div class="rw-alert rw-alert-success">
+                          <Icon name="check-circle" size={16} />
+                          <div class="rw-alert-body">
+                            <div class="rw-alert-title">{$t('gateway.routes.publishFlow.noSigTitle')}</div>
+                            <div class="rw-alert-desc">{$t('gateway.routes.publishFlow.noSigDesc')}</div>
+                          </div>
+                        </div>
 
+                        <label class="rw-optional-bind-row">
+                          <input type="checkbox" bind:checked={publishOptionalBindSigner} />
+                          <div>
+                            <div class="f-label">{$t('gateway.routes.publishFlow.optionalBindToggle')}</div>
+                            <div class="f-hint">{$t('gateway.routes.publishFlow.optionalBindHint')}</div>
+                          </div>
+                        </label>
+                      {/if}
+
+                      {#if flowAssessment.requires_restoration || publishOptionalBindSigner}
                         <!-- Inline Bind Local Restoration Strategy -->
                         <div class="rw-bind-box">
                           <div class="rw-row-between">
@@ -4218,7 +4703,11 @@ rpc.exports = {
                             <div class="rw-grid-3">
                               <label class="f-block">
                                 <span class="f-label">{$t('gateway.routes.publishFlow.engineLabel')}</span>
-                                <select class="cap-input" bind:value={publishScriptEngine}>
+                                <select
+                                  class="cap-input"
+                                  value={publishScriptEngine}
+                                  on:change={(e) => handlePublishEngineChange(e.currentTarget.value)}
+                                >
                                   <option value="python">Python (python3)</option>
                                   <option value="node">Node.js (node)</option>
                                   <option value="shell">Shell (sh)</option>
@@ -4255,9 +4744,20 @@ rpc.exports = {
                               />
                             </label>
 
-                            {#if (flowAssessment.workspace_scripts || []).length > 0 && publishScriptEngine !== 'http'}
+                            {#if (flowAssessment.workspace_scripts || []).length > 0 && publishScriptEngine !== 'http' && publishScriptEngine !== 'unidbg'}
                               <div class="f-block">
-                                <span class="f-label">{$t('gateway.routes.publishFlow.workspaceScriptsLabel')}</span>
+                                <div class="label-row">
+                                  <span class="f-label">{$t('gateway.routes.publishFlow.workspaceScriptsLabel')}</span>
+                                  {#if publishWorkspaceScript}
+                                    <button
+                                      type="button"
+                                      class="mini-link"
+                                      on:click={() => (publishWorkspaceScript = '')}
+                                    >
+                                      {$t('gateway.routes.publishFlow.clearWorkspaceScript')}
+                                    </button>
+                                  {/if}
+                                </div>
                                 <select
                                   class="cap-input mono"
                                   value={publishWorkspaceScript}
@@ -4295,14 +4795,6 @@ rpc.exports = {
                               </label>
                             {/if}
                           {/if}
-                        </div>
-                      {:else}
-                        <div class="rw-alert rw-alert-success">
-                          <Icon name="check-circle" size={16} />
-                          <div class="rw-alert-body">
-                            <div class="rw-alert-title">{$t('gateway.routes.publishFlow.noSigTitle')}</div>
-                            <div class="rw-alert-desc">{$t('gateway.routes.publishFlow.noSigDesc')}</div>
-                          </div>
                         </div>
                       {/if}
                     </div>
@@ -4480,7 +4972,16 @@ rpc.exports = {
                       </Button>
                     {/if}
                     {#if rSourceFlowId}
-                      <Badge variant="neutral" size="xs" mono>{$t('gateway.routes.editor.sourceFlow')}: {rSourceFlowId.slice(0, 8)}</Badge>
+                      <button
+                        type="button"
+                        class="source-flow-link mono"
+                        title={$t('gateway.routes.editor.openSourceFlowTitle', { id: rSourceFlowId })}
+                        on:click={() => openSourceFlowInFlows(rSourceFlowId)}
+                      >
+                        <Icon name="activity" size={10} />
+                        <span>{$t('gateway.routes.editor.sourceFlow')}: {rSourceFlowId.slice(0, 8)}</span>
+                        <Icon name="external-link" size={9} />
+                      </button>
                     {/if}
                   </div>
                   <div class="editor-head-actions">
@@ -4754,28 +5255,48 @@ rpc.exports = {
                         </div>
 
                         <div class="mtls-row">
-                          <label class="f-block flex-1">
+                          <div class="f-block flex-1">
                             <span class="f-label">{$t('gateway.routes.editor.mtlsCertPath')}</span>
-                            <input
-                              type="text"
-                              class="cap-input mono"
-                              class:privacy-blur-target={$privacyConfig.enabled && Boolean(rMtlsCertPath)}
-                              bind:value={rMtlsCertPath}
-                              on:input={() => { mtlsValidateSeq++; mtlsValidation = null; validatingMtls = false }}
-                              placeholder={$t('gateway.routes.editor.mtlsCertPlaceholder')}
-                            />
-                          </label>
-                          <label class="f-block flex-1">
+                            <div class="input-with-pick">
+                              <input
+                                type="text"
+                                class="cap-input mono flex-1"
+                                class:privacy-blur-target={$privacyConfig.enabled && Boolean(rMtlsCertPath)}
+                                bind:value={rMtlsCertPath}
+                                on:input={() => { mtlsValidateSeq++; mtlsValidation = null; validatingMtls = false }}
+                                placeholder={$t('gateway.routes.editor.mtlsCertPlaceholder')}
+                              />
+                              <button
+                                type="button"
+                                class="pick-icon-btn"
+                                title={$t('gateway.routes.editor.browsePemTitle')}
+                                on:click={() => browseMtlsPemFile('cert')}
+                              >
+                                <Icon name="folder" size={12} />
+                              </button>
+                            </div>
+                          </div>
+                          <div class="f-block flex-1">
                             <span class="f-label">{$t('gateway.routes.editor.mtlsKeyPath')}</span>
-                            <input
-                              type="text"
-                              class="cap-input mono"
-                              class:privacy-blur-target={$privacyConfig.enabled && Boolean(rMtlsKeyPath)}
-                              bind:value={rMtlsKeyPath}
-                              on:input={() => { mtlsValidateSeq++; mtlsValidation = null; validatingMtls = false }}
-                              placeholder={$t('gateway.routes.editor.mtlsKeyPlaceholder')}
-                            />
-                          </label>
+                            <div class="input-with-pick">
+                              <input
+                                type="text"
+                                class="cap-input mono flex-1"
+                                class:privacy-blur-target={$privacyConfig.enabled && Boolean(rMtlsKeyPath)}
+                                bind:value={rMtlsKeyPath}
+                                on:input={() => { mtlsValidateSeq++; mtlsValidation = null; validatingMtls = false }}
+                                placeholder={$t('gateway.routes.editor.mtlsKeyPlaceholder')}
+                              />
+                              <button
+                                type="button"
+                                class="pick-icon-btn"
+                                title={$t('gateway.routes.editor.browsePemTitle')}
+                                on:click={() => browseMtlsPemFile('key')}
+                              >
+                                <Icon name="folder" size={12} />
+                              </button>
+                            </div>
+                          </div>
                           <Button
                             variant="secondary"
                             size="sm"
@@ -4786,6 +5307,27 @@ rpc.exports = {
                           >
                             {validatingMtls ? $t('gateway.routes.editor.validatingPair') : $t('gateway.routes.editor.validatePair')}
                           </Button>
+                        </div>
+
+                        <div class="f-block">
+                          <span class="f-label">{$t('gateway.routes.editor.mtlsCaPath')}</span>
+                          <div class="input-with-pick">
+                            <input
+                              type="text"
+                              class="cap-input mono flex-1"
+                              class:privacy-blur-target={$privacyConfig.enabled && Boolean(rMtlsCaPath)}
+                              bind:value={rMtlsCaPath}
+                              placeholder={$t('gateway.routes.editor.mtlsCaPlaceholder')}
+                            />
+                            <button
+                              type="button"
+                              class="pick-icon-btn"
+                              title={$t('gateway.routes.editor.browsePemTitle')}
+                              on:click={() => browseMtlsPemFile('ca')}
+                            >
+                              <Icon name="folder" size={12} />
+                            </button>
+                          </div>
                         </div>
 
                         {#if mtlsValidation}
@@ -5083,9 +5625,27 @@ rpc.exports = {
                   </div>
 
                   <div class="tester-bar-right">
-                    <Button variant="secondary" size="xs" icon="copy" disabled={!selectedRoute?.slug && !rSlug.trim()} on:click={copyRouteCurl}>
-                      {$t('gateway.routes.tester.copyCurl')}
-                    </Button>
+                    <div class="sdk-copy-group">
+                      <select
+                        class="cap-input mini-select mono"
+                        bind:value={sdkLang}
+                        title={$t('gateway.routes.tester.sdkLangTitle')}
+                      >
+                        {#each SDK_LANGS as lang (lang.id)}
+                          <option value={lang.id}>{lang.label}</option>
+                        {/each}
+                      </select>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        icon="copy"
+                        loading={copyingSdk}
+                        disabled={!selectedRoute?.slug && !rSlug.trim()}
+                        on:click={() => copyRouteSdk(sdkLang)}
+                      >
+                        {sdkLang === 'curl' ? $t('gateway.routes.tester.copyCurl') : $t('gateway.routes.tester.copySdk')}
+                      </Button>
+                    </div>
                     <Button
                       variant="primary"
                       size="xs"
@@ -6273,10 +6833,36 @@ rpc.exports = {
                       <textarea class="cap-textarea mono" rows="3" bind:value={sTestQueryJson}></textarea>
                     </label>
                     <label class="f-block">
-                      <span class="f-label">{$t('gateway.signers.tester.body')}</span>
-                      <textarea class="cap-textarea mono" rows="3" bind:value={sTestBody} placeholder={'{"keyword":"cap"}'}></textarea>
+                      <span class="f-label">{$t('gateway.signers.tester.headersJson')}</span>
+                      <textarea class="cap-textarea mono" rows="3" bind:value={sTestHeadersJson} placeholder={'{"User-Agent":"okhttp/4.12.0"}'}></textarea>
                     </label>
                   </div>
+
+                  <div class="grid-2">
+                    <label class="f-block">
+                      <span class="f-label">{$t('gateway.signers.tester.deviceContext')}</span>
+                      <select class="cap-input" bind:value={sTestDeviceId}>
+                        <option value="">{$t('gateway.signers.tester.deviceNone')}</option>
+                        {#each devices as dev (dev.id)}
+                          <option value={dev.id}>{dev.name} ({dev.kind})</option>
+                        {/each}
+                      </select>
+                    </label>
+                    <label class="f-block">
+                      <span class="f-label">{$t('gateway.signers.tester.accountContext')}</span>
+                      <select class="cap-input" bind:value={sTestAccountId}>
+                        <option value="">{$t('gateway.signers.tester.accountNone')}</option>
+                        {#each accounts as acc (acc.id)}
+                          <option value={acc.id}>{acc.name}{acc.username ? ` (${acc.username})` : ''}</option>
+                        {/each}
+                      </select>
+                    </label>
+                  </div>
+
+                  <label class="f-block">
+                    <span class="f-label">{$t('gateway.signers.tester.body')}</span>
+                    <textarea class="cap-textarea mono" rows="2" bind:value={sTestBody} placeholder={'{"keyword":"cap"}'}></textarea>
+                  </label>
 
                   {#if signerTestError}
                     <div class="error-banner mono">
@@ -6388,6 +6974,15 @@ rpc.exports = {
           <Badge variant="success" size="xs" dot pulse={stats.running}>
             {$t('gateway.logs.liveBadge')}
           </Badge>
+
+          <label class="check-opt compact" title={$t('gateway.configDrawer.capturePayloadsHint')}>
+            <input
+              type="checkbox"
+              checked={gwConfig.capture_payloads}
+              on:change={(e) => toggleCapturePayloads(e.currentTarget.checked)}
+            />
+            <span>{$t('gateway.logs.capturePayloadsToggle')}</span>
+          </label>
 
           <Button variant="ghost" size="xs" icon="refresh" loading={loadingLogs} on:click={loadGatewayLogs}>
             {$t('gateway.logs.refresh')}
@@ -6539,16 +7134,31 @@ rpc.exports = {
 
                       <div class="ld-preview">
                         <div class="f-label">{$t('gateway.logs.detail.previewSection')}</div>
-                        {#if preview || rec.req_body || rec.resp_body}
+                        {#if preview || rec.req_body || rec.resp_body || (rec.req_headers && Object.keys(rec.req_headers).length > 0) || (rec.resp_headers && Object.keys(rec.resp_headers).length > 0)}
                           <div class="grid-2">
                             <div class="preview-box">
                               <div class="pb-title">{$t('gateway.logs.detail.reqPreview')}</div>
-                              <pre class="resp-pre compact mono">{rec.req_body || JSON.stringify(preview?.request || {}, null, 2)}</pre>
+                              {#if rec.req_headers && Object.keys(rec.req_headers).length > 0}
+                                <div class="pb-sub-label">{$t('gateway.logs.detail.reqHeaders')}</div>
+                                <pre class="resp-pre compact mono">{JSON.stringify(rec.req_headers, null, 2)}</pre>
+                              {/if}
+                              <pre class="resp-pre compact mono">{rec.req_body || (preview ? JSON.stringify(preview.request || {}, null, 2) : '(empty)')}</pre>
                             </div>
                             <div class="preview-box">
                               <div class="pb-title">{$t('gateway.logs.detail.respPreview')}</div>
-                              <pre class="resp-pre compact mono">{rec.resp_body || formatPrettyBody(preview?.response?.body, preview?.response?.data)}</pre>
+                              {#if rec.resp_headers && Object.keys(rec.resp_headers).length > 0}
+                                <div class="pb-sub-label">{$t('gateway.logs.detail.respHeaders')}</div>
+                                <pre class="resp-pre compact mono">{JSON.stringify(rec.resp_headers, null, 2)}</pre>
+                              {/if}
+                              <pre class="resp-pre compact mono">{rec.resp_body || (preview ? formatPrettyBody(preview.response?.body, preview.response?.data) : '(empty)')}</pre>
                             </div>
+                          </div>
+                        {:else if !gwConfig.capture_payloads}
+                          <div class="empty-inline capture-disabled-bar">
+                            <span>{$t('gateway.logs.detail.captureDisabledHint')}</span>
+                            <Button variant="secondary" size="xs" icon="eye" on:click={() => toggleCapturePayloads(true)}>
+                              {$t('gateway.logs.detail.enableCaptureBtn')}
+                            </Button>
                           </div>
                         {:else}
                           <div class="empty-inline">{$t('gateway.logs.detail.noPayloadHint')}</div>
@@ -6594,10 +7204,80 @@ rpc.exports = {
             </select>
           </label>
 
+          <Button
+            variant={showAccountRefreshPolicy ? 'secondary' : 'ghost'}
+            size="sm"
+            icon="refresh"
+            on:click={() => (showAccountRefreshPolicy = !showAccountRefreshPolicy)}
+          >
+            {$t('gateway.accounts.refreshPolicyBtn')}
+          </Button>
+
           <Button variant="primary" size="sm" icon="plus" on:click={createNewAccount}>
             + {$t('gateway.accounts.newAccount')}
           </Button>
         </div>
+
+        {#if showAccountRefreshPolicy}
+          <div class="cap-card acct-refresh-policy-bar">
+            <div class="acct-rp-head">
+              <div class="card-title">{$t('gateway.accounts.refreshPolicyTitle')}</div>
+              <Button variant="primary" size="xs" icon="save" loading={savingAccountCfg} on:click={saveAccountPoolConfig}>
+                {$t('gateway.accounts.saveRefreshPolicy')}
+              </Button>
+            </div>
+            <div class="grid-3">
+              <label class="f-block">
+                <span class="f-label">{$t('gateway.accounts.refreshRouteSlug')}</span>
+                <select class="cap-input mono" bind:value={accountPoolConfig.refresh.refresh_route_slug}>
+                  <option value="">{$t('gateway.accounts.refreshRouteNone')}</option>
+                  {#each routes as rt (rt.id)}
+                    <option value={rt.slug}>/gw/{rt.slug} ({rt.name || rt.slug})</option>
+                  {/each}
+                </select>
+              </label>
+              <label class="f-block">
+                <span class="f-label">{$t('gateway.accounts.refreshOnStatuses')}</span>
+                <input
+                  type="text"
+                  class="cap-input mono"
+                  bind:value={acctRefreshStatusesDraft}
+                  placeholder="401, 403"
+                />
+              </label>
+              <label class="f-block">
+                <span class="f-label">{$t('gateway.accounts.maxRefreshAttempts')}</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="10"
+                  class="cap-input mono tabular-nums"
+                  bind:value={accountPoolConfig.refresh.max_refresh_attempts}
+                />
+              </label>
+            </div>
+            <div class="grid-2">
+              <label class="f-block">
+                <span class="f-label">{$t('gateway.accounts.refreshOnBodySubstr')}</span>
+                <input
+                  type="text"
+                  class="cap-input mono"
+                  bind:value={accountPoolConfig.refresh.refresh_on_body_substr}
+                  placeholder={$t('gateway.routes.editor.refreshOnBodyPlaceholder')}
+                />
+              </label>
+              <label class="f-block">
+                <span class="f-label">{$t('gateway.accounts.challengeWebhookUrl')}</span>
+                <input
+                  type="text"
+                  class="cap-input mono"
+                  bind:value={accountPoolConfig.refresh.challenge_webhook_url}
+                  placeholder={$t('gateway.routes.editor.challengeWebhookPlaceholder')}
+                />
+              </label>
+            </div>
+          </div>
+        {/if}
 
         <div class="split-fill">
           <SplitPane direction="horizontal" initialSize={32} minPrimary={22} minSecondary={50} storageKey="cap.gateway.accounts.hsplit">
@@ -9872,5 +10552,105 @@ rpc.exports = {
     flex-wrap: wrap;
     padding-top: 6px;
     border-top: 1px solid var(--border-subtle);
+  }
+
+  .rw-optional-bind-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--border-default);
+    background: var(--bg-input);
+    cursor: pointer;
+  }
+
+  .rw-optional-bind-row input {
+    margin-top: 2px;
+  }
+
+  .source-flow-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10.5px;
+    cursor: pointer;
+    transition: all var(--transition-fast);
+  }
+
+  .source-flow-link:hover {
+    background: var(--accent);
+    color: var(--text-inverse);
+  }
+
+  .input-with-pick {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .pick-icon-btn {
+    width: 28px;
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all var(--transition-fast);
+  }
+
+  .pick-icon-btn:hover {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .sdk-copy-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .pb-sub-label {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin: 4px 0 2px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .capture-disabled-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .acct-refresh-policy-bar {
+    margin: 0 12px 10px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .acct-rp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
   }
 </style>

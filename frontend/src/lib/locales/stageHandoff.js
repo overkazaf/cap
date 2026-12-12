@@ -13,6 +13,8 @@ registerMessages('stageHandoff', {
       tokensMeta: '{total} tok',
       localFallbackTag: 'Live Snapshot',
       localFallbackTitle: 'Synthesized from active in-memory session state',
+      backendErrorFallbackTag: 'Backend Fallback',
+      backendErrorFallbackTitle: 'Backend dossier RPC failed ({error}); displaying local in-memory snapshot',
     },
     credibility: {
       high: 'High Trust',
@@ -150,6 +152,7 @@ registerMessages('stageHandoff', {
       quickOpenLabel: 'Quick Send',
       quickFrida: 'Send to Frida',
       quickEmulate: 'Send to Emulation',
+      quickGateway: 'Publish to Gateway',
       quick3DBoard: 'View in 3D Board',
     },
     rolesShort: {
@@ -177,6 +180,8 @@ registerMessages('stageHandoff', {
       tokensMeta: '{total} tok',
       localFallbackTag: '实时快照',
       localFallbackTitle: '基于当前内存会话状态即时整理生成',
+      backendErrorFallbackTag: '后端降级快照',
+      backendErrorFallbackTitle: '后端阶段档案 RPC 异常（{error}），当前已降级显示本地内存快照',
     },
     credibility: {
       high: '高可信',
@@ -314,6 +319,7 @@ registerMessages('stageHandoff', {
       quickOpenLabel: '跨模块联动',
       quickFrida: '转到 Frida',
       quickEmulate: '转到算法仿真',
+      quickGateway: '发布至网关',
       quick3DBoard: '在 3D 黑板查看',
     },
     rolesShort: {

@@ -694,18 +694,22 @@
   }
 
   async function handlePlanTasks() {
-    if (planning || typeof onPlanTasks !== 'function') return
+    if (planning || running || typeof onPlanTasks !== 'function') return
     planning = true
     planError = ''
     try {
       const res = await onPlanTasks()
       if (res && typeof res === 'object') {
+        if (res._error) {
+          planError = String(res._error)
+          return
+        }
         const nextSummary = String(res.summary || '').trim()
         const recMode = normalizeMode(res.recommended_mode)
         const nextTasks = { ...(roleTasks || {}) }
         let populatedCount = 0
 
-        if (res.role_tasks && typeof res.role_tasks === 'object') {
+        if (!running && res.role_tasks && typeof res.role_tasks === 'object') {
           for (const roleId of ROLE_IDS) {
             const planned = res.role_tasks[roleId]
             if (typeof planned === 'string' && planned.trim()) {
@@ -714,7 +718,7 @@
             }
           }
         }
-        if (populatedCount > 0) {
+        if (!running && populatedCount > 0) {
           roleTasks = nextTasks
         }
 
@@ -1158,7 +1162,7 @@
       <button
         type="button"
         class="mc-btn mc-btn-secondary"
-        disabled={planning || typeof onPlanTasks !== 'function'}
+        disabled={planning || running || typeof onPlanTasks !== 'function'}
         on:click={handlePlanTasks}
       >
         {#if planning}

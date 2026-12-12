@@ -48,6 +48,7 @@
   // Diagnostic command execution state (keyed by command index)
   let cmdExecResults = {}
   let runningAllCmds = false
+  let cmdRunSeq = 0
 
   // Multi-round Auto-Heal timeline state
   let loopRunning = false
@@ -382,6 +383,7 @@
     appliedConfigCount = 0
     cmdExecResults = {}
     runningAllCmds = false
+    cmdRunSeq += 1
     thinkingOpen = true
 
     const baseErr = sess.errorText || ''
@@ -424,20 +426,49 @@
     }
   }
 
-  async function runSingleCommandHint(idx, cmd) {
+  function cancelSingleShotDiagnose() {
+    if (!diagnosing) return
+    diagnoseSeq += 1
+    diagnosing = false
+    diagnoseError = ''
+    try {
+      const app = api()
+      if (typeof app?.CancelAIDiagnose === 'function') {
+        Promise.resolve(app.CancelAIDiagnose()).catch(() => {})
+      }
+    } catch (_) {}
+    toast.info(translate('ai.drawer.toast.diagnoseCancelled'))
+  }
+
+  function cancelDiagnosticCommands() {
+    if (!anyCmdRunning) return
+    cmdRunSeq += 1
+    runningAllCmds = false
+    const next = {}
+    for (const [k, v] of Object.entries(cmdExecResults)) {
+      if (v) {
+        next[k] = { ...v, running: false }
+      }
+    }
+    cmdExecResults = next
+    toast.info(translate('ai.drawer.toast.cmdRunCancelled'))
+  }
+
+  async function runSingleCommandHint(idx, cmd, inheritedSeq = null) {
     const app = api()
     if (!app?.RunAIDiagnosticCommand) {
       toast.error(translate('ai.settings.toast.backendUnavailable'))
       return null
     }
     const activeSid = lastSessionId
+    const mySeq = inheritedSeq !== null ? inheritedSeq : ++cmdRunSeq
     cmdExecResults = {
       ...cmdExecResults,
       [idx]: { running: true, result: cmdExecResults[idx]?.result || null },
     }
     try {
       const res = await app.RunAIDiagnosticCommand(cmd)
-      if (destroyed || lastSessionId !== activeSid) return null
+      if (destroyed || lastSessionId !== activeSid || cmdRunSeq !== mySeq) return null
       cmdExecResults = {
         ...cmdExecResults,
         [idx]: { running: false, result: res },
@@ -447,7 +478,7 @@
       }
       return res
     } catch (e) {
-      if (destroyed || lastSessionId !== activeSid) return null
+      if (destroyed || lastSessionId !== activeSid || cmdRunSeq !== mySeq) return null
       const errMsg = e?.message || String(e)
       cmdExecResults = {
         ...cmdExecResults,
@@ -471,14 +502,15 @@
   async function runAllCommandHints() {
     if (runningAllCmds || commandHints.length === 0) return
     const activeSid = lastSessionId
+    const mySeq = ++cmdRunSeq
     runningAllCmds = true
     try {
       for (let i = 0; i < commandHints.length; i++) {
-        if (destroyed || lastSessionId !== activeSid) break
-        await runSingleCommandHint(i, commandHints[i])
+        if (destroyed || lastSessionId !== activeSid || cmdRunSeq !== mySeq) break
+        await runSingleCommandHint(i, commandHints[i], mySeq)
       }
     } finally {
-      if (!destroyed) runningAllCmds = false
+      if (!destroyed && cmdRunSeq === mySeq) runningAllCmds = false
     }
   }
 
@@ -826,16 +858,26 @@
         </div>
 
         <div class="header-actions">
-          <Button
-            variant="secondary"
-            size="xs"
-            icon="refresh"
-            loading={diagnosing}
-            disabled={!$isAIConfigured || loopRunning}
-            on:click={runDiagnose}
-          >
-            {diagnosing ? $t('ai.drawer.diagnosingBtn') : $t('ai.drawer.reDiagnose')}
-          </Button>
+          {#if diagnosing}
+            <Button
+              variant="danger"
+              size="xs"
+              icon="square"
+              on:click={cancelSingleShotDiagnose}
+            >
+              {$t('ai.drawer.cancelDiagnoseBtn')}
+            </Button>
+          {:else}
+            <Button
+              variant="secondary"
+              size="xs"
+              icon="refresh"
+              disabled={!$isAIConfigured || loopRunning}
+              on:click={runDiagnose}
+            >
+              {$t('ai.drawer.reDiagnose')}
+            </Button>
+          {/if}
           <Button
             variant="ghost"
             size="xs"
@@ -1061,6 +1103,9 @@
             <div class="big-spinner" aria-hidden="true"></div>
             <div class="state-title">{$t('ai.drawer.loadingTitle')}</div>
             <div class="state-desc">{$t('ai.drawer.loadingDesc')}</div>
+            <Button variant="danger" size="xs" icon="square" on:click={cancelSingleShotDiagnose}>
+              {$t('ai.drawer.cancelDiagnoseBtn')}
+            </Button>
           </section>
         {:else if diagnoseError}
           <section class="error-card cap-card">
@@ -1428,6 +1473,16 @@
                       {$t('ai.drawer.commandHints.rediagnoseWithOutput')}
                     </Button>
                   {/if}
+                  {#if anyCmdRunning}
+                    <Button
+                      variant="danger"
+                      size="xs"
+                      icon="square"
+                      on:click={cancelDiagnosticCommands}
+                    >
+                      {$t('ai.drawer.commandHints.stopCmdsBtn')}
+                    </Button>
+                  {/if}
                   <Button
                     variant="primary"
                     size="xs"
@@ -1559,7 +1614,7 @@
         </div>
 
         <div class="footer-right">
-          {#if showResultActions && result?.fix_kind === 'config_fix' && configEntries.length > 0}
+          {#if showResultActions && configEntries.length > 0}
             <Button
               variant={appliedConfigCount > 0 ? 'success' : 'primary'}
               size="sm"
@@ -1615,8 +1670,7 @@
     position: fixed;
     inset: 0;
     z-index: var(--z-modal);
-    background: rgba(0, 0, 0, 0.56);
-    backdrop-filter: blur(4px);
+    background: rgba(0, 0, 0, 0.62);
     display: flex;
     justify-content: flex-end;
   }

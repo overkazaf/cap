@@ -14,6 +14,25 @@ const PERSIST_DEBOUNCE_MS = 180
 const TRUNCATION_SUFFIX = '\n… [output truncated]'
 const STALE_RUNNING_ERROR_OUTPUT = 'error: command interrupted before completion (session reloaded)'
 
+// eslint-disable-next-line no-control-regex
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g
+// eslint-disable-next-line no-control-regex
+const ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g
+// eslint-disable-next-line no-control-regex
+const ANSI_ESC_RE = /\x1b[@-Z\\-_]/g
+
+export function stripAnsiCodes(raw) {
+  if (raw === null || raw === undefined) return ''
+  const str = String(raw)
+  if (!str) return ''
+  return str
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_ESC_RE, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+}
+
 const textEncoder = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null
 
 function utf8ByteLength(str) {
@@ -129,7 +148,9 @@ function createTabObject(num) {
     id: `term-${num}`,
     label: `sh-${num}`,
     input: '',
+    cwd: '',
     running: false,
+    cancelling: false,
     blocks: [],
     history: [],
     histIdx: -1,
@@ -168,7 +189,11 @@ function normalizePersistedBlock(raw, fallbackId, maxOutputBytes) {
   const timestamp = Number.isFinite(rawTs) && rawTs > 0 ? rawTs : Date.now()
   const rawDur = raw.durationMs === null || raw.durationMs === undefined ? null : Number(raw.durationMs)
   let durationMs = rawDur !== null && Number.isFinite(rawDur) && rawDur >= 0 ? Math.round(rawDur) : null
-  let output = truncateTerminalOutput(typeof raw.output === 'string' ? raw.output : '', maxOutputBytes)
+  let output = truncateTerminalOutput(stripAnsiCodes(typeof raw.output === 'string' ? raw.output : ''), maxOutputBytes)
+  const rawExit = raw.exitCode === null || raw.exitCode === undefined ? null : Number(raw.exitCode)
+  const exitCode = rawExit !== null && Number.isFinite(rawExit) ? Math.trunc(rawExit) : null
+  const timedOut = Boolean(raw.timedOut)
+  const cancelled = Boolean(raw.cancelled)
 
   let status = raw.status
   if (status === 'running') {
@@ -178,8 +203,8 @@ function normalizePersistedBlock(raw, fallbackId, maxOutputBytes) {
     if (!output) {
       output = STALE_RUNNING_ERROR_OUTPUT
     }
-  } else if (status !== 'ok' && status !== 'error') {
-    status = looksLikeError(output) ? 'error' : 'ok'
+  } else if (status !== 'ok' && status !== 'error' && status !== 'cancelled') {
+    status = cancelled ? 'cancelled' : looksLikeError(output) ? 'error' : 'ok'
   }
 
   return {
@@ -188,6 +213,9 @@ function normalizePersistedBlock(raw, fallbackId, maxOutputBytes) {
     timestamp,
     durationMs,
     status,
+    exitCode,
+    timedOut,
+    cancelled,
     output,
   }
 }
@@ -255,7 +283,9 @@ function normalizePersistedState(parsed) {
       id,
       label,
       input: clampString(rawTab.input, TERMINAL_MAX_INPUT_CHARS),
+      cwd: clampString(rawTab.cwd, 1024),
       running: false, // Cold load: never restore a stuck running spinner
+      cancelling: false,
       blocks,
       history,
       histIdx,
@@ -308,6 +338,9 @@ function buildPersistedSnapshot(state, limits) {
             timestamp: b.timestamp,
             durationMs: b.durationMs ?? null,
             status: b.status,
+            exitCode: b.exitCode ?? null,
+            timedOut: Boolean(b.timedOut),
+            cancelled: Boolean(b.cancelled),
             output: maxOutputBytes > 0 ? truncateTerminalOutput(b.output || '', maxOutputBytes) : '',
           }))
         : []
@@ -323,6 +356,7 @@ function buildPersistedSnapshot(state, limits) {
       id: tab.id,
       label: tab.label,
       input: clampString(tab.input, TERMINAL_MAX_INPUT_CHARS),
+      cwd: clampString(tab.cwd, 1024),
       running: Boolean(tab.running),
       blocks,
       history,
@@ -493,22 +527,31 @@ export function addTerminalTab() {
 
 export function closeTerminalTab(id) {
   let changed = false
+  let runningTabIdToKill = null
   _state.update((state) => {
     const targetId = id || state.activeTabId
     if (!targetId || state.tabs.length === 0) return state
 
     if (state.tabs.length <= 1) {
       const onlyTab = state.tabs[0]
-      if (!onlyTab || onlyTab.blocks.length === 0) return state
+      if (!onlyTab) return state
+      if (onlyTab.running) {
+        runningTabIdToKill = onlyTab.id
+      }
+      if (onlyTab.blocks.length === 0 && !onlyTab.running) return state
       changed = true
       return {
         ...state,
-        tabs: [{ ...onlyTab, blocks: [] }],
+        tabs: [{ ...onlyTab, blocks: [], running: false, cancelling: false }],
       }
     }
 
     const idx = state.tabs.findIndex((t) => t.id === targetId)
     if (idx === -1) return state
+
+    if (state.tabs[idx]?.running) {
+      runningTabIdToKill = targetId
+    }
 
     changed = true
     const nextTabs = state.tabs.filter((t) => t.id !== targetId)
@@ -523,8 +566,64 @@ export function closeTerminalTab(id) {
       activeTabId: nextActiveId,
     }
   })
+  if (runningTabIdToKill) {
+    const app = getAppApi()
+    if (typeof app?.KillTerminalCommand === 'function') {
+      try {
+        Promise.resolve(app.KillTerminalCommand(runningTabIdToKill)).catch(() => {})
+      } catch (_) {}
+    }
+  }
   if (changed) {
     schedulePersist({ immediate: true })
+  }
+}
+
+export async function killTerminalCommand(targetTabId = null) {
+  let tabId = null
+  let wasRunning = false
+  _state.update((state) => {
+    const resolved = targetTabId || state.activeTabId
+    const idx = state.tabs.findIndex((t) => t.id === resolved)
+    if (idx === -1) return state
+    const tab = state.tabs[idx]
+    if (!tab.running) return state
+    tabId = tab.id
+    wasRunning = true
+    const nextTabs = state.tabs.slice()
+    nextTabs[idx] = { ...tab, cancelling: true }
+    return { ...state, tabs: nextTabs }
+  })
+
+  if (!wasRunning || !tabId) return false
+
+  const app = getAppApi()
+  if (typeof app?.KillTerminalCommand !== 'function') {
+    // Legacy backend cannot kill OS process; unblock tab UI cleanly so it does not stay wedged
+    _state.update((state) => {
+      const idx = state.tabs.findIndex((t) => t.id === tabId)
+      if (idx === -1) return state
+      const tab = state.tabs[idx]
+      const nextTabs = state.tabs.slice()
+      nextTabs[idx] = { ...tab, cancelling: false }
+      return { ...state, tabs: nextTabs }
+    })
+    return false
+  }
+
+  try {
+    const killed = await app.KillTerminalCommand(tabId)
+    return Boolean(killed)
+  } catch (_) {
+    _state.update((state) => {
+      const idx = state.tabs.findIndex((t) => t.id === tabId)
+      if (idx === -1) return state
+      const tab = state.tabs[idx]
+      const nextTabs = state.tabs.slice()
+      nextTabs[idx] = { ...tab, cancelling: false }
+      return { ...state, tabs: nextTabs }
+    })
+    return false
   }
 }
 
@@ -672,6 +771,7 @@ export async function executeTerminalCommand(rawCmd, targetTabId = null) {
 
   const runEpoch = stateEpoch
   let resolvedTabId = null
+  let tabCwd = ''
   let blockId = null
   let handledClear = false
   let skipped = false
@@ -690,6 +790,7 @@ export async function executeTerminalCommand(rawCmd, targetTabId = null) {
     }
 
     resolvedTabId = tab.id
+    tabCwd = typeof tab.cwd === 'string' ? tab.cwd : ''
     const nextHistory =
       tab.history[tab.history.length - 1] !== cmd
         ? [...tab.history, clampString(cmd, TERMINAL_MAX_INPUT_CHARS)].slice(-TERMINAL_MAX_HISTORY_PER_TAB)
@@ -720,6 +821,9 @@ export async function executeTerminalCommand(rawCmd, targetTabId = null) {
       timestamp: Date.now(),
       durationMs: null,
       status: 'running',
+      exitCode: null,
+      timedOut: false,
+      cancelled: false,
       output: '',
     }
 
@@ -731,6 +835,7 @@ export async function executeTerminalCommand(rawCmd, targetTabId = null) {
       draftInput: '',
       input: '',
       running: true,
+      cancelling: false,
       blocks: [...tab.blocks, block].slice(-TERMINAL_MAX_BLOCKS_PER_TAB),
     }
 
@@ -755,27 +860,67 @@ export async function executeTerminalCommand(rawCmd, targetTabId = null) {
   const t0 = nowMs()
   let output = ''
   let status = 'ok'
+  let exitCode = null
+  let timedOut = false
+  let cancelled = false
+  let nextCwd = tabCwd
   let durationMs = 0
 
   try {
     const useWsCwd = get(workspaceTerminalUseCwd)
-    const activeWsId = get(activeWorkspace)?.id || ''
-    let res
-    if (useWsCwd && activeWsId && typeof app?.ExecCommandInWorkspace === 'function') {
-      res = await app.ExecCommandInWorkspace(cmd, activeWsId)
-    } else if (typeof app?.ExecCommand === 'function') {
-      res = await app.ExecCommand(cmd)
+    const activeWs = get(activeWorkspace)
+    const activeWsId = activeWs?.id || ''
+    const activeWsDir = activeWs?.workspace_dir || ''
+    const effectiveCwd = tabCwd || (useWsCwd && activeWsDir ? activeWsDir : '')
+
+    if (typeof app?.ExecTerminalCommand === 'function') {
+      const res = await app.ExecTerminalCommand(resolvedTabId, cmd, effectiveCwd)
+      durationMs = Math.max(0, Math.round(nowMs() - t0))
+      if (res && typeof res === 'object') {
+        const combined =
+          typeof res.output === 'string' && res.output.length > 0
+            ? res.output
+            : [res.stdout || '', res.stderr || ''].filter(Boolean).join('\n')
+        const cleanOut = stripAnsiCodes(combined).replace(/\n+$/, '')
+        exitCode = typeof res.exit_code === 'number' && Number.isFinite(res.exit_code) ? Math.trunc(res.exit_code) : null
+        timedOut = Boolean(res.timed_out)
+        cancelled = Boolean(res.cancelled)
+        if (typeof res.cwd === 'string' && res.cwd.trim()) {
+          nextCwd = clampString(res.cwd.trim(), 1024)
+        }
+        if (cancelled) {
+          status = 'cancelled'
+        } else if (timedOut) {
+          status = 'error'
+        } else if (exitCode !== null) {
+          status = exitCode === 0 ? 'ok' : 'error'
+        } else {
+          status = looksLikeError(cleanOut) ? 'error' : 'ok'
+        }
+        output = truncateTerminalOutput(cleanOut, TERMINAL_MAX_BLOCK_OUTPUT_BYTES)
+      } else {
+        const cleanOut = stripAnsiCodes(String(res ?? '')).replace(/\n+$/, '')
+        status = looksLikeError(cleanOut) ? 'error' : 'ok'
+        output = truncateTerminalOutput(cleanOut, TERMINAL_MAX_BLOCK_OUTPUT_BYTES)
+      }
     } else {
-      throw new Error(translate('tools.terminal.backendUnavailable'))
+      let res
+      if (useWsCwd && activeWsId && typeof app?.ExecCommandInWorkspace === 'function') {
+        res = await app.ExecCommandInWorkspace(cmd, activeWsId)
+      } else if (typeof app?.ExecCommand === 'function') {
+        res = await app.ExecCommand(cmd)
+      } else {
+        throw new Error(translate('tools.terminal.backendUnavailable'))
+      }
+      const cleanOut = stripAnsiCodes(String(res ?? '')).replace(/\n+$/, '')
+      durationMs = Math.max(0, Math.round(nowMs() - t0))
+      status = looksLikeError(cleanOut) ? 'error' : 'ok'
+      output = truncateTerminalOutput(cleanOut, TERMINAL_MAX_BLOCK_OUTPUT_BYTES)
     }
-    const rawOut = String(res ?? '').replace(/\n+$/, '')
-    durationMs = Math.max(0, Math.round(nowMs() - t0))
-    status = looksLikeError(rawOut) ? 'error' : 'ok'
-    output = truncateTerminalOutput(rawOut, TERMINAL_MAX_BLOCK_OUTPUT_BYTES)
   } catch (e) {
     durationMs = Math.max(0, Math.round(nowMs() - t0))
     status = 'error'
-    output = truncateTerminalOutput(`error: ${e?.message || e}`, TERMINAL_MAX_BLOCK_OUTPUT_BYTES)
+    output = truncateTerminalOutput(stripAnsiCodes(`error: ${e?.message || e}`), TERMINAL_MAX_BLOCK_OUTPUT_BYTES)
   }
 
   // Ignore completions from a reset test epoch
@@ -795,13 +940,18 @@ export async function executeTerminalCommand(rawCmd, targetTabId = null) {
         output,
         durationMs,
         status,
+        exitCode,
+        timedOut,
+        cancelled,
       }
       return updatedBlock
     })
     const nextTabs = state.tabs.slice()
     nextTabs[idx] = {
       ...tab,
+      cwd: nextCwd,
       running: false,
+      cancelling: false,
       blocks: nextBlocks,
     }
     return {
@@ -815,6 +965,10 @@ export async function executeTerminalCommand(rawCmd, targetTabId = null) {
     tabId: resolvedTabId,
     blockId,
     status,
+    exitCode,
+    timedOut,
+    cancelled,
+    cwd: nextCwd,
     durationMs,
     output,
     block: updatedBlock,

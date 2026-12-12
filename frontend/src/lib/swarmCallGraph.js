@@ -2184,8 +2184,108 @@ function getExportCopy(locale) {
  * @param {string} locale
  * @returns {string}
  */
-export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN') {
-  const g = graph && typeof graph === 'object' && Array.isArray(graph.nodes) ? graph : buildSwarmCallGraph(session)
+function sanitizeGraphForExport(g, maskText, maskPath) {
+  if (!g || typeof g !== 'object') return g
+  const mt = typeof maskText === 'function' ? (v) => (v == null ? '' : String(maskText(String(v)))) : (v) => String(v ?? '')
+  const mp = typeof maskPath === 'function' ? (v) => (v == null ? '' : String(maskPath(String(v)))) : mt
+
+  const maskEvidenceItem = (ev) => {
+    if (!ev || typeof ev !== 'object') return ev
+    return {
+      ...ev,
+      title: mt(ev.title),
+      value: mt(ev.value),
+      evidence: mt(ev.evidence),
+      update_reason: ev.update_reason ? mt(ev.update_reason) : ev.update_reason,
+      previous_value: ev.previous_value ? mt(ev.previous_value) : ev.previous_value,
+      artifact_path: ev.artifact_path ? mp(ev.artifact_path) : ev.artifact_path,
+    }
+  }
+
+  const maskToolCall = (tc) => {
+    if (!tc || typeof tc !== 'object') return tc
+    return {
+      ...tc,
+      plan: tc.plan ? mt(tc.plan) : tc.plan,
+      thinking: tc.thinking ? mt(tc.thinking) : tc.thinking,
+      args: tc.args ? mt(tc.args) : tc.args,
+      output: tc.output ? mt(tc.output) : tc.output,
+      error: tc.error ? mt(tc.error) : tc.error,
+    }
+  }
+
+  const maskArtifact = (art) => {
+    if (typeof art === 'string') return mp(art)
+    if (!art || typeof art !== 'object') return art
+    return {
+      ...art,
+      path: art.path ? mp(art.path) : art.path,
+      label: art.label ? mt(art.label) : art.label,
+      detail: art.detail ? mt(art.detail) : art.detail,
+    }
+  }
+
+  const maskedNodes = Array.isArray(g.nodes)
+    ? g.nodes.map((n) => ({
+        ...n,
+        title: mt(n.title),
+        subtitle: mt(n.subtitle),
+        metricTag: mt(n.metricTag),
+        summary: mt(n.summary),
+        blockerReason: mt(n.blockerReason),
+        formula: mt(n.formula),
+        endpoints: Array.isArray(n.endpoints) ? n.endpoints.map(mt) : [],
+        evidence: Array.isArray(n.evidence) ? n.evidence.map(maskEvidenceItem) : [],
+        toolCalls: Array.isArray(n.toolCalls) ? n.toolCalls.map(maskToolCall) : [],
+        artifacts: Array.isArray(n.artifacts) ? n.artifacts.map(maskArtifact) : [],
+      }))
+    : []
+
+  const maskedEdges = Array.isArray(g.edges)
+    ? g.edges.map((e) => ({
+        ...e,
+        label: e.label ? mt(e.label) : e.label,
+        detail: e.detail ? mt(e.detail) : e.detail,
+      }))
+    : []
+
+  const meta = g.meta && typeof g.meta === 'object' ? g.meta : {}
+  const maskedMeta = {
+    ...meta,
+    caseName: meta.caseName ? mt(meta.caseName) : meta.caseName,
+    packageName: meta.packageName ? mt(meta.packageName) : meta.packageName,
+    targetApkName: meta.targetApkName ? mp(meta.targetApkName) : meta.targetApkName,
+    targetSo: meta.targetSo ? mp(meta.targetSo) : meta.targetSo,
+    goal: meta.goal ? mt(meta.goal) : meta.goal,
+    executiveSummary: meta.executiveSummary ? mt(meta.executiveSummary) : meta.executiveSummary,
+    recoveredAlgo: meta.recoveredAlgo ? mt(meta.recoveredAlgo) : meta.recoveredAlgo,
+    verifiedEndpoints: Array.isArray(meta.verifiedEndpoints) ? meta.verifiedEndpoints.map(mt) : [],
+    deploymentPaths: Array.isArray(meta.deploymentPaths) ? meta.deploymentPaths.map(maskArtifact) : [],
+    blackboard: Array.isArray(meta.blackboard) ? meta.blackboard.map(maskEvidenceItem) : [],
+    lanes: Array.isArray(meta.lanes)
+      ? meta.lanes.map((l) => ({
+          ...l,
+          conclusion: l.conclusion ? mt(l.conclusion) : l.conclusion,
+          gateReason: l.gateReason ? mt(l.gateReason) : l.gateReason,
+        }))
+      : [],
+  }
+
+  return {
+    ...g,
+    nodes: maskedNodes,
+    edges: maskedEdges,
+    meta: maskedMeta,
+  }
+}
+
+export function exportCallGraphHTML(session, graph = null, locale = 'zh-CN', maskOptions = null) {
+  const rawGraph =
+    graph && typeof graph === 'object' && Array.isArray(graph.nodes) ? graph : buildSwarmCallGraph(session)
+  const g =
+    maskOptions && (typeof maskOptions.maskText === 'function' || typeof maskOptions.maskPath === 'function')
+      ? sanitizeGraphForExport(rawGraph, maskOptions.maskText, maskOptions.maskPath)
+      : rawGraph
   const isZh = String(locale || 'zh-CN').toLowerCase().startsWith('zh')
   const copy = getExportCopy(locale)
   const generatedIso = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC'

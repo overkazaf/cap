@@ -64,6 +64,7 @@
   let dossier = null
   let loading = false
   let usingLocalSnapshot = false
+  let backendFallbackError = ''
   let activeTab = 'curate' // 'curate' | 'process' | 'credibility' | 'intel'
   let reasonsExpanded = false
   let searchQuery = ''
@@ -170,6 +171,7 @@
     if (!dossier || resetSelection) {
       dossier = localPreview
       usingLocalSnapshot = !hasBackendRpc
+      backendFallbackError = ''
       selection = createInitialSelection(localPreview)
     }
 
@@ -178,7 +180,17 @@
       const loaded = await fetchStageDossier(targetCaseId, targetRole, session, reCase)
       if (destroyed || gen !== loadGen) return
       dossier = loaded
-      usingLocalSnapshot = !hasBackendRpc
+      const src = String(loaded?._source || '')
+      if (src === 'local_error_fallback') {
+        backendFallbackError = String(loaded?._backendError || 'RPC error')
+        usingLocalSnapshot = false
+      } else if (src === 'backend') {
+        backendFallbackError = ''
+        usingLocalSnapshot = false
+      } else {
+        backendFallbackError = ''
+        usingLocalSnapshot = true
+      }
       if (resetSelection) {
         selection = createInitialSelection(loaded)
         intelQuery = buildAutoIntelQuery(loaded, session, reCase)
@@ -187,6 +199,11 @@
         if (!intelQuery) {
           intelQuery = buildAutoIntelQuery(loaded, session, reCase)
         }
+      }
+    } catch (err) {
+      if (!destroyed && gen === loadGen) {
+        backendFallbackError = String(err?.message || err || 'RPC error')
+        usingLocalSnapshot = false
       }
     } finally {
       if (!destroyed && gen === loadGen) {
@@ -602,6 +619,24 @@
     }
   }
 
+  function openSafeExternalUrl(url) {
+    const clean = String(url || '').trim()
+    if (!clean || !isSafeExternalUrl(clean)) return
+    try {
+      if (typeof window?.runtime?.BrowserOpenURL === 'function') {
+        window.runtime.BrowserOpenURL(clean)
+        return
+      }
+    } catch (_) {
+      // fallback below
+    }
+    try {
+      window.open(clean, '_blank', 'noopener,noreferrer')
+    } catch (_) {
+      // no-op
+    }
+  }
+
   function handleQuickSend(moduleName) {
     if (typeof onQuickSendModule !== 'function' || !dossier) return
     const curatedContext = buildCuratedContextPayload(
@@ -782,7 +817,17 @@
               </span>
             {/if}
 
-            {#if usingLocalSnapshot}
+            {#if backendFallbackError}
+              <span
+                class="shd-pill tone-warning"
+                title={$t('stageHandoff.header.backendErrorFallbackTitle', {
+                  error: maskPathsInText(backendFallbackError, $privacyConfig),
+                })}
+              >
+                <Icon name="alert-triangle" size={10} />
+                <span>{$t('stageHandoff.header.backendErrorFallbackTag')}</span>
+              </span>
+            {:else if usingLocalSnapshot}
               <span
                 class="shd-pill tone-neutral"
                 title={$t('stageHandoff.header.localFallbackTitle')}
@@ -2491,15 +2536,14 @@
                     </button>
                   </div>
                   {#if isSafeExternalUrl(intel.url)}
-                    <a
+                    <button
+                      type="button"
                       class="shd-preview-link mono"
-                      href={intel.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                      on:click={() => openSafeExternalUrl(intel.url)}
                     >
                       <span>{intel.url}</span>
                       <Icon name="external-link" size={10} />
-                    </a>
+                    </button>
                   {:else}
                     <div class="shd-preview-path mono">{intel.url}</div>
                   {/if}
@@ -2703,6 +2747,19 @@
               <span>{$t('stageHandoff.dispatch.quickEmulate')}</span>
               <Icon name="external-link" size={10} />
             </button>
+
+            {#if cleanRole === 'algo-restorer' || cleanRole === 'service-deployer' || Number(dossier?.phase || 0) >= 3}
+              <button
+                type="button"
+                class="shd-quick-chip accent"
+                disabled={typeof onQuickSendModule !== 'function'}
+                on:click={() => handleQuickSend('gateway')}
+              >
+                <Icon name="globe" size={11} />
+                <span>{$t('stageHandoff.dispatch.quickGateway')}</span>
+                <Icon name="external-link" size={10} />
+              </button>
+            {/if}
 
             <button
               type="button"
@@ -4636,7 +4693,15 @@
     font-size: 11px;
     color: var(--accent);
     text-decoration: none;
+    text-align: left;
+    cursor: pointer;
     word-break: break-all;
+  }
+
+  .shd-quick-chip.accent {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
   }
 
   .shd-preview-link:hover {

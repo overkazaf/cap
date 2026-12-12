@@ -1105,15 +1105,36 @@ export async function fetchStageDossier(
             normalized.session_id,
         )
         if (backendHasContent || !fallbackSession) {
-          return normalized
+          return {
+            ...normalized,
+            _source: 'backend',
+            _backendError: '',
+          }
         }
       }
-    } catch (_) {
-      // Fall through cleanly to local fallback synthesis
+      const localEmptyFallback = buildLocalStageDossier(fallbackSession, fallbackCase, cleanRole)
+      return {
+        ...localEmptyFallback,
+        _source: 'local_snapshot',
+        _backendError: '',
+      }
+    } catch (err) {
+      // Fall through cleanly to local fallback synthesis while preserving the backend error for UI visibility
+      const localErrFallback = buildLocalStageDossier(fallbackSession, fallbackCase, cleanRole)
+      return {
+        ...localErrFallback,
+        _source: 'local_error_fallback',
+        _backendError: String(err?.message || err || 'Backend RPC error'),
+      }
     }
   }
 
-  return buildLocalStageDossier(fallbackSession, fallbackCase, cleanRole)
+  const localSnapshot = buildLocalStageDossier(fallbackSession, fallbackCase, cleanRole)
+  return {
+    ...localSnapshot,
+    _source: 'local_snapshot',
+    _backendError: '',
+  }
 }
 
 function allEvidenceItems(dossier) {

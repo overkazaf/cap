@@ -1,8 +1,8 @@
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/tools.js'
-  import { t, translate } from '../lib/i18n.js'
-  import { MOD_LABEL } from '../lib/shortcuts.js'
+  import { t, translate, locale } from '../lib/i18n.js'
+  import { isMac, MOD_LABEL } from '../lib/shortcuts.js'
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
   import Button from '../components/Button.svelte'
@@ -30,33 +30,90 @@
     updateTerminalTabInput,
     clearActiveTerminalSession,
     executeTerminalCommand,
+    killTerminalCommand,
+    stripAnsiCodes,
     toggleTerminalPresets,
     toggleTerminalWordWrap,
     stepTerminalHistory,
     flushTerminalPersistence,
   } from '../lib/terminalState.js'
 
+  const isWindows =
+    typeof navigator !== 'undefined' &&
+    /Win/i.test(navigator.platform || navigator.userAgent || '')
+
   let promptEl
   let viewportEl
   let mounted = false
   let lastAutoScrollKey = ''
   let lastRunningTabKey = ''
+  let proxyPort = '8080'
 
-  const presetSpecs = [
-    { key: 'adbDevices', cmd: 'adb devices -l', icon: 'smartphone' },
-    { key: 'reToolchain', cmd: 'which adb jadx r2 frida 2>&1 || true', icon: 'cpu' },
-    { key: 'port8080', cmd: 'lsof -nP -iTCP:8080 -sTCP:LISTEN || echo "Port 8080 free"', icon: 'radio' },
-    { key: 'localIps', cmd: 'ifconfig | grep "inet " | grep -v 127.0.0.1', icon: 'wifi' },
-    { key: 'capFiles', cmd: 'ls -lh ~/.cap', icon: 'folder' },
-    { key: 'workingDir', cmd: 'pwd', icon: 'terminal' },
-  ]
+  function parsePortFromSettings(s) {
+    if (!s || typeof s !== 'object') return '8080'
+    const rawPort = String(s.proxy_port || '').trim()
+    const portNum = Number.parseInt(rawPort, 10)
+    if (Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535) {
+      return String(portNum)
+    }
+    const rawAddr = String(s.proxy_addr || '').trim()
+    const colonIdx = rawAddr.lastIndexOf(':')
+    if (colonIdx !== -1) {
+      const addrPort = Number.parseInt(rawAddr.slice(colonIdx + 1), 10)
+      if (Number.isInteger(addrPort) && addrPort >= 1 && addrPort <= 65535) {
+        return String(addrPort)
+      }
+    }
+    return '8080'
+  }
 
+  function buildPresetSpecs(port) {
+    const cleanPort = String(port || '8080').trim() || '8080'
+    if (isWindows) {
+      return [
+        { key: 'adbDevices', cmd: 'adb devices -l', icon: 'smartphone' },
+        { key: 'reToolchain', cmd: 'where adb jadx r2 frida', icon: 'cpu' },
+        { key: 'port8080', cmd: `netstat -ano | findstr :${cleanPort}`, icon: 'radio', port: cleanPort },
+        { key: 'localIps', cmd: 'ipconfig | findstr IPv4', icon: 'wifi' },
+        { key: 'capFiles', cmd: 'dir %USERPROFILE%\\.cap', icon: 'folder' },
+        { key: 'workingDir', cmd: 'cd', icon: 'terminal' },
+      ]
+    }
+    if (isMac) {
+      return [
+        { key: 'adbDevices', cmd: 'adb devices -l', icon: 'smartphone' },
+        { key: 'reToolchain', cmd: 'which adb jadx r2 frida 2>&1 || true', icon: 'cpu' },
+        { key: 'port8080', cmd: `lsof -nP -iTCP:${cleanPort} -sTCP:LISTEN || echo "Port ${cleanPort} free"`, icon: 'radio', port: cleanPort },
+        { key: 'localIps', cmd: 'ifconfig | grep "inet " | grep -v 127.0.0.1', icon: 'wifi' },
+        { key: 'capFiles', cmd: 'ls -lh ~/.cap', icon: 'folder' },
+        { key: 'workingDir', cmd: 'pwd', icon: 'terminal' },
+      ]
+    }
+    return [
+      { key: 'adbDevices', cmd: 'adb devices -l', icon: 'smartphone' },
+      { key: 'reToolchain', cmd: 'which adb jadx r2 frida 2>&1 || true', icon: 'cpu' },
+      { key: 'port8080', cmd: `(ss -ltnp "sport = :${cleanPort}" 2>/dev/null || lsof -nP -iTCP:${cleanPort} -sTCP:LISTEN) || echo "Port ${cleanPort} free"`, icon: 'radio', port: cleanPort },
+      { key: 'localIps', cmd: '(ip -4 addr show 2>/dev/null || ifconfig) | grep "inet " | grep -v 127.0.0.1', icon: 'wifi' },
+      { key: 'capFiles', cmd: 'ls -lh ~/.cap', icon: 'folder' },
+      { key: 'workingDir', cmd: 'pwd', icon: 'terminal' },
+    ]
+  }
+
+  $: isZh = $locale === 'zh-CN'
   $: tabs = $terminalState.tabs
   $: activeTabId = $terminalState.activeTabId
   $: showPresets = $terminalState.showPresets
   $: wordWrap = $terminalState.wordWrap
   $: activeTab = $activeTerminalTab
-  $: presets = presetSpecs.map((p) => ({ ...p, label: $t(`tools.terminal.presets.${p.key}`) }))
+  $: presets = buildPresetSpecs(proxyPort).map((p) => ({
+    ...p,
+    label:
+      p.key === 'port8080' && p.port && p.port !== '8080'
+        ? isZh
+          ? `端口 ${p.port}`
+          : `Port ${p.port}`
+        : $t(`tools.terminal.presets.${p.key}`),
+  }))
 
   $: activeLastBlock = activeTab?.blocks?.length ? activeTab.blocks[activeTab.blocks.length - 1] : null
   $: activeScrollKey = activeTab
@@ -120,8 +177,27 @@
     })
   }
 
+  async function stopActiveCommand(targetTabId = activeTabId) {
+    if (!targetTabId) return
+    const killed = await killTerminalCommand(targetTabId)
+    if (killed) {
+      toast.info(isZh ? '已发送终止信号 (Ctrl+C)' : 'Sent interrupt signal (Ctrl+C)')
+    } else if (typeof window?.go?.wailsgui?.App?.KillTerminalCommand !== 'function') {
+      toast.warning(isZh ? '当前后端版本不支持中止正在运行的命令' : 'Backend does not support cancelling running commands')
+    }
+  }
+
   function handlePromptKeydown(e) {
     if (!activeTab) return
+
+    if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'c' && activeTab.running) {
+      const sel = window.getSelection?.()?.toString() || ''
+      if (isMac || !sel) {
+        e.preventDefault()
+        stopActiveCommand(activeTab.id)
+        return
+      }
+    }
 
     if (e.key === 'l' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault()
@@ -162,15 +238,32 @@
     }
   }
 
+  function formatBlockOutput(rawOutput, pCfg) {
+    const clean = stripAnsiCodes(rawOutput || '')
+    return pCfg?.enabled ? maskPathsInText(clean, pCfg) : clean
+  }
+
+  function copyBlockOutput(block, pCfg) {
+    if (!block) return
+    const raw = stripAnsiCodes(block.output || block.cmd || '')
+    const safe = pCfg?.enabled ? maskPathsInText(raw, pCfg) : raw
+    copyToClipboard(safe, translate('tools.terminal.toast.blockCopied'))
+  }
+
   function copySessionTranscript() {
     if (!activeTab || activeTab.blocks.length === 0) {
       toast.info(translate('tools.terminal.toast.nothingToCopy'))
       return
     }
-    const text = activeTab.blocks
-      .map((b) => `$ ${b.cmd}${b.output ? '\n' + b.output : ''}`)
+    const pCfg = $privacyConfig
+    const raw = activeTab.blocks
+      .map((b) => {
+        const cleanOut = stripAnsiCodes(b.output || '')
+        return `$ ${b.cmd}${cleanOut ? '\n' + cleanOut : ''}`
+      })
       .join('\n\n')
-    copyToClipboard(text, translate('tools.terminal.toast.transcriptCopied'))
+    const safeText = pCfg?.enabled ? maskPathsInText(raw, pCfg) : raw
+    copyToClipboard(safeText, translate('tools.terminal.toast.transcriptCopied'))
   }
 
   function handleViewportClick() {
@@ -180,6 +273,14 @@
   }
 
   function handleGlobalKey(e) {
+    if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'c' && activeTab?.running) {
+      const sel = window.getSelection?.()?.toString() || ''
+      if (isMac || !sel) {
+        e.preventDefault()
+        stopActiveCommand(activeTab.id)
+        return
+      }
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') {
       e.preventDefault()
       addTab()
@@ -200,9 +301,19 @@
     }
   }
 
+  async function loadTerminalSettings() {
+    try {
+      const s = await window?.go?.wailsgui?.App?.GetSettings?.()
+      if (mounted && s) {
+        proxyPort = parsePortFromSettings(s)
+      }
+    } catch (_) {}
+  }
+
   onMount(() => {
     mounted = true
     ensureDefaultTerminalTab()
+    loadTerminalSettings()
     window.addEventListener('keydown', handleGlobalKey)
     scrollToBottom()
     focusPrompt()
@@ -351,6 +462,7 @@
         </div>
         <div class="welcome-hints">
           <span class="hint-item"><Kbd keys={['↑', '↓']} size="xs" /> {$t('tools.terminal.hintHistory')}</span>
+          <span class="hint-item"><Kbd keys={['Ctrl', 'C']} size="xs" /> {isZh ? '终止运行中的命令' : 'Stop running command'}</span>
           <span class="hint-item"><Kbd keys={['Ctrl', 'L']} size="xs" /> {$t('tools.terminal.hintClear')}</span>
           <span class="hint-item"><Kbd keys={['Mod', 'T']} size="xs" /> {$t('tools.terminal.hintNewTab')}</span>
           <span class="hint-item"><Kbd keys={['Shift']} size="xs" /> {$t('tools.terminal.hintShiftPreset')}</span>
@@ -371,12 +483,28 @@
                 <span class="block-time mono tabular-nums">{formatTime(block.timestamp)}</span>
                 {#if block.status === 'running'}
                   <Badge variant="accent" size="xs" dot pulse>{$t('tools.terminal.runningBadge')}</Badge>
+                {:else if block.status === 'cancelled' || block.cancelled}
+                  <Badge variant="warning" size="xs" mono>{isZh ? '已中止' : 'STOPPED'}{#if block.durationMs !== null && block.durationMs !== undefined} · {formatDuration(block.durationMs)}{/if}</Badge>
                 {:else if block.status === 'error'}
-                  <Badge variant="danger" size="xs" mono>{$t('tools.terminal.statusErr')}{#if block.durationMs !== null && block.durationMs !== undefined} · {formatDuration(block.durationMs)}{/if}</Badge>
+                  <Badge variant="danger" size="xs" mono>
+                    {block.timedOut ? (isZh ? '超时' : 'TIMEOUT') : block.exitCode !== null && block.exitCode !== undefined ? `EXIT ${block.exitCode}` : $t('tools.terminal.statusErr')}
+                    {#if block.durationMs !== null && block.durationMs !== undefined} · {formatDuration(block.durationMs)}{/if}
+                  </Badge>
                 {:else}
                   <Badge variant="success" size="xs" mono>{$t('tools.terminal.statusOk')}{#if block.durationMs !== null && block.durationMs !== undefined} · {formatDuration(block.durationMs)}{/if}</Badge>
                 {/if}
                 <div class="block-actions">
+                  {#if block.status === 'running'}
+                    <button
+                      type="button"
+                      class="blk-btn blk-stop"
+                      title={isZh ? '停止命令 (Ctrl+C)' : 'Stop command (Ctrl+C)'}
+                      disabled={activeTab.cancelling}
+                      on:click|stopPropagation={() => stopActiveCommand(activeTab.id)}
+                    >
+                      <Icon name="square" size={11} />
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="blk-btn"
@@ -390,8 +518,7 @@
                     type="button"
                     class="blk-btn"
                     title={$t('tools.terminal.copyBlockTitle')}
-                    on:click|stopPropagation={() =>
-                      copyToClipboard(block.output || block.cmd, translate('tools.terminal.toast.blockCopied'))}
+                    on:click|stopPropagation={() => copyBlockOutput(block, $privacyConfig)}
                   >
                     <Icon name="copy" size={12} />
                   </button>
@@ -402,12 +529,21 @@
             {#if block.status === 'running'}
               <div class="block-running mono">
                 <span class="spin-dot"></span>
-                <span>{$t('tools.terminal.executing')}</span>
+                <span>{activeTab.cancelling ? (isZh ? '正在终止命令…' : 'Stopping command…') : $t('tools.terminal.executing')}</span>
+                <button
+                  type="button"
+                  class="inline-stop-btn"
+                  disabled={activeTab.cancelling}
+                  on:click|stopPropagation={() => stopActiveCommand(activeTab.id)}
+                >
+                  <Icon name="square" size={10} />
+                  <span>{isZh ? '停止 (Ctrl+C)' : 'Stop (Ctrl+C)'}</span>
+                </button>
               </div>
             {:else if block.output}
-              <pre class="block-output mono" class:wrap={wordWrap} class:is-err={block.status === 'error'}>{maskPathsInText(block.output, $privacyConfig)}</pre>
+              <pre class="block-output mono" class:wrap={wordWrap} class:is-err={block.status === 'error'}>{formatBlockOutput(block.output, $privacyConfig)}</pre>
             {:else}
-              <div class="block-empty mono">{$t('tools.terminal.noOutput')}</div>
+              <div class="block-empty mono">{block.cancelled ? (isZh ? '(已中止)' : '(cancelled)') : $t('tools.terminal.noOutput')}</div>
             {/if}
           </article>
         {/each}
@@ -420,6 +556,17 @@
     <div class="prompt-bar">
       <div class="prompt-prefix mono">
         <span class="prefix-tag">{activeTab.label}</span>
+        {#if activeTab.cwd}
+          <span
+            class="prefix-cwd truncate"
+            class:privacy-blur-target={$privacyConfig.enabled}
+            title={maskTooltipPath(activeTab.cwd, $privacyConfig, { isDir: true })}
+          >
+            {$privacyConfig.enabled
+              ? maskLocalPath(activeTab.cwd, $privacyConfig, { isDir: true })
+              : shortenWorkspacePath(activeTab.cwd, 24)}
+          </span>
+        {/if}
         <span class="prefix-dollar">$</span>
       </div>
       <input
@@ -440,16 +587,29 @@
             {$t('tools.terminal.historyCount', { count: activeTab.history.length })}
           </span>
         {/if}
-        <Button
-          variant="primary"
-          size="xs"
-          icon="play"
-          loading={activeTab.running}
-          disabled={!activeTab.input.trim() || activeTab.running}
-          on:click={() => executeCommand(activeTab.input, activeTab.id)}
-        >
-          {$t('tools.terminal.run')}
-        </Button>
+        {#if activeTab.running}
+          <Button
+            variant="danger"
+            size="xs"
+            icon="square"
+            loading={activeTab.cancelling}
+            disabled={activeTab.cancelling}
+            title={isZh ? '停止命令 (Ctrl+C)' : 'Stop running command (Ctrl+C)'}
+            on:click={() => stopActiveCommand(activeTab.id)}
+          >
+            {isZh ? '停止' : 'Stop'}
+          </Button>
+        {:else}
+          <Button
+            variant="primary"
+            size="xs"
+            icon="play"
+            disabled={!activeTab.input.trim()}
+            on:click={() => executeCommand(activeTab.input, activeTab.id)}
+          >
+            {$t('tools.terminal.run')}
+          </Button>
+        {/if}
       </div>
     </div>
   {/if}
@@ -717,6 +877,53 @@
 
   .cmd-block.status-error {
     border-color: rgba(248, 113, 113, 0.32);
+  }
+
+  .cmd-block.status-cancelled {
+    border-color: rgba(251, 191, 36, 0.32);
+  }
+
+  .blk-btn.blk-stop {
+    color: #f87171;
+  }
+
+  .blk-btn.blk-stop:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.16);
+    color: #fca5a5;
+  }
+
+  .inline-stop-btn {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid rgba(248, 113, 113, 0.4);
+    background: rgba(248, 113, 113, 0.12);
+    color: #fca5a5;
+    font-size: 11px;
+    cursor: pointer;
+    transition: all var(--transition-fast);
+  }
+
+  .inline-stop-btn:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.22);
+    border-color: rgba(248, 113, 113, 0.65);
+  }
+
+  .inline-stop-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .prefix-cwd {
+    max-width: 180px;
+    font-size: 11px;
+    color: #94a3b8;
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    background: rgba(255, 255, 255, 0.05);
   }
 
   .block-header {

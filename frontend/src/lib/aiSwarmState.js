@@ -80,7 +80,9 @@ export const SWARM_BLACKBOARD_KINDS = [
   'symbol',
   'endpoint',
   'crypto',
+  'crypto_key',
   'hook',
+  'hook_finding',
   'parity',
   'gateway',
   'deploy',
@@ -125,7 +127,7 @@ const AUDIT_DIM_SET = new Set(SWARM_AUDIT_DIMENSIONS)
 const HYPOTHESIS_STATUS_SET = new Set(SWARM_HYPOTHESIS_STATUSES)
 const ARCHIVE_CATEGORY_SET = new Set(SWARM_ARCHIVE_CATEGORIES)
 const LANE_PRECONDITION_STATUSES = new Set(['waiting_deps', 'blocked_deps'])
-const ACTIVE_SESSION_STATUSES = new Set(['running', 'synthesizing'])
+const ACTIVE_SESSION_STATUSES = new Set(['started', 'running', 'synthesizing'])
 const ACTIVE_EVENT_PHASES = new Set([
   'started',
   'schedule_decision',
@@ -133,7 +135,6 @@ const ACTIVE_EVENT_PHASES = new Set([
   'agent_thinking',
   'agent_tool_start',
   'agent_tool_done',
-  'blackboard_added',
   'agent_done',
   'synthesizing',
   'round_started',
@@ -1851,6 +1852,153 @@ export async function startAISwarm(req = {}) {
     }
     throw err
   }
+}
+
+export function buildHydratedSwarmRequest(overrides = {}) {
+  const sess = get(aiSwarmSession)
+  const activeCase = get(activeRECase)
+  const laneRoleModels = {}
+  if (Array.isArray(sess?.lanes)) {
+    for (const lane of sess.lanes) {
+      if (lane?.role && lane?.profile_id) {
+        laneRoleModels[lane.role] = lane.profile_id
+      }
+    }
+  }
+  const hasExplicitRoleModels =
+    overrides.role_models &&
+    typeof overrides.role_models === 'object' &&
+    Object.keys(overrides.role_models).length > 0
+  const hasExplicitRoleTasks =
+    overrides.role_tasks &&
+    typeof overrides.role_tasks === 'object' &&
+    Object.keys(overrides.role_tasks).length > 0
+
+  const resolvedCaseId = resolveCaseId(overrides.case_id || sess?.case_id || activeCase?.id || '')
+  const resolvedRoleModels = hasExplicitRoleModels ? overrides.role_models : laneRoleModels
+  const resolvedRoleTasks = hasExplicitRoleTasks ? overrides.role_tasks : sess?.role_tasks || {}
+  const resolvedSkillIds =
+    Array.isArray(overrides.skill_ids) && overrides.skill_ids.length > 0
+      ? overrides.skill_ids
+      : Array.isArray(sess?.skill_ids)
+        ? sess.skill_ids
+        : []
+  const resolvedIntelPolicy =
+    overrides.intel_policy && typeof overrides.intel_policy === 'object'
+      ? overrides.intel_policy
+      : sess?.intel_policy || null
+
+  const base = {
+    case_id: resolvedCaseId,
+    case_name: String(overrides.case_name ?? sess?.case_name ?? activeCase?.name ?? '').trim(),
+    goal: String(overrides.goal ?? sess?.goal ?? '').trim(),
+    execution_mode: overrides.execution_mode || sess?.execution_mode || 'adaptive',
+    max_concurrency: overrides.max_concurrency ?? sess?.max_concurrency ?? 4,
+    max_steps_per_agent: overrides.max_steps_per_agent ?? sess?.max_steps_per_agent ?? SWARM_STEPS_UNLIMITED,
+    infinite_mode:
+      overrides.infinite_mode !== undefined
+        ? Boolean(overrides.infinite_mode)
+        : sess
+          ? Boolean(sess.infinite_mode)
+          : true,
+    max_rounds: overrides.max_rounds ?? sess?.max_rounds ?? SWARM_ROUNDS_UNLIMITED,
+    role_models: resolvedRoleModels,
+    role_tasks: resolvedRoleTasks,
+    synthesis_profile_id: String(overrides.synthesis_profile_id ?? sess?.synthesis_profile_id ?? '').trim(),
+    reporter_enabled:
+      overrides.reporter_enabled !== undefined
+        ? Boolean(overrides.reporter_enabled)
+        : sess
+          ? Boolean(sess.reporter_enabled)
+          : true,
+    reporter_interval_sec: overrides.reporter_interval_sec ?? sess?.reporter_interval_sec ?? 45,
+    reporter_profile_id: String(overrides.reporter_profile_id ?? sess?.reporter_profile_id ?? '').trim(),
+    skill_ids: resolvedSkillIds,
+    target_apk: String(overrides.target_apk ?? sess?.target_apk ?? activeCase?.target_apk ?? '').trim(),
+    package_name: String(overrides.package_name ?? sess?.package_name ?? activeCase?.package_name ?? '').trim(),
+    target_so: String(overrides.target_so ?? sess?.target_so ?? activeCase?.target_so ?? '').trim(),
+    device_serial: String(overrides.device_serial ?? sess?.device_serial ?? '').trim(),
+    intel_policy: resolvedIntelPolicy,
+  }
+
+  return {
+    ...base,
+    ...overrides,
+    case_id: resolvedCaseId,
+    role_models: resolvedRoleModels,
+    role_tasks: resolvedRoleTasks,
+    skill_ids: resolvedSkillIds,
+    intel_policy: resolvedIntelPolicy,
+  }
+}
+
+/**
+ * Launches StartAISwarm without freezing UI controls if the backend is slow or
+ * synchronous. Resolves immediately once StartAISwarm ACKs (Wave 2 async RPC),
+ * once the first live backend swarm event arrives, or after a brief startup
+ * grace period — while surfacing startup validation errors synchronously and
+ * forwarding deferred background errors to `onAsyncError`.
+ */
+export function launchAISwarmAsync(req = {}, { ackWaitMs = 450, onAsyncError = null } = {}) {
+  const runPromise = startAISwarm(req)
+  let settled = false
+  let timer = null
+  let unsubEvent = null
+  let sawInitialEvent = false
+
+  const cleanup = () => {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+    if (typeof unsubEvent === 'function') {
+      try {
+        unsubEvent()
+      } catch (_) {}
+      unsubEvent = null
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    unsubEvent = aiSwarmLiveEvent.subscribe((ev) => {
+      if (!sawInitialEvent) {
+        sawInitialEvent = true
+        return
+      }
+      if (!settled && ev) {
+        settled = true
+        cleanup()
+        resolve({ ack: 'event', session: get(aiSwarmSession), promise: runPromise })
+      }
+    })
+
+    timer = setTimeout(() => {
+      if (!settled) {
+        settled = true
+        cleanup()
+        resolve({ ack: 'in_flight', session: get(aiSwarmSession), promise: runPromise })
+      }
+    }, Math.max(50, Number(ackWaitMs) || 450))
+
+    runPromise.then(
+      (session) => {
+        if (!settled) {
+          settled = true
+          cleanup()
+          resolve({ ack: 'rpc', session, promise: runPromise })
+        }
+      },
+      (err) => {
+        if (!settled) {
+          settled = true
+          cleanup()
+          reject(err)
+        } else if (typeof onAsyncError === 'function') {
+          onAsyncError(err)
+        }
+      },
+    )
+  })
 }
 
 export async function cancelAISwarm(caseId = '') {

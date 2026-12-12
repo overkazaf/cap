@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import '../lib/locales/tools.js'
   import { t, translate, locale, setLocale, SUPPORTED_LOCALES, getLocaleMeta } from '../lib/i18n.js'
+  import { PAGES, SUB_TOOLS } from '../lib/navigation.js'
   import { applyTheme, getThemeMeta, currentTheme } from '../lib/theme.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard } from '../lib/format.js'
@@ -43,6 +44,9 @@
     frida_python_path: '',
     frida_cli_path: '',
     frida_default_port: '27042',
+    re_adb_path: '',
+    re_jadx_path: '',
+    re_apktool_path: '',
     re_r2_path: '',
     re_java_path: '',
     re_mvn_path: '',
@@ -57,6 +61,162 @@
     recon_dig_path: '',
     gateway_addr: '127.0.0.1:9090',
   }
+
+  let lastValidSettings = { ...settings }
+  let probeResults = {}
+  let probingKeys = {}
+  let probingGroup = ''
+
+  $: androidToolRows = [
+    {
+      key: 're_adb_path',
+      bin: 'adb',
+      title: isZh ? 'ADB 路径 (Android Debug Bridge)' : 'ADB Path (Android Debug Bridge)',
+      desc: isZh ? '自定义 `adb` 可执行文件路径，用于设备连接、拉包、端口转发与证书安装。' : 'Custom path to `adb` binary for device discovery, APK pull, port forwarding, and CA provisioning.',
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 'frida_python_path',
+      bin: 'python3',
+      title: $t('tools.settings.android.fridaPythonTitle'),
+      desc: $t('tools.settings.android.fridaPythonDesc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 'frida_cli_path',
+      bin: 'frida',
+      title: $t('tools.settings.android.fridaCliTitle'),
+      desc: $t('tools.settings.android.fridaCliDesc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+  ]
+
+  $: reToolRows = [
+    {
+      key: 're_jadx_path',
+      bin: 'jadx',
+      title: isZh ? 'JADX 路径 (DEX 反编译)' : 'JADX Path (DEX Decompiler)',
+      desc: isZh ? '自定义 `jadx` CLI 路径，用于 APK/DEX 反编译、源码搜索与调用链追踪。' : 'Custom path to `jadx` binary for APK/DEX decompilation, Java source search, and DeepTrace.',
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 're_apktool_path',
+      bin: 'apktool',
+      title: isZh ? 'apktool 路径 (重打包 / 解包)' : 'apktool Path (APK Unpack / Patch)',
+      desc: isZh ? '自定义 `apktool` 路径，用于 APK 解包、网络配置注入与反 SSL 固定重打包。' : 'Custom path to `apktool` binary for APK decode, network_security_config patching, and rebuild.',
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 're_r2_path',
+      bin: 'r2',
+      title: $t('tools.settings.relabGateway.r2Title'),
+      desc: $t('tools.settings.relabGateway.r2Desc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 're_java_path',
+      bin: 'java',
+      title: $t('tools.settings.relabGateway.javaTitle'),
+      desc: $t('tools.settings.relabGateway.javaDesc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 're_mvn_path',
+      bin: 'mvn',
+      title: $t('tools.settings.relabGateway.mvnTitle'),
+      desc: $t('tools.settings.relabGateway.mvnDesc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 're_unidbg_dir',
+      bin: '',
+      title: $t('tools.settings.relabGateway.unidbgTitle'),
+      desc: $t('tools.settings.relabGateway.unidbgDesc'),
+      placeholder: '/path/to/unidbg',
+      isDir: true,
+    },
+    {
+      key: 're_python_path',
+      bin: 'python3',
+      title: $t('tools.settings.relabGateway.pythonTitle'),
+      desc: $t('tools.settings.relabGateway.pythonDesc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 're_qiling_python_path',
+      bin: 'python3',
+      title: $t('tools.settings.relabGateway.qilingPythonTitle'),
+      desc: $t('tools.settings.relabGateway.qilingPythonDesc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 're_angr_python_path',
+      bin: 'python3',
+      title: $t('tools.settings.relabGateway.angrPythonTitle'),
+      desc: $t('tools.settings.relabGateway.angrPythonDesc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 're_qiling_rootfs',
+      bin: '',
+      title: $t('tools.settings.relabGateway.qilingTitle'),
+      desc: $t('tools.settings.relabGateway.qilingDesc'),
+      placeholder: '/path/to/qiling/rootfs/arm64_linux',
+      isDir: true,
+    },
+  ]
+
+  $: reconToolRows = [
+    {
+      key: 'recon_nmap_path',
+      bin: 'nmap',
+      title: $t('tools.settings.relabGateway.nmapTitle'),
+      desc: $t('tools.settings.relabGateway.nmapDesc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 'recon_subfinder_path',
+      bin: 'subfinder',
+      title: $t('tools.settings.relabGateway.subfinderTitle'),
+      desc: $t('tools.settings.relabGateway.subfinderDesc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 'recon_whois_path',
+      bin: 'whois',
+      title: $t('tools.settings.relabGateway.whoisTitle'),
+      desc: $t('tools.settings.relabGateway.whoisDesc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+    {
+      key: 'recon_dig_path',
+      bin: 'dig',
+      title: $t('tools.settings.relabGateway.digTitle'),
+      desc: $t('tools.settings.relabGateway.digDesc'),
+      placeholder: 'auto',
+      isDir: false,
+    },
+  ]
+
+  function updateSettingDraft(key, value) {
+    settings = { ...settings, [key]: value }
+  }
+
+  $: isZh = $locale === 'zh-CN'
 
   let version = 'v0.2.0'
   let proxyRunning = false
@@ -147,17 +307,21 @@
       items: [
         { label: $t('tools.settings.shortcuts.items.palette'), keys: ['Mod', 'K'] },
         { label: $t('tools.settings.shortcuts.items.sidebar'), keys: ['Mod', 'B'] },
-        { label: $t('tools.settings.shortcuts.items.capture'), keys: ['Mod', '1'] },
-        { label: $t('tools.settings.shortcuts.items.flows'), keys: ['Mod', '2'] },
-        { label: $t('tools.settings.shortcuts.items.rules'), keys: ['Mod', '3'] },
-        { label: $t('tools.settings.shortcuts.items.plugins'), keys: ['Mod', '4'] },
-        { label: $t('tools.settings.shortcuts.items.trace'), keys: ['Mod', '5'] },
-        { label: $t('tools.settings.shortcuts.items.reStatic'), keys: ['Mod', '6'] },
-        { label: $t('tools.settings.shortcuts.items.frida'), keys: ['Mod', '7'] },
-        { label: $t('tools.settings.shortcuts.items.reEmulate'), keys: ['Mod', '8'] },
-        { label: $t('tools.settings.shortcuts.items.gateway'), keys: ['Mod', '9'] },
-        { label: $t('tools.settings.shortcuts.items.terminal'), keys: ['Mod', '0'] },
-        { label: $t('tools.settings.shortcuts.items.settings'), keys: ['Mod', ','] },
+        { label: isZh ? '打开当前模块 AI 助手 (Copilot)' : 'Open Module AI Copilot', keys: ['Mod', '/'] },
+        { label: isZh ? '切换 AI Agent / 蜂群侧边栏' : 'Toggle AI Agent & Swarm Drawer', keys: ['Mod', 'I'] },
+        { label: isZh ? '切换快速案例笔记抽屉' : 'Toggle Quick Case Notes Drawer', keys: ['Mod', 'J'] },
+        ...PAGES.filter((p) => p.group === 'primary' && p.shortcut).map((p) => ({
+          label: isZh ? `切换至 ${$t(p.labelKey)}` : `Switch to ${$t(p.labelKey)}`,
+          keys: ['Mod', p.shortcut],
+        })),
+        ...SUB_TOOLS.filter((s) => s.shortcut && s.id !== 'settings').map((s) => ({
+          label: isZh ? `切换至 ${$t(s.labelKey)}` : `Switch to ${$t(s.labelKey)}`,
+          keys: ['Mod', s.shortcut],
+        })),
+        ...PAGES.filter((p) => p.group === 'footer' && p.shortcut).map((p) => ({
+          label: isZh ? `切换至 ${$t(p.labelKey)}` : `Switch to ${$t(p.labelKey)}`,
+          keys: ['Mod', p.shortcut],
+        })),
       ],
     },
     {
@@ -169,11 +333,212 @@
         { label: $t('tools.settings.shortcuts.items.newTermTab'), keys: ['Mod', 'T'] },
         { label: $t('tools.settings.shortcuts.items.closeTermTab'), keys: ['Mod', 'W'] },
         { label: $t('tools.settings.shortcuts.items.cycleTermTabs'), keys: ['Ctrl', 'Tab'] },
+        { label: isZh ? '停止终端当前运行命令' : 'Stop running terminal command', keys: ['Ctrl', 'C'] },
         { label: $t('tools.settings.shortcuts.items.clearTerm'), keys: ['Ctrl', 'L'] },
         { label: $t('tools.settings.shortcuts.items.termHistory'), keys: ['↑', '↓'] },
       ],
     },
   ]
+
+  function parseStrictIntInRange(raw, min, max) {
+    const clean = String(raw ?? '').trim()
+    if (!/^\d+$/.test(clean)) return null
+    const n = Number.parseInt(clean, 10)
+    if (!Number.isSafeInteger(n) || n < min || n > max) return null
+    return n
+  }
+
+  function splitHostPort(addr) {
+    const clean = String(addr || '').trim()
+    if (!clean) return null
+    const colonIdx = clean.lastIndexOf(':')
+    if (colonIdx === -1) return null
+    const host = clean.slice(0, colonIdx).trim()
+    const portStr = clean.slice(colonIdx + 1).trim()
+    const port = parseStrictIntInRange(portStr, 1, 65535)
+    if (port === null) return null
+    return { host: host || '0.0.0.0', port: String(port), normalized: `${host || '0.0.0.0'}:${port}` }
+  }
+
+  async function handleProxyAddrChange() {
+    const parsed = splitHostPort(settings.proxy_addr)
+    if (!parsed) {
+      toast.error(
+        isZh
+          ? '代理监听地址格式无效，请输入 host:port（端口范围 1-65535）'
+          : 'Invalid bind address. Use host:port with port 1-65535.',
+      )
+      settings.proxy_addr = lastValidSettings.proxy_addr || '0.0.0.0:8080'
+      settings = settings
+      return
+    }
+    settings.proxy_addr = parsed.normalized
+    settings.proxy_port = parsed.port
+    settings = settings
+    lastValidSettings = { ...lastValidSettings, proxy_addr: parsed.normalized, proxy_port: parsed.port }
+    await setSetting('proxy_addr', parsed.normalized, translate('tools.settings.toast.proxyAddrUpdated'))
+    const app = api()
+    if (app?.SetSetting) {
+      try {
+        await app.SetSetting('proxy_port', parsed.port)
+      } catch (_) {}
+    }
+  }
+
+  async function handleProxyPortChange() {
+    const port = parseStrictIntInRange(settings.proxy_port, 1, 65535)
+    if (port === null) {
+      toast.error(
+        isZh
+          ? '代理端口必须为 1 到 65535 之间的整数'
+          : 'Proxy port must be an integer between 1 and 65535.',
+      )
+      settings.proxy_port = lastValidSettings.proxy_port || '8080'
+      settings = settings
+      return
+    }
+    const portStr = String(port)
+    const existing = splitHostPort(settings.proxy_addr)
+    const host = existing?.host || '0.0.0.0'
+    const nextAddr = `${host}:${portStr}`
+    settings.proxy_port = portStr
+    settings.proxy_addr = nextAddr
+    settings = settings
+    lastValidSettings = { ...lastValidSettings, proxy_port: portStr, proxy_addr: nextAddr }
+    await setSetting('proxy_port', portStr, translate('tools.settings.toast.proxyPortUpdated'))
+    const app = api()
+    if (app?.SetSetting) {
+      try {
+        await app.SetSetting('proxy_addr', nextAddr)
+      } catch (_) {}
+    }
+  }
+
+  async function handleGatewayAddrChange() {
+    const parsed = splitHostPort(settings.gateway_addr)
+    if (!parsed) {
+      toast.error(
+        isZh
+          ? '网关监听地址格式无效，请输入 host:port（端口范围 1-65535）'
+          : 'Invalid gateway address. Use host:port with port 1-65535.',
+      )
+      settings.gateway_addr = lastValidSettings.gateway_addr || '127.0.0.1:9090'
+      settings = settings
+      return
+    }
+    settings.gateway_addr = parsed.normalized
+    settings = settings
+    lastValidSettings = { ...lastValidSettings, gateway_addr: parsed.normalized }
+    await setSetting('gateway_addr', parsed.normalized, translate('tools.settings.toast.gatewayAddrUpdated'))
+  }
+
+  async function handleFridaPortChange() {
+    const port = parseStrictIntInRange(settings.frida_default_port, 1, 65535)
+    if (port === null) {
+      toast.error(
+        isZh
+          ? 'Frida 默认端口必须为 1 到 65535 之间的整数'
+          : 'Frida default port must be an integer between 1 and 65535.',
+      )
+      settings.frida_default_port = lastValidSettings.frida_default_port || '27042'
+      settings = settings
+      return
+    }
+    const portStr = String(port)
+    settings.frida_default_port = portStr
+    settings = settings
+    lastValidSettings = { ...lastValidSettings, frida_default_port: portStr }
+    await setSetting('frida_default_port', portStr)
+  }
+
+  async function handleMaxBodySizeChange() {
+    const bytes = parseStrictIntInRange(settings.max_body_size, 256, 10485760)
+    if (bytes === null) {
+      toast.error(
+        isZh
+          ? '最大正文大小必须为 256 到 10485760 字节之间的整数'
+          : 'Max body size must be an integer between 256 and 10,485,760 bytes.',
+      )
+      settings.max_body_size = lastValidSettings.max_body_size || '4096'
+      settings = settings
+      return
+    }
+    const val = String(bytes)
+    settings.max_body_size = val
+    settings = settings
+    lastValidSettings = { ...lastValidSettings, max_body_size: val }
+    await setSetting('max_body_size', val, translate('tools.settings.toast.maxBodyUpdated'))
+  }
+
+  async function browseToolchainPath(settingKey, title, isDir = false) {
+    const app = api()
+    const picker = isDir
+      ? app?.OpenDirectoryDialog || app?.OpenFileDialog
+      : app?.OpenFileDialog
+    if (typeof picker !== 'function') {
+      toast.info(isZh ? '当前环境不支持原生文件选择器，请手动输入路径' : 'Native file picker is unavailable; enter the path manually.')
+      return
+    }
+    try {
+      const picked = isDir && app?.OpenDirectoryDialog
+        ? await app.OpenDirectoryDialog(title)
+        : await app.OpenFileDialog(title, [])
+      const clean = String(picked || '').trim()
+      if (!clean) return
+      await setSetting(settingKey, clean)
+    } catch (e) {
+      toast.error(isZh ? `选择路径失败：${e?.message || e}` : `Failed to select path: ${e?.message || e}`)
+    }
+  }
+
+  async function probeToolchainBinary(settingKey, binaryName) {
+    const app = api()
+    if (typeof app?.ProbeToolchainBinary !== 'function') {
+      toast.info(isZh ? '当前后端版本暂不支持二进制探测接口' : 'Binary probe RPC is not available in this backend.')
+      return null
+    }
+    probingKeys = { ...probingKeys, [settingKey]: true }
+    try {
+      const res = await app.ProbeToolchainBinary(binaryName, String(settings[settingKey] || '').trim())
+      const normalized = {
+        ok: Boolean(res?.ok && res?.found),
+        found: Boolean(res?.found),
+        version: String(res?.version || '').trim(),
+        resolved_path: String(res?.resolved_path || '').trim(),
+        error: String(res?.error || '').trim(),
+      }
+      probeResults = { ...probeResults, [settingKey]: normalized }
+      return normalized
+    } catch (e) {
+      const errRes = { ok: false, found: false, version: '', resolved_path: '', error: e?.message || String(e) }
+      probeResults = { ...probeResults, [settingKey]: errRes }
+      return errRes
+    } finally {
+      const next = { ...probingKeys }
+      delete next[settingKey]
+      probingKeys = next
+    }
+  }
+
+  async function probeToolchainGroup(groupId, entries) {
+    const app = api()
+    if (typeof app?.ProbeToolchainBinary !== 'function') {
+      toast.info(isZh ? '当前后端版本暂不支持二进制探测接口' : 'Binary probe RPC is not available in this backend.')
+      return
+    }
+    probingGroup = groupId
+    try {
+      const results = await Promise.all(entries.map(([key, bin]) => probeToolchainBinary(key, bin)))
+      const foundCount = results.filter((r) => r?.ok).length
+      toast.info(
+        isZh
+          ? `探测完成：${foundCount}/${entries.length} 个工具可用`
+          : `Probe complete: ${foundCount}/${entries.length} tool(s) ready`,
+      )
+    } finally {
+      probingGroup = ''
+    }
+  }
 
   async function loadAll() {
     const app = api()
@@ -190,6 +555,11 @@
       ])
       if (s && typeof s === 'object') {
         settings = { ...settings, ...s }
+        const parsedAddr = splitHostPort(settings.proxy_addr)
+        if (parsedAddr && (!settings.proxy_port || settings.proxy_port !== parsedAddr.port)) {
+          settings.proxy_port = parsedAddr.port
+        }
+        lastValidSettings = { ...settings }
         await syncPrivacyFromSettings(s)
       }
       if (ver) version = ver.startsWith('v') ? ver : `v${ver}`
@@ -233,6 +603,7 @@
     }
     try {
       await app.SetSetting(key, strVal)
+      lastValidSettings = { ...lastValidSettings, [key]: strVal }
       toast.success(toastMsg || translate('tools.settings.toast.saved'))
     } catch (e) {
       toast.error(translate('tools.settings.toast.saveFailed', { key, error: e?.message || e }))
@@ -586,7 +957,7 @@
               type="text"
               class="cap-input mono addr-input"
               bind:value={settings.proxy_addr}
-              on:change={() => setSetting('proxy_addr', settings.proxy_addr, translate('tools.settings.toast.proxyAddrUpdated'))}
+              on:change={handleProxyAddrChange}
             />
           </div>
 
@@ -599,9 +970,10 @@
             </div>
             <input
               type="text"
+              inputmode="numeric"
               class="cap-input mono port-input tabular-nums"
               bind:value={settings.proxy_port}
-              on:change={() => setSetting('proxy_port', settings.proxy_port, translate('tools.settings.toast.proxyPortUpdated'))}
+              on:change={handleProxyPortChange}
             />
           </div>
         </div>
@@ -715,40 +1087,75 @@
               <div class="pref-title">{$t('tools.settings.android.fridaTitle')}</div>
               <div class="pref-desc">{$t('tools.settings.android.fridaDesc')}</div>
             </div>
-            <Badge variant="accent" size="xs" mono>Frida</Badge>
-          </div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.android.fridaPythonTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.android.fridaPythonDesc')}</div>
+            <div class="card-head-actions">
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="radar"
+                loading={probingGroup === 'android'}
+                on:click={() => probeToolchainGroup('android', androidToolRows.filter((r) => r.bin).map((r) => [r.key, r.bin]))}
+              >
+                {isZh ? '检测工具链' : 'Probe All'}
+              </Button>
+              <Badge variant="accent" size="xs" mono>ADB · Frida</Badge>
             </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.frida_python_path)}
-              bind:value={settings.frida_python_path}
-              placeholder="auto"
-              on:change={() => setSetting('frida_python_path', settings.frida_python_path)}
-            />
           </div>
 
-          <div class="pref-divider"></div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.android.fridaCliTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.android.fridaCliDesc')}</div>
+          {#each androidToolRows as row, idx (row.key)}
+            {@const probe = probeResults[row.key]}
+            {#if idx > 0}<div class="pref-divider"></div>{/if}
+            <div class="pref-row toolchain-row">
+              <div class="pref-info">
+                <div class="pref-title">{row.title}</div>
+                <div class="pref-desc">{row.desc}</div>
+                {#if probe}
+                  <div class="probe-status-line" class:ok={probe.ok} class:err={!probe.ok}>
+                    <Icon name={probe.ok ? 'check-circle' : 'alert-circle'} size={11} />
+                    <span class="mono truncate">
+                      {#if probe.ok}
+                        {probe.version || (isZh ? '已检测到可执行文件' : 'Binary ready')}
+                        {#if probe.resolved_path}
+                          · {maskLocalPath(probe.resolved_path, $privacyConfig, { isDir: false })}
+                        {/if}
+                      {:else}
+                        {probe.error || (isZh ? '未找到可执行文件' : 'Binary not found')}
+                      {/if}
+                    </span>
+                  </div>
+                {/if}
+              </div>
+              <div class="path-control-row">
+                <input
+                  type="text"
+                  class="cap-input mono addr-input"
+                  class:privacy-path-input={$privacyConfig.enabled && Boolean(settings[row.key])}
+                  value={settings[row.key] || ''}
+                  placeholder={row.placeholder}
+                  on:input={(e) => updateSettingDraft(row.key, e.currentTarget.value)}
+                  on:change={(e) => setSetting(row.key, e.currentTarget.value)}
+                />
+                <button
+                  type="button"
+                  class="path-icon-btn"
+                  title={isZh ? '浏览路径' : 'Browse path'}
+                  on:click={() => browseToolchainPath(row.key, row.title, row.isDir)}
+                >
+                  <Icon name="folder" size={13} />
+                </button>
+                {#if row.bin}
+                  <button
+                    type="button"
+                    class="path-icon-btn"
+                    title={isZh ? '探测可执行文件与版本' : 'Probe binary & version'}
+                    disabled={Boolean(probingKeys[row.key])}
+                    on:click={() => probeToolchainBinary(row.key, row.bin)}
+                  >
+                    <Icon name={probingKeys[row.key] ? 'refresh' : 'radar'} size={13} />
+                  </button>
+                {/if}
+              </div>
             </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.frida_cli_path)}
-              bind:value={settings.frida_cli_path}
-              placeholder="auto"
-              on:change={() => setSetting('frida_cli_path', settings.frida_cli_path)}
-            />
-          </div>
+          {/each}
 
           <div class="pref-divider"></div>
 
@@ -759,10 +1166,11 @@
             </div>
             <input
               type="text"
+              inputmode="numeric"
               class="cap-input mono port-input tabular-nums"
               bind:value={settings.frida_default_port}
               placeholder="27042"
-              on:change={() => setSetting('frida_default_port', settings.frida_default_port)}
+              on:change={handleFridaPortChange}
             />
           </div>
         </div>
@@ -779,142 +1187,75 @@
               <div class="pref-title">{$t('tools.settings.relabGateway.reTitle')}</div>
               <div class="pref-desc">{$t('tools.settings.relabGateway.reDesc')}</div>
             </div>
-            <Badge variant="accent" size="xs" mono>RE Lab</Badge>
-          </div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.r2Title')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.r2Desc')}</div>
+            <div class="card-head-actions">
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="radar"
+                loading={probingGroup === 'relab'}
+                on:click={() => probeToolchainGroup('relab', reToolRows.filter((r) => r.bin).map((r) => [r.key, r.bin]))}
+              >
+                {isZh ? '全部探测' : 'Probe All'}
+              </Button>
+              <Badge variant="accent" size="xs" mono>RE Lab</Badge>
             </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_r2_path)}
-              bind:value={settings.re_r2_path}
-              placeholder="auto"
-              on:change={() => setSetting('re_r2_path', settings.re_r2_path)}
-            />
           </div>
 
-          <div class="pref-divider"></div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.javaTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.javaDesc')}</div>
+          {#each reToolRows as row, idx (row.key)}
+            {@const probe = probeResults[row.key]}
+            {#if idx > 0}<div class="pref-divider"></div>{/if}
+            <div class="pref-row toolchain-row">
+              <div class="pref-info">
+                <div class="pref-title">{row.title}</div>
+                <div class="pref-desc">{row.desc}</div>
+                {#if probe}
+                  <div class="probe-status-line" class:ok={probe.ok} class:err={!probe.ok}>
+                    <Icon name={probe.ok ? 'check-circle' : 'alert-circle'} size={11} />
+                    <span class="mono truncate">
+                      {#if probe.ok}
+                        {probe.version || (isZh ? '已检测到可执行文件' : 'Binary ready')}
+                        {#if probe.resolved_path}
+                          · {maskLocalPath(probe.resolved_path, $privacyConfig, { isDir: false })}
+                        {/if}
+                      {:else}
+                        {probe.error || (isZh ? '未找到可执行文件' : 'Binary not found')}
+                      {/if}
+                    </span>
+                  </div>
+                {/if}
+              </div>
+              <div class="path-control-row">
+                <input
+                  type="text"
+                  class="cap-input mono addr-input"
+                  class:privacy-path-input={$privacyConfig.enabled && Boolean(settings[row.key])}
+                  value={settings[row.key] || ''}
+                  placeholder={row.placeholder}
+                  on:input={(e) => updateSettingDraft(row.key, e.currentTarget.value)}
+                  on:change={(e) => setSetting(row.key, e.currentTarget.value)}
+                />
+                <button
+                  type="button"
+                  class="path-icon-btn"
+                  title={isZh ? '浏览路径' : 'Browse path'}
+                  on:click={() => browseToolchainPath(row.key, row.title, row.isDir)}
+                >
+                  <Icon name="folder" size={13} />
+                </button>
+                {#if row.bin}
+                  <button
+                    type="button"
+                    class="path-icon-btn"
+                    title={isZh ? '探测可执行文件与版本' : 'Probe binary & version'}
+                    disabled={Boolean(probingKeys[row.key])}
+                    on:click={() => probeToolchainBinary(row.key, row.bin)}
+                  >
+                    <Icon name={probingKeys[row.key] ? 'refresh' : 'radar'} size={13} />
+                  </button>
+                {/if}
+              </div>
             </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_java_path)}
-              bind:value={settings.re_java_path}
-              placeholder="auto"
-              on:change={() => setSetting('re_java_path', settings.re_java_path)}
-            />
-          </div>
-
-          <div class="pref-divider"></div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.mvnTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.mvnDesc')}</div>
-            </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_mvn_path)}
-              bind:value={settings.re_mvn_path}
-              placeholder="auto"
-              on:change={() => setSetting('re_mvn_path', settings.re_mvn_path)}
-            />
-          </div>
-
-          <div class="pref-divider"></div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.unidbgTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.unidbgDesc')}</div>
-            </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_unidbg_dir)}
-              bind:value={settings.re_unidbg_dir}
-              placeholder="/path/to/unidbg"
-              on:change={() => setSetting('re_unidbg_dir', settings.re_unidbg_dir)}
-            />
-          </div>
-
-          <div class="pref-divider"></div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.pythonTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.pythonDesc')}</div>
-            </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_python_path)}
-              bind:value={settings.re_python_path}
-              placeholder="auto"
-              on:change={() => setSetting('re_python_path', settings.re_python_path)}
-            />
-          </div>
-
-          <div class="pref-divider"></div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.qilingPythonTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.qilingPythonDesc')}</div>
-            </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_qiling_python_path)}
-              bind:value={settings.re_qiling_python_path}
-              placeholder="auto"
-              on:change={() => setSetting('re_qiling_python_path', settings.re_qiling_python_path)}
-            />
-          </div>
-
-          <div class="pref-divider"></div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.angrPythonTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.angrPythonDesc')}</div>
-            </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_angr_python_path)}
-              bind:value={settings.re_angr_python_path}
-              placeholder="auto"
-              on:change={() => setSetting('re_angr_python_path', settings.re_angr_python_path)}
-            />
-          </div>
-
-          <div class="pref-divider"></div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.qilingTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.qilingDesc')}</div>
-            </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.re_qiling_rootfs)}
-              bind:value={settings.re_qiling_rootfs}
-              placeholder="/path/to/qiling/rootfs/arm64_linux"
-              on:change={() => setSetting('re_qiling_rootfs', settings.re_qiling_rootfs)}
-            />
-          </div>
+          {/each}
         </div>
 
         <div class="pref-card cap-card">
@@ -936,7 +1277,7 @@
               class="cap-input mono addr-input"
               bind:value={settings.gateway_addr}
               placeholder="127.0.0.1:9090"
-              on:change={() => setSetting('gateway_addr', settings.gateway_addr, translate('tools.settings.toast.gatewayAddrUpdated'))}
+              on:change={handleGatewayAddrChange}
             />
           </div>
         </div>
@@ -947,74 +1288,75 @@
               <div class="pref-title">{$t('tools.settings.relabGateway.reconTitle')}</div>
               <div class="pref-desc">{$t('tools.settings.relabGateway.reconDesc')}</div>
             </div>
-            <Badge variant="accent" size="xs" mono>Site Recon</Badge>
-          </div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.nmapTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.nmapDesc')}</div>
+            <div class="card-head-actions">
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="radar"
+                loading={probingGroup === 'recon'}
+                on:click={() => probeToolchainGroup('recon', reconToolRows.filter((r) => r.bin).map((r) => [r.key, r.bin]))}
+              >
+                {isZh ? '全部探测' : 'Probe All'}
+              </Button>
+              <Badge variant="accent" size="xs" mono>Site Recon</Badge>
             </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.recon_nmap_path)}
-              bind:value={settings.recon_nmap_path}
-              placeholder="auto"
-              on:change={() => setSetting('recon_nmap_path', settings.recon_nmap_path)}
-            />
           </div>
 
-          <div class="pref-divider"></div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.subfinderTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.subfinderDesc')}</div>
+          {#each reconToolRows as row, idx (row.key)}
+            {@const probe = probeResults[row.key]}
+            {#if idx > 0}<div class="pref-divider"></div>{/if}
+            <div class="pref-row toolchain-row">
+              <div class="pref-info">
+                <div class="pref-title">{row.title}</div>
+                <div class="pref-desc">{row.desc}</div>
+                {#if probe}
+                  <div class="probe-status-line" class:ok={probe.ok} class:err={!probe.ok}>
+                    <Icon name={probe.ok ? 'check-circle' : 'alert-circle'} size={11} />
+                    <span class="mono truncate">
+                      {#if probe.ok}
+                        {probe.version || (isZh ? '已检测到可执行文件' : 'Binary ready')}
+                        {#if probe.resolved_path}
+                          · {maskLocalPath(probe.resolved_path, $privacyConfig, { isDir: false })}
+                        {/if}
+                      {:else}
+                        {probe.error || (isZh ? '未找到可执行文件' : 'Binary not found')}
+                      {/if}
+                    </span>
+                  </div>
+                {/if}
+              </div>
+              <div class="path-control-row">
+                <input
+                  type="text"
+                  class="cap-input mono addr-input"
+                  class:privacy-path-input={$privacyConfig.enabled && Boolean(settings[row.key])}
+                  value={settings[row.key] || ''}
+                  placeholder={row.placeholder}
+                  on:input={(e) => updateSettingDraft(row.key, e.currentTarget.value)}
+                  on:change={(e) => setSetting(row.key, e.currentTarget.value)}
+                />
+                <button
+                  type="button"
+                  class="path-icon-btn"
+                  title={isZh ? '浏览路径' : 'Browse path'}
+                  on:click={() => browseToolchainPath(row.key, row.title, row.isDir)}
+                >
+                  <Icon name="folder" size={13} />
+                </button>
+                {#if row.bin}
+                  <button
+                    type="button"
+                    class="path-icon-btn"
+                    title={isZh ? '探测可执行文件与版本' : 'Probe binary & version'}
+                    disabled={Boolean(probingKeys[row.key])}
+                    on:click={() => probeToolchainBinary(row.key, row.bin)}
+                  >
+                    <Icon name={probingKeys[row.key] ? 'refresh' : 'radar'} size={13} />
+                  </button>
+                {/if}
+              </div>
             </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.recon_subfinder_path)}
-              bind:value={settings.recon_subfinder_path}
-              placeholder="auto"
-              on:change={() => setSetting('recon_subfinder_path', settings.recon_subfinder_path)}
-            />
-          </div>
-
-          <div class="pref-divider"></div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.whoisTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.whoisDesc')}</div>
-            </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.recon_whois_path)}
-              bind:value={settings.recon_whois_path}
-              placeholder="auto"
-              on:change={() => setSetting('recon_whois_path', settings.recon_whois_path)}
-            />
-          </div>
-
-          <div class="pref-divider"></div>
-
-          <div class="pref-row">
-            <div class="pref-info">
-              <div class="pref-title">{$t('tools.settings.relabGateway.digTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.digDesc')}</div>
-            </div>
-            <input
-              type="text"
-              class="cap-input mono addr-input"
-              class:privacy-path-input={$privacyConfig.enabled && Boolean(settings.recon_dig_path)}
-              bind:value={settings.recon_dig_path}
-              placeholder="auto"
-              on:change={() => setSetting('recon_dig_path', settings.recon_dig_path)}
-            />
-          </div>
+          {/each}
         </div>
 
       {:else if activeSection === 'ai'}
@@ -1038,9 +1380,10 @@
             <div class="size-control">
               <input
                 type="text"
+                inputmode="numeric"
                 class="cap-input mono port-input tabular-nums"
                 bind:value={settings.max_body_size}
-                on:change={() => setSetting('max_body_size', settings.max_body_size, translate('tools.settings.toast.maxBodyUpdated'))}
+                on:change={handleMaxBodySizeChange}
               />
               <span class="unit-label">{$t('tools.settings.storage.bytesUnit')}</span>
             </div>
@@ -2057,5 +2400,66 @@
 
   .privacy-path-input:focus {
     filter: none;
+  }
+
+  .card-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  .toolchain-row {
+    align-items: flex-start;
+  }
+
+  .path-control-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .path-icon-btn {
+    width: 28px;
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all var(--transition-fast);
+  }
+
+  .path-icon-btn:hover:not(:disabled) {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .path-icon-btn:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .probe-status-line {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-top: 4px;
+    font-size: 11px;
+    max-width: 100%;
+  }
+
+  .probe-status-line.ok {
+    color: var(--status-success);
+  }
+
+  .probe-status-line.err {
+    color: var(--status-danger);
   }
 </style>

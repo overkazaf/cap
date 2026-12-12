@@ -17,6 +17,7 @@
     maskTooltipPath,
     maskPathsInText,
   } from '../lib/privacyState.js'
+  import { previewStageArtifact } from '../lib/stageHandoffState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
 
@@ -57,6 +58,8 @@
   let hypothesesOpen = true
   let hypothesisFilter = 'all' // 'all' | 'verified' | 'falsified' | 'pending'
   let collapsedVaultGroups = {}
+  let vaultPreview = null // { path, relPath, loading, data, error }
+  let vaultPreviewGen = 0
 
   let lastLoadedKey = ''
 
@@ -387,7 +390,7 @@
         effectiveFalsificationPrompt,
         falsificationTargetRoles,
       )
-      if (triggered !== false) {
+      if (triggered === true) {
         toast.success(
           $t('aiSwarm.toast.falsificationTriggered', {
             roles: formatRoleList(falsificationTargetRoles),
@@ -399,6 +402,64 @@
     } finally {
       rerunning = false
     }
+  }
+
+  async function handlePreviewArtifact(fullPath, relPath = '') {
+    const clean = String(fullPath || '').trim()
+    if (!clean) return
+    const gen = ++vaultPreviewGen
+    vaultPreview = {
+      path: clean,
+      relPath: relPath || clean,
+      loading: true,
+      data: null,
+      error: '',
+    }
+    try {
+      const res = await previewStageArtifact(resolvedCaseId, clean)
+      if (gen !== vaultPreviewGen) return
+      vaultPreview = {
+        path: clean,
+        relPath: relPath || res?.name || clean,
+        loading: false,
+        data: res,
+        error: res?.error || '',
+      }
+    } catch (err) {
+      if (gen !== vaultPreviewGen) return
+      vaultPreview = {
+        path: clean,
+        relPath: relPath || clean,
+        loading: false,
+        data: null,
+        error: err?.message || String(err),
+      }
+    }
+  }
+
+  function closeVaultPreview() {
+    ++vaultPreviewGen
+    vaultPreview = null
+  }
+
+  async function handleOpenInFinder(targetPath) {
+    const clean = String(targetPath || '').trim()
+    if (!clean) return
+    const opener = window?.go?.wailsgui?.App?.OpenFileInSystem
+    if (typeof opener === 'function') {
+      try {
+        await opener(clean)
+        toast.info($t('aiSwarm.auditArchive.vault.openInFinderOk'))
+      } catch (err) {
+        toast.error(
+          $t('aiSwarm.auditArchive.vault.openInFinderFailed', {
+            error: err?.message || String(err),
+          }),
+        )
+      }
+      return
+    }
+    await copyToClipboard(clean, $t('aiSwarm.auditArchive.vault.openInFinderFallback'))
   }
 
   async function handleCopyPath(pathValue) {
@@ -1153,6 +1214,15 @@
                   <button
                     type="button"
                     class="icon-action-btn"
+                    title={$t('aiSwarm.auditArchive.vault.openInFinderBtn')}
+                    aria-label={$t('aiSwarm.auditArchive.vault.openInFinderBtn')}
+                    on:click={() => handleOpenInFinder(archiveDir)}
+                  >
+                    <Icon name="folder" size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-action-btn"
                     title={$t('aiSwarm.auditArchive.vault.copyDirBtn')}
                     aria-label={$t('aiSwarm.auditArchive.vault.copyDirBtn')}
                     on:click={() => handleCopyPath(archiveDir)}
@@ -1331,6 +1401,24 @@
                                   <button
                                     type="button"
                                     class="icon-action-btn"
+                                    title={$t('aiSwarm.auditArchive.vault.previewBtn')}
+                                    aria-label={$t('aiSwarm.auditArchive.vault.previewBtn')}
+                                    on:click={() => handlePreviewArtifact(fullPath, file.rel_path)}
+                                  >
+                                    <Icon name="eye" size={10} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="icon-action-btn"
+                                    title={$t('aiSwarm.auditArchive.vault.openInFinderBtn')}
+                                    aria-label={$t('aiSwarm.auditArchive.vault.openInFinderBtn')}
+                                    on:click={() => handleOpenInFinder(fullPath)}
+                                  >
+                                    <Icon name="folder" size={10} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="icon-action-btn"
                                     title={$t('aiSwarm.auditArchive.vault.copyPathBtn')}
                                     aria-label={$t('aiSwarm.auditArchive.vault.copyPathBtn')}
                                     on:click={() => handleCopyPath(fullPath)}
@@ -1363,6 +1451,68 @@
                         {/if}
                       </div>
                     {/each}
+                  </div>
+                {/if}
+
+                {#if vaultPreview}
+                  <div class="vault-preview-panel">
+                    <div class="vault-preview-head">
+                      <div class="vault-preview-title">
+                        <Icon name="eye" size={11} />
+                        <span class="sub-label">{$t('aiSwarm.auditArchive.vault.previewTitle')}</span>
+                        <code
+                          class="mono truncate vault-preview-file"
+                          title={maskTooltipPath(vaultPreview.path, $privacyConfig, { isDir: false })}
+                        >
+                          {maskLocalPath(vaultPreview.relPath, $privacyConfig, { isDir: false })}
+                        </code>
+                        {#if vaultPreview.data?.truncated}
+                          <span class="tonal-pill compact-pill t-warning">
+                            {$t('aiSwarm.auditArchive.vault.previewTruncated')}
+                          </span>
+                        {/if}
+                      </div>
+                      <div class="vault-preview-actions">
+                        <button
+                          type="button"
+                          class="icon-action-btn"
+                          title={$t('aiSwarm.auditArchive.vault.openInFinderBtn')}
+                          aria-label={$t('aiSwarm.auditArchive.vault.openInFinderBtn')}
+                          on:click={() => handleOpenInFinder(vaultPreview.path)}
+                        >
+                          <Icon name="folder" size={11} />
+                        </button>
+                        <button
+                          type="button"
+                          class="icon-action-btn"
+                          title={$t('aiSwarm.auditArchive.vault.closePreview')}
+                          aria-label={$t('aiSwarm.auditArchive.vault.closePreview')}
+                          on:click={closeVaultPreview}
+                        >
+                          <Icon name="x" size={11} />
+                        </button>
+                      </div>
+                    </div>
+
+                    {#if vaultPreview.loading}
+                      <p class="vault-preview-status">{$t('aiSwarm.auditArchive.vault.previewLoading')}</p>
+                    {:else if vaultPreview.error}
+                      <p class="vault-preview-status is-error">
+                        {maskPathsInText(vaultPreview.error, $privacyConfig)}
+                      </p>
+                    {:else if vaultPreview.data?.unavailable}
+                      <p class="vault-preview-status">{$t('aiSwarm.auditArchive.vault.previewUnavailable')}</p>
+                    {:else if vaultPreview.data?.is_binary}
+                      <p class="vault-preview-status">
+                        {$t('aiSwarm.auditArchive.vault.previewBinary', {
+                          size: formatBytes(vaultPreview.data.size_bytes || 0),
+                        })}
+                      </p>
+                    {:else if !vaultPreview.data?.content}
+                      <p class="vault-preview-status">{$t('aiSwarm.auditArchive.vault.previewEmpty')}</p>
+                    {:else}
+                      <pre class="vault-preview-code mono">{maskPathsInText(vaultPreview.data.content, $privacyConfig)}</pre>
+                    {/if}
                   </div>
                 {/if}
               </div>
@@ -2735,5 +2885,68 @@
     gap: 6px;
     padding-left: 16px;
     flex-wrap: wrap;
+  }
+  .vault-preview-panel {
+    margin-top: 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    overflow: hidden;
+  }
+
+  .vault-preview-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    min-width: 0;
+  }
+
+  .vault-preview-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    color: var(--text-muted);
+  }
+
+  .vault-preview-file {
+    font-size: 11px;
+    color: var(--text-primary);
+    min-width: 0;
+  }
+
+  .vault-preview-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .vault-preview-status {
+    margin: 0;
+    padding: 10px 12px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .vault-preview-status.is-error {
+    color: var(--status-danger);
+  }
+
+  .vault-preview-code {
+    margin: 0;
+    padding: 10px 12px;
+    max-height: 280px;
+    overflow: auto;
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
   }
 </style>

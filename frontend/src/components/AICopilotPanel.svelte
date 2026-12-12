@@ -63,6 +63,7 @@
   export let compact = true
   export let onSwitchToSwarm = null
   export let onResumeSwarm = null
+  export let onCheckFrida = null
 
   let destroyed = false
   let unsubCopilotEvent = null
@@ -311,6 +312,7 @@
       caseId: effectiveCaseId,
       onSwitchToSwarm,
       onResumeSwarm,
+      onCheckFrida,
     }
   }
 
@@ -451,10 +453,20 @@
     if (stopping || !$copilotRunning) return
     stopping = true
     try {
-      await cancelAICopilot(effectiveCaseId)
-      toast.info(translate('copilot.toast.cancelled'))
+      const ok = await cancelAICopilot(effectiveCaseId)
+      if (!destroyed) {
+        if (ok) {
+          toast.info(translate('copilot.toast.cancelled'))
+        } else {
+          toast.warning(translate('copilot.toast.cancelFailed'))
+        }
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(translate('copilot.toast.actionFailed', { error: err?.message || err }))
+      }
     } finally {
-      stopping = false
+      if (!destroyed) stopping = false
     }
   }
 

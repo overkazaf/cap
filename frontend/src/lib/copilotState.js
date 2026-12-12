@@ -12,9 +12,12 @@ import {
   AI_COPILOT_DEFAULT_MAX_STEPS,
 } from './aiState.js'
 import { state as captureState } from './captureState.js'
+import { openFridaStudio } from './fridaState.js'
 import { activeTargetPlatform } from './platformWorkflow.js'
 import {
+  aiDrawerFullscreen,
   openSwarmExpandedPane,
+  closeSwarmExpandedPane,
   steerAISwarm,
   archiveAndVerifyAISwarm,
 } from './aiSwarmState.js'
@@ -718,6 +721,11 @@ export async function executeCopilotUIAction(rawAction, callbacks = {}) {
   const silentToast = Boolean(callbacks.silentToast)
   const actionKey = callbacks.actionKey || ''
 
+  const collapseFullscreenOverlays = () => {
+    aiDrawerFullscreen.set(false)
+    closeSwarmExpandedPane()
+  }
+
   try {
     switch (kind) {
       case 'filter_flows': {
@@ -737,6 +745,7 @@ export async function executeCopilotUIAction(rawAction, callbacks = {}) {
         })
 
         if (!callbacks.skipNavigate) {
+          collapseFullscreenOverlays()
           navigate('flows')
           copilotContextModule.set('flows')
         }
@@ -765,6 +774,7 @@ export async function executeCopilotUIAction(rawAction, callbacks = {}) {
         copilotFlowSelectRequest.set({ flow_id: flowId, seq: flowSelectSeq })
         copilotSelectedFlowId.set(flowId)
         if (!callbacks.skipNavigate) {
+          collapseFullscreenOverlays()
           navigate('flows')
           copilotContextModule.set('flows')
         }
@@ -780,6 +790,7 @@ export async function executeCopilotUIAction(rawAction, callbacks = {}) {
         if (!target) {
           return { ok: false, kind, error: 'Missing target module' }
         }
+        collapseFullscreenOverlays()
         navigate(target)
         const normalizedMod = normalizeCopilotModule(target)
         copilotContextModule.set(normalizedMod)
@@ -804,6 +815,7 @@ export async function executeCopilotUIAction(rawAction, callbacks = {}) {
           seq: captureDoctorSeq,
         })
         if (!callbacks.skipNavigate) {
+          collapseFullscreenOverlays()
           navigate('capture')
           copilotContextModule.set('capture')
         }
@@ -817,11 +829,18 @@ export async function executeCopilotUIAction(rawAction, callbacks = {}) {
       case 'check_frida': {
         const packageName = String(params.package_name || '').trim()
         const mode = String(params.mode || '').trim()
+        let handledNav = false
         if (typeof callbacks.onCheckFrida === 'function') {
           await callbacks.onCheckFrida({ package_name: packageName, mode })
+          handledNav = true
         }
         if (!callbacks.skipNavigate) {
-          navigate('frida')
+          collapseFullscreenOverlays()
+          if (!handledNav) {
+            openFridaStudio({ target: packageName, mode })
+          } else {
+            navigate('frida')
+          }
           copilotContextModule.set('frida')
         }
         if (actionKey) markActionApplied(actionKey)

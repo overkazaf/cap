@@ -28,13 +28,14 @@
     requestOpenAISettings,
   } from '../lib/aiState.js'
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
-  import { openAICopilot } from '../lib/aiAgentState.js'
+  import { openAICopilot, closeAIAgentDrawer } from '../lib/aiAgentState.js'
   import { pendingPlatformCopilotPrompt, activeTargetPlatform } from '../lib/platformWorkflow.js'
   import { breakthroughDossier } from '../lib/breakthroughState.js'
   import { navigate, pipelineHubTab } from '../lib/navigation.js'
   import { openFridaStudio } from '../lib/fridaState.js'
   import { openRELab } from '../lib/reLabState.js'
-  import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
+  import { openGatewayPublishFlow } from '../lib/gatewayState.js'
+  import { privacyConfig, maskPathsInText, maskLocalPath } from '../lib/privacyState.js'
   import {
     agentSkills,
     selectedAgentSkillIds,
@@ -77,7 +78,8 @@
     loadAISwarmDigest,
     distillAISwarmBriefing,
     planAISwarmTasks,
-    startAISwarm,
+    launchAISwarmAsync,
+    buildHydratedSwarmRequest,
     cancelAISwarm,
     cancelAISwarmRole,
     steerAISwarm,
@@ -184,6 +186,7 @@
   let bbEditLocalHint = ''
   let bbSubmitting = false
   let bbSubmittingPhase = '' // '' | 'validating' | 'rerunning'
+  let planningSwarmTasks = false
   let workingMemoryOpen = false
   let briefingExpanded = true
   let briefingUserToggled = false
@@ -933,9 +936,19 @@
     return 'neutral'
   }
 
-  async function launchFalsificationPayload(payload) {
+  async function launchFalsificationPayload(payload, { silentErrorToast = false } = {}) {
+    const onAsyncError = (err) => {
+      if (!destroyed) {
+        toast.error(
+          translate('aiSwarm.toast.startFailed', {
+            error: err?.message || err,
+          }),
+        )
+      }
+    }
     try {
-      await startAISwarm(payload)
+      await launchAISwarmAsync(payload, { onAsyncError })
+      return true
     } catch (firstErr) {
       const msg = String(firstErr?.message || firstErr || '').toLowerCase()
       if (
@@ -945,28 +958,31 @@
           msg.includes('正在运行'))
       ) {
         await new Promise((resolve) => setTimeout(resolve, 450))
-        if (destroyed) return
+        if (destroyed) return false
         try {
-          await startAISwarm(payload)
-          return
+          await launchAISwarmAsync(payload, { onAsyncError })
+          return true
         } catch (retryErr) {
-          if (!destroyed) {
+          if (!silentErrorToast && !destroyed) {
             toast.error(
               translate('aiSwarm.toast.startFailed', {
                 error: retryErr?.message || retryErr,
               }),
             )
           }
-          return
+          if (silentErrorToast) throw retryErr
+          return false
         }
       }
-      if (!destroyed) {
+      if (!silentErrorToast && !destroyed) {
         toast.error(
           translate('aiSwarm.toast.startFailed', {
             error: firstErr?.message || firstErr,
           }),
         )
       }
+      if (silentErrorToast) throw firstErr
+      return false
     }
   }
 
@@ -1030,8 +1046,7 @@
 
     confirmClear = false
     devicePickerOpen = false
-    void launchFalsificationPayload(payload)
-    return true
+    return await launchFalsificationPayload(payload, { silentErrorToast: true })
   }
 
   function profileOptionLabel(profile) {
@@ -1168,8 +1183,10 @@
       case 'gateway':
         return 'accent'
       case 'crypto':
+      case 'crypto_key':
         return 'purple'
       case 'hook':
+      case 'hook_finding':
         return 'warning'
       case 'parity':
       case 'deploy':
@@ -1179,11 +1196,120 @@
     }
   }
 
-  function formatKindLabel(kind) {
+  function formatKindLabel(kind, tr = translate) {
     const clean = String(kind || 'finding').toLowerCase()
     const key = `aiSwarm.blackboard.kinds.${clean}`
-    const translated = $t(key)
+    const translated = tr(key)
     return translated === key ? clean : translated
+  }
+
+  function collapseSwarmOverlays({ closeDrawer = true } = {}) {
+    dossierRole = ''
+    closeSwarmExpandedPane()
+    aiDrawerFullscreen.set(false)
+    if (closeDrawer) {
+      closeAIAgentDrawer()
+    }
+  }
+
+  function parseEndpointForGateway(rawEndpoint) {
+    const raw = String(rawEndpoint || '').trim()
+    let method = 'GET'
+    let candidate = raw
+    const methodMatch = raw.match(/^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(.+)$/i)
+    if (methodMatch) {
+      method = methodMatch[1].toUpperCase()
+      candidate = methodMatch[2].trim()
+    }
+    let url = ''
+    let host = ''
+    let path = ''
+    if (/^https?:\/\//i.test(candidate)) {
+      url = candidate
+      try {
+        const u = new URL(candidate)
+        host = u.host
+        path = u.pathname || '/'
+      } catch (_) {}
+    } else if (candidate.startsWith('/')) {
+      path = candidate
+    } else if (candidate) {
+      path = `/${candidate.replace(/^\/+/, '')}`
+    }
+    return { method, url, host, path }
+  }
+
+  function handleOpenEndpointInGateway(endpointText = '') {
+    collapseSwarmOverlays({ closeDrawer: true })
+    const parsed = parseEndpointForGateway(endpointText)
+    if (parsed.url || parsed.path) {
+      openGatewayPublishFlow({
+        caseId: currentCaseId,
+        method: parsed.method,
+        url: parsed.url,
+        host: parsed.host,
+        path: parsed.path,
+      })
+      return
+    }
+    navigate('gateway')
+  }
+
+  function handleOpenAlgoInRELab() {
+    collapseSwarmOverlays({ closeDrawer: true })
+    openRELab({
+      subTab: 'emulate',
+      binaryPath: String(session?.target_so || currentCase?.target_so || '').trim(),
+      apkPath: effectiveTargetAPK,
+      packageName: String(session?.package_name || currentCase?.package_name || '').trim(),
+    })
+  }
+
+  async function handleExportCallGraphHTML({ html = '', filename = 'cap-callchain.html' } = {}) {
+    if (!html) return
+    const saveDialog = api()?.SaveTextWithDialog
+    if (typeof saveDialog === 'function') {
+      try {
+        const savedPath = await saveDialog(filename, html)
+        if (destroyed) return
+        if (savedPath) {
+          toast.success(
+            translate('callGraph.toast.htmlSaved', {
+              path: maskLocalPath(String(savedPath), $privacyConfig, { isDir: false }),
+            }),
+          )
+        }
+        return
+      } catch (err) {
+        if (!destroyed) {
+          toast.error(
+            translate('callGraph.toast.htmlExportFailed', {
+              error: err?.message || String(err),
+            }),
+          )
+        }
+        return
+      }
+    }
+
+    try {
+      const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = filename
+      document.body.appendChild(link)
+      link.click()
+      document.body.removeChild(link)
+      setTimeout(() => URL.revokeObjectURL(url), 1200)
+      toast.success(translate('callGraph.toast.htmlExported'))
+    } catch (err) {
+      toast.error(
+        translate('callGraph.toast.htmlExportFailed', {
+          error: err?.message || String(err),
+        }),
+      )
+    }
   }
 
   function resolveEntryPhase(entry) {
@@ -1204,11 +1330,14 @@
   }
 
   function handleSwarm3DNavigateModule(mod) {
-    if (mod) navigate(mod)
+    if (!mod) return
+    collapseSwarmOverlays({ closeDrawer: true })
+    navigate(mod)
   }
 
   function handleSwarm3DAskCipher(promptText) {
     const cid = currentCaseId
+    collapseSwarmOverlays({ closeDrawer: false })
     pendingPlatformCopilotPrompt.set({
       caseId: cid,
       module: 'pipeline',
@@ -1227,26 +1356,65 @@
 
   async function handleSwarm3DRerunPipeline({ roles = [], instruction = '' } = {}) {
     const cid = currentCaseId
+    const validRoles = Array.isArray(roles)
+      ? roles.map((r) => String(r || '').trim()).filter((r) => SWARM_ROLE_IDS.includes(r))
+      : []
     try {
       if ($aiSwarmRunning) {
-        const targetRole = Array.isArray(roles) && roles.length === 1 ? roles[0] : ''
-        await steerAISwarm(cid, targetRole, instruction)
+        if (validRoles.length > 1) {
+          await Promise.all(validRoles.map((r) => steerAISwarm(cid, r, instruction)))
+        } else {
+          const targetRole = validRoles.length === 1 ? validRoles[0] : ''
+          await steerAISwarm(cid, targetRole, instruction)
+        }
         toast.success(translate('blackboard3d.toast.rerunSteered'))
         return
       }
-      await startAISwarm({
+      const effectiveRoles =
+        selectedRoles.length > 0
+          ? Array.from(new Set([...selectedRoles, ...validRoles]))
+          : lanes.length > 0
+            ? Array.from(new Set([...lanes.map((l) => l.role), ...validRoles]))
+            : [...SWARM_ROLE_IDS]
+      const payload = buildHydratedSwarmRequest({
         case_id: cid,
+        case_name: currentCaseName,
         goal: session?.goal ? '' : instruction,
         follow_up: instruction,
-        target_roles: Array.isArray(roles) ? roles : [],
-        roles: [...SWARM_ROLE_IDS],
+        target_roles: validRoles,
+        roles: effectiveRoles,
+        execution_mode: executionMode,
         intel_policy: normalizeIntelPolicy(intelPolicy),
+        max_concurrency: maxConcurrency,
+        max_steps_per_agent: maxStepsPerAgent,
+        infinite_mode: infiniteMode,
+        max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
+        role_models: buildRoleModelsPayload(),
+        role_tasks: buildRoleTasksPayload(),
+        synthesis_profile_id: synthesisProfileId,
+        reporter_enabled: reporterEnabled,
+        reporter_interval_sec: reporterIntervalSec,
+        reporter_profile_id: reporterProfileId,
+        skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+        target_apk: overrideAPK || effectiveTargetAPK || '',
+        device_serial: overrideDevice || effectiveDeviceSerial || '',
         resume: true,
         locale: $locale,
       })
+      await launchAISwarmAsync(payload, {
+        onAsyncError: (err) => {
+          if (!destroyed) {
+            toast.error(
+              translate('blackboard3d.toast.rerunFailed', {
+                error: err?.message || err,
+              }),
+            )
+          }
+        },
+      })
       toast.success(
         translate('blackboard3d.toast.rerunStarted', {
-          roles: (Array.isArray(roles) ? roles : []).join(', '),
+          roles: (validRoles.length > 0 ? validRoles : effectiveRoles).join(', '),
         }),
       )
     } catch (err) {
@@ -1290,7 +1458,8 @@
       return
     }
     editingEntryId = entry.id
-    bbEditKind = SWARM_BLACKBOARD_KINDS.includes(entry.kind) ? entry.kind : 'finding'
+    const normKind = String(entry.kind || 'finding').trim().toLowerCase()
+    bbEditKind = SWARM_BLACKBOARD_KINDS.includes(normKind) ? normKind : 'finding'
     bbEditTitle = entry.title || ''
     bbEditValue = entry.value || ''
     bbEditEvidence = entry.evidence || ''
@@ -1370,8 +1539,17 @@
       locale: $locale,
       resume: true,
     }
+    const onAsyncError = (err) => {
+      if (!destroyed) {
+        toast.error(
+          translate('aiSwarm.toast.blackboardRerunFailed', {
+            error: err?.message || err,
+          }),
+        )
+      }
+    }
     try {
-      await startAISwarm(payload)
+      await launchAISwarmAsync(payload, { onAsyncError })
     } catch (firstErr) {
       const msg = String(firstErr?.message || firstErr || '').toLowerCase()
       if (
@@ -1383,7 +1561,7 @@
         await new Promise((resolve) => setTimeout(resolve, 450))
         if (destroyed) return
         try {
-          await startAISwarm(payload)
+          await launchAISwarmAsync(payload, { onAsyncError })
           return
         } catch (retryErr) {
           if (!destroyed) {
@@ -2062,6 +2240,7 @@
   }
 
   function openAISettings() {
+    collapseSwarmOverlays({ closeDrawer: true })
     requestOpenAISettings()
     navigate('settings')
   }
@@ -2105,13 +2284,15 @@
   }
 
   async function handlePlanSwarmTasks() {
+    if ($aiSwarmRunning || planningSwarmTasks) return null
     const cleanGoal = String(goal || session?.goal || '').trim()
     if (!cleanGoal) {
       const errMsg = translate('aiSwarm.validation.goalRequired')
       toast.error(errMsg)
-      throw new Error(errMsg)
+      return { _error: errMsg }
     }
     const targetRoles = selectedRoles.length > 0 ? [...selectedRoles] : [...SWARM_ROLE_IDS]
+    planningSwarmTasks = true
     try {
       const res = await planAISwarmTasks({
         case_id: currentCaseId,
@@ -2126,7 +2307,7 @@
       if (destroyed || !res) return res
       const nextTasks = { ...roleTasks }
       let count = 0
-      if (res.role_tasks && typeof res.role_tasks === 'object') {
+      if (!$aiSwarmRunning && res.role_tasks && typeof res.role_tasks === 'object') {
         for (const rId of SWARM_ROLE_IDS) {
           const tText = String(res.role_tasks[rId] || '').trim()
           if (tText) {
@@ -2134,8 +2315,10 @@
             count += 1
           }
         }
+        if (count > 0) {
+          roleTasks = nextTasks
+        }
       }
-      roleTasks = nextTasks
       if (res.recommended_mode && !$aiSwarmRunning) {
         executionMode = normalizeExecutionMode(res.recommended_mode, executionMode)
       }
@@ -2147,10 +2330,13 @@
       )
       return res
     } catch (err) {
+      const errMsg = translate('aiSwarm.toast.planFailed', { error: err?.message || err })
       if (!destroyed) {
-        toast.error(translate('aiSwarm.toast.planFailed', { error: err?.message || err }))
+        toast.error(errMsg)
       }
-      throw err
+      return { _error: errMsg }
+    } finally {
+      planningSwarmTasks = false
     }
   }
 
@@ -2218,33 +2404,42 @@
         : [cleanRole]
 
     try {
-      await startAISwarm({
-        case_id: currentCaseId,
-        case_name: currentCaseName,
-        goal: effectiveGoal,
-        follow_up: cleanTask,
-        target_roles: [cleanRole],
-        execution_mode: executionMode,
-        intel_policy: normalizeIntelPolicy(intelPolicy),
-        max_concurrency: maxConcurrency,
-        max_steps_per_agent: maxStepsPerAgent,
-        infinite_mode: infiniteMode,
-        max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
-        roles: session ? effectiveRoles : [cleanRole],
-        role_models: buildRoleModelsPayload(),
-        role_tasks: buildRoleTasksPayload(cleanTask ? { [cleanRole]: cleanTask } : null),
-        synthesis_profile_id: synthesisProfileId,
-        reporter_enabled: reporterEnabled,
-        reporter_interval_sec: reporterIntervalSec,
-        reporter_profile_id: reporterProfileId,
-        skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
-        target_apk: overrideAPK || (!session ? currentCase?.target_apk || '' : ''),
-        package_name: !session ? currentCase?.package_name || '' : '',
-        target_so: !session ? currentCase?.target_so || '' : '',
-        device_serial: overrideDevice || '',
-        locale: $locale,
-        resume: Boolean(session),
-      })
+      await launchAISwarmAsync(
+        {
+          case_id: currentCaseId,
+          case_name: currentCaseName,
+          goal: effectiveGoal,
+          follow_up: cleanTask,
+          target_roles: [cleanRole],
+          execution_mode: executionMode,
+          intel_policy: normalizeIntelPolicy(intelPolicy),
+          max_concurrency: maxConcurrency,
+          max_steps_per_agent: maxStepsPerAgent,
+          infinite_mode: infiniteMode,
+          max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
+          roles: session ? effectiveRoles : [cleanRole],
+          role_models: buildRoleModelsPayload(),
+          role_tasks: buildRoleTasksPayload(cleanTask ? { [cleanRole]: cleanTask } : null),
+          synthesis_profile_id: synthesisProfileId,
+          reporter_enabled: reporterEnabled,
+          reporter_interval_sec: reporterIntervalSec,
+          reporter_profile_id: reporterProfileId,
+          skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+          target_apk: overrideAPK || (!session ? currentCase?.target_apk || '' : ''),
+          package_name: !session ? currentCase?.package_name || '' : '',
+          target_so: !session ? currentCase?.target_so || '' : '',
+          device_serial: overrideDevice || '',
+          locale: $locale,
+          resume: Boolean(session),
+        },
+        {
+          onAsyncError: (err) => {
+            if (!destroyed) {
+              toast.error(translate('aiSwarm.toast.startFailed', { error: err?.message || err }))
+            }
+          },
+        },
+      )
       if (!destroyed) {
         toast.success(translate('aiSwarm.toast.roleDispatched', { role: roleShortLabel(cleanRole) }))
       }
@@ -2314,33 +2509,42 @@
     const targetRoles = cleanScope === 'all' ? effectiveRoles : [cleanScope]
 
     try {
-      await startAISwarm({
-        case_id: currentCaseId,
-        case_name: currentCaseName,
-        goal: String(goal || session?.goal || cleanMsg).trim(),
-        follow_up: cleanMsg,
-        target_roles: targetRoles,
-        execution_mode: executionMode,
-        intel_policy: normalizeIntelPolicy(intelPolicy),
-        max_concurrency: maxConcurrency,
-        max_steps_per_agent: maxStepsPerAgent,
-        infinite_mode: infiniteMode,
-        max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
-        roles: effectiveRoles,
-        role_models: buildRoleModelsPayload(),
-        role_tasks: buildRoleTasksPayload(),
-        synthesis_profile_id: synthesisProfileId,
-        reporter_enabled: reporterEnabled,
-        reporter_interval_sec: reporterIntervalSec,
-        reporter_profile_id: reporterProfileId,
-        skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
-        target_apk: overrideAPK || (!session ? currentCase?.target_apk || '' : ''),
-        package_name: !session ? currentCase?.package_name || '' : '',
-        target_so: !session ? currentCase?.target_so || '' : '',
-        device_serial: overrideDevice || '',
-        locale: $locale,
-        resume: Boolean(session),
-      })
+      await launchAISwarmAsync(
+        {
+          case_id: currentCaseId,
+          case_name: currentCaseName,
+          goal: String(goal || session?.goal || cleanMsg).trim(),
+          follow_up: cleanMsg,
+          target_roles: targetRoles,
+          execution_mode: executionMode,
+          intel_policy: normalizeIntelPolicy(intelPolicy),
+          max_concurrency: maxConcurrency,
+          max_steps_per_agent: maxStepsPerAgent,
+          infinite_mode: infiniteMode,
+          max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
+          roles: effectiveRoles,
+          role_models: buildRoleModelsPayload(),
+          role_tasks: buildRoleTasksPayload(),
+          synthesis_profile_id: synthesisProfileId,
+          reporter_enabled: reporterEnabled,
+          reporter_interval_sec: reporterIntervalSec,
+          reporter_profile_id: reporterProfileId,
+          skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+          target_apk: overrideAPK || (!session ? currentCase?.target_apk || '' : ''),
+          package_name: !session ? currentCase?.package_name || '' : '',
+          target_so: !session ? currentCase?.target_so || '' : '',
+          device_serial: overrideDevice || '',
+          locale: $locale,
+          resume: Boolean(session),
+        },
+        {
+          onAsyncError: (err) => {
+            if (!destroyed) {
+              toast.error(translate('aiSwarm.toast.startFailed', { error: err?.message || err }))
+            }
+          },
+        },
+      )
       if (!destroyed) {
         const scopeLabel =
           cleanScope === 'all'
@@ -2487,9 +2691,7 @@
     dossierRole = ''
     const packageName = String(session?.package_name || currentCase?.package_name || '').trim()
     if (module === 'frida') {
-      if (fullscreen) {
-        aiDrawerFullscreen.set(false)
-      }
+      collapseSwarmOverlays({ closeDrawer: true })
       openFridaStudio({
         serial: effectiveDeviceSerial,
         target: packageName,
@@ -2506,15 +2708,28 @@
       const binaryPath = String(
         selectedBin?.path || session?.target_so || currentCase?.target_so || '',
       ).trim()
-      if (fullscreen) {
-        aiDrawerFullscreen.set(false)
-      }
+      collapseSwarmOverlays({ closeDrawer: true })
       openRELab({
         subTab: 'emulate',
         binaryPath,
         apkPath: effectiveTargetAPK,
         packageName,
       })
+      return
+    }
+    if (module === 'gateway') {
+      const evEndpoint = Array.isArray(curatedContext?.evidence)
+        ? curatedContext.evidence.find(
+            (e) =>
+              e &&
+              (String(e.kind || '').toLowerCase() === 'endpoint' ||
+                String(e.category || '').toLowerCase() === 'endpoints' ||
+                /^((GET|POST|PUT|DELETE|PATCH)\s+)?https?:\/\//i.test(String(e.value || '').trim())),
+          )
+        : null
+      const fallbackEndpoint =
+        (Array.isArray(synthesis?.verified_endpoints) && synthesis.verified_endpoints[0]) || ''
+      handleOpenEndpointInGateway(evEndpoint?.value || fallbackEndpoint)
       return
     }
     if (module === 'blackboard3d') {
@@ -2579,32 +2794,41 @@
     briefingUserToggled = false
     briefingExpanded = true
     try {
-      const res = await startAISwarm({
-        case_id: currentCaseId,
-        case_name: currentCaseName,
-        goal: cleanGoal,
-        follow_up: '',
-        execution_mode: executionMode,
-        intel_policy: normalizeIntelPolicy(intelPolicy),
-        max_concurrency: maxConcurrency,
-        max_steps_per_agent: maxStepsPerAgent,
-        infinite_mode: infiniteMode,
-        max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
-        roles: selectedRoles,
-        role_models: buildRoleModelsPayload(),
-        role_tasks: buildRoleTasksPayload(),
-        synthesis_profile_id: synthesisProfileId,
-        reporter_enabled: reporterEnabled,
-        reporter_interval_sec: reporterIntervalSec,
-        reporter_profile_id: reporterProfileId,
-        skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
-        target_apk: overrideAPK || currentCase?.target_apk || '',
-        package_name: currentCase?.package_name || '',
-        target_so: currentCase?.target_so || '',
-        device_serial: overrideDevice || '',
-        locale: $locale,
-        resume: shouldResume,
-      })
+      const res = await launchAISwarmAsync(
+        {
+          case_id: currentCaseId,
+          case_name: currentCaseName,
+          goal: cleanGoal,
+          follow_up: '',
+          execution_mode: executionMode,
+          intel_policy: normalizeIntelPolicy(intelPolicy),
+          max_concurrency: maxConcurrency,
+          max_steps_per_agent: maxStepsPerAgent,
+          infinite_mode: infiniteMode,
+          max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
+          roles: selectedRoles,
+          role_models: buildRoleModelsPayload(),
+          role_tasks: buildRoleTasksPayload(),
+          synthesis_profile_id: synthesisProfileId,
+          reporter_enabled: reporterEnabled,
+          reporter_interval_sec: reporterIntervalSec,
+          reporter_profile_id: reporterProfileId,
+          skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+          target_apk: overrideAPK || currentCase?.target_apk || '',
+          package_name: currentCase?.package_name || '',
+          target_so: currentCase?.target_so || '',
+          device_serial: overrideDevice || '',
+          locale: $locale,
+          resume: shouldResume,
+        },
+        {
+          onAsyncError: (err) => {
+            if (!destroyed) {
+              toast.error(translate('aiSwarm.toast.startFailed', { error: err?.message || err }))
+            }
+          },
+        },
+      )
       if (destroyed) return
       const laneCount = Array.isArray(res?.lanes) ? res.lanes.length : selectedRoles.length
       toast.success(
@@ -2642,33 +2866,42 @@
     confirmClear = false
     devicePickerOpen = false
     try {
-      await startAISwarm({
-        case_id: currentCaseId,
-        case_name: currentCaseName,
-        goal: effectiveGoal,
-        follow_up: cleanFollowUp,
-        target_roles: targetRoles,
-        execution_mode: executionMode,
-        intel_policy: normalizeIntelPolicy(intelPolicy),
-        max_concurrency: maxConcurrency,
-        max_steps_per_agent: maxStepsPerAgent,
-        infinite_mode: infiniteMode,
-        max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
-        roles: effectiveRoles,
-        role_models: buildRoleModelsPayload(),
-        role_tasks: buildRoleTasksPayload(),
-        synthesis_profile_id: synthesisProfileId,
-        reporter_enabled: reporterEnabled,
-        reporter_interval_sec: reporterIntervalSec,
-        reporter_profile_id: reporterProfileId,
-        skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
-        target_apk: overrideAPK || '',
-        package_name: '',
-        target_so: '',
-        device_serial: overrideDevice || '',
-        locale: $locale,
-        resume: true,
-      })
+      await launchAISwarmAsync(
+        {
+          case_id: currentCaseId,
+          case_name: currentCaseName,
+          goal: effectiveGoal,
+          follow_up: cleanFollowUp,
+          target_roles: targetRoles,
+          execution_mode: executionMode,
+          intel_policy: normalizeIntelPolicy(intelPolicy),
+          max_concurrency: maxConcurrency,
+          max_steps_per_agent: maxStepsPerAgent,
+          infinite_mode: infiniteMode,
+          max_rounds: infiniteMode ? SWARM_ROUNDS_UNLIMITED : 1,
+          roles: effectiveRoles,
+          role_models: buildRoleModelsPayload(),
+          role_tasks: buildRoleTasksPayload(),
+          synthesis_profile_id: synthesisProfileId,
+          reporter_enabled: reporterEnabled,
+          reporter_interval_sec: reporterIntervalSec,
+          reporter_profile_id: reporterProfileId,
+          skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+          target_apk: overrideAPK || '',
+          package_name: '',
+          target_so: '',
+          device_serial: overrideDevice || '',
+          locale: $locale,
+          resume: true,
+        },
+        {
+          onAsyncError: (err) => {
+            if (!destroyed) {
+              toast.error(translate('aiSwarm.toast.startFailed', { error: err?.message || err }))
+            }
+          },
+        },
+      )
       if (destroyed) return
       followUpInput = ''
       overrideAPK = ''
@@ -2810,8 +3043,9 @@
   async function handleCopyText(text, isPath = false) {
     const clean = String(text || '').trim()
     if (!clean) return
+    const displayPath = isPath ? maskLocalPath(clean, $privacyConfig, { isDir: false }) : clean
     const msg = isPath
-      ? translate('aiSwarm.toast.copiedPath', { path: clean })
+      ? translate('aiSwarm.toast.copiedPath', { path: displayPath })
       : translate('aiSwarm.toast.copied')
     await copyToClipboard(clean, msg)
   }
@@ -2878,7 +3112,7 @@
   }
 
   function handleOpenWriteup() {
-    closeSwarmExpandedPane()
+    collapseSwarmOverlays({ closeDrawer: true })
     if (typeof onOpenWriteup === 'function') {
       onOpenWriteup(session)
       return
@@ -4846,7 +5080,7 @@
                         <div class="bb-row" class:is-editing={isEditing} class:is-revised={hasRevision}>
                           <div class="bb-row-top">
                             <span class="tonal-pill v-{blackboardKindVariant(entry.kind)}">
-                              {formatKindLabel(entry.kind)}
+                              {formatKindLabel(entry.kind, $t)}
                             </span>
                             {#if !group.showHeader}
                               <span class="bb-role-tag">{roleShortLabel(entry.role)}</span>
@@ -4996,7 +5230,7 @@
                                     bind:value={bbEditKind}
                                   >
                                     {#each SWARM_BLACKBOARD_KINDS as kindOpt (kindOpt)}
-                                      <option value={kindOpt}>{formatKindLabel(kindOpt)}</option>
+                                      <option value={kindOpt}>{formatKindLabel(kindOpt, $t)}</option>
                                     {/each}
                                   </select>
                                 </label>
@@ -5206,6 +5440,8 @@
           onSaveToNote={handleSaveSynthesisToNote}
           onOpenWriteup={handleOpenWriteup}
           onOpenCallGraph={openCallGraphWarRoom}
+          onOpenInGateway={handleOpenEndpointInGateway}
+          onOpenInRELab={handleOpenAlgoInRELab}
         />
       {:else}
         <div class="surface-section rail-empty-card">
@@ -5387,6 +5623,7 @@
             isZoomed={false}
             onToggleZoom={() => openSwarmExpandedPane({ type: 'graph' })}
             onSelectLane={handleSelectLaneFromGraph}
+            onExportHTML={handleExportCallGraphHTML}
           />
         </div>
       {:else if lanes.length === 0}
@@ -5970,6 +6207,8 @@
         onSaveToNote={handleSaveSynthesisToNote}
         onOpenWriteup={handleOpenWriteup}
         onOpenCallGraph={openCallGraphWarRoom}
+        onOpenInGateway={handleOpenEndpointInGateway}
+        onOpenInRELab={handleOpenAlgoInRELab}
       />
     {/if}
 
@@ -6622,6 +6861,7 @@
               isZoomed={true}
               onToggleZoom={closeSwarmExpandedPane}
               onSelectLane={handleSelectLaneFromZoomedGraph}
+              onExportHTML={handleExportCallGraphHTML}
             />
           </div>
         {:else}
@@ -7649,7 +7889,7 @@
                                 >
                                   <div class="bb-row-top">
                                     <span class="tonal-pill v-{blackboardKindVariant(entry.kind)}">
-                                      {formatKindLabel(entry.kind)}
+                                      {formatKindLabel(entry.kind, $t)}
                                     </span>
                                     {#if !group.showHeader}
                                       <span class="bb-role-tag">{roleShortLabel(entry.role)}</span>
@@ -7828,7 +8068,7 @@
                                           >
                                             {#each SWARM_BLACKBOARD_KINDS as kindOpt (kindOpt)}
                                               <option value={kindOpt}>
-                                                {formatKindLabel(kindOpt)}
+                                                {formatKindLabel(kindOpt, $t)}
                                               </option>
                                             {/each}
                                           </select>
@@ -8064,6 +8304,8 @@
                     onSaveToNote={handleSaveSynthesisToNote}
                     onOpenWriteup={handleOpenWriteup}
                     onOpenCallGraph={handleOpenCallGraphFromZoom}
+                    onOpenInGateway={handleOpenEndpointInGateway}
+                    onOpenInRELab={handleOpenAlgoInRELab}
                   />
                 {:else}
                   <div class="surface-section focus-empty-card">

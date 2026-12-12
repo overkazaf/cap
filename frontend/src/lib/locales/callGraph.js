@@ -204,6 +204,7 @@ export const CALL_GRAPH_MESSAGES = {
     },
     toast: {
       htmlExported: 'Standalone interactive HTML executive brief exported.',
+      htmlSaved: 'Saved interactive HTML brief to {path}.',
       htmlExportFailed: 'Failed to export interactive HTML: {error}',
       copied: 'Copied to clipboard.',
     },
@@ -412,6 +413,7 @@ export const CALL_GRAPH_MESSAGES = {
     },
     toast: {
       htmlExported: '已导出单文件交互式 HTML 逆向总结报告。',
+      htmlSaved: '交互式 HTML 总结报告已保存至 {path}。',
       htmlExportFailed: '导出交互式 HTML 失败：{error}',
       copied: '已复制到剪贴板。',
     },

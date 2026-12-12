@@ -16,6 +16,9 @@ registerMessages('captureDoctor', {
       runDiagnoseOnly: 'Diagnose',
       probeOnly: 'Probe Only',
       stop: 'Stop',
+      stopping: 'Stopping…',
+      copyBundle: 'Copy Bundle',
+      copyBundleTitle: 'Copy 8-point probe snapshot and remediation timeline (privacy-masked)',
       recheckAfterAction: 'I completed this — Re-check',
       openFridaBypass: 'Open Frida SSL Pinning Bypass',
       refreshDevices: 'Refresh Devices',
@@ -97,6 +100,10 @@ registerMessages('captureDoctor', {
       apiUnavailable: 'Capture AI Doctor backend binding is unavailable.',
       probeFailed: 'Probe failed: {error}',
       diagnoseFailed: 'Diagnosis failed: {error}',
+      cancelFailed: 'Failed to cancel diagnosis: {error}',
+    },
+    toast: {
+      bundleCopied: 'Diagnostic bundle copied to clipboard',
     },
     palette: {
       openDoctor: 'AI Capture Auto-Diagnose & Self-Heal',
@@ -118,6 +125,9 @@ registerMessages('captureDoctor', {
       runDiagnoseOnly: '开始 AI 诊断',
       probeOnly: '仅检测',
       stop: '停止',
+      stopping: '正在停止…',
+      copyBundle: '复制诊断包',
+      copyBundleTitle: '复制 8 项实时探针与修复时间线（遵循隐私脱敏设置）',
       recheckAfterAction: '我已完成操作，继续复检',
       openFridaBypass: '前往 Frida 绕过 SSL Pinning',
       refreshDevices: '刷新设备',
@@ -199,6 +209,10 @@ registerMessages('captureDoctor', {
       apiUnavailable: 'Capture AI Doctor 后端接口不可用。',
       probeFailed: '探针检测失败：{error}',
       diagnoseFailed: 'AI 诊断失败：{error}',
+      cancelFailed: '取消诊断失败：{error}',
+    },
+    toast: {
+      bundleCopied: '已复制抓包诊断包到剪贴板',
     },
     palette: {
       openDoctor: 'AI 真机抓包自动诊断与修复',

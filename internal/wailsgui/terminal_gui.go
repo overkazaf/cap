@@ -101,13 +101,20 @@ func validateLocalSystemPath(raw string) (string, error) {
 
 	expanded := expandLeadingTilde(trimmed)
 	cleanPath := filepath.Clean(expanded)
-	if _, err := os.Stat(cleanPath); err != nil {
+	absPath, err := filepath.Abs(cleanPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve absolute path: %w", err)
+	}
+	if _, err := os.Stat(absPath); err != nil {
 		return "", fmt.Errorf("path does not exist: %w", err)
 	}
-	if realPath, err := filepath.EvalSymlinks(cleanPath); err == nil {
+	if realPath, err := filepath.EvalSymlinks(absPath); err == nil {
+		if realAbs, err := filepath.Abs(realPath); err == nil {
+			return realAbs, nil
+		}
 		return realPath, nil
 	}
-	return cleanPath, nil
+	return absPath, nil
 }
 
 func expandLeadingTilde(p string) string {
@@ -129,13 +136,19 @@ func launchOpenFileInSystem(target string) error {
 	var cmd *exec.Cmd
 	switch goruntime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", target)
+		cmd = exec.Command("open", "--", target)
 	case "windows":
-		cmd = exec.Command("cmd", "/c", "start", "", target)
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", target)
 	default:
 		cmd = exec.Command("xdg-open", target)
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 // buildNativeSaveFileFilters returns darwin-safe SaveFileDialog filters.

@@ -1025,3 +1025,49 @@ func TestGetTraceMermaidCacheBlackboardKindsAndNewAIExpertTools(t *testing.T) {
 	}
 	_ = cryptolab.ListOperations()
 }
+
+func TestAuditFixesGatewayConfigAndSystemPathAbs(t *testing.T) {
+	// 1. Existing gateway/config.json listen_addr must NOT be overwritten by settings["gateway_addr"],
+	//    and CapturePayloads defaults to true.
+	app, _ := newHardeningApp(t)
+	gwDir := filepath.Join(app.certDir, "gateway")
+	if err := os.MkdirAll(gwDir, 0o755); err != nil {
+		t.Fatalf("mkdir gateway dir: %v", err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(gwDir, "config.json"),
+		[]byte(`{"listen_addr":"127.0.0.1:19090","max_logs":300}`),
+		0o600,
+	); err != nil {
+		t.Fatalf("write config.json: %v", err)
+	}
+	app.mu.Lock()
+	app.settings["gateway_addr"] = "127.0.0.1:19999"
+	app.mu.Unlock()
+
+	cfg := app.GetGatewayConfig()
+	if cfg.ListenAddr != "127.0.0.1:19090" {
+		t.Fatalf("expected existing config.json listen_addr 127.0.0.1:19090 to be preserved, got %q", cfg.ListenAddr)
+	}
+	if !cfg.CapturePayloads {
+		t.Fatalf("expected GetGatewayConfig().CapturePayloads == true on legacy config.json")
+	}
+
+	// 2. validateLocalSystemPath resolves leading-dash relative filenames to absolute paths.
+	dashDir := t.TempDir()
+	dashFile := filepath.Join(dashDir, "-dash-file.txt")
+	if err := os.WriteFile(dashFile, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write dash file: %v", err)
+	}
+	t.Chdir(dashDir)
+	resolved, err := validateLocalSystemPath("-dash-file.txt")
+	if err != nil {
+		t.Fatalf("validateLocalSystemPath(-dash-file.txt): %v", err)
+	}
+	if !filepath.IsAbs(resolved) {
+		t.Fatalf("expected absolute path from validateLocalSystemPath, got %q", resolved)
+	}
+	if strings.HasPrefix(resolved, "-") {
+		t.Fatalf("resolved path must not start with '-': %q", resolved)
+	}
+}

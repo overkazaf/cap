@@ -186,11 +186,19 @@
     'entitlements',
     'entitlements_summary',
     'entitlement_keys',
+    'entitlements_app_id',
+    'entitlements_team',
+    'entitlements_get_task_allow',
+    'entitlements_aps_env',
+    'entitlements_keychain_groups',
+    'entitlements_app_groups',
+    'entitlements_associated_domains',
     'ats',
     'ats_policy',
     'ats_allows_arbitrary_loads',
     'ns_app_transport_security',
     'ats_exceptions',
+    'ats_exception_domains',
     'pie',
     'nx',
     'arc',
@@ -267,9 +275,36 @@
           .map((s) => s.trim())
           .filter(Boolean)
       : []
-    const entitlements = String(
+    const entitlementParts = []
+    const legacyEnt = String(
       extra.entitlements || extra.entitlements_summary || extra.entitlement_keys || '',
     ).trim()
+    if (legacyEnt) entitlementParts.push(legacyEnt)
+    if (String(extra.entitlements_app_id || '').trim()) {
+      entitlementParts.push(`app-id=${String(extra.entitlements_app_id).trim()}`)
+    }
+    if (String(extra.entitlements_team || '').trim()) {
+      entitlementParts.push(`team=${String(extra.entitlements_team).trim()}`)
+    }
+    if (
+      extra.entitlements_get_task_allow !== undefined &&
+      String(extra.entitlements_get_task_allow).trim() !== ''
+    ) {
+      entitlementParts.push(`get-task-allow=${String(extra.entitlements_get_task_allow).trim()}`)
+    }
+    if (String(extra.entitlements_aps_env || '').trim()) {
+      entitlementParts.push(`aps=${String(extra.entitlements_aps_env).trim()}`)
+    }
+    if (String(extra.entitlements_keychain_groups || '').trim()) {
+      entitlementParts.push(`keychain=${String(extra.entitlements_keychain_groups).trim()}`)
+    }
+    if (String(extra.entitlements_app_groups || '').trim()) {
+      entitlementParts.push(`app-groups=${String(extra.entitlements_app_groups).trim()}`)
+    }
+    if (String(extra.entitlements_associated_domains || '').trim()) {
+      entitlementParts.push(`domains=${String(extra.entitlements_associated_domains).trim()}`)
+    }
+    const entitlements = entitlementParts.filter(Boolean).join(' · ')
     const atsParts = []
     if (extra.ats) atsParts.push(String(extra.ats).trim())
     if (extra.ats_policy) atsParts.push(String(extra.ats_policy).trim())
@@ -278,6 +313,9 @@
     }
     if (extra.ns_app_transport_security) atsParts.push(String(extra.ns_app_transport_security).trim())
     if (extra.ats_exceptions) atsParts.push(String(extra.ats_exceptions).trim())
+    if (String(extra.ats_exception_domains || '').trim()) {
+      atsParts.push(`exceptions=${String(extra.ats_exception_domains).trim()}`)
+    }
     const ats = atsParts.filter(Boolean).join(' · ')
     const mitigations = []
     if (extra.pie !== undefined) mitigations.push({ label: 'PIE', enabled: extra.pie === 'true' })

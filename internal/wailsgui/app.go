@@ -108,6 +108,7 @@ type App struct {
 
 	aiDiagMu     sync.Mutex
 	aiDiagCancel context.CancelFunc
+	aiDiagSeq    uint64
 
 	termMu   sync.Mutex
 	termRuns map[string]*activeTerminalRun

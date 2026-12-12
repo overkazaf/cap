@@ -403,3 +403,71 @@ def enumerate_devices():
 		t.Fatalf("expected 0 remaining workers after Close(), got %d", remaining)
 	}
 }
+
+func TestGatewayConfigCapturePayloadsDefaultsAndPersistence(t *testing.T) {
+	// 1. Fresh install: NewManager initializes CapturePayloads to true.
+	freshDir := t.TempDir()
+	freshMgr, err := NewManager(freshDir)
+	if err != nil {
+		t.Fatalf("NewManager(fresh): %v", err)
+	}
+	defer func() { _ = freshMgr.Shutdown() }()
+
+	freshCfg := freshMgr.GetConfig()
+	if !freshCfg.CapturePayloads {
+		t.Fatalf("expected fresh NewManager GetConfig().CapturePayloads == true, got false")
+	}
+	if !freshMgr.CapturePayloadsEnabled() {
+		t.Fatalf("expected fresh NewManager CapturePayloadsEnabled() == true, got false")
+	}
+
+	// 2. Legacy config.json without "capture_payloads" key preserves default true.
+	legacyDir := t.TempDir()
+	legacyGWDir := filepath.Join(legacyDir, "gateway")
+	if err := os.MkdirAll(legacyGWDir, 0o755); err != nil {
+		t.Fatalf("mkdir legacy gateway dir: %v", err)
+	}
+	legacyJSON := `{"listen_addr":"127.0.0.1:9191","max_logs":250}`
+	if err := os.WriteFile(filepath.Join(legacyGWDir, fileGatewayConfig), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy config.json: %v", err)
+	}
+	legacyMgr, err := NewManager(legacyDir)
+	if err != nil {
+		t.Fatalf("NewManager(legacy): %v", err)
+	}
+	defer func() { _ = legacyMgr.Shutdown() }()
+
+	legacyCfg := legacyMgr.GetConfig()
+	if legacyCfg.ListenAddr != "127.0.0.1:9191" || legacyCfg.MaxLogs != 250 {
+		t.Fatalf("unexpected legacy config fields: %+v", legacyCfg)
+	}
+	if !legacyCfg.CapturePayloads || !legacyMgr.CapturePayloadsEnabled() {
+		t.Fatalf("expected legacy config without capture_payloads to default to true, got cfg=%v enabled=%v",
+			legacyCfg.CapturePayloads, legacyMgr.CapturePayloadsEnabled())
+	}
+
+	// 3. Explicit "capture_payloads": false in config.json preserves false.
+	disabledDir := t.TempDir()
+	disabledGWDir := filepath.Join(disabledDir, "gateway")
+	if err := os.MkdirAll(disabledGWDir, 0o755); err != nil {
+		t.Fatalf("mkdir disabled gateway dir: %v", err)
+	}
+	disabledJSON := `{"listen_addr":"127.0.0.1:9292","capture_payloads":false}`
+	if err := os.WriteFile(filepath.Join(disabledGWDir, fileGatewayConfig), []byte(disabledJSON), 0o600); err != nil {
+		t.Fatalf("write disabled config.json: %v", err)
+	}
+	disabledMgr, err := NewManager(disabledDir)
+	if err != nil {
+		t.Fatalf("NewManager(disabled): %v", err)
+	}
+	defer func() { _ = disabledMgr.Shutdown() }()
+
+	disabledCfg := disabledMgr.GetConfig()
+	if disabledCfg.ListenAddr != "127.0.0.1:9292" {
+		t.Fatalf("unexpected listen_addr: %q", disabledCfg.ListenAddr)
+	}
+	if disabledCfg.CapturePayloads || disabledMgr.CapturePayloadsEnabled() {
+		t.Fatalf("expected explicit capture_payloads:false to stay false, got cfg=%v enabled=%v",
+			disabledCfg.CapturePayloads, disabledMgr.CapturePayloadsEnabled())
+	}
+}

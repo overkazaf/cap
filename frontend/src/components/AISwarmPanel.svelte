@@ -2830,7 +2830,9 @@
         },
       )
       if (destroyed) return
-      const laneCount = Array.isArray(res?.lanes) ? res.lanes.length : selectedRoles.length
+      const laneCount = Array.isArray(res?.session?.lanes)
+        ? res.session.lanes.length
+        : selectedRoles.length
       toast.success(
         shouldResume
           ? translate('aiSwarm.toast.resumed')

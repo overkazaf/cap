@@ -56,7 +56,7 @@ func (a *App) ensureGatewayManager() (*gateway.Manager, error) {
 	gwCfgPath := ""
 	hadGatewayFile := false
 	if strings.TrimSpace(capDir) != "" {
-		gwCfgPath = filepath.Join(capDir, "gateway", "gateway.json")
+		gwCfgPath = filepath.Join(capDir, "gateway", "config.json")
 		if _, err := os.Stat(gwCfgPath); err == nil {
 			hadGatewayFile = true
 		}
@@ -104,7 +104,7 @@ func (a *App) GetGatewayStatus() gateway.GatewayStats {
 func (a *App) GetGatewayConfig() gateway.GatewayConfig {
 	mgr, err := a.ensureGatewayManager()
 	if err != nil {
-		return gateway.GatewayConfig{ListenAddr: gateway.DefaultListenAddr}
+		return gateway.DefaultGatewayConfig()
 	}
 	return mgr.GetConfig()
 }

@@ -145,6 +145,8 @@ func (a *App) DiagnoseAndFixWithAI(req ai.DiagnoseRequest) (*ai.DiagnoseResult, 
 
 	a.aiDiagMu.Lock()
 	prevCancel := a.aiDiagCancel
+	a.aiDiagSeq++
+	mySeq := a.aiDiagSeq
 	a.aiDiagCancel = cancel
 	a.aiDiagMu.Unlock()
 	if prevCancel != nil {
@@ -154,7 +156,9 @@ func (a *App) DiagnoseAndFixWithAI(req ai.DiagnoseRequest) (*ai.DiagnoseResult, 
 	defer func() {
 		cancel()
 		a.aiDiagMu.Lock()
-		a.aiDiagCancel = nil
+		if a.aiDiagSeq == mySeq {
+			a.aiDiagCancel = nil
+		}
 		a.aiDiagMu.Unlock()
 	}()
 	return mgr.DiagnoseAndFix(ctx, req)

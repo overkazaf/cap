@@ -113,10 +113,7 @@ func NewManager(capDir string) (*Manager, error) {
 
 	m := &Manager{
 		dir: gwDir,
-		cfg: GatewayConfig{
-			ListenAddr: DefaultListenAddr,
-			MaxLogs:    DefaultMaxLogs,
-		},
+		cfg: DefaultGatewayConfig(),
 		proxies: NewProxyPool(ProxyPoolConfig{
 			Strategy:        StrategyRoundRobin,
 			FailoverRetries: DefaultFailoverRetries,
@@ -1138,7 +1135,7 @@ func (m *Manager) Stats() GatewayStats {
 
 func (m *Manager) loadFromDisk() {
 	if raw, err := os.ReadFile(filepath.Join(m.dir, fileGatewayConfig)); err == nil {
-		var cfg GatewayConfig
+		cfg := DefaultGatewayConfig()
 		if json.Unmarshal(raw, &cfg) == nil {
 			m.cfg = normalizeGatewayConfig(cfg)
 		}

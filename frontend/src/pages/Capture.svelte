@@ -1009,8 +1009,10 @@
         const pem = await api.GetCACertPEM()
         if (pem) {
           if (api?.SaveTextWithDialog) {
-            await api.SaveTextWithDialog('cap-ca.crt', pem)
-            toast.success(translate('core.capture.toast.exportedCaPem'))
+            const saved = await api.SaveTextWithDialog('cap-ca.crt', pem)
+            if (saved) {
+              toast.success(translate('core.capture.toast.exportedCaPem'))
+            }
             return
           }
           await copyToClipboard(pem, translate('core.capture.toast.copiedCaPem'))

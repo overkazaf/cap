@@ -704,6 +704,7 @@ func startPersistentFridaWorker(ctx context.Context, p *SignerProvider, pythonPa
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
 		cancel()
 		_ = os.Remove(tmpPath)
 		return nil, fmt.Errorf("frida rpc stdout pipe: %w", err)
@@ -712,6 +713,8 @@ func startPersistentFridaWorker(ctx context.Context, p *SignerProvider, pythonPa
 	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
 		cancel()
 		_ = os.Remove(tmpPath)
 		return nil, fmt.Errorf("start frida rpc worker (%s): %w", pythonPath, err)

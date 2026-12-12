@@ -7,6 +7,10 @@
   import Button from '../components/Button.svelte'
   import EmptyState from '../components/EmptyState.svelte'
   import SplitPane from '../components/SplitPane.svelte'
+  import SearchInput from '../components/ui/SearchInput.svelte'
+  import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
+  import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
   import { toast } from '../lib/toast.js'
   import { formatTime } from '../lib/format.js'
 
@@ -59,6 +63,8 @@
   let bpMockStatus = 200
   let bpMockHeadersText = 'Content-Type: application/json'
   let bpMockRespBody = ''
+  let bpViewMode = 'edit' // 'edit' | 'inspect'
+  let bpInspectTab = 'http' // 'http' | 'body'
   let resolvingBP = false
 
   function getBpPhase(bp) {
@@ -448,6 +454,58 @@
 
   $: enabledCount = rules.filter((r) => r.enabled).length
   $: currentActionMeta = getActionMeta(eActionType, $t)
+  $: typeFilterItems = [
+    { id: 'all', label: $t('tools.rules.filterAll'), count: rules.length || undefined },
+    ...actionTypes.slice(0, 5).map((at) => ({
+      id: at.value,
+      label: at.label,
+    })),
+  ]
+  $: bpViewTabItems = [
+    { id: 'edit', label: $t('tools.rules.edit'), icon: 'edit' },
+    { id: 'inspect', label: $t('ui.summary'), icon: 'eye' },
+  ]
+  $: bpInspectTabs = [
+    { id: 'http', label: 'HTTP' },
+    { id: 'body', label: $t('tools.rules.body') },
+  ]
+  $: bpInspectContent = buildBpInspectContent(
+    bpPhase,
+    bpInspectTab,
+    bpMethod,
+    bpURL,
+    bpHeadersText,
+    bpBody,
+    bpRespStatus,
+    bpRespHeadersText,
+    bpRespBody
+  )
+
+  function prettyTryJson(raw) {
+    const str = String(raw || '')
+    if (!str.trim()) return ''
+    try {
+      return JSON.stringify(JSON.parse(str), null, 2)
+    } catch (_) {
+      return str
+    }
+  }
+
+  function buildBpInspectContent(phase, tab, method, url, reqHdrs, reqBody, respStatus, respHdrs, respBody) {
+    if (tab === 'body') {
+      return prettyTryJson(phase === 'response' ? respBody : reqBody)
+    }
+    if (phase === 'response') {
+      const start = `HTTP/1.1 ${respStatus || 200}`
+      const hdrs = String(respHdrs || '').trim()
+      const body = String(respBody || '')
+      return [start, hdrs, '', body].filter((v, i) => i === 2 || v !== '').join('\n')
+    }
+    const start = `${method || 'GET'} ${url || '/'} HTTP/1.1`
+    const hdrs = String(reqHdrs || '').trim()
+    const body = String(reqBody || '')
+    return [start, hdrs, '', body].filter((v, i) => i === 2 || v !== '').join('\n')
+  }
 
   onMount(() => {
     loadRules()
@@ -517,35 +575,18 @@
 
       <!-- Search & Action Type Filter -->
       <div class="list-filters">
-        <div class="search-wrap">
-          <Icon name="search" size={13} />
-          <input
-            type="text"
-            class="search-input"
-            bind:value={searchQuery}
-            placeholder={$t('tools.rules.filterPlaceholder')}
-          />
-          {#if searchQuery}
-            <button type="button" class="icon-clear" title={$t('common.actions.clear')} on:click={() => (searchQuery = '')}>
-              <Icon name="x" size={12} />
-            </button>
-          {/if}
-        </div>
-        <div class="type-pills">
-          <button type="button" class="type-pill" class:active={typeFilter === 'all'} on:click={() => (typeFilter = 'all')}>
-            {$t('tools.rules.filterAll')}
-          </button>
-          {#each actionTypes.slice(0, 5) as at}
-            <button
-              type="button"
-              class="type-pill"
-              class:active={typeFilter === at.value}
-              on:click={() => (typeFilter = typeFilter === at.value ? 'all' : at.value)}
-            >
-              {at.label}
-            </button>
-          {/each}
-        </div>
+        <SearchInput
+          size="xs"
+          bind:value={searchQuery}
+          placeholder={$t('tools.rules.filterPlaceholder')}
+        />
+        <SegmentedTabs
+          variant="pill"
+          size="xs"
+          bind:active={typeFilter}
+          items={typeFilterItems}
+          ariaLabel={$t('tools.rules.title')}
+        />
       </div>
 
       <!-- Rules List -->
@@ -553,10 +594,12 @@
         {#each filteredRules as r (r.id)}
           {@const meta = getActionMeta(r.action?.type, $t)}
           <div class="rule-row" class:selected={editRule?.id === r.id} class:disabled={!r.enabled}>
-            <label class="switch" title={r.enabled ? $t('tools.rules.disableRuleTitle') : $t('tools.rules.enableRuleTitle')}>
-              <input type="checkbox" checked={r.enabled} on:change={() => toggleRuleEnabled(r)} />
-              <span class="switch-track"></span>
-            </label>
+            <ToggleSwitch
+              size="xs"
+              checked={Boolean(r.enabled)}
+              ariaLabel={r.enabled ? $t('tools.rules.disableRuleTitle') : $t('tools.rules.enableRuleTitle')}
+              on:change={() => toggleRuleEnabled(r)}
+            />
 
             <button type="button" class="rule-select" on:click={() => selectRule(r)}>
               <div class="rule-top">
@@ -626,56 +669,96 @@
           {#if bpPhase === 'response'}
             <div class="form-card cap-card">
               <div class="card-head">
-                <span class="card-title">{$t('tools.rules.interceptedResponse')}</span>
-                <span class="card-hint mono tabular-nums">{$t('tools.rules.capturedAt', { time: formatTime(selectedBP.timestamp) })}</span>
+                <div class="card-head-left">
+                  <span class="card-title">{$t('tools.rules.interceptedResponse')}</span>
+                  <span class="card-hint mono tabular-nums">{$t('tools.rules.capturedAt', { time: formatTime(selectedBP.timestamp) })}</span>
+                </div>
+                <SegmentedTabs
+                  variant="segmented"
+                  size="xs"
+                  bind:active={bpViewMode}
+                  items={bpViewTabItems}
+                />
               </div>
               <div class="bp-req-context">
                 <Badge variant="method" method={selectedBP.method || 'GET'} size="xs" />
                 <span class="mono truncate" title={selectedBP.url}>{selectedBP.url}</span>
               </div>
-              <div class="form-field small">
-                <label class="f-label" for="bp-resp-status">{$t('tools.rules.httpStatusCode')}</label>
-                <input id="bp-resp-status" type="number" class="cap-input mono tabular-nums" bind:value={bpRespStatus} />
-              </div>
-              <div class="form-field">
-                <label class="f-label" for="bp-resp-headers">{$t('tools.rules.responseHeadersLabel')}</label>
-                <textarea id="bp-resp-headers" class="cap-textarea mono" rows="5" bind:value={bpRespHeadersText}></textarea>
-              </div>
-              <div class="form-field">
-                <div class="label-row">
-                  <label class="f-label" for="bp-resp-body">{$t('tools.rules.responseBodyLabel')}</label>
-                  <button type="button" class="mini-action" on:click={() => formatJsonField('bp-resp')}>{$t('tools.rules.formatJson')}</button>
+              {#if bpViewMode === 'inspect'}
+                <CodePayloadViewer
+                  content={bpInspectContent}
+                  tabs={bpInspectTabs}
+                  bind:activeTab={bpInspectTab}
+                  language={bpInspectTab === 'body' ? 'json' : 'http'}
+                  searchable
+                  filename={`breakpoint-response-${selectedBP.id}.txt`}
+                  maxHeight="420px"
+                />
+              {:else}
+                <div class="form-field small">
+                  <label class="f-label" for="bp-resp-status">{$t('tools.rules.httpStatusCode')}</label>
+                  <input id="bp-resp-status" type="number" class="cap-input mono tabular-nums" bind:value={bpRespStatus} />
                 </div>
-                <textarea id="bp-resp-body" class="cap-textarea mono" rows="8" bind:value={bpRespBody}></textarea>
-              </div>
+                <div class="form-field">
+                  <label class="f-label" for="bp-resp-headers">{$t('tools.rules.responseHeadersLabel')}</label>
+                  <textarea id="bp-resp-headers" class="cap-textarea mono" rows="5" bind:value={bpRespHeadersText}></textarea>
+                </div>
+                <div class="form-field">
+                  <div class="label-row">
+                    <label class="f-label" for="bp-resp-body">{$t('tools.rules.responseBodyLabel')}</label>
+                    <button type="button" class="mini-action" on:click={() => formatJsonField('bp-resp')}>{$t('tools.rules.formatJson')}</button>
+                  </div>
+                  <textarea id="bp-resp-body" class="cap-textarea mono" rows="8" bind:value={bpRespBody}></textarea>
+                </div>
+              {/if}
             </div>
           {:else}
             <div class="form-card cap-card">
               <div class="card-head">
-                <span class="card-title">{$t('tools.rules.interceptedPayload')}</span>
-                <span class="card-hint mono tabular-nums">{$t('tools.rules.capturedAt', { time: formatTime(selectedBP.timestamp) })}</span>
+                <div class="card-head-left">
+                  <span class="card-title">{$t('tools.rules.interceptedPayload')}</span>
+                  <span class="card-hint mono tabular-nums">{$t('tools.rules.capturedAt', { time: formatTime(selectedBP.timestamp) })}</span>
+                </div>
+                <SegmentedTabs
+                  variant="segmented"
+                  size="xs"
+                  bind:active={bpViewMode}
+                  items={bpViewTabItems}
+                />
               </div>
-              <div class="form-grid-2">
+              {#if bpViewMode === 'inspect'}
+                <CodePayloadViewer
+                  content={bpInspectContent}
+                  tabs={bpInspectTabs}
+                  bind:activeTab={bpInspectTab}
+                  language={bpInspectTab === 'body' ? 'json' : 'http'}
+                  searchable
+                  filename={`breakpoint-request-${selectedBP.id}.txt`}
+                  maxHeight="360px"
+                />
+              {:else}
+                <div class="form-grid-2">
+                  <div class="form-field">
+                    <label class="f-label" for="bp-method">{$t('tools.rules.method')}</label>
+                    <input id="bp-method" type="text" class="cap-input mono" bind:value={bpMethod} />
+                  </div>
+                  <div class="form-field span-2">
+                    <label class="f-label" for="bp-url">{$t('tools.rules.url')}</label>
+                    <input id="bp-url" type="text" class="cap-input mono" bind:value={bpURL} />
+                  </div>
+                </div>
                 <div class="form-field">
-                  <label class="f-label" for="bp-method">{$t('tools.rules.method')}</label>
-                  <input id="bp-method" type="text" class="cap-input mono" bind:value={bpMethod} />
+                  <label class="f-label" for="bp-headers">{$t('tools.rules.headersPerLine')}</label>
+                  <textarea id="bp-headers" class="cap-textarea mono" rows="5" bind:value={bpHeadersText}></textarea>
                 </div>
-                <div class="form-field span-2">
-                  <label class="f-label" for="bp-url">{$t('tools.rules.url')}</label>
-                  <input id="bp-url" type="text" class="cap-input mono" bind:value={bpURL} />
+                <div class="form-field">
+                  <div class="label-row">
+                    <label class="f-label" for="bp-body">{$t('tools.rules.body')}</label>
+                    <button type="button" class="mini-action" on:click={() => formatJsonField('bp-req')}>{$t('tools.rules.formatJson')}</button>
+                  </div>
+                  <textarea id="bp-body" class="cap-textarea mono" rows="6" bind:value={bpBody}></textarea>
                 </div>
-              </div>
-              <div class="form-field">
-                <label class="f-label" for="bp-headers">{$t('tools.rules.headersPerLine')}</label>
-                <textarea id="bp-headers" class="cap-textarea mono" rows="5" bind:value={bpHeadersText}></textarea>
-              </div>
-              <div class="form-field">
-                <div class="label-row">
-                  <label class="f-label" for="bp-body">{$t('tools.rules.body')}</label>
-                  <button type="button" class="mini-action" on:click={() => formatJsonField('bp-req')}>{$t('tools.rules.formatJson')}</button>
-                </div>
-                <textarea id="bp-body" class="cap-textarea mono" rows="6" bind:value={bpBody}></textarea>
-              </div>
+              {/if}
             </div>
 
             <div class="form-card cap-card">
@@ -738,13 +821,11 @@
           <div class="form-card cap-card">
             <div class="card-head">
               <span class="card-title">{$t('tools.rules.general')}</span>
-              <label class="inline-switch-label">
-                <span>{eEnabled ? $t('tools.rules.active') : $t('tools.rules.disabled')}</span>
-                <span class="switch">
-                  <input type="checkbox" bind:checked={eEnabled} />
-                  <span class="switch-track"></span>
-                </span>
-              </label>
+              <ToggleSwitch
+                size="sm"
+                bind:checked={eEnabled}
+                label={eEnabled ? $t('tools.rules.active') : $t('tools.rules.disabled')}
+              />
             </div>
             <div class="general-grid">
               <div class="form-field flex-1">
@@ -886,20 +967,22 @@
 
             {:else if eActionType === 'breakpoint'}
               <div class="bp-checks">
-                <label class="check-card">
-                  <input type="checkbox" bind:checked={eBreakReq} />
-                  <div>
-                    <div class="check-title">{$t('tools.rules.pauseOnRequest')}</div>
-                    <div class="check-desc">{$t('tools.rules.pauseOnRequestDesc')}</div>
-                  </div>
-                </label>
-                <label class="check-card">
-                  <input type="checkbox" bind:checked={eBreakResp} />
-                  <div>
-                    <div class="check-title">{$t('tools.rules.pauseOnResponse')}</div>
-                    <div class="check-desc">{$t('tools.rules.pauseOnResponseDesc')}</div>
-                  </div>
-                </label>
+                <div class="check-card">
+                  <ToggleSwitch
+                    size="sm"
+                    bind:checked={eBreakReq}
+                    label={$t('tools.rules.pauseOnRequest')}
+                    description={$t('tools.rules.pauseOnRequestDesc')}
+                  />
+                </div>
+                <div class="check-card">
+                  <ToggleSwitch
+                    size="sm"
+                    bind:checked={eBreakResp}
+                    label={$t('tools.rules.pauseOnResponse')}
+                    description={$t('tools.rules.pauseOnResponseDesc')}
+                  />
+                </div>
               </div>
             {/if}
           </div>
@@ -1103,76 +1186,6 @@
     flex-shrink: 0;
   }
 
-  .search-wrap {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 28px;
-    padding: 0 8px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    color: var(--text-muted);
-  }
-
-  .search-wrap:focus-within {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
-  .search-input {
-    border: none;
-    background: transparent;
-    outline: none;
-    flex: 1;
-    min-width: 0;
-    font-size: var(--text-xs);
-    color: var(--text-primary);
-  }
-
-  .icon-clear {
-    border: none;
-    background: transparent;
-    color: var(--text-faint);
-    cursor: pointer;
-    display: flex;
-    padding: 2px;
-  }
-
-  .icon-clear:hover {
-    color: var(--text-primary);
-  }
-
-  .type-pills {
-    display: flex;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
-
-  .type-pill {
-    padding: 2px 7px;
-    height: 21px;
-    font-size: 10.5px;
-    font-weight: 500;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-muted);
-    cursor: pointer;
-    transition: all var(--transition-fast);
-  }
-
-  .type-pill:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .type-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
-
   /* Rules List */
   .rules-scroll {
     flex: 1;
@@ -1276,58 +1289,6 @@
     color: var(--text-primary);
   }
 
-  /* Toggle Switch */
-  .switch {
-    position: relative;
-    display: inline-block;
-    width: 30px;
-    height: 17px;
-    flex-shrink: 0;
-    cursor: pointer;
-  }
-
-  .switch input {
-    opacity: 0;
-    width: 0;
-    height: 0;
-    position: absolute;
-  }
-
-  .switch-track {
-    position: absolute;
-    inset: 0;
-    border-radius: var(--radius-full);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-strong);
-    transition: background var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .switch-track::after {
-    content: '';
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 11px;
-    height: 11px;
-    border-radius: 50%;
-    background: var(--text-muted);
-    transition: transform var(--transition-fast), background var(--transition-fast);
-  }
-
-  .switch input:checked + .switch-track {
-    background: var(--status-success-bg);
-    border-color: var(--status-success-border);
-  }
-
-  .switch input:checked + .switch-track::after {
-    transform: translateX(13px);
-    background: var(--status-success);
-  }
-
-  .switch input:focus-visible + .switch-track {
-    box-shadow: var(--focus-ring);
-  }
-
   /* Right Editor Pane */
   .editor-pane {
     height: 100%;
@@ -1413,15 +1374,6 @@
     color: var(--text-muted);
   }
 
-  .inline-switch-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-
   .general-grid {
     display: flex;
     gap: 12px;
@@ -1501,25 +1453,6 @@
     text-decoration: underline;
   }
 
-  .cap-textarea {
-    width: 100%;
-    padding: 8px 10px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    line-height: 1.55;
-    resize: vertical;
-    outline: none;
-    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
-  }
-
-  .cap-textarea:focus {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
   /* Action Selector Grid */
   .action-selector {
     display: grid;
@@ -1570,23 +1503,10 @@
   .check-card {
     display: flex;
     align-items: flex-start;
-    gap: 10px;
     padding: 10px 12px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-default);
     background: var(--bg-input);
-    cursor: pointer;
-  }
-
-  .check-card input {
-    margin-top: 2px;
-    accent-color: var(--accent);
-  }
-
-  .check-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
   }
 
   .bp-req-context {
@@ -1600,11 +1520,5 @@
     font-size: var(--text-xs);
     color: var(--text-secondary);
     min-width: 0;
-  }
-
-  .check-desc {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    margin-top: 2px;
   }
 </style>

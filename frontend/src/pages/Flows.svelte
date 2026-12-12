@@ -8,25 +8,15 @@
   import '../lib/locales/core.js'
   import '../lib/locales/copilot.js'
   import { t, translate } from '../lib/i18n.js'
+  import { navigate } from '../lib/navigation.js'
   import { flowsState as FS } from '../lib/captureState.js'
   import { formatBytes, formatDuration, formatTime, copyToClipboard } from '../lib/format.js'
   import { isEditableTarget } from '../lib/shortcuts.js'
-  import { navigate } from '../lib/navigation.js'
-  import { openGatewayPublishFlow } from '../lib/gatewayState.js'
-  import { openRecon } from '../lib/reconState.js'
-  import { openRELabCrypto } from '../lib/reLabState.js'
-  import { openFridaStudio } from '../lib/fridaState.js'
-  import { openNoteDrawer, openCase3DBlackboard, activeRECase } from '../lib/notebookState.js'
+  import { activeRECase } from '../lib/notebookState.js'
   import { openParityCheck } from '../lib/pipelineState.js'
   import { activeWorkspace, workspaceScopeFlows } from '../lib/workspaceState.js'
   import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
-  import { openAICopilot } from '../lib/aiAgentState.js'
-  import {
-    breakthroughDossier,
-    deepTraceHandoff,
-    openBreakthroughDiscover,
-    openBreakthroughForFlow,
-  } from '../lib/breakthroughState.js'
+  import { breakthroughDossier } from '../lib/breakthroughState.js'
   import {
     copilotFlowFilter,
     copilotFlowSelectRequest,
@@ -35,6 +25,19 @@
   } from '../lib/copilotState.js'
   import { toast } from '../lib/toast.js'
   import { registerCommands } from '../lib/commandPalette.js'
+  import { saveTextArtifact } from '../lib/exportUtils.js'
+  import {
+    handoffToBreakthrough,
+    handoffToCopilot,
+    handoffToCryptoLab,
+    handoffToDeepTrace,
+    handoffToFrida,
+    handoffToGateway,
+    handoffToNote,
+    handoffToRecon,
+    handoffTo3DBlackboard,
+  } from '../lib/reHandoff.js'
+  import { refreshDevicesShared, pickPreferredDevice } from '../lib/workbenchContext.js'
 
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
@@ -43,6 +46,11 @@
   import Kbd from '../components/Kbd.svelte'
   import SplitPane from '../components/SplitPane.svelte'
   import PluginWorkbench from '../components/PluginWorkbench.svelte'
+  import SearchInput from '../components/ui/SearchInput.svelte'
+  import PathPickerInput from '../components/ui/PathPickerInput.svelte'
+  import REHandoffBar from '../components/ui/REHandoffBar.svelte'
+  import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
 
   const appApi = () => window?.go?.wailsgui?.App
 
@@ -74,7 +82,7 @@
   function openFlowInRecon(flow) {
     const host = extractFlowReconHost(flow)
     if (!host) return
-    openRecon({ target: host, tab: 'domain', autoRun: true })
+    handoffToRecon({ target: host, tab: 'domain', autoRun: true })
   }
 
   function pinFlowToNotes(flow) {
@@ -82,7 +90,7 @@
     const signList = Array.isArray(flow.sign_params) && flow.sign_params.length > 0
       ? ` · sign: ${flow.sign_params.join(', ')}`
       : ''
-    openNoteDrawer({
+    handoffToNote({
       tab: 'artifact',
       kind: 'api',
       label: `${flow.method || 'HTTP'} ${flow.path || flow.host || 'endpoint'}`.slice(0, 80),
@@ -103,6 +111,11 @@
   let filterType = FS.filterType
   let filterSearch = FS.filterSearch
 
+  // Progressive disclosure & overflow menus
+  let filtersOpen = false
+  let moreMenuOpen = false
+  let moreMenuEl = null
+
   // Workspace layout & modes
   let viewMode = FS.viewMode || 'list' // 'list' | 'grouped'
   let splitDirection = FS.splitDirection || 'horizontal' // 'horizontal' | 'vertical'
@@ -113,7 +126,6 @@
 
   // Inspector sub-states
   let bodyFormat = 'auto' // 'auto' | 'json' | 'xml' | 'jwt' | 'b64' | 'proto' | 'hex' | 'raw'
-  let bodySearch = ''
   let headerSearch = ''
   let reqHex = ''
   let respHex = ''
@@ -566,7 +578,6 @@
         rightPanel = 'detail'
       }
       bodyFormat = 'auto'
-      bodySearch = ''
       headerSearch = ''
       signResults = []
       replayResult = null
@@ -623,12 +634,11 @@
       const code = await api.ExportAgent()
       exportLang = 'jsonl'
       exportCode = code
-      if (selectedFlow) {
-        activeTab = 'export'
-        rightPanel = 'detail'
-      } else {
-        await copyToClipboard(code, translate('core.flows.toast.copiedJsonl'))
-      }
+      await saveTextArtifact({
+        filename: 'cap-flows.jsonl',
+        content: code,
+        mime: 'application/x-ndjson;charset=utf-8',
+      })
     } catch (e) {
       toast.error(translate('core.flows.toast.exportJsonlFailed', { err: e }))
     }
@@ -643,22 +653,6 @@
       await copyToClipboard(code, translate('core.flows.toast.copiedCurl'))
     } catch (e) {
       toast.error(translate('core.flows.toast.curlFailed', { err: e }))
-    }
-  }
-
-  async function pickHarFile() {
-    const api = appApi()
-    if (!api?.OpenFileDialog) {
-      toast.info(translate('core.flows.toast.filePickerUnavailable'))
-      return
-    }
-    try {
-      const picked = await api.OpenFileDialog(translate('core.flows.harDialogTitle'), '*.har;*.json')
-      if (picked && String(picked).trim()) {
-        harPath = String(picked).trim()
-      }
-    } catch (e) {
-      toast.error(translate('core.flows.toast.filePickerFailed', { err: e?.message || e }))
     }
   }
 
@@ -688,7 +682,7 @@
         if (detail) enriched = detail
       } catch (_) {}
     }
-    openGatewayPublishFlow({
+    handoffToGateway({
       ...enriched,
       sig_count: Array.isArray(enriched?.sign_params) ? enriched.sign_params.length : 0,
       caseId: $activeWorkspace?.id || $activeRECase?.id || '',
@@ -697,16 +691,16 @@
 
   function sendFlowToDeepTrace(flow) {
     if (!flow?.id) return
-    deepTraceHandoff.set({
-      ts: Date.now(),
-      flowId: flow.id,
-      host: flow.host || '',
-      path: flow.path || '',
-      signParams: Array.isArray(flow.sign_params) ? [...flow.sign_params] : [],
-      searchKeywords: [flow.path, flow.host].filter(Boolean),
-    })
-    navigate('trace')
-    toast.success(translate('core.flows.toast.sentToDeepTrace', { id: flow.id }))
+    handoffToDeepTrace(
+      {
+        flowId: flow.id,
+        host: flow.host || '',
+        path: flow.path || '',
+        signParams: Array.isArray(flow.sign_params) ? [...flow.sign_params] : [],
+        searchKeywords: [flow.path, flow.host].filter(Boolean),
+      },
+      { toastMessage: translate('core.flows.toast.sentToDeepTrace', { id: flow.id }) }
+    )
   }
 
   function sendFlowToFrida(flow) {
@@ -741,7 +735,7 @@
       .filter(Boolean)
       .join('\n')
 
-    openFridaStudio({
+    handoffToFrida({
       target: String($activeRECase?.package_name || '').trim(),
       mode: 'attach',
       scriptName: `Flow Hook · ${(path || host || 'http').slice(0, 36)}`,
@@ -776,7 +770,7 @@
         toast.success(translate('core.flows.toast.pinnedBlackboard'), {
           action: {
             label: translate('core.flows.openBlackboardBtn'),
-            onClick: () => openCase3DBlackboard(caseId),
+            onClick: () => handoffTo3DBlackboard(caseId),
           },
         })
         return
@@ -792,7 +786,7 @@
     if (fmt === 'proto') {
       const hexKey = `${selectedFlow?.id}-${isReq}`
       const rawHex = hexCache[hexKey] && hexCache[hexKey] !== '(empty)' ? hexCache[hexKey] : ''
-      openRELabCrypto({
+      handoffToCryptoLab({
         input: rawHex || rawBody,
         inputEncoding: rawHex ? 'hex' : 'utf8',
         mode: 'protobuf',
@@ -803,14 +797,14 @@
     if (fmt === 'hex') {
       const hexKey = `${selectedFlow?.id}-${isReq}`
       const rawHex = hexCache[hexKey] && hexCache[hexKey] !== '(empty)' ? hexCache[hexKey] : ''
-      openRELabCrypto({
+      handoffToCryptoLab({
         input: rawHex || rawBody,
         inputEncoding: rawHex ? 'hex' : 'utf8',
         mode: 'pipeline',
       })
       return
     }
-    openRELabCrypto({
+    handoffToCryptoLab({
       input: rawBody,
       inputEncoding: 'utf8',
       mode: 'pipeline',
@@ -1149,107 +1143,6 @@
     return body
   }
 
-  function tokenizeJson(text) {
-    const str = String(text || '')
-    const re = /("(?:\\u[a-fA-F0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+-]?\d+)?)/g
-    const tokens = []
-    let last = 0
-    let m
-    while ((m = re.exec(str)) !== null) {
-      if (m.index > last) tokens.push({ text: str.slice(last, m.index), cls: '' })
-      const tok = m[0]
-      const isKey = Boolean(m[2])
-      let cls = 'hl-num'
-      if (tok.startsWith('"')) cls = isKey ? 'hl-key' : 'hl-str'
-      else if (tok === 'true' || tok === 'false') cls = 'hl-bool'
-      else if (tok === 'null') cls = 'hl-null'
-      tokens.push({ text: tok, cls })
-      last = re.lastIndex
-    }
-    if (last < str.length) tokens.push({ text: str.slice(last), cls: '' })
-    return tokens
-  }
-
-  function tokenizeXml(text) {
-    const str = String(text || '')
-    const tagRe = /(<\/?)([\w:-]+)([^<>]*?)(\/?>)/g
-    const attrRe = /([\w:-]+)(=)("[^"]*?")/g
-    const tokens = []
-    let last = 0
-    let m
-    while ((m = tagRe.exec(str)) !== null) {
-      if (m.index > last) tokens.push({ text: str.slice(last, m.index), cls: '' })
-      const [, open, tag, attrs, close] = m
-      tokens.push({ text: open, cls: 'hl-punct' })
-      tokens.push({ text: tag, cls: 'hl-tag' })
-      if (attrs) {
-        let aLast = 0
-        let am
-        attrRe.lastIndex = 0
-        while ((am = attrRe.exec(attrs)) !== null) {
-          if (am.index > aLast) tokens.push({ text: attrs.slice(aLast, am.index), cls: '' })
-          tokens.push({ text: am[1], cls: 'hl-key' })
-          tokens.push({ text: am[2], cls: '' })
-          tokens.push({ text: am[3], cls: 'hl-str' })
-          aLast = attrRe.lastIndex
-        }
-        if (aLast < attrs.length) tokens.push({ text: attrs.slice(aLast), cls: '' })
-      }
-      tokens.push({ text: close, cls: 'hl-punct' })
-      last = tagRe.lastIndex
-    }
-    if (last < str.length) tokens.push({ text: str.slice(last), cls: '' })
-    return tokens
-  }
-
-  function tokenizeSearch(text, query) {
-    const str = String(text || '')
-    const q = String(query || '').trim()
-    if (!q) return { tokens: [{ text: str, cls: '' }], matches: 0 }
-    const safeQ = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    const re = new RegExp(safeQ, 'gi')
-    const tokens = []
-    let last = 0
-    let matches = 0
-    let m
-    while ((m = re.exec(str)) !== null) {
-      if (m.index > last) tokens.push({ text: str.slice(last, m.index), cls: '' })
-      tokens.push({ text: m[0], cls: 'hl-match' })
-      matches += 1
-      last = re.lastIndex
-      if (m[0].length === 0) {
-        re.lastIndex += 1
-      }
-    }
-    if (last < str.length) tokens.push({ text: str.slice(last), cls: '' })
-    return { tokens, matches }
-  }
-
-  function renderHighlightedBody(body, contentType, fmt, query) {
-    if (!body) return { tokens: [], matches: 0, effective: 'raw' }
-    if (fmt === 'hex' || fmt === 'proto') {
-      const res = tokenizeSearch(body, query)
-      return { ...res, effective: fmt }
-    }
-    const formatted = getFormattedBodyText(body, contentType, fmt)
-    const effective = fmt === 'auto' ? detectFormat(body, contentType) : fmt
-    if (query.trim()) {
-      const res = tokenizeSearch(formatted, query)
-      return { ...res, effective }
-    }
-    // Performance guard for huge payloads (>250KB)
-    if (formatted.length > 250000) {
-      return { tokens: [{ text: formatted, cls: '' }], matches: 0, effective: 'raw' }
-    }
-    if (effective === 'json') {
-      return { tokens: tokenizeJson(formatted), matches: 0, effective }
-    }
-    if (effective === 'xml') {
-      return { tokens: tokenizeXml(formatted), matches: 0, effective }
-    }
-    return { tokens: [{ text: formatted, cls: '' }], matches: 0, effective }
-  }
-
   // ==================== Inline JWT & Base64 Decoders ====================
 
   function base64UrlToBytes(input) {
@@ -1539,7 +1432,7 @@
     const bytes = wsFrameBytes(frame)
     const rawHex = bytesToHex(bytes)
     if (mode === 'proto') {
-      openRELabCrypto({
+      handoffToCryptoLab({
         input: rawHex || frame.payload || '',
         inputEncoding: rawHex ? 'hex' : 'utf8',
         mode: 'protobuf',
@@ -1548,14 +1441,14 @@
       return
     }
     if (mode === 'hex' || String(frame.opcode || '').toLowerCase() === 'binary') {
-      openRELabCrypto({
+      handoffToCryptoLab({
         input: rawHex,
         inputEncoding: 'hex',
         mode: 'pipeline',
       })
       return
     }
-    openRELabCrypto({
+    handoffToCryptoLab({
       input: wsFrameTextPreview(frame),
       inputEncoding: 'utf8',
       mode: 'pipeline',
@@ -1875,25 +1768,200 @@
     Object.entries(selectedFlow?.resp_headers || {}).find(([k]) => k.toLowerCase() === 'content-type')?.[1] ||
     ''
 
-  $: reqBodyView =
-    activeTab === 'req-body' && selectedFlow && bodyFormat !== 'jwt' && bodyFormat !== 'b64'
-      ? renderHighlightedBody(
-          bodyFormat === 'hex' ? reqHex : bodyFormat === 'proto' ? reqProto : selectedFlow.req_body,
-          reqContentType,
-          bodyFormat,
-          bodySearch
-        )
-      : { tokens: [], matches: 0, effective: 'raw' }
+  $: activeFacetCount = (filterMethod ? 1 : 0) + (filterStatus ? 1 : 0) + (filterType ? 1 : 0)
+  $: showFacetsBar =
+    filtersOpen || activeFacetCount > 0 || checkedFlowIds.length > 0 || Boolean(compareBaseId)
 
-  $: respBodyView =
-    activeTab === 'resp-body' && selectedFlow && bodyFormat !== 'jwt' && bodyFormat !== 'b64'
-      ? renderHighlightedBody(
-          bodyFormat === 'hex' ? respHex : bodyFormat === 'proto' ? respProto : selectedFlow.resp_body,
-          respContentType,
+  $: rightPanelTabItems = [
+    {
+      id: 'detail',
+      label: $t('core.flows.modeInspector'),
+      icon: 'activity',
+      count: selectedFlow ? `#${selectedFlow.id}` : undefined,
+    },
+    {
+      id: 'device',
+      label: $t('core.flows.modeDevice'),
+      icon: 'smartphone',
+      dot: screenActive,
+      dotTone: 'success',
+      pulse: screenActive,
+    },
+    {
+      id: 'plugins',
+      label: $t('core.flows.modePlugins'),
+      icon: 'puzzle',
+    },
+  ]
+
+  $: inspectorTabItems = [
+    { id: 'params', label: $t('core.flows.tabs.params'), count: selectedParams.length > 0 ? selectedParams.length : undefined },
+    { id: 'req-headers', label: $t('core.flows.tabs.reqHeaders'), count: reqHeaderCount > 0 ? reqHeaderCount : undefined },
+    { id: 'req-body', label: $t('core.flows.tabs.reqBody'), count: reqBodySize > 0 ? formatBytes(reqBodySize) : undefined },
+    { id: 'resp-headers', label: $t('core.flows.tabs.respHeaders'), count: respHeaderCount > 0 ? respHeaderCount : undefined },
+    { id: 'resp-body', label: $t('core.flows.tabs.respBody'), count: respBodySize > 0 ? formatBytes(respBodySize) : undefined },
+    { id: 'ws', label: $t('core.flows.tabs.wsFrames'), count: wsFrames.length > 0 ? wsFrames.length : undefined },
+    { id: 'sse', label: $t('core.flows.tabs.sseEvents'), count: sseEvents.length > 0 ? sseEvents.length : undefined },
+    { id: 'raw', label: $t('core.flows.tabs.raw') },
+    { id: 'timing', label: $t('core.flows.tabs.timing') },
+    { id: 'export', label: $t('core.flows.tabs.export') },
+  ]
+
+  const BODY_FORMAT_TAB_ITEMS = ['auto', 'json', 'xml', 'jwt', 'b64', 'proto', 'hex', 'raw'].map((fmt) => ({
+    id: fmt,
+    label: fmt,
+  }))
+
+  $: wsDirTabItems = ['all', 'client', 'server'].map((dir) => ({
+    id: dir,
+    label: $t(`core.flows.ws.dir.${dir}`),
+  }))
+
+  $: wsModeTabItems = ['text', 'hex', 'proto'].map((mode) => ({
+    id: mode,
+    label: $t(`core.flows.ws.mode.${mode}`),
+  }))
+
+  $: exportLangTabItems = [
+    ...languages.map((lang) => ({ id: lang, label: lang })),
+    { id: 'jsonl', label: 'JSONL' },
+  ]
+
+  function exportFileExt(lang) {
+    switch (String(lang || '').toLowerCase()) {
+      case 'python': return 'py'
+      case 'go': return 'go'
+      case 'java': return 'java'
+      case 'js': return 'js'
+      case 'jsonl': return 'jsonl'
+      case 'curl': return 'sh'
+      default: return 'txt'
+    }
+  }
+
+  function buildActiveBodyText(isReq, flow, fmt, rHex, rProto, rsHex, rsProto, rCT, rsCT) {
+    if (!flow) return ''
+    const rawBody = isReq ? flow.req_body : flow.resp_body
+    if (!rawBody) return ''
+    if (fmt === 'hex') return (isReq ? rHex : rsHex) || ''
+    if (fmt === 'proto') return (isReq ? rProto : rsProto) || ''
+    return getFormattedBodyText(rawBody, isReq ? rCT : rsCT, fmt)
+  }
+
+  $: activeBodyText =
+    (activeTab === 'req-body' || activeTab === 'resp-body') && bodyFormat !== 'jwt' && bodyFormat !== 'b64'
+      ? buildActiveBodyText(
+          activeTab === 'req-body',
+          selectedFlow,
           bodyFormat,
-          bodySearch
+          reqHex,
+          reqProto,
+          respHex,
+          respProto,
+          reqContentType,
+          respContentType
         )
-      : { tokens: [], matches: 0, effective: 'raw' }
+      : ''
+
+  function buildFlowSummaryActions(flow, tr, { isReplaying, editorOpen, isSignLoading, tab }) {
+    if (!flow) return []
+    const cryptoInput = flow.resp_body || flow.req_body || flow.url || ''
+    return [
+      {
+        id: 'replay',
+        label: tr('core.flows.replayBtn'),
+        icon: 'play',
+        primary: true,
+        tone: 'secondary',
+        loading: isReplaying,
+        onClick: () => replayFlow(),
+      },
+      {
+        id: 'modify',
+        label: tr('core.flows.modifyBtn'),
+        icon: 'edit',
+        primary: true,
+        tone: editorOpen ? 'accent' : 'secondary',
+        onClick: openReplayEditor,
+      },
+      {
+        id: 'breakthrough',
+        label: tr('core.flows.breakthroughAnalyzeBtn'),
+        icon: 'target',
+        primary: true,
+        tone: 'primary',
+        title: tr('core.flows.breakthroughAnalyzeTitle'),
+        onClick: () => handoffToBreakthrough({ flowId: flow.id }),
+      },
+      {
+        id: 'sign',
+        label: tr('core.flows.signBtn'),
+        icon: 'key',
+        loading: isSignLoading,
+        onClick: analyzeSign,
+      },
+      {
+        id: 'parity',
+        label: tr('core.flows.parityBtn'),
+        icon: 'shield-check',
+        onClick: () => openParityCheck(flow),
+      },
+      {
+        id: 'deeptrace',
+        label: tr('core.flows.sendDeepTraceBtn'),
+        icon: 'git-branch',
+        title: tr('core.flows.sendDeepTraceTitle'),
+        onClick: () => sendFlowToDeepTrace(flow),
+      },
+      {
+        id: 'frida',
+        label: tr('core.flows.sendFridaBtn'),
+        icon: 'zap',
+        title: tr('core.flows.sendFridaTitle'),
+        onClick: () => sendFlowToFrida(flow),
+      },
+      {
+        id: 'cryptolab',
+        label: tr('core.flows.cryptoLabShort'),
+        icon: 'key',
+        title: tr('core.flows.sendCryptoLabTitle'),
+        onClick: () => handoffToCryptoLab({ input: cryptoInput, mode: 'pipeline' }),
+      },
+      {
+        id: 'gateway',
+        label: tr('core.flows.publishGatewayBtn'),
+        icon: 'globe',
+        title: tr('core.flows.publishGatewayTitle'),
+        onClick: () => publishFlowToGateway(flow),
+      },
+      {
+        id: 'recon',
+        label: tr('core.flows.reconBtn'),
+        icon: 'radar',
+        onClick: () => openFlowInRecon(flow),
+      },
+      {
+        id: 'blackboard',
+        label: tr('core.flows.pinBlackboardBtn'),
+        icon: 'layers',
+        title: tr('core.flows.pinBlackboardTitle'),
+        onClick: () => pinFlowToBlackboard(flow),
+      },
+      {
+        id: 'note',
+        label: tr('core.flows.pinNoteBtn'),
+        icon: 'bookmark',
+        onClick: () => pinFlowToNotes(flow),
+      },
+      {
+        id: 'export',
+        label: tr('core.flows.codeBtn'),
+        icon: 'code',
+        tone: tab === 'export' ? 'accent' : 'default',
+        onClick: () => switchTab('export'),
+      },
+    ]
+  }
 
   $: activeBodyJwtItems =
     (activeTab === 'req-body' || activeTab === 'resp-body') && bodyFormat === 'jwt' && selectedFlow
@@ -2024,11 +2092,12 @@
     screenSrc = ''
 
     try {
-      const devs = await api.ListDevices?.()
+      const devs = await refreshDevicesShared({ force: false })
       if (seq !== screenStartSeq) return
       if (devs && devs.length > 0) {
-        if (!devs.some((d) => d.serial === deviceSerial)) {
-          deviceSerial = devs[0].serial
+        const preferred = pickPreferredDevice(devs, deviceSerial)
+        if (preferred?.serial) {
+          deviceSerial = preferred.serial
         }
       } else {
         deviceSerial = ''
@@ -2451,8 +2520,18 @@
     }
   }
 
+  function handleWindowMouseDown(e) {
+    if (moreMenuOpen && moreMenuEl && !moreMenuEl.contains(e.target)) {
+      moreMenuOpen = false
+    }
+  }
+
   function handleKeydown(e) {
     if (e.key === 'Escape') {
+      if (moreMenuOpen) {
+        moreMenuOpen = false
+        return
+      }
       if (ctxMenu) {
         ctxMenu = null
         return
@@ -2615,28 +2694,22 @@
   })
 </script>
 
-<svelte:window on:keydown={handleKeydown} />
+<svelte:window on:keydown={handleKeydown} on:mousedown={handleWindowMouseDown} />
 
 <div class="flows-page">
-  <!-- Tier 1: Primary Search & Action Toolbar -->
+  <!-- Tier 1: Streamlined 6-Control Primary Toolbar -->
   <header class="toolbar-primary">
-    <div class="search-box">
-      <Icon name="search" size={14} className="search-ico" />
-      <input
-        bind:this={searchInputEl}
-        type="text"
+    <div class="flows-search-wrap">
+      <SearchInput
+        bind:inputEl={searchInputEl}
         bind:value={filterSearch}
-        on:input={debouncedLoadFlows}
+        size="xs"
+        kbd="/"
         placeholder={$t('core.flows.searchPlaceholder')}
-        aria-label={$t('core.flows.searchAria')}
+        ariaLabel={$t('core.flows.searchAria')}
+        on:input={debouncedLoadFlows}
+        on:clear={loadFlows}
       />
-      {#if filterSearch}
-        <button class="clear-x" type="button" title={$t('core.flows.clearSearch')} on:click={() => { filterSearch = ''; loadFlows() }}>
-          <Icon name="x" size={12} />
-        </button>
-      {:else}
-        <Kbd keys="/" size="xs" />
-      {/if}
     </div>
 
     <div class="host-box">
@@ -2689,62 +2762,6 @@
     </div>
 
     <div class="toolbar-actions">
-      <button
-        type="button"
-        class="bt-toolbar-btn"
-        class:has-dossier={hasActiveBreakthroughDossier}
-        title={$t('core.flows.breakthroughToolbarTitle')}
-        on:click={() => openBreakthroughDiscover()}
-      >
-        <Icon name="target" size={12} />
-        <span>{$t('core.flows.breakthroughToolbarBtn')}</span>
-        {#if hasActiveBreakthroughDossier}
-          <span class="bt-active-dot" aria-hidden="true"></span>
-        {/if}
-      </button>
-
-      <div class="seg-group" role="group" aria-label={$t('core.flows.viewModeAria')}>
-        <button
-          class="seg-btn"
-          class:active={viewMode === 'list'}
-          type="button"
-          title={$t('core.flows.viewFlatTitle')}
-          on:click={() => setViewMode('list')}
-        >
-          <Icon name="list" size={13} />
-        </button>
-        <button
-          class="seg-btn"
-          class:active={viewMode === 'grouped'}
-          type="button"
-          title={$t('core.flows.viewGroupedTitle')}
-          on:click={() => setViewMode('grouped')}
-        >
-          <Icon name="layers" size={13} />
-        </button>
-      </div>
-
-      <div class="seg-group" role="group" aria-label={$t('core.flows.splitLayoutAria')}>
-        <button
-          class="seg-btn"
-          class:active={splitDirection === 'horizontal'}
-          type="button"
-          title={$t('core.flows.splitHorizontalTitle')}
-          on:click={() => (splitDirection = 'horizontal')}
-        >
-          <Icon name="columns" size={13} />
-        </button>
-        <button
-          class="seg-btn"
-          class:active={splitDirection === 'vertical'}
-          type="button"
-          title={$t('core.flows.splitVerticalTitle')}
-          on:click={() => (splitDirection = 'vertical')}
-        >
-          <Icon name="rows" size={13} />
-        </button>
-      </div>
-
       <Button
         variant="secondary"
         size="xs"
@@ -2767,141 +2784,217 @@
       </Button>
 
       <Button
-        variant="ghost"
+        variant="secondary"
         size="xs"
-        icon="repeat"
-        active={showSequenceModal || checkedFlowIds.length > 0}
-        title={$t('core.flows.seqToolbarTitle')}
-        on:click={openSequenceModal}
+        icon="filter"
+        iconRight={showFacetsBar ? 'chevron-up' : 'chevron-down'}
+        active={showFacetsBar || activeFacetCount > 0}
+        on:click={() => (filtersOpen = !filtersOpen)}
       >
-        {$t('core.flows.seqToolbarBtn')}{#if checkedFlowIds.length > 0} ({checkedFlowIds.length}){/if}
+        {$t('ui.filters')}{#if activeFacetCount > 0} ({activeFacetCount}){/if}
       </Button>
 
-      <Button
-        variant="ghost"
-        size="xs"
-        icon="upload"
-        title={$t('core.flows.harTitle')}
-        on:click={() => (showHarImport = !showHarImport)}
-      >
-        {$t('core.flows.harBtn')}
-      </Button>
+      <div class="more-menu-wrap" bind:this={moreMenuEl}>
+        <Button
+          variant="secondary"
+          size="xs"
+          icon="more-vertical"
+          iconRight="chevron-down"
+          active={moreMenuOpen || hasActiveBreakthroughDossier || showHarImport || checkedFlowIds.length > 0}
+          aria-haspopup="menu"
+          aria-expanded={moreMenuOpen}
+          on:click={() => (moreMenuOpen = !moreMenuOpen)}
+        >
+          {$t('ui.more')}
+        </Button>
 
-      <Button
-        variant="ghost"
-        size="xs"
-        icon="download"
-        title={$t('core.flows.jsonlTitle')}
-        on:click={exportAgentJSONL}
-      >
-        {$t('core.flows.jsonlBtn')}
-      </Button>
+        {#if moreMenuOpen}
+          <div class="more-popover" role="menu">
+            <button
+              type="button"
+              role="menuitem"
+              class="more-item accent"
+              title={$t('core.flows.breakthroughToolbarTitle')}
+              on:click={() => { moreMenuOpen = false; handoffToBreakthrough({ mode: 'discover' }) }}
+            >
+              <Icon name="target" size={13} />
+              <span>{$t('core.flows.breakthroughToolbarBtn')}</span>
+              {#if hasActiveBreakthroughDossier}
+                <span class="bt-active-dot" aria-hidden="true"></span>
+              {/if}
+            </button>
 
-      <Button
-        variant="ghost"
-        size="xs"
-        icon="trash"
-        iconOnly
-        title={$t('core.flows.clearAllTitle')}
-        on:click={clearFlows}
-      />
+            <button
+              type="button"
+              role="menuitem"
+              class="more-item"
+              title={$t('core.flows.seqToolbarTitle')}
+              on:click={() => { moreMenuOpen = false; openSequenceModal() }}
+            >
+              <Icon name="repeat" size={13} />
+              <span>{$t('core.flows.seqToolbarBtn')}{#if checkedFlowIds.length > 0} ({checkedFlowIds.length}){/if}</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              class="more-item"
+              title={$t('core.flows.harTitle')}
+              on:click={() => { moreMenuOpen = false; showHarImport = !showHarImport }}
+            >
+              <Icon name="upload" size={13} />
+              <span>{$t('core.flows.harBtn')}</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              class="more-item"
+              title={$t('core.flows.jsonlTitle')}
+              on:click={() => { moreMenuOpen = false; exportAgentJSONL() }}
+            >
+              <Icon name="download" size={13} />
+              <span>{$t('core.flows.jsonlBtn')}</span>
+            </button>
+
+            <div class="more-sep"></div>
+
+            <button
+              type="button"
+              role="menuitem"
+              class="more-item"
+              title={viewMode === 'list' ? $t('core.flows.viewGroupedTitle') : $t('core.flows.viewFlatTitle')}
+              on:click={() => { setViewMode(viewMode === 'list' ? 'grouped' : 'list'); moreMenuOpen = false }}
+            >
+              <Icon name={viewMode === 'list' ? 'layers' : 'list'} size={13} />
+              <span>{viewMode === 'list' ? $t('core.flows.viewGroupedTitle') : $t('core.flows.viewFlatTitle')}</span>
+            </button>
+
+            <button
+              type="button"
+              role="menuitem"
+              class="more-item"
+              title={splitDirection === 'horizontal' ? $t('core.flows.splitVerticalTitle') : $t('core.flows.splitHorizontalTitle')}
+              on:click={() => { splitDirection = splitDirection === 'horizontal' ? 'vertical' : 'horizontal'; moreMenuOpen = false }}
+            >
+              <Icon name={splitDirection === 'horizontal' ? 'rows' : 'columns'} size={13} />
+              <span>{splitDirection === 'horizontal' ? $t('core.flows.splitVerticalTitle') : $t('core.flows.splitHorizontalTitle')}</span>
+            </button>
+
+            <div class="more-sep"></div>
+
+            <button
+              type="button"
+              role="menuitem"
+              class="more-item danger"
+              title={$t('core.flows.clearAllTitle')}
+              on:click={() => { moreMenuOpen = false; clearFlows() }}
+            >
+              <Icon name="trash" size={13} />
+              <span>{$t('core.flows.clearAllTitle')}</span>
+            </button>
+          </div>
+        {/if}
+      </div>
     </div>
   </header>
 
-  <!-- Tier 2: Quick Facet Filter Pills -->
-  <div class="toolbar-facets">
-    <div class="facet-group">
-      {#each METHODS as m}
-        <button
-          class="facet-pill method-pill"
-          class:active={filterMethod === m}
-          data-method={m || 'ALL'}
-          type="button"
-          on:click={() => { filterMethod = m; loadFlows() }}
-        >
-          {m || $t('core.flows.facetAll')}
-        </button>
-      {/each}
-    </div>
-
-    <span class="facet-divider"></span>
-
-    <div class="facet-group">
-      {#each STATUS_CLASSES as st}
-        <button
-          class="facet-pill status-pill"
-          class:active={filterStatus === st.id}
-          data-status={st.id || 'all'}
-          type="button"
-          on:click={() => (filterStatus = st.id)}
-        >
-          {st.label}
-        </button>
-      {/each}
-    </div>
-
-    <span class="facet-divider"></span>
-
-    <div class="facet-group">
-      {#each CONTENT_TYPES as ct}
-        <button
-          class="facet-pill"
-          class:active={filterType === ct.id}
-          type="button"
-          on:click={() => (filterType = ct.id)}
-        >
-          {ct.label}
-        </button>
-      {/each}
-    </div>
-
-    {#if hasActiveFilters}
-      <button class="facet-reset" type="button" on:click={resetFilters}>
-        <Icon name="x" size={11} />
-        <span>{$t('core.flows.resetFilters')}</span>
-      </button>
-    {/if}
-
-    {#if checkedFlowIds.length > 0}
-      <div class="seq-select-chip">
-        <Icon name="repeat" size={12} />
-        <span class="mono">{$t('core.flows.seqSelectedCount', { count: checkedFlowIds.length })}</span>
-        <button type="button" class="seq-chip-act" on:click={openSequenceModal}>
-          {$t('core.flows.seqCreateOpenBtn')}
-        </button>
-        <button type="button" title={$t('core.flows.seqClearSelection')} on:click={() => (checkedFlowIds = [])}>
-          <Icon name="x" size={11} />
-        </button>
+  <!-- Tier 2: Progressive Disclosure Quick Facet Filter Pills (0px by default) -->
+  {#if showFacetsBar}
+    <div class="toolbar-facets">
+      <div class="facet-group">
+        {#each METHODS as m}
+          <button
+            class="facet-pill method-pill"
+            class:active={filterMethod === m}
+            data-method={m || 'ALL'}
+            type="button"
+            on:click={() => { filterMethod = m; loadFlows() }}
+          >
+            {m || $t('core.flows.facetAll')}
+          </button>
+        {/each}
       </div>
-    {/if}
 
-    {#if compareBaseId}
-      <div class="compare-chip">
-        <Icon name="diff" size={12} />
-        <span class="mono truncate">{$t('core.flows.compareBase', { label: compareBaseLabel })}</span>
-        <button type="button" title={$t('core.flows.clearCompareBase')} on:click={clearCompareBase}>
-          <Icon name="x" size={11} />
-        </button>
+      <span class="facet-divider"></span>
+
+      <div class="facet-group">
+        {#each STATUS_CLASSES as st}
+          <button
+            class="facet-pill status-pill"
+            class:active={filterStatus === st.id}
+            data-status={st.id || 'all'}
+            type="button"
+            on:click={() => (filterStatus = st.id)}
+          >
+            {st.label}
+          </button>
+        {/each}
       </div>
-    {/if}
-  </div>
+
+      <span class="facet-divider"></span>
+
+      <div class="facet-group">
+        {#each CONTENT_TYPES as ct}
+          <button
+            class="facet-pill"
+            class:active={filterType === ct.id}
+            type="button"
+            on:click={() => (filterType = ct.id)}
+          >
+            {ct.label}
+          </button>
+        {/each}
+      </div>
+
+      {#if hasActiveFilters}
+        <button class="facet-reset" type="button" on:click={resetFilters}>
+          <Icon name="x" size={11} />
+          <span>{$t('core.flows.resetFilters')}</span>
+        </button>
+      {/if}
+
+      {#if checkedFlowIds.length > 0}
+        <div class="seq-select-chip">
+          <Icon name="repeat" size={12} />
+          <span class="mono">{$t('core.flows.seqSelectedCount', { count: checkedFlowIds.length })}</span>
+          <button type="button" class="seq-chip-act" on:click={openSequenceModal}>
+            {$t('core.flows.seqCreateOpenBtn')}
+          </button>
+          <button type="button" title={$t('core.flows.seqClearSelection')} on:click={() => (checkedFlowIds = [])}>
+            <Icon name="x" size={11} />
+          </button>
+        </div>
+      {/if}
+
+      {#if compareBaseId}
+        <div class="compare-chip">
+          <Icon name="diff" size={12} />
+          <span class="mono truncate">{$t('core.flows.compareBase', { label: compareBaseLabel })}</span>
+          <button type="button" title={$t('core.flows.clearCompareBase')} on:click={clearCompareBase}>
+            <Icon name="x" size={11} />
+          </button>
+        </div>
+      {/if}
+    </div>
+  {/if}
 
   <!-- Collapsible HAR Import Bar -->
   {#if showHarImport}
     <div class="har-bar">
       <Icon name="upload" size={14} />
       <span class="har-label">{$t('core.flows.harLabel')}</span>
-      <input
-        type="text"
-        class="cap-input mono har-input"
-        bind:value={harPath}
-        placeholder={$t('core.flows.harPlaceholder')}
-        on:keydown={(e) => e.key === 'Enter' && importHar()}
-      />
-      <Button variant="secondary" size="xs" icon="folder" title={$t('core.flows.harBrowseTitle')} on:click={pickHarFile}>
-        {$t('core.flows.harBrowseBtn')}
-      </Button>
-      <Button variant="primary" size="xs" loading={harImporting} on:click={importHar}>{$t('core.flows.harImportBtn')}</Button>
+      <form class="har-picker-wrap" on:submit|preventDefault={importHar}>
+        <PathPickerInput
+          bind:value={harPath}
+          mode="file"
+          size="xs"
+          exts={['har', 'json']}
+          title={$t('core.flows.harDialogTitle')}
+          placeholder={$t('core.flows.harPlaceholder')}
+        />
+      </form>
+      <Button variant="primary" size="xs" loading={harImporting} disabled={!harPath.trim()} on:click={importHar}>{$t('core.flows.harImportBtn')}</Button>
       <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.harCloseTitle')} on:click={() => (showHarImport = false)} />
     </div>
   {/if}
@@ -2939,7 +3032,7 @@
               <button
                 type="button"
                 class="cfb-ask-btn"
-                on:click={() => openAICopilot({
+                on:click={() => handoffToCopilot({
                   caseId: $activeRECase?.id || '',
                   module: 'flows',
                   selectedFlowId: selectedFlow?.id || '',
@@ -3104,41 +3197,14 @@
       <div slot="secondary" class="inspector-pane">
         <!-- Secondary Mode Bar -->
         <div class="pane-mode-bar">
-          <div class="mode-tabs">
-            <button
-              class="mode-tab"
-              class:active={rightPanel === 'detail'}
-              type="button"
-              on:click={() => toggleRightPanel('detail')}
-            >
-              <Icon name="activity" size={13} />
-              <span>{$t('core.flows.modeInspector')}</span>
-              {#if selectedFlow}
-                <span class="mode-pill mono">#{selectedFlow.id}</span>
-              {/if}
-            </button>
-            <button
-              class="mode-tab"
-              class:active={rightPanel === 'device'}
-              type="button"
-              on:click={() => toggleRightPanel('device')}
-            >
-              <Icon name="smartphone" size={13} />
-              <span>{$t('core.flows.modeDevice')}</span>
-              {#if screenActive}
-                <span class="live-dot"></span>
-              {/if}
-            </button>
-            <button
-              class="mode-tab"
-              class:active={rightPanel === 'plugins'}
-              type="button"
-              on:click={() => toggleRightPanel('plugins')}
-            >
-              <Icon name="puzzle" size={13} />
-              <span>{$t('core.flows.modePlugins')}</span>
-            </button>
-          </div>
+          <SegmentedTabs
+            variant="underline"
+            size="sm"
+            active={rightPanel}
+            items={rightPanelTabItems}
+            ariaLabel={$t('core.flows.modeInspector')}
+            on:change={(e) => toggleRightPanel(e.detail.id)}
+          />
 
           <div class="pane-mode-right">
             {#if rightPanel === 'detail' && selectedFlow}
@@ -3409,73 +3475,17 @@
                 </div>
 
                 <div class="summary-actions">
-                  <Button
-                    variant="primary"
+                  <REHandoffBar
+                    maxVisible={3}
                     size="xs"
-                    icon="target"
-                    title={$t('core.flows.breakthroughAnalyzeTitle')}
-                    on:click={() => openBreakthroughForFlow(selectedFlow.id)}
-                  >
-                    {$t('core.flows.breakthroughAnalyzeBtn')}
-                  </Button>
-                  <Button variant="secondary" size="xs" icon="play" loading={replaying} on:click={() => replayFlow()}>
-                    {$t('core.flows.replayBtn')}
-                  </Button>
-                  <Button variant="secondary" size="xs" icon="edit" active={showReplayEditor} on:click={openReplayEditor}>
-                    {$t('core.flows.modifyBtn')}
-                  </Button>
-                  <Button variant="subtle" size="xs" icon="key" loading={signLoading} on:click={analyzeSign}>
-                    {$t('core.flows.signBtn')}
-                  </Button>
-                  <Button variant="subtle" size="xs" icon="shield-check" on:click={() => openParityCheck(selectedFlow)}>
-                    {$t('core.flows.parityBtn')}
-                  </Button>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon="globe"
-                    title={$t('core.flows.publishGatewayTitle')}
-                    on:click={() => publishFlowToGateway(selectedFlow)}
-                  >
-                    {$t('core.flows.publishGatewayBtn')}
-                  </Button>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon="git-branch"
-                    title={$t('core.flows.sendDeepTraceTitle')}
-                    on:click={() => sendFlowToDeepTrace(selectedFlow)}
-                  >
-                    {$t('core.flows.sendDeepTraceBtn')}
-                  </Button>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon="zap"
-                    title={$t('core.flows.sendFridaTitle')}
-                    on:click={() => sendFlowToFrida(selectedFlow)}
-                  >
-                    {$t('core.flows.sendFridaBtn')}
-                  </Button>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon="layers"
-                    title={$t('core.flows.pinBlackboardTitle')}
-                    on:click={() => pinFlowToBlackboard(selectedFlow)}
-                  >
-                    {$t('core.flows.pinBlackboardBtn')}
-                  </Button>
-                  <Button variant="subtle" size="xs" on:click={() => openFlowInRecon(selectedFlow)}>
-                    <Icon name="radar" size={13} />
-                    <span>{$t('core.flows.reconBtn')}</span>
-                  </Button>
-                  <Button variant="subtle" size="xs" icon="bookmark" on:click={() => pinFlowToNotes(selectedFlow)}>
-                    {$t('core.flows.pinNoteBtn')}
-                  </Button>
-                  <Button variant="ghost" size="xs" icon="code" active={activeTab === 'export'} on:click={() => switchTab('export')}>
-                    {$t('core.flows.codeBtn')}
-                  </Button>
+                    menuLabel={$t('ui.analyzeAndSend')}
+                    actions={buildFlowSummaryActions(selectedFlow, $t, {
+                      isReplaying: replaying,
+                      editorOpen: showReplayEditor,
+                      isSignLoading: signLoading,
+                      tab: activeTab,
+                    })}
+                  />
                 </div>
               </div>
             </div>
@@ -3548,11 +3558,10 @@
                         size="xs"
                         icon="key"
                         title={$t('core.flows.sendCryptoLabTitle')}
-                        on:click={() => openRELabCrypto({ input: replayResult.body, mode: 'pipeline' })}
+                        on:click={() => handoffToCryptoLab({ input: replayResult.body, mode: 'pipeline' })}
                       >
                         {$t('core.flows.cryptoLabShort')}
                       </Button>
-                      <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('core.flows.copyReplayBodyTitle')} on:click={() => copyToClipboard(replayResult.body, translate('core.flows.copiedReplayBody'))} />
                     {/if}
                     <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.dismissReplayTitle')} on:click={() => (replayResult = null)} />
                   </div>
@@ -3568,7 +3577,16 @@
                   </div>
                 {/if}
                 {#if replayResult.body}
-                  <pre class="rr-body mono">{getFormattedBodyText(replayResult.body, replayRespContentType, 'auto')}</pre>
+                  <div class="drawer-viewer-pad">
+                    <CodePayloadViewer
+                      content={getFormattedBodyText(replayResult.body, replayRespContentType, 'auto')}
+                      language={shortContentType(replayRespContentType) || 'text'}
+                      searchable
+                      compact
+                      maxHeight="220px"
+                      filename={`replay-${selectedFlow?.id || 'flow'}.txt`}
+                    />
+                  </div>
                 {/if}
               </div>
             {/if}
@@ -3617,7 +3635,14 @@
                           <div class="cmp-line chg">~ {c.path}: {c.value_a} -> {c.value_b}</div>
                         {/each}
                       {:else if compareResult.resp_body.text_diff}
-                        <pre class="cmp-pre">{compareResult.resp_body.text_diff}</pre>
+                        <CodePayloadViewer
+                          content={compareResult.resp_body.text_diff}
+                          language="diff"
+                          searchable
+                          compact
+                          maxHeight="220px"
+                          filename={`diff-${compareResult.flow_a}-${compareResult.flow_b}.diff`}
+                        />
                       {/if}
                     </div>
                   {/if}
@@ -3646,7 +3671,7 @@
                           size="xs"
                           icon="key"
                           title={$t('core.flows.sendCryptoLabTitle')}
-                          on:click={() => openRELabCrypto({ input: sr.value || sr.input_guess || '', mode: 'pipeline' })}
+                          on:click={() => handoffToCryptoLab({ input: sr.value || sr.input_guess || '', mode: 'pipeline' })}
                         >
                           {$t('core.flows.cryptoLabShort')}
                         </Button>
@@ -3658,35 +3683,15 @@
             {/if}
 
             <!-- Inspector Tab Bar -->
-            <div class="inspector-tabs" role="tablist">
-              {#each [
-                { id: 'params', label: $t('core.flows.tabs.params'), count: selectedParams.length },
-                { id: 'req-headers', label: $t('core.flows.tabs.reqHeaders'), count: reqHeaderCount },
-                { id: 'req-body', label: $t('core.flows.tabs.reqBody'), size: reqBodySize },
-                { id: 'resp-headers', label: $t('core.flows.tabs.respHeaders'), count: respHeaderCount },
-                { id: 'resp-body', label: $t('core.flows.tabs.respBody'), size: respBodySize },
-                { id: 'ws', label: $t('core.flows.tabs.wsFrames'), count: wsFrames.length },
-                { id: 'sse', label: $t('core.flows.tabs.sseEvents'), count: sseEvents.length },
-                { id: 'raw', label: $t('core.flows.tabs.raw') },
-                { id: 'timing', label: $t('core.flows.tabs.timing') },
-                { id: 'export', label: $t('core.flows.tabs.export') },
-              ] as tab}
-                <button
-                  class="itab"
-                  class:active={activeTab === tab.id}
-                  role="tab"
-                  aria-selected={activeTab === tab.id}
-                  type="button"
-                  on:click={() => switchTab(tab.id)}
-                >
-                  <span>{tab.label}</span>
-                  {#if tab.count > 0}
-                    <span class="itab-badge mono tabular-nums">{tab.count}</span>
-                  {:else if tab.size > 0}
-                    <span class="itab-badge mono tabular-nums">{formatBytes(tab.size)}</span>
-                  {/if}
-                </button>
-              {/each}
+            <div class="inspector-tabs">
+              <SegmentedTabs
+                variant="underline"
+                size="xs"
+                active={activeTab}
+                items={inspectorTabItems}
+                ariaLabel={$t('core.flows.modeInspector')}
+                on:change={(e) => switchTab(e.detail.id)}
+              />
             </div>
 
             <!-- Inspector Tab Content -->
@@ -3732,7 +3737,7 @@
                             class="kv-copy"
                             type="button"
                             title={$t('core.flows.sendCryptoLabTitle')}
-                            on:click={() => openRELabCrypto({ input: p.value, mode: 'pipeline' })}
+                            on:click={() => handoffToCryptoLab({ input: p.value, mode: 'pipeline' })}
                           >
                             <Icon name="key" size={12} />
                           </button>
@@ -3751,12 +3756,12 @@
                 {@const isReq = activeTab === 'req-headers'}
                 {@const hdrList = isReq ? filteredReqHeaders : filteredRespHeaders}
                 <div class="sub-toolbar">
-                  <div class="inline-search">
-                    <Icon name="search" size={12} />
-                    <input type="text" bind:value={headerSearch} placeholder={$t('core.flows.filterHeadersPlaceholder')} />
-                    {#if headerSearch}
-                      <button type="button" class="clear-x" on:click={() => (headerSearch = '')}><Icon name="x" size={11} /></button>
-                    {/if}
+                  <div class="inline-search-wrap">
+                    <SearchInput
+                      size="xs"
+                      bind:value={headerSearch}
+                      placeholder={$t('core.flows.filterHeadersPlaceholder')}
+                    />
                   </div>
                   <Button
                     variant="ghost"
@@ -3791,31 +3796,14 @@
                 {@const isReq = activeTab === 'req-body'}
                 {@const rawBody = isReq ? selectedFlow.req_body : selectedFlow.resp_body}
                 {@const ct = isReq ? reqContentType : respContentType}
-                {@const view = isReq ? reqBodyView : respBodyView}
                 <div class="sub-toolbar body-tb">
-                  <div class="fmt-pills">
-                    {#each ['auto', 'json', 'xml', 'jwt', 'b64', 'proto', 'hex', 'raw'] as fmt}
-                      <button
-                        class="fmt-pill"
-                        class:active={bodyFormat === fmt}
-                        type="button"
-                        on:click={() => switchBodyFormat(fmt)}
-                      >
-                        {fmt}
-                      </button>
-                    {/each}
-                  </div>
-
-                  {#if bodyFormat !== 'jwt' && bodyFormat !== 'b64'}
-                    <div class="inline-search">
-                      <Icon name="search" size={12} />
-                      <input type="text" bind:value={bodySearch} placeholder={$t('core.flows.findInBodyPlaceholder')} />
-                      {#if bodySearch}
-                        <span class="match-cnt mono tabular-nums">{view.matches}</span>
-                        <button type="button" class="clear-x" on:click={() => (bodySearch = '')}><Icon name="x" size={11} /></button>
-                      {/if}
-                    </div>
-                  {/if}
+                  <SegmentedTabs
+                    variant="pill"
+                    size="xs"
+                    active={bodyFormat}
+                    items={BODY_FORMAT_TAB_ITEMS}
+                    on:change={(e) => switchBodyFormat(e.detail.id)}
+                  />
 
                   <div class="tb-right">
                     <Button
@@ -3827,20 +3815,6 @@
                       on:click={() => sendBodyToCryptoLab(rawBody, bodyFormat, isReq)}
                     >
                       {$t('core.flows.cryptoLabShort')}
-                    </Button>
-                    {#if bodyFormat !== 'jwt' && bodyFormat !== 'b64'}
-                      <Button variant="ghost" size="xs" active={wordWrap} title={$t('core.flows.wrapTitle')} on:click={() => (wordWrap = !wordWrap)}>
-                        {$t('core.flows.wrapBtn')}
-                      </Button>
-                    {/if}
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      icon="copy"
-                      disabled={!rawBody}
-                      on:click={() => copyToClipboard(getFormattedBodyText(rawBody, ct, bodyFormat), translate('core.flows.copiedBody'))}
-                    >
-                      {$t('core.flows.copyBtn')}
                     </Button>
                   </div>
                 </div>
@@ -3868,33 +3842,31 @@
                                 variant="subtle"
                                 size="xs"
                                 icon="key"
-                                on:click={() => openRELabCrypto({ input: jwt.raw, mode: 'pipeline' })}
+                                on:click={() => handoffToCryptoLab({ input: jwt.raw, mode: 'pipeline' })}
                               >
                                 {$t('core.flows.cryptoLabShort')}
                               </Button>
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                icon="copy"
-                                iconOnly
-                                title={$t('core.flows.copyBtn')}
-                                on:click={() => copyToClipboard(jwt.payloadJson, translate('core.flows.copiedJwtPayload'))}
-                              />
                             </div>
                           </div>
                           <div class="decode-grid">
                             <div class="decode-block">
-                              <div class="decode-label">{$t('core.flows.jwtHeaderLabel')}</div>
-                              <pre class="decode-pre mono">{jwt.headerJson}</pre>
+                              <CodePayloadViewer
+                                title={$t('core.flows.jwtHeaderLabel')}
+                                content={jwt.headerJson}
+                                language="json"
+                                compact
+                                maxHeight="180px"
+                              />
                             </div>
                             <div class="decode-block">
-                              <div class="decode-label">
-                                {$t('core.flows.jwtPayloadLabel')}
-                                {#if jwt.expText}
-                                  <span class="decode-meta mono">exp: {jwt.expText}</span>
-                                {/if}
-                              </div>
-                              <pre class="decode-pre mono">{jwt.payloadJson}</pre>
+                              <CodePayloadViewer
+                                title={jwt.expText ? `${$t('core.flows.jwtPayloadLabel')} · exp: ${jwt.expText}` : $t('core.flows.jwtPayloadLabel')}
+                                content={jwt.payloadJson}
+                                language="json"
+                                compact
+                                maxHeight="180px"
+                                filename={`jwt-${idx + 1}-payload.json`}
+                              />
                             </div>
                           </div>
                           {#if jwt.signatureHex}
@@ -3927,27 +3899,30 @@
                                 variant="subtle"
                                 size="xs"
                                 icon="key"
-                                on:click={() => openRELabCrypto({ input: item.text, mode: 'pipeline' })}
+                                on:click={() => handoffToCryptoLab({ input: item.text, mode: 'pipeline' })}
                               >
                                 {$t('core.flows.cryptoLabShort')}
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                icon="copy"
-                                on:click={() => copyToClipboard(item.text, translate('core.flows.copiedDecodedText'))}
-                              >
-                                {$t('core.flows.copyBtn')}
                               </Button>
                             </div>
                           </div>
                           <div class="decode-block">
-                            <div class="decode-label">{$t('core.flows.b64Utf8Label')}</div>
-                            <pre class="decode-pre mono">{item.text}</pre>
+                            <CodePayloadViewer
+                              title={$t('core.flows.b64Utf8Label')}
+                              content={item.text}
+                              language={item.isJson ? 'json' : 'text'}
+                              compact
+                              maxHeight="180px"
+                              filename={`b64-${idx + 1}.txt`}
+                            />
                           </div>
                           <div class="decode-block">
-                            <div class="decode-label">{$t('core.flows.b64HexLabel')}</div>
-                            <pre class="decode-pre mono">{item.hexDump}</pre>
+                            <CodePayloadViewer
+                              title={$t('core.flows.b64HexLabel')}
+                              content={item.hexDump}
+                              language="hex"
+                              compact
+                              maxHeight="160px"
+                            />
                           </div>
                         </div>
                       {/each}
@@ -3956,29 +3931,32 @@
                 {:else if !rawBody}
                   <EmptyState icon="file-code" title={$t('core.flows.emptyBodyTitle')} description={isReq ? $t('core.flows.emptyReqBodyDesc') : $t('core.flows.emptyRespBodyDesc')} compact />
                 {:else}
-                  <pre class="code-viewer mono" class:wrap={wordWrap}>{#each view.tokens as tok}{#if tok.cls === 'hl-match'}<mark class="hl-match">{tok.text}</mark>{:else if tok.cls}<span class={tok.cls}>{tok.text}</span>{:else}{tok.text}{/if}{/each}</pre>
+                  <div class="body-viewer-wrap">
+                    <CodePayloadViewer
+                      content={activeBodyText}
+                      bind:wrap={wordWrap}
+                      searchable
+                      language={bodyFormat === 'auto' ? (shortContentType(ct) || 'text') : bodyFormat}
+                      filename={`${isReq ? 'req' : 'resp'}-${selectedFlow.id}.${bodyFormat === 'json' ? 'json' : bodyFormat === 'xml' ? 'xml' : 'txt'}`}
+                      maxHeight=""
+                    />
+                  </div>
                 {/if}
 
               {:else if activeTab === 'ws'}
                 <div class="sub-toolbar">
-                  <div class="fmt-pills">
-                    {#each ['all', 'client', 'server'] as dir}
-                      <button
-                        type="button"
-                        class="fmt-pill"
-                        class:active={wsDirFilter === dir}
-                        on:click={() => (wsDirFilter = dir)}
-                      >
-                        {$t(`core.flows.ws.dir.${dir}`)}
-                      </button>
-                    {/each}
-                  </div>
-                  <div class="inline-search">
-                    <Icon name="search" size={12} />
-                    <input type="text" bind:value={wsSearch} placeholder={$t('core.flows.ws.searchPlaceholder')} />
-                    {#if wsSearch}
-                      <button type="button" class="clear-x" on:click={() => (wsSearch = '')}><Icon name="x" size={11} /></button>
-                    {/if}
+                  <SegmentedTabs
+                    variant="pill"
+                    size="xs"
+                    bind:active={wsDirFilter}
+                    items={wsDirTabItems}
+                  />
+                  <div class="inline-search-wrap">
+                    <SearchInput
+                      size="xs"
+                      bind:value={wsSearch}
+                      placeholder={$t('core.flows.ws.searchPlaceholder')}
+                    />
                   </div>
                   <div class="tb-right">
                     <Button variant="ghost" size="xs" icon="refresh" loading={wsLoading} on:click={() => loadFlowStreams(selectedFlow.id)}>
@@ -4020,18 +3998,13 @@
                     {#if selectedWsFrame}
                       <div class="ws-detail">
                         <div class="sub-toolbar">
-                          <div class="fmt-pills">
-                            {#each ['text', 'hex', 'proto'] as mode}
-                              <button
-                                type="button"
-                                class="fmt-pill"
-                                class:active={wsPreviewMode === mode}
-                                on:click={() => (wsPreviewMode = mode)}
-                              >
-                                {$t(`core.flows.ws.mode.${mode}`)}
-                              </button>
-                            {/each}
-                          </div>
+                          <SegmentedTabs
+                            variant="pill"
+                            size="xs"
+                            active={wsPreviewMode}
+                            items={wsModeTabItems}
+                            on:change={(e) => (wsPreviewMode = e.detail.id)}
+                          />
                           <div class="tb-right">
                             <Button
                               variant="subtle"
@@ -4041,17 +4014,18 @@
                             >
                               {$t('core.flows.sendCryptoLabBtn')}
                             </Button>
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              icon="copy"
-                              on:click={() => copyToClipboard(wsFramePreviewText(selectedWsFrame, wsPreviewMode), translate('core.flows.copiedBody'))}
-                            >
-                              {$t('core.flows.copyBtn')}
-                            </Button>
                           </div>
                         </div>
-                        <pre class="code-viewer mono wrap">{wsFramePreviewText(selectedWsFrame, wsPreviewMode)}</pre>
+                        <div class="body-viewer-wrap">
+                          <CodePayloadViewer
+                            content={wsFramePreviewText(selectedWsFrame, wsPreviewMode)}
+                            language={wsPreviewMode}
+                            searchable
+                            compact
+                            maxHeight=""
+                            filename={`ws-frame-${selectedWsFrame.id || '0'}.txt`}
+                          />
+                        </div>
                       </div>
                     {/if}
                   </div>
@@ -4059,12 +4033,12 @@
 
               {:else if activeTab === 'sse'}
                 <div class="sub-toolbar">
-                  <div class="inline-search">
-                    <Icon name="search" size={12} />
-                    <input type="text" bind:value={sseSearch} placeholder={$t('core.flows.sse.searchPlaceholder')} />
-                    {#if sseSearch}
-                      <button type="button" class="clear-x" on:click={() => (sseSearch = '')}><Icon name="x" size={11} /></button>
-                    {/if}
+                  <div class="inline-search-wrap">
+                    <SearchInput
+                      size="xs"
+                      bind:value={sseSearch}
+                      placeholder={$t('core.flows.sse.searchPlaceholder')}
+                    />
                   </div>
                   <div class="tb-right">
                     <Button variant="ghost" size="xs" active={ssePrettyJson} on:click={() => (ssePrettyJson = !ssePrettyJson)}>
@@ -4102,21 +4076,19 @@
                               variant="subtle"
                               size="xs"
                               icon="key"
-                              on:click={() => openRELabCrypto({ input: String(ev.data || ''), mode: 'pipeline' })}
+                              on:click={() => handoffToCryptoLab({ input: String(ev.data || ''), mode: 'pipeline' })}
                             >
                               {$t('core.flows.cryptoLabShort')}
                             </Button>
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              icon="copy"
-                              iconOnly
-                              title={$t('core.flows.copyBtn')}
-                              on:click={() => copyToClipboard(String(ev.data || ''), translate('core.flows.copiedBody'))}
-                            />
                           </div>
                         </div>
-                        <pre class="decode-pre mono">{formatSseEventData(ev.data, ssePrettyJson)}</pre>
+                        <CodePayloadViewer
+                          content={formatSseEventData(ev.data, ssePrettyJson)}
+                          language={ssePrettyJson ? 'json' : 'text'}
+                          compact
+                          maxHeight="220px"
+                          filename={`sse-${ev.event_id || idx}.txt`}
+                        />
                       </div>
                     {/each}
                   </div>
@@ -4125,22 +4097,26 @@
               {:else if activeTab === 'raw'}
                 <div class="raw-split">
                   <div class="raw-block">
-                    <div class="sub-toolbar">
-                      <span class="sub-tb-info">{$t('core.flows.rawRequestTitle')}</span>
-                      <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(buildRawRequest(selectedFlow), translate('core.flows.copiedRawReq'))}>
-                        {$t('core.flows.copyBtn')}
-                      </Button>
-                    </div>
-                    <pre class="code-viewer mono wrap">{buildRawRequest(selectedFlow)}</pre>
+                    <CodePayloadViewer
+                      title={$t('core.flows.rawRequestTitle')}
+                      content={buildRawRequest(selectedFlow)}
+                      language="http"
+                      searchable
+                      compact
+                      maxHeight=""
+                      filename={`raw-req-${selectedFlow.id}.http`}
+                    />
                   </div>
                   <div class="raw-block">
-                    <div class="sub-toolbar">
-                      <span class="sub-tb-info">{$t('core.flows.rawResponseTitle')}</span>
-                      <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(buildRawResponse(selectedFlow), translate('core.flows.copiedRawResp'))}>
-                        {$t('core.flows.copyBtn')}
-                      </Button>
-                    </div>
-                    <pre class="code-viewer mono wrap">{buildRawResponse(selectedFlow)}</pre>
+                    <CodePayloadViewer
+                      title={$t('core.flows.rawResponseTitle')}
+                      content={buildRawResponse(selectedFlow)}
+                      language="http"
+                      searchable
+                      compact
+                      maxHeight=""
+                      filename={`raw-resp-${selectedFlow.id}.http`}
+                    />
                   </div>
                 </div>
 
@@ -4212,31 +4188,23 @@
 
               {:else if activeTab === 'export'}
                 <div class="sub-toolbar">
-                  <div class="fmt-pills">
-                    {#each languages as lang}
-                      <button
-                        class="fmt-pill"
-                        class:active={exportLang === lang}
-                        type="button"
-                        on:click={() => { exportLang = lang; generateExport() }}
-                      >
-                        {lang}
-                      </button>
-                    {/each}
-                    <button
-                      class="fmt-pill"
-                      class:active={exportLang === 'jsonl'}
-                      type="button"
-                      on:click={() => { exportLang = 'jsonl'; generateExport() }}
-                    >
-                      JSONL
-                    </button>
-                  </div>
-                  <Button variant="primary" size="xs" icon="copy" disabled={!exportCode} on:click={() => copyToClipboard(exportCode, translate('core.flows.copiedSnippet', { lang: exportLang }))}>
-                    {$t('core.flows.copyCodeBtn')}
-                  </Button>
+                  <SegmentedTabs
+                    variant="pill"
+                    size="xs"
+                    active={exportLang}
+                    items={exportLangTabItems}
+                    on:change={(e) => { exportLang = e.detail.id; generateExport() }}
+                  />
                 </div>
-                <pre class="code-viewer mono wrap">{exportLoading ? $t('core.flows.generatingSnippet') : exportCode}</pre>
+                <div class="body-viewer-wrap">
+                  <CodePayloadViewer
+                    content={exportLoading ? $t('core.flows.generatingSnippet') : exportCode}
+                    language={exportLang}
+                    searchable
+                    maxHeight=""
+                    filename={`flow-${selectedFlow?.id || 'all'}.${exportFileExt(exportLang)}`}
+                  />
+                </div>
               {/if}
             </div>
           </div>
@@ -4273,7 +4241,7 @@
       on:click={() => {
         const fid = ctxMenu.flow.id
         hideContextMenu()
-        openBreakthroughForFlow(fid)
+        handoffToBreakthrough({ flowId: fid })
       }}
     >
       <Icon name="target" size={13} /> <span>{$t('core.flows.ctx.breakthroughAnalyze')}</span>
@@ -4400,21 +4368,16 @@
         <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.closeModalTitle')} on:click={() => (pluginModal = null)} />
       </div>
       <div class="modal-body">
-        {#if pluginModal.error}
-          <pre class="modal-pre error mono">{pluginModal.error}</pre>
-        {:else}
-          <pre class="modal-pre mono">{pluginModal.output || $t('core.flows.noOutput')}</pre>
-        {/if}
+        <CodePayloadViewer
+          content={pluginModal.error || pluginModal.output}
+          tone={pluginModal.error ? 'error' : 'default'}
+          searchable
+          maxHeight="360px"
+          filename={`plugin-${pluginModal.name || 'output'}.txt`}
+          emptyText={$t('core.flows.noOutput')}
+        />
       </div>
       <div class="modal-foot">
-        <Button
-          variant="secondary"
-          size="xs"
-          icon="copy"
-          on:click={() => copyToClipboard(pluginModal.output || pluginModal.error, translate('core.flows.copiedPluginOutput'))}
-        >
-          {$t('core.flows.copyOutput')}
-        </Button>
         <Button variant="primary" size="xs" on:click={() => (pluginModal = null)}>{$t('core.flows.closeBtn')}</Button>
       </div>
     </div>
@@ -4568,7 +4531,7 @@
                     <div class="seq-var-chip mono">
                       <span class="seq-var-k">{v.name}=</span>
                       <span class="seq-var-v truncate" title={v.value}>{v.value}</span>
-                      <button type="button" class="seq-mini-btn" title={$t('core.flows.sendCryptoLabTitle')} on:click={() => openRELabCrypto({ input: v.value, mode: 'pipeline' })}>
+                      <button type="button" class="seq-mini-btn" title={$t('core.flows.sendCryptoLabTitle')} on:click={() => handoffToCryptoLab({ input: v.value, mode: 'pipeline' })}>
                         <Icon name="key" size={10} />
                       </button>
                       <button type="button" class="seq-mini-btn" title={$t('core.flows.copyValTitle')} on:click={() => copyToClipboard(v.value, translate('core.flows.copiedKey', { key: v.name }))}>
@@ -4611,7 +4574,14 @@
                         </div>
                       {/if}
                       {#if step.body}
-                        <pre class="rr-body mono">{getFormattedBodyText(step.body, stepCT, 'auto')}</pre>
+                        <CodePayloadViewer
+                          content={getFormattedBodyText(step.body, stepCT, 'auto')}
+                          language={shortContentType(stepCT) || 'text'}
+                          searchable
+                          compact
+                          maxHeight="220px"
+                          filename={`seq-step-${step.step_index + 1}.txt`}
+                        />
                       {/if}
                     </div>
                   {/if}
@@ -4650,13 +4620,19 @@
     flex-wrap: wrap;
   }
 
-  .search-box,
+  .flows-search-wrap {
+    flex: 1 1 200px;
+    min-width: 160px;
+  }
+
   .host-box {
     display: flex;
     align-items: center;
     gap: 6px;
     height: 28px;
     padding: 0 8px;
+    flex: 0 1 175px;
+    min-width: 120px;
     background: var(--bg-input);
     border: 1px solid var(--border-default);
     border-radius: var(--radius-sm);
@@ -4664,23 +4640,11 @@
     transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
   }
 
-  .search-box {
-    flex: 1 1 200px;
-    min-width: 160px;
-  }
-
-  .host-box {
-    flex: 0 1 175px;
-    min-width: 120px;
-  }
-
-  .search-box:focus-within,
   .host-box:focus-within {
     border-color: var(--accent);
     box-shadow: var(--focus-ring);
   }
 
-  .search-box input,
   .host-box input {
     flex: 1;
     min-width: 0;
@@ -4691,7 +4655,6 @@
     outline: none;
   }
 
-  .search-box input::placeholder,
   .host-box input::placeholder {
     color: var(--text-faint);
   }
@@ -4741,33 +4704,70 @@
     flex-wrap: wrap;
   }
 
-  .bt-toolbar-btn {
+  .more-menu-wrap {
     position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 9px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
   }
 
-  .bt-toolbar-btn:hover {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--text-inverse);
+  .more-popover {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    z-index: var(--z-dropdown);
+    min-width: 204px;
+    padding: 4px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-elevated);
+    box-shadow: var(--shadow-lg);
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .more-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    text-align: left;
+    white-space: nowrap;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .more-item:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .more-item.accent {
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .more-item.danger:hover {
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+  }
+
+  .more-sep {
+    height: 1px;
+    background: var(--border-subtle);
+    margin: 3px 0;
   }
 
   .bt-active-dot {
     width: 6px;
     height: 6px;
+    margin-left: auto;
     border-radius: var(--radius-full);
     background: var(--status-success);
     box-shadow: 0 0 0 2px var(--bg-surface);
@@ -4946,10 +4946,10 @@
     color: var(--text-primary);
   }
 
-  .har-input {
+  .har-picker-wrap {
     flex: 1;
-    max-width: 440px;
-    height: 26px;
+    max-width: 460px;
+    min-width: 180px;
   }
 
   /* Split Workspace */
@@ -5314,54 +5314,6 @@
     flex-shrink: 0;
   }
 
-  .mode-tabs {
-    display: flex;
-    align-items: center;
-    height: 100%;
-    gap: 2px;
-  }
-
-  .mode-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 100%;
-    padding: 0 10px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  .mode-tab:hover {
-    color: var(--text-primary);
-  }
-
-  .mode-tab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-    font-weight: 600;
-  }
-
-  .mode-pill {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: var(--radius-xs);
-    background: var(--bg-subtle);
-    color: var(--text-secondary);
-  }
-
-  .live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--status-success);
-    animation: cap-pulse 1.8s ease-in-out infinite;
-  }
-
   .pane-mode-right {
     display: flex;
     align-items: center;
@@ -5536,20 +5488,13 @@
     color: var(--text-muted);
   }
 
-  .rr-body {
-    max-height: 130px;
-    overflow: auto;
-    margin: 0;
-    padding: 8px 12px;
-    font-size: 11.5px;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-all;
+  .drawer-viewer-pad {
+    padding: 8px 10px;
   }
 
   /* Compare Drawer */
   .compare-body {
-    max-height: 190px;
+    max-height: 240px;
     overflow-y: auto;
     padding: 8px 12px;
     font-size: 11px;
@@ -5583,15 +5528,6 @@
   .cmp-line.add { color: var(--status-success); background: var(--status-success-bg); }
   .cmp-line.rem { color: var(--status-danger); background: var(--status-danger-bg); }
   .cmp-line.chg { color: var(--status-warning); background: var(--status-warning-bg); }
-
-  .cmp-pre {
-    margin: 0;
-    padding: 6px 8px;
-    background: var(--bg-surface);
-    border-radius: var(--radius-xs);
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-  }
 
   /* Sign Results */
   .sign-list {
@@ -5633,7 +5569,6 @@
   .inspector-tabs {
     display: flex;
     align-items: center;
-    gap: 2px;
     padding: 0 8px;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-default);
@@ -5644,41 +5579,6 @@
 
   .inspector-tabs::-webkit-scrollbar {
     display: none;
-  }
-
-  .itab {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 32px;
-    padding: 0 9px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .itab:hover {
-    color: var(--text-primary);
-  }
-
-  .itab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-    font-weight: 600;
-  }
-
-  .itab-badge {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    color: var(--text-muted);
   }
 
   .inspector-content {
@@ -5706,69 +5606,9 @@
     color: var(--text-muted);
   }
 
-  .inline-search {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 7px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    color: var(--text-faint);
-    min-width: 150px;
-  }
-
-  .inline-search:focus-within {
-    border-color: var(--accent);
-  }
-
-  .inline-search input {
-    width: 120px;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: 11px;
-    outline: none;
-  }
-
-  .match-cnt {
-    font-size: 10px;
-    color: var(--accent);
-    padding: 0 4px;
-  }
-
-  .fmt-pills {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 2px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-  }
-
-  .fmt-pill {
-    height: 20px;
-    padding: 0 7px;
-    border: none;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 10.5px;
-    font-weight: 500;
-    text-transform: uppercase;
-    cursor: pointer;
-  }
-
-  .fmt-pill:hover {
-    color: var(--text-primary);
-  }
-
-  .fmt-pill.active {
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 600;
+  .inline-search-wrap {
+    flex: 0 1 210px;
+    min-width: 140px;
   }
 
   .tb-right {
@@ -5876,39 +5716,26 @@
     color: var(--text-primary);
   }
 
-  /* Syntax-Highlighted Body / Code Viewer */
-  .code-viewer {
+  /* Body / Payload Viewer Wrappers */
+  .body-viewer-wrap {
     flex: 1;
     min-height: 0;
-    overflow: auto;
-    margin: 0;
-    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    padding: 8px;
     background: var(--bg-app);
-    color: var(--text-primary);
-    font-size: 12px;
-    line-height: 1.55;
-    white-space: pre;
-    user-select: text;
   }
 
-  .code-viewer.wrap {
-    white-space: pre-wrap;
-    word-break: break-word;
+  .body-viewer-wrap :global(.code-viewer),
+  .raw-block :global(.code-viewer) {
+    flex: 1;
+    min-height: 0;
   }
 
-  .code-viewer :global(.hl-key) { color: var(--accent); }
-  .code-viewer :global(.hl-str) { color: var(--status-success); }
-  .code-viewer :global(.hl-num) { color: var(--status-warning); }
-  .code-viewer :global(.hl-bool) { color: var(--status-purple); font-weight: 600; }
-  .code-viewer :global(.hl-null) { color: var(--text-faint); font-style: italic; }
-  .code-viewer :global(.hl-tag) { color: var(--status-info); font-weight: 600; }
-  .code-viewer :global(.hl-punct) { color: var(--text-faint); }
-  .code-viewer :global(.hl-match) {
-    background: var(--status-warning-bg);
-    color: var(--status-warning);
-    border-radius: 2px;
-    padding: 0 1px;
-    outline: 1px solid var(--status-warning-border);
+  .body-viewer-wrap :global(.viewer-body),
+  .raw-block :global(.viewer-body) {
+    flex: 1;
+    min-height: 0;
   }
 
   /* Raw Dual View */
@@ -5917,17 +5744,15 @@
     min-height: 0;
     display: grid;
     grid-template-rows: 1fr 1fr;
+    gap: 8px;
+    padding: 8px;
+    background: var(--bg-app);
   }
 
   .raw-block {
     display: flex;
     flex-direction: column;
     min-height: 0;
-    border-bottom: 1px solid var(--border-default);
-  }
-
-  .raw-block:last-child {
-    border-bottom: none;
   }
 
   /* Timing View */
@@ -6437,19 +6262,6 @@
     background: var(--bg-app);
   }
 
-  .modal-pre {
-    margin: 0;
-    font-size: 12px;
-    line-height: 1.5;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .modal-pre.error {
-    color: var(--status-danger);
-  }
-
   .modal-foot {
     display: flex;
     justify-content: flex-end;
@@ -6571,28 +6383,6 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
     color: var(--text-muted);
-  }
-
-  .decode-meta {
-    text-transform: none;
-    font-weight: 400;
-    color: var(--text-faint);
-  }
-
-  .decode-pre {
-    margin: 0;
-    padding: 7px 9px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-app);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-primary);
-    font-size: 11.5px;
-    line-height: 1.5;
-    max-height: 220px;
-    overflow: auto;
-    white-space: pre-wrap;
-    word-break: break-all;
-    user-select: text;
   }
 
   .decode-sig {

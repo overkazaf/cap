@@ -4,7 +4,7 @@
   import { t, translate } from '../lib/i18n.js'
   import { MOD_LABEL } from '../lib/shortcuts.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard, formatBytes, formatDuration, formatTime } from '../lib/format.js'
+  import { formatDuration, formatTime } from '../lib/format.js'
 
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
@@ -12,6 +12,10 @@
   import CodeEditor from './CodeEditor.svelte'
   import EmptyState from './EmptyState.svelte'
   import SplitPane from './SplitPane.svelte'
+  import SearchInput from './ui/SearchInput.svelte'
+  import ToggleSwitch from './ui/ToggleSwitch.svelte'
+  import SegmentedTabs from './ui/SegmentedTabs.svelte'
+  import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
 
   /**
    * Currently selected flow from Flows.svelte (FlowSummary or FlowDetail).
@@ -68,6 +72,7 @@
   let canRedo = false
 
   // Output & Live Logs
+  let triggerConfigOpen = false
   let bottomTab = 'output' // 'output' | 'logs'
   let runOutput = ''
   let runError = false
@@ -722,6 +727,48 @@
     : execLogs
 
   $: runtimeDisplay = $t(`pluginBench.runtimes.${normalizeRuntime(editRuntime)}`)
+  $: triggerSummaryText = buildTriggerSummary(
+    editAutoRun,
+    editMethod,
+    editHostPattern,
+    editPathPattern,
+    editTimeoutSec,
+    $t
+  )
+  $: schemaTabItems = [
+    { id: 'variables', label: $t('pluginBench.schema.tabVariables'), icon: 'code' },
+    { id: 'stdin', label: $t('pluginBench.schema.tabStdin'), icon: 'file-code' },
+    { id: 'hide', label: $t('pluginBench.schema.tabHide'), icon: 'chevron-up' },
+  ]
+  $: bottomTabItems = [
+    {
+      id: 'output',
+      label: $t('pluginBench.output.tabOutput'),
+      icon: 'terminal',
+      dot: runDurationMs !== null,
+      dotTone: runError ? 'danger' : 'success',
+    },
+    {
+      id: 'logs',
+      label: $t('pluginBench.output.tabLogs'),
+      icon: 'list',
+      count: visibleLogs.length > 0 ? `${visibleLogs.length}/${execLogs.length}` : undefined,
+    },
+  ]
+  $: logFilterTabItems = [
+    { id: 'all', label: $t('pluginBench.logs.filterAll') },
+    { id: 'current', label: $t('pluginBench.logs.filterCurrent') },
+  ]
+
+  function buildTriggerSummary(autoRun, method, hostPat, pathPat, timeoutSec, tr) {
+    const modePrefix = autoRun ? tr('pluginBench.trigger.autoRun') : tr('pluginBench.logs.triggerManual')
+    const scopeParts = []
+    if (method) scopeParts.push(method)
+    const pat = `${hostPat || '*'}${pathPat || ''}`.trim()
+    if (pat && pat !== '*') scopeParts.push(pat)
+    else if (!method) scopeParts.push('*')
+    return `${modePrefix}: ${scopeParts.join(' ')} · ${Number(timeoutSec) || 10}s`
+  }
 
   onMount(async () => {
     await loadPlugins(false)
@@ -842,58 +889,22 @@
     </div>
   </div>
 
-  <!-- 2. Trigger & Runtime Strip -->
+  <!-- 2. Compact Collapsible Trigger & Runtime Strip -->
   <div class="trigger-strip">
-    <div class="trigger-row">
-      <label class="field-inline">
-        <span class="field-lbl">{$t('pluginBench.trigger.runtime')}</span>
-        <select
-          class="mini-select mono"
-          bind:value={editRuntime}
-          on:change={handleRuntimeChange}
-        >
-          {#each RUNTIME_OPTIONS as rt}
-            <option value={rt}>{$t(`pluginBench.runtimes.${rt}`)}</option>
-          {/each}
-        </select>
-      </label>
-
-      <label class="field-inline">
-        <span class="field-lbl">{$t('pluginBench.trigger.method')}</span>
-        <select
-          class="mini-select mono"
-          bind:value={editMethod}
-          on:change={() => { markDirty(); scheduleMatchCheck(0) }}
-        >
-          {#each HTTP_METHODS as m}
-            <option value={m}>{m || $t('pluginBench.trigger.anyMethod')}</option>
-          {/each}
-        </select>
-      </label>
-
-      <label class="toggle-chip" class:on={editAutoRun}>
-        <input type="checkbox" bind:checked={editAutoRun} on:change={markDirty} />
-        <Icon name="zap" size={11} />
-        <span>{$t('pluginBench.trigger.autoRun')}</span>
-      </label>
-
-      <label class="toggle-chip" class:on={editEnabled}>
-        <input type="checkbox" bind:checked={editEnabled} on:change={markDirty} />
-        <span>{$t('pluginBench.trigger.enabled')}</span>
-      </label>
-
-      <label class="field-inline timeout-field">
-        <span class="field-lbl">{$t('pluginBench.trigger.timeout')}</span>
-        <input
-          type="number"
-          min="1"
-          max="60"
-          class="mini-input mono tabular-nums"
-          bind:value={editTimeoutSec}
-          on:input={markDirty}
-        />
-        <span class="unit">{$t('pluginBench.trigger.timeoutUnit')}</span>
-      </label>
+    <div class="trigger-summary-row">
+      <button
+        type="button"
+        class="trigger-summary-pill"
+        class:open={triggerConfigOpen}
+        on:click={() => (triggerConfigOpen = !triggerConfigOpen)}
+      >
+        <Badge variant="neutral" size="xs" mono>{normalizeRuntime(editRuntime)}</Badge>
+        <span class="trigger-summary-text mono truncate">{triggerSummaryText}</span>
+        <span class="trigger-edit-cta">
+          <Icon name={triggerConfigOpen ? 'chevron-up' : 'edit'} size={11} />
+          <span>{triggerConfigOpen ? $t('ui.collapse') : $t('ui.editConfig')}</span>
+        </span>
+      </button>
 
       <div class="match-pill-wrap">
         {#if !selectedFlow}
@@ -906,83 +917,111 @@
       </div>
     </div>
 
-    <div class="trigger-row patterns-row">
-      <label class="pattern-field">
-        <span class="field-lbl">{$t('pluginBench.trigger.host')}</span>
-        <input
-          type="text"
-          class="cap-input pattern-input mono"
-          bind:value={editHostPattern}
-          on:input={() => { markDirty(); scheduleMatchCheck() }}
-          placeholder={$t('pluginBench.trigger.hostPlaceholder')}
-          spellcheck="false"
+    {#if triggerConfigOpen}
+      <div class="trigger-row">
+        <label class="field-inline">
+          <span class="field-lbl">{$t('pluginBench.trigger.runtime')}</span>
+          <select
+            class="mini-select mono"
+            bind:value={editRuntime}
+            on:change={handleRuntimeChange}
+          >
+            {#each RUNTIME_OPTIONS as rt}
+              <option value={rt}>{$t(`pluginBench.runtimes.${rt}`)}</option>
+            {/each}
+          </select>
+        </label>
+
+        <label class="field-inline">
+          <span class="field-lbl">{$t('pluginBench.trigger.method')}</span>
+          <select
+            class="mini-select mono"
+            bind:value={editMethod}
+            on:change={() => { markDirty(); scheduleMatchCheck(0) }}
+          >
+            {#each HTTP_METHODS as m}
+              <option value={m}>{m || $t('pluginBench.trigger.anyMethod')}</option>
+            {/each}
+          </select>
+        </label>
+
+        <ToggleSwitch
+          size="xs"
+          bind:checked={editAutoRun}
+          label={$t('pluginBench.trigger.autoRun')}
+          on:change={markDirty}
         />
-      </label>
-      <label class="pattern-field pattern-path">
-        <span class="field-lbl">{$t('pluginBench.trigger.path')}</span>
-        <input
-          type="text"
-          class="cap-input pattern-input mono"
-          bind:value={editPathPattern}
-          on:input={() => { markDirty(); scheduleMatchCheck() }}
-          placeholder={$t('pluginBench.trigger.pathPlaceholder')}
-          title={$t('pluginBench.trigger.pathTitle')}
-          spellcheck="false"
+
+        <ToggleSwitch
+          size="xs"
+          bind:checked={editEnabled}
+          label={$t('pluginBench.trigger.enabled')}
+          on:change={markDirty}
         />
-      </label>
-    </div>
+
+        <label class="field-inline timeout-field">
+          <span class="field-lbl">{$t('pluginBench.trigger.timeout')}</span>
+          <input
+            type="number"
+            min="1"
+            max="60"
+            class="mini-input mono tabular-nums"
+            bind:value={editTimeoutSec}
+            on:input={markDirty}
+          />
+          <span class="unit">{$t('pluginBench.trigger.timeoutUnit')}</span>
+        </label>
+      </div>
+
+      <div class="trigger-row patterns-row">
+        <label class="pattern-field">
+          <span class="field-lbl">{$t('pluginBench.trigger.host')}</span>
+          <input
+            type="text"
+            class="cap-input pattern-input mono"
+            bind:value={editHostPattern}
+            on:input={() => { markDirty(); scheduleMatchCheck() }}
+            placeholder={$t('pluginBench.trigger.hostPlaceholder')}
+            spellcheck="false"
+          />
+        </label>
+        <label class="pattern-field pattern-path">
+          <span class="field-lbl">{$t('pluginBench.trigger.path')}</span>
+          <input
+            type="text"
+            class="cap-input pattern-input mono"
+            bind:value={editPathPattern}
+            on:input={() => { markDirty(); scheduleMatchCheck() }}
+            placeholder={$t('pluginBench.trigger.pathPlaceholder')}
+            title={$t('pluginBench.trigger.pathTitle')}
+            spellcheck="false"
+          />
+        </label>
+      </div>
+    {/if}
   </div>
 
   <!-- 3. Interactive Flow Variables & stdin JSON Schema Helper -->
   <div class="schema-panel" class:collapsed={schemaTab === 'hide'}>
     <div class="schema-bar">
-      <div class="schema-tabs">
-        <button
-          class="seg-tab"
-          class:active={schemaTab === 'variables'}
-          on:click={() => (schemaTab = 'variables')}
-        >
-          <Icon name="code" size={12} />
-          <span>{$t('pluginBench.schema.tabVariables')}</span>
-        </button>
-        <button
-          class="seg-tab"
-          class:active={schemaTab === 'stdin'}
-          on:click={() => (schemaTab = 'stdin')}
-        >
-          <Icon name="file-code" size={12} />
-          <span>{$t('pluginBench.schema.tabStdin')}</span>
-        </button>
-        <button
-          class="seg-tab"
-          class:active={schemaTab === 'hide'}
-          on:click={() => (schemaTab = 'hide')}
-        >
-          <Icon name="chevron-up" size={12} />
-          <span>{$t('pluginBench.schema.tabHide')}</span>
-        </button>
-      </div>
+      <SegmentedTabs
+        variant="pill"
+        size="xs"
+        bind:active={schemaTab}
+        items={schemaTabItems}
+        ariaLabel={$t('pluginBench.schema.tabVariables')}
+      />
 
       <div class="schema-tools">
         {#if schemaTab === 'variables'}
           <span class="insert-hint truncate">{$t('pluginBench.schema.insertHint', { runtime: runtimeDisplay })}</span>
-          <input
-            type="text"
-            class="var-filter-input"
-            bind:value={varFilter}
-            placeholder={$t('pluginBench.schema.filterPlaceholder')}
-            spellcheck="false"
-          />
-        {:else if schemaTab === 'stdin' && payloadJson}
-          <span class="stdin-meta mono tabular-nums">{formatBytes(payloadJson.length)}</span>
-          <Button
-            variant="ghost"
-            size="xs"
-            icon="copy"
-            on:click={() => copyToClipboard(payloadJson, translate('pluginBench.schema.copiedJson'))}
-          >
-            {$t('pluginBench.schema.copyJson')}
-          </Button>
+          <div class="var-filter-wrap">
+            <SearchInput
+              size="xs"
+              bind:value={varFilter}
+              placeholder={$t('pluginBench.schema.filterPlaceholder')}
+            />
+          </div>
         {/if}
       </div>
     </div>
@@ -1019,7 +1058,14 @@
         {:else if payloadLoading && !payloadJson}
           <div class="schema-empty">{$t('pluginBench.schema.loadingPayload')}</div>
         {:else}
-          <pre class="stdin-pre mono">{payloadJson}</pre>
+          <CodePayloadViewer
+            content={payloadJson}
+            language="json"
+            searchable
+            compact
+            maxHeight="145px"
+            filename={`flow-${selectedFlow?.id || 'payload'}.json`}
+          />
         {/if}
       </div>
     {/if}
@@ -1052,32 +1098,17 @@
 
       <div slot="secondary" class="bottom-pane">
         <div class="bottom-bar">
-          <div class="bottom-tabs">
-            <button
-              class="seg-tab"
-              class:active={bottomTab === 'output'}
-              on:click={() => (bottomTab = 'output')}
-            >
-              <Icon name="terminal" size={12} />
-              <span>{$t('pluginBench.output.tabOutput')}</span>
-              {#if runDurationMs !== null}
-                <Badge variant={runError ? 'danger' : 'success'} size="xs">
-                  {runError ? $t('pluginBench.output.statusError') : $t('pluginBench.output.statusOk')}
-                </Badge>
-              {/if}
-            </button>
-            <button
-              class="seg-tab"
-              class:active={bottomTab === 'logs'}
-              on:click={() => { bottomTab = 'logs'; loadLogs() }}
-            >
-              <Icon name="list" size={12} />
-              <span>{$t('pluginBench.output.tabLogs')}</span>
-              {#if visibleLogs.length > 0}
-                <span class="count-pill mono tabular-nums">{visibleLogs.length}/{execLogs.length}</span>
-              {/if}
-            </button>
-          </div>
+          <SegmentedTabs
+            variant="pill"
+            size="xs"
+            active={bottomTab}
+            items={bottomTabItems}
+            ariaLabel={$t('pluginBench.output.tabOutput')}
+            on:change={(e) => {
+              bottomTab = e.detail.id
+              if (bottomTab === 'logs') loadLogs()
+            }}
+          />
 
           <div class="bottom-actions">
             {#if bottomTab === 'output'}
@@ -1088,28 +1119,18 @@
                 <span class="dur-text mono tabular-nums">{formatDuration(runDurationMs)}</span>
               {/if}
               {#if runOutput}
-                <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(runOutput)}>
-                  {$t('pluginBench.output.copyOutput')}
-                </Button>
                 <Button variant="ghost" size="xs" icon="x" on:click={() => { runOutput = ''; runDurationMs = null; runError = false }}>
                   {$t('pluginBench.output.clearOutput')}
                 </Button>
               {/if}
             {:else}
-              <button
-                class="filter-pill"
-                class:active={!logsOnlyCurrent}
-                on:click={() => (logsOnlyCurrent = false)}
-              >
-                {$t('pluginBench.logs.filterAll')}
-              </button>
-              <button
-                class="filter-pill"
-                class:active={logsOnlyCurrent}
-                on:click={() => (logsOnlyCurrent = true)}
-              >
-                {$t('pluginBench.logs.filterCurrent')}
-              </button>
+              <SegmentedTabs
+                variant="segmented"
+                size="xs"
+                active={logsOnlyCurrent ? 'current' : 'all'}
+                items={logFilterTabItems}
+                on:change={(e) => (logsOnlyCurrent = e.detail.id === 'current')}
+              />
               <Button variant="ghost" size="xs" icon="refresh" iconOnly title={$t('pluginBench.logs.refreshTooltip')} on:click={loadLogs} />
               <Button variant="ghost" size="xs" icon="trash" iconOnly title={$t('pluginBench.logs.clearTooltip')} on:click={clearLogs} />
             {/if}
@@ -1128,7 +1149,17 @@
                   : $t('pluginBench.output.noFlowSelected')}
               />
             {:else}
-              <pre class="output-pre mono" class:is-error={runError}>{runOutput || $t('pluginBench.output.noOutput')}</pre>
+              <div class="output-viewer-wrap">
+                <CodePayloadViewer
+                  content={runOutput}
+                  tone={runError ? 'error' : 'default'}
+                  searchable
+                  compact
+                  maxHeight=""
+                  filename={`${(editName || 'plugin').trim()}-output.txt`}
+                  emptyText={$t('pluginBench.output.noOutput')}
+                />
+              </div>
             {/if}
           {:else}
             {#if visibleLogs.length === 0}
@@ -1165,7 +1196,16 @@
                       <span class="log-dur mono tabular-nums">{formatDuration(rec.duration_ms)}</span>
                     </div>
                     {#if expanded}
-                      <pre class="log-detail mono" class:is-error={Boolean(rec.error)}>{rec.error ? `${rec.output ? rec.output + '\n' : ''}[error] ${rec.error}` : (rec.output || $t('pluginBench.output.noOutput'))}</pre>
+                      <div class="log-detail-wrap">
+                        <CodePayloadViewer
+                          content={rec.error ? `${rec.output ? rec.output + '\n' : ''}[error] ${rec.error}` : (rec.output || '')}
+                          tone={Boolean(rec.error) ? 'error' : 'default'}
+                          compact
+                          maxHeight="160px"
+                          filename={`plugin-log-${rec.id}.txt`}
+                          emptyText={$t('pluginBench.output.noOutput')}
+                        />
+                      </div>
                     {/if}
                   </div>
                 {/each}
@@ -1256,9 +1296,56 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 7px 10px;
+    padding: 6px 10px;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-default);
+    flex-shrink: 0;
+  }
+
+  .trigger-summary-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .trigger-summary-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    min-width: 0;
+    height: 24px;
+    padding: 0 8px 0 4px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast);
+  }
+
+  .trigger-summary-pill:hover,
+  .trigger-summary-pill.open {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .trigger-summary-text {
+    min-width: 0;
+    color: var(--text-primary);
+  }
+
+  .trigger-edit-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--accent);
+    font-weight: 600;
+    white-space: nowrap;
     flex-shrink: 0;
   }
 
@@ -1313,33 +1400,6 @@
     color: var(--text-faint);
   }
 
-  .toggle-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 24px;
-    padding: 0 8px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-default);
-    background: var(--bg-subtle);
-    color: var(--text-muted);
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-    user-select: none;
-    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
-  }
-
-  .toggle-chip input {
-    display: none;
-  }
-
-  .toggle-chip.on {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
-
   .match-pill-wrap {
     margin-left: auto;
     display: flex;
@@ -1392,40 +1452,6 @@
     border-bottom: none;
   }
 
-  .schema-tabs,
-  .bottom-tabs {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-  }
-
-  .seg-tab {
-    height: 24px;
-    padding: 0 8px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11px;
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .seg-tab:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .seg-tab.active {
-    background: var(--bg-active);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
-
   .schema-tools {
     display: flex;
     align-items: center;
@@ -1439,29 +1465,12 @@
     max-width: 240px;
   }
 
-  .var-filter-input {
-    width: 110px;
-    height: 22px;
-    padding: 0 7px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    color: var(--text-primary);
-    font-size: 11px;
-    outline: none;
-  }
-
-  .var-filter-input:focus {
-    border-color: var(--accent);
-  }
-
-  .stdin-meta {
-    font-size: 10.5px;
-    color: var(--text-muted);
+  .var-filter-wrap {
+    width: 132px;
   }
 
   .schema-body {
-    max-height: 148px;
+    max-height: 158px;
     overflow-y: auto;
     padding: 7px 10px;
   }
@@ -1541,15 +1550,6 @@
     min-width: 0;
   }
 
-  .stdin-pre {
-    margin: 0;
-    font-size: 11px;
-    line-height: 1.45;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-all;
-  }
-
   /* ==================== 4. Editor + Output Split ==================== */
   .editor-split-wrap {
     flex: 1;
@@ -1594,56 +1594,35 @@
     gap: 6px;
   }
 
-  .count-pill {
-    font-size: 10px;
-    padding: 0 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    color: var(--text-muted);
-  }
-
   .dur-text {
     font-size: 10.5px;
     color: var(--text-muted);
-  }
-
-  .filter-pill {
-    height: 22px;
-    padding: 0 7px;
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 10.5px;
-    cursor: pointer;
-  }
-
-  .filter-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    font-weight: 600;
   }
 
   .bottom-body {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 8px 10px;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
   }
 
-  .output-pre {
-    margin: 0;
-    font-size: 11.5px;
-    line-height: 1.5;
-    color: var(--text-primary);
-    white-space: pre-wrap;
-    word-break: break-word;
+  .output-viewer-wrap {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
   }
 
-  .output-pre.is-error,
-  .log-detail.is-error {
-    color: var(--status-danger);
+  .output-viewer-wrap :global(.code-viewer) {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .output-viewer-wrap :global(.viewer-body) {
+    flex: 1;
+    min-height: 0;
   }
 
   .logs-list {
@@ -1730,15 +1709,9 @@
     flex-shrink: 0;
   }
 
-  .log-detail {
-    margin: 0;
-    padding: 6px 10px 8px 28px;
+  .log-detail-wrap {
+    padding: 5px 7px;
     border-top: 1px solid var(--border-subtle);
-    font-size: 11px;
-    line-height: 1.45;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-word;
     background: var(--bg-input);
   }
 </style>

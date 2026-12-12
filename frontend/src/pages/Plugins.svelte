@@ -10,10 +10,15 @@
   import EmptyState from '../components/EmptyState.svelte'
   import FlowSearchPicker from '../components/FlowSearchPicker.svelte'
   import SplitPane from '../components/SplitPane.svelte'
+  import PathPickerInput from '../components/ui/PathPickerInput.svelte'
+  import SearchInput from '../components/ui/SearchInput.svelte'
+  import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
+  import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard, formatDuration, formatTime } from '../lib/format.js'
+  import { formatDuration, formatTime } from '../lib/format.js'
+  import { copyTextWithFeedback, revealPathInSystem } from '../lib/exportUtils.js'
   import { openAIHealModal } from '../lib/aiState.js'
-  import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
@@ -52,6 +57,7 @@
   let confirmDelete = false
   let saving = false
   let running = false
+  let triggerConfigOpen = false
 
   // Bottom drawer state: Test Runner + Live Execution Log
   let drawerTab = 'runner' // 'runner' | 'logs'
@@ -180,28 +186,10 @@
   }
 
   async function revealInSystem(targetPath, fallbackDir = '') {
-    const clean = String(targetPath || '').trim()
-    const cleanFallback = String(fallbackDir || '').trim()
-    if (!clean && !cleanFallback) return
-    const app = api()
-    if (app?.OpenFileInSystem) {
-      try {
-        await app.OpenFileInSystem(clean || cleanFallback)
-        toast.info(translate('tools.plugins.toast.revealedFolder'))
-        return
-      } catch (e) {
-        if (cleanFallback && cleanFallback !== clean) {
-          try {
-            await app.OpenFileInSystem(cleanFallback)
-            toast.info(translate('tools.plugins.toast.revealedFolder'))
-            return
-          } catch (_) {}
-        }
-        toast.error(translate('tools.plugins.toast.revealFailed', { error: e?.message || e }))
-        return
-      }
+    const res = await revealPathInSystem(targetPath, fallbackDir)
+    if (res.ok) {
+      toast.info(translate('tools.plugins.toast.revealedFolder'))
     }
-    await copyToClipboard(clean || cleanFallback, translate('tools.plugins.toast.dirCopied'))
   }
 
   async function loadPlugins(notify = false) {
@@ -889,6 +877,37 @@
       : execLogs
 
   $: enabledCount = plugins.filter((p) => p.enabled).length
+  $: pluginFilterTabItems = ['all', 'auto', 'analyzer', 'request_filter', 'response_modifier'].map((val) => ({
+    id: val,
+    label: $t(`tools.plugins.filters.${val}`),
+  }))
+  $: inspectorTabItems = [
+    { id: 'vars', label: $t('tools.plugins.inspector.varsTab') },
+    { id: 'json', label: $t('tools.plugins.inspector.jsonTab') },
+    { id: 'off', label: $t('tools.plugins.inspector.offTab') },
+  ]
+  $: drawerTabItems = [
+    { id: 'runner', label: $t('tools.plugins.testRunner'), icon: 'play' },
+    { id: 'logs', label: $t('tools.plugins.liveLogs'), icon: 'activity', count: execLogs.length },
+  ]
+  $: triggerSummaryText = buildTriggerSummary(
+    editAutoRun,
+    editMethod,
+    editHostPattern,
+    editPathPattern,
+    editTimeoutSec,
+    $t
+  )
+
+  function buildTriggerSummary(autoRun, method, hostPat, pathPat, timeoutSec, tr) {
+    const modePrefix = autoRun ? tr('tools.plugins.config.autoRun') : tr('tools.plugins.triggerManual')
+    const scopeParts = []
+    if (method) scopeParts.push(method)
+    const pat = `${hostPat || '*'}${pathPat || ''}`.trim()
+    if (pat && pat !== '*') scopeParts.push(pat)
+    else if (!method) scopeParts.push('*')
+    return `${modePrefix}: ${scopeParts.join(' ')} · ${Number(timeoutSec) || 10}s`
+  }
   $: {
     const fid = runFlowId.trim()
     if (!fid) {
@@ -960,59 +979,35 @@
 
       <!-- Local Plugins Folder Header -->
       <div class="local-dir-bar">
-        <span class="dir-icon"><Icon name="folder" size={12} /></span>
-        <span
-          class="dir-path mono truncate"
-          class:privacy-blur-target={$privacyConfig.enabled}
-          title={maskTooltipPath(pluginDir, $privacyConfig, { isDir: true })}
-        >{maskLocalPath(pluginDir, $privacyConfig, { isDir: true })}</span>
-        <div class="dir-actions">
-          <button
-            type="button"
-            class="dir-btn"
-            title={$t('tools.plugins.revealFolderTitle')}
-            on:click={() => revealInSystem(pluginDir)}
-          >
-            <Icon name="external-link" size={11} />
-          </button>
-          <button
-            type="button"
-            class="dir-btn"
-            title={$t('tools.plugins.copyPathTitle')}
-            on:click={() => copyToClipboard(pluginDir, translate('tools.plugins.toast.dirCopied'))}
-          >
-            <Icon name="copy" size={11} />
-          </button>
-          <button
-            type="button"
-            class="dir-btn"
-            disabled={reloading}
-            title={$t('tools.plugins.reloadDiskTitle')}
-            on:click={() => reloadPluginsFromDisk(true)}
-          >
-            <Icon name="refresh" size={11} />
-          </button>
-        </div>
+        <PathPickerInput
+          value={pluginDir}
+          mode="dir"
+          size="xs"
+          readonly={true}
+          showCopy={true}
+          showReveal={true}
+          showClear={false}
+          title={$t('tools.plugins.revealFolderTitle')}
+          ariaLabel={$t('tools.plugins.revealFolderTitle')}
+          on:pick={() => reloadPluginsFromDisk(true)}
+          on:change={() => loadPluginDir()}
+        />
       </div>
 
       <!-- Search & Filter -->
       <div class="list-filters">
-        <div class="search-wrap">
-          <Icon name="search" size={13} />
-          <input type="text" class="search-input" bind:value={searchQuery} placeholder={$t('tools.plugins.searchPlaceholder')} />
-          {#if searchQuery}
-            <button type="button" class="icon-clear" title={$t('common.actions.clear')} on:click={() => (searchQuery = '')}>
-              <Icon name="x" size={12} />
-            </button>
-          {/if}
-        </div>
-        <div class="filter-pills">
-          {#each ['all', 'auto', 'analyzer', 'request_filter', 'response_modifier'] as val}
-            <button type="button" class="f-pill" class:active={typeFilter === val} on:click={() => (typeFilter = val)}>
-              {$t(`tools.plugins.filters.${val}`)}
-            </button>
-          {/each}
-        </div>
+        <SearchInput
+          size="xs"
+          bind:value={searchQuery}
+          placeholder={$t('tools.plugins.searchPlaceholder')}
+        />
+        <SegmentedTabs
+          variant="pill"
+          size="xs"
+          bind:active={typeFilter}
+          items={pluginFilterTabItems}
+          ariaLabel={$t('tools.plugins.title')}
+        />
       </div>
 
       <!-- Installed Plugins -->
@@ -1051,10 +1046,12 @@
               </div>
             </button>
 
-            <label class="switch" title={p.enabled ? $t('tools.plugins.disableTitle') : $t('tools.plugins.enableTitle')}>
-              <input type="checkbox" checked={p.enabled} on:change={() => togglePlugin(p)} />
-              <span class="switch-track"></span>
-            </label>
+            <ToggleSwitch
+              size="xs"
+              checked={Boolean(p.enabled)}
+              ariaLabel={p.enabled ? $t('tools.plugins.disableTitle') : $t('tools.plugins.enableTitle')}
+              on:change={() => togglePlugin(p)}
+            />
           </div>
         {/each}
 
@@ -1145,7 +1142,7 @@
               size="xs"
               icon="copy"
               title={$t('tools.plugins.copyCodeTitle')}
-              on:click={() => copyToClipboard(editCode, translate('tools.plugins.toast.codeCopied'))}
+              on:click={() => copyTextWithFeedback(editCode, { label: translate('tools.plugins.toast.codeCopied') })}
             >
               {$t('common.actions.copy')}
             </Button>
@@ -1167,134 +1164,121 @@
           </div>
         </div>
 
-        <!-- Compact Runtime & Auto-Run Trigger Config Bar -->
+        <!-- Compact Collapsible Runtime & Auto-Run Trigger Config Bar -->
         <div class="trigger-config-bar">
-          <div class="cfg-row">
-            <label class="cfg-item">
-              <span class="cfg-k">{$t('tools.plugins.config.runtime')}</span>
-              <select
-                class="cap-input cfg-select"
-                bind:value={editRuntime}
-                on:change={() => (dirty = true)}
-              >
-                {#each runtimeOptions as rt}
-                  <option value={rt}>{$t(`tools.plugins.runtimes.${rt}`)}</option>
-                {/each}
-              </select>
-            </label>
-
-            <label class="cfg-toggle" title={$t('tools.plugins.config.autoRunHint')}>
-              <span class="switch">
-                <input
-                  type="checkbox"
-                  bind:checked={editAutoRun}
-                  on:change={() => (dirty = true)}
-                />
-                <span class="switch-track"></span>
-              </span>
-              <span class="cfg-toggle-label">{$t('tools.plugins.config.autoRun')}</span>
-            </label>
-
-            <label class="cfg-item">
-              <span class="cfg-k">{$t('tools.plugins.config.method')}</span>
-              <select
-                class="cap-input cfg-method mono"
-                bind:value={editMethod}
-                on:change={() => (dirty = true)}
-              >
-                {#each httpMethods as m}
-                  <option value={m}>{m || $t('tools.plugins.config.anyMethod')}</option>
-                {/each}
-              </select>
-            </label>
-
-            <label class="cfg-item cfg-grow">
-              <span class="cfg-k">{$t('tools.plugins.config.hostPattern')}</span>
-              <input
-                type="text"
-                class="cap-input cfg-pattern mono"
-                bind:value={editHostPattern}
-                on:input={() => (dirty = true)}
-                placeholder={$t('tools.plugins.config.hostPlaceholder')}
-              />
-            </label>
-
-            <label class="cfg-item cfg-grow" title={$t('tools.plugins.config.pathPatternTooltip')}>
-              <span class="cfg-k">{$t('tools.plugins.config.pathPattern')}</span>
-              <input
-                type="text"
-                class="cap-input cfg-pattern mono"
-                bind:value={editPathPattern}
-                on:input={() => (dirty = true)}
-                placeholder={$t('tools.plugins.config.pathPlaceholder')}
-              />
-            </label>
-
-            <label class="cfg-item">
-              <span class="cfg-k">{$t('tools.plugins.config.timeoutSec')}</span>
-              <input
-                type="number"
-                min="1"
-                max="60"
-                class="cap-input cfg-timeout mono tabular-nums"
-                bind:value={editTimeoutSec}
-                on:input={() => (dirty = true)}
-              />
-            </label>
-
-            <Button
-              variant="subtle"
-              size="xs"
-              icon="sparkles"
-              disabled={!selectedTestFlow && !flowPayloadObj}
-              title={$t('tools.plugins.config.fromFlowTitle')}
-              on:click={fillTriggerFromFlow}
+          <div class="trigger-summary-row">
+            <button
+              type="button"
+              class="trigger-summary-pill"
+              class:open={triggerConfigOpen}
+              on:click={() => (triggerConfigOpen = !triggerConfigOpen)}
             >
-              {$t('tools.plugins.config.fromFlowBtn')}
-            </Button>
-          </div>
+              <Badge variant={runtimeBadgeVariant(editRuntime)} size="xs" mono>{normalizeRuntime(editRuntime)}</Badge>
+              <span class="trigger-summary-text mono truncate">{triggerSummaryText}</span>
+              <span class="trigger-edit-cta">
+                <Icon name={triggerConfigOpen ? 'chevron-up' : 'edit'} size={11} />
+                <span>{triggerConfigOpen ? $t('ui.collapse') : $t('ui.editConfig')}</span>
+              </span>
+            </button>
 
-          <div class="inspector-bar">
-            <div class="inspector-tabs" role="tablist">
+            <div class="inspector-tabs">
               <span class="inspector-label">{$t('tools.plugins.inspector.label')}</span>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inspectorMode === 'vars'}
-                class="f-pill"
-                class:active={inspectorMode === 'vars'}
-                on:click={() => (inspectorMode = 'vars')}
-              >
-                {$t('tools.plugins.inspector.varsTab')}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inspectorMode === 'json'}
-                class="f-pill"
-                class:active={inspectorMode === 'json'}
-                on:click={() => (inspectorMode = 'json')}
-              >
-                {$t('tools.plugins.inspector.jsonTab')}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={inspectorMode === 'off'}
-                class="f-pill"
-                class:active={inspectorMode === 'off'}
-                on:click={() => (inspectorMode = 'off')}
-              >
-                {$t('tools.plugins.inspector.offTab')}
-              </button>
+              <SegmentedTabs
+                variant="pill"
+                size="xs"
+                bind:active={inspectorMode}
+                items={inspectorTabItems}
+                ariaLabel={$t('tools.plugins.inspector.label')}
+              />
+              {#if editRuntime !== 'builtin'}
+                <button type="button" class="inline-starter" on:click={insertRuntimeStarter}>
+                  {$t('tools.plugins.config.insertTemplate')}
+                </button>
+              {/if}
             </div>
-
-            {#if editRuntime !== 'builtin'}
-              <button type="button" class="inline-starter" on:click={insertRuntimeStarter}>
-                {$t('tools.plugins.config.insertTemplate')}
-              </button>
-            {/if}
           </div>
+
+          {#if triggerConfigOpen}
+            <div class="cfg-row">
+              <label class="cfg-item">
+                <span class="cfg-k">{$t('tools.plugins.config.runtime')}</span>
+                <select
+                  class="cap-input cfg-select"
+                  bind:value={editRuntime}
+                  on:change={() => (dirty = true)}
+                >
+                  {#each runtimeOptions as rt}
+                    <option value={rt}>{$t(`tools.plugins.runtimes.${rt}`)}</option>
+                  {/each}
+                </select>
+              </label>
+
+              <ToggleSwitch
+                size="xs"
+                bind:checked={editAutoRun}
+                label={$t('tools.plugins.config.autoRun')}
+                on:change={() => (dirty = true)}
+              />
+
+              <label class="cfg-item">
+                <span class="cfg-k">{$t('tools.plugins.config.method')}</span>
+                <select
+                  class="cap-input cfg-method mono"
+                  bind:value={editMethod}
+                  on:change={() => (dirty = true)}
+                >
+                  {#each httpMethods as m}
+                    <option value={m}>{m || $t('tools.plugins.config.anyMethod')}</option>
+                  {/each}
+                </select>
+              </label>
+
+              <label class="cfg-item cfg-grow">
+                <span class="cfg-k">{$t('tools.plugins.config.hostPattern')}</span>
+                <input
+                  type="text"
+                  class="cap-input cfg-pattern mono"
+                  bind:value={editHostPattern}
+                  on:input={() => (dirty = true)}
+                  placeholder={$t('tools.plugins.config.hostPlaceholder')}
+                />
+              </label>
+
+              <label class="cfg-item cfg-grow" title={$t('tools.plugins.config.pathPatternTooltip')}>
+                <span class="cfg-k">{$t('tools.plugins.config.pathPattern')}</span>
+                <input
+                  type="text"
+                  class="cap-input cfg-pattern mono"
+                  bind:value={editPathPattern}
+                  on:input={() => (dirty = true)}
+                  placeholder={$t('tools.plugins.config.pathPlaceholder')}
+                />
+              </label>
+
+              <label class="cfg-item">
+                <span class="cfg-k">{$t('tools.plugins.config.timeoutSec')}</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="60"
+                  class="cap-input cfg-timeout mono tabular-nums"
+                  bind:value={editTimeoutSec}
+                  on:input={() => (dirty = true)}
+                />
+              </label>
+
+              <Button
+                variant="subtle"
+                size="xs"
+                icon="sparkles"
+                disabled={!selectedTestFlow && !flowPayloadObj}
+                title={$t('tools.plugins.config.fromFlowTitle')}
+                on:click={fillTriggerFromFlow}
+              >
+                {$t('tools.plugins.config.fromFlowBtn')}
+              </Button>
+            </div>
+          {/if}
 
           {#if inspectorMode === 'vars'}
             <div class="vars-panel">
@@ -1347,37 +1331,27 @@
               </div>
             </div>
           {:else if inspectorMode === 'json'}
-            <div class="json-panel">
-              <div class="json-panel-head">
-                <span class="vars-hint">
-                  <Icon name="file-code" size={11} />
-                  <span>{$t('tools.plugins.config.stdinHint')}</span>
-                </span>
-                <div class="json-actions">
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    icon="refresh"
-                    iconOnly
-                    loading={loadingPayload}
-                    title={$t('tools.plugins.inspector.refreshPayload')}
-                    on:click={() => loadFlowPayload(runFlowId)}
-                  />
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    icon="copy"
-                    disabled={!flowPayloadRaw}
-                    on:click={() => copyToClipboard(flowPayloadRaw, translate('tools.plugins.toast.payloadCopied'))}
-                  >
-                    {$t('tools.plugins.inspector.copyJson')}
-                  </Button>
-                </div>
-              </div>
-              <pre class="json-pre mono">{loadingPayload
-                  ? $t('tools.plugins.inspector.loadingPayload')
-                  : flowPayloadRaw || $t('tools.plugins.inspector.noFlowSelected')}</pre>
-            </div>
+            <CodePayloadViewer
+              content={loadingPayload ? $t('tools.plugins.inspector.loadingPayload') : flowPayloadRaw}
+              title={$t('tools.plugins.config.stdinHint')}
+              language="json"
+              searchable
+              compact
+              maxHeight="150px"
+              filename={`plugin-stdin-${runFlowId || 'flow'}.json`}
+              emptyText={$t('tools.plugins.inspector.noFlowSelected')}
+            >
+              <Button
+                slot="actions"
+                variant="ghost"
+                size="xs"
+                icon="refresh"
+                iconOnly
+                loading={loadingPayload}
+                title={$t('tools.plugins.inspector.refreshPayload')}
+                on:click={() => loadFlowPayload(runFlowId)}
+              />
+            </CodePayloadViewer>
           {/if}
         </div>
 
@@ -1402,31 +1376,13 @@
             <div slot="secondary" class="drawer-pane">
               <div class="drawer-bar">
                 <!-- Drawer Tabs -->
-                <div class="drawer-tabs" role="tablist">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={drawerTab === 'runner'}
-                    class="d-tab"
-                    class:active={drawerTab === 'runner'}
-                    on:click={() => (drawerTab = 'runner')}
-                  >
-                    <Icon name="play" size={12} />
-                    <span>{$t('tools.plugins.testRunner')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={drawerTab === 'logs'}
-                    class="d-tab"
-                    class:active={drawerTab === 'logs'}
-                    on:click={() => (drawerTab = 'logs')}
-                  >
-                    <Icon name="activity" size={12} />
-                    <span>{$t('tools.plugins.liveLogs')}</span>
-                    <span class="d-count mono tabular-nums">{execLogs.length}</span>
-                  </button>
-                </div>
+                <SegmentedTabs
+                  variant="underline"
+                  size="sm"
+                  bind:active={drawerTab}
+                  items={drawerTabItems}
+                  ariaLabel={$t('tools.plugins.testRunner')}
+                />
 
                 {#if drawerTab === 'runner'}
                   <div class="drawer-controls">
@@ -1505,15 +1461,6 @@
                     <Button
                       variant="ghost"
                       size="xs"
-                      icon="copy"
-                      iconOnly
-                      disabled={!runOutput}
-                      title={$t('tools.plugins.copyOutputTitle')}
-                      on:click={() => copyToClipboard(runOutput, translate('tools.plugins.toast.outputCopied'))}
-                    />
-                    <Button
-                      variant="ghost"
-                      size="xs"
                       icon="x"
                       iconOnly
                       disabled={!runOutput}
@@ -1559,7 +1506,17 @@
               </div>
 
               {#if drawerTab === 'runner'}
-                <pre class="drawer-output mono" class:is-error={runError}>{runOutput || $t('tools.plugins.outputPlaceholder')}</pre>
+                <div class="drawer-viewer-wrap">
+                  <CodePayloadViewer
+                    content={runOutput}
+                    tone={runError ? 'error' : 'default'}
+                    searchable
+                    compact
+                    maxHeight=""
+                    filename={`${sanitizePluginFilename(editName || 'plugin')}-output.txt`}
+                    emptyText={$t('tools.plugins.outputPlaceholder')}
+                  />
+                </div>
               {:else}
                 <div class="logs-viewport">
                   {#if visibleLogs.length === 0}
@@ -1597,18 +1554,18 @@
                             <span class="log-dur mono tabular-nums">{formatDuration(rec.duration_ms)}</span>
                             <span class="log-ts mono tabular-nums">{formatTime(rec.timestamp)}</span>
                           </button>
-                          <button
-                            type="button"
-                            class="log-copy-btn"
-                            title={$t('tools.plugins.copyOutputTitle')}
-                            on:click={() =>
-                              copyToClipboard(rec.error || rec.output || '', translate('tools.plugins.toast.outputCopied'))}
-                          >
-                            <Icon name="copy" size={11} />
-                          </button>
                         </div>
                         {#if isOpen}
-                          <pre class="log-body mono" class:is-error={hasErr}>{rec.error ? `${rec.error}${rec.output ? `\n\n${rec.output}` : ''}` : rec.output || $t('tools.plugins.noOutput')}</pre>
+                          <div class="log-viewer-wrap">
+                            <CodePayloadViewer
+                              content={rec.error ? `${rec.error}${rec.output ? `\n\n${rec.output}` : ''}` : rec.output || ''}
+                              tone={hasErr ? 'error' : 'default'}
+                              compact
+                              maxHeight="180px"
+                              filename={`plugin-log-${rec.id}.txt`}
+                              emptyText={$t('tools.plugins.noOutput')}
+                            />
+                          </div>
                         {/if}
                       </div>
                     {/each}
@@ -1687,58 +1644,11 @@
 
   /* Local Plugins Directory Bar */
   .local-dir-bar {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 10px 6px 12px;
+    padding: 6px 10px;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
     min-width: 0;
-  }
-
-  .dir-icon {
-    color: var(--text-faint);
-    display: flex;
-    flex-shrink: 0;
-  }
-
-  .dir-path {
-    flex: 1;
-    min-width: 0;
-    font-size: 10.5px;
-    color: var(--text-muted);
-  }
-
-  .dir-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    flex-shrink: 0;
-  }
-
-  .dir-btn {
-    width: 20px;
-    height: 20px;
-    border: none;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    transition: all var(--transition-fast);
-  }
-
-  .dir-btn:hover:not(:disabled) {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .dir-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
   }
 
   .list-filters {
@@ -1748,48 +1658,6 @@
     flex-direction: column;
     gap: 7px;
     flex-shrink: 0;
-  }
-
-  .search-wrap {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 28px;
-    padding: 0 8px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    color: var(--text-muted);
-  }
-
-  .search-wrap:focus-within {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
-  .search-input {
-    border: none;
-    background: transparent;
-    outline: none;
-    flex: 1;
-    min-width: 0;
-    font-size: var(--text-xs);
-    color: var(--text-primary);
-  }
-
-  .icon-clear {
-    border: none;
-    background: transparent;
-    color: var(--text-faint);
-    cursor: pointer;
-    display: flex;
-    padding: 2px;
-  }
-
-  .filter-pills {
-    display: flex;
-    gap: 4px;
-    flex-wrap: wrap;
   }
 
   .f-pill {
@@ -1904,54 +1772,6 @@
     flex-shrink: 0;
   }
 
-  /* Toggle Switch */
-  .switch {
-    position: relative;
-    display: inline-block;
-    width: 30px;
-    height: 17px;
-    flex-shrink: 0;
-    cursor: pointer;
-  }
-
-  .switch input {
-    opacity: 0;
-    width: 0;
-    height: 0;
-    position: absolute;
-  }
-
-  .switch-track {
-    position: absolute;
-    inset: 0;
-    border-radius: var(--radius-full);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-strong);
-    transition: background var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .switch-track::after {
-    content: '';
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    width: 11px;
-    height: 11px;
-    border-radius: 50%;
-    background: var(--text-muted);
-    transition: transform var(--transition-fast), background var(--transition-fast);
-  }
-
-  .switch input:checked + .switch-track {
-    background: var(--status-success-bg);
-    border-color: var(--status-success-border);
-  }
-
-  .switch input:checked + .switch-track::after {
-    transform: translateX(13px);
-    background: var(--status-success);
-  }
-
   /* Examples Footer */
   .examples-box {
     padding: 10px 12px;
@@ -2056,9 +1876,56 @@
     display: flex;
     flex-direction: column;
     gap: 6px;
-    padding: 7px 12px;
+    padding: 6px 12px;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-default);
+    flex-shrink: 0;
+  }
+
+  .trigger-summary-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .trigger-summary-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 100%;
+    min-width: 0;
+    height: 24px;
+    padding: 0 8px 0 4px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast);
+  }
+
+  .trigger-summary-pill:hover,
+  .trigger-summary-pill.open {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .trigger-summary-text {
+    min-width: 0;
+    color: var(--text-primary);
+  }
+
+  .trigger-edit-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    color: var(--accent);
+    font-weight: 600;
+    white-space: nowrap;
     flex-shrink: 0;
   }
 
@@ -2067,6 +1934,8 @@
     align-items: center;
     gap: 10px;
     flex-wrap: wrap;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   .cfg-item {
@@ -2118,21 +1987,6 @@
     padding: 0 6px;
   }
 
-  .cfg-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    user-select: none;
-  }
-
-  .cfg-toggle-label {
-    font-size: var(--text-xs);
-    font-weight: 500;
-    color: var(--text-secondary);
-    white-space: nowrap;
-  }
-
   .inline-starter {
     border: none;
     background: transparent;
@@ -2181,50 +2035,6 @@
     flex-shrink: 0;
   }
 
-  .drawer-tabs {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-  }
-
-  .d-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 34px;
-    padding: 0 10px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    cursor: pointer;
-    transition: color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .d-tab:hover {
-    color: var(--text-primary);
-  }
-
-  .d-tab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-  }
-
-  .d-count {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    color: var(--text-muted);
-  }
-
-  .d-tab.active .d-count {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
   .drawer-controls {
     display: flex;
     align-items: center;
@@ -2245,21 +2055,22 @@
     font-size: var(--text-xs);
   }
 
-  .drawer-output {
+  .drawer-viewer-wrap {
     flex: 1;
-    overflow-y: auto;
-    padding: 12px 14px;
-    margin: 0;
-    font-size: var(--text-xs);
-    line-height: 1.6;
-    color: var(--text-secondary);
-    background: var(--bg-input);
-    white-space: pre-wrap;
-    word-break: break-word;
+    min-height: 0;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
   }
 
-  .drawer-output.is-error {
-    color: var(--status-danger);
+  .drawer-viewer-wrap :global(.code-viewer) {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .drawer-viewer-wrap :global(.viewer-body) {
+    flex: 1;
+    min-height: 0;
   }
 
   /* Live Execution Log Viewport */
@@ -2337,57 +2148,17 @@
     flex-shrink: 0;
   }
 
-  .log-copy-btn {
-    width: 22px;
-    height: 22px;
-    border: none;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-faint);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
-  .log-copy-btn:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .log-body {
-    margin: 0;
-    padding: 8px 10px;
+  .log-viewer-wrap {
+    padding: 6px;
     border-top: 1px solid var(--border-subtle);
     background: var(--bg-input);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    line-height: 1.55;
-    max-height: 180px;
-    overflow: auto;
-    white-space: pre-wrap;
-    word-break: break-word;
   }
 
-  .log-body.is-error {
-    color: var(--status-danger);
-  }
-
-  /* Interactive Flow Variables & stdin JSON Inspector */
-  .inspector-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding-top: 4px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
+  /* Interactive Flow Variables */
   .inspector-tabs {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     flex-wrap: wrap;
   }
 
@@ -2488,43 +2259,5 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-
-  .json-panel {
-    display: flex;
-    flex-direction: column;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    overflow: hidden;
-  }
-
-  .json-panel-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 4px 8px;
-    background: var(--bg-header);
-    border-bottom: 1px solid var(--border-subtle);
-  }
-
-  .json-actions {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-  }
-
-  .json-pre {
-    margin: 0;
-    padding: 8px 10px;
-    max-height: 140px;
-    overflow: auto;
-    font-size: 11px;
-    line-height: 1.5;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-word;
   }
 </style>

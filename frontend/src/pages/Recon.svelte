@@ -4,10 +4,8 @@
   import { t, translate } from '../lib/i18n.js'
   import { reconState as S, reconHandoff } from '../lib/reconState.js'
   import { openAIHealModal } from '../lib/aiState.js'
-  import { openNoteDrawer } from '../lib/notebookState.js'
   import { navigate } from '../lib/navigation.js'
   import { copilotFlowFilter, setCopilotContextModule } from '../lib/copilotState.js'
-  import { openBreakthroughDiscover } from '../lib/breakthroughState.js'
   import { state as captureState } from '../lib/captureState.js'
   import { toast } from '../lib/toast.js'
   import {
@@ -16,6 +14,8 @@
     formatDuration,
     formatTime,
   } from '../lib/format.js'
+  import { saveTextArtifact } from '../lib/exportUtils.js'
+  import { handoffToBreakthrough, handoffToNote } from '../lib/reHandoff.js'
   import { hasPrimaryMod } from '../lib/shortcuts.js'
   import { registerCommands } from '../lib/commandPalette.js'
 
@@ -23,6 +23,11 @@
   import Badge from '../components/Badge.svelte'
   import Button from '../components/Button.svelte'
   import EmptyState from '../components/EmptyState.svelte'
+  import CollapsibleDrawer from '../components/ui/CollapsibleDrawer.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
+  import SearchInput from '../components/ui/SearchInput.svelte'
+  import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
+  import REHandoffBar from '../components/ui/REHandoffBar.svelte'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
@@ -31,7 +36,7 @@
     if (!domainReport) return
     const ips = [...(domainReport.ipv4 || []), ...(domainReport.ipv6 || [])].slice(0, 6).join(', ')
     const infra = [...(domainReport.cdn_providers || []), ...(domainReport.waf_hints || [])].join(', ')
-    openNoteDrawer({
+    handoffToNote({
       tab: 'artifact',
       kind: 'ioc',
       label: `Domain: ${domainReport.target}`,
@@ -46,7 +51,7 @@
     if (!siteProfile) return
     const url = siteProfile.final_url || siteProfile.target_url || ''
     const techs = (siteProfile.technologies || []).slice(0, 6).map((x) => x.name).filter(Boolean).join(', ')
-    openNoteDrawer({
+    handoffToNote({
       tab: 'artifact',
       kind: 'api',
       label: `Site: ${siteProfile.title || url}`.slice(0, 80),
@@ -64,7 +69,7 @@
       .slice(0, 12)
       .map((p) => `${p.port}/${p.protocol || 'tcp'}${p.service ? `(${p.service})` : ''}`)
       .join(', ')
-    openNoteDrawer({
+    handoffToNote({
       tab: 'artifact',
       kind: 'ioc',
       label: `Open Ports: ${portScanResult.target}`,
@@ -216,6 +221,111 @@
     { key: 'whois', data: toolchain?.whois || { name: 'whois', ready: false } },
     { key: 'dig', data: toolchain?.dig || { name: 'dig', ready: false } },
   ]
+  $: toolchainReadyCount = toolchainItems.filter((item) => Boolean(item.data?.ready)).length
+  $: reconTabItems = [
+    {
+      id: 'domain',
+      label: $t('recon.tabs.domain'),
+      icon: 'globe',
+      dot: domainLoading || (isJobRunning && activeJobKind === 'domain'),
+      dotTone: 'accent',
+      pulse: true,
+    },
+    {
+      id: 'site',
+      label: $t('recon.tabs.site'),
+      icon: 'search',
+      dot: siteLoading || (isJobRunning && activeJobKind === 'site'),
+      dotTone: 'accent',
+      pulse: true,
+      count: !(siteLoading || (isJobRunning && activeJobKind === 'site')) && siteProfile ? siteProfile.status_code : undefined,
+    },
+    {
+      id: 'subdomains',
+      label: $t('recon.tabs.subdomains'),
+      icon: 'layers',
+      dot: isJobRunning && activeJobKind === 'subdomain',
+      dotTone: 'accent',
+      pulse: true,
+      count: !(isJobRunning && activeJobKind === 'subdomain') && subdomainReport ? (subdomainReport.total_count ?? 0) : undefined,
+    },
+    {
+      id: 'ports',
+      label: $t('recon.tabs.ports'),
+      icon: 'radar',
+      dot: isJobRunning && activeJobKind === 'portscan',
+      dotTone: 'accent',
+      pulse: true,
+      count: !(isJobRunning && activeJobKind === 'portscan') && portScanResult ? (portScanResult.open_count ?? 0) : undefined,
+    },
+    {
+      id: 'history',
+      label: $t('recon.tabs.history'),
+      icon: 'clock',
+      count: historyEntries.length > 0 ? historyEntries.length : undefined,
+    },
+  ]
+  $: consoleFilterTabItems = CONSOLE_FILTERS.map((f) => ({
+    id: f,
+    label: $t(`recon.console.filters.${f}`),
+  }))
+  $: subdomainSourceTabItems = [
+    { id: 'all', label: $t('recon.common.all') },
+    ...subdomainSources.map((src) => ({ id: src, label: src })),
+  ]
+  $: portEngineTabItems = PORT_ENGINES.map((eng) => ({
+    id: eng,
+    label: $t(`recon.ports.engines.${eng}`),
+    dot: eng === 'nmap' && Boolean(toolchain && !toolchain.nmap?.ready),
+    dotTone: 'warning',
+    title: eng === 'nmap' && toolchain && !toolchain.nmap?.ready ? (toolchain.nmap?.issue || '') : '',
+  }))
+  $: portPresetTabItems = PORT_PRESETS.map((preset) => ({
+    id: preset,
+    label: $t(`recon.ports.presets.${preset}`),
+  }))
+  $: portStateTabItems = [
+    { id: 'all', label: $t('recon.ports.stateAll') },
+    { id: 'open', label: $t('recon.ports.stateOpen') },
+    { id: 'filtered', label: $t('recon.ports.stateFiltered') },
+  ]
+  $: historyKindTabItems = HISTORY_KINDS.map((k) => ({
+    id: k,
+    label: $t(`recon.history.kinds.${k}`),
+  }))
+
+  function buildReconHandoffActions(rawTarget, tr, { detail = '', extra = [] } = {}) {
+    return [
+      {
+        id: 'filter-flows',
+        label: tr('recon.handoff.filterFlows'),
+        icon: 'activity',
+        primary: true,
+        tone: 'subtle',
+        title: tr('recon.handoff.filterFlowsTitle'),
+        onClick: () => filterTargetInFlows(rawTarget),
+      },
+      {
+        id: 'send-scope',
+        label: tr('recon.handoff.sendToScope'),
+        icon: 'filter',
+        primary: true,
+        tone: 'subtle',
+        title: tr('recon.handoff.sendToScopeTitle'),
+        onClick: () => sendTargetToScope(rawTarget),
+      },
+      {
+        id: 'breakthrough',
+        label: tr('recon.handoff.startBreakthrough'),
+        icon: 'target',
+        primary: true,
+        tone: 'primary',
+        title: tr('recon.handoff.startBreakthroughTitle'),
+        onClick: () => startBreakthroughForTarget(rawTarget, detail),
+      },
+      ...extra,
+    ]
+  }
 
   $: filteredCapturedHosts = capturedHosts.filter((item) => {
     const q = capturedSearch.trim().toLowerCase()
@@ -697,28 +807,20 @@
     }
   }
 
-  function exportJsonReport(data, prefix, rawTarget) {
+  async function exportJsonReport(data, prefix, rawTarget) {
     if (!data) return
-    try {
-      const safeTarget = String(rawTarget || 'report')
-        .replace(/^https?:\/\//i, '')
-        .replace(/[^a-zA-Z0-9._-]+/g, '_')
-        .replace(/^_+|_+$/g, '')
-        .slice(0, 64) || 'report'
-      const filename = `cap-recon-${prefix}-${safeTarget}.json`
-      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = filename
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      URL.revokeObjectURL(url)
-      toast.success(translate('recon.toast.exportedJson', { filename }))
-    } catch (e) {
-      toast.error(String(e?.message || e))
-    }
+    const safeTarget = String(rawTarget || 'report')
+      .replace(/^https?:\/\//i, '')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 64) || 'report'
+    const filename = `cap-recon-${prefix}-${safeTarget}.json`
+    await saveTextArtifact({
+      filename,
+      content: JSON.stringify(data, null, 2),
+      mime: 'application/json;charset=utf-8',
+      toastLabel: translate('recon.toast.exportedJson', { filename }),
+    })
   }
 
   // ==================== Job State Reconciliation ====================
@@ -1562,7 +1664,7 @@
     const goal = detail
       ? translate('recon.handoff.breakthroughGoalDetail', { target: host, detail })
       : translate('recon.handoff.breakthroughGoal', { target: host })
-    openBreakthroughDiscover(goal, { autoRun: false })
+    handoffToBreakthrough({ mode: 'discover', goal, autoRun: false })
     toast.info(translate('recon.toast.breakthroughReady', { target: host }))
   }
 
@@ -1663,106 +1765,37 @@
 <svelte:window on:keydown={handleKeydown} on:click={handleWindowClick} />
 
 <div class="recon-page">
-  <!-- 1. Single-Tier Top Strip: 5 Tabs + Host Toolchain Status -->
+  <!-- 1. Single-Tier Top Strip: 5 SegmentedTabs + Compact Toolchain Pill -->
   <header class="top-strip">
-    <nav class="tab-strip" aria-label="Recon tabs">
-      <button
-        type="button"
-        class="tab-btn"
-        class:active={activeTab === 'domain'}
-        on:click={() => (activeTab = 'domain')}
-      >
-        <Icon name="globe" size={14} />
-        <span>{$t('recon.tabs.domain')}</span>
-        {#if domainLoading || (isJobRunning && activeJobKind === 'domain')}
-          <span class="tab-pulse-dot" aria-hidden="true"></span>
-        {/if}
-      </button>
-
-      <button
-        type="button"
-        class="tab-btn"
-        class:active={activeTab === 'site'}
-        on:click={() => (activeTab = 'site')}
-      >
-        <Icon name="search" size={14} />
-        <span>{$t('recon.tabs.site')}</span>
-        {#if siteLoading || (isJobRunning && activeJobKind === 'site')}
-          <span class="tab-pulse-dot" aria-hidden="true"></span>
-        {:else if siteProfile}
-          <span class="tab-mini-tag mono">{siteProfile.status_code}</span>
-        {/if}
-      </button>
-
-      <button
-        type="button"
-        class="tab-btn"
-        class:active={activeTab === 'subdomains'}
-        on:click={() => (activeTab = 'subdomains')}
-      >
-        <Icon name="layers" size={14} />
-        <span>{$t('recon.tabs.subdomains')}</span>
-        {#if isJobRunning && activeJobKind === 'subdomain'}
-          <span class="tab-pulse-dot" aria-hidden="true"></span>
-        {:else if subdomainReport}
-          <span class="tab-count tabular-nums">{subdomainReport.total_count ?? 0}</span>
-        {/if}
-      </button>
-
-      <button
-        type="button"
-        class="tab-btn"
-        class:active={activeTab === 'ports'}
-        on:click={() => (activeTab = 'ports')}
-      >
-        <Icon name="radar" size={14} />
-        <span>{$t('recon.tabs.ports')}</span>
-        {#if isJobRunning && activeJobKind === 'portscan'}
-          <span class="tab-pulse-dot" aria-hidden="true"></span>
-        {:else if portScanResult}
-          <span class="tab-count tabular-nums">{portScanResult.open_count ?? 0}</span>
-        {/if}
-      </button>
-
-      <button
-        type="button"
-        class="tab-btn"
-        class:active={activeTab === 'history'}
-        on:click={() => {
-          activeTab = 'history'
-          loadHistory()
-        }}
-      >
-        <Icon name="clock" size={14} />
-        <span>{$t('recon.tabs.history')}</span>
-        {#if historyEntries.length > 0}
-          <span class="tab-count tabular-nums">{historyEntries.length}</span>
-        {/if}
-      </button>
-    </nav>
+    <SegmentedTabs
+      variant="underline"
+      size="sm"
+      active={activeTab}
+      items={reconTabItems}
+      ariaLabel="Recon tabs"
+      on:change={(e) => {
+        activeTab = e.detail.id
+        if (activeTab === 'history') loadHistory()
+      }}
+    />
 
     <div class="strip-spacer"></div>
 
-    <!-- Right Host Toolchain Status Pills -->
+    <!-- Compact Toolchain N/4 Pill opening CollapsibleDrawer -->
     <div class="toolchain-strip">
-      {#each toolchainItems as tool (tool.key)}
-        <button
-          type="button"
-          class="tool-pill"
-          class:ready={tool.data.ready}
-          class:active={showToolchainDrawer}
-          title={tool.data.ready
-            ? `${tool.data.name} ${tool.data.version || ''} (${tool.data.path || ''})`
-            : (tool.data.issue || tool.data.install || tool.data.name)}
-          on:click={toggleToolchainDrawer}
-        >
-          <span class="tool-dot" class:ready={tool.data.ready}></span>
-          <span class="tool-name mono">{tool.data.name}</span>
-          {#if tool.data.ready && tool.data.version}
-            <span class="tool-ver mono">{tool.data.version}</span>
-          {/if}
-        </button>
-      {/each}
+      <button
+        type="button"
+        class="toolchain-summary-pill"
+        class:ready={toolchainReadyCount === toolchainItems.length}
+        class:active={showToolchainDrawer}
+        title={$t('recon.topbar.configurePaths')}
+        on:click={toggleToolchainDrawer}
+      >
+        <span class="tool-dot" class:ready={toolchainReadyCount === toolchainItems.length}></span>
+        <span>{$t('ui.toolchain')}</span>
+        <span class="mono tabular-nums">{toolchainReadyCount}/{toolchainItems.length}</span>
+        <Icon name={showToolchainDrawer ? 'chevron-up' : 'chevron-down'} size={12} />
+      </button>
 
       <Button
         variant="ghost"
@@ -1773,32 +1806,19 @@
         title={$t('recon.topbar.refreshToolchain')}
         on:click={() => loadToolchain(true)}
       />
-
-      <Button
-        variant="secondary"
-        size="xs"
-        icon="sliders"
-        iconOnly
-        active={showToolchainDrawer}
-        title={$t('recon.topbar.configurePaths')}
-        on:click={toggleToolchainDrawer}
-      />
     </div>
   </header>
 
-  <!-- Collapsible Paths Config Drawer -->
-  {#if showToolchainDrawer}
-    <section class="toolchain-drawer">
-      <div class="drawer-head">
-        <div>
-          <div class="drawer-title">{$t('recon.toolchainDrawer.title')}</div>
-          <div class="drawer-sub">{$t('recon.toolchainDrawer.subtitle')}</div>
-        </div>
-        <Button variant="ghost" size="xs" icon="x" on:click={() => (showToolchainDrawer = false)}>
-          {$t('recon.toolchainDrawer.close')}
-        </Button>
-      </div>
-
+  <!-- Collapsible Toolchain Paths Config Drawer -->
+  <div class="toolchain-drawer-wrap">
+    <CollapsibleDrawer
+      bind:open={showToolchainDrawer}
+      title={$t('recon.toolchainDrawer.title')}
+      subtitle={$t('recon.toolchainDrawer.subtitle')}
+      icon="sliders"
+      compact
+      bordered={false}
+    >
       <div class="drawer-grid">
         <label class="d-field">
           <span class="d-field-head">
@@ -1900,7 +1920,7 @@
         </div>
       {/if}
 
-      <div class="drawer-foot">
+      <div slot="footer" class="toolchain-foot-row">
         <Button
           variant="primary"
           size="xs"
@@ -1935,8 +1955,8 @@
           </span>
         {/if}
       </div>
-    </section>
-  {/if}
+    </CollapsibleDrawer>
+  </div>
 
   <!-- 2. Shared Smart Target Bar -->
   <section class="target-bar">
@@ -2163,81 +2183,51 @@
                 </Badge>
               </div>
               <div class="card-actions">
-                <Button
-                  variant="secondary"
+                <REHandoffBar
+                  maxVisible={3}
                   size="xs"
-                  icon="search"
-                  on:click={() => pivotToSite(domainReport.target, true)}
-                >
-                  {$t('recon.common.pivotSite')}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon="layers"
-                  on:click={() => pivotToSubdomains(domainReport.root_domain || domainReport.target, false)}
-                >
-                  {$t('recon.common.pivotSubdomains')}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon="radar"
-                  on:click={() => pivotToPorts(domainReport.target, false)}
-                >
-                  {$t('recon.common.pivotPorts')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="activity"
-                  title={$t('recon.handoff.filterFlowsTitle')}
-                  on:click={() => filterTargetInFlows(domainReport.target)}
-                >
-                  {$t('recon.handoff.filterFlows')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="filter"
-                  title={$t('recon.handoff.sendToScopeTitle')}
-                  on:click={() => sendTargetToScope(domainReport.target)}
-                >
-                  {$t('recon.handoff.sendToScope')}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="xs"
-                  icon="target"
-                  title={$t('recon.handoff.startBreakthroughTitle')}
-                  on:click={() => startBreakthroughForTarget(domainReport.target)}
-                >
-                  {$t('recon.handoff.startBreakthrough')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="bookmark"
-                  on:click={pinDomainToNotes}
-                >
-                  {$t('recon.common.pinToNotes')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="copy"
-                  on:click={() => copyToClipboard(JSON.stringify(domainReport, null, 2))}
-                >
-                  {$t('recon.common.copyJson')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="download"
-                  on:click={() => exportJsonReport(domainReport, 'domain', domainReport.target)}
-                >
-                  {$t('recon.common.exportJson')}
-                </Button>
+                  menuLabel={$t('ui.more')}
+                  actions={buildReconHandoffActions(domainReport.target, $t, {
+                    extra: [
+                      {
+                        id: 'pivot-site',
+                        label: $t('recon.common.pivotSite'),
+                        icon: 'search',
+                        onClick: () => pivotToSite(domainReport.target, true),
+                      },
+                      {
+                        id: 'pivot-subdomains',
+                        label: $t('recon.common.pivotSubdomains'),
+                        icon: 'layers',
+                        onClick: () => pivotToSubdomains(domainReport.root_domain || domainReport.target, false),
+                      },
+                      {
+                        id: 'pivot-ports',
+                        label: $t('recon.common.pivotPorts'),
+                        icon: 'radar',
+                        onClick: () => pivotToPorts(domainReport.target, false),
+                      },
+                      {
+                        id: 'pin-notes',
+                        label: $t('recon.common.pinToNotes'),
+                        icon: 'bookmark',
+                        onClick: pinDomainToNotes,
+                      },
+                      {
+                        id: 'copy-json',
+                        label: $t('recon.common.copyJson'),
+                        icon: 'copy',
+                        onClick: () => copyToClipboard(JSON.stringify(domainReport, null, 2)),
+                      },
+                      {
+                        id: 'export-json',
+                        label: $t('recon.common.exportJson'),
+                        icon: 'download',
+                        onClick: () => exportJsonReport(domainReport, 'domain', domainReport.target),
+                      },
+                    ],
+                  })}
+                />
               </div>
             </div>
 
@@ -2434,25 +2424,21 @@
                 {/if}
 
                 {#if showWhoisRaw && domainReport.whois.raw}
-                  <div class="raw-block">
-                    <div class="raw-head">
-                      <span>
-                        {$t('recon.domain.whoisRawToggle')}
-                        {#if domainReport.whois.truncated}
-                          <Badge variant="warning" size="xs">{$t('recon.domain.whoisTruncated')}</Badge>
-                        {/if}
-                      </span>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        icon="copy"
-                        on:click={() => copyToClipboard(domainReport.whois.raw)}
-                      >
-                        {$t('recon.common.copy')}
-                      </Button>
-                    </div>
-                    <pre class="raw-pre mono">{domainReport.whois.raw}</pre>
-                  </div>
+                  <CodePayloadViewer
+                    content={domainReport.whois.raw}
+                    title={$t('recon.domain.whoisRawToggle')}
+                    language="whois"
+                    searchable
+                    compact
+                    maxHeight="260px"
+                    filename={`whois-${domainReport.target}.txt`}
+                  >
+                    <svelte:fragment slot="actions">
+                      {#if domainReport.whois.truncated}
+                        <Badge variant="warning" size="xs">{$t('recon.domain.whoisTruncated')}</Badge>
+                      {/if}
+                    </svelte:fragment>
+                  </CodePayloadViewer>
                 {/if}
               {/if}
             </section>
@@ -2719,73 +2705,46 @@
               </div>
 
               <div class="card-actions">
-                <Button
-                  variant="secondary"
+                <REHandoffBar
+                  maxVisible={3}
                   size="xs"
-                  icon="globe"
-                  on:click={() => pivotToDomain(siteProfile.final_url || siteProfile.target_url, true)}
-                >
-                  {$t('recon.common.pivotDomain')}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon="radar"
-                  on:click={() => pivotToPorts(siteProfile.final_url || siteProfile.target_url, false)}
-                >
-                  {$t('recon.common.pivotPorts')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="activity"
-                  title={$t('recon.handoff.filterFlowsTitle')}
-                  on:click={() => filterTargetInFlows(siteProfile.final_url || siteProfile.target_url)}
-                >
-                  {$t('recon.handoff.filterFlows')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="filter"
-                  title={$t('recon.handoff.sendToScopeTitle')}
-                  on:click={() => sendTargetToScope(siteProfile.final_url || siteProfile.target_url)}
-                >
-                  {$t('recon.handoff.sendToScope')}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="xs"
-                  icon="target"
-                  title={$t('recon.handoff.startBreakthroughTitle')}
-                  on:click={() => startBreakthroughForTarget(siteProfile.final_url || siteProfile.target_url, siteProfile.title || '')}
-                >
-                  {$t('recon.handoff.startBreakthrough')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="bookmark"
-                  on:click={pinSiteToNotes}
-                >
-                  {$t('recon.common.pinToNotes')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="copy"
-                  on:click={() => copyToClipboard(JSON.stringify(siteProfile, null, 2))}
-                >
-                  {$t('recon.common.copyJson')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="download"
-                  on:click={() => exportJsonReport(siteProfile, 'site', siteProfile.final_url || siteProfile.target_url)}
-                >
-                  {$t('recon.common.exportJson')}
-                </Button>
+                  menuLabel={$t('ui.more')}
+                  actions={buildReconHandoffActions(siteProfile.final_url || siteProfile.target_url, $t, {
+                    detail: siteProfile.title || '',
+                    extra: [
+                      {
+                        id: 'pivot-domain',
+                        label: $t('recon.common.pivotDomain'),
+                        icon: 'globe',
+                        onClick: () => pivotToDomain(siteProfile.final_url || siteProfile.target_url, true),
+                      },
+                      {
+                        id: 'pivot-ports',
+                        label: $t('recon.common.pivotPorts'),
+                        icon: 'radar',
+                        onClick: () => pivotToPorts(siteProfile.final_url || siteProfile.target_url, false),
+                      },
+                      {
+                        id: 'pin-notes',
+                        label: $t('recon.common.pinToNotes'),
+                        icon: 'bookmark',
+                        onClick: pinSiteToNotes,
+                      },
+                      {
+                        id: 'copy-json',
+                        label: $t('recon.common.copyJson'),
+                        icon: 'copy',
+                        onClick: () => copyToClipboard(JSON.stringify(siteProfile, null, 2)),
+                      },
+                      {
+                        id: 'export-json',
+                        label: $t('recon.common.exportJson'),
+                        icon: 'download',
+                        onClick: () => exportJsonReport(siteProfile, 'site', siteProfile.final_url || siteProfile.target_url),
+                      },
+                    ],
+                  })}
+                />
               </div>
             </div>
 
@@ -3121,7 +3080,11 @@
                               </div>
                             </div>
                             {#if wk.found && wk.snippet}
-                              <pre class="wk-snippet mono">{wk.snippet}</pre>
+                              <CodePayloadViewer
+                                content={wk.snippet}
+                                compact
+                                maxHeight="160px"
+                              />
                             {/if}
                           </div>
                         {/each}
@@ -3229,18 +3192,12 @@
               </div>
 
               <div class="console-controls">
-                <div class="seg-toggle">
-                  {#each CONSOLE_FILTERS as f (f)}
-                    <button
-                      type="button"
-                      class="seg-btn"
-                      class:active={consoleFilter === f}
-                      on:click={() => (consoleFilter = f)}
-                    >
-                      {$t(`recon.console.filters.${f}`)}
-                    </button>
-                  {/each}
-                </div>
+                <SegmentedTabs
+                  variant="segmented"
+                  size="xs"
+                  bind:active={consoleFilter}
+                  items={consoleFilterTabItems}
+                />
                 <label class="chk-inline">
                   <input type="checkbox" bind:checked={consoleAutoScroll} />
                   <span>{$t('recon.console.autoScroll')}</span>
@@ -3315,55 +3272,33 @@
               </div>
 
               <div class="card-actions">
-                <Button
-                  variant="subtle"
+                <REHandoffBar
+                  maxVisible={3}
                   size="xs"
-                  icon="activity"
-                  title={$t('recon.handoff.filterFlowsTitle')}
-                  on:click={() => filterTargetInFlows(subdomainReport.domain)}
-                >
-                  {$t('recon.handoff.filterFlows')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="filter"
-                  title={$t('recon.handoff.sendToScopeTitle')}
-                  on:click={() => sendTargetToScope(subdomainReport.domain)}
-                >
-                  {$t('recon.handoff.sendToScope')}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="xs"
-                  icon="target"
-                  title={$t('recon.handoff.startBreakthroughTitle')}
-                  on:click={() => startBreakthroughForTarget(subdomainReport.domain)}
-                >
-                  {$t('recon.handoff.startBreakthrough')}
-                </Button>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon="copy"
-                  on:click={() => {
-                    const hosts = filteredSubdomains.map((e) => e.hostname).join('\n')
-                    copyToClipboard(
-                      hosts,
-                      translate('recon.toast.copiedHosts', { count: filteredSubdomains.length })
-                    )
-                  }}
-                >
-                  {$t('recon.subdomains.copyHosts')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="download"
-                  on:click={() => exportJsonReport(subdomainReport, 'subdomains', subdomainReport.domain)}
-                >
-                  {$t('recon.common.exportJson')}
-                </Button>
+                  menuLabel={$t('ui.more')}
+                  actions={buildReconHandoffActions(subdomainReport.domain, $t, {
+                    extra: [
+                      {
+                        id: 'copy-hosts',
+                        label: $t('recon.subdomains.copyHosts'),
+                        icon: 'copy',
+                        onClick: () => {
+                          const hosts = filteredSubdomains.map((e) => e.hostname).join('\n')
+                          copyToClipboard(
+                            hosts,
+                            translate('recon.toast.copiedHosts', { count: filteredSubdomains.length })
+                          )
+                        },
+                      },
+                      {
+                        id: 'export-json',
+                        label: $t('recon.common.exportJson'),
+                        icon: 'download',
+                        onClick: () => exportJsonReport(subdomainReport, 'subdomains', subdomainReport.domain),
+                      },
+                    ],
+                  })}
+                />
               </div>
             </div>
 
@@ -3391,36 +3326,20 @@
 
             <!-- Search & Source Filter Bar -->
             <div class="filter-bar">
-              <div class="search-box">
-                <Icon name="search" size={13} />
-                <input
-                  type="text"
-                  class="search-input"
+              <div class="filter-search-wrap">
+                <SearchInput
+                  size="xs"
                   bind:value={subdomainSearch}
                   placeholder={$t('recon.subdomains.searchPlaceholder')}
                 />
               </div>
 
-              <div class="seg-toggle">
-                <button
-                  type="button"
-                  class="seg-btn"
-                  class:active={subdomainSourceFilter === 'all'}
-                  on:click={() => (subdomainSourceFilter = 'all')}
-                >
-                  {$t('recon.common.all')}
-                </button>
-                {#each subdomainSources as src (src)}
-                  <button
-                    type="button"
-                    class="seg-btn mono"
-                    class:active={subdomainSourceFilter === src}
-                    on:click={() => (subdomainSourceFilter = src)}
-                  >
-                    {src}
-                  </button>
-                {/each}
-              </div>
+              <SegmentedTabs
+                variant="segmented"
+                size="xs"
+                bind:active={subdomainSourceFilter}
+                items={subdomainSourceTabItems}
+              />
             </div>
 
             {#if filteredSubdomains.length === 0}
@@ -3538,39 +3457,24 @@
       <div class="options-strip ports-options">
         <div class="opt-cluster">
           <span class="opt-group-label">{$t('recon.ports.engineLabel')}</span>
-          <div class="seg-toggle">
-            {#each PORT_ENGINES as eng (eng)}
-              <button
-                type="button"
-                class="seg-btn"
-                class:active={portScanOpts.engine === eng}
-                on:click={() => (portScanOpts.engine = eng)}
-              >
-                {$t(`recon.ports.engines.${eng}`)}
-                {#if eng === 'nmap' && toolchain && !toolchain.nmap?.ready}
-                  <span class="warn-dot" title={toolchain.nmap?.issue || ''}></span>
-                {/if}
-              </button>
-            {/each}
-          </div>
+          <SegmentedTabs
+            variant="segmented"
+            size="xs"
+            bind:active={portScanOpts.engine}
+            items={portEngineTabItems}
+          />
         </div>
 
         <span class="v-sep"></span>
 
         <div class="opt-cluster">
           <span class="opt-group-label">{$t('recon.ports.presetLabel')}</span>
-          <div class="seg-toggle">
-            {#each PORT_PRESETS as preset (preset)}
-              <button
-                type="button"
-                class="seg-btn"
-                class:active={portScanOpts.preset === preset}
-                on:click={() => (portScanOpts.preset = preset)}
-              >
-                {$t(`recon.ports.presets.${preset}`)}
-              </button>
-            {/each}
-          </div>
+          <SegmentedTabs
+            variant="segmented"
+            size="xs"
+            bind:active={portScanOpts.preset}
+            items={portPresetTabItems}
+          />
         </div>
 
         {#if portScanOpts.preset === 'custom'}
@@ -3636,18 +3540,12 @@
               </div>
 
               <div class="console-controls">
-                <div class="seg-toggle">
-                  {#each CONSOLE_FILTERS as f (f)}
-                    <button
-                      type="button"
-                      class="seg-btn"
-                      class:active={consoleFilter === f}
-                      on:click={() => (consoleFilter = f)}
-                    >
-                      {$t(`recon.console.filters.${f}`)}
-                    </button>
-                  {/each}
-                </div>
+                <SegmentedTabs
+                  variant="segmented"
+                  size="xs"
+                  bind:active={consoleFilter}
+                  items={consoleFilterTabItems}
+                />
                 <label class="chk-inline">
                   <input type="checkbox" bind:checked={consoleAutoScroll} />
                   <span>{$t('recon.console.autoScroll')}</span>
@@ -3725,57 +3623,33 @@
               </div>
 
               <div class="card-actions">
-                <Button
-                  variant="subtle"
+                <REHandoffBar
+                  maxVisible={3}
                   size="xs"
-                  icon="activity"
-                  title={$t('recon.handoff.filterFlowsTitle')}
-                  on:click={() => filterTargetInFlows(portScanResult.target)}
-                >
-                  {$t('recon.handoff.filterFlows')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="filter"
-                  title={$t('recon.handoff.sendToScopeTitle')}
-                  on:click={() => sendTargetToScope(portScanResult.target)}
-                >
-                  {$t('recon.handoff.sendToScope')}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="xs"
-                  icon="target"
-                  title={$t('recon.handoff.startBreakthroughTitle')}
-                  on:click={() => startBreakthroughForTarget(portScanResult.target)}
-                >
-                  {$t('recon.handoff.startBreakthrough')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="bookmark"
-                  on:click={pinPortsToNotes}
-                >
-                  {$t('recon.common.pinToNotes')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="copy"
-                  on:click={() => copyToClipboard(JSON.stringify(portScanResult, null, 2))}
-                >
-                  {$t('recon.common.copyJson')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="download"
-                  on:click={() => exportJsonReport(portScanResult, 'portscan', portScanResult.target)}
-                >
-                  {$t('recon.common.exportJson')}
-                </Button>
+                  menuLabel={$t('ui.more')}
+                  actions={buildReconHandoffActions(portScanResult.target, $t, {
+                    extra: [
+                      {
+                        id: 'pin-notes',
+                        label: $t('recon.common.pinToNotes'),
+                        icon: 'bookmark',
+                        onClick: pinPortsToNotes,
+                      },
+                      {
+                        id: 'copy-json',
+                        label: $t('recon.common.copyJson'),
+                        icon: 'copy',
+                        onClick: () => copyToClipboard(JSON.stringify(portScanResult, null, 2)),
+                      },
+                      {
+                        id: 'export-json',
+                        label: $t('recon.common.exportJson'),
+                        icon: 'download',
+                        onClick: () => exportJsonReport(portScanResult, 'portscan', portScanResult.target),
+                      },
+                    ],
+                  })}
+                />
               </div>
             </div>
 
@@ -3806,42 +3680,20 @@
             {/if}
 
             <div class="filter-bar">
-              <div class="search-box">
-                <Icon name="search" size={13} />
-                <input
-                  type="text"
-                  class="search-input"
+              <div class="filter-search-wrap">
+                <SearchInput
+                  size="xs"
                   bind:value={portSearch}
                   placeholder={$t('recon.ports.searchPlaceholder')}
                 />
               </div>
 
-              <div class="seg-toggle">
-                <button
-                  type="button"
-                  class="seg-btn"
-                  class:active={portStateFilter === 'all'}
-                  on:click={() => (portStateFilter = 'all')}
-                >
-                  {$t('recon.ports.stateAll')}
-                </button>
-                <button
-                  type="button"
-                  class="seg-btn"
-                  class:active={portStateFilter === 'open'}
-                  on:click={() => (portStateFilter = 'open')}
-                >
-                  {$t('recon.ports.stateOpen')}
-                </button>
-                <button
-                  type="button"
-                  class="seg-btn"
-                  class:active={portStateFilter === 'filtered'}
-                  on:click={() => (portStateFilter = 'filtered')}
-                >
-                  {$t('recon.ports.stateFiltered')}
-                </button>
-              </div>
+              <SegmentedTabs
+                variant="segmented"
+                size="xs"
+                bind:active={portStateFilter}
+                items={portStateTabItems}
+              />
             </div>
           </section>
 
@@ -3978,24 +3830,16 @@
       <div class="tab-content">
         <section class="cap-card section-card">
           <div class="filter-bar">
-            <div class="seg-toggle">
-              {#each HISTORY_KINDS as k (k)}
-                <button
-                  type="button"
-                  class="seg-btn"
-                  class:active={historyKindFilter === k}
-                  on:click={() => (historyKindFilter = k)}
-                >
-                  {$t(`recon.history.kinds.${k}`)}
-                </button>
-              {/each}
-            </div>
+            <SegmentedTabs
+              variant="segmented"
+              size="xs"
+              bind:active={historyKindFilter}
+              items={historyKindTabItems}
+            />
 
-            <div class="search-box">
-              <Icon name="search" size={13} />
-              <input
-                type="text"
-                class="search-input"
+            <div class="filter-search-wrap">
+              <SearchInput
+                size="xs"
                 bind:value={historySearch}
                 placeholder={$t('recon.history.searchPlaceholder')}
               />
@@ -4143,29 +3987,19 @@
                 <Button
                   variant="ghost"
                   size="xs"
-                  icon="copy"
-                  on:click={() => copyToClipboard(JSON.stringify(previewHistoryEntry, null, 2))}
-                >
-                  {$t('recon.common.copyJson')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="download"
-                  on:click={() => exportJsonReport(previewHistoryEntry, previewHistoryEntry.kind || 'history', previewHistoryEntry.target)}
-                >
-                  {$t('recon.common.exportJson')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
                   icon="x"
                   iconOnly
                   on:click={() => (previewHistoryEntry = null)}
                 />
               </div>
             </div>
-            <pre class="raw-pre mono">{JSON.stringify(previewHistoryEntry, null, 2)}</pre>
+            <CodePayloadViewer
+              content={JSON.stringify(previewHistoryEntry, null, 2)}
+              language="json"
+              searchable
+              maxHeight="340px"
+              filename={`cap-recon-${previewHistoryEntry.kind || 'history'}-${String(previewHistoryEntry.target || 'entry').replace(/[^a-zA-Z0-9._-]+/g, '_')}.json`}
+            />
           </section>
         {/if}
       </div>
@@ -4189,86 +4023,12 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 0 14px;
-    min-height: 42px;
+    padding: 0 12px;
+    min-height: 36px;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-default);
     flex-shrink: 0;
     flex-wrap: wrap;
-  }
-
-  .tab-strip {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    height: 42px;
-  }
-
-  .tab-btn {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 42px;
-    padding: 0 11px;
-    border: none;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: color var(--transition-fast), background var(--transition-fast);
-  }
-
-  .tab-btn:hover {
-    color: var(--text-primary);
-    background: var(--bg-subtle);
-  }
-
-  .tab-btn.active {
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .tab-btn.active::after {
-    content: '';
-    position: absolute;
-    left: 8px;
-    right: 8px;
-    bottom: 0;
-    height: 2px;
-    background: var(--accent);
-    border-radius: 2px 2px 0 0;
-  }
-
-  .tab-pulse-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--accent);
-    animation: cap-pulse 1.4s ease-in-out infinite;
-  }
-
-  .tab-count,
-  .tab-mini-tag {
-    display: inline-flex;
-    align-items: center;
-    height: 17px;
-    padding: 0 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-default);
-    color: var(--text-secondary);
-    font-size: 10px;
-    font-weight: 600;
-  }
-
-  .tab-btn.active .tab-count,
-  .tab-btn.active .tab-mini-tag {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
   }
 
   .strip-spacer {
@@ -4279,34 +4039,35 @@
   .toolchain-strip {
     display: flex;
     align-items: center;
-    gap: 5px;
-    padding: 6px 0;
+    gap: 4px;
+    padding: 4px 0;
   }
 
-  .tool-pill {
+  .toolchain-summary-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     height: 24px;
-    padding: 0 7px;
+    padding: 0 8px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-default);
     background: var(--bg-elevated);
-    color: var(--text-muted);
+    color: var(--text-secondary);
     font-size: 11px;
+    font-weight: 500;
     cursor: pointer;
     transition: border-color var(--transition-fast), background var(--transition-fast), color var(--transition-fast);
   }
 
-  .tool-pill:hover,
-  .tool-pill.active {
+  .toolchain-summary-pill:hover,
+  .toolchain-summary-pill.active {
     border-color: var(--accent-border);
     background: var(--accent-soft);
     color: var(--text-primary);
   }
 
-  .tool-pill.ready {
-    color: var(--text-secondary);
+  .toolchain-summary-pill.ready {
+    color: var(--text-primary);
   }
 
   .tool-dot {
@@ -4321,45 +4082,23 @@
     background: var(--status-success);
   }
 
-  .tool-name {
-    font-weight: 600;
-  }
-
-  .tool-ver {
-    font-size: 10px;
-    color: var(--text-muted);
-  }
-
   /* ==================== Toolchain Drawer ==================== */
-  .toolchain-drawer {
-    margin: 10px 14px 0;
-    padding: 12px 14px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-md);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
+  .toolchain-drawer-wrap {
+    margin: 0 12px;
     flex-shrink: 0;
   }
 
-  .drawer-head {
+  .toolchain-drawer-wrap :global(.cap-drawer) {
+    margin-top: 8px;
+    border: 1px solid var(--border-strong);
+  }
+
+  .toolchain-foot-row {
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-  }
-
-  .drawer-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .drawer-sub {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    margin-top: 2px;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    flex-wrap: wrap;
   }
 
   .drawer-grid {
@@ -4394,6 +4133,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    margin-top: 8px;
     padding: 8px 10px;
     border-radius: var(--radius-sm);
     background: var(--status-warning-bg);
@@ -4406,14 +4146,6 @@
     display: flex;
     align-items: center;
     gap: 6px;
-  }
-
-  .drawer-foot {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
   }
 
   /* ==================== Shared Target Bar ==================== */
@@ -4662,49 +4394,6 @@
   .validation-err {
     font-size: 11px;
     color: var(--status-danger);
-  }
-
-  .seg-toggle {
-    display: inline-flex;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-default);
-  }
-
-  .seg-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 22px;
-    padding: 0 8px;
-    border: none;
-    border-radius: calc(var(--radius-sm) - 2px);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .seg-btn:hover {
-    color: var(--text-primary);
-  }
-
-  .seg-btn.active {
-    background: var(--bg-elevated);
-    color: var(--accent);
-    font-weight: 600;
-    box-shadow: var(--shadow-sm);
-  }
-
-  .warn-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--status-warning);
   }
 
   /* ==================== Main Workspace Body ==================== */
@@ -5023,35 +4712,6 @@
   }
 
   /* ==================== WHOIS & TLS Specifics ==================== */
-  .raw-block {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    margin-top: 4px;
-  }
-
-  .raw-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-  }
-
-  .raw-pre {
-    max-height: 260px;
-    overflow: auto;
-    padding: 10px;
-    border-radius: var(--radius-sm);
-    background: var(--terminal-bg);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 11px;
-    line-height: 1.45;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
   .tls-port-probe {
     display: inline-flex;
     align-items: center;
@@ -5421,18 +5081,6 @@
     gap: 4px;
   }
 
-  .wk-snippet {
-    max-height: 90px;
-    overflow: auto;
-    padding: 6px;
-    border-radius: var(--radius-xs);
-    background: var(--terminal-bg);
-    color: var(--text-secondary);
-    font-size: 10px;
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
   .header-key-col {
     width: 220px;
     color: var(--accent);
@@ -5528,26 +5176,9 @@
     flex-wrap: wrap;
   }
 
-  .search-box {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 28px;
-    padding: 0 9px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    color: var(--text-muted);
-    min-width: 220px;
-  }
-
-  .search-input {
-    flex: 1;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    outline: none;
+  .filter-search-wrap {
+    width: 230px;
+    max-width: 100%;
   }
 
   .cmd-banner {

@@ -8,14 +8,23 @@
   import { t, translate } from '../lib/i18n.js'
   import { state as S, flowsState as FS, appendCaptureLog } from '../lib/captureState.js'
   import { copilotCaptureDoctorTrigger } from '../lib/copilotState.js'
-  import { formatBytes, formatDuration, formatCount, copyToClipboard } from '../lib/format.js'
+  import { formatBytes, formatDuration, formatCount } from '../lib/format.js'
   import { navigate } from '../lib/navigation.js'
-  import { openFridaStudio } from '../lib/fridaState.js'
-  import { openRELab } from '../lib/reLabState.js'
   import { activeRECase } from '../lib/notebookState.js'
   import { privacyConfig, maskPathsInText, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
   import { toast } from '../lib/toast.js'
   import { registerCommands } from '../lib/commandPalette.js'
+  import {
+    copyTextWithFeedback,
+    saveTextArtifact,
+    revealPathInSystem as revealLocalPath,
+  } from '../lib/exportUtils.js'
+  import { handoffToFrida, handoffToStaticRE } from '../lib/reHandoff.js'
+  import {
+    workbenchDevices,
+    refreshDevicesShared,
+    pickPreferredDevice,
+  } from '../lib/workbenchContext.js'
 
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
@@ -23,6 +32,12 @@
   import EmptyState from '../components/EmptyState.svelte'
   import CaptureAIDoctorPanel from '../components/CaptureAIDoctorPanel.svelte'
   import AVDManagerPanel from '../components/AVDManagerPanel.svelte'
+  import MetricStrip from '../components/ui/MetricStrip.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
+  import SearchInput from '../components/ui/SearchInput.svelte'
+  import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
+  import REHandoffBar from '../components/ui/REHandoffBar.svelte'
+  import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
 
   const appApi = () => window?.go?.wailsgui?.App
 
@@ -44,10 +59,20 @@
   $: if ($copilotCaptureDoctorTrigger && $copilotCaptureDoctorTrigger.seq > lastSyncedCopilotDoctorSeq) {
     lastSyncedCopilotDoctorSeq = $copilotCaptureDoctorTrigger.seq
     deviceSubTab = 'physical'
+    doctorExpanded = true
     const trigSerial = String($copilotCaptureDoctorTrigger.device_serial || '').trim()
     if (trigSerial) {
       selectedDevice = trigSerial
       S.selectedDevice = trigSerial
+    }
+  }
+
+  // Keep devices in sync with shared workbenchContext device cache
+  $: if (Array.isArray($workbenchDevices) && $workbenchDevices.length > 0 && devices.length === 0) {
+    devices = $workbenchDevices
+    if (!selectedDevice) {
+      const preferred = pickPreferredDevice(devices, selectedDevice)
+      if (preferred?.serial) selectedDevice = preferred.serial
     }
   }
   let deviceConnected = S.deviceConnected
@@ -104,6 +129,15 @@
 
   // Non-ADB CA Export / iOS & Desktop Setup
   let showNonAdbSetup = false
+
+  // Collapsible left-column card states (auto-collapse completed setup to eliminate scroll fatigue)
+  let setupExpanded = true
+  let setupAutoCollapsed = false
+  let protectionExpanded = false
+  let protectionAutoExpanded = false
+  let envExpanded = false
+  let envAutoExpanded = false
+  let doctorExpanded = false
 
   let doctorWrapEl = null
   let logEl = null
@@ -177,14 +211,6 @@
         String(p?.pid || '').toLowerCase().includes(q) ||
         String(p?.user || '').toLowerCase().includes(q)
     )
-  }
-
-  function logcatLevelClass(line) {
-    const s = String(line || '')
-    if (/\sE\/|\sE\s/.test(s) || s.startsWith('E/')) return 'lc-err'
-    if (/\sW\/|\sW\s/.test(s) || s.startsWith('W/')) return 'lc-warn'
-    if (/\sD\/|\sD\s/.test(s) || s.startsWith('D/')) return 'lc-dbg'
-    return 'lc-info'
   }
 
   $: hasDevice = devices.length > 0 && Boolean(selectedDevice)
@@ -279,6 +305,184 @@
           : $t('core.capture.device.stepRouteIdle'),
     },
   ]
+
+  $: setupDoneCount = setupSteps.filter((s) => s.done).length
+  $: setupAllDone = Boolean(isRunning && hasDevice && certInstalled && activeRouteConnected && !proxyMismatch)
+  $: hasProtectionWarning = Boolean(
+    certNeedsReboot ||
+      connStatus?.companion_warning ||
+      companion?.error ||
+      lastManualCertPrompt ||
+      (!certInstalled && (certMethod === 'legacy_system_only' || certMethod === 'fingerprint_mismatch'))
+  )
+
+  // Auto-collapse completed setup card to crisp 1-line summary bar
+  $: if (setupAllDone && !setupAutoCollapsed) {
+    setupExpanded = false
+    setupAutoCollapsed = true
+  } else if (!setupAllDone && setupAutoCollapsed) {
+    setupAutoCollapsed = false
+  }
+
+  $: if (hasProtectionWarning && !protectionAutoExpanded) {
+    protectionExpanded = true
+    protectionAutoExpanded = true
+  }
+
+  $: if (deviceEnv && !envAutoExpanded) {
+    envExpanded = true
+    envAutoExpanded = true
+  }
+
+  $: captureModeId = vpnMode ? 'vpn' : 'proxy'
+
+  $: metricItems = [
+    {
+      id: 'throughput',
+      icon: 'zap',
+      label: $t('core.capture.kpi.throughput'),
+      value: `${(rate?.req_per_sec || 0).toFixed(1)} ${$t('core.capture.kpi.reqPerSec')}`,
+      sub: `${formatBytes(rate?.byte_per_sec || 0)}/s`,
+      tone: isRunning && !isPaused ? 'accent' : 'neutral',
+    },
+    {
+      id: 'flows',
+      icon: 'database',
+      label: $t('core.capture.kpi.capturedFlows'),
+      value: formatCount(totalFlows),
+      sub: formatBytes(totalBytes),
+      onClick: () => navigate('flows'),
+    },
+    {
+      id: 'hosts',
+      icon: 'globe',
+      label: $t('core.capture.kpi.activeHosts'),
+      value: activeHosts,
+      sub: stats?.avg_latency_ms ? `${formatDuration(stats.avg_latency_ms)} avg` : '',
+      onClick: () => (rightTab = 'hosts'),
+    },
+    {
+      id: 'errors',
+      icon: 'alert-triangle',
+      label: $t('core.capture.kpi.errorRate'),
+      value: `${errorRatePct.toFixed(1)}%`,
+      sub: tlsErrors.length > 0 ? $t('core.capture.kpi.tlsBadge', { count: tlsErrors.length }) : '',
+      tone: tlsErrors.length > 0 ? 'warning' : errorVariant,
+      onClick: () => (rightTab = 'tls'),
+      title: tlsErrors.length > 0 ? $t('core.capture.kpi.tlsHintSub') : $t('core.capture.kpi.errorRatioSub'),
+    },
+  ]
+
+  $: deviceSubTabItems = [
+    {
+      id: 'physical',
+      label: $t('avd.captureTab.physical'),
+      icon: 'smartphone',
+      count: devices.length > 0 ? devices.length : undefined,
+    },
+    {
+      id: 'avd',
+      label: $t('avd.captureTab.avd'),
+      icon: 'cpu',
+    },
+  ]
+
+  $: captureModeTabItems = [
+    {
+      id: 'proxy',
+      label: $t('core.capture.device.modeProxy'),
+      icon: 'wifi',
+      disabled: deviceBusy,
+    },
+    {
+      id: 'vpn',
+      label: $t('core.capture.device.modeVpn'),
+      icon: 'shield',
+      disabled: deviceBusy,
+      title: !isRooted && hasDevice ? $t('core.capture.device.modeVpnHint') : '',
+    },
+  ]
+
+  $: consoleTabItems = [
+    {
+      id: 'logs',
+      label: $t('core.capture.console.activityLog'),
+      icon: 'terminal',
+      count: logs.length,
+    },
+    {
+      id: 'hosts',
+      label: $t('core.capture.console.activeHosts'),
+      icon: 'globe',
+      count: activeHosts,
+    },
+    {
+      id: 'tls',
+      label: $t('core.capture.console.tlsAlerts'),
+      icon: 'lock',
+      count: tlsErrors.length > 0 ? tlsErrors.length : undefined,
+      dot: tlsErrors.length > 0,
+      dotTone: 'warning',
+    },
+    {
+      id: 'logcat',
+      label: $t('core.capture.console.logcat'),
+      icon: 'file-text',
+      count: logcatRows.length > 0 ? logcatRows.length : undefined,
+    },
+  ]
+
+  $: appInspectTabItems = inspectedApp
+    ? [
+        { id: 'libs', label: $t('core.capture.tools.nativeLibs', { count: inspectedApp.native_libs?.length || 0 }) },
+        { id: 'activities', label: $t('core.capture.tools.activities', { count: inspectedApp.activities?.length || 0 }) },
+        { id: 'services', label: $t('core.capture.tools.services', { count: inspectedApp.services?.length || 0 }) },
+        { id: 'permissions', label: $t('core.capture.tools.permissions', { count: inspectedApp.permissions?.length || 0 }) },
+      ]
+    : []
+
+  function buildTlsHandoffActions(host, _t, serial, pkg) {
+    return [
+      {
+        id: 'frida-unpin',
+        target: 'frida',
+        label: _t('core.capture.console.tlsFridaUnpin'),
+        icon: 'zap',
+        primary: true,
+        tone: 'subtle',
+        title: _t('core.capture.console.tlsFridaUnpinTitle'),
+        payload: {
+          serial,
+          target: pkg,
+          scriptCategory: 'unpin',
+          scriptName: 'Universal SSL Pinning Bypass',
+          scriptDescription: host ? `SSL unpinning for TLS handshake failures on ${host}` : '',
+        },
+      },
+      {
+        id: 'ai-doctor',
+        label: _t('core.capture.console.tlsAiDoctor'),
+        icon: 'sparkles',
+        primary: true,
+        tone: 'subtle',
+        title: _t('core.capture.console.tlsAiDoctorTitle'),
+        onClick: () => triggerAIDoctorForTls(host),
+      },
+      {
+        id: 'tls-inspector',
+        target: 'defense',
+        label: _t('core.capture.console.tlsInspector'),
+        icon: 'shield',
+        primary: true,
+        tone: 'ghost',
+        title: _t('core.capture.console.tlsInspectorTitle'),
+        payload: {
+          deobfView: 'tls',
+          packageName: pkg,
+        },
+      },
+    ]
+  }
 
   // Reactive Command Palette registration
   $: {
@@ -538,20 +742,21 @@
 
   async function copyProxyAddress() {
     const addr = displayAddr || proxyAddr
-    await copyToClipboard(addr, translate('core.capture.copiedAddr', { addr }))
+    await copyTextWithFeedback(addr, { label: translate('core.capture.copiedAddr', { addr }) })
   }
 
-  async function refreshDevices() {
+  async function refreshDevices(force = true) {
     const api = appApi()
     if (!api?.ListDevices || deviceBusy) return
     deviceBusy = true
     addLog(translate('core.capture.logs.scanningDevices'), 'info')
     try {
-      const devs = await api.ListDevices()
-      devices = devs || []
+      const devs = await refreshDevicesShared({ force })
+      devices = Array.isArray(devs) ? devs : []
       if (devices.length > 0) {
-        if (!devices.some((d) => d.serial === selectedDevice)) {
-          selectedDevice = devices[0].serial
+        const preferred = pickPreferredDevice(devices, selectedDevice)
+        if (preferred?.serial && preferred.serial !== selectedDevice) {
+          selectedDevice = preferred.serial
         }
         addLog(
           translate('core.capture.logs.foundDevices', {
@@ -773,7 +978,7 @@
   }
 
   function jumpToFridaStudio() {
-    openFridaStudio({
+    handoffToFrida({
       serial: selectedDevice,
       target: selectedApp || '',
     })
@@ -899,7 +1104,7 @@
 
   function openPulledApkInStaticRE() {
     if (!pulledApkPath) return
-    openRELab({
+    handoffToStaticRE({
       subTab: 'jadx',
       apkPath: pulledApkPath,
       packageName: pulledApkPkg || selectedApp || '',
@@ -928,7 +1133,7 @@
 
   function attachProcessInFrida(procName) {
     if (!procName) return
-    openFridaStudio({
+    handoffToFrida({
       serial: selectedDevice,
       target: procName,
       mode: 'attach',
@@ -963,11 +1168,6 @@
     logcatError = ''
   }
 
-  function copyLogcat() {
-    if (!logcatOutput) return
-    copyToClipboard(logcatOutput, translate('core.capture.toast.copiedLogcat'))
-  }
-
   function parentDirOf(path) {
     const clean = String(path || '').trim()
     const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
@@ -978,25 +1178,11 @@
     const raw = String(targetPath || '').trim()
     if (!raw) return
     const dest = preferDir ? parentDirOf(raw) : raw
-    const api = appApi()
-    if (api?.OpenFileInSystem) {
-      try {
-        await api.OpenFileInSystem(dest)
-        toast.info(translate('core.capture.toast.revealedInFinder'))
-        return
-      } catch (e) {
-        if (!preferDir && parentDirOf(raw) !== raw) {
-          try {
-            await api.OpenFileInSystem(parentDirOf(raw))
-            toast.info(translate('core.capture.toast.revealedInFinder'))
-            return
-          } catch (_) {}
-        }
-        toast.error(translate('core.capture.toast.actionFailed', { err: e?.message || e }))
-        return
-      }
+    const fallback = !preferDir && parentDirOf(raw) !== raw ? parentDirOf(raw) : ''
+    const res = await revealLocalPath(dest, fallback)
+    if (res.ok) {
+      toast.info(translate('core.capture.toast.revealedInFinder'))
     }
-    await copyToClipboard(dest, translate('core.capture.toast.copiedCertPath'))
   }
 
   async function exportCACertPem() {
@@ -1008,14 +1194,12 @@
       try {
         const pem = await api.GetCACertPEM()
         if (pem) {
-          if (api?.SaveTextWithDialog) {
-            const saved = await api.SaveTextWithDialog('cap-ca.crt', pem)
-            if (saved) {
-              toast.success(translate('core.capture.toast.exportedCaPem'))
-            }
-            return
-          }
-          await copyToClipboard(pem, translate('core.capture.toast.copiedCaPem'))
+          await saveTextArtifact({
+            filename: 'cap-ca.crt',
+            content: pem,
+            mime: 'application/x-pem-file;charset=utf-8',
+            toastLabel: translate('core.capture.toast.exportedCaPem'),
+          })
           return
         }
       } catch (e) {
@@ -1072,18 +1256,9 @@
     )
   }
 
-  function unpinTlsHostInFrida(host) {
-    openFridaStudio({
-      serial: selectedDevice,
-      target: selectedApp || $activeRECase?.package_name || '',
-      scriptCategory: 'unpin',
-      scriptName: 'Universal SSL Pinning Bypass',
-      scriptDescription: host ? `SSL unpinning for TLS handshake failures on ${host}` : '',
-    })
-  }
-
   function triggerAIDoctorForTls(host) {
     deviceSubTab = 'physical'
+    doctorExpanded = true
     const prevSeq = Number($copilotCaptureDoctorTrigger?.seq) || 0
     const nextSeq = Math.max(prevSeq + 1, Date.now())
     copilotCaptureDoctorTrigger.set({
@@ -1097,13 +1272,8 @@
     })
   }
 
-  function openTlsInspector(host) {
-    openRELab({
-      subTab: 'deobf',
-      deobfView: 'tls',
-      packageName: selectedApp || $activeRECase?.package_name || '',
-    })
-    if (host) {
+  function handleTlsHandoffAction(host, e) {
+    if (e?.detail?.action?.id === 'tls-inspector' && host) {
       addLog(translate('core.capture.logs.tlsInspectorOpened', { host }), 'info')
     }
   }
@@ -1129,7 +1299,7 @@
     const text = filteredLogs
       .map((l) => (typeof l === 'string' ? l : `[${l.time}] [${l.level.toUpperCase()}] ${l.msg}`))
       .join('\n')
-    copyToClipboard(text, translate('core.capture.toast.copiedLogs'))
+    copyTextWithFeedback(text, { label: translate('core.capture.toast.copiedLogs') })
   }
 
   function subscribeEvents() {
@@ -1207,7 +1377,7 @@
 
     if (!S.initialized) {
       S.initialized = true
-      refreshDevices()
+      refreshDevices(false)
     } else if (selectedDevice) {
       refreshConnectionStatus(selectedDevice)
     }
@@ -1226,1053 +1396,981 @@
 </script>
 
 <div class="capture-page">
-  <!-- Executive Proxy Control Hero -->
-  <section class="hero-card cap-card">
-    <div class="hero-top">
-      <div class="hero-status">
-        <div class="status-ring" class:live={isRunning && !isPaused} class:paused={isRunning && isPaused}>
-          <Icon name="radio" size={18} strokeWidth={1.9} />
-        </div>
-        <div class="hero-title-group">
-          <div class="hero-title-row">
-            <h2>{$t('core.capture.title')}</h2>
-            {#if isRunning && isPaused}
-              <Badge variant="warning" size="xs" dot>{$t('core.capture.status.paused')}</Badge>
-            {:else if isRunning}
-              <Badge variant="success" size="xs" dot pulse>{$t('core.capture.status.live')}</Badge>
-            {:else}
-              <Badge variant="neutral" size="xs" dot>{$t('core.capture.status.stopped')}</Badge>
-            {/if}
-            {#if hostIP && hostIP !== 'auto'}
-              <span class="host-hint mono">{$t('core.capture.lanHint', { ip: hostIP })}</span>
-            {/if}
-          </div>
-          <p class="hero-sub">
-            {#if isRunning}
-              {$t('core.capture.subtitleLive')} <code class="mono">{displayAddr}</code>
-            {:else}
-              {$t('core.capture.subtitleStopped')}
-            {/if}
-          </p>
-        </div>
+  <!-- Compact 44px Proxy Control Strip -->
+  <section class="proxy-strip cap-card">
+    <div class="proxy-strip-left">
+      <div class="status-ring" class:live={isRunning && !isPaused} class:paused={isRunning && isPaused}>
+        <Icon name="radio" size={14} strokeWidth={2} />
       </div>
-
-      <div class="hero-controls">
-        <div class="addr-field">
-          <span class="addr-prefix">
-            <Icon name="globe" size={13} />
-          </span>
-          <input
-            type="text"
-            class="addr-input mono"
-            bind:value={proxyAddr}
-            on:input={handleProxyAddrInput}
-            disabled={isRunning}
-            placeholder="0.0.0.0:8080"
-            aria-label={$t('core.capture.addrAria')}
-          />
-          <button
-            class="addr-copy-btn"
-            type="button"
-            title={$t('core.capture.copyAddrTitle')}
-            on:click={copyProxyAddress}
-          >
-            <Icon name="copy" size={13} />
-          </button>
-        </div>
-
-        <Button
-          variant={isRunning ? 'danger' : 'primary'}
-          size="md"
-          icon={isRunning ? 'square' : 'play'}
-          loading={proxyBusy}
-          on:click={toggleProxy}
-        >
-          {isRunning ? $t('core.capture.stopProxy') : $t('core.capture.startProxy')}
-        </Button>
-
-        {#if isRunning}
-          <Button
-            variant={isPaused ? 'success' : 'secondary'}
-            size="md"
-            icon={isPaused ? 'play' : 'pause'}
-            title={isPaused ? $t('core.capture.resumeTitle') : $t('core.capture.pauseTitle')}
-            on:click={togglePause}
-          >
-            {isPaused ? $t('core.capture.resumeCapture') : $t('core.capture.pauseCapture')}
-          </Button>
-        {/if}
-
-        <Button
-          variant="subtle"
-          size="md"
-          icon="activity"
-          iconRight="arrow-right"
-          on:click={() => navigate('flows')}
-        >
-          {$t('core.capture.openInspector')}
-        </Button>
-      </div>
+      <span class="proxy-strip-title">{$t('core.capture.title')}</span>
+      {#if isRunning && isPaused}
+        <Badge variant="warning" size="xs" dot>{$t('core.capture.status.paused')}</Badge>
+      {:else if isRunning}
+        <Badge variant="success" size="xs" dot pulse>{$t('core.capture.status.live')}</Badge>
+      {:else}
+        <Badge variant="neutral" size="xs" dot>{$t('core.capture.status.stopped')}</Badge>
+      {/if}
+      {#if hostIP && hostIP !== 'auto'}
+        <span class="host-hint mono">{$t('core.capture.lanHint', { ip: hostIP })}</span>
+      {/if}
     </div>
 
-    <!-- Live KPI Strip -->
-    <div class="kpi-strip">
-      <div class="kpi-cell">
-        <div class="kpi-label">
-          <Icon name="zap" size={12} />
-          <span>{$t('core.capture.kpi.throughput')}</span>
-        </div>
-        <div class="kpi-value mono tabular-nums">
-          {(rate?.req_per_sec || 0).toFixed(1)}
-          <span class="kpi-unit">{$t('core.capture.kpi.reqPerSec')}</span>
-        </div>
-        <div class="kpi-sub mono tabular-nums">
-          {$t('core.capture.kpi.bandwidthSub', { rate: formatBytes(rate?.byte_per_sec || 0) })}
-        </div>
-      </div>
-
-      <div class="kpi-cell">
-        <div class="kpi-label">
-          <Icon name="database" size={12} />
-          <span>{$t('core.capture.kpi.capturedFlows')}</span>
-        </div>
-        <div class="kpi-value mono tabular-nums">{formatCount(totalFlows)}</div>
-        <div class="kpi-sub mono tabular-nums">
-          {$t('core.capture.kpi.payloadSub', { bytes: formatBytes(totalBytes) })}
-        </div>
-      </div>
-
-      <div class="kpi-cell">
-        <div class="kpi-label">
+    <div class="proxy-strip-controls">
+      <div class="addr-field">
+        <span class="addr-prefix">
           <Icon name="globe" size={12} />
-          <span>{$t('core.capture.kpi.activeHosts')}</span>
-        </div>
-        <div class="kpi-value mono tabular-nums">{activeHosts}</div>
-        <div class="kpi-sub mono tabular-nums">
-          {#if stats?.avg_latency_ms}
-            {$t('core.capture.kpi.latencySub', { avg: formatDuration(stats.avg_latency_ms), p95: formatDuration(stats.p95_latency_ms) })}
-          {:else}
-            {$t('core.capture.kpi.noLatencySub')}
-          {/if}
-        </div>
+        </span>
+        <input
+          type="text"
+          class="addr-input mono"
+          bind:value={proxyAddr}
+          on:input={handleProxyAddrInput}
+          disabled={isRunning}
+          placeholder="0.0.0.0:8080"
+          aria-label={$t('core.capture.addrAria')}
+        />
+        <button
+          class="addr-copy-btn"
+          type="button"
+          title={$t('core.capture.copyAddrTitle')}
+          on:click={copyProxyAddress}
+        >
+          <Icon name="copy" size={12} />
+        </button>
       </div>
 
-      <div class="kpi-cell">
-        <div class="kpi-label">
-          <Icon name="alert-triangle" size={12} />
-          <span>{$t('core.capture.kpi.errorRate')}</span>
-        </div>
-        <div class="kpi-value-row">
-          <span class="kpi-value mono tabular-nums err-{errorVariant}">{errorRatePct.toFixed(1)}%</span>
-          {#if tlsErrors.length > 0}
-            <button class="tls-pill" type="button" on:click={() => (rightTab = 'tls')}>
-              <Badge variant="warning" size="xs">{$t('core.capture.kpi.tlsBadge', { count: tlsErrors.length })}</Badge>
-            </button>
-          {/if}
-        </div>
-        <div class="kpi-sub">
-          {tlsErrors.length > 0 ? $t('core.capture.kpi.tlsHintSub') : $t('core.capture.kpi.errorRatioSub')}
-        </div>
-      </div>
+      <Button
+        variant={isRunning ? 'danger' : 'primary'}
+        size="sm"
+        icon={isRunning ? 'square' : 'play'}
+        loading={proxyBusy}
+        on:click={toggleProxy}
+      >
+        {isRunning ? $t('core.capture.stopProxy') : $t('core.capture.startProxy')}
+      </Button>
+
+      {#if isRunning}
+        <Button
+          variant={isPaused ? 'success' : 'secondary'}
+          size="sm"
+          icon={isPaused ? 'play' : 'pause'}
+          title={isPaused ? $t('core.capture.resumeTitle') : $t('core.capture.pauseTitle')}
+          on:click={togglePause}
+        >
+          {isPaused ? $t('core.capture.resumeCapture') : $t('core.capture.pauseCapture')}
+        </Button>
+      {/if}
     </div>
   </section>
 
+  <!-- Compact 32px Live Telemetry Strip -->
+  <div class="capture-metrics">
+    <MetricStrip compact items={metricItems} />
+  </div>
+
   <!-- Main Workspace Grid -->
   <div class="workspace-grid">
-    <!-- Left Column: Guided Android Setup, CA Cert & Companion Guard, Device Profile / AVD Manager -->
+    <!-- Left Column: Physical / AVD Subtabs + Collapsible Setup, Protection, Env & AI Doctor Cards -->
     <div class="device-column">
-      <div class="device-subtabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={deviceSubTab === 'physical'}
-          class="device-subtab-btn"
-          class:active={deviceSubTab === 'physical'}
-          on:click={() => (deviceSubTab = 'physical')}
-        >
-          <Icon name="smartphone" size={13} />
-          <span>{$t('avd.captureTab.physical')}</span>
-          {#if devices.length > 0}
-            <span class="subtab-count mono tabular-nums">{devices.length}</span>
-          {/if}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={deviceSubTab === 'avd'}
-          class="device-subtab-btn"
-          class:active={deviceSubTab === 'avd'}
-          on:click={() => (deviceSubTab = 'avd')}
-        >
-          <Icon name="cpu" size={13} />
-          <span>{$t('avd.captureTab.avd')}</span>
-        </button>
+      <div class="device-subtabs-bar">
+        <SegmentedTabs
+          variant="segmented"
+          size="sm"
+          bind:active={deviceSubTab}
+          items={deviceSubTabItems}
+          ariaLabel={$t('core.capture.device.workbenchTitle')}
+        />
       </div>
 
       {#if deviceSubTab === 'avd'}
         <AVDManagerPanel
           proxyPort={Number(port) || 8080}
           compact
-          onRefreshDevices={refreshDevices}
+          onRefreshDevices={() => refreshDevices(true)}
           onSelectSerial={handleSelectAVDSerial}
         />
       {:else}
-      <!-- Guided Setup & Connect Card -->
-      <section class="cap-card stepper-card">
+      <!-- 1. Collapsible Guided Setup & Connect Card (Auto-collapses when ready) -->
+      <section class="cap-card stepper-card" class:card-ready={setupAllDone && !setupExpanded}>
         <div class="section-head">
-          <div class="section-title">
-            <Icon name="smartphone" size={14} />
-            <span>{$t('core.capture.device.workbenchTitle')}</span>
-          </div>
-          <Button
-            variant="ghost"
-            size="xs"
-            icon="refresh"
-            loading={deviceBusy}
-            on:click={refreshDevices}
+          <button
+            type="button"
+            class="collapse-trigger"
+            aria-expanded={setupExpanded}
+            on:click={() => (setupExpanded = !setupExpanded)}
           >
-            {$t('core.capture.device.scan')}
-          </Button>
-        </div>
-
-        <div class="stepper">
-          {#each setupSteps as step, idx}
-            <div class="step" class:done={step.done} class:warn={step.warn}>
-              <div class="step-dot" class:pulse-dot={step.pulse}>
-                {#if step.warn}
-                  <Icon name="alert-triangle" size={11} strokeWidth={2.2} />
-                {:else if step.done}
-                  <Icon name="check" size={11} strokeWidth={2.4} />
-                {:else}
-                  <span class="mono">{idx + 1}</span>
-                {/if}
-              </div>
-              <div class="step-info">
-                <div class="step-label">{step.label}</div>
-                <div class="step-detail truncate mono" title={step.detail}>{step.detail}</div>
-              </div>
-            </div>
-          {/each}
-        </div>
-
-        <div class="device-controls-body">
-          <div class="field-row">
-            <label class="field-label" for="device-select">{$t('core.capture.device.targetDevice')}</label>
-            <div class="select-wrap">
-              <select
-                id="device-select"
-                class="cap-input device-select mono"
-                bind:value={selectedDevice}
-                on:change={onDeviceChange}
-                disabled={deviceBusy}
-              >
-                {#if devices.length === 0}
-                  <option value="">{$t('core.capture.device.noDevicesOpt')}</option>
-                {/if}
-                {#each devices as d}
-                  <option value={d.serial}>{d.serial} ({d.state})</option>
-                {/each}
-              </select>
-            </div>
-          </div>
-
-          <!-- Capture Mode + Port Row -->
-          <div class="mode-port-row">
-            <div class="mode-col">
-              <span class="field-label">{$t('core.capture.device.captureMode')}</span>
-              <div class="mode-seg" role="group" aria-label={$t('core.capture.device.captureMode')}>
-                <button
-                  type="button"
-                  class="mode-btn"
-                  class:active={!vpnMode}
-                  disabled={deviceBusy}
-                  on:click={() => (vpnMode = false)}
-                >
-                  <Icon name="wifi" size={12} />
-                  <span>{$t('core.capture.device.modeProxy')}</span>
-                </button>
-                <button
-                  type="button"
-                  class="mode-btn"
-                  class:active={vpnMode}
-                  disabled={deviceBusy}
-                  title={!isRooted && hasDevice ? $t('core.capture.device.modeVpnHint') : ''}
-                  on:click={() => (vpnMode = true)}
-                >
-                  <Icon name="shield" size={12} />
-                  <span>{$t('core.capture.device.modeVpn')}</span>
-                </button>
-              </div>
-            </div>
-
-            <label class="port-col">
-              <span class="field-label">{$t('core.capture.device.proxyPort')}</span>
-              <input
-                type="text"
-                class="cap-input port-input mono tabular-nums"
-                bind:value={port}
-                on:input={handlePortInput}
-                disabled={deviceBusy}
-              />
-            </label>
-          </div>
-
-          <!-- Safety Toggles -->
-          <div class="toggles-stack">
-            <label class="toggle-opt">
-              <input type="checkbox" bind:checked={installCert} disabled={deviceBusy} />
-              <span>{$t('core.capture.device.installCertOpt')}</span>
-            </label>
-
-            <label class="toggle-opt">
-              <input type="checkbox" bind:checked={installCompanion} disabled={deviceBusy} />
-              <span class="toggle-text-col">
-                <span>{$t('core.capture.device.installCompanionOpt')}</span>
-                <small class="toggle-hint">{$t('core.capture.device.companionHint')}</small>
-              </span>
-            </label>
-          </div>
-
-          {#if proxyMismatch}
-            <div class="prot-banner warn">
-              <Icon name="alert-triangle" size={14} />
-              <span>
-                {$t('core.capture.device.proxyMismatch', {
-                  actual: connStatus?.proxy_address || '—',
-                  expected: connStatus?.expected_proxy || displayAddr,
-                })}
-              </span>
-            </div>
-          {/if}
-
-          <div class="action-row">
+            <Icon name={setupAllDone ? 'check-circle' : 'smartphone'} size={14} />
+            <span class="section-title-text">{$t('core.capture.device.workbenchTitle')}</span>
+            <Badge variant={setupAllDone ? 'success' : proxyMismatch ? 'warning' : 'neutral'} size="xs" mono>
+              {setupAllDone ? $t('ui.setupReady') : `${setupDoneCount}/4`}
+            </Badge>
+          </button>
+          <div class="section-head-actions">
             <Button
-              variant="primary"
-              size="sm"
-              icon="link"
-              disabled={!selectedDevice}
+              variant="ghost"
+              size="xs"
+              icon="refresh"
               loading={deviceBusy}
-              fullWidth
-              on:click={connectDevice}
+              on:click={() => refreshDevices(true)}
             >
-              {$t('core.capture.device.routeDevice')}
+              {$t('core.capture.device.scan')}
             </Button>
             <Button
-              variant="secondary"
-              size="sm"
-              icon="x-circle"
-              disabled={!selectedDevice || deviceBusy}
-              on:click={disconnectDevice}
+              variant="ghost"
+              size="xs"
+              icon={setupExpanded ? 'chevron-up' : 'chevron-down'}
+              on:click={() => (setupExpanded = !setupExpanded)}
             >
-              {$t('core.capture.device.teardown')}
+              {setupExpanded ? $t('ui.collapse') : $t('ui.expand')}
             </Button>
           </div>
-
-          <!-- Collapsible Utilities: Wi-Fi ADB & Scope Filter -->
-          <div class="utility-toggles">
-            <button
-              class="util-toggle"
-              class:open={showWifiPanel}
-              type="button"
-              on:click={() => (showWifiPanel = !showWifiPanel)}
-            >
-              <Icon name="wifi" size={13} />
-              <span>{$t('core.capture.device.wifiAdb')}</span>
-              <Icon name={showWifiPanel ? 'chevron-up' : 'chevron-down'} size={12} />
-            </button>
-            <button
-              class="util-toggle"
-              class:open={showDomainFilter}
-              type="button"
-              on:click={() => (showDomainFilter = !showDomainFilter)}
-            >
-              <Icon name="filter" size={13} />
-              <span>{$t('core.capture.device.scopeFilter')}</span>
-              <Icon name={showDomainFilter ? 'chevron-up' : 'chevron-down'} size={12} />
-            </button>
-          </div>
-
-          {#if showWifiPanel}
-            <div class="sub-panel">
-              <div class="sub-row">
-                <input
-                  type="text"
-                  class="cap-input mono flex-1"
-                  bind:value={wifiAddr}
-                  placeholder="192.168.1.50:5555"
-                  on:keydown={(e) => e.key === 'Enter' && connectWifi()}
-                />
-                <Button variant="secondary" size="xs" loading={wifiBusy} on:click={connectWifi}>
-                  {$t('core.capture.device.wifiConnect')}
-                </Button>
-                <Button variant="ghost" size="xs" disabled={wifiBusy} on:click={disconnectWifi}>
-                  {$t('core.capture.device.wifiDrop')}
-                </Button>
-              </div>
-            </div>
-          {/if}
-
-          {#if showDomainFilter}
-            <div class="sub-panel scope-panel">
-              <div class="scope-field">
-                <label class="scope-label" for="wl-input">{$t('core.capture.device.allowlistLabel')}</label>
-                <input
-                  id="wl-input"
-                  type="text"
-                  class="cap-input mono"
-                  bind:value={whitelistText}
-                  placeholder="api.example.com, auth.example.com"
-                />
-              </div>
-              <div class="scope-field">
-                <label class="scope-label" for="bl-input">{$t('core.capture.device.blocklistLabel')}</label>
-                <input
-                  id="bl-input"
-                  type="text"
-                  class="cap-input mono"
-                  bind:value={blacklistText}
-                  placeholder="googleapis.com, crashlytics.com"
-                />
-              </div>
-              <div class="scope-actions">
-                <Button variant="primary" size="xs" icon="check" loading={filterSaving} on:click={saveDomainFilter}>
-                  {$t('core.capture.device.applyScope')}
-                </Button>
-              </div>
-            </div>
-          {/if}
-        </div>
-      </section>
-
-      <!-- AI Device Capture Auto-Diagnose & Self-Heal Panel -->
-      <div bind:this={doctorWrapEl}>
-        <CaptureAIDoctorPanel
-          selectedSerial={selectedDevice}
-          targetPackage={$activeRECase?.package_name || ''}
-          onOpenFrida={() => navigate('frida')}
-          onRefreshDevices={refreshDevices}
-        />
-      </div>
-
-      <!-- CA Certificate & Companion Guard Safety Card -->
-      <section class="cap-card protection-card">
-        <div class="section-head">
-          <div class="section-title">
-            <Icon name="shield-check" size={14} />
-            <span>{$t('core.capture.protection.title')}</span>
-          </div>
-          {#if selectedDevice}
-            <Button variant="ghost" size="xs" icon="refresh" loading={statusLoading} on:click={() => refreshConnectionStatus(selectedDevice)}>
-              {$t('core.capture.protection.verifyBtn')}
-            </Button>
-          {/if}
         </div>
 
-        <div class="protection-body">
-          <!-- CA Certificate Sub-Card -->
-          <div class="prot-block">
-            <div class="prot-row">
-              <div class="prot-head-left">
-                <span class="prot-name">{$t('core.capture.protection.certLabel')}</span>
-                <Badge variant={certStoreVariant} size="xs" dot>{certStoreLabel}</Badge>
+        {#if !setupExpanded}
+          <button
+            type="button"
+            class="setup-summary-bar"
+            class:ready={setupAllDone}
+            on:click={() => (setupExpanded = true)}
+          >
+            <span class="summary-chip" class:ok={isRunning}>
+              <Icon name={isRunning ? 'check' : 'circle'} size={11} />
+              <span>{isRunning ? $t('core.capture.status.live') : $t('core.capture.status.stopped')}</span>
+            </span>
+            <span class="summary-sep">·</span>
+            <span class="summary-chip" class:ok={hasDevice}>
+              <Icon name={hasDevice ? 'check' : 'circle'} size={11} />
+              <span>{hasDevice ? (isWifiDevice ? 'Wi-Fi' : 'USB') : $t('core.capture.device.stepAdbNone')}</span>
+            </span>
+            <span class="summary-sep">·</span>
+            <span class="summary-chip" class:ok={certInstalled}>
+              <Icon name={certInstalled ? 'check' : 'circle'} size={11} />
+              <span>{certStoreLabel}</span>
+            </span>
+            {#if activeRouteConnected}
+              <span class="summary-sep">·</span>
+              <span class="summary-chip ok">
+                <Icon name="check" size={11} />
+                <span>{activeRouteMode}</span>
+              </span>
+            {/if}
+          </button>
+        {:else}
+          <div class="stepper">
+            {#each setupSteps as step, idx}
+              <div class="step" class:done={step.done} class:warn={step.warn}>
+                <div class="step-dot" class:pulse-dot={step.pulse}>
+                  {#if step.warn}
+                    <Icon name="alert-triangle" size={11} strokeWidth={2.2} />
+                  {:else if step.done}
+                    <Icon name="check" size={11} strokeWidth={2.4} />
+                  {:else}
+                    <span class="mono">{idx + 1}</span>
+                  {/if}
+                </div>
+                <div class="step-info">
+                  <div class="step-label">{step.label}</div>
+                  <div class="step-detail truncate mono" title={step.detail}>{step.detail}</div>
+                </div>
               </div>
+            {/each}
+          </div>
+
+          <div class="device-controls-body">
+            <div class="field-row">
+              <label class="field-label" for="device-select">{$t('core.capture.device.targetDevice')}</label>
+              <div class="select-wrap">
+                <select
+                  id="device-select"
+                  class="cap-input device-select mono"
+                  bind:value={selectedDevice}
+                  on:change={onDeviceChange}
+                  disabled={deviceBusy}
+                >
+                  {#if devices.length === 0}
+                    <option value="">{$t('core.capture.device.noDevicesOpt')}</option>
+                  {/if}
+                  {#each devices as d}
+                    <option value={d.serial}>{d.serial} ({d.state})</option>
+                  {/each}
+                </select>
+              </div>
+            </div>
+
+            <!-- Capture Mode + Port Row -->
+            <div class="mode-port-row">
+              <div class="mode-col">
+                <span class="field-label">{$t('core.capture.device.captureMode')}</span>
+                <SegmentedTabs
+                  variant="segmented"
+                  size="xs"
+                  active={captureModeId}
+                  items={captureModeTabItems}
+                  ariaLabel={$t('core.capture.device.captureMode')}
+                  on:change={(e) => (vpnMode = e.detail.id === 'vpn')}
+                />
+              </div>
+
+              <label class="port-col">
+                <span class="field-label">{$t('core.capture.device.proxyPort')}</span>
+                <input
+                  type="text"
+                  class="cap-input port-input mono tabular-nums"
+                  bind:value={port}
+                  on:input={handlePortInput}
+                  disabled={deviceBusy}
+                />
+              </label>
+            </div>
+
+            <!-- Safety Toggles -->
+            <div class="toggles-stack">
+              <ToggleSwitch
+                size="xs"
+                bind:checked={installCert}
+                disabled={deviceBusy}
+                label={$t('core.capture.device.installCertOpt')}
+              />
+              <ToggleSwitch
+                size="xs"
+                bind:checked={installCompanion}
+                disabled={deviceBusy}
+                label={$t('core.capture.device.installCompanionOpt')}
+                description={$t('core.capture.device.companionHint')}
+              />
+            </div>
+
+            {#if proxyMismatch}
+              <div class="prot-banner warn">
+                <Icon name="alert-triangle" size={14} />
+                <span>
+                  {$t('core.capture.device.proxyMismatch', {
+                    actual: connStatus?.proxy_address || '—',
+                    expected: connStatus?.expected_proxy || displayAddr,
+                  })}
+                </span>
+              </div>
+            {/if}
+
+            <div class="action-row">
+              <Button
+                variant="primary"
+                size="sm"
+                icon="link"
+                disabled={!selectedDevice}
+                loading={deviceBusy}
+                fullWidth
+                on:click={connectDevice}
+              >
+                {$t('core.capture.device.routeDevice')}
+              </Button>
               <Button
                 variant="secondary"
-                size="xs"
-                icon="shield-check"
-                disabled={!selectedDevice}
-                loading={certBusy}
-                on:click={installDeviceCert}
+                size="sm"
+                icon="x-circle"
+                disabled={!selectedDevice || deviceBusy}
+                on:click={disconnectDevice}
               >
-                {$t('core.capture.protection.installCertBtn')}
+                {$t('core.capture.device.teardown')}
               </Button>
             </div>
 
-            <div class="prot-meta mono">
-              {#if certHash}
-                <span>{$t('core.capture.protection.certHash', { hash: certHash })}</span>
-              {:else if caCertInfo && !caCertInfo.exists}
-                <span>{$t('core.capture.protection.caLocalMissing')}</span>
-              {/if}
-              {#if caCertInfo?.fingerprint}
-                <span class="truncate" title={caCertInfo.fingerprint}>
-                  {$t('core.capture.protection.caFingerprint')}: {caCertInfo.fingerprint.slice(0, 23)}…
-                </span>
-              {/if}
+            <!-- Collapsible Utilities: Wi-Fi ADB & Scope Filter -->
+            <div class="utility-toggles">
+              <button
+                class="util-toggle"
+                class:open={showWifiPanel}
+                type="button"
+                on:click={() => (showWifiPanel = !showWifiPanel)}
+              >
+                <Icon name="wifi" size={13} />
+                <span>{$t('core.capture.device.wifiAdb')}</span>
+                <Icon name={showWifiPanel ? 'chevron-up' : 'chevron-down'} size={12} />
+              </button>
+              <button
+                class="util-toggle"
+                class:open={showDomainFilter}
+                type="button"
+                on:click={() => (showDomainFilter = !showDomainFilter)}
+              >
+                <Icon name="filter" size={13} />
+                <span>{$t('core.capture.device.scopeFilter')}</span>
+                <Icon name={showDomainFilter ? 'chevron-up' : 'chevron-down'} size={12} />
+              </button>
             </div>
 
-            <!-- Non-ADB Local CA Export & iOS / Desktop Setup -->
-            <div class="ca-local-bar">
-              {#if caCertInfo?.path}
-                <div class="ca-path-row">
-                  <Icon name="folder" size={12} />
-                  <span
-                    class="ca-path-text mono truncate"
-                    title={maskTooltipPath(caCertInfo.path, $privacyConfig)}
-                  >{maskLocalPath(caCertInfo.path, $privacyConfig)}</span>
+            {#if showWifiPanel}
+              <div class="sub-panel">
+                <div class="sub-row">
+                  <input
+                    type="text"
+                    class="cap-input mono flex-1"
+                    bind:value={wifiAddr}
+                    placeholder="192.168.1.50:5555"
+                    on:keydown={(e) => e.key === 'Enter' && connectWifi()}
+                  />
+                  <Button variant="secondary" size="xs" loading={wifiBusy} on:click={connectWifi}>
+                    {$t('core.capture.device.wifiConnect')}
+                  </Button>
+                  <Button variant="ghost" size="xs" disabled={wifiBusy} on:click={disconnectWifi}>
+                    {$t('core.capture.device.wifiDrop')}
+                  </Button>
                 </div>
-              {/if}
-              <div class="ca-local-actions">
+              </div>
+            {/if}
+
+            {#if showDomainFilter}
+              <div class="sub-panel scope-panel">
+                <div class="scope-field">
+                  <label class="scope-label" for="wl-input">{$t('core.capture.device.allowlistLabel')}</label>
+                  <input
+                    id="wl-input"
+                    type="text"
+                    class="cap-input mono"
+                    bind:value={whitelistText}
+                    placeholder="api.example.com, auth.example.com"
+                  />
+                </div>
+                <div class="scope-field">
+                  <label class="scope-label" for="bl-input">{$t('core.capture.device.blocklistLabel')}</label>
+                  <input
+                    id="bl-input"
+                    type="text"
+                    class="cap-input mono"
+                    bind:value={blacklistText}
+                    placeholder="googleapis.com, crashlytics.com"
+                  />
+                </div>
+                <div class="scope-actions">
+                  <Button variant="primary" size="xs" icon="check" loading={filterSaving} on:click={saveDomainFilter}>
+                    {$t('core.capture.device.applyScope')}
+                  </Button>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </section>
+
+      <!-- 2. Collapsible CA Certificate & Companion Guard Safety Card -->
+      <section class="cap-card protection-card">
+        <div class="section-head">
+          <button
+            type="button"
+            class="collapse-trigger"
+            aria-expanded={protectionExpanded}
+            on:click={() => (protectionExpanded = !protectionExpanded)}
+          >
+            <Icon name="shield-check" size={14} />
+            <span class="section-title-text">{$t('core.capture.protection.title')}</span>
+            <Badge variant={certStoreVariant} size="xs" dot>{certStoreLabel}</Badge>
+            {#if companionWatchdog || companionInstalled}
+              <Badge variant={guardStatusVariant} size="xs" dot pulse={companionWatchdog}>
+                {guardStatusLabel}
+              </Badge>
+            {/if}
+          </button>
+          <div class="section-head-actions">
+            {#if selectedDevice}
+              <Button variant="ghost" size="xs" icon="refresh" iconOnly title={$t('core.capture.protection.verifyBtn')} loading={statusLoading} on:click={() => refreshConnectionStatus(selectedDevice)} />
+            {/if}
+            <Button
+              variant="ghost"
+              size="xs"
+              icon={protectionExpanded ? 'chevron-up' : 'chevron-down'}
+              iconOnly
+              title={protectionExpanded ? $t('ui.collapse') : $t('ui.expand')}
+              on:click={() => (protectionExpanded = !protectionExpanded)}
+            />
+          </div>
+        </div>
+
+        {#if protectionExpanded}
+          <div class="protection-body">
+            <!-- CA Certificate Sub-Card -->
+            <div class="prot-block">
+              <div class="prot-row">
+                <div class="prot-head-left">
+                  <span class="prot-name">{$t('core.capture.protection.certLabel')}</span>
+                  <Badge variant={certStoreVariant} size="xs" dot>{certStoreLabel}</Badge>
+                </div>
                 <Button
-                  variant="ghost"
+                  variant="secondary"
                   size="xs"
-                  icon="copy"
-                  disabled={!caCertInfo?.path}
-                  on:click={() => copyToClipboard(caCertInfo?.path || '', translate('core.capture.toast.copiedCertPath'))}
+                  icon="shield-check"
+                  disabled={!selectedDevice}
+                  loading={certBusy}
+                  on:click={installDeviceCert}
                 >
-                  {$t('core.capture.protection.copyPathBtn')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="external-link"
-                  disabled={!caCertInfo?.path}
-                  on:click={() => revealPathInSystem(caCertInfo?.path || '', true)}
-                >
-                  {$t('core.capture.protection.revealFolderBtn')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="download"
-                  on:click={exportCACertPem}
-                >
-                  {$t('core.capture.protection.exportPemBtn')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon={showNonAdbSetup ? 'chevron-up' : 'chevron-down'}
-                  on:click={() => (showNonAdbSetup = !showNonAdbSetup)}
-                >
-                  {$t('core.capture.protection.nonAdbSetupBtn')}
+                  {$t('core.capture.protection.installCertBtn')}
                 </Button>
               </div>
 
-              {#if showNonAdbSetup}
-                <div class="non-adb-guide">
-                  <div class="guide-item">
-                    <span class="guide-badge">{$t('core.capture.protection.iosGuideTitle')}</span>
-                    <p>{$t('core.capture.protection.iosGuideDesc', { endpoint: effectiveProxyEndpoint })}</p>
+              <div class="prot-meta mono">
+                {#if certHash}
+                  <span>{$t('core.capture.protection.certHash', { hash: certHash })}</span>
+                {:else if caCertInfo && !caCertInfo.exists}
+                  <span>{$t('core.capture.protection.caLocalMissing')}</span>
+                {/if}
+                {#if caCertInfo?.fingerprint}
+                  <span class="truncate" title={caCertInfo.fingerprint}>
+                    {$t('core.capture.protection.caFingerprint')}: {caCertInfo.fingerprint.slice(0, 23)}…
+                  </span>
+                {/if}
+              </div>
+
+              <!-- Non-ADB Local CA Export & iOS / Desktop Setup -->
+              <div class="ca-local-bar">
+                {#if caCertInfo?.path}
+                  <div class="ca-path-row">
+                    <Icon name="folder" size={12} />
+                    <span
+                      class="ca-path-text mono truncate"
+                      title={maskTooltipPath(caCertInfo.path, $privacyConfig)}
+                    >{maskLocalPath(caCertInfo.path, $privacyConfig)}</span>
                   </div>
-                  <div class="guide-item">
-                    <span class="guide-badge">{$t('core.capture.protection.desktopGuideTitle')}</span>
-                    <div class="guide-cmd-row">
-                      <code class="guide-cmd mono truncate" title={maskPathsInText(desktopProxyCmd, $privacyConfig)}>
-                        {maskPathsInText(desktopProxyCmd, $privacyConfig)}
-                      </code>
+                {/if}
+                <div class="ca-local-actions">
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon="copy"
+                    disabled={!caCertInfo?.path}
+                    on:click={() => copyTextWithFeedback(caCertInfo?.path || '', { maskPrivacy: true, label: translate('core.capture.toast.copiedCertPath') })}
+                  >
+                    {$t('core.capture.protection.copyPathBtn')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon="external-link"
+                    disabled={!caCertInfo?.path}
+                    on:click={() => revealPathInSystem(caCertInfo?.path || '', true)}
+                  >
+                    {$t('core.capture.protection.revealFolderBtn')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon="download"
+                    on:click={exportCACertPem}
+                  >
+                    {$t('core.capture.protection.exportPemBtn')}
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    icon={showNonAdbSetup ? 'chevron-up' : 'chevron-down'}
+                    on:click={() => (showNonAdbSetup = !showNonAdbSetup)}
+                  >
+                    {$t('core.capture.protection.nonAdbSetupBtn')}
+                  </Button>
+                </div>
+
+                {#if showNonAdbSetup}
+                  <div class="non-adb-guide">
+                    <div class="guide-item">
+                      <span class="guide-badge">{$t('core.capture.protection.iosGuideTitle')}</span>
+                      <p>{$t('core.capture.protection.iosGuideDesc', { endpoint: effectiveProxyEndpoint })}</p>
+                    </div>
+                    <div class="guide-item">
+                      <span class="guide-badge">{$t('core.capture.protection.desktopGuideTitle')}</span>
+                      <div class="guide-cmd-row">
+                        <code class="guide-cmd mono truncate" title={maskPathsInText(desktopProxyCmd, $privacyConfig)}>
+                          {maskPathsInText(desktopProxyCmd, $privacyConfig)}
+                        </code>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon="copy"
+                          iconOnly
+                          title={$t('core.capture.protection.copyCmdTitle')}
+                          on:click={() => copyTextWithFeedback(desktopProxyCmd, { maskPrivacy: true, label: translate('core.capture.toast.copiedProxyCmd') })}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                {/if}
+              </div>
+
+              {#if certNeedsReboot}
+                <div class="prot-banner warn">
+                  <Icon name="alert-triangle" size={13} />
+                  <span>{$t('core.capture.protection.certNeedsReboot')}</span>
+                </div>
+              {:else if !certInstalled && (certMethod === 'legacy_system_only' || certMethod === 'fingerprint_mismatch') && certDetails}
+                <div class="prot-banner warn">
+                  <Icon name="alert-triangle" size={13} />
+                  <span>{certDetails}</span>
+                </div>
+              {:else if hasDevice && !isRooted && (lastManualCertPrompt || certStore !== 'system')}
+                <div class="prot-banner info">
+                  <Icon name="info" size={13} />
+                  <span>{$t('core.capture.protection.nonRootCertHint')}</span>
+                </div>
+              {/if}
+            </div>
+
+            <!-- Companion Guard APK Sub-Card -->
+            <div class="prot-block">
+              <div class="prot-row">
+                <div class="prot-head-left">
+                  <span class="prot-name">{$t('core.capture.protection.guardLabel')}</span>
+                  <Badge variant={guardStatusVariant} size="xs" dot pulse={companionWatchdog}>
+                    {guardStatusLabel}
+                  </Badge>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  icon="shield"
+                  disabled={!selectedDevice}
+                  loading={guardBusy}
+                  on:click={installCompanionApk}
+                >
+                  {$t('core.capture.protection.installGuardBtn')}
+                </Button>
+              </div>
+
+              {#if companionInstalled}
+                <div class="guard-badges">
+                  {#if companion?.version}
+                    <Badge variant="neutral" size="xs" mono>{$t('core.capture.protection.guardVersion', { ver: companion.version })}</Badge>
+                  {/if}
+                  <Badge variant={companionPerm ? 'success' : 'warning'} size="xs" mono>
+                    {companionPerm ? $t('core.capture.protection.guardPermGranted') : $t('core.capture.protection.guardPermMissing')}
+                  </Badge>
+                </div>
+              {/if}
+
+              {#if connStatus?.companion_warning || companion?.error}
+                <div class="prot-banner warn">
+                  <Icon name="alert-triangle" size={13} />
+                  <span>{connStatus?.companion_warning || companion?.error}</span>
+                </div>
+              {/if}
+
+              <p class="prot-desc">{$t('core.capture.protection.guardDesc')}</p>
+            </div>
+          </div>
+        {/if}
+      </section>
+
+      <!-- 3. Collapsible Device Environment & Capabilities Card -->
+      <section class="cap-card env-card">
+        <div class="section-head">
+          <button
+            type="button"
+            class="collapse-trigger"
+            aria-expanded={envExpanded}
+            on:click={() => (envExpanded = !envExpanded)}
+          >
+            <Icon name="cpu" size={14} />
+            <span class="section-title-text truncate">
+              {deviceEnv ? `${deviceEnv.brand || ''} ${deviceEnv.model || ''}`.trim() || $t('core.capture.profile.title') : $t('core.capture.profile.title')}
+            </span>
+            {#if fridaStatus?.status === 'running'}
+              <Badge variant="success" size="xs" dot pulse>Frida</Badge>
+            {:else if deviceEnv?.rooted}
+              <Badge variant="success" size="xs">{$t('core.capture.profile.rooted')}</Badge>
+            {/if}
+          </button>
+          <div class="section-head-actions">
+            {#if selectedDevice}
+              <Button variant="ghost" size="xs" icon="refresh" iconOnly title={$t('core.capture.profile.probe')} loading={envLoading} on:click={scanEnv} />
+            {/if}
+            <Button
+              variant="ghost"
+              size="xs"
+              icon={envExpanded ? 'chevron-up' : 'chevron-down'}
+              iconOnly
+              title={envExpanded ? $t('ui.collapse') : $t('ui.expand')}
+              on:click={() => (envExpanded = !envExpanded)}
+            />
+          </div>
+        </div>
+
+        {#if envExpanded}
+          {#if deviceEnv}
+            <div class="env-body">
+              <div class="device-identity">
+                <div>
+                  <div class="device-name">{deviceEnv.brand} {deviceEnv.model}</div>
+                  <div class="device-meta mono">
+                    {$t('core.capture.profile.androidMeta', {
+                      android: deviceEnv.android || '?',
+                      sdk: deviceEnv.sdk ? ` (API ${deviceEnv.sdk})` : '',
+                      cpu: deviceEnv.cpu || 'arm64',
+                      ram: deviceEnv.ram || '—',
+                    })}
+                  </div>
+                </div>
+                {#if deviceEnv.battery}
+                  <Badge variant="neutral" size="xs" mono>{deviceEnv.battery}</Badge>
+                {/if}
+              </div>
+
+              <div class="cap-badges-grid">
+                <div class="cap-item">
+                  <span class="cap-key">{$t('core.capture.profile.root')}</span>
+                  <Badge variant={deviceEnv.rooted ? 'success' : 'neutral'} size="xs">
+                    {deviceEnv.rooted ? (deviceEnv.root_method || $t('core.capture.profile.rooted')) : $t('core.capture.profile.noRoot')}
+                  </Badge>
+                </div>
+                <div class="cap-item">
+                  <span class="cap-key">{$t('core.capture.profile.magisk')}</span>
+                  <Badge variant={deviceEnv.magisk === 'installed' ? 'success' : 'neutral'} size="xs">
+                    {deviceEnv.magisk === 'installed' ? (deviceEnv.magisk_ver || $t('core.capture.profile.installed')) : $t('core.capture.profile.absent')}
+                  </Badge>
+                </div>
+                <div class="cap-item">
+                  <span class="cap-key">{$t('core.capture.profile.kernelsu')}</span>
+                  <Badge variant={deviceEnv.kernelsu ? 'success' : 'neutral'} size="xs">
+                    {deviceEnv.kernelsu ? (deviceEnv.kernelsu_ver || $t('core.capture.profile.active')) : $t('core.capture.profile.absent')}
+                  </Badge>
+                </div>
+                <div class="cap-item">
+                  <span class="cap-key">{$t('core.capture.profile.zygisk')}</span>
+                  <Badge variant={deviceEnv.zygisk ? 'info' : 'neutral'} size="xs">
+                    {deviceEnv.zygisk ? $t('core.capture.profile.enabled') : $t('core.capture.profile.off')}
+                  </Badge>
+                </div>
+                <div class="cap-item">
+                  <span class="cap-key">{$t('core.capture.profile.lsposed')}</span>
+                  <Badge variant={deviceEnv.lsposed ? 'purple' : 'neutral'} size="xs">
+                    {deviceEnv.lsposed ? (deviceEnv.lsposed_ver || $t('core.capture.profile.active')) : $t('core.capture.profile.absent')}
+                  </Badge>
+                </div>
+                <div class="cap-item">
+                  <span class="cap-key">{$t('core.capture.profile.selinux')}</span>
+                  <Badge variant={deviceEnv.selinux === 'Enforcing' ? 'warning' : 'success'} size="xs">
+                    {deviceEnv.selinux || $t('core.capture.profile.unknown')}
+                  </Badge>
+                </div>
+              </div>
+
+              <!-- Frida Unpin Server Control -->
+              <div class="frida-bar">
+                <div class="frida-info">
+                  <Icon name="zap" size={14} />
+                  <span class="frida-label">{$t('core.capture.profile.fridaServer')}</span>
+                  {#if fridaStatus?.status === 'running'}
+                    <Badge variant="success" size="xs" dot pulse>
+                      {$t('core.capture.profile.fridaRunning', { pid: fridaStatus.pid ? ` #${fridaStatus.pid}` : '' })}
+                    </Badge>
+                  {:else if fridaStatus?.binary}
+                    <Badge variant="warning" size="xs">{$t('core.capture.profile.fridaStopped')}</Badge>
+                  {:else}
+                    <Badge variant="neutral" size="xs">{$t('core.capture.profile.fridaNotFound')}</Badge>
+                  {/if}
+                  {#if fridaStatus?.version}
+                    <Badge variant="info" size="xs" mono>v{fridaStatus.version}</Badge>
+                  {/if}
+                  {#if fridaStatus?.arch}
+                    <Badge variant="neutral" size="xs" mono>{fridaStatus.arch}</Badge>
+                  {/if}
+                </div>
+                <div class="frida-actions">
+                  {#if fridaStatus?.status === 'running'}
+                    <Button variant="danger" size="xs" icon="square" loading={fridaBusy} on:click={stopFridaServer}>
+                      {$t('core.capture.profile.stopFrida')}
+                    </Button>
+                  {:else if fridaStatus?.binary}
+                    <Button variant="subtle" size="xs" icon="play" loading={fridaBusy} on:click={startFridaServer}>
+                      {$t('core.capture.profile.startFrida')}
+                    </Button>
+                  {/if}
+                  <Button variant="secondary" size="xs" icon="zap" on:click={jumpToFridaStudio}>
+                    {$t('core.capture.profile.openFridaStudio')}
+                  </Button>
+                </div>
+              </div>
+
+              <!-- Quick App Launcher & Device RE Tools -->
+              <div class="app-launcher">
+                <div class="app-launcher-row">
+                  <Button variant="ghost" size="xs" icon="box" loading={appsLoading} on:click={loadInstalledApps}>
+                    {apps.length > 0 ? $t('core.capture.profile.appsCount', { count: apps.length }) : $t('core.capture.profile.loadApps')}
+                  </Button>
+                  {#if apps.length > 0}
+                    <select class="cap-input app-select mono" bind:value={selectedApp}>
+                      {#each apps as a}
+                        <option value={a.package}>{a.package}</option>
+                      {/each}
+                    </select>
+                    <Button variant="secondary" size="xs" icon="play" on:click={launchSelectedApp}>
+                      {$t('core.capture.profile.launch')}
+                    </Button>
+                  {/if}
+                </div>
+
+                <div class="device-tools-row">
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    icon="eye"
+                    disabled={!selectedDevice || !selectedApp}
+                    loading={inspectingApp}
+                    on:click={inspectSelectedApp}
+                  >
+                    {$t('core.capture.tools.inspectApp')}
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    icon="download"
+                    disabled={!selectedDevice || !selectedApp}
+                    loading={pullingApk}
+                    on:click={pullSelectedApk}
+                  >
+                    {$t('core.capture.tools.pullApk')}
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    icon="list"
+                    disabled={!selectedDevice}
+                    loading={processesLoading}
+                    active={showProcesses}
+                    on:click={() => {
+                      if (showProcesses && deviceProcesses.length > 0) {
+                        showProcesses = false
+                      } else {
+                        loadDeviceProcesses()
+                      }
+                    }}
+                  >
+                    {$t('core.capture.tools.processes')}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon="file-text"
+                    disabled={!selectedDevice}
+                    on:click={() => {
+                      rightTab = 'logcat'
+                      runLogcat()
+                    }}
+                  >
+                    {$t('core.capture.console.logcat')}
+                  </Button>
+                </div>
+
+                {#if pulledApkPath}
+                  <div class="pulled-apk-banner">
+                    <div class="pulled-apk-info">
+                      <Icon name="check-circle" size={13} />
+                      <span class="mono truncate" title={maskTooltipPath(pulledApkPath, $privacyConfig)}>
+                        {maskLocalPath(pulledApkPath, $privacyConfig)}
+                      </span>
+                    </div>
+                    <div class="pulled-apk-actions">
+                      <Button variant="primary" size="xs" icon="code" on:click={openPulledApkInStaticRE}>
+                        {$t('core.capture.tools.openInStaticRe')}
+                      </Button>
                       <Button
                         variant="ghost"
                         size="xs"
-                        icon="copy"
+                        icon="external-link"
                         iconOnly
-                        title={$t('core.capture.protection.copyCmdTitle')}
-                        on:click={() => copyToClipboard(desktopProxyCmd, translate('core.capture.toast.copiedProxyCmd'))}
+                        title={$t('core.capture.protection.revealFolderBtn')}
+                        on:click={() => revealPathInSystem(pulledApkPath, false)}
                       />
+                      <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (pulledApkPath = '')} />
                     </div>
                   </div>
-                </div>
-              {/if}
-            </div>
-
-            {#if certNeedsReboot}
-              <div class="prot-banner warn">
-                <Icon name="alert-triangle" size={13} />
-                <span>{$t('core.capture.protection.certNeedsReboot')}</span>
-              </div>
-            {:else if !certInstalled && (certMethod === 'legacy_system_only' || certMethod === 'fingerprint_mismatch') && certDetails}
-              <div class="prot-banner warn">
-                <Icon name="alert-triangle" size={13} />
-                <span>{certDetails}</span>
-              </div>
-            {:else if hasDevice && !isRooted && (lastManualCertPrompt || certStore !== 'system')}
-              <div class="prot-banner info">
-                <Icon name="info" size={13} />
-                <span>{$t('core.capture.protection.nonRootCertHint')}</span>
-              </div>
-            {/if}
-          </div>
-
-          <!-- Companion Guard APK Sub-Card -->
-          <div class="prot-block">
-            <div class="prot-row">
-              <div class="prot-head-left">
-                <span class="prot-name">{$t('core.capture.protection.guardLabel')}</span>
-                <Badge variant={guardStatusVariant} size="xs" dot pulse={companionWatchdog}>
-                  {guardStatusLabel}
-                </Badge>
-              </div>
-              <Button
-                variant="secondary"
-                size="xs"
-                icon="shield"
-                disabled={!selectedDevice}
-                loading={guardBusy}
-                on:click={installCompanionApk}
-              >
-                {$t('core.capture.protection.installGuardBtn')}
-              </Button>
-            </div>
-
-            {#if companionInstalled}
-              <div class="guard-badges">
-                {#if companion?.version}
-                  <Badge variant="neutral" size="xs" mono>{$t('core.capture.protection.guardVersion', { ver: companion.version })}</Badge>
                 {/if}
-                <Badge variant={companionPerm ? 'success' : 'warning'} size="xs" mono>
-                  {companionPerm ? $t('core.capture.protection.guardPermGranted') : $t('core.capture.protection.guardPermMissing')}
-                </Badge>
-              </div>
-            {/if}
 
-            {#if connStatus?.companion_warning || companion?.error}
-              <div class="prot-banner warn">
-                <Icon name="alert-triangle" size={13} />
-                <span>{connStatus?.companion_warning || companion?.error}</span>
-              </div>
-            {/if}
+                {#if inspectedApp}
+                  <div class="app-inspect-card">
+                    <div class="inspect-head">
+                      <div class="inspect-title-row">
+                        <span class="mono fw-600 truncate">{inspectedApp.package}</span>
+                        {#if inspectedApp.version}
+                          <Badge variant="neutral" size="xs" mono>v{inspectedApp.version}</Badge>
+                        {/if}
+                        {#if inspectedApp.debuggable}
+                          <Badge variant="success" size="xs">{$t('core.capture.tools.debuggable')}</Badge>
+                        {/if}
+                      </div>
+                      <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (inspectedApp = null)} />
+                    </div>
 
-            <p class="prot-desc">{$t('core.capture.protection.guardDesc')}</p>
-          </div>
-        </div>
+                    <div class="inspect-meta mono">
+                      {#if inspectedApp.target_sdk}
+                        <span>targetSdk {inspectedApp.target_sdk}</span>
+                      {/if}
+                      {#if inspectedApp.min_sdk}
+                        <span>minSdk {inspectedApp.min_sdk}</span>
+                      {/if}
+                      {#if inspectedApp.uid}
+                        <span>UID {inspectedApp.uid}</span>
+                      {/if}
+                    </div>
+
+                    <SegmentedTabs
+                      variant="pill"
+                      size="xs"
+                      bind:active={appInspectSection}
+                      items={appInspectTabItems}
+                      ariaLabel={$t('core.capture.tools.inspectApp')}
+                    />
+
+                    <div class="inspect-list mono">
+                      {#if appInspectSection === 'libs'}
+                        {#if inspectedApp.native_libs?.length}
+                          <div class="lib-chips">
+                            {#each inspectedApp.native_libs as lib (lib)}
+                              <span class="lib-chip">{lib}</span>
+                            {/each}
+                          </div>
+                        {:else}
+                          <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                        {/if}
+                      {:else if appInspectSection === 'activities'}
+                        {#if inspectedApp.activities?.length}
+                          {#each inspectedApp.activities.slice(0, 40) as act, i (`a-${i}`)}
+                            <div class="inspect-row truncate" title={act}>{act}</div>
+                          {/each}
+                        {:else}
+                          <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                        {/if}
+                      {:else if appInspectSection === 'services'}
+                        {#if inspectedApp.services?.length}
+                          {#each inspectedApp.services.slice(0, 40) as svc, i (`s-${i}`)}
+                            <div class="inspect-row truncate" title={svc}>{svc}</div>
+                          {/each}
+                        {:else}
+                          <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                        {/if}
+                      {:else if inspectedApp.permissions?.length}
+                        {#each inspectedApp.permissions.slice(0, 50) as perm, i (`p-${i}`)}
+                          <div class="inspect-row truncate" title={perm}>{perm}</div>
+                        {/each}
+                      {:else}
+                        <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                      {/if}
+                    </div>
+                  </div>
+                {/if}
+
+                {#if showProcesses}
+                  <div class="proc-panel">
+                    <div class="proc-head">
+                      <span class="proc-title">{$t('core.capture.tools.processesTitle', { count: filteredProcesses.length })}</span>
+                      <div class="proc-head-actions">
+                        <div class="proc-search-wrap">
+                          <SearchInput
+                            size="xs"
+                            bind:value={processFilter}
+                            placeholder={$t('core.capture.tools.filterProcesses')}
+                          />
+                        </div>
+                        <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={processesLoading} on:click={loadDeviceProcesses} />
+                        <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showProcesses = false)} />
+                      </div>
+                    </div>
+                    <div class="proc-list mono">
+                      {#if filteredProcesses.length === 0}
+                        <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                      {:else}
+                        {#each filteredProcesses.slice(0, 80) as proc (`${proc.pid}-${proc.name}`)}
+                          <div class="proc-row">
+                            <span class="proc-pid tabular-nums">{proc.pid}</span>
+                            <span class="proc-user truncate">{proc.user}</span>
+                            <span class="proc-name truncate" title={proc.name}>{proc.name}</span>
+                            <button
+                              type="button"
+                              class="proc-frida-btn"
+                              title={$t('core.capture.tools.attachFridaTitle')}
+                              on:click={() => attachProcessInFrida(proc.name)}
+                            >
+                              <Icon name="zap" size={11} />
+                            </button>
+                          </div>
+                        {/each}
+                      {/if}
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            </div>
+          {:else}
+            <EmptyState
+              icon="usb"
+              title={$t('core.capture.profile.emptyTitle')}
+              description={$t('core.capture.profile.emptyDesc')}
+              compact
+            >
+              <Button variant="secondary" size="xs" icon="refresh" loading={deviceBusy} on:click={() => refreshDevices(true)}>
+                {$t('core.capture.profile.scanAdb')}
+              </Button>
+            </EmptyState>
+          {/if}
+        {/if}
       </section>
 
-      <!-- Device Environment & Capabilities Card -->
-      <section class="cap-card env-card">
+      <!-- 4. Collapsible Capture AI Doctor Card -->
+      <section class="cap-card doctor-collapsible" bind:this={doctorWrapEl}>
         <div class="section-head">
-          <div class="section-title">
-            <Icon name="cpu" size={14} />
-            <span>{$t('core.capture.profile.title')}</span>
-          </div>
-          {#if selectedDevice}
-            <Button variant="ghost" size="xs" icon="refresh" loading={envLoading} on:click={scanEnv}>
-              {$t('core.capture.profile.probe')}
-            </Button>
-          {/if}
-        </div>
-
-        {#if deviceEnv}
-          <div class="env-body">
-            <div class="device-identity">
-              <div>
-                <div class="device-name">{deviceEnv.brand} {deviceEnv.model}</div>
-                <div class="device-meta mono">
-                  {$t('core.capture.profile.androidMeta', {
-                    android: deviceEnv.android || '?',
-                    sdk: deviceEnv.sdk ? ` (API ${deviceEnv.sdk})` : '',
-                    cpu: deviceEnv.cpu || 'arm64',
-                    ram: deviceEnv.ram || '—',
-                  })}
-                </div>
-              </div>
-              {#if deviceEnv.battery}
-                <Badge variant="neutral" size="xs" mono>{deviceEnv.battery}</Badge>
-              {/if}
-            </div>
-
-            <div class="cap-badges-grid">
-              <div class="cap-item">
-                <span class="cap-key">{$t('core.capture.profile.root')}</span>
-                <Badge variant={deviceEnv.rooted ? 'success' : 'neutral'} size="xs">
-                  {deviceEnv.rooted ? (deviceEnv.root_method || $t('core.capture.profile.rooted')) : $t('core.capture.profile.noRoot')}
-                </Badge>
-              </div>
-              <div class="cap-item">
-                <span class="cap-key">{$t('core.capture.profile.magisk')}</span>
-                <Badge variant={deviceEnv.magisk === 'installed' ? 'success' : 'neutral'} size="xs">
-                  {deviceEnv.magisk === 'installed' ? (deviceEnv.magisk_ver || $t('core.capture.profile.installed')) : $t('core.capture.profile.absent')}
-                </Badge>
-              </div>
-              <div class="cap-item">
-                <span class="cap-key">{$t('core.capture.profile.kernelsu')}</span>
-                <Badge variant={deviceEnv.kernelsu ? 'success' : 'neutral'} size="xs">
-                  {deviceEnv.kernelsu ? (deviceEnv.kernelsu_ver || $t('core.capture.profile.active')) : $t('core.capture.profile.absent')}
-                </Badge>
-              </div>
-              <div class="cap-item">
-                <span class="cap-key">{$t('core.capture.profile.zygisk')}</span>
-                <Badge variant={deviceEnv.zygisk ? 'info' : 'neutral'} size="xs">
-                  {deviceEnv.zygisk ? $t('core.capture.profile.enabled') : $t('core.capture.profile.off')}
-                </Badge>
-              </div>
-              <div class="cap-item">
-                <span class="cap-key">{$t('core.capture.profile.lsposed')}</span>
-                <Badge variant={deviceEnv.lsposed ? 'purple' : 'neutral'} size="xs">
-                  {deviceEnv.lsposed ? (deviceEnv.lsposed_ver || $t('core.capture.profile.active')) : $t('core.capture.profile.absent')}
-                </Badge>
-              </div>
-              <div class="cap-item">
-                <span class="cap-key">{$t('core.capture.profile.selinux')}</span>
-                <Badge variant={deviceEnv.selinux === 'Enforcing' ? 'warning' : 'success'} size="xs">
-                  {deviceEnv.selinux || $t('core.capture.profile.unknown')}
-                </Badge>
-              </div>
-            </div>
-
-            <!-- Frida Unpin Server Control -->
-            <div class="frida-bar">
-              <div class="frida-info">
-                <Icon name="zap" size={14} />
-                <span class="frida-label">{$t('core.capture.profile.fridaServer')}</span>
-                {#if fridaStatus?.status === 'running'}
-                  <Badge variant="success" size="xs" dot pulse>
-                    {$t('core.capture.profile.fridaRunning', { pid: fridaStatus.pid ? ` #${fridaStatus.pid}` : '' })}
-                  </Badge>
-                {:else if fridaStatus?.binary}
-                  <Badge variant="warning" size="xs">{$t('core.capture.profile.fridaStopped')}</Badge>
-                {:else}
-                  <Badge variant="neutral" size="xs">{$t('core.capture.profile.fridaNotFound')}</Badge>
-                {/if}
-                {#if fridaStatus?.version}
-                  <Badge variant="info" size="xs" mono>v{fridaStatus.version}</Badge>
-                {/if}
-                {#if fridaStatus?.arch}
-                  <Badge variant="neutral" size="xs" mono>{fridaStatus.arch}</Badge>
-                {/if}
-              </div>
-              <div class="frida-actions">
-                {#if fridaStatus?.status === 'running'}
-                  <Button variant="danger" size="xs" icon="square" loading={fridaBusy} on:click={stopFridaServer}>
-                    {$t('core.capture.profile.stopFrida')}
-                  </Button>
-                {:else if fridaStatus?.binary}
-                  <Button variant="subtle" size="xs" icon="play" loading={fridaBusy} on:click={startFridaServer}>
-                    {$t('core.capture.profile.startFrida')}
-                  </Button>
-                {/if}
-                <Button variant="secondary" size="xs" icon="zap" on:click={jumpToFridaStudio}>
-                  {$t('core.capture.profile.openFridaStudio')}
-                </Button>
-              </div>
-            </div>
-
-            <!-- Quick App Launcher & Device RE Tools -->
-            <div class="app-launcher">
-              <div class="app-launcher-row">
-                <Button variant="ghost" size="xs" icon="box" loading={appsLoading} on:click={loadInstalledApps}>
-                  {apps.length > 0 ? $t('core.capture.profile.appsCount', { count: apps.length }) : $t('core.capture.profile.loadApps')}
-                </Button>
-                {#if apps.length > 0}
-                  <select class="cap-input app-select mono" bind:value={selectedApp}>
-                    {#each apps as a}
-                      <option value={a.package}>{a.package}</option>
-                    {/each}
-                  </select>
-                  <Button variant="secondary" size="xs" icon="play" on:click={launchSelectedApp}>
-                    {$t('core.capture.profile.launch')}
-                  </Button>
-                {/if}
-              </div>
-
-              <div class="device-tools-row">
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="eye"
-                  disabled={!selectedDevice || !selectedApp}
-                  loading={inspectingApp}
-                  on:click={inspectSelectedApp}
-                >
-                  {$t('core.capture.tools.inspectApp')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="download"
-                  disabled={!selectedDevice || !selectedApp}
-                  loading={pullingApk}
-                  on:click={pullSelectedApk}
-                >
-                  {$t('core.capture.tools.pullApk')}
-                </Button>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="list"
-                  disabled={!selectedDevice}
-                  loading={processesLoading}
-                  active={showProcesses}
-                  on:click={() => {
-                    if (showProcesses && deviceProcesses.length > 0) {
-                      showProcesses = false
-                    } else {
-                      loadDeviceProcesses()
-                    }
-                  }}
-                >
-                  {$t('core.capture.tools.processes')}
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="file-text"
-                  disabled={!selectedDevice}
-                  on:click={() => {
-                    rightTab = 'logcat'
-                    runLogcat()
-                  }}
-                >
-                  {$t('core.capture.console.logcat')}
-                </Button>
-              </div>
-
-              {#if pulledApkPath}
-                <div class="pulled-apk-banner">
-                  <div class="pulled-apk-info">
-                    <Icon name="check-circle" size={13} />
-                    <span class="mono truncate" title={maskTooltipPath(pulledApkPath, $privacyConfig)}>
-                      {maskLocalPath(pulledApkPath, $privacyConfig)}
-                    </span>
-                  </div>
-                  <div class="pulled-apk-actions">
-                    <Button variant="primary" size="xs" icon="code" on:click={openPulledApkInStaticRE}>
-                      {$t('core.capture.tools.openInStaticRe')}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      icon="external-link"
-                      iconOnly
-                      title={$t('core.capture.protection.revealFolderBtn')}
-                      on:click={() => revealPathInSystem(pulledApkPath, false)}
-                    />
-                    <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (pulledApkPath = '')} />
-                  </div>
-                </div>
-              {/if}
-
-              {#if inspectedApp}
-                <div class="app-inspect-card">
-                  <div class="inspect-head">
-                    <div class="inspect-title-row">
-                      <span class="mono fw-600 truncate">{inspectedApp.package}</span>
-                      {#if inspectedApp.version}
-                        <Badge variant="neutral" size="xs" mono>v{inspectedApp.version}</Badge>
-                      {/if}
-                      {#if inspectedApp.debuggable}
-                        <Badge variant="success" size="xs">{$t('core.capture.tools.debuggable')}</Badge>
-                      {/if}
-                    </div>
-                    <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (inspectedApp = null)} />
-                  </div>
-
-                  <div class="inspect-meta mono">
-                    {#if inspectedApp.target_sdk}
-                      <span>targetSdk {inspectedApp.target_sdk}</span>
-                    {/if}
-                    {#if inspectedApp.min_sdk}
-                      <span>minSdk {inspectedApp.min_sdk}</span>
-                    {/if}
-                    {#if inspectedApp.uid}
-                      <span>UID {inspectedApp.uid}</span>
-                    {/if}
-                  </div>
-
-                  <div class="inspect-tabs">
-                    <button
-                      type="button"
-                      class="it-pill"
-                      class:active={appInspectSection === 'libs'}
-                      on:click={() => (appInspectSection = 'libs')}
-                    >
-                      {$t('core.capture.tools.nativeLibs', { count: inspectedApp.native_libs?.length || 0 })}
-                    </button>
-                    <button
-                      type="button"
-                      class="it-pill"
-                      class:active={appInspectSection === 'activities'}
-                      on:click={() => (appInspectSection = 'activities')}
-                    >
-                      {$t('core.capture.tools.activities', { count: inspectedApp.activities?.length || 0 })}
-                    </button>
-                    <button
-                      type="button"
-                      class="it-pill"
-                      class:active={appInspectSection === 'services'}
-                      on:click={() => (appInspectSection = 'services')}
-                    >
-                      {$t('core.capture.tools.services', { count: inspectedApp.services?.length || 0 })}
-                    </button>
-                    <button
-                      type="button"
-                      class="it-pill"
-                      class:active={appInspectSection === 'permissions'}
-                      on:click={() => (appInspectSection = 'permissions')}
-                    >
-                      {$t('core.capture.tools.permissions', { count: inspectedApp.permissions?.length || 0 })}
-                    </button>
-                  </div>
-
-                  <div class="inspect-list mono">
-                    {#if appInspectSection === 'libs'}
-                      {#if inspectedApp.native_libs?.length}
-                        <div class="lib-chips">
-                          {#each inspectedApp.native_libs as lib (lib)}
-                            <span class="lib-chip">{lib}</span>
-                          {/each}
-                        </div>
-                      {:else}
-                        <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
-                      {/if}
-                    {:else if appInspectSection === 'activities'}
-                      {#if inspectedApp.activities?.length}
-                        {#each inspectedApp.activities.slice(0, 40) as act, i (`a-${i}`)}
-                          <div class="inspect-row truncate" title={act}>{act}</div>
-                        {/each}
-                      {:else}
-                        <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
-                      {/if}
-                    {:else if appInspectSection === 'services'}
-                      {#if inspectedApp.services?.length}
-                        {#each inspectedApp.services.slice(0, 40) as svc, i (`s-${i}`)}
-                          <div class="inspect-row truncate" title={svc}>{svc}</div>
-                        {/each}
-                      {:else}
-                        <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
-                      {/if}
-                    {:else if inspectedApp.permissions?.length}
-                      {#each inspectedApp.permissions.slice(0, 50) as perm, i (`p-${i}`)}
-                        <div class="inspect-row truncate" title={perm}>{perm}</div>
-                      {/each}
-                    {:else}
-                      <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
-                    {/if}
-                  </div>
-                </div>
-              {/if}
-
-              {#if showProcesses}
-                <div class="proc-panel">
-                  <div class="proc-head">
-                    <span class="proc-title">{$t('core.capture.tools.processesTitle', { count: filteredProcesses.length })}</span>
-                    <div class="proc-head-actions">
-                      <input
-                        type="text"
-                        class="cap-input proc-search mono"
-                        bind:value={processFilter}
-                        placeholder={$t('core.capture.tools.filterProcesses')}
-                      />
-                      <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={processesLoading} on:click={loadDeviceProcesses} />
-                      <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showProcesses = false)} />
-                    </div>
-                  </div>
-                  <div class="proc-list mono">
-                    {#if filteredProcesses.length === 0}
-                      <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
-                    {:else}
-                      {#each filteredProcesses.slice(0, 80) as proc (`${proc.pid}-${proc.name}`)}
-                        <div class="proc-row">
-                          <span class="proc-pid tabular-nums">{proc.pid}</span>
-                          <span class="proc-user truncate">{proc.user}</span>
-                          <span class="proc-name truncate" title={proc.name}>{proc.name}</span>
-                          <button
-                            type="button"
-                            class="proc-frida-btn"
-                            title={$t('core.capture.tools.attachFridaTitle')}
-                            on:click={() => attachProcessInFrida(proc.name)}
-                          >
-                            <Icon name="zap" size={11} />
-                          </button>
-                        </div>
-                      {/each}
-                    {/if}
-                  </div>
-                </div>
-              {/if}
-            </div>
-          </div>
-        {:else}
-          <EmptyState
-            icon="usb"
-            title={$t('core.capture.profile.emptyTitle')}
-            description={$t('core.capture.profile.emptyDesc')}
-            compact
+          <button
+            type="button"
+            class="collapse-trigger"
+            aria-expanded={doctorExpanded}
+            on:click={() => (doctorExpanded = !doctorExpanded)}
           >
-            <Button variant="secondary" size="xs" icon="refresh" loading={deviceBusy} on:click={refreshDevices}>
-              {$t('core.capture.profile.scanAdb')}
+            <Icon name="sparkles" size={14} />
+            <span class="section-title-text">{$t('core.capture.console.tlsAiDoctor')}</span>
+            {#if tlsErrors.length > 0}
+              <Badge variant="warning" size="xs">{$t('core.capture.kpi.tlsBadge', { count: tlsErrors.length })}</Badge>
+            {/if}
+          </button>
+          <div class="section-head-actions">
+            <Button
+              variant="ghost"
+              size="xs"
+              icon={doctorExpanded ? 'chevron-up' : 'chevron-down'}
+              on:click={() => (doctorExpanded = !doctorExpanded)}
+            >
+              {doctorExpanded ? $t('ui.collapse') : $t('ui.expand')}
             </Button>
-          </EmptyState>
+          </div>
+        </div>
+        {#if doctorExpanded}
+          <div class="doctor-collapsible-body">
+            <CaptureAIDoctorPanel
+              selectedSerial={selectedDevice}
+              targetPackage={$activeRECase?.package_name || ''}
+              compact
+              onOpenFrida={() => navigate('frida')}
+              onRefreshDevices={() => refreshDevices(true)}
+            />
+          </div>
         {/if}
       </section>
       {/if}
     </div>
 
-    <!-- Right Column: Activity Console, Top Hosts, TLS Diagnostics -->
+    <!-- Right Column: Activity Console, Top Hosts, TLS Diagnostics, Logcat -->
     <section class="cap-card console-card">
       <div class="console-header">
-        <div class="console-tabs" role="tablist">
-          <button
-            class="ctab"
-            class:active={rightTab === 'logs'}
-            role="tab"
-            aria-selected={rightTab === 'logs'}
-            type="button"
-            on:click={() => (rightTab = 'logs')}
-          >
-            <Icon name="terminal" size={13} />
-            <span>{$t('core.capture.console.activityLog')}</span>
-            <span class="ctab-count mono tabular-nums">{logs.length}</span>
-          </button>
-
-          <button
-            class="ctab"
-            class:active={rightTab === 'hosts'}
-            role="tab"
-            aria-selected={rightTab === 'hosts'}
-            type="button"
-            on:click={() => (rightTab = 'hosts')}
-          >
-            <Icon name="globe" size={13} />
-            <span>{$t('core.capture.console.activeHosts')}</span>
-            <span class="ctab-count mono tabular-nums">{activeHosts}</span>
-          </button>
-
-          <button
-            class="ctab"
-            class:active={rightTab === 'tls'}
-            role="tab"
-            aria-selected={rightTab === 'tls'}
-            type="button"
-            on:click={() => (rightTab = 'tls')}
-          >
-            <Icon name="lock" size={13} />
-            <span>{$t('core.capture.console.tlsAlerts')}</span>
-            {#if tlsErrors.length > 0}
-              <Badge variant="warning" size="xs">{tlsErrors.length}</Badge>
-            {/if}
-          </button>
-
-          <button
-            class="ctab"
-            class:active={rightTab === 'logcat'}
-            role="tab"
-            aria-selected={rightTab === 'logcat'}
-            type="button"
-            on:click={() => (rightTab = 'logcat')}
-          >
-            <Icon name="file-text" size={13} />
-            <span>{$t('core.capture.console.logcat')}</span>
-            {#if logcatRows.length > 0}
-              <span class="ctab-count mono tabular-nums">{logcatRows.length}</span>
-            {/if}
-          </button>
-        </div>
+        <SegmentedTabs
+          variant="underline"
+          size="sm"
+          bind:active={rightTab}
+          items={consoleTabItems}
+          ariaLabel={$t('core.capture.console.activityLog')}
+        />
 
         <div class="console-actions">
           {#if rightTab === 'logs'}
-            <div class="mini-search">
-              <Icon name="search" size={12} />
-              <input
-                type="text"
+            <div class="console-search-wrap">
+              <SearchInput
+                size="xs"
                 bind:value={logFilter}
                 placeholder={$t('core.capture.console.filterLogsPlaceholder')}
-                aria-label={$t('core.capture.console.filterLogsAria')}
+                ariaLabel={$t('core.capture.console.filterLogsAria')}
               />
-              {#if logFilter}
-                <button type="button" class="mini-clear" on:click={() => (logFilter = '')}>
-                  <Icon name="x" size={11} />
-                </button>
-              {/if}
             </div>
             <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('core.capture.console.copyLogsTitle')} on:click={copyLogs} />
             <Button variant="ghost" size="xs" icon="trash" iconOnly title={$t('core.capture.console.clearLogsTitle')} on:click={clearLogs} />
@@ -2281,7 +2379,6 @@
               {$t('core.capture.console.clearAlerts')}
             </Button>
           {:else if rightTab === 'logcat'}
-            <Button variant="ghost" size="xs" icon="copy" iconOnly disabled={!logcatOutput} title={$t('core.capture.console.copyLogcatTitle')} on:click={copyLogcat} />
             <Button variant="ghost" size="xs" icon="trash" iconOnly disabled={!logcatOutput && !logcatError} title={$t('core.capture.console.clearLogcatTitle')} on:click={clearLogcat} />
           {/if}
         </div>
@@ -2372,33 +2469,12 @@
                     {/if}
                   </div>
                   <div class="tls-row-actions">
-                    <Button
-                      variant="subtle"
+                    <REHandoffBar
+                      maxVisible={3}
                       size="xs"
-                      icon="zap"
-                      title={$t('core.capture.console.tlsFridaUnpinTitle')}
-                      on:click={() => unpinTlsHostInFrida(item.host)}
-                    >
-                      {$t('core.capture.console.tlsFridaUnpin')}
-                    </Button>
-                    <Button
-                      variant="subtle"
-                      size="xs"
-                      icon="sparkles"
-                      title={$t('core.capture.console.tlsAiDoctorTitle')}
-                      on:click={() => triggerAIDoctorForTls(item.host)}
-                    >
-                      {$t('core.capture.console.tlsAiDoctor')}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      icon="shield"
-                      title={$t('core.capture.console.tlsInspectorTitle')}
-                      on:click={() => openTlsInspector(item.host)}
-                    >
-                      {$t('core.capture.console.tlsInspector')}
-                    </Button>
+                      actions={buildTlsHandoffActions(item.host, $t, selectedDevice, selectedApp || $activeRECase?.package_name || '')}
+                      on:action={(e) => handleTlsHandoffAction(item.host, e)}
+                    />
                   </div>
                 </div>
               {/each}
@@ -2407,20 +2483,13 @@
         {:else if rightTab === 'logcat'}
           <div class="logcat-pane">
             <div class="logcat-toolbar">
-              <div class="mini-search logcat-filter-box">
-                <Icon name="filter" size={12} />
-                <input
-                  type="text"
+              <form class="logcat-filter-box" on:submit|preventDefault={runLogcat}>
+                <SearchInput
+                  size="xs"
                   bind:value={logcatFilter}
                   placeholder={$t('core.capture.console.logcatFilterPlaceholder')}
-                  on:keydown={(e) => e.key === 'Enter' && runLogcat()}
                 />
-                {#if logcatFilter}
-                  <button type="button" class="mini-clear" on:click={() => (logcatFilter = '')}>
-                    <Icon name="x" size={11} />
-                  </button>
-                {/if}
-              </div>
+              </form>
               <select class="cap-input logcat-lines-select mono" bind:value={logcatLines} aria-label={$t('core.capture.console.logcatLinesAria')}>
                 {#each [100, 200, 500, 1000] as n}
                   <option value={n}>{$t('core.capture.console.logcatLinesOpt', { count: n })}</option>
@@ -2462,10 +2531,17 @@
                 </Button>
               </EmptyState>
             {:else}
-              <div class="log-stream logcat-stream mono">
-                {#each logcatRows as line, idx (idx)}
-                  <div class="logcat-line {logcatLevelClass(line)}">{maskPathsInText(line, $privacyConfig)}</div>
-                {/each}
+              <div class="logcat-viewer-wrap">
+                <CodePayloadViewer
+                  content={logcatOutput}
+                  language="logcat"
+                  tone="terminal"
+                  searchable
+                  privacyMask
+                  filename="android-logcat.txt"
+                  maxHeight=""
+                  compact
+                />
               </div>
             {/if}
           </div>
@@ -2479,40 +2555,37 @@
   .capture-page {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 8px;
     height: 100%;
-    padding: 14px 16px;
+    padding: 10px 12px;
     overflow: hidden;
     background: var(--bg-app);
   }
 
-  /* Hero Proxy Card */
-  .hero-card {
+  /* Compact 44px Proxy Control Strip */
+  .proxy-strip {
     flex-shrink: 0;
-    overflow: hidden;
-  }
-
-  .hero-top {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
-    padding: 14px 16px;
+    gap: 10px;
+    min-height: 44px;
+    padding: 6px 10px;
     flex-wrap: wrap;
-    border-bottom: 1px solid var(--border-subtle);
   }
 
-  .hero-status {
+  .proxy-strip-left {
     display: flex;
     align-items: center;
-    gap: 12px;
-    min-width: 240px;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
   }
 
   .status-ring {
-    width: 38px;
-    height: 38px;
-    border-radius: var(--radius-md);
+    width: 26px;
+    height: 26px;
+    border-radius: var(--radius-sm);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2527,7 +2600,6 @@
     background: var(--status-success-bg);
     border-color: var(--status-success-border);
     color: var(--status-success);
-    box-shadow: 0 0 0 3px color-mix(in srgb, var(--status-success) 14%, transparent);
   }
 
   .status-ring.paused {
@@ -2536,58 +2608,37 @@
     color: var(--status-warning);
   }
 
-  .hero-title-group {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .hero-title-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .hero-title-row h2 {
-    font-size: var(--text-md);
+  .proxy-strip-title {
+    font-size: var(--text-sm);
     font-weight: 600;
     color: var(--text-primary);
     letter-spacing: -0.01em;
+    white-space: nowrap;
   }
 
   .host-hint {
-    font-size: var(--text-xs);
+    font-size: 11px;
     color: var(--text-muted);
     padding: 1px 6px;
     background: var(--bg-subtle);
     border-radius: var(--radius-xs);
+    white-space: nowrap;
   }
 
-  .hero-sub {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-  }
-
-  .hero-sub code {
-    color: var(--text-secondary);
-  }
-
-  .hero-controls {
+  .proxy-strip-controls {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     flex-wrap: wrap;
   }
 
   .addr-field {
     display: flex;
     align-items: center;
-    height: 34px;
+    height: 28px;
     background: var(--bg-input);
     border: 1px solid var(--border-default);
-    border-radius: var(--radius-md);
+    border-radius: var(--radius-sm);
     overflow: hidden;
     transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
   }
@@ -2601,17 +2652,17 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 0 8px 0 10px;
+    padding: 0 6px 0 8px;
     color: var(--text-faint);
   }
 
   .addr-input {
-    width: 144px;
+    width: 132px;
     height: 100%;
     border: none;
     background: transparent;
     color: var(--text-primary);
-    font-size: var(--text-sm);
+    font-size: var(--text-xs);
     outline: none;
   }
 
@@ -2621,7 +2672,7 @@
   }
 
   .addr-copy-btn {
-    width: 30px;
+    width: 26px;
     height: 100%;
     border: none;
     border-left: 1px solid var(--border-subtle);
@@ -2639,73 +2690,8 @@
     color: var(--text-primary);
   }
 
-  /* KPI Strip */
-  .kpi-strip {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    background: var(--bg-header);
-  }
-
-  .kpi-cell {
-    padding: 11px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-    border-right: 1px solid var(--border-subtle);
-    min-width: 0;
-  }
-
-  .kpi-cell:last-child {
-    border-right: none;
-  }
-
-  .kpi-label {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    font-size: var(--text-2xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--text-muted);
-  }
-
-  .kpi-value-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .kpi-value {
-    font-size: var(--text-lg);
-    font-weight: 700;
-    color: var(--text-primary);
-    line-height: 1.2;
-  }
-
-  .kpi-unit {
-    font-size: var(--text-xs);
-    font-weight: 500;
-    color: var(--text-muted);
-  }
-
-  .kpi-sub {
-    font-size: var(--text-xs);
-    color: var(--text-faint);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .err-success { color: var(--status-success); }
-  .err-warning { color: var(--status-warning); }
-  .err-danger { color: var(--status-danger); }
-
-  .tls-pill {
-    background: none;
-    border: none;
-    padding: 0;
-    cursor: pointer;
+  .capture-metrics {
+    flex-shrink: 0;
   }
 
   /* Main Workspace Grid */
@@ -2713,91 +2699,130 @@
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: minmax(360px, 440px) minmax(0, 1fr);
-    gap: 12px;
+    grid-template-columns: minmax(350px, 430px) minmax(0, 1fr);
+    gap: 10px;
   }
 
   .device-column {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 8px;
     min-height: 0;
     overflow-y: auto;
     padding-right: 2px;
   }
 
-  .device-subtabs {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 6px;
-    padding: 4px;
-    border-radius: var(--radius-md);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
+  .device-subtabs-bar {
     flex-shrink: 0;
   }
 
-  .device-subtab-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 6px 10px;
-    border-radius: var(--radius-sm);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+  .device-subtabs-bar :global(.seg-tabs) {
+    width: 100%;
   }
 
-  .device-subtab-btn:hover {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-  }
-
-  .device-subtab-btn.active {
-    color: var(--text-primary);
-    background: var(--bg-surface);
-    border-color: var(--border-default);
-    font-weight: 600;
-  }
-
-  .subtab-count {
-    font-size: 10px;
-    padding: 0 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    color: var(--text-secondary);
+  .device-subtabs-bar :global(.seg-tab) {
+    flex: 1 1 0;
   }
 
   .section-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 14px;
+    gap: 6px;
+    padding: 6px 10px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-header);
   }
 
-  .section-title {
+  .collapse-trigger {
+    flex: 1 1 auto;
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 7px;
+    padding: 2px 0;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
     font-size: var(--text-xs);
     font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .collapse-trigger:hover {
+    color: var(--text-primary);
+  }
+
+  .section-title-text {
     text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--text-secondary);
+    letter-spacing: 0.04em;
+    min-width: 0;
+  }
+
+  .section-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
   }
 
   .stepper-card,
   .protection-card,
-  .env-card {
+  .env-card,
+  .doctor-collapsible {
     overflow: hidden;
     flex-shrink: 0;
+  }
+
+  .stepper-card.card-ready {
+    border-color: var(--status-success-border);
+  }
+
+  .setup-summary-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 7px 10px;
+    border: none;
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    text-align: left;
+    cursor: pointer;
+    flex-wrap: wrap;
+    transition: background var(--transition-fast);
+  }
+
+  .setup-summary-bar:hover {
+    background: var(--bg-hover);
+  }
+
+  .setup-summary-bar.ready {
+    background: color-mix(in srgb, var(--status-success-bg) 55%, var(--bg-surface));
+  }
+
+  .summary-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    color: var(--text-muted);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .summary-chip.ok {
+    color: var(--status-success);
+  }
+
+  .summary-sep {
+    color: var(--text-faint);
+  }
+
+  .doctor-collapsible-body {
+    padding: 8px;
+    background: var(--bg-app);
   }
 
   /* Guided 4-step strip */
@@ -2805,7 +2830,7 @@
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 6px;
-    padding: 10px 14px;
+    padding: 8px 10px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-app);
   }
@@ -2881,10 +2906,10 @@
 
   /* Device controls */
   .device-controls-body {
-    padding: 12px 14px;
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
   }
 
   .field-row {
@@ -2918,57 +2943,25 @@
     min-width: 0;
   }
 
-  .mode-seg {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    padding: 2px;
-    gap: 2px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
+  .mode-col :global(.seg-tabs) {
+    width: 100%;
   }
 
-  .mode-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 6px;
-    border: none;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    transition: all var(--transition-fast);
-  }
-
-  .mode-btn:hover:not(:disabled) {
-    color: var(--text-primary);
-  }
-
-  .mode-btn.active {
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 600;
+  .mode-col :global(.seg-tab) {
+    flex: 1 1 0;
   }
 
   .port-col {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    width: 74px;
+    width: 72px;
     flex-shrink: 0;
   }
 
   .port-input {
     width: 100%;
-    height: 30px;
+    height: 28px;
     text-align: center;
     padding: 0 6px;
   }
@@ -2976,40 +2969,11 @@
   .toggles-stack {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 7px;
     padding: 8px 10px;
     border-radius: var(--radius-sm);
     background: var(--bg-app);
     border: 1px solid var(--border-subtle);
-  }
-
-  .toggle-opt {
-    display: flex;
-    align-items: flex-start;
-    gap: 7px;
-    font-size: var(--text-xs);
-    color: var(--text-primary);
-    cursor: pointer;
-    user-select: none;
-  }
-
-  .toggle-opt input {
-    margin-top: 2px;
-    accent-color: var(--accent);
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
-  .toggle-text-col {
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-
-  .toggle-hint {
-    font-size: 10.5px;
-    color: var(--text-muted);
-    line-height: 1.35;
   }
 
   .action-row {
@@ -3090,14 +3054,14 @@
 
   /* CA Cert & Companion Guard Card */
   .protection-body {
-    padding: 12px 14px;
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
   }
 
   .prot-block {
-    padding: 10px 11px;
+    padding: 9px 10px;
     border-radius: var(--radius-md);
     background: var(--bg-app);
     border: 1px solid var(--border-subtle);
@@ -3173,10 +3137,10 @@
 
   /* Device Environment Card */
   .env-body {
-    padding: 12px 14px;
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
   }
 
   .device-identity {
@@ -3187,7 +3151,7 @@
   }
 
   .device-name {
-    font-size: var(--text-md);
+    font-size: var(--text-sm);
     font-weight: 600;
     color: var(--text-primary);
   }
@@ -3227,6 +3191,7 @@
     border-radius: var(--radius-sm);
     background: var(--bg-app);
     border: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
   }
 
   .frida-info {
@@ -3278,91 +3243,21 @@
     justify-content: space-between;
     gap: 8px;
     padding: 0 10px 0 6px;
-    height: 38px;
+    height: 36px;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
-  }
-
-  .console-tabs {
-    display: flex;
-    align-items: center;
-    height: 100%;
-    gap: 2px;
-  }
-
-  .ctab {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 100%;
-    padding: 0 10px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-    transition: color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .ctab:hover {
-    color: var(--text-primary);
-  }
-
-  .ctab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-    font-weight: 600;
-  }
-
-  .ctab-count {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    color: var(--text-muted);
   }
 
   .console-actions {
     display: flex;
     align-items: center;
     gap: 4px;
+    flex-shrink: 0;
   }
 
-  .mini-search {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 7px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    color: var(--text-faint);
-  }
-
-  .mini-search:focus-within {
-    border-color: var(--accent);
-  }
-
-  .mini-search input {
-    width: 110px;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    outline: none;
-  }
-
-  .mini-clear {
-    background: none;
-    border: none;
-    color: var(--text-muted);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
+  .console-search-wrap {
+    width: 148px;
   }
 
   .console-body {
@@ -3527,8 +3422,6 @@
   .tls-row-actions {
     display: flex;
     align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
     flex-shrink: 0;
   }
 
@@ -3695,36 +3588,6 @@
     color: var(--text-muted);
   }
 
-  .inspect-tabs {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
-
-  .it-pill {
-    padding: 2px 7px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    color: var(--text-muted);
-    font-size: 10.5px;
-    cursor: pointer;
-    transition: all var(--transition-fast);
-  }
-
-  .it-pill:hover {
-    color: var(--text-primary);
-    border-color: var(--border-default);
-  }
-
-  .it-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    font-weight: 600;
-  }
-
   .inspect-list,
   .proc-list {
     max-height: 150px;
@@ -3777,11 +3640,8 @@
     gap: 4px;
   }
 
-  .proc-search {
-    width: 112px;
-    height: 22px;
-    font-size: 11px;
-    padding: 0 6px;
+  .proc-search-wrap {
+    width: 124px;
   }
 
   .proc-row {
@@ -3837,7 +3697,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 8px 12px;
+    padding: 7px 10px;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
@@ -3846,10 +3706,7 @@
 
   .logcat-filter-box {
     flex: 1 1 160px;
-  }
-
-  .logcat-filter-box input {
-    width: 100%;
+    min-width: 0;
   }
 
   .logcat-lines-select {
@@ -3871,46 +3728,30 @@
     font-size: var(--text-xs);
   }
 
-  .logcat-stream {
+  .logcat-viewer-wrap {
+    flex: 1;
+    min-height: 0;
+    padding: 8px;
     display: flex;
     flex-direction: column;
-    gap: 1px;
   }
 
-  .logcat-line {
-    white-space: pre-wrap;
-    word-break: break-all;
-    padding: 1px 4px;
-    border-radius: 2px;
-    color: var(--text-secondary);
+  .logcat-viewer-wrap :global(.code-viewer) {
+    flex: 1;
+    min-height: 0;
   }
 
-  .logcat-line.lc-err {
-    color: var(--status-danger);
-  }
-
-  .logcat-line.lc-warn {
-    color: var(--status-warning);
-  }
-
-  .logcat-line.lc-dbg {
-    color: var(--text-muted);
+  .logcat-viewer-wrap :global(.viewer-body) {
+    flex: 1;
+    min-height: 0;
   }
 
   /* Responsive polish for 900x650 compact desktop window */
   @media (max-width: 980px) {
     .capture-page {
-      padding: 10px 12px;
-      gap: 10px;
+      padding: 8px 10px;
+      gap: 8px;
       overflow-y: auto;
-    }
-
-    .kpi-strip {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
-    .kpi-cell {
-      border-bottom: 1px solid var(--border-subtle);
     }
 
     .workspace-grid {

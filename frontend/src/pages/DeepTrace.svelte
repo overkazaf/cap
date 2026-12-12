@@ -1,6 +1,7 @@
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/tools.js'
+  import '../lib/locales/traceGraph.js'
   import { t, translate } from '../lib/i18n.js'
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
@@ -10,9 +11,10 @@
   import TraceGraph from '../components/TraceGraph.svelte'
   import { toast } from '../lib/toast.js'
   import { openFridaStudio } from '../lib/fridaState.js'
-  import { openRELab } from '../lib/reLabState.js'
+  import { openRELab, openRELabCrypto } from '../lib/reLabState.js'
   import { deepTraceHandoff } from '../lib/breakthroughState.js'
-  import { activeRECase, openNoteDrawer } from '../lib/notebookState.js'
+  import { activeRECase, openNoteDrawer, openCase3DBlackboard, refreshRECases } from '../lib/notebookState.js'
+  import { loadAISwarmSession } from '../lib/aiSwarmState.js'
   import { copyToClipboard, formatBytes, formatDuration } from '../lib/format.js'
   import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
 
@@ -55,9 +57,15 @@
   let showLocalApk = false
   let forceRefresh = false
 
+  let adbDevices = []
+  let selectedSerial = ''
   let deviceApps = []
   let loadingApps = false
   let showAppPicker = false
+  let pickingApk = false
+  let loadingMermaid = false
+  let pinningBlackboard = false
+  let breakthroughContext = null
 
   let toolsStatus = null
   let checkingTools = false
@@ -136,9 +144,93 @@
     void consumeDeepTraceHandoff($deepTraceHandoff)
   }
 
+  function normalizeHintList(arr) {
+    if (!Array.isArray(arr)) return []
+    const seen = new Set()
+    const out = []
+    for (const item of arr) {
+      const s = String(item ?? '').trim()
+      if (!s || seen.has(s)) continue
+      seen.add(s)
+      out.push(s)
+    }
+    return out
+  }
+
+  function clearBreakthroughContext() {
+    breakthroughContext = null
+    handoffLockedFlowId = ''
+  }
+
+  function applyBreakthroughHint(term, preferredTab = '') {
+    const clean = String(term || '').trim()
+    if (!clean) return
+    filterQuery = clean
+    if (result) {
+      if (preferredTab === 'native' && (result.native_trace?.length || 0) > 0) {
+        activeView = 'native'
+      } else if (preferredTab === 'java' && (result.java_trace?.length || 0) > 0) {
+        activeView = 'java'
+      } else if (activeView === 'report' || activeView === 'graph' || activeView === 'steps' || activeView === 'mermaid') {
+        activeView = (result.java_trace?.length || 0) > 0 ? 'java' : 'dex'
+      }
+    }
+    toast.info(translate('traceGraph.toast.keywordApplied', { term: clean }))
+  }
+
   async function consumeDeepTraceHandoff(handoff) {
     const fid = String(handoff?.flowId || '').trim()
+    const searchKeywords = normalizeHintList(handoff?.searchKeywords)
+    const signParams = normalizeHintList(handoff?.signParams)
+    const targetHints = normalizeHintList(handoff?.targetHints)
+    const nativeHints = normalizeHintList(handoff?.nativeHints)
+    const host = String(handoff?.host || '').trim()
+    const path = String(handoff?.path || '').trim()
+    const goal = String(handoff?.goal || '').trim()
+    const method = String(handoff?.method || '').trim().toUpperCase()
+    const hasHints = Boolean(
+      searchKeywords.length ||
+      signParams.length ||
+      targetHints.length ||
+      nativeHints.length ||
+      host ||
+      path ||
+      goal
+    )
+
     deepTraceHandoff.set(null)
+
+    if (hasHints) {
+      breakthroughContext = {
+        flowId: fid,
+        method,
+        host,
+        path,
+        goal,
+        searchKeywords,
+        signParams,
+        targetHints,
+        nativeHints,
+      }
+    }
+
+    if (!packageName.trim()) {
+      const handoffPkg = String(handoff?.packageName || $activeRECase?.package_name || '').trim()
+      if (handoffPkg) packageName = handoffPkg
+    }
+    if (!apkPath.trim()) {
+      const handoffApk = String(handoff?.apkPath || $activeRECase?.target_apk || '').trim()
+      if (handoffApk) {
+        apkPath = handoffApk
+        showLocalApk = true
+      }
+    }
+
+    const primarySeed = signParams[0] || searchKeywords[0] || targetHints[0] || nativeHints[0] || ''
+    if (primarySeed) {
+      filterQuery = primarySeed
+    }
+
     if (!fid) return
     handoffLockedFlowId = fid
     lastHydratedFlowId = ''
@@ -149,14 +241,7 @@
     } else {
       await hydrateSelectedFlow(fid)
     }
-    if (!packageName.trim() && $activeRECase?.package_name) {
-      packageName = String($activeRECase.package_name).trim()
-    }
-    if (!apkPath.trim() && $activeRECase?.target_apk) {
-      apkPath = String($activeRECase.target_apk).trim()
-      showLocalApk = true
-    }
-    const label = handoff.path || handoff.host || selectedFlowObj?.path || fid
+    const label = path || host || selectedFlowObj?.path || fid
     toast.info(translate('tools.deepTrace.toast.handoffSelected', { target: label }))
   }
 
@@ -415,28 +500,67 @@
     }
   }
 
-  async function loadDeviceApps() {
+  async function loadDeviceApps(explicitSerial = '') {
     const app = api()
     if (!app?.ListDevices || !app?.ListApps) return
     loadingApps = true
     try {
       const devices = (await app.ListDevices()) || []
-      if (!devices.length) {
+      adbDevices = Array.isArray(devices) ? devices : []
+      if (!adbDevices.length) {
+        selectedSerial = ''
         toast.warning(translate('tools.deepTrace.toast.noDevice'))
         deviceApps = []
         showAppPicker = false
         return
       }
-      const apps = (await app.ListApps(devices[0].serial)) || []
-      deviceApps = apps
-      showAppPicker = apps.length > 0
-      if (!apps.length) {
+      const onlineDevices = adbDevices.filter((d) => d?.state === 'device')
+      const desiredSerial = String(explicitSerial || selectedSerial || '').trim()
+      let chosen = desiredSerial
+        ? adbDevices.find((d) => d.serial === desiredSerial && (d.state === 'device' || onlineDevices.length === 0))
+        : null
+      if (!chosen) {
+        chosen = adbDevices.find((d) => d?.state === 'device') || adbDevices[0]
+      }
+      selectedSerial = chosen?.serial || ''
+      const apps = (await app.ListApps(selectedSerial)) || []
+      deviceApps = Array.isArray(apps) ? apps : []
+      showAppPicker = deviceApps.length > 0 || adbDevices.length > 1
+      if (!deviceApps.length) {
         toast.info(translate('tools.deepTrace.toast.noApps'))
       }
     } catch (e) {
       toast.error(translate('tools.deepTrace.toast.appLookupFailed', { error: e?.message || e }))
     } finally {
       loadingApps = false
+    }
+  }
+
+  async function pickLocalApkFile() {
+    const app = api()
+    if (typeof app?.OpenFileDialog !== 'function') {
+      showLocalApk = true
+      toast.info(translate('traceGraph.toast.fileDialogUnavailable'))
+      return
+    }
+    if (pickingApk) return
+    pickingApk = true
+    try {
+      const selected = await app.OpenFileDialog(translate('traceGraph.filePicker.title'), '*.apk;*.so;*.dex')
+      const cleanPath = String(selected || '').trim()
+      if (cleanPath) {
+        apkPath = cleanPath
+        showLocalApk = true
+        toast.success(
+          translate('traceGraph.toast.filePicked', {
+            path: maskLocalPath(cleanPath, $privacyConfig, { isDir: false }),
+          })
+        )
+      }
+    } catch (e) {
+      toast.error(translate('traceGraph.toast.filePickFailed', { error: e?.message || String(e) }))
+    } finally {
+      pickingApk = false
     }
   }
 
@@ -704,6 +828,20 @@
     URL.revokeObjectURL(url)
   }
 
+  async function saveTextFile(filename, content, mimeType) {
+    const app = api()
+    if (typeof app?.SaveTextWithDialog === 'function') {
+      try {
+        const saved = await app.SaveTextWithDialog(filename, content)
+        return Boolean(saved)
+      } catch (_) {
+        // Fallback to browser Blob download
+      }
+    }
+    triggerBlobDownload(filename, content, mimeType)
+    return true
+  }
+
   function safeFileStem() {
     const pkg = (result?.package || packageName || 'app').replace(/[^a-zA-Z0-9._-]+/g, '_')
     const fid = (result?.flow_id || selectedFlowId || 'flow').replace(/[^a-zA-Z0-9._-]+/g, '_')
@@ -715,16 +853,66 @@
     copyToClipboard(md, translate('tools.deepTrace.toast.markdownCopied'))
   }
 
-  function downloadMarkdownReport() {
+  async function downloadMarkdownReport() {
     const md = result?.report?.markdown || result?.summary || ''
-    triggerBlobDownload(`${safeFileStem()}.md`, md, 'text/markdown;charset=utf-8')
-    toast.success(translate('tools.deepTrace.toast.markdownDownloaded'))
+    const saved = await saveTextFile(`${safeFileStem()}.md`, md, 'text/markdown;charset=utf-8')
+    if (saved) toast.success(translate('tools.deepTrace.toast.markdownDownloaded'))
   }
 
-  function downloadJsonReport() {
+  async function downloadJsonReport() {
     const json = JSON.stringify(result, null, 2)
-    triggerBlobDownload(`${safeFileStem()}.json`, json, 'application/json;charset=utf-8')
-    toast.success(translate('tools.deepTrace.toast.jsonDownloaded'))
+    const saved = await saveTextFile(`${safeFileStem()}.json`, json, 'application/json;charset=utf-8')
+    if (saved) toast.success(translate('tools.deepTrace.toast.jsonDownloaded'))
+  }
+
+  async function resolveMermaidText() {
+    const cached = String(result?.mermaid || '').trim()
+    if (cached) return cached
+
+    const app = api()
+    const fid = String(result?.flow_id || selectedFlowId || '').trim()
+    const pkg = String(result?.package || packageName || '').trim()
+    if (typeof app?.GetTraceMermaid !== 'function' || !fid) return ''
+
+    loadingMermaid = true
+    try {
+      const fetched = String((await app.GetTraceMermaid(fid, pkg)) || '').trim()
+      if (fetched && result) {
+        result = { ...result, mermaid: fetched }
+      }
+      return fetched
+    } catch (e) {
+      toast.error(translate('traceGraph.toast.mermaidFetchFailed', { error: e?.message || String(e) }))
+      return ''
+    } finally {
+      loadingMermaid = false
+    }
+  }
+
+  async function fetchMermaidDiagram() {
+    const text = await resolveMermaidText()
+    if (!text) {
+      toast.warning(translate('traceGraph.toast.mermaidEmpty'))
+    }
+  }
+
+  async function copyMermaidDiagram() {
+    const text = await resolveMermaidText()
+    if (!text) {
+      toast.warning(translate('traceGraph.toast.mermaidEmpty'))
+      return
+    }
+    copyToClipboard(text, translate('tools.deepTrace.toast.mermaidCopied'))
+  }
+
+  async function exportMermaidDiagram() {
+    const text = await resolveMermaidText()
+    if (!text) {
+      toast.warning(translate('traceGraph.toast.mermaidEmpty'))
+      return
+    }
+    const saved = await saveTextFile(`${safeFileStem()}.mmd`, text, 'text/plain;charset=utf-8')
+    if (saved) toast.success(translate('traceGraph.toast.mermaidSaved'))
   }
 
   async function hookTraceInFrida() {
@@ -858,6 +1046,257 @@
       subTab: 'deobf',
       apkPath: resolvedApk,
       scanPath: resolvedTarget,
+    })
+  }
+
+  function parseJavaSymbol(rawSymbol, fallbackClass = '', fallbackMethod = '') {
+    let cls = String(fallbackClass || '').trim()
+    let method = String(fallbackMethod || '').trim().replace(/\(\)$/, '')
+    const raw = String(rawSymbol || '').trim().replace(/\(\)$/, '')
+    if (!cls && raw) {
+      if (raw.includes('->')) {
+        const parts = raw.split('->')
+        cls = parts[0].trim()
+        if (!method && parts[1]) method = parts[1].trim().split('(')[0]
+      } else if (raw.includes('#')) {
+        const parts = raw.split('#')
+        cls = parts[0].trim()
+        if (!method && parts[1]) method = parts[1].trim().split('(')[0]
+      } else if (raw.includes('.')) {
+        const idx = raw.lastIndexOf('.')
+        const tail = raw.slice(idx + 1)
+        const head = raw.slice(0, idx)
+        if (/^[a-z_$<]/.test(tail) && head.includes('.')) {
+          cls = head
+          if (!method) method = tail.split('(')[0]
+        } else {
+          cls = raw
+        }
+      } else {
+        cls = raw
+      }
+    }
+    return { className: cls, methodName: method }
+  }
+
+  function resolveSoBinaryPath(soHint = '') {
+    const clean = String(soHint || '').trim()
+    if (clean && (clean.startsWith('/') || /^[A-Za-z]:\\/.test(clean))) {
+      return clean
+    }
+    const base = clean ? clean.split('/').pop() : ''
+    const nativeList = Array.isArray(result?.native_trace) ? result.native_trace : []
+    if (base) {
+      const hit = nativeList.find((n) => {
+        const p = String(n?.so_file || '').trim()
+        return p === clean || p.endsWith(`/${base}`) || p === base
+      })
+      if (hit?.so_file && (hit.so_file.startsWith('/') || /^[A-Za-z]:\\/.test(hit.so_file))) {
+        return hit.so_file
+      }
+    }
+    const caseSo = String($activeRECase?.target_so || '').trim()
+    if (caseSo && (!base || caseSo.endsWith(`/${base}`) || caseSo === base)) {
+      return caseSo
+    }
+    return ''
+  }
+
+  function buildConciseFridaSnippet({ isNative = false, className = '', methodName = '', soFile = '', symbol = '', address = '', reason = '' } = {}) {
+    const noteLine = reason ? `// Source: ${String(reason).replace(/\s+/g, ' ').slice(0, 120)}\n` : ''
+    if (isNative) {
+      const soBase = String(soFile || '').split('/').pop() || 'libtarget.so'
+      const sym = String(symbol || '').trim()
+      const addr = String(address || '').trim()
+      const label = sym ? `${soBase}!${sym}` : addr ? `${soBase}!${addr}` : soBase
+      const lookupCode = sym
+        ? `const addr = Module.findExportByName(${JSON.stringify(soBase)}, ${JSON.stringify(sym)});`
+        : addr
+          ? `const mod = Process.findModuleByName(${JSON.stringify(soBase)});\n  const addr = mod ? mod.base.add(ptr(${JSON.stringify(addr)})) : null;`
+          : `const mod = Process.findModuleByName(${JSON.stringify(soBase)});\n  const exportsList = mod ? mod.enumerateExports().filter(e => e.type === 'function').slice(0, 12) : [];\n  send({ cap_cat: 'native', hook: ${JSON.stringify(soBase)}, exports: exportsList.map(e => e.name) });\n  const addr = exportsList[0] ? exportsList[0].address : null;`
+      return `'use strict';\n${noteLine}function attachTarget() {\n  ${lookupCode}\n  if (!addr || addr.isNull()) {\n    console.log('[cap] waiting for ${label}');\n    return false;\n  }\n  Interceptor.attach(addr, {\n    onEnter(args) {\n      this.a0 = args[0];\n      this.a1 = args[1];\n    },\n    onLeave(retval) {\n      send({ cap_cat: 'native', hook: ${JSON.stringify(label)}, a0: String(this.a0), a1: String(this.a1), retval: String(retval) });\n    }\n  });\n  send({ cap_cat: 'native', hook: ${JSON.stringify(label)}, status: 'attached' });\n  return true;\n}\n\nif (!attachTarget()) {\n  const dlopen = Module.findExportByName(null, 'android_dlopen_ext');\n  if (dlopen) {\n    Interceptor.attach(dlopen, {\n      onEnter(args) { this.path = args[0].isNull() ? '' : args[0].readUtf8String(); },\n      onLeave() { if (this.path && this.path.indexOf(${JSON.stringify(soBase)}) >= 0) attachTarget(); }\n    });\n  }\n}\n`
+    }
+
+    const cls = String(className || 'com.example.TargetClass').trim()
+    const meth = String(methodName || '').trim()
+    const hookLabel = meth ? `${cls}.${meth}` : cls
+    if (meth && meth !== '<init>' && meth !== '<clinit>') {
+      return `'use strict';\n${noteLine}Java.perform(function () {\n  const Cls = Java.use(${JSON.stringify(cls)});\n  Cls[${JSON.stringify(meth)}].overloads.forEach(function (ov) {\n    ov.implementation = function () {\n      const ret = ov.apply(this, arguments);\n      send({\n        cap_cat: 'trace',\n        hook: ${JSON.stringify(hookLabel)},\n        args: Array.from(arguments).map(function (a) { return String(a); }),\n        retval: String(ret)\n      });\n      return ret;\n    };\n  });\n  send({ cap_cat: 'trace', hook: ${JSON.stringify(hookLabel)}, status: 'attached' });\n});\n`
+    }
+    return `'use strict';\n${noteLine}Java.perform(function () {\n  const Cls = Java.use(${JSON.stringify(cls)});\n  const methods = Cls.class.getDeclaredMethods().map(function (m) { return m.getName(); });\n  send({ cap_cat: 'trace', hook: ${JSON.stringify(cls)}, declared_methods: methods.slice(0, 30) });\n});\n`
+  }
+
+  function hookItemInFrida({ isNative = false, className = '', methodName = '', soFile = '', symbol = '', address = '', title = '', reason = '' } = {}) {
+    const pkg = String(result?.package || packageName || $activeRECase?.package_name || '').trim()
+    const parsed = isNative ? { className, methodName } : parseJavaSymbol(symbol, className, methodName)
+    const soBase = String(soFile || '').split('/').pop()
+    const displayTarget = isNative
+      ? (symbol ? `${soBase || 'native'}!${symbol}` : (soBase || symbol || 'native'))
+      : (parsed.methodName ? `${parsed.className}.${parsed.methodName}` : (parsed.className || symbol || 'Java'))
+    const snippet = buildConciseFridaSnippet({
+      isNative,
+      className: parsed.className,
+      methodName: parsed.methodName,
+      soFile: soBase || soFile,
+      symbol: isNative ? symbol : parsed.methodName,
+      address,
+      reason,
+    })
+    openFridaStudio({
+      serial: selectedSerial,
+      target: pkg,
+      scriptName: title || `Hook · ${displayTarget.slice(0, 48)}`,
+      scriptCategory: isNative ? 'native' : 'trace',
+      scriptDescription: reason || displayTarget,
+      scriptCode: snippet,
+      leftTab: 'scripts',
+    })
+    toast.success(translate('traceGraph.toast.fridaHookPrepared', { target: displayTarget }))
+  }
+
+  function openItemInStaticRE({ isNative = false, query = '', className = '', methodName = '', soFile = '' } = {}) {
+    const resolvedApk = String(result?.apk_path || apkPath || $activeRECase?.target_apk || '').trim()
+    const resolvedPkg = String(result?.package || packageName || $activeRECase?.package_name || '').trim()
+    if (isNative) {
+      const soBase = String(soFile || '').split('/').pop()
+      const searchStr = String(query || soBase || '').trim()
+      openRELab({
+        subTab: 'native',
+        apkPath: resolvedApk,
+        binaryPath: resolveSoBinaryPath(soFile),
+        packageName: resolvedPkg,
+        nativeSearch: searchStr,
+      })
+      toast.success(translate('traceGraph.toast.staticREOpened', { target: searchStr || soBase || 'Native' }))
+      return
+    }
+    const parsed = parseJavaSymbol(query, className, methodName)
+    const shortClass = parsed.className ? parsed.className.split('.').pop() : ''
+    const cleanMethod =
+      parsed.methodName &&
+      parsed.methodName !== '<init>' &&
+      parsed.methodName !== '<clinit>' &&
+      parsed.methodName.length >= 3
+        ? parsed.methodName
+        : ''
+    const jadxSearchQuery = cleanMethod || shortClass || String(query || '').trim()
+    openRELab({
+      subTab: 'jadx',
+      apkPath: resolvedApk,
+      packageName: resolvedPkg,
+      jadxSearchQuery,
+      jadxLeftTab: 'search',
+    })
+    toast.success(translate('traceGraph.toast.staticREOpened', { target: jadxSearchQuery || 'JADX' }))
+  }
+
+  async function pinItemTo3DBlackboard({ title = '', value = '', detail = '', kind = 'symbol', phase = 'static', artifactPath = '' } = {}) {
+    if (pinningBlackboard) return
+    const cleanTitle = String(title || value || 'DeepTrace Finding').trim().slice(0, 120)
+    const cleanValue = String(value || title || '').trim().slice(0, 500)
+    const cleanDetail = String(detail || '').trim().slice(0, 1000)
+    const resolvedArtifact = String(artifactPath || result?.apk_path || apkPath || '').trim()
+    const app = api()
+    const caseId = String($activeRECase?.id || '').trim()
+
+    if (typeof app?.AddAISwarmBlackboardEntry === 'function') {
+      pinningBlackboard = true
+      try {
+        const res = await app.AddAISwarmBlackboardEntry({
+          case_id: caseId,
+          phase,
+          kind,
+          title: cleanTitle,
+          value: cleanValue,
+          detail: cleanDetail,
+          source: 'operator_deeptrace',
+          artifact_path: resolvedArtifact,
+        })
+        const resolvedCaseId = String(res?.session?.case_id || caseId).trim()
+        await Promise.allSettled([
+          refreshRECases(),
+          loadAISwarmSession(resolvedCaseId),
+        ])
+        toast.success(translate('traceGraph.toast.pinnedBlackboard', { title: cleanTitle }))
+        openCase3DBlackboard(resolvedCaseId)
+        return
+      } catch (e) {
+        toast.warning(translate('traceGraph.toast.pinBlackboardFallback', { error: e?.message || String(e) }))
+      } finally {
+        pinningBlackboard = false
+      }
+    }
+
+    openNoteDrawer({
+      tab: 'artifact',
+      kind: kind === 'endpoint' ? 'api' : 'symbol',
+      label: cleanTitle.slice(0, 80),
+      value: cleanValue,
+      module: 'trace',
+      note: cleanDetail,
+      pinned: true,
+    })
+  }
+
+  function identifyValueInCryptoLab(sampleVal) {
+    const clean = String(sampleVal ?? '').trim()
+    if (!clean) return
+    openRELabCrypto({ input: clean })
+    toast.success(translate('traceGraph.toast.cryptoOpened'))
+  }
+
+  function hookGraphNodeInFrida(node) {
+    if (!node) return
+    if (node.isModule && node.module) {
+      void hookModuleInFrida(node.module)
+      return
+    }
+    const isNative =
+      node.layer === 'native' ||
+      node.kind === 'native_lib' ||
+      node.kind === 'native_fn' ||
+      String(node.label || '').endsWith('.so')
+    const soFile = isNative
+      ? (String(node.label || '').endsWith('.so') ? node.label : (node.file || node.sublabel || ''))
+      : ''
+    const sym = isNative
+      ? (String(node.label || '').endsWith('.so') ? (node.sublabel || '') : node.label)
+      : `${node.label}${node.sublabel ? `.${node.sublabel}` : ''}`
+    hookItemInFrida({
+      isNative,
+      soFile,
+      symbol: sym,
+      title: `Graph · ${node.label}`,
+      reason: (node.details || []).join('; ') || node.file || node.layer || '',
+    })
+  }
+
+  function openGraphNodeInStaticRE(node) {
+    if (!node) return
+    const isNative =
+      node.layer === 'native' ||
+      node.kind === 'native_lib' ||
+      node.kind === 'native_fn' ||
+      String(node.label || '').endsWith('.so')
+    openItemInStaticRE({
+      isNative,
+      soFile: isNative ? (String(node.label || '').endsWith('.so') ? node.label : (node.file || '')) : '',
+      query: isNative
+        ? (String(node.label || '').endsWith('.so') ? (node.sublabel || node.label) : node.label)
+        : `${node.label}${node.sublabel ? `.${node.sublabel}` : ''}`,
+    })
+  }
+
+  function pinGraphNodeToBlackboard(node) {
+    if (!node) return
+    const isEndpoint = node.layer === 'http' || node.kind === 'endpoint'
+    const fullSym = `${node.label}${node.sublabel ? `.${node.sublabel}` : ''}`
+    void pinItemTo3DBlackboard({
+      title: `DeepTrace · ${node.label}`,
+      value: fullSym,
+      detail: [node.file, ...(node.details || []), ...(node.matched_terms || []).map((m) => `term:${m}`)].filter(Boolean).join('\n'),
+      kind: isEndpoint ? 'endpoint' : 'symbol',
+      phase: isEndpoint ? 'traffic' : 'static',
     })
   }
 
@@ -1076,7 +1515,18 @@
     const pkg = result.package || packageName || 'target'
     const flowTitle = selectedFlow ? `${selectedFlow.method} ${selectedFlow.host}${selectedFlow.path}` : (result.flow_id || '')
     const highlights = (report?.highlights || []).slice(0, 6).map((h) => `- ${h}`)
-    const nativeLibs = (result.native_trace || []).slice(0, 6).map((n) => n.so_name || n.library || n.symbol).filter(Boolean)
+    const nativeLibs = (result.native_trace || [])
+      .slice(0, 6)
+      .map((n) => {
+        if (!n) return ''
+        const so = String(n.so_file || n.so_name || n.library || '').trim()
+        const fn = String(n.function || n.symbol || '').trim()
+        const addr = String(n.address || '').trim()
+        if (so && fn) return addr ? `${so}!${fn} (${addr})` : `${so}!${fn}`
+        if (so) return addr ? `${so} (${addr})` : so
+        return fn || addr
+      })
+      .filter(Boolean)
     const lines = [
       flowTitle ? `Flow: \`${flowTitle}\`` : '',
       `Package: \`${pkg}\` · Confidence: **${report?.confidence || 'low'}** (${confidenceScore}/100)`,
@@ -1252,7 +1702,7 @@
           <button
             type="button"
             class="inline-link"
-            on:click={loadDeviceApps}
+            on:click={() => loadDeviceApps()}
             disabled={loadingApps || tracing}
             title={$t('tools.deepTrace.pickFromDeviceTitle')}
           >
@@ -1272,21 +1722,40 @@
               if (e.key === 'Enter' && canRun) runTrace()
             }}
           />
-          {#if showAppPicker && deviceApps.length > 0}
+          {#if showAppPicker}
             <div class="app-dropdown">
               <div class="dropdown-head">
-                <span>{$t('tools.deepTrace.installedPackages', { count: deviceApps.length })}</span>
+                <span class="truncate">{$t('tools.deepTrace.installedPackages', { count: deviceApps.length })}</span>
+                {#if adbDevices.length > 1}
+                  <select
+                    class="cap-input mono dropdown-dev-select"
+                    aria-label={$t('traceGraph.devicePicker.deviceLabel')}
+                    bind:value={selectedSerial}
+                    disabled={loadingApps}
+                    on:change={() => loadDeviceApps(selectedSerial)}
+                  >
+                    {#each adbDevices as dev (dev.serial)}
+                      <option value={dev.serial}>{dev.serial} ({dev.state})</option>
+                    {/each}
+                  </select>
+                {:else if selectedSerial}
+                  <span class="dropdown-serial mono truncate">{selectedSerial}</span>
+                {/if}
                 <button type="button" class="dropdown-close" title={$t('common.actions.close')} on:click={() => (showAppPicker = false)}>
                   <Icon name="x" size={12} />
                 </button>
               </div>
               <div class="dropdown-list">
-                {#each deviceApps as app (app.package)}
-                  <button type="button" class="dropdown-item mono" on:click={() => pickApp(app.package)}>
-                    <Icon name="box" size={12} />
-                    <span class="truncate">{app.package}</span>
-                  </button>
-                {/each}
+                {#if deviceApps.length === 0}
+                  <div class="dropdown-empty">{$t('traceGraph.devicePicker.emptyForDevice')}</div>
+                {:else}
+                  {#each deviceApps as app (app.package)}
+                    <button type="button" class="dropdown-item mono" on:click={() => pickApp(app.package)}>
+                      <Icon name="box" size={12} />
+                      <span class="truncate">{app.package}</span>
+                    </button>
+                  {/each}
+                {/if}
               </div>
             </div>
           {/if}
@@ -1345,12 +1814,35 @@
             placeholder={$t('tools.deepTrace.localApkPlaceholder')}
             aria-label={$t('tools.deepTrace.localApkLabel')}
           />
+          <Button
+            variant="secondary"
+            size="xs"
+            icon="folder"
+            loading={pickingApk}
+            disabled={tracing || pickingApk}
+            title={$t('traceGraph.filePicker.browseTitle')}
+            on:click={pickLocalApkFile}
+          >
+            {$t('traceGraph.filePicker.browseBtn')}
+          </Button>
           {#if apkPath && !tracing}
             <button type="button" class="icon-clear" title={$t('common.actions.clear')} on:click={() => (apkPath = '')}>
               <Icon name="x" size={12} />
             </button>
           {/if}
         </div>
+      {:else if !tracing}
+        <Button
+          variant="ghost"
+          size="xs"
+          icon="folder"
+          loading={pickingApk}
+          disabled={pickingApk}
+          title={$t('traceGraph.filePicker.browseTitle')}
+          on:click={pickLocalApkFile}
+        >
+          {$t('traceGraph.filePicker.browseBtn')}
+        </Button>
       {/if}
 
       {#if $activeRECase?.target_apk && !tracing}
@@ -1406,6 +1898,94 @@
             {/each}
           </div>
         {/if}
+      </div>
+    {/if}
+
+    {#if breakthroughContext}
+      <div class="bt-ctx-banner">
+        <div class="bt-ctx-head">
+          <span class="bt-ctx-title">
+            <Icon name="sparkles" size={12} />
+            <span>{$t('traceGraph.breakthrough.bannerTitle')}</span>
+          </span>
+          {#if breakthroughContext.host || breakthroughContext.path}
+            <span class="bt-ctx-endpoint mono truncate">
+              {breakthroughContext.method ? `${breakthroughContext.method} ` : ''}{breakthroughContext.host}{breakthroughContext.path}
+            </span>
+          {/if}
+          {#if breakthroughContext.goal}
+            <span class="bt-ctx-goal truncate" title={clipText(breakthroughContext.goal, 140)}>{breakthroughContext.goal}</span>
+          {/if}
+          <button type="button" class="bt-ctx-clear" on:click={clearBreakthroughContext}>
+            <Icon name="x" size={11} />
+            <span>{$t('traceGraph.breakthrough.dismiss')}</span>
+          </button>
+        </div>
+        <div class="bt-ctx-groups">
+          {#if breakthroughContext.signParams.length > 0}
+            <div class="bt-ctx-group">
+              <span class="bt-ctx-lbl">{$t('traceGraph.breakthrough.signParams')}</span>
+              {#each breakthroughContext.signParams as sp}
+                <button
+                  type="button"
+                  class="bt-chip warn mono"
+                  title={$t('traceGraph.breakthrough.applyKeywordTitle', { term: sp })}
+                  on:click={() => applyBreakthroughHint(sp)}
+                >
+                  {sp}
+                </button>
+              {/each}
+            </div>
+          {/if}
+          {#if breakthroughContext.searchKeywords.length > 0}
+            <div class="bt-ctx-group">
+              <span class="bt-ctx-lbl">{$t('traceGraph.breakthrough.keywords')}</span>
+              {#each breakthroughContext.searchKeywords as kw}
+                <button
+                  type="button"
+                  class="bt-chip accent mono"
+                  title={$t('traceGraph.breakthrough.applyKeywordTitle', { term: kw })}
+                  on:click={() => applyBreakthroughHint(kw)}
+                >
+                  {kw}
+                </button>
+              {/each}
+            </div>
+          {/if}
+          {#if breakthroughContext.targetHints.length > 0}
+            <div class="bt-ctx-group">
+              <span class="bt-ctx-lbl">{$t('traceGraph.breakthrough.targetHints')}</span>
+              {#each breakthroughContext.targetHints as th}
+                <button
+                  type="button"
+                  class="bt-chip info mono"
+                  title={$t('traceGraph.breakthrough.openTargetHintTitle', { hint: th })}
+                  on:click={() => (result ? applyBreakthroughHint(th, 'java') : openItemInStaticRE({ isNative: false, query: th }))}
+                >
+                  {th}
+                </button>
+              {/each}
+            </div>
+          {/if}
+          {#if breakthroughContext.nativeHints.length > 0}
+            <div class="bt-ctx-group">
+              <span class="bt-ctx-lbl">{$t('traceGraph.breakthrough.nativeHints')}</span>
+              {#each breakthroughContext.nativeHints as nh}
+                <button
+                  type="button"
+                  class="bt-chip danger mono"
+                  title={$t('traceGraph.breakthrough.openNativeHintTitle', { hint: nh })}
+                  on:click={() =>
+                    result
+                      ? applyBreakthroughHint(nh, 'native')
+                      : openItemInStaticRE({ isNative: true, soFile: nh.endsWith('.so') ? nh : '', query: nh })}
+                >
+                  {nh}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
       </div>
     {/if}
   </section>
@@ -1672,6 +2252,16 @@
                     <Button variant="secondary" size="xs" icon="download" on:click={downloadMarkdownReport}>
                       {$t('tools.deepTrace.report.downloadMd')}
                     </Button>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon="git-branch"
+                      loading={loadingMermaid}
+                      title={$t('traceGraph.mermaid.exportTitle')}
+                      on:click={exportMermaidDiagram}
+                    >
+                      {$t('traceGraph.mermaid.exportBtn')}
+                    </Button>
                     <Button variant="ghost" size="xs" icon="code" on:click={downloadJsonReport}>
                       {$t('tools.deepTrace.report.downloadJson')}
                     </Button>
@@ -1760,6 +2350,52 @@
                       {#if hop.evidence}
                         <div class="hop-evidence mono">{hop.evidence}</div>
                       {/if}
+                      <div class="hop-actions">
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon="zap"
+                          on:click={() =>
+                            hookItemInFrida({
+                              isNative: hop.layer === 'native',
+                              soFile: hop.layer === 'native' ? (hop.file || hop.module || '') : '',
+                              symbol: hop.symbol || hop.title || '',
+                              title: `Origin · ${hop.title || hop.symbol || 'hop'}`,
+                              reason: hop.detail || hop.evidence || '',
+                            })}
+                        >
+                          {$t('traceGraph.handoffs.hookInFrida')}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon={hop.layer === 'native' ? 'cpu' : 'code'}
+                          on:click={() =>
+                            openItemInStaticRE({
+                              isNative: hop.layer === 'native',
+                              soFile: hop.layer === 'native' ? (hop.file || hop.module || '') : '',
+                              query: hop.symbol || hop.module || hop.title || '',
+                            })}
+                        >
+                          {$t('traceGraph.handoffs.openStaticRE')}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon="layers"
+                          disabled={pinningBlackboard}
+                          on:click={() =>
+                            pinItemTo3DBlackboard({
+                              title: `Origin · ${hop.title || hop.symbol || 'hop'}`,
+                              value: hop.symbol || hop.title || '',
+                              detail: [hop.file, hop.detail, hop.evidence].filter(Boolean).join('\n'),
+                              kind: hop.layer === 'http' ? 'endpoint' : 'symbol',
+                              phase: hop.layer === 'http' ? 'traffic' : 'static',
+                            })}
+                        >
+                          {$t('traceGraph.handoffs.pinBlackboard')}
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 {/each}
@@ -1860,18 +2496,31 @@
                   {@const pKey = `${pp.location}:${pp.name}`}
                   {@const isOpen = expandedParams.has(pKey)}
                   <div class="prov-row-group">
-                    <button type="button" class="prov-row" on:click={() => toggleParamExpand(pKey)}>
-                      <span class="prov-name mono">
+                    <div class="prov-row">
+                      <button type="button" class="prov-name prov-expand-btn mono" on:click={() => toggleParamExpand(pKey)}>
                         <Icon name={isOpen ? 'chevron-down' : 'chevron-right'} size={12} />
-                        <span>{pp.name}</span>
-                      </span>
+                        <span class="truncate">{pp.name}</span>
+                      </button>
                       <span><Badge variant="neutral" size="xs">{locationLabel(pp.location, $t)}</Badge></span>
                       <span><Badge variant={roleVariant(pp.role)} size="xs">{roleLabel(pp.role, $t)}</Badge></span>
-                      <span class="prov-sample mono truncate" title={clipText(pp.sample_value, 100)}>{pp.sample_value || '—'}</span>
-                      <span class="align-right">
+                      <div class="prov-sample-cell">
+                        <span class="prov-sample mono truncate" title={clipText(pp.sample_value, 100)}>{pp.sample_value || '—'}</span>
+                        {#if pp.sample_value}
+                          <button
+                            type="button"
+                            class="prov-crypto-btn"
+                            title={$t('traceGraph.handoffs.identifyCryptoTitle', { val: clipText(pp.sample_value, 48) })}
+                            on:click={() => identifyValueInCryptoLab(pp.sample_value)}
+                          >
+                            <Icon name="key" size={11} />
+                            <span>{$t('traceGraph.handoffs.identifyCrypto')}</span>
+                          </button>
+                        {/if}
+                      </div>
+                      <button type="button" class="prov-hits-btn align-right" on:click={() => toggleParamExpand(pKey)}>
                         <Badge variant={pp.hit_count > 0 ? 'success' : 'neutral'} size="xs" mono>{pp.hit_count}</Badge>
-                      </span>
-                    </button>
+                      </button>
+                    </div>
 
                     {#if isOpen}
                       <div class="prov-refs">
@@ -2192,6 +2841,31 @@
 
                 <div class="insp-actions">
                   <Button
+                    variant="primary"
+                    size="xs"
+                    icon="zap"
+                    on:click={() => hookGraphNodeInFrida(selectedGraphNode)}
+                  >
+                    {$t('traceGraph.handoffs.hookInFrida')}
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    icon={selectedGraphNode.layer === 'native' ? 'cpu' : 'code'}
+                    on:click={() => openGraphNodeInStaticRE(selectedGraphNode)}
+                  >
+                    {$t('traceGraph.handoffs.openStaticRE')}
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    icon="layers"
+                    disabled={pinningBlackboard}
+                    on:click={() => pinGraphNodeToBlackboard(selectedGraphNode)}
+                  >
+                    {$t('traceGraph.handoffs.pinBlackboard')}
+                  </Button>
+                  <Button
                     variant="secondary"
                     size="xs"
                     icon="copy"
@@ -2256,14 +2930,68 @@
                       <Badge variant="danger" size="xs" mono>JNI Native</Badge>
                     {/if}
                   </div>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    icon="copy"
-                    on:click={() => copyToClipboard(`${xr.class_name}.${xr.method_name}${xr.descriptor || ''}`, translate('tools.deepTrace.toast.symbolCopied'))}
-                  >
-                    {$t('common.actions.copy')}
-                  </Button>
+                  <div class="ev-actions">
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon="zap"
+                      on:click={() =>
+                        hookItemInFrida({
+                          isNative: false,
+                          className: xr.class_name,
+                          methodName: xr.method_name,
+                          title: `DEX · ${xr.class_name.split('.').pop()}.${xr.method_name}`,
+                          reason: `${xr.dex_file || 'DEX'} · ${(xr.matched_terms || []).join(', ')}`,
+                        })}
+                    >
+                      {$t('traceGraph.handoffs.hookInFrida')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon={xr.is_native && xr.loads_library?.length ? 'cpu' : 'code'}
+                      on:click={() =>
+                        openItemInStaticRE({
+                          isNative: Boolean(xr.is_native && xr.loads_library?.length),
+                          className: xr.class_name,
+                          methodName: xr.method_name,
+                          soFile: xr.loads_library?.[0] || '',
+                          query: xr.method_name || xr.class_name,
+                        })}
+                    >
+                      {$t('traceGraph.handoffs.openStaticRE')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="layers"
+                      disabled={pinningBlackboard}
+                      on:click={() =>
+                        pinItemTo3DBlackboard({
+                          title: `DEX XRef · ${xr.class_name.split('.').pop()}.${xr.method_name}`,
+                          value: `${xr.class_name}.${xr.method_name}${xr.descriptor || ''}`,
+                          detail: [
+                            xr.dex_file ? `DEX: ${xr.dex_file}` : '',
+                            xr.matched_terms?.length ? `Terms: ${xr.matched_terms.join(', ')}` : '',
+                            xr.loads_library?.length ? `Loads: ${xr.loads_library.join(', ')}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join('\n'),
+                          kind: 'symbol',
+                          phase: 'static',
+                        })}
+                    >
+                      {$t('traceGraph.handoffs.pinBlackboard')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="copy"
+                      on:click={() => copyToClipboard(`${xr.class_name}.${xr.method_name}${xr.descriptor || ''}`, translate('tools.deepTrace.toast.symbolCopied'))}
+                    >
+                      {$t('common.actions.copy')}
+                    </Button>
+                  </div>
                 </div>
                 <div class="xref-sig mono">
                   <span class="xref-class">{xr.class_name}</span>.<span class="xref-method">{xr.method_name}</span><span class="xref-desc">{xr.descriptor || '()'}</span>
@@ -2381,15 +3109,68 @@
                       <Badge variant="accent" size="xs" mono>{jr.matched_term}</Badge>
                     {/if}
                   </div>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    icon="copy"
-                    on:click={() =>
-                      copyToClipboard(jr.snippet || `${jr.class}.${jr.method}`, translate('tools.deepTrace.toast.javaCopied'))}
-                  >
-                    {$t('common.actions.copy')}
-                  </Button>
+                  <div class="ev-actions">
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon="zap"
+                      on:click={() =>
+                        hookItemInFrida({
+                          isNative: false,
+                          className: jr.class,
+                          methodName: jr.method,
+                          title: `Java · ${(jr.class || '').split('.').pop()}${jr.method ? `.${jr.method}` : ''}`,
+                          reason: `${jr.file || ''}${jr.line ? `:${jr.line}` : ''}`,
+                        })}
+                    >
+                      {$t('traceGraph.handoffs.hookInFrida')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="code"
+                      on:click={() =>
+                        openItemInStaticRE({
+                          isNative: false,
+                          className: jr.class,
+                          methodName: jr.method,
+                          query: jr.method || jr.class || jr.file,
+                        })}
+                    >
+                      {$t('traceGraph.handoffs.openStaticRE')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="layers"
+                      disabled={pinningBlackboard}
+                      on:click={() =>
+                        pinItemTo3DBlackboard({
+                          title: `Java · ${(jr.class || '').split('.').pop()}${jr.method ? `.${jr.method}` : ''}`,
+                          value: `${jr.class || ''}${jr.method ? `.${jr.method}()` : ''}`,
+                          detail: [
+                            jr.file ? `${jr.file}:${jr.line || ''}` : '',
+                            jr.annotation || '',
+                            jr.snippet ? jr.snippet.slice(0, 400) : '',
+                          ]
+                            .filter(Boolean)
+                            .join('\n'),
+                          kind: 'symbol',
+                          phase: 'static',
+                        })}
+                    >
+                      {$t('traceGraph.handoffs.pinBlackboard')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="copy"
+                      on:click={() =>
+                        copyToClipboard(jr.snippet || `${jr.class}.${jr.method}`, translate('tools.deepTrace.toast.javaCopied'))}
+                    >
+                      {$t('common.actions.copy')}
+                    </Button>
+                  </div>
                 </div>
                 <div class="ref-symbol mono">{jr.class}{jr.method ? `.${jr.method}()` : ''}</div>
                 {#if jr.snippet}
@@ -2435,8 +3216,43 @@
                     <Button variant="secondary" size="xs" icon="zap" on:click={() => hookNativeRefInFrida(nr)}>
                       {$t('tools.deepTrace.report.hookModule')}
                     </Button>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon="code"
+                      on:click={() =>
+                        openItemInStaticRE({
+                          isNative: true,
+                          soFile: nr.so_file,
+                          query: nr.function || nr.so_file,
+                        })}
+                    >
+                      {$t('traceGraph.handoffs.openStaticRE')}
+                    </Button>
                     <Button variant="secondary" size="xs" icon="cpu" on:click={() => emulateTraceInRELab(nr)}>
                       {$t('tools.deepTrace.report.emulateNative')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="layers"
+                      disabled={pinningBlackboard}
+                      on:click={() =>
+                        pinItemTo3DBlackboard({
+                          title: `Native · ${(nr.so_file || '').split('/').pop()}!${nr.function}`,
+                          value: `${nr.so_file} :: ${nr.function}${nr.address ? ` (${nr.address})` : ''}`,
+                          detail: [
+                            nr.calls?.length ? `Calls: ${nr.calls.slice(0, 8).join(', ')}` : '',
+                            nr.strings?.length ? `Strings: ${nr.strings.slice(0, 6).join(', ')}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join('\n'),
+                          kind: 'symbol',
+                          phase: 'static',
+                          artifactPath: nr.so_file || '',
+                        })}
+                    >
+                      {$t('traceGraph.handoffs.pinBlackboard')}
                     </Button>
                     <Button
                       variant="ghost"
@@ -2550,7 +3366,37 @@
                     <div class="apk-sub-label">{$t('tools.deepTrace.nativeLibraries', { count: result.apk_info.so_files.length })}</div>
                     <div class="chip-wrap">
                       {#each result.apk_info.so_files as so}
-                        <span class="mono-chip">{so}</span>
+                        {@const soBase = String(so || '').split('/').pop() || so}
+                        <span class="so-chip-group">
+                          <button
+                            type="button"
+                            class="so-chip-main mono"
+                            title={$t('traceGraph.handoffs.soOpenStaticTitle', { so: soBase })}
+                            on:click={() =>
+                              openItemInStaticRE({
+                                isNative: true,
+                                soFile: so,
+                                query: soBase,
+                              })}
+                          >
+                            <Icon name="cpu" size={11} />
+                            <span>{so}</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="so-chip-hook"
+                            title={$t('traceGraph.handoffs.soHookFridaTitle', { so: soBase })}
+                            on:click={() =>
+                              hookItemInFrida({
+                                isNative: true,
+                                soFile: soBase,
+                                title: `Native · ${soBase}`,
+                                reason: `APK library ${so}`,
+                              })}
+                          >
+                            <Icon name="zap" size={11} />
+                          </button>
+                        </span>
                       {/each}
                     </div>
                   </div>
@@ -2617,15 +3463,41 @@
         <div class="doc-card cap-card">
           <div class="doc-toolbar">
             <span class="doc-title">{$t('tools.deepTrace.mermaidTitle')}</span>
-            <Button
-              variant="secondary"
-              size="xs"
-              icon="copy"
-              disabled={!result.mermaid}
-              on:click={() => copyToClipboard(result.mermaid || '', translate('tools.deepTrace.toast.mermaidCopied'))}
-            >
-              {$t('tools.deepTrace.copyMermaid')}
-            </Button>
+            <div class="doc-toolbar-actions">
+              {#if !result.mermaid}
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  icon="refresh"
+                  loading={loadingMermaid}
+                  disabled={loadingMermaid}
+                  on:click={fetchMermaidDiagram}
+                >
+                  {loadingMermaid ? $t('traceGraph.mermaid.fetching') : $t('traceGraph.mermaid.fetchBtn')}
+                </Button>
+              {/if}
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="copy"
+                loading={loadingMermaid}
+                disabled={loadingMermaid}
+                on:click={copyMermaidDiagram}
+              >
+                {$t('tools.deepTrace.copyMermaid')}
+              </Button>
+              <Button
+                variant="primary"
+                size="xs"
+                icon="download"
+                loading={loadingMermaid}
+                disabled={loadingMermaid}
+                title={$t('traceGraph.mermaid.exportTitle')}
+                on:click={exportMermaidDiagram}
+              >
+                {$t('traceGraph.mermaid.saveBtn')}
+              </Button>
+            </div>
           </div>
           <pre class="doc-pre mermaid-pre mono">{result.mermaid || $t('tools.deepTrace.noMermaid')}</pre>
         </div>
@@ -4688,6 +5560,259 @@
     font-size: var(--text-xs);
     color: var(--text-muted);
     line-height: 1.45;
+  }
+
+  /* Multi-device picker controls inside app dropdown */
+  .dropdown-dev-select {
+    height: 22px;
+    max-width: 155px;
+    font-size: 10.5px;
+    padding: 0 4px;
+    margin-left: auto;
+  }
+
+  .dropdown-serial {
+    font-size: 10.5px;
+    color: var(--text-faint);
+    max-width: 130px;
+    margin-left: auto;
+  }
+
+  .dropdown-empty {
+    padding: 10px 8px;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    text-align: center;
+  }
+
+  /* Breakthrough Context Banner */
+  .bt-ctx-banner {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+  }
+
+  .bt-ctx-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .bt-ctx-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .bt-ctx-endpoint {
+    font-size: 11px;
+    color: var(--text-primary);
+    max-width: 340px;
+  }
+
+  .bt-ctx-goal {
+    font-size: 11px;
+    color: var(--text-secondary);
+    flex: 1;
+    min-width: 0;
+  }
+
+  .bt-ctx-clear {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 6px;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+
+  .bt-ctx-clear:hover {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+
+  .bt-ctx-groups {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 14px;
+    align-items: center;
+  }
+
+  .bt-ctx-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .bt-ctx-lbl {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+    margin-right: 2px;
+  }
+
+  .bt-chip {
+    height: 20px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 10.5px;
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast);
+  }
+
+  .bt-chip.warn {
+    border-color: var(--status-warning-border);
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+  }
+
+  .bt-chip.accent {
+    border-color: var(--accent-border);
+    background: var(--bg-elevated);
+    color: var(--accent);
+  }
+
+  .bt-chip.info {
+    border-color: var(--status-info-border);
+    background: var(--status-info-bg);
+    color: var(--status-info);
+  }
+
+  .bt-chip.danger {
+    border-color: var(--status-danger-border);
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+  }
+
+  .bt-chip:hover {
+    filter: brightness(1.08);
+  }
+
+  /* Origin chain & Provenance interactive handoffs */
+  .hop-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    padding-top: 5px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .prov-expand-btn,
+  .prov-hits-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    cursor: pointer;
+    text-align: left;
+    color: inherit;
+  }
+
+  .prov-expand-btn:hover {
+    color: var(--accent);
+  }
+
+  .prov-sample-cell {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .prov-sample-cell .prov-sample {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .prov-crypto-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 20px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .prov-crypto-btn:hover {
+    background: var(--accent);
+    color: var(--bg-app);
+  }
+
+  /* Interactive APK .so chips */
+  .so-chip-group {
+    display: inline-flex;
+    align-items: stretch;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    overflow: hidden;
+  }
+
+  .so-chip-main,
+  .so-chip-hook {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    padding: 2px 7px;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .so-chip-main:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .so-chip-hook {
+    padding: 2px 6px;
+    border-left: 1px solid var(--border-subtle);
+    color: var(--status-warning);
+  }
+
+  .so-chip-hook:hover {
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+  }
+
+  .doc-toolbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
 
   @media (max-width: 1060px) {

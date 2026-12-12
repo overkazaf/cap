@@ -3,6 +3,7 @@
   import '../lib/locales/frida.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { fridaState as S, fridaHandoff } from '../lib/fridaState.js'
+  import { openRELab, openRELabCrypto } from '../lib/reLabState.js'
   import { openAIHealModal } from '../lib/aiState.js'
   import { activeRECase, openCase3DBlackboard, refreshRECases } from '../lib/notebookState.js'
   import { loadAISwarmSession } from '../lib/aiSwarmState.js'
@@ -377,6 +378,7 @@
   let session = null
   let sessionStarting = false
   let reloadingScript = false
+  let consolePaneTab = 'logs' // 'logs' | 'rpc'
   let consoleFilter = S.consoleFilter || 'all'
   let consoleSearch = S.consoleSearch || ''
   let autoScroll = S.autoScroll ?? true
@@ -384,6 +386,33 @@
   let consoleEl = null
   let elapsedTick = Date.now()
   let clockTimer = null
+  let importingExecTrace = false
+
+  // Interactive RPC Exports Caller & Live JS Eval state
+  let rpcExports = []
+  let loadingRpcExports = false
+  let rpcMethodName = ''
+  let rpcArgsJson = '[]'
+  let callingRpc = false
+  let rpcLastResult = null
+  let evalCode = ''
+  let evaluatingJs = false
+  let evalLastResult = null
+  let rpcEvalHistory = []
+  let rpcHistorySeq = 0
+  let rpcCaps = {
+    listExports: false,
+    callRpc: false,
+    evalJs: false,
+    importExecTrace: false,
+  }
+
+  const EVAL_PRESETS = [
+    { label: 'Process.arch', code: 'Process.arch' },
+    { label: 'Java.available', code: 'Java.available' },
+    { label: 'Modules (10)', code: 'Process.enumerateModules().slice(0, 10).map(m => ({ name: m.name, base: m.base.toString(), size: m.size }))' },
+    { label: 'rpc.exports', code: 'Object.keys(rpc.exports || {})' },
+  ]
 
   let unsubs = []
   let unsubHandoff = null
@@ -447,8 +476,12 @@
   }
 
   $: isSessionRunning = Boolean(session?.running)
+  $: activeSessionId = String(session?.id || session?.session_id || '').trim()
   $: canHotReload = Boolean(isSessionRunning && session?.can_hot_reload)
   $: events = session?.events || []
+  $: capTraceEventCount = events.filter((ev) => isCapTraceEvent(ev)).length
+  $: rpcArgsValidation = validateRpcArgsJson(rpcArgsJson)
+  $: hasAnyRpcBackend = Boolean(rpcCaps.listExports || rpcCaps.callRpc || rpcCaps.evalJs)
   let lastSessionError = ''
   $: hasFridaErrors = Boolean(
     lastSessionError ||
@@ -943,7 +976,7 @@
     if (!sc) return
     scriptId = sc.id || ''
     scriptName = sc.name || 'Untitled'
-    scriptCategory = sc.category || 'custom'
+    scriptCategory = sc.category === 'ssl' ? 'unpin' : (sc.category || 'custom')
     scriptDescription = sc.description || ''
     scriptCode = sc.code || ''
     scriptBuiltin = Boolean(sc.builtin)
@@ -1034,7 +1067,9 @@
     lastSessionError = ''
     try {
       const portNum = Number(deployPort) || 27042
-      const remoteHost = serverStatus?.forwarded && portNum !== 27042 ? `127.0.0.1:${portNum}` : ''
+      const remoteHost = serverStatus?.forwarded
+        ? (serverStatus.remote_endpoint || `127.0.0.1:${portNum}`)
+        : ''
       session = await app.StartFridaSession({
         serial: selectedDevice,
         target: tTarget,
@@ -1046,7 +1081,11 @@
         remote_host: remoteHost,
         no_pause: noPause,
       })
+      rpcExports = []
       toast.success(translate('frida.toast.sessionStarted', { target: tTarget }))
+      if (consolePaneTab === 'rpc' && typeof app.ListFridaRPCExports === 'function') {
+        void listRpcExports(true)
+      }
     } catch (e) {
       lastSessionError = e?.message || String(e)
       toast.error(translate('frida.toast.sessionStartFailed', { err: lastSessionError }))
@@ -1167,18 +1206,365 @@
     copyToClipboard(text, translate('frida.toast.copiedConsole'))
   }
 
-  function exportConsoleJsonl() {
+  async function exportConsoleJsonl() {
     const lines = filteredEvents.map((ev) => JSON.stringify(ev)).join('\n')
+    const filename = `frida-${(target || 'session').replace(/[^a-zA-Z0-9._-]+/g, '_')}.jsonl`
+    const app = api()
+    if (typeof app?.SaveTextWithDialog === 'function') {
+      try {
+        const savedPath = await app.SaveTextWithDialog(filename, lines)
+        if (savedPath) {
+          toast.success(translate('frida.toast.exportedJsonl', { count: filteredEvents.length }))
+        }
+        return
+      } catch (_) {
+        // Fallback to browser Blob download
+      }
+    }
     const blob = new Blob([lines], { type: 'application/x-ndjson;charset=utf-8' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `frida-${(target || 'session').replace(/[^a-zA-Z0-9._-]+/g, '_')}.jsonl`
+    a.download = filename
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
     URL.revokeObjectURL(url)
     toast.success(translate('frida.toast.exportedJsonl', { count: filteredEvents.length }))
+  }
+
+  // ==================== Interactive RPC, Live JS Eval & ExecTrace Import ====================
+
+  function validateRpcArgsJson(raw) {
+    const text = String(raw ?? '').trim()
+    if (!text) {
+      return { valid: true, normalized: '[]', count: 0, errorKind: '', errorDetail: '' }
+    }
+    try {
+      const parsed = JSON.parse(text)
+      if (!Array.isArray(parsed)) {
+        return { valid: false, normalized: '', count: 0, errorKind: 'notArray', errorDetail: '' }
+      }
+      return { valid: true, normalized: JSON.stringify(parsed), count: parsed.length, errorKind: '', errorDetail: '' }
+    } catch (err) {
+      return {
+        valid: false,
+        normalized: '',
+        count: 0,
+        errorKind: 'invalidJson',
+        errorDetail: err?.message || String(err),
+      }
+    }
+  }
+
+  function formatRpcValue(val) {
+    if (val === undefined) return 'undefined'
+    if (val === null) return 'null'
+    if (typeof val === 'string') return val
+    try {
+      return JSON.stringify(val, null, 2)
+    } catch (_) {
+      return String(val)
+    }
+  }
+
+  function extractCryptoInputText(val) {
+    if (val === undefined || val === null) return ''
+    if (typeof val === 'string') return val
+    try {
+      return JSON.stringify(val)
+    } catch (_) {
+      return String(val)
+    }
+  }
+
+  function isCapTraceEvent(ev) {
+    if (!ev) return false
+    const raw = String(ev.raw || '')
+    const msg = String(ev.message || '')
+    return raw.includes('[CAP_TRACE]') || msg.includes('[CAP_TRACE]')
+  }
+
+  function extractCapTraceLines(list) {
+    const out = []
+    for (const ev of Array.isArray(list) ? list : []) {
+      if (!ev) continue
+      const raw = String(ev.raw || '')
+      if (raw.includes('[CAP_TRACE]')) {
+        out.push(raw)
+        continue
+      }
+      const msg = String(ev.message || '')
+      if (msg.includes('[CAP_TRACE]')) {
+        out.push(msg)
+      }
+    }
+    return out
+  }
+
+  function probeRpcCapabilities() {
+    const app = api()
+    rpcCaps = {
+      listExports: typeof app?.ListFridaRPCExports === 'function',
+      callRpc: typeof app?.CallFridaRPC === 'function',
+      evalJs: typeof app?.EvalFridaJS === 'function',
+      importExecTrace: typeof app?.ImportExecTraceFromFrida === 'function',
+    }
+  }
+
+  function openRpcWorkbenchTab() {
+    consolePaneTab = 'rpc'
+    probeRpcCapabilities()
+    if (isSessionRunning && activeSessionId && rpcExports.length === 0 && typeof api()?.ListFridaRPCExports === 'function') {
+      void listRpcExports(true)
+    }
+  }
+
+  function recordRpcHistory(entry) {
+    rpcEvalHistory = [{ id: ++rpcHistorySeq, ts: Date.now(), ...entry }, ...rpcEvalHistory].slice(0, 40)
+  }
+
+  async function listRpcExports(silent = false) {
+    probeRpcCapabilities()
+    const app = api()
+    if (typeof app?.ListFridaRPCExports !== 'function') {
+      if (!silent) toast.info(translate('frida.toast.rpcExportsUnavailable'))
+      return
+    }
+    if (!isSessionRunning || !activeSessionId || loadingRpcExports) return
+    loadingRpcExports = true
+    try {
+      const list = await app.ListFridaRPCExports(activeSessionId)
+      const names = Array.isArray(list)
+        ? list.map((x) => String(x || '').trim()).filter(Boolean)
+        : []
+      rpcExports = names
+      if (!rpcMethodName.trim() && names.length > 0) {
+        rpcMethodName = names[0]
+      }
+      if (!silent) {
+        toast.success(translate('frida.toast.rpcExportsLoaded', { count: names.length }))
+      }
+    } catch (e) {
+      if (!silent) {
+        toast.error(translate('frida.toast.rpcExportsFailed', { err: e?.message || String(e) }))
+      }
+    } finally {
+      loadingRpcExports = false
+    }
+  }
+
+  async function callFridaRpc() {
+    probeRpcCapabilities()
+    const app = api()
+    if (typeof app?.CallFridaRPC !== 'function') {
+      toast.info(translate('frida.toast.rpcCallUnavailable'))
+      return
+    }
+    if (!isSessionRunning || !activeSessionId || callingRpc) return
+    const method = rpcMethodName.trim()
+    if (!method) {
+      toast.warning(translate('frida.toast.rpcMethodRequired'))
+      return
+    }
+    const validation = validateRpcArgsJson(rpcArgsJson)
+    if (!validation.valid) return
+
+    callingRpc = true
+    try {
+      const res = await app.CallFridaRPC(activeSessionId, method, validation.normalized)
+      const normalized = {
+        method,
+        argsJson: validation.normalized,
+        ok: Boolean(res?.ok),
+        result: res?.result,
+        error: String(res?.error || ''),
+        duration_ms: Number(res?.duration_ms) || 0,
+      }
+      rpcLastResult = normalized
+      recordRpcHistory({
+        kind: 'rpc',
+        label: `${method}(${validation.count})`,
+        method,
+        argsJson: rpcArgsJson,
+        code: '',
+        ok: normalized.ok,
+        duration_ms: normalized.duration_ms,
+        result: normalized.result,
+        error: normalized.error,
+      })
+    } catch (e) {
+      const errMsg = e?.message || String(e)
+      rpcLastResult = {
+        method,
+        argsJson: validation.normalized,
+        ok: false,
+        result: null,
+        error: errMsg,
+        duration_ms: 0,
+      }
+      recordRpcHistory({
+        kind: 'rpc',
+        label: `${method}(${validation.count})`,
+        method,
+        argsJson: rpcArgsJson,
+        code: '',
+        ok: false,
+        duration_ms: 0,
+        result: null,
+        error: errMsg,
+      })
+      toast.error(translate('frida.toast.rpcCallFailed', { err: errMsg }))
+    } finally {
+      callingRpc = false
+    }
+  }
+
+  async function evalFridaJs() {
+    probeRpcCapabilities()
+    const app = api()
+    if (typeof app?.EvalFridaJS !== 'function') {
+      toast.info(translate('frida.toast.evalUnavailable'))
+      return
+    }
+    if (!isSessionRunning || !activeSessionId || evaluatingJs) return
+    const code = evalCode.trim()
+    if (!code) {
+      toast.warning(translate('frida.toast.evalCodeRequired'))
+      return
+    }
+
+    evaluatingJs = true
+    try {
+      const res = await app.EvalFridaJS(activeSessionId, code)
+      const normalized = {
+        code,
+        ok: Boolean(res?.ok),
+        result: res?.result,
+        error: String(res?.error || ''),
+        duration_ms: Number(res?.duration_ms) || 0,
+      }
+      evalLastResult = normalized
+      recordRpcHistory({
+        kind: 'eval',
+        label: code.split('\n')[0].slice(0, 64),
+        method: '',
+        argsJson: '',
+        code,
+        ok: normalized.ok,
+        duration_ms: normalized.duration_ms,
+        result: normalized.result,
+        error: normalized.error,
+      })
+    } catch (e) {
+      const errMsg = e?.message || String(e)
+      evalLastResult = {
+        code,
+        ok: false,
+        result: null,
+        error: errMsg,
+        duration_ms: 0,
+      }
+      recordRpcHistory({
+        kind: 'eval',
+        label: code.split('\n')[0].slice(0, 64),
+        method: '',
+        argsJson: '',
+        code,
+        ok: false,
+        duration_ms: 0,
+        result: null,
+        error: errMsg,
+      })
+      toast.error(translate('frida.toast.evalFailed', { err: errMsg }))
+    } finally {
+      evaluatingJs = false
+    }
+  }
+
+  function sendResultToCryptoLab(val) {
+    const input = extractCryptoInputText(val)
+    if (!input) return
+    studioFullscreen = false
+    openRELabCrypto({ input })
+    toast.success(translate('frida.toast.sentToCryptoLab'))
+  }
+
+  function restoreHistoryItem(item) {
+    if (!item) return
+    if (item.kind === 'rpc') {
+      rpcMethodName = item.method || ''
+      rpcArgsJson = item.argsJson || '[]'
+      rpcLastResult = {
+        method: item.method,
+        argsJson: item.argsJson,
+        ok: item.ok,
+        result: item.result,
+        error: item.error,
+        duration_ms: item.duration_ms,
+      }
+    } else {
+      evalCode = item.code || ''
+      evalLastResult = {
+        code: item.code,
+        ok: item.ok,
+        result: item.result,
+        error: item.error,
+        duration_ms: item.duration_ms,
+      }
+    }
+  }
+
+  function clearRpcHistory() {
+    rpcEvalHistory = []
+  }
+
+  async function importStalkerTraceToExecTrace() {
+    probeRpcCapabilities()
+    const app = api()
+    if (importingExecTrace) return
+
+    const safeTarget = String(target || session?.target || 'session')
+      .trim()
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    const defaultName = `frida-trace-${safeTarget}`
+
+    importingExecTrace = true
+    try {
+      if (typeof app?.ImportExecTraceFromFrida === 'function' && activeSessionId) {
+        const res = await app.ImportExecTraceFromFrida(activeSessionId, defaultName)
+        studioFullscreen = false
+        toast.success(translate('frida.toast.importTraceSuccess', { name: res?.name || defaultName }))
+        openRELab({ subTab: 'exectrace', traceId: res?.id || '' })
+        return
+      }
+
+      const localTraceLines = extractCapTraceLines(events)
+      if (localTraceLines.length === 0) {
+        if (typeof app?.ImportExecTraceFromFrida !== 'function' && typeof app?.ImportExecTrace !== 'function') {
+          toast.info(translate('frida.toast.importTraceUnavailable'))
+        } else {
+          toast.warning(translate('frida.toast.importTraceEmpty'))
+        }
+        return
+      }
+
+      if (typeof app?.ImportExecTrace === 'function') {
+        const res = await app.ImportExecTrace(defaultName, 'auto', localTraceLines.join('\n'), '')
+        studioFullscreen = false
+        toast.success(
+          translate('frida.toast.importTraceFallbackSuccess', { count: localTraceLines.length })
+        )
+        openRELab({ subTab: 'exectrace', traceId: res?.id || '' })
+        return
+      }
+
+      toast.info(translate('frida.toast.importTraceUnavailable'))
+    } catch (e) {
+      toast.error(translate('frida.toast.importTraceFailed', { err: e?.message || String(e) }))
+    } finally {
+      importingExecTrace = false
+    }
   }
 
   // ==================== CodeShare & Fingerprint ====================
@@ -1298,7 +1684,7 @@
     if (h.scriptCode) {
       scriptId = ''
       scriptName = h.scriptName || 'DeepTrace Hook'
-      scriptCategory = h.scriptCategory || 'trace'
+      scriptCategory = h.scriptCategory === 'ssl' ? 'unpin' : (h.scriptCategory || 'trace')
       scriptDescription = h.scriptDescription || ''
       scriptCode = h.scriptCode
       scriptBuiltin = false
@@ -1385,6 +1771,16 @@
         runAICowriter()
         return
       }
+      if (consolePaneTab === 'rpc' && document.activeElement?.closest?.('.rpc-call-box')) {
+        e.preventDefault()
+        callFridaRpc()
+        return
+      }
+      if (consolePaneTab === 'rpc' && document.activeElement?.closest?.('.rpc-eval-box')) {
+        e.preventDefault()
+        evalFridaJs()
+        return
+      }
       e.preventDefault()
       if (isSessionRunning && canHotReload) {
         hotReloadScript()
@@ -1398,6 +1794,7 @@
   }
 
   onMount(async () => {
+    probeRpcCapabilities()
     subscribeEvents()
     unsubHandoff = fridaHandoff.subscribe((h) => {
       if (h) applyHandoff(h)
@@ -2627,51 +3024,194 @@
             </div>
           </div>
 
-          <!-- BOTTOM: Live Hook & Structured Event Console -->
+          <!-- BOTTOM: Live Hook Console & Interactive RPC / Eval Workbench -->
           <div slot="secondary" class="console-pane">
             <div class="console-bar">
-              <div class="c-tabs">
-                <button type="button" class="c-tab" class:active={consoleFilter === 'all'} on:click={() => (consoleFilter = 'all')}>
-                  {$t('frida.console.filterAll')} <span class="mono">{eventCounts.all}</span>
-                </button>
-                <button type="button" class="c-tab" class:active={consoleFilter === 'hook'} on:click={() => (consoleFilter = 'hook')}>
-                  {$t('frida.console.filterHook')} <span class="mono">{eventCounts.hook}</span>
-                </button>
-                <button type="button" class="c-tab" class:active={consoleFilter === 'console'} on:click={() => (consoleFilter = 'console')}>
-                  {$t('frida.console.filterConsole')} <span class="mono">{eventCounts.console}</span>
-                </button>
-                <button type="button" class="c-tab" class:active={consoleFilter === 'error'} on:click={() => (consoleFilter = 'error')}>
-                  {$t('frida.console.filterError')} <span class="mono">{eventCounts.error}</span>
-                </button>
-                <button type="button" class="c-tab" class:active={consoleFilter === 'system'} on:click={() => (consoleFilter = 'system')}>
-                  {$t('frida.console.filterSystem')} <span class="mono">{eventCounts.system}</span>
-                </button>
+              <div class="console-mode-group">
+                <div class="seg-toggle compact-seg" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={consolePaneTab === 'logs'}
+                    class="seg-btn"
+                    class:active={consolePaneTab === 'logs'}
+                    on:click={() => (consolePaneTab = 'logs')}
+                  >
+                    <Icon name="terminal" size={11} />
+                    <span>{$t('frida.console.tabLogs')}</span>
+                    <span class="mono">{eventCounts.all}</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={consolePaneTab === 'rpc'}
+                    class="seg-btn"
+                    class:active={consolePaneTab === 'rpc'}
+                    on:click={openRpcWorkbenchTab}
+                  >
+                    <Icon name="code" size={11} />
+                    <span>{$t('frida.console.tabRpc')}</span>
+                    {#if rpcExports.length > 0}
+                      <span class="mono">{rpcExports.length}</span>
+                    {:else if isSessionRunning}
+                      <span class="rpc-live-dot"></span>
+                    {/if}
+                  </button>
+                </div>
+
+                {#if consolePaneTab === 'logs'}
+                  <div class="c-tabs">
+                    <button type="button" class="c-tab" class:active={consoleFilter === 'all'} on:click={() => (consoleFilter = 'all')}>
+                      {$t('frida.console.filterAll')} <span class="mono">{eventCounts.all}</span>
+                    </button>
+                    <button type="button" class="c-tab" class:active={consoleFilter === 'hook'} on:click={() => (consoleFilter = 'hook')}>
+                      {$t('frida.console.filterHook')} <span class="mono">{eventCounts.hook}</span>
+                    </button>
+                    <button type="button" class="c-tab" class:active={consoleFilter === 'console'} on:click={() => (consoleFilter = 'console')}>
+                      {$t('frida.console.filterConsole')} <span class="mono">{eventCounts.console}</span>
+                    </button>
+                    <button type="button" class="c-tab" class:active={consoleFilter === 'error'} on:click={() => (consoleFilter = 'error')}>
+                      {$t('frida.console.filterError')} <span class="mono">{eventCounts.error}</span>
+                    </button>
+                    <button type="button" class="c-tab" class:active={consoleFilter === 'system'} on:click={() => (consoleFilter = 'system')}>
+                      {$t('frida.console.filterSystem')} <span class="mono">{eventCounts.system}</span>
+                    </button>
+                  </div>
+                {:else}
+                  <div class="rpc-bar-meta">
+                    <Badge variant={isSessionRunning ? 'success' : 'neutral'} size="xs" dot pulse={isSessionRunning}>
+                      {isSessionRunning
+                        ? $t('frida.rpc.sessionBadge', { id: activeSessionId.slice(0, 14) || 'live' })
+                        : $t('frida.topbar.stopped')}
+                    </Badge>
+                  </div>
+                {/if}
               </div>
 
               <div class="c-tools">
-                <div class="search-box small">
-                  <Icon name="search" size={11} />
-                  <input
-                    type="text"
-                    class="search-input"
-                    bind:value={consoleSearch}
-                    placeholder={$t('frida.console.searchPlaceholder')}
-                  />
+                {#if consolePaneTab === 'logs'}
+                  <div class="search-box small">
+                    <Icon name="search" size={11} />
+                    <input
+                      type="text"
+                      class="search-input"
+                      bind:value={consoleSearch}
+                      placeholder={$t('frida.console.searchPlaceholder')}
+                    />
+                  </div>
+                  <label class="check-opt compact">
+                    <input type="checkbox" bind:checked={autoScroll} />
+                    <span>{$t('frida.console.autoScroll')}</span>
+                  </label>
+                  <Button
+                    variant={capTraceEventCount > 0 ? 'primary' : 'secondary'}
+                    size="xs"
+                    icon="activity"
+                    loading={importingExecTrace}
+                    disabled={importingExecTrace || (!activeSessionId && capTraceEventCount === 0)}
+                    title={$t('frida.console.importTraceTitle')}
+                    on:click={importStalkerTraceToExecTrace}
+                  >
+                    {importingExecTrace ? $t('frida.console.importingTrace') : $t('frida.console.importTraceBtn')}
+                    {#if capTraceEventCount > 0 && !importingExecTrace}
+                      ({capTraceEventCount})
+                    {/if}
+                  </Button>
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    icon="bookmark"
+                    title={$t('frida.console.captureEvidenceTitle')}
+                    on:click={openEvidenceCaptureModal}
+                  >
+                    {$t('frida.console.captureEvidenceBtn')}
+                  </Button>
+                  {#if hasFridaErrors}
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon="sparkles"
+                      title={$t('frida.console.aiFixTitle')}
+                      on:click={openFridaAIHeal}
+                    >
+                      {$t('frida.console.aiFixBtn')}
+                    </Button>
+                  {/if}
+                  <Button variant="ghost" size="xs" icon="download" disabled={filteredEvents.length === 0} on:click={exportConsoleJsonl}>
+                    {$t('frida.console.exportJsonl')}
+                  </Button>
+                  <Button variant="ghost" size="xs" icon="copy" disabled={filteredEvents.length === 0} on:click={copyConsole}>
+                    {$t('frida.console.copyAll')}
+                  </Button>
+                  <Button variant="ghost" size="xs" icon="trash" disabled={events.length === 0} on:click={clearConsole}>
+                    {$t('frida.console.clear')}
+                  </Button>
+                {:else}
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    icon="refresh"
+                    loading={loadingRpcExports}
+                    disabled={!isSessionRunning || !activeSessionId || loadingRpcExports}
+                    on:click={() => listRpcExports(false)}
+                  >
+                    {loadingRpcExports ? $t('frida.rpc.refreshingExports') : $t('frida.rpc.refreshExports')}
+                  </Button>
+                  <Button
+                    variant={capTraceEventCount > 0 ? 'primary' : 'secondary'}
+                    size="xs"
+                    icon="activity"
+                    loading={importingExecTrace}
+                    disabled={importingExecTrace || (!activeSessionId && capTraceEventCount === 0)}
+                    title={$t('frida.console.importTraceTitle')}
+                    on:click={importStalkerTraceToExecTrace}
+                  >
+                    {importingExecTrace ? $t('frida.console.importingTrace') : $t('frida.console.importTraceBtn')}
+                  </Button>
+                  {#if rpcEvalHistory.length > 0}
+                    <Button variant="ghost" size="xs" icon="trash" on:click={clearRpcHistory}>
+                      {$t('frida.rpc.clearHistory')}
+                    </Button>
+                  {/if}
+                {/if}
+              </div>
+            </div>
+
+            {#if consolePaneTab === 'logs'}
+              {#if lastSavedEvidence}
+                <div class="saved-ev-banner mono">
+                  <Icon name="check-circle" size={13} />
+                  <span class="saved-ev-text">
+                    {$t('frida.evidence.savedSummary', { caseId: lastSavedEvidence.case_id })}
+                    {#if lastSavedEvidence.script_rel_path}
+                      · {$t('frida.evidence.savedScriptPath', { path: maskLocalPath(lastSavedEvidence.script_rel_path, $privacyConfig, { isDir: false }) })}
+                    {/if}
+                    {#if lastSavedEvidence.log_rel_path}
+                      · {$t('frida.evidence.savedLogPath', { path: maskLocalPath(lastSavedEvidence.log_rel_path, $privacyConfig, { isDir: false }) })}
+                    {/if}
+                    {#if lastSavedEvidence.blackboard_entry}
+                      · {$t('frida.evidence.savedBlackboard')}
+                    {/if}
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    icon="layers"
+                    on:click={() => {
+                      studioFullscreen = false
+                      openCase3DBlackboard(lastSavedEvidence?.case_id || '')
+                    }}
+                  >
+                    {$t('frida.evidence.openBlackboardBtn')}
+                  </Button>
+                  <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (lastSavedEvidence = null)} />
                 </div>
-                <label class="check-opt compact">
-                  <input type="checkbox" bind:checked={autoScroll} />
-                  <span>{$t('frida.console.autoScroll')}</span>
-                </label>
-                <Button
-                  variant="subtle"
-                  size="xs"
-                  icon="bookmark"
-                  title={$t('frida.console.captureEvidenceTitle')}
-                  on:click={openEvidenceCaptureModal}
-                >
-                  {$t('frida.console.captureEvidenceBtn')}
-                </Button>
-                {#if hasFridaErrors}
+              {/if}
+
+              {#if lastSessionError || session?.error}
+                <div class="ai-err-banner mono">
+                  <Icon name="alert-circle" size={13} />
+                  <span class="ai-err-text">{lastSessionError || session?.error}</span>
                   <Button
                     variant="secondary"
                     size="xs"
@@ -2681,125 +3221,352 @@
                   >
                     {$t('frida.console.aiFixBtn')}
                   </Button>
-                {/if}
-                <Button variant="ghost" size="xs" icon="download" disabled={filteredEvents.length === 0} on:click={exportConsoleJsonl}>
-                  {$t('frida.console.exportJsonl')}
-                </Button>
-                <Button variant="ghost" size="xs" icon="copy" disabled={filteredEvents.length === 0} on:click={copyConsole}>
-                  {$t('frida.console.copyAll')}
-                </Button>
-                <Button variant="ghost" size="xs" icon="trash" disabled={events.length === 0} on:click={clearConsole}>
-                  {$t('frida.console.clear')}
-                </Button>
-              </div>
-            </div>
-
-            {#if lastSavedEvidence}
-              <div class="saved-ev-banner mono">
-                <Icon name="check-circle" size={13} />
-                <span class="saved-ev-text">
-                  {$t('frida.evidence.savedSummary', { caseId: lastSavedEvidence.case_id })}
-                  {#if lastSavedEvidence.script_rel_path}
-                    · {$t('frida.evidence.savedScriptPath', { path: maskLocalPath(lastSavedEvidence.script_rel_path, $privacyConfig, { isDir: false }) })}
+                  {#if lastSessionError}
+                    <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (lastSessionError = '')} />
                   {/if}
-                  {#if lastSavedEvidence.log_rel_path}
-                    · {$t('frida.evidence.savedLogPath', { path: maskLocalPath(lastSavedEvidence.log_rel_path, $privacyConfig, { isDir: false }) })}
-                  {/if}
-                  {#if lastSavedEvidence.blackboard_entry}
-                    · {$t('frida.evidence.savedBlackboard')}
-                  {/if}
-                </span>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon="layers"
-                  on:click={() => {
-                    studioFullscreen = false
-                    openCase3DBlackboard(lastSavedEvidence?.case_id || '')
-                  }}
-                >
-                  {$t('frida.evidence.openBlackboardBtn')}
-                </Button>
-                <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (lastSavedEvidence = null)} />
-              </div>
-            {/if}
+                </div>
+              {/if}
 
-            {#if lastSessionError || session?.error}
-              <div class="ai-err-banner mono">
-                <Icon name="alert-circle" size={13} />
-                <span class="ai-err-text">{lastSessionError || session?.error}</span>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon="sparkles"
-                  title={$t('frida.console.aiFixTitle')}
-                  on:click={openFridaAIHeal}
-                >
-                  {$t('frida.console.aiFixBtn')}
-                </Button>
-                {#if lastSessionError}
-                  <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (lastSessionError = '')} />
-                {/if}
-              </div>
-            {/if}
+              <div class="console-stream" bind:this={consoleEl}>
+                {#if filteredEvents.length === 0}
+                  <EmptyState
+                    icon="zap"
+                    title={$t('frida.console.emptyTitle')}
+                    description={$t('frida.console.emptyDesc')}
+                    compact
+                  />
+                {:else}
+                  {#each filteredEvents as ev (ev.seq)}
+                    {@const hasDetails = Boolean(ev.payload || ev.data_hex)}
+                    {@const isExpanded = expandedEvents.has(ev.seq)}
+                    <div class="ev-row lvl-{ev.level}">
+                      <button
+                        type="button"
+                        class="ev-head"
+                        class:clickable={hasDetails}
+                        on:click={() => hasDetails && toggleEventExpand(ev.seq)}
+                      >
+                        <span class="ev-time mono tabular-nums">{formatEventTime(ev.timestamp_ms)}</span>
+                        <Badge variant={ev.level === 'error' ? 'danger' : categoryVariant(ev.category)} size="xs" mono>
+                          {ev.category || ev.level}
+                        </Badge>
+                        <span class="ev-msg mono">{ev.message}</span>
+                        {#if hasDetails}
+                          <span class="ev-chevron">
+                            <Icon name={isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
+                          </span>
+                        {/if}
+                      </button>
 
-            <div class="console-stream" bind:this={consoleEl}>
-              {#if filteredEvents.length === 0}
-                <EmptyState
-                  icon="zap"
-                  title={$t('frida.console.emptyTitle')}
-                  description={$t('frida.console.emptyDesc')}
-                  compact
-                />
-              {:else}
-                {#each filteredEvents as ev (ev.seq)}
-                  {@const hasDetails = Boolean(ev.payload || ev.data_hex)}
-                  {@const isExpanded = expandedEvents.has(ev.seq)}
-                  <div class="ev-row lvl-{ev.level}">
-                    <button
-                      type="button"
-                      class="ev-head"
-                      class:clickable={hasDetails}
-                      on:click={() => hasDetails && toggleEventExpand(ev.seq)}
-                    >
-                      <span class="ev-time mono tabular-nums">{formatEventTime(ev.timestamp_ms)}</span>
-                      <Badge variant={ev.level === 'error' ? 'danger' : categoryVariant(ev.category)} size="xs" mono>
-                        {ev.category || ev.level}
-                      </Badge>
-                      <span class="ev-msg mono">{ev.message}</span>
-                      {#if hasDetails}
-                        <span class="ev-chevron">
-                          <Icon name={isExpanded ? 'chevron-down' : 'chevron-right'} size={12} />
-                        </span>
+                      {#if hasDetails && isExpanded}
+                        <div class="ev-detail mono">
+                          {#each payloadEntries(ev.payload) as [k, v]}
+                            <div class="kv-row">
+                              <span class="kv-k">{k}</span>
+                              <pre class="kv-v">{formatPayloadValue(v)}</pre>
+                            </div>
+                          {/each}
+                          {#if ev.data_hex}
+                            <div class="kv-row">
+                              <span class="kv-k">{$t('frida.console.binaryData')}</span>
+                              <pre class="kv-v">{ev.data_hex}</pre>
+                            </div>
+                          {/if}
+                          {#if ev.payload?.stack}
+                            <div class="kv-row">
+                              <span class="kv-k">{$t('frida.console.stackTrace')}</span>
+                              <pre class="kv-v stack">{ev.payload.stack}</pre>
+                            </div>
+                          {/if}
+                        </div>
                       {/if}
-                    </button>
+                    </div>
+                  {/each}
+                {/if}
+              </div>
+            {:else}
+              <div class="rpc-workbench">
+                {#if !isSessionRunning}
+                  <div class="rpc-notice warn">
+                    <Icon name="info" size={13} />
+                    <span>{$t('frida.rpc.detachedNotice')}</span>
+                  </div>
+                {/if}
+                {#if !hasAnyRpcBackend}
+                  <div class="rpc-notice info">
+                    <Icon name="alert-triangle" size={13} />
+                    <span>{$t('frida.rpc.backendNotice')}</span>
+                  </div>
+                {/if}
 
-                    {#if hasDetails && isExpanded}
-                      <div class="ev-detail mono">
-                        {#each payloadEntries(ev.payload) as [k, v]}
-                          <div class="kv-row">
-                            <span class="kv-k">{k}</span>
-                            <pre class="kv-v">{formatPayloadValue(v)}</pre>
-                          </div>
+                <div class="rpc-grid">
+                  <!-- Left Column: rpc.exports Caller -->
+                  <section class="rpc-card rpc-call-box">
+                    <div class="rpc-card-head">
+                      <span class="rpc-card-title">
+                        <Icon name="zap" size={12} />
+                        <span>{$t('frida.rpc.exportsTitle')}</span>
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        icon="refresh"
+                        loading={loadingRpcExports}
+                        disabled={!isSessionRunning || !activeSessionId || loadingRpcExports}
+                        on:click={() => listRpcExports(false)}
+                      >
+                        {loadingRpcExports ? $t('frida.rpc.refreshingExports') : $t('frida.rpc.refreshExports')}
+                      </Button>
+                    </div>
+
+                    {#if rpcExports.length > 0}
+                      <div class="rpc-export-pills">
+                        {#each rpcExports as exp (exp)}
+                          <button
+                            type="button"
+                            class="rpc-exp-pill mono"
+                            class:active={rpcMethodName.trim() === exp}
+                            on:click={() => (rpcMethodName = exp)}
+                          >
+                            {exp}
+                          </button>
                         {/each}
-                        {#if ev.data_hex}
-                          <div class="kv-row">
-                            <span class="kv-k">{$t('frida.console.binaryData')}</span>
-                            <pre class="kv-v">{ev.data_hex}</pre>
-                          </div>
+                      </div>
+                    {:else}
+                      <div class="rpc-empty-hint">{$t('frida.rpc.noExportsHint')}</div>
+                    {/if}
+
+                    <label class="rpc-field">
+                      <span class="rpc-field-label">{$t('frida.rpc.methodLabel')}</span>
+                      <input
+                        type="text"
+                        class="cap-input mono rpc-input"
+                        bind:value={rpcMethodName}
+                        disabled={!isSessionRunning}
+                        placeholder={$t('frida.rpc.methodPlaceholder')}
+                        on:keydown={(e) => {
+                          if (e.key === 'Enter' && isSessionRunning && rpcArgsValidation.valid) {
+                            e.preventDefault()
+                            callFridaRpc()
+                          }
+                        }}
+                      />
+                    </label>
+
+                    <label class="rpc-field">
+                      <span class="rpc-field-head">
+                        <span class="rpc-field-label">{$t('frida.rpc.argsLabel')}</span>
+                        {#if rpcArgsValidation.valid}
+                          <span class="rpc-valid-note ok mono">
+                            {$t('frida.rpc.argsValid', { count: rpcArgsValidation.count })}
+                          </span>
+                        {:else if rpcArgsValidation.errorKind === 'notArray'}
+                          <span class="rpc-valid-note err">{$t('frida.rpc.argsNotArray')}</span>
+                        {:else}
+                          <span class="rpc-valid-note err">
+                            {$t('frida.rpc.argsInvalidJson', { err: rpcArgsValidation.errorDetail })}
+                          </span>
                         {/if}
-                        {#if ev.payload?.stack}
-                          <div class="kv-row">
-                            <span class="kv-k">{$t('frida.console.stackTrace')}</span>
-                            <pre class="kv-v stack">{ev.payload.stack}</pre>
-                          </div>
-                        {/if}
+                      </span>
+                      <textarea
+                        class="cap-input mono rpc-textarea"
+                        class:input-invalid={!rpcArgsValidation.valid}
+                        rows="3"
+                        bind:value={rpcArgsJson}
+                        disabled={!isSessionRunning}
+                        placeholder={$t('frida.rpc.argsPlaceholder')}
+                      ></textarea>
+                    </label>
+
+                    <div class="rpc-run-row">
+                      <span class="rpc-shortcut mono">{$t('frida.rpc.rpcShortcutHint', { mod: MOD_LABEL })}</span>
+                      <div class="env-spacer"></div>
+                      <Button
+                        variant="primary"
+                        size="xs"
+                        icon="play"
+                        loading={callingRpc}
+                        disabled={!isSessionRunning || !activeSessionId || !rpcMethodName.trim() || !rpcArgsValidation.valid || callingRpc}
+                        on:click={callFridaRpc}
+                      >
+                        {callingRpc ? $t('frida.rpc.calling') : $t('frida.rpc.callBtn')}
+                      </Button>
+                    </div>
+
+                    {#if rpcLastResult}
+                      <div class="rpc-result-box" class:is-err={!rpcLastResult.ok}>
+                        <div class="rpc-res-head">
+                          <Badge variant={rpcLastResult.ok ? 'success' : 'danger'} size="xs" dot>
+                            {rpcLastResult.ok ? $t('frida.rpc.statusOk') : $t('frida.rpc.statusErr')}
+                          </Badge>
+                          <span class="mono rpc-res-method truncate">{rpcLastResult.method}</span>
+                          <Badge variant="neutral" size="xs" mono>{rpcLastResult.duration_ms}ms</Badge>
+                          <div class="env-spacer"></div>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            icon="copy"
+                            on:click={() =>
+                              copyToClipboard(
+                                rpcLastResult.ok ? formatRpcValue(rpcLastResult.result) : rpcLastResult.error,
+                                translate('frida.toast.rpcResultCopied')
+                              )}
+                          >
+                            {$t('frida.rpc.copyResult')}
+                          </Button>
+                          {#if rpcLastResult.ok && extractCryptoInputText(rpcLastResult.result)}
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              icon="key"
+                              title={$t('frida.rpc.sendToCryptoLabTitle')}
+                              on:click={() => sendResultToCryptoLab(rpcLastResult.result)}
+                            >
+                              {$t('frida.rpc.sendToCryptoLab')}
+                            </Button>
+                          {/if}
+                        </div>
+                        <pre class="rpc-res-pre mono">{rpcLastResult.ok ? formatRpcValue(rpcLastResult.result) : rpcLastResult.error}</pre>
                       </div>
                     {/if}
-                  </div>
-                {/each}
-              {/if}
-            </div>
+                  </section>
+
+                  <!-- Right Column: Live JS Eval + History -->
+                  <section class="rpc-card rpc-eval-box">
+                    <div class="rpc-card-head">
+                      <span class="rpc-card-title">
+                        <Icon name="terminal" size={12} />
+                        <span>{$t('frida.rpc.evalTitle')}</span>
+                      </span>
+                      <div class="rpc-preset-row">
+                        <span class="rpc-preset-lbl">{$t('frida.rpc.evalPresetsLabel')}</span>
+                        {#each EVAL_PRESETS as preset (preset.label)}
+                          <button
+                            type="button"
+                            class="rpc-preset-chip mono"
+                            disabled={!isSessionRunning}
+                            on:click={() => (evalCode = preset.code)}
+                          >
+                            {preset.label}
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+
+                    <textarea
+                      class="cap-input mono rpc-textarea eval-ta"
+                      rows="4"
+                      bind:value={evalCode}
+                      disabled={!isSessionRunning}
+                      placeholder={$t('frida.rpc.evalPlaceholder')}
+                      aria-label={$t('frida.rpc.evalTitle')}
+                    ></textarea>
+
+                    <div class="rpc-run-row">
+                      <span class="rpc-shortcut mono">{$t('frida.rpc.rpcShortcutHint', { mod: MOD_LABEL })}</span>
+                      <div class="env-spacer"></div>
+                      <Button
+                        variant="primary"
+                        size="xs"
+                        icon="play"
+                        loading={evaluatingJs}
+                        disabled={!isSessionRunning || !activeSessionId || !evalCode.trim() || evaluatingJs}
+                        on:click={evalFridaJs}
+                      >
+                        {evaluatingJs ? $t('frida.rpc.evaluating') : $t('frida.rpc.evalBtn')}
+                      </Button>
+                    </div>
+
+                    {#if evalLastResult}
+                      <div class="rpc-result-box" class:is-err={!evalLastResult.ok}>
+                        <div class="rpc-res-head">
+                          <Badge variant={evalLastResult.ok ? 'success' : 'danger'} size="xs" dot>
+                            {evalLastResult.ok ? $t('frida.rpc.statusOk') : $t('frida.rpc.statusErr')}
+                          </Badge>
+                          <Badge variant="neutral" size="xs" mono>{evalLastResult.duration_ms}ms</Badge>
+                          <div class="env-spacer"></div>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            icon="copy"
+                            on:click={() =>
+                              copyToClipboard(
+                                evalLastResult.ok ? formatRpcValue(evalLastResult.result) : evalLastResult.error,
+                                translate('frida.toast.rpcResultCopied')
+                              )}
+                          >
+                            {$t('frida.rpc.copyResult')}
+                          </Button>
+                          {#if evalLastResult.ok && extractCryptoInputText(evalLastResult.result)}
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              icon="key"
+                              title={$t('frida.rpc.sendToCryptoLabTitle')}
+                              on:click={() => sendResultToCryptoLab(evalLastResult.result)}
+                            >
+                              {$t('frida.rpc.sendToCryptoLab')}
+                            </Button>
+                          {/if}
+                        </div>
+                        <pre class="rpc-res-pre mono">{evalLastResult.ok ? formatRpcValue(evalLastResult.result) : evalLastResult.error}</pre>
+                      </div>
+                    {/if}
+
+                    <div class="rpc-hist-block">
+                      <div class="rpc-hist-head">
+                        <span class="rpc-field-label">{$t('frida.rpc.historyTitle')} ({rpcEvalHistory.length})</span>
+                      </div>
+                      {#if rpcEvalHistory.length === 0}
+                        <div class="rpc-empty-hint">{$t('frida.rpc.historyEmpty')}</div>
+                      {:else}
+                        <div class="rpc-hist-list">
+                          {#each rpcEvalHistory as item (item.id)}
+                            {@const histOut = item.ok ? formatRpcValue(item.result) : item.error}
+                            <div class="rpc-hist-row">
+                              <button
+                                type="button"
+                                class="rpc-hist-main"
+                                title={$t('frida.rpc.historyRestoreTitle')}
+                                on:click={() => restoreHistoryItem(item)}
+                              >
+                                <Badge variant={item.kind === 'rpc' ? 'accent' : 'purple'} size="xs" mono>
+                                  {item.kind.toUpperCase()}
+                                </Badge>
+                                <Badge variant={item.ok ? 'success' : 'danger'} size="xs" dot />
+                                <span class="rpc-hist-label mono truncate">{item.label}</span>
+                                <span class="rpc-hist-dur mono tabular-nums">{item.duration_ms}ms</span>
+                                <span class="rpc-hist-time mono tabular-nums">{formatEventTime(item.ts)}</span>
+                              </button>
+                              <div class="rpc-hist-actions">
+                                <button
+                                  type="button"
+                                  class="mini-icon-btn"
+                                  title={$t('frida.rpc.copyResult')}
+                                  on:click={() => copyToClipboard(histOut, translate('frida.toast.rpcResultCopied'))}
+                                >
+                                  <Icon name="copy" size={11} />
+                                </button>
+                                {#if item.ok && extractCryptoInputText(item.result)}
+                                  <button
+                                    type="button"
+                                    class="mini-icon-btn"
+                                    title={$t('frida.rpc.sendToCryptoLabTitle')}
+                                    on:click={() => sendResultToCryptoLab(item.result)}
+                                  >
+                                    <Icon name="key" size={11} />
+                                  </button>
+                                {/if}
+                              </div>
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+                  </section>
+                </div>
+              </div>
+            {/if}
           </div>
         </SplitPane>
       </div>
@@ -4707,5 +5474,356 @@
     background: var(--bg-elevated);
     border-top: 1px solid var(--border-default);
     flex-wrap: wrap;
+  }
+
+  /* ==================== Interactive RPC & Live JS Eval Workbench ==================== */
+  .console-mode-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .compact-seg {
+    padding: 1px;
+  }
+
+  .rpc-live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--status-success);
+  }
+
+  .rpc-bar-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .rpc-workbench {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .rpc-notice {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  .rpc-notice.warn {
+    background: var(--status-warning-bg);
+    border: 1px solid var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .rpc-notice.info {
+    background: var(--status-info-bg);
+    border: 1px solid var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .rpc-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    flex: 1;
+    min-height: 0;
+  }
+
+  .rpc-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-default);
+    background: var(--bg-elevated);
+    min-width: 0;
+  }
+
+  .rpc-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .rpc-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .rpc-export-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    max-height: 68px;
+    overflow-y: auto;
+  }
+
+  .rpc-exp-pill {
+    height: 21px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .rpc-exp-pill:hover {
+    border-color: var(--accent-border);
+    color: var(--text-primary);
+  }
+
+  .rpc-exp-pill.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .rpc-empty-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
+  .rpc-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .rpc-field-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .rpc-field-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .rpc-valid-note {
+    font-size: 10.5px;
+  }
+
+  .rpc-valid-note.ok {
+    color: var(--status-success);
+  }
+
+  .rpc-valid-note.err {
+    color: var(--status-danger);
+  }
+
+  .rpc-input {
+    height: 27px;
+    font-size: var(--text-xs);
+  }
+
+  .rpc-textarea {
+    height: auto;
+    min-height: 58px;
+    padding: 6px 8px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    resize: vertical;
+  }
+
+  .rpc-textarea.eval-ta {
+    min-height: 76px;
+  }
+
+  .rpc-textarea.input-invalid {
+    border-color: var(--status-danger);
+  }
+
+  .rpc-run-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .rpc-shortcut {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .rpc-preset-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .rpc-preset-lbl {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .rpc-preset-chip {
+    height: 19px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: 10px;
+    cursor: pointer;
+  }
+
+  .rpc-preset-chip:hover:not(:disabled) {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .rpc-preset-chip:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .rpc-result-box {
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--status-success-border);
+    background: var(--bg-input);
+    overflow: hidden;
+  }
+
+  .rpc-result-box.is-err {
+    border-color: var(--status-danger-border);
+  }
+
+  .rpc-res-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    background: var(--bg-surface);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .rpc-res-method {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-primary);
+    max-width: 160px;
+  }
+
+  .rpc-res-pre {
+    margin: 0;
+    padding: 7px 9px;
+    max-height: 140px;
+    overflow: auto;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-primary);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .rpc-result-box.is-err .rpc-res-pre {
+    color: var(--status-danger);
+  }
+
+  .rpc-hist-block {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .rpc-hist-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .rpc-hist-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 140px;
+    overflow-y: auto;
+  }
+
+  .rpc-hist-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    padding-right: 4px;
+  }
+
+  .rpc-hist-main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 7px;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    font-size: 11px;
+  }
+
+  .rpc-hist-main:hover {
+    background: var(--bg-hover);
+  }
+
+  .rpc-hist-label {
+    flex: 1;
+    min-width: 0;
+    color: var(--text-primary);
+  }
+
+  .rpc-hist-dur,
+  .rpc-hist-time {
+    font-size: 10px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .rpc-hist-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 1080px) {
+    .rpc-grid {
+      grid-template-columns: 1fr;
+    }
   }
 </style>

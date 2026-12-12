@@ -11,8 +11,9 @@
   import { formatBytes, formatDuration, formatCount, copyToClipboard } from '../lib/format.js'
   import { navigate } from '../lib/navigation.js'
   import { openFridaStudio } from '../lib/fridaState.js'
+  import { openRELab } from '../lib/reLabState.js'
   import { activeRECase } from '../lib/notebookState.js'
-  import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
+  import { privacyConfig, maskPathsInText, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
   import { toast } from '../lib/toast.js'
   import { registerCommands } from '../lib/commandPalette.js'
 
@@ -83,6 +84,28 @@
   let syncInFlight = false
   let lastManualCertPrompt = false
 
+  // Device Tools: App Inspector, Pull APK, Processes, Logcat
+  let inspectedApp = null
+  let inspectingApp = false
+  let appInspectSection = 'libs' // 'libs' | 'activities' | 'services' | 'permissions'
+  let pullingApk = false
+  let pulledApkPath = ''
+  let pulledApkPkg = ''
+  let deviceProcesses = []
+  let processesLoading = false
+  let showProcesses = false
+  let processFilter = ''
+
+  let logcatFilter = ''
+  let logcatLines = 200
+  let logcatOutput = ''
+  let logcatLoading = false
+  let logcatError = ''
+
+  // Non-ADB CA Export / iOS & Desktop Setup
+  let showNonAdbSetup = false
+
+  let doctorWrapEl = null
   let logEl = null
   let pollTimer = null
   let unsubs = []
@@ -133,6 +156,36 @@
         return text.toLowerCase().includes(logFilter.trim().toLowerCase())
       })
     : logs
+
+  $: logcatRows = logcatOutput ? logcatOutput.split('\n').filter((line) => line.length > 0) : []
+  $: filteredProcesses = filterProcessList(deviceProcesses, processFilter)
+  $: effectiveProxyEndpoint =
+    hostIP && hostIP !== 'auto'
+      ? `${hostIP}:${port || '8080'}`
+      : (displayAddr || proxyAddr || '127.0.0.1:8080')
+  $: desktopProxyCmd = caCertInfo?.path
+    ? `HTTPS_PROXY=http://${effectiveProxyEndpoint} SSL_CERT_FILE="${caCertInfo.path}" curl -I https://example.com`
+    : `HTTPS_PROXY=http://${effectiveProxyEndpoint} curl -k -I https://example.com`
+
+  function filterProcessList(list, query) {
+    if (!Array.isArray(list)) return []
+    const q = String(query || '').trim().toLowerCase()
+    if (!q) return list
+    return list.filter(
+      (p) =>
+        String(p?.name || '').toLowerCase().includes(q) ||
+        String(p?.pid || '').toLowerCase().includes(q) ||
+        String(p?.user || '').toLowerCase().includes(q)
+    )
+  }
+
+  function logcatLevelClass(line) {
+    const s = String(line || '')
+    if (/\sE\/|\sE\s/.test(s) || s.startsWith('E/')) return 'lc-err'
+    if (/\sW\/|\sW\s/.test(s) || s.startsWith('W/')) return 'lc-warn'
+    if (/\sD\/|\sD\s/.test(s) || s.startsWith('D/')) return 'lc-dbg'
+    return 'lc-info'
+  }
 
   $: hasDevice = devices.length > 0 && Boolean(selectedDevice)
   $: isWifiDevice = Boolean(selectedDevice && selectedDevice.includes(':'))
@@ -338,7 +391,23 @@
       }
       if (ip) hostIP = ip
       if (st) stats = st
-      if (Array.isArray(errs)) tlsErrors = errs
+      if (Array.isArray(errs)) {
+        const metaByHost = new Map()
+        for (const existing of tlsErrors || []) {
+          if (existing?.host) {
+            metaByHost.set(existing.host, {
+              last_error: existing.last_error || '',
+              timestamp: existing.timestamp || '',
+            })
+          }
+        }
+        tlsErrors = errs.map((item) => {
+          const prev = metaByHost.get(item.host)
+          return prev
+            ? { ...item, last_error: item.last_error || prev.last_error, timestamp: item.timestamp || prev.timestamp }
+            : item
+        })
+      }
 
       if (isRunning) {
         const r = await api.GetTrafficRate?.().catch(() => null)
@@ -512,6 +581,14 @@
     connStatus = null
     apps = []
     selectedApp = ''
+    inspectedApp = null
+    pulledApkPath = ''
+    pulledApkPkg = ''
+    deviceProcesses = []
+    showProcesses = false
+    processFilter = ''
+    logcatOutput = ''
+    logcatError = ''
     lastManualCertPrompt = false
     if (selectedDevice) {
       await Promise.all([refreshConnectionStatus(selectedDevice), scanEnv()])
@@ -765,6 +842,270 @@
     }
   }
 
+  async function inspectSelectedApp() {
+    const api = appApi()
+    if (!api?.InspectApp || !selectedDevice || !selectedApp) {
+      toast.warning(translate('core.capture.toast.selectAppFirst'))
+      return
+    }
+    inspectingApp = true
+    try {
+      const detail = await api.InspectApp(selectedDevice, selectedApp)
+      inspectedApp = detail || null
+      if (detail?.native_libs?.length) {
+        appInspectSection = 'libs'
+      } else if (detail?.activities?.length) {
+        appInspectSection = 'activities'
+      } else {
+        appInspectSection = 'permissions'
+      }
+      addLog(
+        translate('core.capture.logs.inspectedApp', {
+          pkg: selectedApp,
+          libs: detail?.native_libs?.length || 0,
+          acts: detail?.activities?.length || 0,
+        }),
+        'success'
+      )
+    } catch (e) {
+      addLog(translate('core.capture.logs.inspectAppError', { err: e }), 'error')
+      toast.error(translate('core.capture.toast.inspectAppFailed', { err: e }))
+    } finally {
+      inspectingApp = false
+    }
+  }
+
+  async function pullSelectedApk() {
+    const api = appApi()
+    if (!api?.PullAPK || !selectedDevice || !selectedApp) {
+      toast.warning(translate('core.capture.toast.selectAppFirst'))
+      return
+    }
+    pullingApk = true
+    addLog(translate('core.capture.logs.pullingApk', { pkg: selectedApp }), 'info')
+    try {
+      const localPath = await api.PullAPK(selectedDevice, selectedApp)
+      pulledApkPath = String(localPath || '')
+      pulledApkPkg = selectedApp
+      addLog(translate('core.capture.logs.pulledApk', { pkg: selectedApp, path: pulledApkPath }), 'success')
+      toast.success(translate('core.capture.toast.pulledApk', { pkg: selectedApp }))
+    } catch (e) {
+      addLog(translate('core.capture.logs.pullApkError', { err: e }), 'error')
+      toast.error(translate('core.capture.toast.pullApkFailed', { err: e }))
+    } finally {
+      pullingApk = false
+    }
+  }
+
+  function openPulledApkInStaticRE() {
+    if (!pulledApkPath) return
+    openRELab({
+      subTab: 'jadx',
+      apkPath: pulledApkPath,
+      packageName: pulledApkPkg || selectedApp || '',
+    })
+  }
+
+  async function loadDeviceProcesses() {
+    const api = appApi()
+    if (!api?.ListProcesses || !selectedDevice) {
+      toast.warning(translate('core.capture.toast.selectDeviceFirst'))
+      return
+    }
+    processesLoading = true
+    showProcesses = true
+    try {
+      const procs = await api.ListProcesses(selectedDevice)
+      deviceProcesses = Array.isArray(procs) ? procs : []
+      addLog(translate('core.capture.logs.loadedProcesses', { count: deviceProcesses.length }), 'info')
+    } catch (e) {
+      addLog(translate('core.capture.logs.listProcessesError', { err: e }), 'warn')
+      toast.error(translate('core.capture.toast.listProcessesFailed', { err: e }))
+    } finally {
+      processesLoading = false
+    }
+  }
+
+  function attachProcessInFrida(procName) {
+    if (!procName) return
+    openFridaStudio({
+      serial: selectedDevice,
+      target: procName,
+      mode: 'attach',
+    })
+  }
+
+  async function runLogcat() {
+    const api = appApi()
+    if (!selectedDevice) {
+      toast.warning(translate('core.capture.toast.selectDeviceFirst'))
+      return
+    }
+    if (!api?.RunLogcat) {
+      logcatError = translate('core.capture.console.logcatApiUnavailable')
+      return
+    }
+    logcatLoading = true
+    logcatError = ''
+    try {
+      const out = await api.RunLogcat(selectedDevice, logcatFilter.trim(), Number(logcatLines) || 200)
+      logcatOutput = String(out || '')
+    } catch (e) {
+      logcatError = String(e?.message || e)
+      toast.error(translate('core.capture.toast.logcatFailed', { err: logcatError }))
+    } finally {
+      logcatLoading = false
+    }
+  }
+
+  function clearLogcat() {
+    logcatOutput = ''
+    logcatError = ''
+  }
+
+  function copyLogcat() {
+    if (!logcatOutput) return
+    copyToClipboard(logcatOutput, translate('core.capture.toast.copiedLogcat'))
+  }
+
+  function parentDirOf(path) {
+    const clean = String(path || '').trim()
+    const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
+    return idx > 0 ? clean.slice(0, idx) : clean
+  }
+
+  async function revealPathInSystem(targetPath, preferDir = false) {
+    const raw = String(targetPath || '').trim()
+    if (!raw) return
+    const dest = preferDir ? parentDirOf(raw) : raw
+    const api = appApi()
+    if (api?.OpenFileInSystem) {
+      try {
+        await api.OpenFileInSystem(dest)
+        toast.info(translate('core.capture.toast.revealedInFinder'))
+        return
+      } catch (e) {
+        if (!preferDir && parentDirOf(raw) !== raw) {
+          try {
+            await api.OpenFileInSystem(parentDirOf(raw))
+            toast.info(translate('core.capture.toast.revealedInFinder'))
+            return
+          } catch (_) {}
+        }
+        toast.error(translate('core.capture.toast.actionFailed', { err: e?.message || e }))
+        return
+      }
+    }
+    await copyToClipboard(dest, translate('core.capture.toast.copiedCertPath'))
+  }
+
+  async function exportCACertPem() {
+    const api = appApi()
+    if (!caCertInfo?.path) {
+      await loadCACertInfo()
+    }
+    if (api?.GetCACertPEM) {
+      try {
+        const pem = await api.GetCACertPEM()
+        if (pem) {
+          if (api?.SaveTextWithDialog) {
+            await api.SaveTextWithDialog('cap-ca.crt', pem)
+            toast.success(translate('core.capture.toast.exportedCaPem'))
+            return
+          }
+          await copyToClipboard(pem, translate('core.capture.toast.copiedCaPem'))
+          return
+        }
+      } catch (e) {
+        toast.error(translate('core.capture.toast.actionFailed', { err: e?.message || e }))
+        return
+      }
+    }
+    if (caCertInfo?.path) {
+      await revealPathInSystem(caCertInfo.path, false)
+    } else {
+      toast.warning(translate('core.capture.protection.caLocalMissing'))
+    }
+  }
+
+  function handleLiveTlsError(payload) {
+    if (!payload) return
+    let host = ''
+    let errText = ''
+    let ts = ''
+    if (typeof payload === 'string') {
+      const text = payload.trim()
+      if (!text) return
+      const parts = text.split(/\s+/)
+      host = parts[0] || text
+      errText = text
+    } else if (typeof payload === 'object') {
+      host = String(payload.host || payload.Host || '').trim()
+      errText = String(payload.error || payload.err || payload.message || '').trim()
+      ts = String(payload.timestamp || '').trim()
+    }
+    if (!host) return
+
+    const idx = tlsErrors.findIndex((item) => item.host === host)
+    if (idx >= 0) {
+      const updated = {
+        ...tlsErrors[idx],
+        count: (Number(tlsErrors[idx].count) || 0) + 1,
+        last_error: errText || tlsErrors[idx].last_error || '',
+        timestamp: ts || tlsErrors[idx].timestamp || '',
+      }
+      tlsErrors = [...tlsErrors.slice(0, idx), updated, ...tlsErrors.slice(idx + 1)]
+    } else {
+      tlsErrors = [
+        { host, count: 1, last_error: errText, timestamp: ts },
+        ...tlsErrors,
+      ]
+    }
+    addLog(
+      translate('core.capture.logs.tlsErrorLive', {
+        host,
+        err: errText ? ` (${errText})` : '',
+      }),
+      'warn'
+    )
+  }
+
+  function unpinTlsHostInFrida(host) {
+    openFridaStudio({
+      serial: selectedDevice,
+      target: selectedApp || $activeRECase?.package_name || '',
+      scriptCategory: 'unpin',
+      scriptName: 'Universal SSL Pinning Bypass',
+      scriptDescription: host ? `SSL unpinning for TLS handshake failures on ${host}` : '',
+    })
+  }
+
+  function triggerAIDoctorForTls(host) {
+    deviceSubTab = 'physical'
+    const prevSeq = Number($copilotCaptureDoctorTrigger?.seq) || 0
+    const nextSeq = Math.max(prevSeq + 1, Date.now())
+    copilotCaptureDoctorTrigger.set({
+      device_serial: selectedDevice || '',
+      auto_fix: true,
+      seq: nextSeq,
+    })
+    addLog(translate('core.capture.logs.tlsDoctorTriggered', { host: host || '' }), 'info')
+    tick().then(() => {
+      doctorWrapEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    })
+  }
+
+  function openTlsInspector(host) {
+    openRELab({
+      subTab: 'deobf',
+      deobfView: 'tls',
+      packageName: selectedApp || $activeRECase?.package_name || '',
+    })
+    if (host) {
+      addLog(translate('core.capture.logs.tlsInspectorOpened', { host }), 'info')
+    }
+  }
+
   async function clearTlsErrors() {
     const api = appApi()
     if (!api?.ClearTLSErrors) return
@@ -819,6 +1160,9 @@
     })
     on('proxy:error', (ev) => {
       if (ev?.error) addLog(translate('core.capture.logs.proxyError', { err: ev.error }), 'error')
+    })
+    on('tls:error', (ev) => {
+      handleLiveTlsError(ev)
     })
     on('device:status', (st) => {
       if (!st) return
@@ -1299,12 +1643,14 @@
       </section>
 
       <!-- AI Device Capture Auto-Diagnose & Self-Heal Panel -->
-      <CaptureAIDoctorPanel
-        selectedSerial={selectedDevice}
-        targetPackage={$activeRECase?.package_name || ''}
-        onOpenFrida={() => navigate('frida')}
-        onRefreshDevices={refreshDevices}
-      />
+      <div bind:this={doctorWrapEl}>
+        <CaptureAIDoctorPanel
+          selectedSerial={selectedDevice}
+          targetPackage={$activeRECase?.package_name || ''}
+          onOpenFrida={() => navigate('frida')}
+          onRefreshDevices={refreshDevices}
+        />
+      </div>
 
       <!-- CA Certificate & Companion Guard Safety Card -->
       <section class="cap-card protection-card">
@@ -1350,6 +1696,80 @@
                 <span class="truncate" title={caCertInfo.fingerprint}>
                   {$t('core.capture.protection.caFingerprint')}: {caCertInfo.fingerprint.slice(0, 23)}…
                 </span>
+              {/if}
+            </div>
+
+            <!-- Non-ADB Local CA Export & iOS / Desktop Setup -->
+            <div class="ca-local-bar">
+              {#if caCertInfo?.path}
+                <div class="ca-path-row">
+                  <Icon name="folder" size={12} />
+                  <span
+                    class="ca-path-text mono truncate"
+                    title={maskTooltipPath(caCertInfo.path, $privacyConfig)}
+                  >{maskLocalPath(caCertInfo.path, $privacyConfig)}</span>
+                </div>
+              {/if}
+              <div class="ca-local-actions">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  icon="copy"
+                  disabled={!caCertInfo?.path}
+                  on:click={() => copyToClipboard(caCertInfo?.path || '', translate('core.capture.toast.copiedCertPath'))}
+                >
+                  {$t('core.capture.protection.copyPathBtn')}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  icon="external-link"
+                  disabled={!caCertInfo?.path}
+                  on:click={() => revealPathInSystem(caCertInfo?.path || '', true)}
+                >
+                  {$t('core.capture.protection.revealFolderBtn')}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  icon="download"
+                  on:click={exportCACertPem}
+                >
+                  {$t('core.capture.protection.exportPemBtn')}
+                </Button>
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon={showNonAdbSetup ? 'chevron-up' : 'chevron-down'}
+                  on:click={() => (showNonAdbSetup = !showNonAdbSetup)}
+                >
+                  {$t('core.capture.protection.nonAdbSetupBtn')}
+                </Button>
+              </div>
+
+              {#if showNonAdbSetup}
+                <div class="non-adb-guide">
+                  <div class="guide-item">
+                    <span class="guide-badge">{$t('core.capture.protection.iosGuideTitle')}</span>
+                    <p>{$t('core.capture.protection.iosGuideDesc', { endpoint: effectiveProxyEndpoint })}</p>
+                  </div>
+                  <div class="guide-item">
+                    <span class="guide-badge">{$t('core.capture.protection.desktopGuideTitle')}</span>
+                    <div class="guide-cmd-row">
+                      <code class="guide-cmd mono truncate" title={maskPathsInText(desktopProxyCmd, $privacyConfig)}>
+                        {maskPathsInText(desktopProxyCmd, $privacyConfig)}
+                      </code>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        icon="copy"
+                        iconOnly
+                        title={$t('core.capture.protection.copyCmdTitle')}
+                        on:click={() => copyToClipboard(desktopProxyCmd, translate('core.capture.toast.copiedProxyCmd'))}
+                      />
+                    </div>
+                  </div>
+                </div>
               {/if}
             </div>
 
@@ -1524,7 +1944,7 @@
               </div>
             </div>
 
-            <!-- Quick App Launcher -->
+            <!-- Quick App Launcher & Device RE Tools -->
             <div class="app-launcher">
               <div class="app-launcher-row">
                 <Button variant="ghost" size="xs" icon="box" loading={appsLoading} on:click={loadInstalledApps}>
@@ -1541,6 +1961,222 @@
                   </Button>
                 {/if}
               </div>
+
+              <div class="device-tools-row">
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="eye"
+                  disabled={!selectedDevice || !selectedApp}
+                  loading={inspectingApp}
+                  on:click={inspectSelectedApp}
+                >
+                  {$t('core.capture.tools.inspectApp')}
+                </Button>
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="download"
+                  disabled={!selectedDevice || !selectedApp}
+                  loading={pullingApk}
+                  on:click={pullSelectedApk}
+                >
+                  {$t('core.capture.tools.pullApk')}
+                </Button>
+                <Button
+                  variant="subtle"
+                  size="xs"
+                  icon="list"
+                  disabled={!selectedDevice}
+                  loading={processesLoading}
+                  active={showProcesses}
+                  on:click={() => {
+                    if (showProcesses && deviceProcesses.length > 0) {
+                      showProcesses = false
+                    } else {
+                      loadDeviceProcesses()
+                    }
+                  }}
+                >
+                  {$t('core.capture.tools.processes')}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  icon="file-text"
+                  disabled={!selectedDevice}
+                  on:click={() => {
+                    rightTab = 'logcat'
+                    runLogcat()
+                  }}
+                >
+                  {$t('core.capture.console.logcat')}
+                </Button>
+              </div>
+
+              {#if pulledApkPath}
+                <div class="pulled-apk-banner">
+                  <div class="pulled-apk-info">
+                    <Icon name="check-circle" size={13} />
+                    <span class="mono truncate" title={maskTooltipPath(pulledApkPath, $privacyConfig)}>
+                      {maskLocalPath(pulledApkPath, $privacyConfig)}
+                    </span>
+                  </div>
+                  <div class="pulled-apk-actions">
+                    <Button variant="primary" size="xs" icon="code" on:click={openPulledApkInStaticRE}>
+                      {$t('core.capture.tools.openInStaticRe')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="external-link"
+                      iconOnly
+                      title={$t('core.capture.protection.revealFolderBtn')}
+                      on:click={() => revealPathInSystem(pulledApkPath, false)}
+                    />
+                    <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (pulledApkPath = '')} />
+                  </div>
+                </div>
+              {/if}
+
+              {#if inspectedApp}
+                <div class="app-inspect-card">
+                  <div class="inspect-head">
+                    <div class="inspect-title-row">
+                      <span class="mono fw-600 truncate">{inspectedApp.package}</span>
+                      {#if inspectedApp.version}
+                        <Badge variant="neutral" size="xs" mono>v{inspectedApp.version}</Badge>
+                      {/if}
+                      {#if inspectedApp.debuggable}
+                        <Badge variant="success" size="xs">{$t('core.capture.tools.debuggable')}</Badge>
+                      {/if}
+                    </div>
+                    <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (inspectedApp = null)} />
+                  </div>
+
+                  <div class="inspect-meta mono">
+                    {#if inspectedApp.target_sdk}
+                      <span>targetSdk {inspectedApp.target_sdk}</span>
+                    {/if}
+                    {#if inspectedApp.min_sdk}
+                      <span>minSdk {inspectedApp.min_sdk}</span>
+                    {/if}
+                    {#if inspectedApp.uid}
+                      <span>UID {inspectedApp.uid}</span>
+                    {/if}
+                  </div>
+
+                  <div class="inspect-tabs">
+                    <button
+                      type="button"
+                      class="it-pill"
+                      class:active={appInspectSection === 'libs'}
+                      on:click={() => (appInspectSection = 'libs')}
+                    >
+                      {$t('core.capture.tools.nativeLibs', { count: inspectedApp.native_libs?.length || 0 })}
+                    </button>
+                    <button
+                      type="button"
+                      class="it-pill"
+                      class:active={appInspectSection === 'activities'}
+                      on:click={() => (appInspectSection = 'activities')}
+                    >
+                      {$t('core.capture.tools.activities', { count: inspectedApp.activities?.length || 0 })}
+                    </button>
+                    <button
+                      type="button"
+                      class="it-pill"
+                      class:active={appInspectSection === 'services'}
+                      on:click={() => (appInspectSection = 'services')}
+                    >
+                      {$t('core.capture.tools.services', { count: inspectedApp.services?.length || 0 })}
+                    </button>
+                    <button
+                      type="button"
+                      class="it-pill"
+                      class:active={appInspectSection === 'permissions'}
+                      on:click={() => (appInspectSection = 'permissions')}
+                    >
+                      {$t('core.capture.tools.permissions', { count: inspectedApp.permissions?.length || 0 })}
+                    </button>
+                  </div>
+
+                  <div class="inspect-list mono">
+                    {#if appInspectSection === 'libs'}
+                      {#if inspectedApp.native_libs?.length}
+                        <div class="lib-chips">
+                          {#each inspectedApp.native_libs as lib (lib)}
+                            <span class="lib-chip">{lib}</span>
+                          {/each}
+                        </div>
+                      {:else}
+                        <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                      {/if}
+                    {:else if appInspectSection === 'activities'}
+                      {#if inspectedApp.activities?.length}
+                        {#each inspectedApp.activities.slice(0, 40) as act, i (`a-${i}`)}
+                          <div class="inspect-row truncate" title={act}>{act}</div>
+                        {/each}
+                      {:else}
+                        <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                      {/if}
+                    {:else if appInspectSection === 'services'}
+                      {#if inspectedApp.services?.length}
+                        {#each inspectedApp.services.slice(0, 40) as svc, i (`s-${i}`)}
+                          <div class="inspect-row truncate" title={svc}>{svc}</div>
+                        {/each}
+                      {:else}
+                        <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                      {/if}
+                    {:else if inspectedApp.permissions?.length}
+                      {#each inspectedApp.permissions.slice(0, 50) as perm, i (`p-${i}`)}
+                        <div class="inspect-row truncate" title={perm}>{perm}</div>
+                      {/each}
+                    {:else}
+                      <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                    {/if}
+                  </div>
+                </div>
+              {/if}
+
+              {#if showProcesses}
+                <div class="proc-panel">
+                  <div class="proc-head">
+                    <span class="proc-title">{$t('core.capture.tools.processesTitle', { count: filteredProcesses.length })}</span>
+                    <div class="proc-head-actions">
+                      <input
+                        type="text"
+                        class="cap-input proc-search mono"
+                        bind:value={processFilter}
+                        placeholder={$t('core.capture.tools.filterProcesses')}
+                      />
+                      <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={processesLoading} on:click={loadDeviceProcesses} />
+                      <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showProcesses = false)} />
+                    </div>
+                  </div>
+                  <div class="proc-list mono">
+                    {#if filteredProcesses.length === 0}
+                      <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                    {:else}
+                      {#each filteredProcesses.slice(0, 80) as proc (`${proc.pid}-${proc.name}`)}
+                        <div class="proc-row">
+                          <span class="proc-pid tabular-nums">{proc.pid}</span>
+                          <span class="proc-user truncate">{proc.user}</span>
+                          <span class="proc-name truncate" title={proc.name}>{proc.name}</span>
+                          <button
+                            type="button"
+                            class="proc-frida-btn"
+                            title={$t('core.capture.tools.attachFridaTitle')}
+                            on:click={() => attachProcessInFrida(proc.name)}
+                          >
+                            <Icon name="zap" size={11} />
+                          </button>
+                        </div>
+                      {/each}
+                    {/if}
+                  </div>
+                </div>
+              {/if}
             </div>
           </div>
         {:else}
@@ -1603,6 +2239,21 @@
               <Badge variant="warning" size="xs">{tlsErrors.length}</Badge>
             {/if}
           </button>
+
+          <button
+            class="ctab"
+            class:active={rightTab === 'logcat'}
+            role="tab"
+            aria-selected={rightTab === 'logcat'}
+            type="button"
+            on:click={() => (rightTab = 'logcat')}
+          >
+            <Icon name="file-text" size={13} />
+            <span>{$t('core.capture.console.logcat')}</span>
+            {#if logcatRows.length > 0}
+              <span class="ctab-count mono tabular-nums">{logcatRows.length}</span>
+            {/if}
+          </button>
         </div>
 
         <div class="console-actions">
@@ -1627,6 +2278,9 @@
             <Button variant="ghost" size="xs" icon="trash" on:click={clearTlsErrors}>
               {$t('core.capture.console.clearAlerts')}
             </Button>
+          {:else if rightTab === 'logcat'}
+            <Button variant="ghost" size="xs" icon="copy" iconOnly disabled={!logcatOutput} title={$t('core.capture.console.copyLogcatTitle')} on:click={copyLogcat} />
+            <Button variant="ghost" size="xs" icon="trash" iconOnly disabled={!logcatOutput && !logcatError} title={$t('core.capture.console.clearLogcatTitle')} on:click={clearLogcat} />
           {/if}
         </div>
       </div>
@@ -1704,14 +2358,115 @@
                 <Icon name="info" size={14} />
                 <span>{$t('core.capture.console.tlsBanner')}</span>
               </div>
-              {#each tlsErrors as item}
+              {#each tlsErrors as item (item.host)}
                 <div class="tls-row">
-                  <span class="mono truncate">{item.host}</span>
-                  <Badge variant="danger" size="xs" mono>{$t('core.capture.console.tlsFailures', { count: item.count })}</Badge>
+                  <div class="tls-row-main">
+                    <div class="tls-row-top">
+                      <span class="mono truncate fw-600">{item.host}</span>
+                      <Badge variant="danger" size="xs" mono>{$t('core.capture.console.tlsFailures', { count: item.count })}</Badge>
+                    </div>
+                    {#if item.last_error}
+                      <div class="tls-err-sub mono truncate" title={item.last_error}>{item.last_error}</div>
+                    {/if}
+                  </div>
+                  <div class="tls-row-actions">
+                    <Button
+                      variant="subtle"
+                      size="xs"
+                      icon="zap"
+                      title={$t('core.capture.console.tlsFridaUnpinTitle')}
+                      on:click={() => unpinTlsHostInFrida(item.host)}
+                    >
+                      {$t('core.capture.console.tlsFridaUnpin')}
+                    </Button>
+                    <Button
+                      variant="subtle"
+                      size="xs"
+                      icon="sparkles"
+                      title={$t('core.capture.console.tlsAiDoctorTitle')}
+                      on:click={() => triggerAIDoctorForTls(item.host)}
+                    >
+                      {$t('core.capture.console.tlsAiDoctor')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="shield"
+                      title={$t('core.capture.console.tlsInspectorTitle')}
+                      on:click={() => openTlsInspector(item.host)}
+                    >
+                      {$t('core.capture.console.tlsInspector')}
+                    </Button>
+                  </div>
                 </div>
               {/each}
             </div>
           {/if}
+        {:else if rightTab === 'logcat'}
+          <div class="logcat-pane">
+            <div class="logcat-toolbar">
+              <div class="mini-search logcat-filter-box">
+                <Icon name="filter" size={12} />
+                <input
+                  type="text"
+                  bind:value={logcatFilter}
+                  placeholder={$t('core.capture.console.logcatFilterPlaceholder')}
+                  on:keydown={(e) => e.key === 'Enter' && runLogcat()}
+                />
+                {#if logcatFilter}
+                  <button type="button" class="mini-clear" on:click={() => (logcatFilter = '')}>
+                    <Icon name="x" size={11} />
+                  </button>
+                {/if}
+              </div>
+              <select class="cap-input logcat-lines-select mono" bind:value={logcatLines} aria-label={$t('core.capture.console.logcatLinesAria')}>
+                {#each [100, 200, 500, 1000] as n}
+                  <option value={n}>{$t('core.capture.console.logcatLinesOpt', { count: n })}</option>
+                {/each}
+              </select>
+              <Button
+                variant="primary"
+                size="xs"
+                icon="refresh"
+                disabled={!selectedDevice}
+                loading={logcatLoading}
+                on:click={runLogcat}
+              >
+                {$t('core.capture.console.logcatPull')}
+              </Button>
+            </div>
+
+            {#if !selectedDevice}
+              <EmptyState
+                icon="smartphone"
+                title={$t('core.capture.console.logcatNoDeviceTitle')}
+                description={$t('core.capture.console.logcatNoDeviceDesc')}
+                compact
+              />
+            {:else if logcatError}
+              <div class="logcat-err-box mono">
+                <Icon name="alert-circle" size={13} />
+                <span>{logcatError}</span>
+              </div>
+            {:else if logcatRows.length === 0}
+              <EmptyState
+                icon="file-text"
+                title={$t('core.capture.console.logcatEmptyTitle')}
+                description={$t('core.capture.console.logcatEmptyDesc')}
+                compact
+              >
+                <Button variant="secondary" size="xs" icon="refresh" loading={logcatLoading} on:click={runLogcat}>
+                  {$t('core.capture.console.logcatPull')}
+                </Button>
+              </EmptyState>
+            {:else}
+              <div class="log-stream logcat-stream mono">
+                {#each logcatRows as line, idx (idx)}
+                  <div class="logcat-line {logcatLevelClass(line)}">{maskPathsInText(line, $privacyConfig)}</div>
+                {/each}
+              </div>
+            {/if}
+          </div>
         {/if}
       </div>
     </section>
@@ -2744,6 +3499,400 @@
     background: var(--bg-app);
     border: 1px solid var(--border-subtle);
     font-size: var(--text-xs);
+    flex-wrap: wrap;
+  }
+
+  .tls-row-main {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1 1 180px;
+  }
+
+  .tls-row-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .tls-err-sub {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .tls-row-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .fw-600 {
+    font-weight: 600;
+  }
+
+  /* Non-ADB Local CA Export & Setup */
+  .ca-local-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--border-subtle);
+  }
+
+  .ca-path-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+
+  .ca-path-text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .ca-local-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .non-adb-guide {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .guide-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .guide-item p {
+    margin: 0;
+    line-height: 1.45;
+    color: var(--text-muted);
+  }
+
+  .guide-badge {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-primary);
+  }
+
+  .guide-cmd-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 7px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    min-width: 0;
+  }
+
+  .guide-cmd {
+    flex: 1;
+    min-width: 0;
+    font-size: 10.5px;
+    color: var(--text-primary);
+  }
+
+  /* Device RE Tools: Inspect App, Pull APK, Processes */
+  .app-launcher {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .device-tools-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .pulled-apk-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--status-success-bg);
+    border: 1px solid var(--status-success-border);
+    color: var(--status-success);
+    font-size: 11px;
+  }
+
+  .pulled-apk-info {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .pulled-apk-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .app-inspect-card,
+  .proc-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-app);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .inspect-head,
+  .proc-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .inspect-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+  }
+
+  .inspect-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .inspect-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .it-pill {
+    padding: 2px 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-muted);
+    font-size: 10.5px;
+    cursor: pointer;
+    transition: all var(--transition-fast);
+  }
+
+  .it-pill:hover {
+    color: var(--text-primary);
+    border-color: var(--border-default);
+  }
+
+  .it-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .inspect-list,
+  .proc-list {
+    max-height: 150px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .lib-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .lib-chip {
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+    color: var(--text-primary);
+  }
+
+  .inspect-row {
+    padding: 2px 4px;
+    border-radius: var(--radius-xs);
+  }
+
+  .inspect-row:hover {
+    background: var(--bg-subtle);
+  }
+
+  .inspect-empty {
+    font-size: 11px;
+    color: var(--text-faint);
+  }
+
+  .proc-title {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .proc-head-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .proc-search {
+    width: 112px;
+    height: 22px;
+    font-size: 11px;
+    padding: 0 6px;
+  }
+
+  .proc-row {
+    display: grid;
+    grid-template-columns: 46px 68px minmax(0, 1fr) 22px;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 4px;
+    border-radius: var(--radius-xs);
+  }
+
+  .proc-row:hover {
+    background: var(--bg-subtle);
+  }
+
+  .proc-pid {
+    color: var(--text-faint);
+  }
+
+  .proc-user {
+    color: var(--text-muted);
+  }
+
+  .proc-name {
+    color: var(--text-primary);
+  }
+
+  .proc-frida-btn {
+    border: none;
+    background: transparent;
+    color: var(--accent);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 2px;
+    border-radius: var(--radius-xs);
+  }
+
+  .proc-frida-btn:hover {
+    background: var(--accent-soft);
+  }
+
+  /* Logcat Tab */
+  .logcat-pane {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .logcat-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 12px;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+    flex-wrap: wrap;
+  }
+
+  .logcat-filter-box {
+    flex: 1 1 160px;
+  }
+
+  .logcat-filter-box input {
+    width: 100%;
+  }
+
+  .logcat-lines-select {
+    height: 24px;
+    padding: 0 6px;
+    font-size: 11px;
+  }
+
+  .logcat-err-box {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 12px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--status-danger-bg);
+    border: 1px solid var(--status-danger-border);
+    color: var(--status-danger);
+    font-size: var(--text-xs);
+  }
+
+  .logcat-stream {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .logcat-line {
+    white-space: pre-wrap;
+    word-break: break-all;
+    padding: 1px 4px;
+    border-radius: 2px;
+    color: var(--text-secondary);
+  }
+
+  .logcat-line.lc-err {
+    color: var(--status-danger);
+  }
+
+  .logcat-line.lc-warn {
+    color: var(--status-warning);
+  }
+
+  .logcat-line.lc-dbg {
+    color: var(--text-muted);
   }
 
   /* Responsive polish for 900x650 compact desktop window */

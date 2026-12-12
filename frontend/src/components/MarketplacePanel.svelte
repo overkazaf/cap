@@ -14,10 +14,11 @@
     { id: 'android', icon: 'smartphone' },
     { id: 'web', icon: 'globe' },
     { id: 'ios', icon: 'cpu' },
-    { id: 'miniprogram', icon: 'box' },
+    { id: 'miniapp', icon: 'puzzle' },
+    { id: 'desktop', icon: 'terminal' },
   ]
 
-  const DOMAIN_FILTERS = ['all', 'media', 'commerce', 'social', 'mobility', 'ticketing']
+  const DOMAIN_FILTERS = ['all', 'media', 'commerce', 'social', 'mobility', 'ticketing', 'protocol']
 
   const DELIVERABLE_KEYS = [
     { id: 'captureChain', icon: 'activity' },
@@ -102,14 +103,26 @@
     {
       id: 'CASE-MKT-07',
       key: 'ticketingMini',
-      platform: 'miniprogram',
+      platform: 'miniapp',
       domain: 'ticketing',
       difficulty: 'A',
       expert: 'Expert #0x5E',
       deliverables: ['captureChain', 'localScript', 'gatewayVerified', 'auditReport'],
       highlightKeys: ['h1', 'h2', 'h3'],
       briefKeys: ['s1', 's2', 's3', 's4'],
-      keywords: 'miniprogram wxs h5 ticketing risk queue anti-replay',
+      keywords: 'miniapp miniprogram wxapkg wxs h5 ticketing risk queue anti-replay',
+    },
+    {
+      id: 'CASE-MKT-08',
+      key: 'desktopClient',
+      platform: 'desktop',
+      domain: 'protocol',
+      difficulty: 'S',
+      expert: 'Expert #0xE4',
+      deliverables: ['captureChain', 'localScript', 'gatewayVerified', 'auditReport'],
+      highlightKeys: ['h1', 'h2', 'h3'],
+      briefKeys: ['s1', 's2', 's3', 's4'],
+      keywords: 'desktop electron asar native pe elf mach-o ipc grpc binary protocol signer',
     },
   ]
 
@@ -152,31 +165,40 @@
     searchQuery = ''
   }
 
+  function normalizeMarketplacePlatform(raw) {
+    const clean = String(raw || '').trim().toLowerCase()
+    return clean === 'miniprogram' ? 'miniapp' : clean
+  }
+
   function platformIcon(platform) {
-    switch (platform) {
+    switch (normalizeMarketplacePlatform(platform)) {
       case 'android':
         return 'smartphone'
       case 'web':
         return 'globe'
       case 'ios':
         return 'cpu'
-      case 'miniprogram':
-        return 'box'
+      case 'miniapp':
+        return 'puzzle'
+      case 'desktop':
+        return 'terminal'
       default:
         return 'layers'
     }
   }
 
   function platformBadgeVariant(platform) {
-    switch (platform) {
+    switch (normalizeMarketplacePlatform(platform)) {
       case 'android':
         return 'success'
       case 'web':
         return 'info'
       case 'ios':
         return 'purple'
-      case 'miniprogram':
+      case 'miniapp':
         return 'accent'
+      case 'desktop':
+        return 'warning'
       default:
         return 'neutral'
     }

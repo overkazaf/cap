@@ -15,7 +15,7 @@ registerMessages('marketplace', {
       publishCta: 'Publish My Case & Consult (Coming Soon)',
       publishCtaTooltip: 'Expert onboarding and case publishing are opening soon. Join Discord for early access.',
       statsCases: '{count} Showcase Cases',
-      statsPlatforms: '4 Platforms Covered',
+      statsPlatforms: '5 Platforms Covered',
       statsCompliance: '100% Desensitized',
     },
     waitlist: {
@@ -39,7 +39,8 @@ registerMessages('marketplace', {
         android: 'Android',
         web: 'Web',
         ios: 'iOS',
-        miniprogram: 'Mini-Program',
+        miniapp: 'MiniApp',
+        desktop: 'Desktop',
       },
       domains: {
         all: 'All Domains',
@@ -48,6 +49,7 @@ registerMessages('marketplace', {
         social: 'Social Community',
         mobility: 'Local & Mobility',
         ticketing: 'Ticketing & Risk',
+        protocol: 'Desktop & Protocol',
       },
     },
     card: {
@@ -188,21 +190,39 @@ registerMessages('marketplace', {
         },
       },
       ticketingMini: {
-        title: 'Tier-1 Ticketing Mini-Program & H5 Risk Engine',
+        title: 'Tier-1 Ticketing MiniApp & H5 Risk Engine',
         summary:
-          'Mini-program package unpacking, WXS/H5 obfuscated signature recovery, and anti-replay timestamp token restoration for event inventory and queue APIs.',
+          'MiniApp wxapkg unpacking, WXS/H5 obfuscated signature recovery, and anti-replay timestamp token restoration for event inventory and queue APIs.',
         highlights: {
-          h1: 'Mini-Program Package & WXS Tracing',
+          h1: 'MiniApp wxapkg Unpack & WXS Tracing',
           h2: 'H5 Obfuscated Sign & Anti-Replay',
           h3: 'High-Concurrency Queue Protocol Parity',
         },
         sla: '< 12h',
         tier: 'Tier-A · Case Consultation',
         brief: {
-          s1: 'Capture: Record mini-program WebView/H5 traffic and map nonce/timestamp dependencies.',
+          s1: 'Capture: Record miniapp WebView/H5 traffic and map nonce/timestamp dependencies.',
           s2: 'Reverse: Decompile WXS modules and recover salted H5 request signature pipeline.',
           s3: 'Emulate: Generate clean standalone Node/Python signer with skew-safe clock sync.',
           s4: 'Publish: Verify gateway route responses and attach reproducible test vectors.',
+        },
+      },
+      desktopClient: {
+        title: 'Enterprise Desktop Client & Binary Protocol Suite',
+        summary:
+          'Electron ASAR unpacking, native C++/Rust addon disassembly, and custom gRPC/binary session signing restoration for desktop client workloads.',
+        highlights: {
+          h1: 'Electron ASAR & Native Addon RE',
+          h2: 'Local IPC / gRPC Mutual Auth Framing',
+          h3: 'Cross-Platform Local Protocol Signer',
+        },
+        sla: '< 8h',
+        tier: 'Tier-S · Architecture Review',
+        brief: {
+          s1: 'Capture: Intercept system proxy and local gRPC streams to map signed RPC envelopes.',
+          s2: 'Reverse: Unpack ASAR bundles and analyze native PE/ELF/Mach-O signing addons in r2.',
+          s3: 'Emulate: Reconstruct deterministic session token derivation in standalone Python/Node.',
+          s4: 'Publish: Bind desktop signer worker to CAP Gateway and pass 4D parity checks.',
         },
       },
     },
@@ -222,7 +242,7 @@ registerMessages('marketplace', {
       publishCta: '发布我的案例接单（即将开放）',
       publishCtaTooltip: '专家入驻与案例发布功能即将开放，欢迎加入官方 Discord 社区获取抢先体验资格。',
       statsCases: '{count} 个脱敏示范案例',
-      statsPlatforms: '覆盖 4 大主流端',
+      statsPlatforms: '覆盖 5 大主流端',
       statsCompliance: '100% 脱敏合规',
     },
     waitlist: {
@@ -246,7 +266,8 @@ registerMessages('marketplace', {
         android: 'Android',
         web: 'Web',
         ios: 'iOS',
-        miniprogram: '小程序',
+        miniapp: '小程序',
+        desktop: '桌面端',
       },
       domains: {
         all: '全部领域',
@@ -255,6 +276,7 @@ registerMessages('marketplace', {
         social: '社交种草',
         mobility: '本地生活与出行',
         ticketing: '票务与风控',
+        protocol: '桌面与协议',
       },
     },
     card: {
@@ -410,6 +432,24 @@ registerMessages('marketplace', {
           s2: '逆向：反编译 WXS 模块并还原加盐 H5 请求签名构造流程。',
           s3: '模拟：产出具备时钟偏移保护的轻量级 Node/Python 本地签名脚本。',
           s4: '发布：通过 CAP 网关回放校验并附带可复现测试向量集。',
+        },
+      },
+      desktopClient: {
+        title: '企业级桌面客户端与二进制协议套件',
+        summary:
+          '覆盖 Electron ASAR 解包、原生 C++/Rust 扩展逆向分析及自定义 gRPC/二进制会话签名还原，打造跨平台桌面协议本地签名管线。',
+        highlights: {
+          h1: 'Electron ASAR 与原生扩展模块逆向',
+          h2: '本地 IPC / gRPC 双向鉴权帧解析',
+          h3: '跨平台桌面协议本地签名器还原',
+        },
+        sla: '< 8 小时',
+        tier: 'Tier-S · 架构诊断咨询',
+        brief: {
+          s1: '抓包：拦截系统代理与本地 gRPC 数据流，映射带签名的 RPC 封包结构。',
+          s2: '逆向：解包 ASAR 资源并使用 r2 分析原生 PE/ELF/Mach-O 签名扩展库。',
+          s3: '模拟：在独立 Python/Node 脚本中重建确定性会话令牌派生流程。',
+          s4: '发布：将桌面端签名器接入 CAP 网关并通过 4D 协议一致性校验。',
         },
       },
     },

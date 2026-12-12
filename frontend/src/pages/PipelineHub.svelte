@@ -35,7 +35,13 @@
   import { copilotRunning } from '../lib/copilotState.js'
   import { reHarnessRunning } from '../lib/reHarnessState.js'
   import { navigate } from '../lib/navigation.js'
-  import { workspacesList, activeWorkspace, refreshWorkspaces } from '../lib/workspaceState.js'
+  import {
+    workspacesList,
+    activeWorkspace,
+    refreshWorkspaces,
+    switchWorkspace,
+    workspaceTerminalUseCwd,
+  } from '../lib/workspaceState.js'
   import { pkgVaultItems, refreshPackages } from '../lib/pkgVaultState.js'
   import { privacyConfig, maskLocalPath, maskTooltipPath, maskPathsInText } from '../lib/privacyState.js'
   import {
@@ -836,8 +842,8 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     try {
       const detail = await a.GetFlowDetail(parityFlowId)
       if (destroyed || !detail) return
-      if (!recentFlows.some((fl) => fl?.id === parityFlowId)) {
-        recentFlows = [
+      if (!flows.some((fl) => fl?.id === parityFlowId)) {
+        flows = [
           {
             id: parityFlowId,
             method: detail.method || 'HTTP',
@@ -845,7 +851,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
             path: detail.path || detail.url || '',
             status: detail.status || 0,
           },
-          ...recentFlows,
+          ...flows,
         ]
       }
       const candidates = []
@@ -876,7 +882,15 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         parityField = candidates[0].field
         parityExpected = candidates[0].value
       }
-    } catch (_) {}
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(
+          translate('pipeline.errors.flowDetailFailed', {
+            error: err?.message || String(err || 'unknown'),
+          }),
+        )
+      }
+    }
   }
 
   function applyQuickField(item) {
@@ -1133,8 +1147,98 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     }
   }
 
+  async function handlePickNewCaseTarget() {
+    const a = api()
+    try {
+      let picked = ''
+      if (typeof a?.OpenFileDialog === 'function') {
+        picked = String(
+          (await a.OpenFileDialog(translate('pipeline.modal.pickTargetTitle'), [
+            '*.apk',
+            '*.xapk',
+            '*.apks',
+            '*.ipa',
+            '*.wxapkg',
+            '*.har',
+            '*.so',
+            '*.dylib',
+            '*.dll',
+            '*.exe',
+          ])) || '',
+        ).trim()
+      } else if (typeof a?.PickAPKFile === 'function') {
+        picked = String((await a.PickAPKFile()) || '').trim()
+      } else {
+        toast.warning(translate('pipeline.errors.filePickerUnavailable'))
+        return
+      }
+      if (destroyed || !picked) return
+      const suggestedName = basename(picked).replace(
+        /\.(apk|xapk|apks|ipa|wxapkg|har|so|dylib|dll|exe)$/i,
+        '',
+      )
+      newCaseForm = {
+        ...newCaseForm,
+        target_apk: picked,
+        name: newCaseForm.name.trim() ? newCaseForm.name : suggestedName,
+      }
+    } catch (e) {
+      if (!destroyed) {
+        toast.error(translate('pipeline.errors.apkScanFailed', { error: e?.message || e }))
+      }
+    }
+  }
+
+  async function handlePickNewCaseBinary() {
+    const a = api()
+    if (typeof a?.OpenFileDialog !== 'function') {
+      toast.warning(translate('pipeline.errors.filePickerUnavailable'))
+      return
+    }
+    try {
+      const picked = String(
+        (await a.OpenFileDialog(translate('pipeline.modal.pickBinaryTitle'), [
+          '*.so',
+          '*.dylib',
+          '*.dll',
+          '*.dex',
+          '*.bin',
+        ])) || '',
+      ).trim()
+      if (destroyed || !picked) return
+      newCaseForm = {
+        ...newCaseForm,
+        target_so: picked,
+      }
+    } catch (e) {
+      if (!destroyed) {
+        toast.error(String(e?.message || e))
+      }
+    }
+  }
+
+  async function handleWorkspaceOpenTerminal(ws) {
+    const wsId = String(ws?.id || '').trim()
+    try {
+      if (wsId && wsId !== String($activeWorkspace?.id || '').trim()) {
+        await switchWorkspace(wsId)
+      }
+      if (wsId || $activeWorkspace?.id) {
+        workspaceTerminalUseCwd.set(true)
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(String(err?.message || err))
+      }
+    }
+    navigate('terminal')
+  }
+
   function handlePackageBindAndIntake(pkg, boundCase = null) {
-    const apkPath = String(pkg?.file_path || boundCase?.target_apk || $activeRECase?.target_apk || '').trim()
+    const isAndroid = String(pkg?.platform || '').toLowerCase() === 'android'
+    const apkPath = String(
+      (isAndroid ? pkg?.file_path : '') || boundCase?.target_apk || $activeRECase?.target_apk || '',
+    ).trim()
     const targetSo = String(pkg?.primary_so || boundCase?.target_so || $activeRECase?.target_so || '').trim()
     if (apkPath) intakeApkPath = apkPath
     if (targetSo) intakeTargetSo = targetSo
@@ -1144,9 +1248,12 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
 
   function handlePackageLaunchSwarm(pkg, boundCase = null) {
     const caseId = String(pkg?.case_id || boundCase?.id || $activeRECase?.id || '').trim()
+    if (pkg?.platform) {
+      setActiveTargetPlatform(pkg.platform, caseId || effectivePlatformWorkspaceId)
+    }
     const name = String(pkg?.name || pkg?.file_name || 'target').trim()
     const pkgId = String(pkg?.package_name || pkg?.file_name || name).trim()
-    const soName = String(pkg?.primary_so || 'native binaries').trim()
+    const soName = String(pkg?.primary_so || pkg?.format || 'core modules').trim()
     const goal = translate('pkgVault.pipelineActions.swarmGoalTemplate', {
       name,
       pkg: pkgId,
@@ -2772,7 +2879,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     <div class="hub-scroll">
       <WorkspaceHubPanel
         onOpenSwarm={(ws) => openAISwarmDrawer({ caseId: ws?.id || $activeRECase?.id || '' })}
-        onOpenTerminal={() => navigate('terminal')}
+        onOpenTerminal={handleWorkspaceOpenTerminal}
         onSelectOverview={() => pipelineHubTab.set('overview')}
       />
     </div>
@@ -2823,6 +2930,14 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
             <Button
               variant="secondary"
               size="sm"
+              icon="folder"
+              on:click={handlePickNewCaseTarget}
+            >
+              {$t('pipeline.modal.browseBtn')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
               icon="search"
               loading={scanningNewApk}
               on:click={handleScanNewApk}
@@ -2870,13 +2985,23 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         <div class="two-col">
           <div class="field-group">
             <label class="field-label" for="modal-target-so">{$t('pipeline.modal.targetSoLabel')}</label>
-            <input
-              id="modal-target-so"
-              type="text"
-              class="cap-input mono"
-              bind:value={newCaseForm.target_so}
-              placeholder={$t('pipeline.modal.targetSoPlaceholder')}
-            />
+            <div class="inline-action-row">
+              <input
+                id="modal-target-so"
+                type="text"
+                class="cap-input mono flex-1"
+                bind:value={newCaseForm.target_so}
+                placeholder={$t('pipeline.modal.targetSoPlaceholder')}
+              />
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="folder"
+                on:click={handlePickNewCaseBinary}
+              >
+                {$t('pipeline.modal.browseBtn')}
+              </Button>
+            </div>
           </div>
           <div class="field-group">
             <label class="field-label" for="modal-domain">{$t('pipeline.modal.domainLabel')}</label>

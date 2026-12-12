@@ -39,7 +39,7 @@
   --space-6: 24px;
 
   /* Layout metrics */
-  --topbar-height: 42px;
+  --topbar-height: 38px;
   --statusbar-height: 26px;
   --sidebar-width-compact: 58px;
   --sidebar-width-expanded: 196px;
@@ -264,6 +264,39 @@ textarea {
 }
 
 .cap-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.cap-textarea {
+  width: 100%;
+  min-height: 68px;
+  padding: 8px 10px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  resize: vertical;
+  outline: none;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.cap-textarea::placeholder {
+  color: var(--text-faint);
+}
+
+.cap-textarea:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.cap-textarea:focus {
+  border-color: var(--accent);
+  box-shadow: var(--focus-ring);
+}
+
+.cap-textarea:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }

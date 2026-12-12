@@ -1,4 +1,5 @@
 import { writable, derived, get } from 'svelte/store'
+import { uiPrimitives } from './locales/uiPrimitives.js'
 
 export const LOCALE_STORAGE_KEY = 'cap-locale'
 
@@ -153,3 +154,6 @@ export async function syncLocaleFromSettings() {
   } catch (_) {}
   return get(locale)
 }
+
+// Register shared UI primitives locale namespace automatically
+registerMessages('ui', uiPrimitives)

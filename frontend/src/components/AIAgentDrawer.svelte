@@ -65,6 +65,7 @@
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
   import Button from './Button.svelte'
+  import SegmentedTabs from './ui/SegmentedTabs.svelte'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
@@ -1115,6 +1116,37 @@
       unsubCopilotEvent = null
     }
   })
+  $: drawerModeTabs = [
+    {
+      id: 'copilot',
+      label: $t('copilot.drawer.tab'),
+      icon: 'sparkles',
+      dot: $copilotRunning,
+      dotTone: 'accent',
+      pulse: $copilotRunning,
+    },
+    {
+      id: 'single',
+      label: $t('aiSwarm.drawer.singleTab'),
+      icon: 'cpu',
+      dot: $aiAgentRunning,
+      dotTone: 'accent',
+      pulse: $aiAgentRunning,
+    },
+    {
+      id: 'swarm',
+      label: $t('aiSwarm.drawer.swarmTab'),
+      icon: 'zap',
+      dot: $aiSwarmRunning,
+      dotTone: 'success',
+      pulse: $aiSwarmRunning,
+    },
+  ]
+
+  $: agentModeTabs = [
+    { id: 'auto', label: $t('aiAgent.mode.auto'), disabled: $aiAgentRunning },
+    { id: 'step', label: $t('aiAgent.mode.step'), disabled: $aiAgentRunning },
+  ]
 </script>
 
 <svelte:window on:keydown={handleKeydown} />
@@ -1155,53 +1187,15 @@
             </h2>
 
             <!-- Segmented Copilot | Single Agent | Concurrent Swarm Switcher -->
-            <div
-              class="drawer-mode-switcher"
-              role="tablist"
-              aria-label={$t('aiSwarm.drawer.modeAria')}
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={$aiDrawerMode === 'copilot'}
-                class="drawer-mode-btn"
-                class:active={$aiDrawerMode === 'copilot'}
-                on:click={() => aiDrawerMode.set('copilot')}
-              >
-                <Icon name="sparkles" size={11} />
-                <span>{$t('copilot.drawer.tab')}</span>
-                {#if $copilotRunning}
-                  <span class="mode-live-dot copilot" aria-hidden="true"></span>
-                {/if}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={$aiDrawerMode === 'single'}
-                class="drawer-mode-btn"
-                class:active={$aiDrawerMode === 'single'}
-                on:click={() => aiDrawerMode.set('single')}
-              >
-                <Icon name="cpu" size={11} />
-                <span>{$t('aiSwarm.drawer.singleTab')}</span>
-                {#if $aiAgentRunning}
-                  <span class="mode-live-dot" aria-hidden="true"></span>
-                {/if}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={$aiDrawerMode === 'swarm'}
-                class="drawer-mode-btn"
-                class:active={$aiDrawerMode === 'swarm'}
-                on:click={() => aiDrawerMode.set('swarm')}
-              >
-                <Icon name="zap" size={11} />
-                <span>{$t('aiSwarm.drawer.swarmTab')}</span>
-                {#if $aiSwarmRunning}
-                  <span class="mode-live-dot swarm" aria-hidden="true"></span>
-                {/if}
-              </button>
+            <div class="drawer-mode-wrap">
+              <SegmentedTabs
+                items={drawerModeTabs}
+                active={$aiDrawerMode}
+                variant="segmented"
+                size="xs"
+                ariaLabel={$t('aiSwarm.drawer.modeAria')}
+                on:change={(e) => aiDrawerMode.set(e.detail.id)}
+              />
             </div>
 
             {#if $aiDrawerMode === 'single' && sessionStatus}
@@ -1399,26 +1393,13 @@
                 </span>
               </div>
               <div class="mode-right-controls">
-                <div class="mode-toggle" role="group" aria-label={$t('aiAgent.mode.label')}>
-                  <button
-                    type="button"
-                    class="mode-btn"
-                    class:active={mode === 'auto'}
-                    disabled={$aiAgentRunning}
-                    on:click={() => (mode = 'auto')}
-                  >
-                    {$t('aiAgent.mode.auto')}
-                  </button>
-                  <button
-                    type="button"
-                    class="mode-btn"
-                    class:active={mode === 'step'}
-                    disabled={$aiAgentRunning}
-                    on:click={() => (mode = 'step')}
-                  >
-                    {$t('aiAgent.mode.step')}
-                  </button>
-                </div>
+                <SegmentedTabs
+                  items={agentModeTabs}
+                  bind:active={mode}
+                  variant="segmented"
+                  size="xs"
+                  ariaLabel={$t('aiAgent.mode.label')}
+                />
                 {#if hasCachedSession || $aiAgentRunning}
                   <button
                     type="button"
@@ -2455,66 +2436,9 @@
     color: var(--accent);
   }
 
-  .drawer-mode-switcher {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
-    border: 1px solid var(--border-subtle);
+  .drawer-mode-wrap {
     margin-left: 4px;
     flex-shrink: 0;
-  }
-
-  .drawer-mode-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 9px;
-    border-radius: calc(var(--radius-sm) - 2px);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background var(--transition-fast), color var(--transition-fast), box-shadow var(--transition-fast);
-  }
-
-  .drawer-mode-btn:hover {
-    color: var(--text-primary);
-  }
-
-  .drawer-mode-btn.active {
-    background: var(--bg-elevated);
-    border-color: var(--border-subtle);
-    color: var(--text-primary);
-    font-weight: 600;
-    box-shadow: var(--shadow-sm);
-  }
-
-  .mode-live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--accent);
-    animation: drawerModePulse 1.4s ease-in-out infinite;
-  }
-
-  .mode-live-dot.swarm {
-    background: var(--status-success);
-  }
-
-  .mode-live-dot.copilot {
-    background: var(--accent);
-  }
-
-  @keyframes drawerModePulse {
-    0%, 100% { opacity: 1; transform: scale(1); }
-    50% { opacity: 0.4; transform: scale(0.82); }
   }
 
   .swarm-drawer-host,
@@ -2894,49 +2818,6 @@
   .mode-desc {
     font-size: var(--text-xs);
     color: var(--text-secondary);
-  }
-
-  .mode-toggle {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px;
-    border-radius: var(--radius-md);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    gap: 2px;
-    flex-shrink: 0;
-  }
-
-  .mode-btn {
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    padding: 5px 10px;
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-    transition:
-      background var(--transition-fast),
-      color var(--transition-fast),
-      border-color var(--transition-fast);
-  }
-
-  .mode-btn:hover:not(:disabled):not(.active) {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-  }
-
-  .mode-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .mode-btn:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
   }
 
   /* Active Case Context Strip */

@@ -3,7 +3,8 @@
   import '../lib/locales/copilot.js'
   import { t, translate } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard, formatCount, formatDuration, formatTime } from '../lib/format.js'
+  import { formatCount, formatDuration, formatTime } from '../lib/format.js'
+  import { copyTextWithFeedback } from '../lib/exportUtils.js'
   import { parseMarkdownBlocks, parseInlineTokens } from '../lib/markdown.js'
   import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
   import {
@@ -57,6 +58,7 @@
   } from '../lib/copilotState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
+  import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
 
   export let caseId = ''
   export let activeModule = ''
@@ -101,9 +103,6 @@
 
   // Resolve active case & module reactively
   $: effectiveCaseId = String(caseId || $activeWorkspace?.case_id || $activeRECase?.id || '').trim()
-  $: effectiveWorkspaceName = String(
-    $activeWorkspace?.name || $activeRECase?.name || ''
-  ).trim()
   $: effectiveModule = normalizeCopilotModule(activeModule || $copilotContextModule || 'flows')
   $: moduleIcon = getModuleIcon(effectiveModule)
   $: moduleLabel = $t(`copilot.modules.${effectiveModule}`)
@@ -569,11 +568,6 @@
         <span class="ctx-strong">{moduleLabel}</span>
       </span>
 
-      <span class="ctx-pill workspace-pill truncate" title={effectiveWorkspaceName || $t('copilot.header.workspaceFallback')}>
-        <Icon name="folder" size={11} />
-        <span class="truncate">{effectiveWorkspaceName || $t('copilot.header.workspaceFallback')}</span>
-      </span>
-
       {#if totalTokens > 0}
         <span class="ctx-pill token-pill mono tabular-nums">
           {$t('copilot.header.tokensMeta', { total: formatCount(totalTokens) })}
@@ -729,7 +723,11 @@
                         class="icon-ghost-btn"
                         title={$t('copilot.message.copy')}
                         aria-label={$t('copilot.message.copy')}
-                        on:click={() => copyToClipboard(msg.content, translate('copilot.message.copied'))}
+                        on:click={() =>
+                          copyTextWithFeedback(msg.content, {
+                            maskPrivacy: Boolean($privacyConfig?.enabled),
+                            label: translate('copilot.message.copied'),
+                          })}
                       >
                         <Icon name="copy" size={12} />
                       </button>
@@ -904,23 +902,13 @@
                             </table>
                           </div>
                         {:else if block.type === 'code' || block.type === 'mermaid'}
-                          <div class="code-block">
-                            <div class="code-block-head">
-                              <span class="code-lang mono">
-                                {block.type === 'mermaid' ? 'mermaid' : block.lang || 'text'}
-                              </span>
-                              <button
-                                type="button"
-                                class="icon-ghost-btn"
-                                title={$t('copilot.message.copyCode')}
-                                aria-label={$t('copilot.message.copyCode')}
-                                on:click={() => copyToClipboard(block.code, translate('copilot.message.copiedCode'))}
-                              >
-                                <Icon name="copy" size={11} />
-                              </button>
-                            </div>
-                            <pre class="code-pre mono">{block.code}</pre>
-                          </div>
+                          <CodePayloadViewer
+                            content={block.code}
+                            language={block.type === 'mermaid' ? 'mermaid' : block.lang || 'text'}
+                            compact={true}
+                            wrap={false}
+                            maxHeight="280px"
+                          />
                         {:else if block.type === 'blockquote'}
                           <blockquote class="md-blockquote">
                             {#each block.paragraphs as para, pIdx (pIdx)}
@@ -1556,10 +1544,6 @@
   .ctx-strong {
     font-weight: 600;
     color: var(--text-primary);
-  }
-
-  .workspace-pill {
-    max-width: 150px;
   }
 
   .token-pill {
@@ -2331,37 +2315,6 @@
 
   .md-link:hover {
     color: var(--accent-hover);
-  }
-
-  .code-block {
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    overflow: hidden;
-  }
-
-  .code-block-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 4px 8px;
-    background: var(--bg-subtle);
-    border-bottom: 1px solid var(--border-subtle);
-  }
-
-  .code-lang {
-    font-size: var(--text-2xs);
-    color: var(--text-muted);
-    text-transform: lowercase;
-  }
-
-  .code-pre {
-    padding: 8px 10px;
-    font-size: var(--text-xs);
-    line-height: var(--leading-normal);
-    color: var(--text-primary);
-    overflow-x: auto;
-    white-space: pre;
   }
 
   /* Executable Actions Bar */

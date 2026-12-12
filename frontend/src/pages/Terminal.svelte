@@ -1,5 +1,6 @@
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
+  import { slide } from 'svelte/transition'
   import '../lib/locales/tools.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { isMac, MOD_LABEL } from '../lib/shortcuts.js'
@@ -7,8 +8,10 @@
   import Badge from '../components/Badge.svelte'
   import Button from '../components/Button.svelte'
   import Kbd from '../components/Kbd.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard, formatDuration, formatTime } from '../lib/format.js'
+  import { formatDuration, formatTime } from '../lib/format.js'
+  import { saveTextArtifact, copyTextWithFeedback } from '../lib/exportUtils.js'
   import {
     activeWorkspace,
     workspaceTerminalUseCwd,
@@ -48,6 +51,8 @@
   let lastAutoScrollKey = ''
   let lastRunningTabKey = ''
   let proxyPort = '8080'
+  let userToggledPresets = false
+  let savingTranscript = false
 
   function parsePortFromSettings(s) {
     if (!s || typeof s !== 'object') return '8080'
@@ -105,6 +110,15 @@
   $: showPresets = $terminalState.showPresets
   $: wordWrap = $terminalState.wordWrap
   $: activeTab = $activeTerminalTab
+  $: tabItems = tabs.map((tab) => ({
+    id: tab.id,
+    label: tab.label,
+    icon: 'terminal',
+    dot: Boolean(tab.running),
+    dotTone: 'accent',
+    pulse: Boolean(tab.running),
+    count: tab.blocks?.length > 0 ? tab.blocks.length : undefined,
+  }))
   $: presets = buildPresetSpecs(proxyPort).map((p) => ({
     ...p,
     label:
@@ -169,12 +183,21 @@
   }
 
   function executeCommand(rawCmd, targetTabId = activeTabId) {
+    const clean = String(rawCmd || '').trim()
+    if (clean && showPresets && !userToggledPresets) {
+      toggleTerminalPresets(false)
+    }
     return executeTerminalCommand(rawCmd, targetTabId).then((res) => {
       if (mounted && res?.cleared) {
         focusPrompt()
       }
       return res
     })
+  }
+
+  function handleTogglePresets() {
+    userToggledPresets = true
+    toggleTerminalPresets()
   }
 
   async function stopActiveCommand(targetTabId = activeTabId) {
@@ -246,24 +269,53 @@
   function copyBlockOutput(block, pCfg) {
     if (!block) return
     const raw = stripAnsiCodes(block.output || block.cmd || '')
-    const safe = pCfg?.enabled ? maskPathsInText(raw, pCfg) : raw
-    copyToClipboard(safe, translate('tools.terminal.toast.blockCopied'))
+    void copyTextWithFeedback(raw, {
+      maskPrivacy: Boolean(pCfg?.enabled),
+      label: translate('tools.terminal.toast.blockCopied'),
+    })
   }
 
-  function copySessionTranscript() {
-    if (!activeTab || activeTab.blocks.length === 0) {
-      toast.info(translate('tools.terminal.toast.nothingToCopy'))
-      return
-    }
-    const pCfg = $privacyConfig
-    const raw = activeTab.blocks
+  function buildSessionTranscript(tab) {
+    if (!tab || !Array.isArray(tab.blocks) || tab.blocks.length === 0) return ''
+    return tab.blocks
       .map((b) => {
         const cleanOut = stripAnsiCodes(b.output || '')
         return `$ ${b.cmd}${cleanOut ? '\n' + cleanOut : ''}`
       })
       .join('\n\n')
-    const safeText = pCfg?.enabled ? maskPathsInText(raw, pCfg) : raw
-    copyToClipboard(safeText, translate('tools.terminal.toast.transcriptCopied'))
+  }
+
+  function copySessionTranscript() {
+    const raw = buildSessionTranscript(activeTab)
+    if (!raw) {
+      toast.info(translate('tools.terminal.toast.nothingToCopy'))
+      return
+    }
+    void copyTextWithFeedback(raw, {
+      maskPrivacy: Boolean($privacyConfig?.enabled),
+      label: translate('tools.terminal.toast.transcriptCopied'),
+    })
+  }
+
+  async function saveSessionTranscript() {
+    const raw = buildSessionTranscript(activeTab)
+    if (!raw) {
+      toast.info(translate('tools.terminal.toast.nothingToCopy'))
+      return
+    }
+    if (savingTranscript) return
+    savingTranscript = true
+    try {
+      const safeLabel = String(activeTab?.label || 'session').replace(/[^a-zA-Z0-9_-]/g, '_')
+      await saveTextArtifact({
+        filename: `cap-terminal-${safeLabel}.log`,
+        content: raw,
+        mime: 'text/plain;charset=utf-8',
+        maskPrivacy: Boolean($privacyConfig?.enabled),
+      })
+    } finally {
+      savingTranscript = false
+    }
   }
 
   function handleViewportClick() {
@@ -313,6 +365,9 @@
   onMount(() => {
     mounted = true
     ensureDefaultTerminalTab()
+    if (activeTab?.blocks?.length > 0 && showPresets && !userToggledPresets) {
+      toggleTerminalPresets(false)
+    }
     loadTerminalSettings()
     window.addEventListener('keydown', handleGlobalKey)
     scrollToBottom()
@@ -329,32 +384,27 @@
 <div class="terminal-page">
   <!-- Session Tab Bar & Controls -->
   <div class="term-chrome">
-    <div class="tabs-strip" role="tablist">
-      {#each tabs as tab (tab.id)}
-        <div class="tab-pill" class:active={tab.id === activeTabId}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab.id === activeTabId}
-            class="tab-select"
-            on:click={() => selectTab(tab.id)}
-          >
-            <Icon name="terminal" size={12} />
-            <span class="mono">{tab.label}</span>
-            {#if tab.running}
-              <span class="tab-running-dot"></span>
-            {/if}
-          </button>
-          <button
-            type="button"
-            class="tab-close"
-            title={tabs.length > 1 ? $t('tools.terminal.closeSessionTitle') : $t('tools.terminal.clearSessionTitle')}
-            on:click={() => closeTab(tab.id)}
-          >
-            <Icon name="x" size={11} />
-          </button>
-        </div>
-      {/each}
+    <div class="tabs-strip">
+      <SegmentedTabs
+        items={tabItems}
+        active={activeTabId}
+        variant="pill"
+        size="xs"
+        ariaLabel={$t('tools.terminal.welcomeTitle')}
+        on:change={(e) => selectTab(e.detail.id)}
+      />
+
+      {#if activeTab}
+        <button
+          type="button"
+          class="tab-close"
+          title={tabs.length > 1 ? $t('tools.terminal.closeSessionTitle') : $t('tools.terminal.clearSessionTitle')}
+          aria-label={tabs.length > 1 ? $t('tools.terminal.closeSessionTitle') : $t('tools.terminal.clearSessionTitle')}
+          on:click={() => closeTab(activeTab.id)}
+        >
+          <Icon name="x" size={11} />
+        </button>
+      {/if}
 
       <button type="button" class="tab-add" on:click={addTab} title={$t('tools.terminal.newTabTitle', { mod: MOD_LABEL })}>
         <Icon name="plus" size={13} />
@@ -388,8 +438,8 @@
         size="xs"
         icon="sparkles"
         active={showPresets}
-        title={$t('tools.terminal.presetsToggleTitle')}
-        on:click={() => toggleTerminalPresets()}
+        title={showPresets ? $t('ui.hidePresets') : $t('ui.showPresets')}
+        on:click={handleTogglePresets}
       >
         {$t('tools.terminal.presetsBtn')}
       </Button>
@@ -416,6 +466,17 @@
       <Button
         variant="ghost"
         size="xs"
+        icon="download"
+        loading={savingTranscript}
+        disabled={!activeTab?.blocks?.length}
+        title={$t('tools.terminal.saveTranscriptTitle')}
+        on:click={saveSessionTranscript}
+      >
+        {$t('tools.terminal.saveTranscript')}
+      </Button>
+      <Button
+        variant="ghost"
+        size="xs"
         icon="trash"
         disabled={!activeTab?.blocks?.length}
         title={$t('tools.terminal.clearTitle')}
@@ -426,9 +487,9 @@
     </div>
   </div>
 
-  <!-- Quick Command Presets Strip -->
+  <!-- Quick Command Presets Strip (auto-collapses after first command) -->
   {#if showPresets}
-    <div class="presets-bar">
+    <div class="presets-bar" transition:slide={{ duration: 140 }}>
       <span class="presets-label">{$t('tools.terminal.quickCommands')}</span>
       <div class="presets-list">
         {#each presets as p}
@@ -641,66 +702,24 @@
   .tabs-strip {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     overflow-x: auto;
     min-width: 0;
-  }
-
-  .tab-pill {
-    display: inline-flex;
-    align-items: center;
-    height: 26px;
-    border-radius: var(--radius-sm);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    transition: all var(--transition-fast);
-  }
-
-  .tab-pill:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .tab-pill.active {
-    background: var(--bg-active);
-    border-color: var(--accent-border);
-    color: var(--text-primary);
-  }
-
-  .tab-select {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 100%;
-    padding: 0 6px 0 8px;
-    border: none;
-    background: transparent;
-    color: inherit;
-    font-size: var(--text-xs);
-    cursor: pointer;
-  }
-
-  .tab-running-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--accent);
-    animation: cap-pulse 1.2s ease-in-out infinite;
   }
 
   .tab-close {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 18px;
-    height: 18px;
-    margin-right: 4px;
-    border: none;
+    width: 22px;
+    height: 22px;
+    border: 1px solid transparent;
     border-radius: var(--radius-xs);
     background: transparent;
     color: var(--text-faint);
     cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast);
   }
 
   .tab-close:hover {

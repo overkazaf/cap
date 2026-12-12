@@ -582,6 +582,8 @@ registerMessages('tools', {
       wrapToggleTitle: 'Toggle line wrapping',
       copyAll: 'Copy All',
       copyAllTitle: 'Copy full session transcript',
+      saveTranscript: 'Save',
+      saveTranscriptTitle: 'Save session transcript to file',
       clearBtn: 'Clear',
       clearTitle: 'Clear output (Ctrl+L)',
       quickCommands: 'Quick commands',
@@ -622,6 +624,11 @@ registerMessages('tools', {
     settings: {
       sidebarTitle: 'Preferences',
       navAria: 'Preference categories',
+      navGroups: {
+        general: 'General',
+        workbench: 'RE Workbench',
+        automation: 'Automation',
+      },
       sections: {
         appearance: { label: 'Appearance', desc: 'Language, theme & font' },
         proxy: { label: 'Proxy & Certs', desc: 'Listener & TLS CA' },
@@ -1383,6 +1390,8 @@ registerMessages('tools', {
       wrapToggleTitle: '切换输出自动换行',
       copyAll: '复制全部',
       copyAllTitle: '复制当前会话完整输出记录',
+      saveTranscript: '保存记录',
+      saveTranscriptTitle: '将当前会话输出记录保存为本地文件',
       clearBtn: '清屏',
       clearTitle: '清空屏幕（Ctrl+L）',
       quickCommands: '快捷诊断',
@@ -1423,6 +1432,11 @@ registerMessages('tools', {
     settings: {
       sidebarTitle: '偏好设置',
       navAria: '偏好设置分类',
+      navGroups: {
+        general: '常规',
+        workbench: '逆向工作台',
+        automation: '自动化',
+      },
       sections: {
         appearance: { label: '外观与语言', desc: '语言、主题与字号' },
         proxy: { label: '代理与证书', desc: '监听地址与 TLS CA' },

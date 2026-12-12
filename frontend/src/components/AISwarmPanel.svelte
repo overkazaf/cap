@@ -13,7 +13,6 @@
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatCount, formatDuration, formatTime } from '../lib/format.js'
   import {
-    ONESHOT_DEFAULT_STATIC_ROLES,
     createDefaultIntelPolicy,
     normalizeIntelPolicy,
     getIntelSourceMeta,
@@ -93,6 +92,9 @@
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
   import EmptyState from './EmptyState.svelte'
+  import CollapsibleDrawer from './ui/CollapsibleDrawer.svelte'
+  import ToggleSwitch from './ui/ToggleSwitch.svelte'
+  import { saveTextArtifact } from '../lib/exportUtils.js'
   import AISwarmSynthesisCard from './AISwarmSynthesisCard.svelte'
   import AISwarmCallGraph from './AISwarmCallGraph.svelte'
   import AISwarmAuditArchive from './AISwarmAuditArchive.svelte'
@@ -294,10 +296,11 @@
   $: totalTokens =
     Number(session?.total_tokens) || totalPromptTokens + totalCompletionTokens
 
-  $: canLaunch = Boolean(
-    !launching && !$aiSwarmRunning && enabledProfiles.length > 0 && selectedRoles.length > 0,
-  )
   $: showStickyFollowUp = Boolean(!$aiSwarmRunning && session)
+  $: masterConsoleVisible = Boolean(
+    (!fullscreen && drawerMasterExpanded) ||
+      (fullscreen && (warroomLayout === 'master' || masterDeckOpen)),
+  )
 
   // Conversational thread, pending blockers & active materials
   $: effectiveTargetAPK = String(
@@ -1073,20 +1076,6 @@
     return $t(getSwarmRoleMeta(roleId).shortKey)
   }
 
-  function selectSetupExecutionMode(modeId) {
-    if ($aiSwarmRunning) return
-    executionMode = modeId
-    if (modeId === 'oneshot') {
-      const cur = normalizeIntelPolicy(intelPolicy)
-      intelPolicy = {
-        ...cur,
-        enabled: true,
-        auto_scout_first: true,
-      }
-      selectedRoles = [...ONESHOT_DEFAULT_STATIC_ROLES]
-    }
-  }
-
   async function handleInspectLeadDoc(item) {
     const url = String(item?.url || '').trim()
     if (!url) return
@@ -1267,48 +1256,25 @@
 
   async function handleExportCallGraphHTML({ html = '', filename = 'cap-callchain.html' } = {}) {
     if (!html) return
-    const saveDialog = api()?.SaveTextWithDialog
-    if (typeof saveDialog === 'function') {
-      try {
-        const savedPath = await saveDialog(filename, html)
-        if (destroyed) return
-        if (savedPath) {
-          toast.success(
-            translate('callGraph.toast.htmlSaved', {
-              path: maskLocalPath(String(savedPath), $privacyConfig, { isDir: false }),
-            }),
-          )
-        }
-        return
-      } catch (err) {
-        if (!destroyed) {
-          toast.error(
-            translate('callGraph.toast.htmlExportFailed', {
-              error: err?.message || String(err),
-            }),
-          )
-        }
-        return
+    const res = await saveTextArtifact({
+      filename,
+      content: html,
+      mime: 'text/html;charset=utf-8',
+      silent: true,
+    })
+    if (destroyed || res?.cancelled) return
+    if (res?.saved) {
+      if (res.method === 'native' && res.path) {
+        toast.success(
+          translate('callGraph.toast.htmlSaved', {
+            path: maskLocalPath(String(res.path), $privacyConfig, { isDir: false }),
+          }),
+        )
+      } else {
+        toast.success(translate('callGraph.toast.htmlExported'))
       }
-    }
-
-    try {
-      const blob = new Blob([html], { type: 'text/html;charset=utf-8' })
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      link.href = url
-      link.download = filename
-      document.body.appendChild(link)
-      link.click()
-      document.body.removeChild(link)
-      setTimeout(() => URL.revokeObjectURL(url), 1200)
-      toast.success(translate('callGraph.toast.htmlExported'))
-    } catch (err) {
-      toast.error(
-        translate('callGraph.toast.htmlExportFailed', {
-          error: err?.message || String(err),
-        }),
-      )
+    } else if (res?.error) {
+      toast.error(translate('callGraph.toast.htmlExportFailed', { error: res.error }))
     }
   }
 
@@ -2127,39 +2093,6 @@
     }
   }
 
-  function toggleRoleSelection(roleId) {
-    if (selectedRoles.includes(roleId)) {
-      selectedRoles = selectedRoles.filter((id) => id !== roleId)
-    } else {
-      const ordered = SWARM_ROLE_IDS.filter(
-        (id) => id === roleId || selectedRoles.includes(id),
-      )
-      selectedRoles = ordered
-    }
-  }
-
-  function setRoleModel(roleId, profileId) {
-    roleModels = {
-      ...roleModels,
-      [roleId]: String(profileId || '').trim(),
-    }
-  }
-
-  function toggleInfiniteMode() {
-    if ($aiSwarmRunning) return
-    infiniteMode = !infiniteMode
-    if (infiniteMode) {
-      maxStepsPerAgent = SWARM_STEPS_UNLIMITED
-    } else if (maxStepsPerAgent === SWARM_STEPS_UNLIMITED) {
-      maxStepsPerAgent = 30
-    }
-  }
-
-  function toggleReporterEnabled() {
-    if ($aiSwarmRunning) return
-    reporterEnabled = !reporterEnabled
-  }
-
   function toggleBriefingExpanded() {
     briefingExpanded = !briefingExpanded
     briefingUserToggled = true
@@ -2277,10 +2210,6 @@
       if (text) payload[roleId] = text
     }
     return payload
-  }
-
-  function handleToggleFullscreen() {
-    aiDrawerFullscreen.update((v) => !v)
   }
 
   async function handlePlanSwarmTasks() {
@@ -2979,7 +2908,8 @@
       bbSubmitting = false
       bbSubmittingPhase = ''
       savedNoteSessionId = ''
-      setupExpanded = true
+      setupExpanded = false
+      drawerMasterExpanded = true
       toast.success(translate('aiSwarm.toast.cleared'))
     } catch (err) {
       if (!destroyed) {
@@ -3453,6 +3383,24 @@
           </button>
         {/if}
 
+        {#if session && showMemoryButton && masterConsoleVisible}
+          <button
+            type="button"
+            class="strip-btn"
+            class:active={workingMemoryOpen}
+            aria-expanded={workingMemoryOpen}
+            title={$t('aiSwarm.memory.title')}
+            on:click={() => (workingMemoryOpen = !workingMemoryOpen)}
+          >
+            <Icon name="layers" size={11} />
+            <span>
+              {compactionCount > 0
+                ? $t('aiSwarm.milestones.compactionBtn', { count: compactionCount })
+                : $t('aiSwarm.milestones.memoryBtn')}
+            </span>
+          </button>
+        {/if}
+
         <button
           type="button"
           class="strip-btn"
@@ -3473,7 +3421,8 @@
           class:active={setupExpanded}
           on:click={() => (setupExpanded = !setupExpanded)}
         >
-          <span>{$t('aiSwarm.warroom.advancedSetupBtn')}</span>
+          <Icon name="sliders" size={11} />
+          <span>{$t('ui.advancedOptions')}</span>
           <Icon name={setupExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
         </button>
 
@@ -3564,14 +3513,14 @@
     </header>
   {/if}
 
-  <!-- Slim 5-Stage Live Milestone Progress Strip + Expandable Working Memory Inspector -->
-  {#if session && (!fullscreen || workingMemoryOpen)}
+  <!-- Slim 5-Stage Live Milestone Progress Strip (hidden when Master Console 4-Phase Rail is visible) + Expandable Working Memory Inspector -->
+  {#if session && ((!fullscreen && !masterConsoleVisible) || workingMemoryOpen)}
     <div
       class="milestone-rail-wrap"
       class:compact-rail={compact}
       class:fullscreen-drawer={fullscreen}
     >
-      {#if !fullscreen}
+      {#if !fullscreen && !masterConsoleVisible}
       <div class="milestone-strip" aria-label={$t('aiSwarm.milestones.ariaLabel')}>
         <div class="milestone-chips">
           {#each milestoneItems as item, mIdx (item.key)}
@@ -3796,7 +3745,7 @@
             onBroadcastCommand={handleBroadcastCommand}
             onFocusRole={handleFocusRole}
             onInspectStage={openStageDossier}
-            onOpenFullscreen={handleToggleFullscreen}
+            onApplyGoalPreset={applyGoalPreset}
             onPickAPK={handlePickAPK}
             onToggleDevicePicker={handleToggleDevicePicker}
           />
@@ -3819,412 +3768,186 @@
       {/if}
     {/if}
 
-    <!-- Section 1: Expert 4-Role Swarm Setup (In compact/fullscreen mode, only shown when expanded via top strip) -->
-    {#if !compact || setupExpanded}
-      <section
-        class="surface-section setup-section"
-        class:collapsed={!compact && !setupExpanded}
-        class:fullscreen-drawer={fullscreen}
-        class:no-session={fullscreen && !session}
-      >
-        {#if !compact}
-          <div class="section-bar">
-            <div class="section-bar-left">
-              <Icon name="sliders" size={13} />
-              <span class="section-title">{$t('aiSwarm.setup.title')}</span>
-              {#if !setupExpanded}
-                <span class="muted-summary mono">{collapsedSummaryText}</span>
-              {:else}
-                <span class="tonal-pill v-neutral mono">
-                  {$t('aiSwarm.setup.rolesSelected', { count: selectedRoles.length })}
-                </span>
-              {/if}
-            </div>
-            <div class="section-bar-right">
-              {#if !setupExpanded && goal}
-                <span class="collapsed-goal truncate" title={goal}>{goal}</span>
-              {/if}
-              <button
-                type="button"
-                class="section-toggle-btn"
-                on:click={() => (setupExpanded = !setupExpanded)}
-              >
-                <span>{setupExpanded ? $t('aiSwarm.setup.collapse') : $t('aiSwarm.setup.expand')}</span>
-                <Icon name={setupExpanded ? 'chevron-up' : 'chevron-down'} size={12} />
-              </button>
-            </div>
-          </div>
-        {/if}
-
-        {#if setupExpanded}
-          <div class="setup-body" class:has-top-divider={!compact}>
-            <!-- Mission Goal + 1-Click Full Lifecycle Preset -->
-            <div class="goal-block">
-              <div class="field-head">
-                <label class="field-label" for="swarm-goal-input">
-                  {$t('aiSwarm.setup.goalLabel')}
-                </label>
+    <!-- Section 1: Compact Advanced Swarm Options Drawer (Non-duplicated settings only; Mission/Mode/Roles live in AISwarmMasterConsole) -->
+    <CollapsibleDrawer
+      bind:open={setupExpanded}
+      title={$t('ui.advancedOptions')}
+      subtitle={compactSummaryText}
+      icon="sliders"
+      compact={true}
+      maxHeight={fullscreen ? '42vh' : ''}
+    >
+      <div class="setup-body">
+        <!-- Compact Control Row: Max Concurrency, Max Steps, Synthesis Model -->
+        <div class="controls-bar">
+          <div class="control-group">
+            <span class="control-label">{$t('aiSwarm.setup.concurrencyLabel')}</span>
+            <div class="pill-group">
+              {#each SWARM_CONCURRENCY_OPTIONS as n (n)}
                 <button
                   type="button"
-                  class="subtle-action-btn"
+                  class="mini-pill mono"
+                  class:active={maxConcurrency === n}
                   disabled={$aiSwarmRunning}
-                  on:click={applyGoalPreset}
+                  on:click={() => (maxConcurrency = n)}
                 >
-                  <Icon name="zap" size={11} />
-                  <span>{$t('aiSwarm.setup.presetBtn')}</span>
+                  {n}∥
                 </button>
-              </div>
-              <textarea
-                id="swarm-goal-input"
-                class="cap-input goal-textarea"
-                rows={compact ? 2 : 3}
+              {/each}
+            </div>
+          </div>
+
+          <div class="control-group">
+            <label class="control-label" for="swarm-steps-select">
+              {$t('aiSwarm.setup.stepsLabel')}
+            </label>
+            <select
+              id="swarm-steps-select"
+              class="cap-input compact-select mono"
+              disabled={$aiSwarmRunning}
+              bind:value={maxStepsPerAgent}
+            >
+              {#each SWARM_STEP_OPTIONS as stepOpt (stepOpt)}
+                <option value={stepOpt}>{$t('aiSwarm.setup.stepsFinite', { n: stepOpt })}</option>
+              {/each}
+              <option value={SWARM_STEPS_UNLIMITED}>{$t('aiSwarm.setup.stepsUnlimited')}</option>
+            </select>
+          </div>
+
+          <div class="control-group">
+            <label class="control-label" for="swarm-synth-select">
+              {$t('aiSwarm.setup.synthesisModelLabel')}
+            </label>
+            <select
+              id="swarm-synth-select"
+              class="cap-input compact-select"
+              disabled={$aiSwarmRunning}
+              bind:value={synthesisProfileId}
+            >
+              <option value="">{$t('aiSwarm.setup.modelAuto')}</option>
+              {#each enabledProfiles as profile (profile.id)}
+                <option value={profile.id}>{profileOptionLabel(profile)}</option>
+              {/each}
+            </select>
+          </div>
+        </div>
+
+        <!-- Sidecar Progress Reporter -->
+        <div class="sidecar-config-row" class:enabled={reporterEnabled}>
+          <div class="sidecar-config-top">
+            <div class="infinite-mode-copy">
+              <span class="sidecar-config-title">
+                <Icon name="radar" size={12} />
+                <span>{$t('aiSwarm.setup.reporterTitle')}</span>
+              </span>
+              <span class="infinite-mode-hint">{$t('aiSwarm.setup.reporterHint')}</span>
+            </div>
+            <div class="infinite-mode-control">
+              <span class="infinite-mode-state">
+                {reporterEnabled
+                  ? $t('aiSwarm.setup.reporterOn')
+                  : $t('aiSwarm.setup.reporterOff')}
+              </span>
+              <ToggleSwitch
+                bind:checked={reporterEnabled}
                 disabled={$aiSwarmRunning}
-                placeholder={$t('aiSwarm.setup.goalPlaceholder')}
-                bind:value={goal}
-              ></textarea>
+                size="xs"
+                ariaLabel={$t('aiSwarm.setup.reporterTitle')}
+              />
             </div>
+          </div>
 
-            <!-- 4 Specialist Role Cards Grid with Per-Role Model Picker -->
-            <div class="roles-section">
-              <div class="field-head">
-                <span class="field-label">{$t('aiSwarm.setup.rolesHeader')}</span>
-                {#if selectedRoles.length === 0}
-                  <span class="warn-hint">{$t('aiSwarm.setup.selectRoleHint')}</span>
-                {:else}
-                  <span class="tonal-pill v-neutral mono">
-                    {$t('aiSwarm.setup.rolesSelected', { count: selectedRoles.length })}
-                  </span>
-                {/if}
-              </div>
-
-              <div class="role-cards-grid" class:compact-grid={compact}>
-                {#each SWARM_ROLES as roleMeta (roleMeta.id)}
-                  {@const checked = selectedRoles.includes(roleMeta.id)}
-                  <div
-                    class="role-card tone-{roleMeta.tone}"
-                    class:selected={checked}
-                  >
-                    <div class="role-card-top">
-                      <label class="role-toggle-label">
-                        <input
-                          type="checkbox"
-                          class="role-checkbox"
-                          checked={checked}
-                          disabled={$aiSwarmRunning}
-                          on:change={() => toggleRoleSelection(roleMeta.id)}
-                        />
-                        <span class="phase-num mono">{roleMeta.phaseLabel}</span>
-                        <span class="role-icon-wrap tone-{roleMeta.tone}">
-                          <Icon name={roleMeta.icon} size={12} />
-                        </span>
-                        <span class="role-name">{$t(roleMeta.titleKey)}</span>
-                      </label>
-                    </div>
-
-                    {#if !compact}
-                      <p class="role-desc">{$t(roleMeta.descKey)}</p>
-                    {/if}
-
-                    <div class="role-model-row">
-                      <label class="role-model-label" for={`role-model-${roleMeta.id}`}>
-                        {$t('aiSwarm.setup.modelLabel')}
-                      </label>
-                      <select
-                        id={`role-model-${roleMeta.id}`}
-                        class="cap-input role-model-select"
-                        disabled={!checked || $aiSwarmRunning}
-                        value={roleModels[roleMeta.id] || ''}
-                        on:change={(e) => setRoleModel(roleMeta.id, e.currentTarget.value)}
-                      >
-                        <option value="">{$t('aiSwarm.setup.modelAuto')}</option>
-                        {#each enabledProfiles as profile (profile.id)}
-                          <option value={profile.id}>{profileOptionLabel(profile)}</option>
-                        {/each}
-                      </select>
-                    </div>
-                  </div>
-                {/each}
-              </div>
-            </div>
-
-            <!-- Infinite Session Mode & Sidecar Progress Reporter Row -->
-            <div class="setup-toggles-stack">
-              <div class="infinite-mode-row" class:enabled={infiniteMode}>
-                <div class="infinite-mode-copy">
-                  <span class="infinite-mode-title">{$t('aiSwarm.setup.infiniteTitle')}</span>
-                  <span class="infinite-mode-hint">{$t('aiSwarm.setup.infiniteHint')}</span>
-                </div>
-                <div class="infinite-mode-control">
-                  <span class="infinite-mode-state">
-                    {infiniteMode ? $t('aiSwarm.setup.infiniteOn') : $t('aiSwarm.setup.infiniteOff')}
-                  </span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={infiniteMode}
-                    aria-label={$t('aiSwarm.setup.infiniteTitle')}
-                    class="aurora-switch"
-                    class:checked={infiniteMode}
-                    disabled={$aiSwarmRunning}
-                    on:click={toggleInfiniteMode}
-                  >
-                    <span class="aurora-switch-thumb"></span>
-                  </button>
-                </div>
-              </div>
-
-              <div class="sidecar-config-row" class:enabled={reporterEnabled}>
-                <div class="sidecar-config-top">
-                  <div class="infinite-mode-copy">
-                    <span class="sidecar-config-title">
-                      <Icon name="radar" size={12} />
-                      <span>{$t('aiSwarm.setup.reporterTitle')}</span>
-                    </span>
-                    <span class="infinite-mode-hint">{$t('aiSwarm.setup.reporterHint')}</span>
-                  </div>
-                  <div class="infinite-mode-control">
-                    <span class="infinite-mode-state">
-                      {reporterEnabled
-                        ? $t('aiSwarm.setup.reporterOn')
-                        : $t('aiSwarm.setup.reporterOff')}
-                    </span>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={reporterEnabled}
-                      aria-label={$t('aiSwarm.setup.reporterTitle')}
-                      class="aurora-switch"
-                      class:checked={reporterEnabled}
-                      disabled={$aiSwarmRunning}
-                      on:click={toggleReporterEnabled}
-                    >
-                      <span class="aurora-switch-thumb"></span>
-                    </button>
-                  </div>
-                </div>
-
-                {#if reporterEnabled}
-                  <div class="sidecar-config-options">
-                    <div class="sidecar-opt-group">
-                      <span class="sidecar-opt-label">{$t('aiSwarm.setup.reporterIntervalLabel')}</span>
-                      <div class="pill-group">
-                        {#each SWARM_REPORTER_INTERVALS as sec (sec)}
-                          <button
-                            type="button"
-                            class="mini-pill reporter-interval-pill mono tabular-nums"
-                            class:active={reporterIntervalSec === sec}
-                            disabled={$aiSwarmRunning}
-                            on:click={() => (reporterIntervalSec = sec)}
-                          >
-                            {$t('aiSwarm.setup.reporterIntervalValue', { sec })}
-                          </button>
-                        {/each}
-                      </div>
-                    </div>
-
-                    <div class="sidecar-opt-group sidecar-model-group">
-                      <label class="sidecar-opt-label" for="swarm-reporter-model-select">
-                        {$t('aiSwarm.setup.reporterModelLabel')}
-                      </label>
-                      <select
-                        id="swarm-reporter-model-select"
-                        class="cap-input sidecar-model-select"
-                        disabled={$aiSwarmRunning}
-                        bind:value={reporterProfileId}
-                      >
-                        <option value="">{$t('aiSwarm.setup.reporterModelAuto')}</option>
-                        {#each enabledProfiles as profile (profile.id)}
-                          <option value={profile.id}>{profileOptionLabel(profile)}</option>
-                        {/each}
-                      </select>
-                    </div>
-                  </div>
-                {/if}
-              </div>
-            </div>
-
-            <!-- Compact Control Row: Mode, Concurrency, Steps, Synthesis Model -->
-            <div class="controls-bar">
-              <div class="control-group mode-group">
-                <span class="control-label">{$t('aiSwarm.setup.modeLabel')}</span>
-                <div class="segmented mode-segmented">
-                  <button
-                    type="button"
-                    class="seg-btn"
-                    class:active={executionMode === 'oneshot'}
-                    disabled={$aiSwarmRunning}
-                    on:click={() => selectSetupExecutionMode('oneshot')}
-                  >
-                    <Icon name="sparkles" size={11} />
-                    <span>{$t('aiSwarm.setup.modeOneShot')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="seg-btn"
-                    class:active={executionMode === 'adaptive'}
-                    disabled={$aiSwarmRunning}
-                    on:click={() => selectSetupExecutionMode('adaptive')}
-                  >
-                    <Icon name="git-branch" size={11} />
-                    <span>{$t('aiSwarm.setup.modeAdaptive')}</span>
-                    <span class="seg-rec-badge">{$t('aiSwarm.setup.modeRecommended')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="seg-btn"
-                    class:active={executionMode === 'staged'}
-                    disabled={$aiSwarmRunning}
-                    on:click={() => selectSetupExecutionMode('staged')}
-                  >
-                    <Icon name="layers" size={11} />
-                    <span>{$t('aiSwarm.setup.modeStaged')}</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="seg-btn"
-                    class:active={executionMode === 'concurrent'}
-                    disabled={$aiSwarmRunning}
-                    on:click={() => selectSetupExecutionMode('concurrent')}
-                  >
-                    <Icon name="zap" size={11} />
-                    <span>{$t('aiSwarm.setup.modeConcurrent')}</span>
-                  </button>
-                </div>
-                <span class="mode-hint" class:mode-hint-warn={executionMode === 'concurrent'}>
-                  {#if executionMode === 'concurrent'}
-                    <Icon name="alert-triangle" size={11} />
-                  {/if}
-                  <span>
-                    {executionMode === 'oneshot'
-                      ? $t('aiSwarm.setup.modeOneShotHint')
-                      : executionMode === 'adaptive'
-                        ? $t('aiSwarm.setup.modeAdaptiveHint')
-                        : executionMode === 'staged'
-                          ? $t('aiSwarm.setup.modeStagedHint')
-                          : $t('aiSwarm.setup.modeConcurrentHint')}
-                  </span>
-                </span>
-              </div>
-
-              <div class="control-group">
-                <span class="control-label">{$t('aiSwarm.setup.concurrencyLabel')}</span>
+          {#if reporterEnabled}
+            <div class="sidecar-config-options">
+              <div class="sidecar-opt-group">
+                <span class="sidecar-opt-label">{$t('aiSwarm.setup.reporterIntervalLabel')}</span>
                 <div class="pill-group">
-                  {#each SWARM_CONCURRENCY_OPTIONS as n (n)}
+                  {#each SWARM_REPORTER_INTERVALS as sec (sec)}
                     <button
                       type="button"
-                      class="mini-pill mono"
-                      class:active={maxConcurrency === n}
+                      class="mini-pill reporter-interval-pill mono tabular-nums"
+                      class:active={reporterIntervalSec === sec}
                       disabled={$aiSwarmRunning}
-                      on:click={() => (maxConcurrency = n)}
+                      on:click={() => (reporterIntervalSec = sec)}
                     >
-                      {n}∥
+                      {$t('aiSwarm.setup.reporterIntervalValue', { sec })}
                     </button>
                   {/each}
                 </div>
               </div>
 
-              <div class="control-group">
-                <label class="control-label" for="swarm-steps-select">
-                  {$t('aiSwarm.setup.stepsLabel')}
+              <div class="sidecar-opt-group sidecar-model-group">
+                <label class="sidecar-opt-label" for="swarm-reporter-model-select">
+                  {$t('aiSwarm.setup.reporterModelLabel')}
                 </label>
                 <select
-                  id="swarm-steps-select"
-                  class="cap-input compact-select mono"
+                  id="swarm-reporter-model-select"
+                  class="cap-input sidecar-model-select"
                   disabled={$aiSwarmRunning}
-                  bind:value={maxStepsPerAgent}
+                  bind:value={reporterProfileId}
                 >
-                  {#each SWARM_STEP_OPTIONS as stepOpt (stepOpt)}
-                    <option value={stepOpt}>{$t('aiSwarm.setup.stepsFinite', { n: stepOpt })}</option>
-                  {/each}
-                  <option value={SWARM_STEPS_UNLIMITED}>{$t('aiSwarm.setup.stepsUnlimited')}</option>
-                </select>
-              </div>
-
-              <div class="control-group">
-                <label class="control-label" for="swarm-synth-select">
-                  {$t('aiSwarm.setup.synthesisModelLabel')}
-                </label>
-                <select
-                  id="swarm-synth-select"
-                  class="cap-input compact-select"
-                  disabled={$aiSwarmRunning}
-                  bind:value={synthesisProfileId}
-                >
-                  <option value="">{$t('aiSwarm.setup.modelAuto')}</option>
+                  <option value="">{$t('aiSwarm.setup.reporterModelAuto')}</option>
                   {#each enabledProfiles as profile (profile.id)}
                     <option value={profile.id}>{profileOptionLabel(profile)}</option>
                   {/each}
                 </select>
               </div>
             </div>
+          {/if}
+        </div>
 
-            <!-- Active RE Skills + Launch CTA -->
-            <div class="skills-launch-row">
-              <div class="skills-block">
-                <div class="skills-head">
-                  <span class="control-label">{$t('aiSwarm.setup.skillsLabel')}</span>
-                  {#if availableSkills.length > 0}
-                    <div class="skills-quick-actions">
-                      <button
-                        type="button"
-                        class="link-btn"
-                        disabled={$aiSwarmRunning}
-                        on:click={() => setSelectedAgentSkillIds(availableSkills.map((s) => s.id))}
-                      >
-                        {$t('aiSwarm.setup.skillsSelectAll')}
-                      </button>
-                      <span class="dot-sep">·</span>
-                      <button
-                        type="button"
-                        class="link-btn"
-                        disabled={$aiSwarmRunning}
-                        on:click={() => setSelectedAgentSkillIds([])}
-                      >
-                        {$t('aiSwarm.setup.skillsClear')}
-                      </button>
-                    </div>
-                  {/if}
+        <!-- Active RE Skills -->
+        <div class="skills-launch-row">
+          <div class="skills-block">
+            <div class="skills-head">
+              <span class="control-label">{$t('aiSwarm.setup.skillsLabel')}</span>
+              {#if availableSkills.length > 0}
+                <div class="skills-quick-actions">
+                  <button
+                    type="button"
+                    class="link-btn"
+                    disabled={$aiSwarmRunning}
+                    on:click={() => setSelectedAgentSkillIds(availableSkills.map((s) => s.id))}
+                  >
+                    {$t('aiSwarm.setup.skillsSelectAll')}
+                  </button>
+                  <span class="dot-sep">·</span>
+                  <button
+                    type="button"
+                    class="link-btn"
+                    disabled={$aiSwarmRunning}
+                    on:click={() => setSelectedAgentSkillIds([])}
+                  >
+                    {$t('aiSwarm.setup.skillsClear')}
+                  </button>
                 </div>
-
-                {#if availableSkills.length > 0}
-                  <div class="skill-chips">
-                    {#each availableSkills as skill (skill.id)}
-                      {@const activeSkill = selectedSkillSet.has(skill.id)}
-                      <button
-                        type="button"
-                        class="skill-chip"
-                        class:active={activeSkill}
-                        disabled={$aiSwarmRunning}
-                        title={skill.description || skill.name}
-                        on:click={() => toggleSelectedAgentSkill(skill.id)}
-                      >
-                        <Icon name={activeSkill ? 'check' : 'puzzle'} size={11} />
-                        <span>{skill.name}</span>
-                      </button>
-                    {/each}
-                  </div>
-                {:else}
-                  <span class="muted-inline">{$t('aiSwarm.setup.skillsEmpty')}</span>
-                {/if}
-              </div>
-
-              <div class="launch-cta-wrap">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon="zap"
-                  loading={launching}
-                  disabled={!canLaunch}
-                  on:click={() => handleLaunchSwarm(false)}
-                >
-                  {launching ? $t('aiSwarm.setup.launching') : $t('aiSwarm.setup.launchBtn')}
-                </Button>
-              </div>
+              {/if}
             </div>
+
+            {#if availableSkills.length > 0}
+              <div class="skill-chips">
+                {#each availableSkills as skill (skill.id)}
+                  {@const activeSkill = selectedSkillSet.has(skill.id)}
+                  <button
+                    type="button"
+                    class="skill-chip"
+                    class:active={activeSkill}
+                    disabled={$aiSwarmRunning}
+                    title={skill.description || skill.name}
+                    on:click={() => toggleSelectedAgentSkill(skill.id)}
+                  >
+                    <Icon name={activeSkill ? 'check' : 'puzzle'} size={11} />
+                    <span>{skill.name}</span>
+                  </button>
+                {/each}
+              </div>
+            {:else}
+              <span class="muted-inline">{$t('aiSwarm.setup.skillsEmpty')}</span>
+            {/if}
           </div>
-        {/if}
-      </section>
-    {/if}
+        </div>
+      </div>
+    </CollapsibleDrawer>
 
     <!-- Human-in-the-Loop Blocker / Pending Questions Banner (Sidebar Mode: sits above Intel + Lanes in flow) -->
     {#if showBlockerBanner && !fullscreen}
@@ -4450,7 +4173,7 @@
             onBroadcastCommand={handleBroadcastCommand}
             onFocusRole={handleFocusRole}
             onInspectStage={openStageDossier}
-            onOpenFullscreen={handleToggleFullscreen}
+            onApplyGoalPreset={applyGoalPreset}
             onPickAPK={handlePickAPK}
             onToggleDevicePicker={handleToggleDevicePicker}
           />
@@ -5612,7 +5335,7 @@
             onBroadcastCommand={handleBroadcastCommand}
             onFocusRole={handleFocusRole}
             onInspectStage={openStageDossier}
-            onOpenFullscreen={handleToggleFullscreen}
+            onApplyGoalPreset={applyGoalPreset}
             onPickAPK={handlePickAPK}
             onToggleDevicePicker={handleToggleDevicePicker}
           />
@@ -9048,23 +8771,6 @@
     flex-shrink: 0;
   }
 
-  .setup-section.fullscreen-drawer {
-    flex-shrink: 0;
-    max-height: 40vh;
-    overflow-y: auto;
-    overflow-x: hidden;
-    border-radius: 0;
-    border: none;
-    border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-elevated);
-    position: relative;
-    z-index: 5;
-  }
-
-  .setup-section.fullscreen-drawer.no-session {
-    max-height: 62vh;
-  }
-
   .section-bar {
     display: flex;
     align-items: center;
@@ -9098,17 +8804,6 @@
     letter-spacing: -0.005em;
   }
 
-  .muted-summary {
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .collapsed-goal {
-    max-width: 240px;
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-  }
-
   .section-toggle-btn {
     display: inline-flex;
     align-items: center;
@@ -9130,225 +8825,33 @@
     color: var(--text-primary);
   }
 
-  /* ==================== Setup Section ==================== */
+  /* ==================== Advanced Options Drawer Body ==================== */
   .setup-body {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 12px;
+    gap: 10px;
   }
 
-  .setup-body.has-top-divider {
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .goal-block,
-  .roles-section {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .field-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-2);
-  }
-
-  .field-label,
   .control-label {
     font-size: 11px;
     font-weight: 600;
     color: var(--text-secondary);
   }
 
-  .warn-hint {
-    font-size: var(--text-xs);
-    color: var(--status-warning);
-  }
-
-  .subtle-action-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 22px;
-    padding: 0 7px;
-    border: none;
-    border-radius: var(--radius-xs);
-    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
-    color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .subtle-action-btn:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--text-primary) 9%, transparent);
-    color: var(--text-primary);
-  }
-
-  .subtle-action-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
-  .goal-textarea {
-    width: 100%;
-    height: auto;
-    padding: 8px 10px;
-    resize: vertical;
-    line-height: var(--leading-normal);
-    font-size: 12px;
-    border-color: var(--border-subtle);
-  }
-
-  .role-cards-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-
-  .role-cards-grid.compact-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  @media (max-width: 680px) {
-    .role-cards-grid,
-    .role-cards-grid.compact-grid {
-      grid-template-columns: 1fr;
-    }
-  }
-
-  .role-card {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
-    border: 1px solid var(--border-subtle);
-    opacity: 0.58;
-    transition: opacity var(--transition-fast), background var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .role-card.selected {
-    opacity: 1;
-    background: var(--bg-elevated);
-    border-color: var(--border-default);
-  }
-
-  .role-card-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .role-toggle-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    cursor: pointer;
-    user-select: none;
-  }
-
-  .role-checkbox {
-    accent-color: var(--accent);
-    width: 13px;
-    height: 13px;
-    cursor: pointer;
-  }
-
-  .phase-num {
-    font-size: 10px;
-    font-weight: 600;
-    color: var(--text-muted);
-    letter-spacing: 0.03em;
-  }
-
-  .role-icon-wrap {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 18px;
-    height: 18px;
-    border-radius: var(--radius-xs);
-    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
-  }
-
-  .role-icon-wrap.tone-info,
   .role-icon-inline.tone-info {
     color: var(--status-info);
   }
 
-  .role-icon-wrap.tone-warning,
   .role-icon-inline.tone-warning {
     color: var(--status-warning);
   }
 
-  .role-icon-wrap.tone-purple,
   .role-icon-inline.tone-purple {
     color: var(--status-purple);
   }
 
-  .role-icon-wrap.tone-success,
   .role-icon-inline.tone-success {
     color: var(--status-success);
-  }
-
-  .role-name {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .role-desc {
-    font-size: 11px;
-    color: var(--text-muted);
-    line-height: var(--leading-normal);
-  }
-
-  .role-model-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .role-model-label {
-    font-size: 10.5px;
-    color: var(--text-muted);
-    white-space: nowrap;
-  }
-
-  .role-model-select {
-    flex: 1;
-    min-width: 0;
-    height: 25px;
-    font-size: 11px;
-    padding: 0 7px;
-    border-color: var(--border-subtle);
-  }
-
-  .setup-toggles-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .infinite-mode-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 9px 11px;
-    border-radius: var(--radius-sm);
-    background: color-mix(in srgb, var(--text-primary) 2.5%, transparent);
-    transition: background var(--transition-fast);
-  }
-
-  .infinite-mode-row.enabled {
-    background: color-mix(in srgb, var(--accent) 7%, transparent);
   }
 
   .sidecar-config-row {
@@ -9432,12 +8935,6 @@
     min-width: 0;
   }
 
-  .infinite-mode-title {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
   .infinite-mode-hint {
     font-size: 11px;
     color: var(--text-muted);
@@ -9458,44 +8955,6 @@
     white-space: nowrap;
   }
 
-  .aurora-switch {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    width: 34px;
-    height: 19px;
-    padding: 2px;
-    border: none;
-    border-radius: var(--radius-full);
-    background: color-mix(in srgb, var(--text-primary) 16%, transparent);
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: background var(--transition-fast);
-  }
-
-  .aurora-switch.checked {
-    background: var(--accent);
-  }
-
-  .aurora-switch:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
-  .aurora-switch-thumb {
-    width: 15px;
-    height: 15px;
-    border-radius: 50%;
-    background: var(--bg-surface);
-    box-shadow: var(--shadow-sm);
-    transform: translateX(0);
-    transition: transform var(--transition-fast);
-  }
-
-  .aurora-switch.checked .aurora-switch-thumb {
-    transform: translateX(15px);
-  }
-
   .controls-bar {
     display: flex;
     flex-wrap: wrap;
@@ -9512,83 +8971,8 @@
     gap: 4px;
   }
 
-  .mode-group {
-    flex: 1 1 280px;
-  }
-
   .mode-ribbon-pill {
     font-weight: 550;
-  }
-
-  .segmented {
-    display: inline-flex;
-    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    padding: 2px;
-    gap: 2px;
-    width: fit-content;
-    max-width: 100%;
-  }
-
-  .mode-segmented {
-    flex-wrap: wrap;
-  }
-
-  .seg-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 23px;
-    padding: 0 8px;
-    border: 1px solid transparent;
-    border-radius: calc(var(--radius-sm) - 2px);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11px;
-    font-weight: 500;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .seg-btn.active {
-    background: var(--bg-elevated);
-    border-color: var(--border-subtle);
-    color: var(--text-primary);
-    font-weight: 600;
-    box-shadow: var(--shadow-sm);
-  }
-
-  .seg-btn:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
-  .seg-rec-badge {
-    display: inline-flex;
-    align-items: center;
-    height: 15px;
-    padding: 0 4px;
-    border-radius: var(--radius-xs);
-    background: color-mix(in srgb, var(--status-info) 13%, transparent);
-    color: var(--status-info);
-    font-size: 9.5px;
-    font-weight: 600;
-    line-height: 1;
-  }
-
-  .mode-hint {
-    display: inline-flex;
-    align-items: flex-start;
-    gap: 4px;
-    font-size: 10.5px;
-    color: var(--text-muted);
-    line-height: var(--leading-normal);
-  }
-
-  .mode-hint.mode-hint-warn {
-    color: var(--status-warning);
   }
 
   .pill-group {
@@ -9719,10 +9103,6 @@
   .muted-inline {
     font-size: 11px;
     color: var(--text-faint);
-  }
-
-  .launch-cta-wrap {
-    flex-shrink: 0;
   }
 
   /* ==================== Live 3D Sidecar Progress Briefing ==================== */

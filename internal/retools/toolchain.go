@@ -110,10 +110,17 @@ func DetectToolchain(cfg ToolchainConfig) ToolchainInfo {
 	pyInfo.Qiling = info.Qiling
 	pyInfo.Angr = info.Angr
 
-	wg.Add(5)
+	// Probe independent tools in parallel, running probeJavaToolchain strictly
+	// before probeMvnToolchain so discovered JAVA_HOME is passed into mvn's env
+	// (preventing false negatives on macOS where Homebrew openjdk isn't in the
+	// default /usr/libexec/java_home search path).
+	wg.Add(4)
 	go func() { defer wg.Done(); probeR2Toolchain(cfg.R2Path, &r2Info) }()
-	go func() { defer wg.Done(); probeJavaToolchain(cfg.JavaPath, &javaInfo) }()
-	go func() { defer wg.Done(); probeMvnToolchain(cfg.MvnPath, &mvnInfo) }()
+	go func() {
+		defer wg.Done()
+		probeJavaToolchain(cfg.JavaPath, &javaInfo)
+		probeMvnToolchain(cfg.MvnPath, javaInfo.JavaHome, &mvnInfo)
+	}()
 	go func() { defer wg.Done(); probeUnidbgToolchain(cfg.UnidbgDir, &uniInfo) }()
 	go func() { defer wg.Done(); probePythonToolchain(cfg, &pyInfo) }()
 	wg.Wait()
@@ -158,7 +165,8 @@ func DetectToolchain(cfg ToolchainConfig) ToolchainInfo {
 			_, hasPom := detectUnidbgPom(info.Unidbg.Path)
 			unidbgCanBuild = hasPom && info.Mvn.Ready
 		case UnidbgModeM2Cache:
-			unidbgCanBuild = len(info.UnidbgJars) > 0 && info.Mvn.Ready
+			// Offline ~/.m2 POM resolver builds & executes with javac/java alone (no mvn required).
+			unidbgCanBuild = len(info.UnidbgJars) > 0
 		default:
 			unidbgCanBuild = len(info.UnidbgJars) > 0
 		}
@@ -168,10 +176,10 @@ func DetectToolchain(cfg ToolchainConfig) ToolchainInfo {
 	if info.Java.Ready && info.Unidbg.Ready && !unidbgCanBuild {
 		if info.JavacPath == "" {
 			info.Issues = append(info.Issues, "JDK `javac` compiler not found (required to compile Unidbg harnesses) — install a full JDK (e.g. brew install openjdk@17)")
-		} else if (info.UnidbgMode == UnidbgModeMavenRepo || info.UnidbgMode == UnidbgModeM2Cache) && !info.Mvn.Ready {
+		} else if info.UnidbgMode == UnidbgModeMavenRepo && !info.Mvn.Ready {
 			info.Issues = append(info.Issues, fmt.Sprintf("Unidbg (%s mode) requires Maven (`mvn`) to resolve dependency classpath", info.UnidbgMode))
 		} else {
-			info.Issues = append(info.Issues, "Unidbg requires either pre-built JARs or a Maven pom.xml with `mvn` installed")
+			info.Issues = append(info.Issues, "Unidbg requires either pre-built JARs, an ~/.m2 cache, or a Maven pom.xml with `mvn` installed")
 		}
 	}
 
@@ -518,14 +526,19 @@ func probeJavacMajor(javacBin string) int {
 	return 0
 }
 
-func probeMvnToolchain(preferred string, info *ToolchainInfo) {
+func probeMvnToolchain(preferred string, javaHome string, info *ToolchainInfo) {
 	preferred = strings.TrimSpace(preferred)
 	cands := buildBinaryCandidates(preferred, "mvn")
+	var extraEnv []string
+	if jh := strings.TrimSpace(javaHome); jh != "" {
+		extraEnv = setEnvVar(os.Environ(), "JAVA_HOME", jh)
+		extraEnv = prependPathEnv(extraEnv, filepath.Join(jh, "bin"))
+	}
 	for _, bin := range cands {
 		if info.Mvn.Path == "" {
 			info.Mvn.Path = bin
 		}
-		if ver, ok := probeBinaryVersion(bin, "-v"); ok {
+		if ver, ok := probeBinaryVersionWithEnv(bin, "-v", extraEnv); ok {
 			info.Mvn.Path = bin
 			info.Mvn.Version = ver
 			info.Mvn.Ready = true
@@ -536,7 +549,7 @@ func probeMvnToolchain(preferred string, info *ToolchainInfo) {
 		info.Mvn.Path = preferred
 		info.Mvn.Issue = fmt.Sprintf("mvn not working at configured path %s — install with: %s", preferred, info.Mvn.Install)
 	} else {
-		info.Mvn.Issue = fmt.Sprintf("Maven (mvn) not found (optional if Unidbg jars are pre-built) — install with: %s", info.Mvn.Install)
+		info.Mvn.Issue = fmt.Sprintf("Maven (mvn) not found (optional if Unidbg jars are pre-built or cached in ~/.m2) — install with: %s", info.Mvn.Install)
 	}
 }
 
@@ -942,9 +955,16 @@ func probePythonToolchain(cfg ToolchainConfig, info *ToolchainInfo) {
 }
 
 func probeBinaryVersion(bin string, flag string) (string, bool) {
+	return probeBinaryVersionWithEnv(bin, flag, nil)
+}
+
+func probeBinaryVersionWithEnv(bin string, flag string, env []string) (string, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), toolchainProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, flag)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
 	configureProcGroup(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

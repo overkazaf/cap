@@ -76,6 +76,8 @@ type PendingBreakpoint struct {
 	ID        string            `json:"id"`
 	RuleID    string            `json:"rule_id"`
 	RuleName  string            `json:"rule_name"`
+	Phase     string            `json:"phase"` // "request" or "response"
+	Status    int               `json:"status"`
 	Method    string            `json:"method"`
 	URL       string            `json:"url"`
 	Headers   map[string]string `json:"headers"`
@@ -164,11 +166,23 @@ func (e *Engine) FindMatch(method, host, path, fullURL string, headers map[strin
 // after the fact, so that a concurrent ListPendingBreakpoints can never
 // observe a half-written PendingBreakpoint.
 func (e *Engine) CreateBreakpoint(rule *Rule, method, url string, headers map[string]string, body []byte) (string, *PendingBreakpoint) {
+	return e.CreateBreakpointWithPhase(rule, "request", 0, method, url, headers, body)
+}
+
+// CreateBreakpointWithPhase registers a paused breakpoint carrying explicit
+// phase ("request" or "response") and HTTP status code metadata (0 for
+// request-phase breakpoints).
+func (e *Engine) CreateBreakpointWithPhase(rule *Rule, phase string, status int, method, url string, headers map[string]string, body []byte) (string, *PendingBreakpoint) {
+	if phase == "" {
+		phase = "request"
+	}
 	id := fmt.Sprintf("bp%d", e.bpSeq.Add(1))
 	pb := &PendingBreakpoint{
 		ID:        id,
 		RuleID:    rule.ID,
 		RuleName:  rule.Name,
+		Phase:     phase,
+		Status:    status,
 		Method:    method,
 		URL:       url,
 		Headers:   headers,

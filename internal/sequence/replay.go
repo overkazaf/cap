@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/overkazaf/cap/internal/httpcodec"
 )
 
 // defaultTimeout bounds each step's round trip when ReplayOptions.Timeout
@@ -90,10 +92,10 @@ func Replay(seq *Sequence, opts ReplayOptions) (*ReplayResult, error) {
 		Success: true,
 	}
 
-	var cookieHeader string
+	cookieJar := make(map[string]string)
 
 	for i, step := range seq.Steps {
-		sr, respForExtraction, failErr := runStep(client, opts, i, step, vars, cookieHeader)
+		sr, respForExtraction, failErr := runStep(client, opts, i, step, vars, cookieJar)
 		result.Steps = append(result.Steps, sr)
 		if failErr != nil {
 			result.Success = false
@@ -109,9 +111,11 @@ func Replay(seq *Sequence, opts ReplayOptions) (*ReplayResult, error) {
 					vars[ext.Name] = v
 				}
 			case "cookie":
-				if varValue, headerValue, ok := extractCookie(respForExtraction, ext.Path); ok {
+				if varValue, extractedCookies, ok := extractCookies(respForExtraction, ext.Path); ok {
 					vars[ext.Name] = varValue
-					cookieHeader = headerValue
+					for k, v := range extractedCookies {
+						cookieJar[k] = v
+					}
 				}
 			case "body_json":
 				if v, ok := extractJSONPath([]byte(sr.Body), ext.Path); ok {
@@ -130,7 +134,7 @@ func Replay(seq *Sequence, opts ReplayOptions) (*ReplayResult, error) {
 // data is used from it — the body has already been drained into
 // StepResult.Body) so the cookie extraction can see Set-Cookie headers; on
 // failure, failErr is non-nil and resp is nil.
-func runStep(client *http.Client, opts ReplayOptions, index int, step Step, vars map[string]string, cookieHeader string) (StepResult, *http.Response, error) {
+func runStep(client *http.Client, opts ReplayOptions, index int, step Step, vars map[string]string, cookieJar map[string]string) (StepResult, *http.Response, error) {
 	stepURL, err := buildStepURL(step.URL, opts.BaseURL, vars)
 	if err != nil {
 		failErr := fmt.Errorf("sequence: step %d: %w", index, err)
@@ -153,8 +157,11 @@ func runStep(client *http.Client, opts ReplayOptions, index int, step Step, vars
 	for k, v := range step.Headers {
 		httpReq.Header.Set(k, substitute(v, vars))
 	}
-	if cookieHeader != "" {
-		httpReq.Header.Set("Cookie", cookieHeader)
+	if len(cookieJar) > 0 {
+		merged := mergeCookieHeader(httpReq.Header.Get("Cookie"), cookieJar)
+		if merged != "" {
+			httpReq.Header.Set("Cookie", merged)
+		}
 	}
 
 	start := time.Now()
@@ -172,11 +179,14 @@ func runStep(client *http.Client, opts ReplayOptions, index int, step Step, vars
 		return StepResult{StepIndex: index, Status: httpResp.StatusCode, LatencyMs: latency, Error: failErr.Error()}, nil, failErr
 	}
 
+	respHeaders := flattenHeaders(httpResp.Header)
+	decodedBody, _, _ := httpcodec.DecodeBody(respHeaders, respBody)
+
 	sr := StepResult{
 		StepIndex: index,
 		Status:    httpResp.StatusCode,
-		Headers:   flattenHeaders(httpResp.Header),
-		Body:      string(respBody),
+		Headers:   respHeaders,
+		Body:      string(decodedBody),
 		LatencyMs: latency,
 	}
 	return sr, httpResp, nil
@@ -221,47 +231,82 @@ func substitute(s string, vars map[string]string) string {
 	})
 }
 
-// extractCookie reads cookies from resp and returns two representations of
-// what was found: varValue is what gets stored as the Extraction's named
-// Variable, and headerValue is what gets auto-propagated as the literal
-// Cookie header on later steps (see Replay) — always a well-formed
-// "name=value" pair (or several, "; "-joined), never a bare value, since
-// that's what a server expects a Cookie header to contain.
+// extractCookies reads Set-Cookie values from resp and returns the extracted
+// variable string along with the name->value cookie entries to merge into the
+// sequence's cross-step cookie jar.
 //
-// If name is empty, both values are every cookie in the response joined as
-// "a=1; b=2" (there's no single bare "value" for a whole jar). If name
-// names one cookie, varValue is just that cookie's bare value (handy for
-// referencing via "{{name}}" outside of a Cookie header) while headerValue
-// is still "name=value".
-func extractCookie(resp *http.Response, name string) (varValue, headerValue string, ok bool) {
+// If name is empty, every Set-Cookie in resp is merged and varValue is their
+// "; "-joined "name=value" form. If name is specified, only that named cookie
+// is returned (with its bare value as varValue).
+func extractCookies(resp *http.Response, name string) (varValue string, entries map[string]string, ok bool) {
 	if resp == nil {
-		return "", "", false
+		return "", nil, false
 	}
 	cookies := resp.Cookies()
 	if len(cookies) == 0 {
-		return "", "", false
+		return "", nil, false
 	}
 	if name != "" {
 		for _, c := range cookies {
 			if c.Name == name {
-				return c.Value, c.Name + "=" + c.Value, true
+				return c.Value, map[string]string{c.Name: c.Value}, true
 			}
 		}
-		return "", "", false
+		return "", nil, false
 	}
+	entries = make(map[string]string, len(cookies))
 	parts := make([]string, 0, len(cookies))
 	for _, c := range cookies {
+		entries[c.Name] = c.Value
 		parts = append(parts, c.Name+"="+c.Value)
 	}
-	joined := strings.Join(parts, "; ")
-	return joined, joined, true
+	return strings.Join(parts, "; "), entries, true
 }
 
-// extractJSONPath parses body as JSON and walks path's dot-separated
-// segments (e.g. "data.token") through nested objects, returning the
+// mergeCookieHeader overlays jar cookies on top of any existing Cookie header
+// string from a step, returning a deterministic "; "-separated Cookie header.
+func mergeCookieHeader(existing string, jar map[string]string) string {
+	merged := make(map[string]string, len(jar))
+	if strings.TrimSpace(existing) != "" {
+		for _, part := range strings.Split(existing, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if k, v, ok := strings.Cut(part, "="); ok {
+				k = strings.TrimSpace(k)
+				if k != "" {
+					merged[k] = strings.TrimSpace(v)
+				}
+			}
+		}
+	}
+	for k, v := range jar {
+		if strings.TrimSpace(k) != "" {
+			merged[k] = v
+		}
+	}
+	if len(merged) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(merged))
+	for k := range merged {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, k+"="+merged[k])
+	}
+	return strings.Join(parts, "; ")
+}
+
+// extractJSONPath parses body as JSON and walks path's dot- and bracket-
+// separated segments (e.g. "data.token", "items.0.id", "items[0].id", or
+// "$.data.list[1].name") through nested objects and arrays, returning the
 // leaf value formatted as a string.
 func extractJSONPath(body []byte, path string) (string, bool) {
-	if len(body) == 0 || path == "" {
+	if len(body) == 0 || strings.TrimSpace(path) == "" {
 		return "", false
 	}
 	var data interface{}
@@ -269,19 +314,79 @@ func extractJSONPath(body []byte, path string) (string, bool) {
 		return "", false
 	}
 
+	segs := splitJSONPath(path)
+	if len(segs) == 0 {
+		return "", false
+	}
+
 	cur := data
-	for _, seg := range strings.Split(path, ".") {
-		m, ok := cur.(map[string]interface{})
-		if !ok {
+	for _, seg := range segs {
+		switch node := cur.(type) {
+		case map[string]interface{}:
+			v, ok := node[seg]
+			if !ok {
+				return "", false
+			}
+			cur = v
+		case []interface{}:
+			idx, err := strconv.Atoi(seg)
+			if err != nil || idx < 0 || idx >= len(node) {
+				return "", false
+			}
+			cur = node[idx]
+		default:
 			return "", false
 		}
-		v, ok := m[seg]
-		if !ok {
-			return "", false
-		}
-		cur = v
 	}
 	return jsonScalarToString(cur), true
+}
+
+// splitJSONPath splits a JSONPath expression supporting both dot notation
+// ("items.0.id") and bracket index notation ("items[0].id", "[0].id",
+// "matrix[0][1]"), tolerating an optional leading "$." or "$".
+func splitJSONPath(path string) []string {
+	p := strings.TrimSpace(path)
+	if strings.HasPrefix(p, "$.") {
+		p = p[2:]
+	} else if strings.HasPrefix(p, "$[") {
+		p = p[1:]
+	}
+	if p == "" {
+		return nil
+	}
+
+	var segs []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			segs = append(segs, cur.String())
+			cur.Reset()
+		}
+	}
+
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '.':
+			flush()
+		case '[':
+			flush()
+			end := strings.IndexByte(p[i+1:], ']')
+			if end < 0 {
+				return nil
+			}
+			inner := strings.TrimSpace(p[i+1 : i+1+end])
+			inner = strings.Trim(inner, `"'`)
+			if inner == "" {
+				return nil
+			}
+			segs = append(segs, inner)
+			i += end + 1
+		default:
+			cur.WriteByte(p[i])
+		}
+	}
+	flush()
+	return segs
 }
 
 // jsonScalarToString renders a decoded JSON value as plain text for use as

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -81,10 +82,17 @@ func newStartCmd() *cobra.Command {
 			var flowCount atomic.Int64
 			var printMu sync.Mutex
 
+			startID, seqErr := st.MaxFlowSeq(context.Background())
+			if seqErr != nil {
+				fmt.Fprintf(os.Stderr, "cap: read max flow sequence: %v\n", seqErr)
+			}
+
 			p, err := proxy.New(proxy.Options{
-				Addr:    addr,
-				CertDir: certDir,
-				OnFlow:  onFlowFormatted(st, out, styled, th, width, &flowCount, &printMu),
+				Addr:          addr,
+				CertDir:       certDir,
+				StartID:       startID,
+				OnFlow:        onFlowFormatted(st, out, styled, th, width, &flowCount, &printMu),
+				OnStreamEvent: onStreamEvent(st),
 			})
 			if err != nil {
 				return fmt.Errorf("create proxy: %w", err)
@@ -252,6 +260,29 @@ func onFlow(st *sqlite.SQLiteStore) func(*types.Flow) {
 			fmt.Fprintf(os.Stderr, "cap: save flow %s: %v\n", f.ID, err)
 		}
 		fmt.Printf("[%s] %s %s → %d (%dms)\n", f.ID, f.Method, f.URL, f.Status, f.LatencyMs)
+	}
+}
+
+// onStreamEvent returns a proxy.Options.OnStreamEvent callback that persists
+// captured WebSocket frames and Server-Sent Events into SQLite linked to their
+// parent flow ID.
+func onStreamEvent(st *sqlite.SQLiteStore) func(proxy.StreamEvent) {
+	return func(ev proxy.StreamEvent) {
+		ctx := context.Background()
+		switch ev.Type {
+		case proxy.StreamEventWebSocketFrame:
+			if frame := ev.ToWSFrame(); frame != nil {
+				if err := st.SaveWSFrame(ctx, frame); err != nil {
+					fmt.Fprintf(os.Stderr, "cap: save ws frame %s: %v\n", frame.ID, err)
+				}
+			}
+		case proxy.StreamEventSSE:
+			if sseEv := ev.ToSSEEvent(); sseEv != nil {
+				if err := st.SaveSSEEvent(ctx, sseEv); err != nil {
+					fmt.Fprintf(os.Stderr, "cap: save sse event %s: %v\n", sseEv.ID, err)
+				}
+			}
+		}
 	}
 }
 

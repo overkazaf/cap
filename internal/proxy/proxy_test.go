@@ -762,3 +762,68 @@ func TestEnsureCAIsIdempotent(t *testing.T) {
 		t.Error("key file content changed on second EnsureCA call; expected idempotent reuse")
 	}
 }
+
+func TestProxyStartIDSeedsFlowSequence(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	p, flows, _ := startProxy(t, proxy.Options{StartID: 100})
+	client := proxyClient(t, p)
+
+	for i := 0; i < 2; i++ {
+		resp, err := client.Get(backend.URL + "/seeded")
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		resp.Body.Close()
+	}
+
+	f1 := awaitFlow(t, flows)
+	f2 := awaitFlow(t, flows)
+	if f1.ID != "f101" || f2.ID != "f102" {
+		t.Fatalf("seeded flow IDs = (%q, %q), want (f101, f102)", f1.ID, f2.ID)
+	}
+}
+
+func TestProxyOnTLSErrorCallbackFiresOnUntrustedClient(t *testing.T) {
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+
+	type tlsErrEvent struct {
+		host string
+		err  error
+	}
+	tlsErrs := make(chan tlsErrEvent, 4)
+
+	p, _, _ := startProxy(t, proxy.Options{
+		InsecureSkipUpstreamVerify: true,
+		OnTLSError: func(host string, err error) {
+			tlsErrs <- tlsErrEvent{host: host, err: err}
+		},
+	})
+
+	// Deliberately use a strict TLS client that does NOT trust cap's ephemeral CA.
+	client := proxyClient(t, p)
+	client.Transport.(*http.Transport).TLSClientConfig = &tls.Config{
+		RootCAs: x509.NewCertPool(),
+	}
+
+	_, reqErr := client.Get(backend.URL + "/pinned")
+	if reqErr == nil {
+		t.Fatalf("expected strict TLS client to fail MITM handshake")
+	}
+
+	select {
+	case ev := <-tlsErrs:
+		if ev.host == "" || ev.err == nil {
+			t.Fatalf("expected non-empty host and error in OnTLSError, got host=%q err=%v", ev.host, ev.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for OnTLSError callback")
+	}
+}

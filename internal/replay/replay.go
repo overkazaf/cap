@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/overkazaf/cap/internal/httpcodec"
 	"github.com/overkazaf/cap/internal/types"
 )
 
@@ -169,6 +170,9 @@ func ReplayModified(flow *types.Flow, mods Modifications, opts Options) (*Result
 		return &Result{Original: flow, Error: err}, err
 	}
 
+	respHeaders := flattenHeaders(httpResp.Header)
+	decodedRespBody, _, _ := httpcodec.DecodeBody(respHeaders, respBody)
+
 	replayed := &types.Flow{
 		ID:           flow.ID + "-replay",
 		Timestamp:    start,
@@ -180,16 +184,23 @@ func ReplayModified(flow *types.Flow, mods Modifications, opts Options) (*Result
 		ReqBody:      body,
 		ReqBodyType:  httpReq.Header.Get("Content-Type"),
 		Status:       httpResp.StatusCode,
-		RespHeaders:  flattenHeaders(httpResp.Header),
-		RespBody:     respBody,
+		RespHeaders:  respHeaders,
+		RespBody:     decodedRespBody,
 		RespBodyType: httpResp.Header.Get("Content-Type"),
 		LatencyMs:    latency,
+	}
+
+	origForDiff := flow
+	if origDecoded, _, changed := httpcodec.DecodeBody(flow.RespHeaders, flow.RespBody); changed {
+		cp := *flow
+		cp.RespBody = origDecoded
+		origForDiff = &cp
 	}
 
 	return &Result{
 		Original: flow,
 		Replayed: replayed,
-		Diff:     ComputeDiff(flow, replayed),
+		Diff:     ComputeDiff(origForDiff, replayed),
 	}, nil
 }
 

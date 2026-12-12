@@ -1,11 +1,14 @@
 package sqlite_test
 
 import (
+	"context"
+	"encoding/base64"
 	"errors"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/overkazaf/cap/internal/store"
 	"github.com/overkazaf/cap/internal/store/sqlite"
 	"github.com/overkazaf/cap/internal/types"
 )
@@ -399,5 +402,133 @@ func TestSaveFlowUpsert(t *testing.T) {
 	}
 	if len(all) != 1 {
 		t.Fatalf("len(all) = %d, want 1 (resaving the same ID must not duplicate rows)", len(all))
+	}
+}
+
+func TestWSFramesAndSSEEventsPersistenceAndCascadeDelete(t *testing.T) {
+	s := newTestStore(t)
+	var _ store.StreamStore = s
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := s.SaveFlow(&types.Flow{
+		ID:        "f10",
+		Method:    "GET",
+		URL:       "https://stream.example.com/ws",
+		Host:      "stream.example.com",
+		Path:      "/ws",
+		Status:    101,
+		Timestamp: now,
+	}); err != nil {
+		t.Fatalf("SaveFlow: %v", err)
+	}
+
+	rawBin := []byte{0x01, 0x02, 0xff, 0xfe}
+	if err := s.SaveWSFrame(ctx, &types.WSFrame{
+		ID:         "f10-ws-1",
+		FlowID:     "f10",
+		Direction:  "client",
+		OpcodeName: "text",
+		Payload:    `{"op":"subscribe"}`,
+		Size:       18,
+		Timestamp:  now,
+	}); err != nil {
+		t.Fatalf("SaveWSFrame 1: %v", err)
+	}
+	if err := s.SaveWSFrame(ctx, &types.WSFrame{
+		ID:         "f10-ws-2",
+		FlowID:     "f10",
+		Direction:  "server",
+		OpcodeName: "binary",
+		PayloadB64: base64.StdEncoding.EncodeToString(rawBin),
+		Size:       len(rawBin),
+		Timestamp:  now.Add(time.Millisecond),
+	}); err != nil {
+		t.Fatalf("SaveWSFrame 2: %v", err)
+	}
+
+	frames, err := s.GetWSFrames(ctx, "f10")
+	if err != nil {
+		t.Fatalf("GetWSFrames: %v", err)
+	}
+	if len(frames) != 2 {
+		t.Fatalf("len(frames) = %d, want 2", len(frames))
+	}
+	if frames[0].Direction != "client" || frames[0].OpcodeName != "text" || frames[0].Payload != `{"op":"subscribe"}` {
+		t.Errorf("unexpected frame[0]: %+v", frames[0])
+	}
+	if frames[1].Direction != "server" || frames[1].OpcodeName != "binary" || frames[1].PayloadB64 != base64.StdEncoding.EncodeToString(rawBin) || frames[1].Size != len(rawBin) {
+		t.Errorf("unexpected frame[1]: %+v", frames[1])
+	}
+
+	if err := s.SaveSSEEvent(ctx, &types.SSEEvent{
+		ID:        "f10-sse-1",
+		FlowID:    "f10",
+		Event:     "token",
+		EventID:   "evt-42",
+		Data:      `{"delta":"hello"}`,
+		Retry:     3000,
+		Timestamp: now,
+	}); err != nil {
+		t.Fatalf("SaveSSEEvent: %v", err)
+	}
+
+	events, err := s.GetSSEEvents(ctx, "f10")
+	if err != nil {
+		t.Fatalf("GetSSEEvents: %v", err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("len(events) = %d, want 1", len(events))
+	}
+	if events[0].Event != "token" || events[0].EventID != "evt-42" || events[0].Data != `{"delta":"hello"}` || events[0].Retry != 3000 {
+		t.Errorf("unexpected sse event: %+v", events[0])
+	}
+
+	// DeleteFlow must cascade-delete associated WS frames and SSE events.
+	if err := s.DeleteFlow("f10"); err != nil {
+		t.Fatalf("DeleteFlow: %v", err)
+	}
+	if framesAfter, err := s.GetWSFrames(ctx, "f10"); err != nil || len(framesAfter) != 0 {
+		t.Fatalf("expected 0 WS frames after DeleteFlow, got len=%d err=%v", len(framesAfter), err)
+	}
+	if eventsAfter, err := s.GetSSEEvents(ctx, "f10"); err != nil || len(eventsAfter) != 0 {
+		t.Fatalf("expected 0 SSE events after DeleteFlow, got len=%d err=%v", len(eventsAfter), err)
+	}
+}
+
+func TestMaxFlowSeqAndRespBodySearch(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	seq0, err := s.MaxFlowSeq(ctx)
+	if err != nil || seq0 != 0 {
+		t.Fatalf("empty MaxFlowSeq = (%d, %v), want (0, nil)", seq0, err)
+	}
+
+	for _, f := range []*types.Flow{
+		{ID: "f2", Method: "GET", URL: "https://a.com/1", Host: "a.com", RespBody: []byte(`{"marker":"needle-resp-body"}`), Timestamp: time.Now()},
+		{ID: "f42", Method: "GET", URL: "https://a.com/2", Host: "a.com", RespBody: []byte(`{"other":"value"}`), Timestamp: time.Now()},
+		{ID: "f999-replay", Method: "GET", URL: "https://a.com/3", Host: "a.com", Timestamp: time.Now()},
+		{ID: "custom-1000", Method: "GET", URL: "https://a.com/4", Host: "a.com", Timestamp: time.Now()},
+	} {
+		if err := s.SaveFlow(f); err != nil {
+			t.Fatalf("SaveFlow(%s): %v", f.ID, err)
+		}
+	}
+
+	maxSeq, err := s.MaxFlowSeq(ctx)
+	if err != nil {
+		t.Fatalf("MaxFlowSeq: %v", err)
+	}
+	if maxSeq != 42 {
+		t.Fatalf("MaxFlowSeq = %d, want 42", maxSeq)
+	}
+
+	got, err := s.ListFlows(types.FlowFilter{Search: "needle-resp-body"})
+	if err != nil {
+		t.Fatalf("ListFlows(resp_body search): %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "f2" {
+		t.Fatalf("ListFlows(resp_body search) = %v, want [f2]", ids(got))
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -275,6 +276,15 @@ func readProjectsDir(dir string) map[string]REProject {
 
 // --- Manager & Async Cancellable Job Execution -----------------------------
 
+const (
+	// MaxJobTraceLines bounds the lossless per-job [CAP_TRACE] ring buffer so
+	// large emulation traces are preserved for 1-click ExecTrace import even
+	// when the UI log stream trims older display events.
+	MaxJobTraceLines  = 50000
+	maxTrackedJobLogs = 5
+	jobTracePrefix    = "[CAP_TRACE]"
+)
+
 // Manager owns the RE project store, host toolchain configuration/cache,
 // binary analysis entrypoints, and async cancellable job lifecycle.
 type Manager struct {
@@ -293,6 +303,11 @@ type Manager struct {
 	seq      atomic.Int64
 	onLog    func(JobLogEvent)
 	onStatus func(*JobState)
+
+	traceMu        sync.RWMutex
+	jobTraces      map[string][]string
+	jobTraceOrder  []string
+	lastTraceJobID string
 }
 
 type activeJob struct {
@@ -316,8 +331,9 @@ func NewManager(capDir string) (*Manager, error) {
 		return nil, err
 	}
 	return &Manager{
-		capDir:   capDir,
-		projects: store,
+		capDir:    capDir,
+		projects:  store,
+		jobTraces: make(map[string][]string),
 		state: &JobState{
 			Status:  StatusIdle,
 			Events:  []JobLogEvent{},
@@ -420,6 +436,35 @@ func (m *Manager) GetJobState() *JobState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return cloneJobState(m.state)
+}
+
+// GetJobTraceLines returns a copy of all buffered [CAP_TRACE] lines (up to
+// MaxJobTraceLines = 50,000) captured for jobID. When jobID is empty, it
+// resolves the active/most recent job with captured trace lines.
+func (m *Manager) GetJobTraceLines(jobID string) []string {
+	jid := strings.TrimSpace(jobID)
+	if jid == "" {
+		m.mu.Lock()
+		if m.active != nil {
+			jid = m.active.id
+		} else if m.state != nil && m.state.ID != "" {
+			jid = m.state.ID
+		}
+		m.mu.Unlock()
+	}
+
+	m.traceMu.RLock()
+	defer m.traceMu.RUnlock()
+	if jid == "" {
+		jid = m.lastTraceJobID
+	}
+	lines := m.jobTraces[jid]
+	if len(lines) == 0 && jobID == "" && m.lastTraceJobID != "" && jid != m.lastTraceJobID {
+		lines = m.jobTraces[m.lastTraceJobID]
+	}
+	out := make([]string, len(lines))
+	copy(out, lines)
+	return out
 }
 
 // ClearJobLogs clears recorded log events and results on the current job snapshot.
@@ -1023,9 +1068,51 @@ func prepareJobPlan(req RunJobRequest, tc ToolchainInfo, capDir string) (*jobPla
 				}
 			}
 
+			// When Maven is unavailable, resolve transitive dependencies directly in
+			// pure Go from cached .pom files under ~/.m2/repository so Unidbg runs
+			// with javac + java alone.
 			if !tc.Mvn.Ready || tc.Mvn.Path == "" {
-				_ = os.RemoveAll(tmpDir)
-				return nil, fmt.Errorf("Unidbg m2-cache mode requires Maven (mvn) to resolve transitive classpath (%s)", tc.Mvn.Issue)
+				m2Root := inferM2RepoRoot(tc.Unidbg.Path)
+				offlineJars, resolveErr := ResolveM2ClasspathOffline(m2Root, tc.Unidbg.Path, ver)
+				if resolveErr != nil && mainJar == "" {
+					_ = os.RemoveAll(tmpDir)
+					return nil, fmt.Errorf("Unidbg m2-cache offline POM resolve failed: %w", resolveErr)
+				}
+				var entries []string
+				if mainJar != "" {
+					entries = append(entries, mainJar)
+				}
+				entries = append(entries, offlineJars...)
+				deduped := dedupeClasspathEntries(entries)
+				if len(deduped) == 0 {
+					_ = os.RemoveAll(tmpDir)
+					return nil, fmt.Errorf("Unidbg m2-cache offline resolver produced empty classpath")
+				}
+				cp := strings.Join(deduped, string(os.PathListSeparator))
+				if cacheFile != "" {
+					saveCachedClasspath(cacheFile, cp)
+				}
+				runCP := outDir + string(os.PathListSeparator) + cp
+				return &jobPlan{
+					steps: []jobStep{
+						{
+							label: "javac",
+							bin:   tc.JavacPath,
+							args:  []string{"-encoding", "UTF-8", "-cp", cp, "-d", outDir, javaFile},
+							dir:   tmpDir,
+							env:   unidbgEnv,
+						},
+						{
+							label: "java",
+							bin:   tc.Java.Path,
+							args:  append([]string{"-cp", runCP, fqcn}, extraArgs...),
+							dir:   javaWorkDir,
+							env:   unidbgEnv,
+						},
+					},
+					displayCmd: fmt.Sprintf("%s && %s %s (offline m2 cp)", filepath.Base(tc.JavacPath), filepath.Base(tc.Java.Path), fqcn),
+					tempPaths:  []string{tmpDir},
+				}, nil
 			}
 
 			tmpPom := filepath.Join(tmpDir, "pom.xml")
@@ -1530,6 +1617,7 @@ func (m *Manager) streamPipe(jobID string, r io.Reader, isStderr bool) {
 			continue
 		}
 		if !isStderr {
+			m.recordJobTraceLineIfPresent(jobID, trimmed)
 			if idx := strings.Index(trimmed, StructuredOutputPrefix); idx >= 0 {
 				jsonPart := strings.TrimSpace(trimmed[idx+len(StructuredOutputPrefix):])
 				var payload map[string]any
@@ -1652,4 +1740,639 @@ func cleanupPaths(paths []string) {
 			_ = os.RemoveAll(p)
 		}
 	}
+}
+
+func (m *Manager) recordJobTraceLineIfPresent(jobID, text string) {
+	idx := strings.Index(text, jobTracePrefix)
+	if idx < 0 {
+		return
+	}
+	line := strings.TrimSpace(text[idx:])
+	if line == "" {
+		return
+	}
+
+	m.traceMu.Lock()
+	defer m.traceMu.Unlock()
+	if m.jobTraces == nil {
+		m.jobTraces = make(map[string][]string)
+	}
+	buf, exists := m.jobTraces[jobID]
+	if !exists {
+		m.jobTraceOrder = append(m.jobTraceOrder, jobID)
+		for len(m.jobTraceOrder) > maxTrackedJobLogs {
+			evict := m.jobTraceOrder[0]
+			m.jobTraceOrder = m.jobTraceOrder[1:]
+			delete(m.jobTraces, evict)
+		}
+	}
+	buf = append(buf, line)
+	if len(buf) > MaxJobTraceLines {
+		buf = buf[len(buf)-MaxJobTraceLines:]
+	}
+	m.jobTraces[jobID] = buf
+	m.lastTraceJobID = jobID
+}
+
+// --- Pure-Go Offline ~/.m2 POM Transitive Dependency Resolver --------------
+
+type m2PomProject struct {
+	Parent               *m2PomParent       `xml:"parent"`
+	GroupID              string             `xml:"groupId"`
+	ArtifactID           string             `xml:"artifactId"`
+	Version              string             `xml:"version"`
+	Packaging            string             `xml:"packaging"`
+	Properties           m2PomProperties    `xml:"properties"`
+	DependencyManagement m2PomDepManagement `xml:"dependencyManagement"`
+	Dependencies         []m2PomDependency  `xml:"dependencies>dependency"`
+}
+
+type m2PomParent struct {
+	GroupID    string `xml:"groupId"`
+	ArtifactID string `xml:"artifactId"`
+	Version    string `xml:"version"`
+}
+
+type m2PomDepManagement struct {
+	Dependencies []m2PomDependency `xml:"dependencies>dependency"`
+}
+
+type m2PomDependency struct {
+	GroupID    string           `xml:"groupId"`
+	ArtifactID string           `xml:"artifactId"`
+	Version    string           `xml:"version"`
+	Type       string           `xml:"type"`
+	Classifier string           `xml:"classifier"`
+	Scope      string           `xml:"scope"`
+	Optional   string           `xml:"optional"`
+	Exclusions []m2PomExclusion `xml:"exclusions>exclusion"`
+}
+
+type m2PomExclusion struct {
+	GroupID    string `xml:"groupId"`
+	ArtifactID string `xml:"artifactId"`
+}
+
+type m2PomProperties map[string]string
+
+func (p *m2PomProperties) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	props := make(map[string]string)
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			var val string
+			if err := d.DecodeElement(&val, &t); err != nil {
+				return err
+			}
+			props[strings.TrimSpace(t.Name.Local)] = strings.TrimSpace(val)
+		case xml.EndElement:
+			if t.Name.Local == start.Name.Local {
+				*p = props
+				return nil
+			}
+		}
+	}
+	*p = props
+	return nil
+}
+
+type resolvedPomModel struct {
+	groupID    string
+	artifactID string
+	version    string
+	props      map[string]string
+	depMgmt    map[string]string // "groupId:artifactId" -> version
+	deps       []m2PomDependency
+}
+
+var pomPropVarRe = regexp.MustCompile(`\$\{([^}]+)\}`)
+
+func inferM2RepoRoot(artifactDir string) string {
+	if strings.TrimSpace(m2RepoOverride) != "" {
+		return strings.TrimSpace(m2RepoOverride)
+	}
+	clean := filepath.Clean(strings.TrimSpace(artifactDir))
+	norm := filepath.ToSlash(clean)
+	if idx := strings.Index(norm, "/com/github/zhkl0228/"); idx > 0 {
+		return filepath.FromSlash(norm[:idx])
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		return filepath.Join(home, ".m2", "repository")
+	}
+	return ""
+}
+
+// ResolveM2ClasspathOffline walks cached Maven .pom files under m2RepoRoot
+// starting from the artifact in artifactDir (e.g. unidbg-android-<version>.pom),
+// resolving <parent>, <properties>, <dependencyManagement> (including BOM
+// imports), and transitive compile/runtime <dependencies> with cycle protection
+// and cached-jar fallback scanning.
+func ResolveM2ClasspathOffline(m2RepoRoot, artifactDir, version string) ([]string, error) {
+	if strings.TrimSpace(m2RepoRoot) == "" {
+		m2RepoRoot = inferM2RepoRoot(artifactDir)
+	}
+	rootPom := findArtifactPomInDir(artifactDir, version)
+	rootJar, _ := findM2ArtifactFiles(artifactDir, firstNonEmpty(version, filepath.Base(artifactDir)))
+
+	type queueItem struct {
+		groupID    string
+		artifactID string
+		version    string
+		classifier string
+		pomPath    string
+		jarPath    string
+		exclusions map[string]bool
+	}
+
+	var (
+		jars     []string
+		seenJars = make(map[string]bool)
+		visited  = make(map[string]bool)
+		pomCache = make(map[string]*resolvedPomModel)
+	)
+	addJar := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || !isRegularFile(p) || seenJars[p] {
+			return
+		}
+		seenJars[p] = true
+		jars = append(jars, p)
+	}
+
+	if rootJar != "" {
+		addJar(rootJar)
+	}
+
+	rootGroup := "com.github.zhkl0228"
+	rootArtifact := "unidbg-android"
+	rootVer := firstNonEmpty(version, filepath.Base(artifactDir))
+
+	if rootPom != "" {
+		if rawModel, err := parseRawPomFile(rootPom); err == nil {
+			if g := strings.TrimSpace(rawModel.GroupID); g != "" {
+				rootGroup = g
+			} else if rawModel.Parent != nil && strings.TrimSpace(rawModel.Parent.GroupID) != "" {
+				rootGroup = strings.TrimSpace(rawModel.Parent.GroupID)
+			}
+			if a := strings.TrimSpace(rawModel.ArtifactID); a != "" {
+				rootArtifact = a
+			}
+			if v := strings.TrimSpace(rawModel.Version); v != "" {
+				rootVer = v
+			} else if rawModel.Parent != nil && strings.TrimSpace(rawModel.Parent.Version) != "" {
+				rootVer = strings.TrimSpace(rawModel.Parent.Version)
+			}
+		}
+	}
+
+	queue := []queueItem{
+		{
+			groupID:    rootGroup,
+			artifactID: rootArtifact,
+			version:    rootVer,
+			pomPath:    rootPom,
+			jarPath:    rootJar,
+			exclusions: map[string]bool{},
+		},
+	}
+
+	// Root dependencyManagement overrides transitive versions just like Maven.
+	rootDepMgmt := make(map[string]string)
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		gaKey := cur.groupID + ":" + cur.artifactID
+		if cur.classifier != "" {
+			gaKey += ":" + cur.classifier
+		}
+		if visited[gaKey] {
+			continue
+		}
+		visited[gaKey] = true
+
+		jarPath := cur.jarPath
+		if jarPath == "" && m2RepoRoot != "" {
+			jarPath = locateM2Jar(m2RepoRoot, cur.groupID, cur.artifactID, cur.version, cur.classifier)
+		}
+		addJar(jarPath)
+
+		pomPath := cur.pomPath
+		if pomPath == "" && m2RepoRoot != "" {
+			pomPath = locateM2Pom(m2RepoRoot, cur.groupID, cur.artifactID, cur.version)
+		}
+		if pomPath == "" {
+			continue
+		}
+
+		model, err := loadResolvedPomModel(m2RepoRoot, pomPath, pomCache, map[string]bool{})
+		if err != nil || model == nil {
+			continue
+		}
+		if len(rootDepMgmt) == 0 && len(model.depMgmt) > 0 {
+			for k, v := range model.depMgmt {
+				rootDepMgmt[k] = v
+			}
+		}
+
+		for _, dep := range model.deps {
+			scope := strings.ToLower(strings.TrimSpace(dep.Scope))
+			if scope != "" && scope != "compile" && scope != "runtime" {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(dep.Optional), "true") {
+				continue
+			}
+			depType := strings.ToLower(strings.TrimSpace(dep.Type))
+			if depType != "" && depType != "jar" && depType != "bundle" && depType != "eclipse-plugin" && depType != "pom" {
+				continue
+			}
+
+			g := strings.TrimSpace(dep.GroupID)
+			a := strings.TrimSpace(dep.ArtifactID)
+			if g == "" || a == "" {
+				continue
+			}
+			if isExcludedDep(cur.exclusions, g, a) {
+				continue
+			}
+
+			v := strings.TrimSpace(dep.Version)
+			depGA := g + ":" + a
+			if v == "" {
+				if mv, ok := rootDepMgmt[depGA]; ok {
+					v = mv
+				} else if mv, ok := model.depMgmt[depGA]; ok {
+					v = mv
+				}
+			}
+			if (v == "" || strings.Contains(v, "${")) && m2RepoRoot != "" {
+				v = findLatestCachedM2Version(m2RepoRoot, g, a)
+			}
+			if v == "" {
+				continue
+			}
+
+			childKey := depGA
+			if dep.Classifier != "" {
+				childKey += ":" + strings.TrimSpace(dep.Classifier)
+			}
+			if visited[childKey] {
+				continue
+			}
+
+			childExcl := make(map[string]bool, len(cur.exclusions)+len(dep.Exclusions))
+			for k, val := range cur.exclusions {
+				childExcl[k] = val
+			}
+			for _, ex := range dep.Exclusions {
+				eg := strings.TrimSpace(ex.GroupID)
+				ea := strings.TrimSpace(ex.ArtifactID)
+				if eg != "" && ea != "" {
+					childExcl[eg+":"+ea] = true
+				}
+			}
+
+			queue = append(queue, queueItem{
+				groupID:    g,
+				artifactID: a,
+				version:    v,
+				classifier: strings.TrimSpace(dep.Classifier),
+				exclusions: childExcl,
+			})
+		}
+	}
+
+	// Fallback scan: if the POM had no transitive deps resolved (e.g. partial
+	// cache or stub POM), scan cached jars under m2RepoRoot picking the latest
+	// version per artifact directory so offline compilation still has jars.
+	if len(jars) <= 1 && m2RepoRoot != "" {
+		for _, fallbackJar := range scanCachedM2FallbackJars(m2RepoRoot) {
+			addJar(fallbackJar)
+		}
+	}
+
+	if len(jars) == 0 {
+		return nil, fmt.Errorf("no cached jars resolved from %s", m2RepoRoot)
+	}
+	return jars, nil
+}
+
+func findArtifactPomInDir(dir, ver string) string {
+	if strings.TrimSpace(dir) == "" {
+		return ""
+	}
+	if ver != "" {
+		exact := filepath.Join(dir, fmt.Sprintf("unidbg-android-%s.pom", ver))
+		if isRegularFile(exact) {
+			return exact
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".pom") {
+			return filepath.Join(dir, e.Name())
+		}
+	}
+	return ""
+}
+
+func parseRawPomFile(pomPath string) (*m2PomProject, error) {
+	raw, err := os.ReadFile(pomPath)
+	if err != nil {
+		return nil, err
+	}
+	var proj m2PomProject
+	if err := xml.Unmarshal(raw, &proj); err != nil {
+		return nil, err
+	}
+	return &proj, nil
+}
+
+func loadResolvedPomModel(m2RepoRoot, pomPath string, cache map[string]*resolvedPomModel, stack map[string]bool) (*resolvedPomModel, error) {
+	cleanPath := filepath.Clean(pomPath)
+	if cached, ok := cache[cleanPath]; ok {
+		return cached, nil
+	}
+	if stack[cleanPath] {
+		return nil, fmt.Errorf("pom parent cycle detected at %s", cleanPath)
+	}
+	stack[cleanPath] = true
+	defer delete(stack, cleanPath)
+
+	raw, err := parseRawPomFile(cleanPath)
+	if err != nil {
+		return nil, err
+	}
+
+	props := make(map[string]string)
+	depMgmt := make(map[string]string)
+	var parentGroup, parentVersion string
+
+	if raw.Parent != nil {
+		parentGroup = strings.TrimSpace(raw.Parent.GroupID)
+		parentVersion = strings.TrimSpace(raw.Parent.Version)
+		parentArtifact := strings.TrimSpace(raw.Parent.ArtifactID)
+		if parentGroup != "" && parentArtifact != "" && parentVersion != "" && m2RepoRoot != "" {
+			if parentPom := locateM2Pom(m2RepoRoot, parentGroup, parentArtifact, parentVersion); parentPom != "" {
+				if pModel, pErr := loadResolvedPomModel(m2RepoRoot, parentPom, cache, stack); pErr == nil && pModel != nil {
+					for k, v := range pModel.props {
+						props[k] = v
+					}
+					for k, v := range pModel.depMgmt {
+						depMgmt[k] = v
+					}
+				}
+			}
+		}
+	}
+
+	groupID := strings.TrimSpace(raw.GroupID)
+	if groupID == "" {
+		groupID = parentGroup
+	}
+	artifactID := strings.TrimSpace(raw.ArtifactID)
+	version := strings.TrimSpace(raw.Version)
+	if version == "" {
+		version = parentVersion
+	}
+
+	for k, v := range raw.Properties {
+		props[k] = v
+	}
+	if groupID != "" {
+		props["project.groupId"] = groupID
+		props["pom.groupId"] = groupID
+	}
+	if artifactID != "" {
+		props["project.artifactId"] = artifactID
+		props["pom.artifactId"] = artifactID
+	}
+	if version != "" {
+		props["project.version"] = version
+		props["pom.version"] = version
+		props["version"] = version
+	}
+	if parentGroup != "" {
+		props["project.parent.groupId"] = parentGroup
+	}
+	if parentVersion != "" {
+		props["project.parent.version"] = parentVersion
+	}
+
+	// Re-interpolate group/version if they referenced properties.
+	groupID = interpolatePomProps(groupID, props)
+	artifactID = interpolatePomProps(artifactID, props)
+	version = interpolatePomProps(version, props)
+	props["project.groupId"] = groupID
+	props["project.version"] = version
+
+	// Process dependencyManagement (including BOM imports).
+	for _, dm := range raw.DependencyManagement.Dependencies {
+		g := interpolatePomProps(strings.TrimSpace(dm.GroupID), props)
+		a := interpolatePomProps(strings.TrimSpace(dm.ArtifactID), props)
+		v := interpolatePomProps(strings.TrimSpace(dm.Version), props)
+		scope := strings.ToLower(strings.TrimSpace(dm.Scope))
+		typ := strings.ToLower(strings.TrimSpace(dm.Type))
+		if scope == "import" && typ == "pom" && g != "" && a != "" && v != "" && m2RepoRoot != "" {
+			if bomPom := locateM2Pom(m2RepoRoot, g, a, v); bomPom != "" {
+				if bomModel, bomErr := loadResolvedPomModel(m2RepoRoot, bomPom, cache, stack); bomErr == nil && bomModel != nil {
+					for bk, bv := range bomModel.depMgmt {
+						if _, exists := depMgmt[bk]; !exists {
+							depMgmt[bk] = bv
+						}
+					}
+				}
+			}
+			continue
+		}
+		if g != "" && a != "" && v != "" {
+			depMgmt[g+":"+a] = v
+		}
+	}
+
+	resolvedDeps := make([]m2PomDependency, 0, len(raw.Dependencies))
+	for _, dep := range raw.Dependencies {
+		resolvedDeps = append(resolvedDeps, m2PomDependency{
+			GroupID:    interpolatePomProps(strings.TrimSpace(dep.GroupID), props),
+			ArtifactID: interpolatePomProps(strings.TrimSpace(dep.ArtifactID), props),
+			Version:    interpolatePomProps(strings.TrimSpace(dep.Version), props),
+			Type:       interpolatePomProps(strings.TrimSpace(dep.Type), props),
+			Classifier: interpolatePomProps(strings.TrimSpace(dep.Classifier), props),
+			Scope:      interpolatePomProps(strings.TrimSpace(dep.Scope), props),
+			Optional:   interpolatePomProps(strings.TrimSpace(dep.Optional), props),
+			Exclusions: dep.Exclusions,
+		})
+	}
+
+	model := &resolvedPomModel{
+		groupID:    groupID,
+		artifactID: artifactID,
+		version:    version,
+		props:      props,
+		depMgmt:    depMgmt,
+		deps:       resolvedDeps,
+	}
+	cache[cleanPath] = model
+	return model, nil
+}
+
+func interpolatePomProps(val string, props map[string]string) string {
+	if !strings.Contains(val, "${") {
+		return val
+	}
+	out := val
+	for depth := 0; depth < 8 && strings.Contains(out, "${"); depth++ {
+		changed := false
+		next := pomPropVarRe.ReplaceAllStringFunc(out, func(match string) string {
+			key := strings.TrimSpace(match[2 : len(match)-1])
+			if rep, ok := props[key]; ok && rep != "" && rep != match {
+				changed = true
+				return rep
+			}
+			return match
+		})
+		out = next
+		if !changed {
+			break
+		}
+	}
+	return out
+}
+
+func isExcludedDep(exclusions map[string]bool, groupID, artifactID string) bool {
+	if len(exclusions) == 0 {
+		return false
+	}
+	return exclusions[groupID+":"+artifactID] ||
+		exclusions[groupID+":*"] ||
+		exclusions["*:"+artifactID] ||
+		exclusions["*:*"]
+}
+
+func m2ArtifactDir(repoRoot, groupID, artifactID, version string) string {
+	parts := append([]string{repoRoot}, strings.Split(groupID, ".")...)
+	parts = append(parts, artifactID, version)
+	return filepath.Join(parts...)
+}
+
+func locateM2Pom(repoRoot, groupID, artifactID, version string) string {
+	dir := m2ArtifactDir(repoRoot, groupID, artifactID, version)
+	exact := filepath.Join(dir, fmt.Sprintf("%s-%s.pom", artifactID, version))
+	if isRegularFile(exact) {
+		return exact
+	}
+	// Try latest cached version if requested version is missing locally.
+	if fallbackVer := findLatestCachedM2Version(repoRoot, groupID, artifactID); fallbackVer != "" && fallbackVer != version {
+		fDir := m2ArtifactDir(repoRoot, groupID, artifactID, fallbackVer)
+		fExact := filepath.Join(fDir, fmt.Sprintf("%s-%s.pom", artifactID, fallbackVer))
+		if isRegularFile(fExact) {
+			return fExact
+		}
+	}
+	return ""
+}
+
+func locateM2Jar(repoRoot, groupID, artifactID, version, classifier string) string {
+	checkDir := func(ver string) string {
+		dir := m2ArtifactDir(repoRoot, groupID, artifactID, ver)
+		if classifier != "" {
+			cJar := filepath.Join(dir, fmt.Sprintf("%s-%s-%s.jar", artifactID, ver, classifier))
+			if isRegularFile(cJar) {
+				return cJar
+			}
+		}
+		exact := filepath.Join(dir, fmt.Sprintf("%s-%s.jar", artifactID, ver))
+		if isRegularFile(exact) {
+			return exact
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return ""
+		}
+		for _, e := range entries {
+			if !e.IsDir() && isRuntimeJarName(e.Name()) && strings.HasPrefix(e.Name(), artifactID+"-") {
+				return filepath.Join(dir, e.Name())
+			}
+		}
+		return ""
+	}
+	if j := checkDir(version); j != "" {
+		return j
+	}
+	if fallbackVer := findLatestCachedM2Version(repoRoot, groupID, artifactID); fallbackVer != "" && fallbackVer != version {
+		return checkDir(fallbackVer)
+	}
+	return ""
+}
+
+func findLatestCachedM2Version(repoRoot, groupID, artifactID string) string {
+	parts := append([]string{repoRoot}, strings.Split(groupID, ".")...)
+	parts = append(parts, artifactID)
+	baseDir := filepath.Join(parts...)
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return ""
+	}
+	var versions []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		v := e.Name()
+		vDir := filepath.Join(baseDir, v)
+		if isRegularFile(filepath.Join(vDir, fmt.Sprintf("%s-%s.jar", artifactID, v))) ||
+			isRegularFile(filepath.Join(vDir, fmt.Sprintf("%s-%s.pom", artifactID, v))) {
+			versions = append(versions, v)
+		}
+	}
+	if len(versions) == 0 {
+		return ""
+	}
+	sort.Slice(versions, func(i, j int) bool {
+		return compareVersionStringsDesc(versions[i], versions[j])
+	})
+	return versions[0]
+}
+
+// scanCachedM2FallbackJars walks m2RepoRoot and returns the newest cached
+// runtime JAR per artifact directory (used only when POM metadata is absent).
+func scanCachedM2FallbackJars(m2RepoRoot string) []string {
+	type verJar struct {
+		ver string
+		jar string
+	}
+	bestByArtifact := make(map[string]verJar)
+	_ = filepath.WalkDir(m2RepoRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if !isRuntimeJarName(d.Name()) {
+			return nil
+		}
+		verDir := filepath.Dir(path)
+		artDir := filepath.Dir(verDir)
+		ver := filepath.Base(verDir)
+		if existing, ok := bestByArtifact[artDir]; !ok || compareVersionStringsDesc(ver, existing.ver) {
+			bestByArtifact[artDir] = verJar{ver: ver, jar: path}
+		}
+		return nil
+	})
+	out := make([]string, 0, len(bestByArtifact))
+	for _, vj := range bestByArtifact {
+		out = append(out, vj.jar)
+	}
+	sort.Strings(out)
+	return out
 }

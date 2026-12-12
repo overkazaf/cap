@@ -227,7 +227,7 @@ import com.github.unidbg.linux.android.dvm.DvmClass;
 import com.github.unidbg.linux.android.dvm.DvmObject;
 import com.github.unidbg.linux.android.dvm.StringObject;
 import com.github.unidbg.linux.android.dvm.VM;
-import com.github.unidbg.linux.android.dvm.VarArg;
+import com.github.unidbg.linux.android.dvm.VaList;
 import com.github.unidbg.linux.android.dvm.array.ByteArray;
 import com.github.unidbg.memory.Memory;
 import java.io.File;
@@ -240,6 +240,11 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 `)
 	}
 
@@ -313,7 +318,7 @@ import java.net.InetSocketAddress;
     }
 
     @Override
-    public DvmObject<?> callObjectMethodV(BaseVM vm, DvmObject<?> dvmObject, String signature, VarArg varArg) {
+    public DvmObject<?> callObjectMethodV(BaseVM vm, DvmObject<?> dvmObject, String signature, VaList vaList) {
         if ("android/content/Context->getPackageName()Ljava/lang/String;".equals(signature)) {
             return new StringObject(vm, PROCESS_NAME);
         }
@@ -321,7 +326,7 @@ import java.net.InetSocketAddress;
             String s = String.valueOf(dvmObject.getValue());
             return new ByteArray(vm, s.getBytes(StandardCharsets.UTF_8));
         }
-        return super.callObjectMethodV(vm, dvmObject, signature, varArg);
+        return super.callObjectMethodV(vm, dvmObject, signature, vaList);
     }
 
     public void close() throws IOException {
@@ -367,7 +372,8 @@ import java.net.InetSocketAddress;
         server.createContext("/sign", exchange -> {
             try {
                 byte[] reqBytes = readAll(exchange.getRequestBody());
-                String payload = new String(reqBytes, StandardCharsets.UTF_8).trim();
+                String rawBody = new String(reqBytes, StandardCharsets.UTF_8).trim();
+                String payload = extractSignerInputPayload(rawBody);
                 String result = invokeTarget(payload);
                 String body = "{\"ok\":true,\"sign\":\"" + jsonEscape(result) + "\"}";
                 System.out.println("[CAP_RE] {\"kind\":\"signature\",\"input\":\"" + jsonEscape(payload) + "\",\"sign\":\"" + jsonEscape(result) + "\"}");
@@ -380,6 +386,190 @@ import java.net.InetSocketAddress;
         String url = "http://127.0.0.1:" + HTTP_PORT + "/sign";
         System.out.println("[CAP_RE] {\"kind\":\"server\",\"status\":\"listening\",\"url\":\"" + url + "\"}");
         System.out.flush();
+    }
+
+    /**
+     * Parses cap gateway.SignerInput JSON ({method, url, headers, params/query/input, body})
+     * and maps it to the target string passed to invokeTarget(...), falling back cleanly
+     * to raw POST body bytes for manual curl testing.
+     */
+    @SuppressWarnings("unchecked")
+    private static String extractSignerInputPayload(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        if (!raw.startsWith("{") || !raw.endsWith("}")) {
+            return raw;
+        }
+        try {
+            Object parsed = new MiniJsonParser(raw).parseValue();
+            if (!(parsed instanceof Map)) {
+                return raw;
+            }
+            Map<String, Object> obj = (Map<String, Object>) parsed;
+            boolean looksLikeSignerInput = obj.containsKey("params")
+                    || obj.containsKey("query")
+                    || obj.containsKey("body")
+                    || obj.containsKey("headers")
+                    || obj.containsKey("url")
+                    || obj.containsKey("method")
+                    || obj.containsKey("input")
+                    || obj.containsKey("payload");
+            if (!looksLikeSignerInput) {
+                return raw;
+            }
+            String directPayload = asNonEmptyString(obj.get("payload"));
+            if (!directPayload.isEmpty()) {
+                return directPayload;
+            }
+            String bodyStr = asNonEmptyString(obj.get("body"));
+            Map<String, String> mergedParams = new TreeMap<>();
+            collectStringMap(obj.get("params"), mergedParams);
+            collectStringMap(obj.get("query"), mergedParams);
+            collectStringMap(obj.get("input"), mergedParams);
+            if (!bodyStr.isEmpty()) {
+                return bodyStr;
+            }
+            if (!mergedParams.isEmpty()) {
+                StringBuilder sb = new StringBuilder();
+                for (Map.Entry<String, String> e : mergedParams.entrySet()) {
+                    if (sb.length() > 0) sb.append('&');
+                    sb.append(e.getKey()).append('=').append(e.getValue());
+                }
+                return sb.toString();
+            }
+            String urlStr = asNonEmptyString(obj.get("url"));
+            if (!urlStr.isEmpty()) {
+                return urlStr;
+            }
+            return raw;
+        } catch (RuntimeException ignored) {
+            return raw;
+        }
+    }
+
+    private static String asNonEmptyString(Object v) {
+        if (v == null) return "";
+        String s = String.valueOf(v).trim();
+        return s;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void collectStringMap(Object maybeMap, Map<String, String> out) {
+        if (!(maybeMap instanceof Map)) return;
+        Map<String, Object> src = (Map<String, Object>) maybeMap;
+        for (Map.Entry<String, Object> e : src.entrySet()) {
+            if (e.getKey() != null && e.getValue() != null) {
+                out.put(e.getKey(), String.valueOf(e.getValue()));
+            }
+        }
+    }
+
+    private static final class MiniJsonParser {
+        private final String s;
+        private int pos;
+
+        MiniJsonParser(String s) {
+            this.s = s;
+        }
+
+        Object parseValue() {
+            skipWs();
+            if (pos >= s.length()) return null;
+            char c = s.charAt(pos);
+            if (c == '{') return parseObject();
+            if (c == '[') return parseArray();
+            if (c == '"') return parseString();
+            if (c == 't' && s.startsWith("true", pos)) { pos += 4; return Boolean.TRUE; }
+            if (c == 'f' && s.startsWith("false", pos)) { pos += 5; return Boolean.FALSE; }
+            if (c == 'n' && s.startsWith("null", pos)) { pos += 4; return null; }
+            return parseNumber();
+        }
+
+        private Map<String, Object> parseObject() {
+            Map<String, Object> map = new LinkedHashMap<>();
+            pos++; // '{'
+            skipWs();
+            if (pos < s.length() && s.charAt(pos) == '}') { pos++; return map; }
+            while (pos < s.length()) {
+                skipWs();
+                String key = parseString();
+                skipWs();
+                if (pos >= s.length() || s.charAt(pos) != ':') throw new IllegalArgumentException("expected ':'");
+                pos++;
+                Object val = parseValue();
+                map.put(key, val);
+                skipWs();
+                if (pos < s.length() && s.charAt(pos) == ',') { pos++; continue; }
+                if (pos < s.length() && s.charAt(pos) == '}') { pos++; break; }
+                throw new IllegalArgumentException("expected ',' or '}'");
+            }
+            return map;
+        }
+
+        private List<Object> parseArray() {
+            List<Object> list = new ArrayList<>();
+            pos++; // '['
+            skipWs();
+            if (pos < s.length() && s.charAt(pos) == ']') { pos++; return list; }
+            while (pos < s.length()) {
+                list.add(parseValue());
+                skipWs();
+                if (pos < s.length() && s.charAt(pos) == ',') { pos++; continue; }
+                if (pos < s.length() && s.charAt(pos) == ']') { pos++; break; }
+                throw new IllegalArgumentException("expected ',' or ']'");
+            }
+            return list;
+        }
+
+        private String parseString() {
+            if (pos >= s.length() || s.charAt(pos) != '"') throw new IllegalArgumentException("expected '\"'");
+            pos++;
+            StringBuilder sb = new StringBuilder();
+            while (pos < s.length()) {
+                char c = s.charAt(pos++);
+                if (c == '"') return sb.toString();
+                if (c == '\\' && pos < s.length()) {
+                    char esc = s.charAt(pos++);
+                    switch (esc) {
+                        case '"': case '\\': case '/': sb.append(esc); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'n': sb.append('\n'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'u':
+                            if (pos + 4 <= s.length()) {
+                                sb.append((char) Integer.parseInt(s.substring(pos, pos + 4), 16));
+                                pos += 4;
+                            }
+                            break;
+                        default: sb.append(esc); break;
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IllegalArgumentException("unterminated string");
+        }
+
+        private String parseNumber() {
+            int start = pos;
+            while (pos < s.length()) {
+                char c = s.charAt(pos);
+                if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') {
+                    pos++;
+                } else {
+                    break;
+                }
+            }
+            if (pos == start) throw new IllegalArgumentException("unexpected char at " + pos);
+            return s.substring(start, pos);
+        }
+
+        private void skipWs() {
+            while (pos < s.length() && Character.isWhitespace(s.charAt(pos))) pos++;
+        }
     }
 
     private static byte[] readAll(InputStream in) throws IOException {

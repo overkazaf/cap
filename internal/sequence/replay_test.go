@@ -1,9 +1,12 @@
 package sequence_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -526,5 +529,85 @@ func TestReplayStepFailure(t *testing.T) {
 	}
 	if result.Steps[0].Error == "" {
 		t.Error("Steps[0].Error is empty, want the connection error")
+	}
+}
+
+func TestReplayGzipCookieJarMergeAndArrayJSONPath(t *testing.T) {
+	var step2Cookie, step2FirstID, step2SecondName string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/step0", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "s-1"})
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		_, _ = gw.Write([]byte(`{"data":{"items":[{"id":"item-0","name":"first"},{"id":"item-1","name":"second"}]}}`))
+		_ = gw.Close()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(buf.Bytes())
+	})
+	mux.HandleFunc("/step1", func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "csrf", Value: "c-2"})
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})
+	mux.HandleFunc("/step2", func(w http.ResponseWriter, r *http.Request) {
+		step2Cookie = r.Header.Get("Cookie")
+		step2FirstID = r.Header.Get("X-First-ID")
+		step2SecondName = r.Header.Get("X-Second-Name")
+		w.WriteHeader(http.StatusOK)
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	seq := &sequence.Sequence{
+		Name: "gzip-jar-array",
+		Steps: []sequence.Step{
+			{
+				Method:  "GET",
+				URL:     server.URL + "/step0",
+				Headers: map[string]string{"Accept-Encoding": "gzip"},
+				Extract: []sequence.Extraction{
+					{Name: "sid", Source: "cookie", Path: "sid"},
+					{Name: "first_id", Source: "body_json", Path: "data.items.0.id"},
+					{Name: "second_name", Source: "body_json", Path: "data.items[1].name"},
+				},
+			},
+			{
+				Method: "GET",
+				URL:    server.URL + "/step1",
+				Extract: []sequence.Extraction{
+					{Name: "csrf", Source: "cookie", Path: "csrf"},
+				},
+			},
+			{
+				Method: "GET",
+				URL:    server.URL + "/step2",
+				Headers: map[string]string{
+					"Cookie":        "existing=keep",
+					"X-First-ID":    "{{first_id}}",
+					"X-Second-Name": "{{second_name}}",
+				},
+			},
+		},
+	}
+
+	res, err := sequence.Replay(seq, sequence.ReplayOptions{})
+	if err != nil || !res.Success {
+		t.Fatalf("Replay failed: err=%v res=%+v", err, res)
+	}
+	if !strings.Contains(res.Steps[0].Body, "item-0") {
+		t.Errorf("step 0 body was not decompressed: %q", res.Steps[0].Body)
+	}
+	if step2FirstID != "item-0" {
+		t.Errorf("X-First-ID = %q, want item-0", step2FirstID)
+	}
+	if step2SecondName != "second" {
+		t.Errorf("X-Second-Name = %q, want second", step2SecondName)
+	}
+	wantCookie := "csrf=c-2; existing=keep; sid=s-1"
+	if step2Cookie != wantCookie {
+		t.Errorf("step 2 Cookie = %q, want %q", step2Cookie, wantCookie)
 	}
 }

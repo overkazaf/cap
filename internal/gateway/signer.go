@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -18,9 +19,12 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,12 +36,15 @@ const (
 
 // limitedBuffer caps captured stdout/stderr bytes from external signer processes.
 type limitedBuffer struct {
+	mu        sync.Mutex
 	buf       bytes.Buffer
 	limit     int
 	truncated bool
 }
 
 func (l *limitedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	origLen := len(p)
 	if l.limit <= 0 {
 		return origLen, nil
@@ -57,6 +64,8 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func (l *limitedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	return l.buf.String()
 }
 
@@ -125,14 +134,58 @@ func ValidateSigner(p *SignerProvider) error {
 }
 
 // SignerExecutor runs SignerProviders with optional Managed WorkerPool routing
-// for HTTP / Unidbg HTTP signers.
+// for HTTP / Unidbg HTTP signers and reusable persistent worker processes for
+// Frida RPC signers.
 type SignerExecutor struct {
 	Workers *WorkerPool
+
+	fridaMu      sync.Mutex
+	fridaWorkers map[string]*persistentFridaWorker
 }
 
 // NewSignerExecutor constructs a SignerExecutor optionally backed by a WorkerPool.
 func NewSignerExecutor(workers *WorkerPool) *SignerExecutor {
-	return &SignerExecutor{Workers: workers}
+	return &SignerExecutor{
+		Workers:      workers,
+		fridaWorkers: make(map[string]*persistentFridaWorker),
+	}
+}
+
+// Close shuts down all persistent Frida RPC signer workers managed by this executor.
+func (e *SignerExecutor) Close() {
+	if e == nil {
+		return
+	}
+	e.fridaMu.Lock()
+	workers := make([]*persistentFridaWorker, 0, len(e.fridaWorkers))
+	for k, w := range e.fridaWorkers {
+		workers = append(workers, w)
+		delete(e.fridaWorkers, k)
+	}
+	e.fridaMu.Unlock()
+	for _, w := range workers {
+		w.close()
+	}
+}
+
+// CloseFridaSigner terminates any persistent Frida RPC worker associated with signerID.
+func (e *SignerExecutor) CloseFridaSigner(signerID string) {
+	if e == nil {
+		return
+	}
+	id := strings.TrimSpace(signerID)
+	e.fridaMu.Lock()
+	var toClose []*persistentFridaWorker
+	for k, w := range e.fridaWorkers {
+		if k == id || (id != "" && w.signerID == id) {
+			toClose = append(toClose, w)
+			delete(e.fridaWorkers, k)
+		}
+	}
+	e.fridaMu.Unlock()
+	for _, w := range toClose {
+		w.close()
+	}
 }
 
 // Execute runs a configured SignerProvider against input, dynamically routing
@@ -190,7 +243,7 @@ func (e *SignerExecutor) Execute(ctx context.Context, p *SignerProvider, input S
 		}
 		out, err = runHTTPSignerEndpoint(ctx, p, endpoint, input)
 	case SignerKindFridaRPC:
-		out, err = runFridaRPCSigner(ctx, p, input)
+		out, err = e.runFridaRPCSigner(ctx, p, input)
 	default:
 		return nil, fmt.Errorf("unsupported signer kind %q", p.Kind)
 	}
@@ -207,7 +260,9 @@ func (e *SignerExecutor) Execute(ctx context.Context, p *SignerProvider, input S
 // ExecuteSigner runs a configured SignerProvider against input and returns the
 // computed SignerOutput (plus measured latency).
 func ExecuteSigner(ctx context.Context, p *SignerProvider, input SignerInput) (*SignerOutput, error) {
-	return (&SignerExecutor{}).Execute(ctx, p, input)
+	exec := NewSignerExecutor(nil)
+	defer exec.Close()
+	return exec.Execute(ctx, p, input)
 }
 
 // runBuiltinHMAC computes a deterministic MD5 / SHA1 / SHA256 / HMAC-SHA256
@@ -478,38 +533,502 @@ func runHTTPSignerEndpoint(ctx context.Context, p *SignerProvider, rawEndpoint s
 	return parseSignerResponseBytes(bodyBytes)
 }
 
-// runFridaRPCSigner invokes a Frida RPC export (`script.exports_sync.<export>`)
-// via a compact Python runner.
-func runFridaRPCSigner(ctx context.Context, p *SignerProvider, input SignerInput) (*SignerOutput, error) {
-	if strings.TrimSpace(p.FridaPackage) == "" || strings.TrimSpace(p.FridaExport) == "" {
-		return nil, errors.New("frida_rpc signer requires frida_package and frida_export")
+// ResolveFridaPythonPath locates the Python interpreter to use for Frida RPC
+// signers, checking in priority order:
+//  1. Explicit configured path (SignerProvider.FridaPythonPath)
+//  2. CAP_FRIDA_PYTHON environment variable
+//  3. ~/.cap/venv/bin/python or ~/.cap/venv/bin/python3
+//  4. python3 or python on PATH
+func ResolveFridaPythonPath(configured string) (string, error) {
+	candidates := make([]string, 0, 6)
+	if c := expandTildePath(strings.TrimSpace(configured)); c != "" {
+		candidates = append(candidates, c)
 	}
-	pythonPath, err := exec.LookPath("python3")
-	if err != nil {
-		return nil, fmt.Errorf("python3 not found on PATH for frida_rpc signer: %w", err)
+	if env := expandTildePath(strings.TrimSpace(os.Getenv("CAP_FRIDA_PYTHON"))); env != "" {
+		candidates = append(candidates, env)
 	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".cap", "venv", "bin", "python"),
+			filepath.Join(home, ".cap", "venv", "bin", "python3"),
+		)
+	}
+	for _, c := range candidates {
+		if isExecutableFile(c) {
+			return c, nil
+		}
+		if !strings.ContainsAny(c, "/\\") {
+			if found, err := exec.LookPath(c); err == nil {
+				return found, nil
+			}
+		}
+	}
+	for _, name := range []string{"python3", "python"} {
+		if found, err := exec.LookPath(name); err == nil {
+			return found, nil
+		}
+	}
+	return "", errors.New("python interpreter not found (checked FridaPythonPath, CAP_FRIDA_PYTHON, ~/.cap/venv/bin/python, python3)")
+}
 
+func expandTildePath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if p == "~" {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home
+		}
+		return p
+	}
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+func isExecutableFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	return info.Mode()&0o111 != 0
+}
+
+func effectiveFridaRemoteHost(p *SignerProvider) string {
+	if p == nil {
+		return ""
+	}
+	host := strings.TrimSpace(p.FridaRemoteHost)
+	port := p.FridaPort
+	if host != "" {
+		if !strings.Contains(host, ":") && port > 0 {
+			return fmt.Sprintf("%s:%d", host, port)
+		}
+		return host
+	}
+	if port > 0 && port != 27042 {
+		return fmt.Sprintf("127.0.0.1:%d", port)
+	}
+	return ""
+}
+
+func fridaSignerFingerprint(p *SignerProvider, pythonPath string) string {
+	h := sha256.New()
+	writePart := func(s string) {
+		_, _ = h.Write([]byte(s))
+		_, _ = h.Write([]byte{0})
+	}
+	writePart(strings.TrimSpace(p.ID))
+	writePart(pythonPath)
+	writePart(strings.TrimSpace(p.FridaSerial))
+	writePart(effectiveFridaRemoteHost(p))
+	writePart(strings.TrimSpace(p.FridaPackage))
+	writePart(strings.TrimSpace(p.FridaExport))
+	writePart(strings.TrimSpace(p.ScriptCode))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+type fridaLineMsg struct {
+	line []byte
+	err  error
+}
+
+type errFridaWorkerBroken struct {
+	cause error
+}
+
+func (e errFridaWorkerBroken) Error() string {
+	if e.cause == nil {
+		return "frida rpc worker disconnected"
+	}
+	return e.cause.Error()
+}
+
+func (e errFridaWorkerBroken) Unwrap() error { return e.cause }
+
+type persistentFridaWorker struct {
+	signerID    string
+	fingerprint string
+	scriptPath  string
+	cancel      context.CancelFunc
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	stderr      *limitedBuffer
+	lines       chan fridaLineMsg
+	done        chan struct{}
+
+	callMu sync.Mutex
+	reqSeq atomic.Int64
+
+	closeOnce sync.Once
+	dead      atomic.Bool
+}
+
+func startPersistentFridaWorker(ctx context.Context, p *SignerProvider, pythonPath, fingerprint string, startupTimeout time.Duration) (*persistentFridaWorker, error) {
 	pyCode := buildFridaRPCDriverScript(p)
 	tmpFile, err := os.CreateTemp("", "cap-gw-frida-rpc-*.py")
 	if err != nil {
 		return nil, fmt.Errorf("create temp frida rpc script: %w", err)
 	}
 	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
-
 	if err := tmpFile.Chmod(0o600); err != nil {
 		tmpFile.Close()
+		_ = os.Remove(tmpPath)
 		return nil, err
 	}
 	if _, err := tmpFile.WriteString(pyCode); err != nil {
 		tmpFile.Close()
+		_ = os.Remove(tmpPath)
 		return nil, err
 	}
 	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
 		return nil, err
 	}
 
-	return execSubprocessSigner(ctx, pythonPath, []string{tmpPath}, p.TimeoutSec, input)
+	workerCtx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(workerCtx, pythonPath, "-u", tmpPath)
+	configureProcGroup(cmd)
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("frida rpc stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("frida rpc stdout pipe: %w", err)
+	}
+	stderrBuf := &limitedBuffer{limit: maxSignerOutputSize}
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("start frida rpc worker (%s): %w", pythonPath, err)
+	}
+
+	w := &persistentFridaWorker{
+		signerID:    strings.TrimSpace(p.ID),
+		fingerprint: fingerprint,
+		scriptPath:  tmpPath,
+		cancel:      cancel,
+		cmd:         cmd,
+		stdin:       stdin,
+		stderr:      stderrBuf,
+		lines:       make(chan fridaLineMsg, 32),
+		done:        make(chan struct{}),
+	}
+
+	go func() {
+		defer func() {
+			_ = stdout.Close()
+			_ = cmd.Wait()
+			w.dead.Store(true)
+			close(w.done)
+		}()
+		defer close(w.lines)
+		reader := bufio.NewReaderSize(stdout, 64*1024)
+		for {
+			line, rErr := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				select {
+				case w.lines <- fridaLineMsg{line: line}:
+				case <-workerCtx.Done():
+					return
+				}
+			}
+			if rErr != nil {
+				select {
+				case w.lines <- fridaLineMsg{err: rErr}:
+				case <-workerCtx.Done():
+				}
+				return
+			}
+		}
+	}()
+
+	if err := w.waitReady(ctx, startupTimeout); err != nil {
+		w.close()
+		return nil, err
+	}
+	return w, nil
+}
+
+func (w *persistentFridaWorker) waitReady(ctx context.Context, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("frida rpc worker startup cancelled: %w", ctx.Err())
+		case <-timer.C:
+			return fmt.Errorf("frida rpc worker startup timed out after %s%s", timeout, w.stderrSuffix())
+		case msg, ok := <-w.lines:
+			if !ok || msg.err != nil {
+				return fmt.Errorf("frida rpc worker exited during startup%s", w.stderrSuffix())
+			}
+			trimmed := bytes.TrimSpace(msg.line)
+			if len(trimmed) == 0 || trimmed[0] != '{' {
+				continue
+			}
+			var ready struct {
+				Ready *bool  `json:"__cap_rpc_ready"`
+				Error string `json:"error"`
+			}
+			if json.Unmarshal(trimmed, &ready) != nil || ready.Ready == nil {
+				continue
+			}
+			if !*ready.Ready {
+				errText := strings.TrimSpace(ready.Error)
+				if errText == "" {
+					errText = "frida attach/load failed"
+				}
+				return fmt.Errorf("frida rpc worker init failed: %s%s", errText, w.stderrSuffix())
+			}
+			return nil
+		}
+	}
+}
+
+func (w *persistentFridaWorker) stderrSuffix() string {
+	// Briefly yield if process already exited so stderr finishes flushing.
+	select {
+	case <-w.done:
+	default:
+	}
+	s := strings.TrimSpace(w.stderr.String())
+	if s == "" {
+		return ""
+	}
+	return ": " + s
+}
+
+func (w *persistentFridaWorker) call(ctx context.Context, timeout time.Duration, input SignerInput) (*SignerOutput, error) {
+	w.callMu.Lock()
+	defer w.callMu.Unlock()
+
+	if w.dead.Load() {
+		return nil, errFridaWorkerBroken{cause: io.EOF}
+	}
+
+	reqID := w.reqSeq.Add(1)
+	reqLine, err := json.Marshal(struct {
+		ID      int64       `json:"id"`
+		Payload SignerInput `json:"payload"`
+	}{
+		ID:      reqID,
+		Payload: input,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal frida rpc request: %w", err)
+	}
+	reqLine = append(reqLine, '\n')
+
+	if _, err := w.stdin.Write(reqLine); err != nil {
+		w.dead.Store(true)
+		return nil, errFridaWorkerBroken{cause: fmt.Errorf("write frida rpc stdin: %w", err)}
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			w.close()
+			return nil, fmt.Errorf("frida rpc signer cancelled: %w", ctx.Err())
+		case <-timer.C:
+			w.close()
+			return nil, fmt.Errorf("frida rpc signer timed out after %s%s", timeout, w.stderrSuffix())
+		case msg, ok := <-w.lines:
+			if !ok || msg.err != nil {
+				w.dead.Store(true)
+				cause := msg.err
+				if cause == nil {
+					cause = io.EOF
+				}
+				return nil, errFridaWorkerBroken{cause: fmt.Errorf("frida rpc worker closed: %w%s", cause, w.stderrSuffix())}
+			}
+			trimmed := bytes.TrimSpace(msg.line)
+			if len(trimmed) == 0 || trimmed[0] != '{' {
+				continue
+			}
+			var env struct {
+				IsResp   bool            `json:"__cap_rpc_resp"`
+				ID       int64           `json:"id"`
+				OK       bool            `json:"ok"`
+				Result   json.RawMessage `json:"result"`
+				Error    string          `json:"error"`
+				Detached bool            `json:"detached"`
+			}
+			if json.Unmarshal(trimmed, &env) != nil || !env.IsResp {
+				continue
+			}
+			if env.ID != reqID {
+				continue
+			}
+			if !env.OK {
+				errMsg := strings.TrimSpace(env.Error)
+				if errMsg == "" {
+					errMsg = "frida rpc invocation failed"
+				}
+				if env.Detached {
+					w.dead.Store(true)
+					return nil, errFridaWorkerBroken{cause: errors.New(errMsg)}
+				}
+				return nil, fmt.Errorf("frida rpc signer failed: %s", errMsg)
+			}
+			return parseFridaRPCResult(env.Result)
+		}
+	}
+}
+
+func parseFridaRPCResult(raw json.RawMessage) (*SignerOutput, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, errors.New("frida rpc signer returned empty result")
+	}
+	if trimmed[0] == '{' {
+		return parseSignerResponseBytes(trimmed)
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return parseSignerResponseBytes([]byte(s))
+		}
+	}
+	return parseSignerResponseBytes(trimmed)
+}
+
+func (w *persistentFridaWorker) close() {
+	if w == nil {
+		return
+	}
+	w.closeOnce.Do(func() {
+		w.dead.Store(true)
+		if w.stdin != nil {
+			_ = w.stdin.Close()
+		}
+		if w.cancel != nil {
+			w.cancel()
+		}
+		_ = killProcGroup(w.cmd)
+		select {
+		case <-w.done:
+		case <-time.After(1 * time.Second):
+		}
+		if w.scriptPath != "" {
+			_ = os.Remove(w.scriptPath)
+		}
+	})
+}
+
+func (e *SignerExecutor) getOrSpawnFridaWorker(ctx context.Context, p *SignerProvider, pythonPath, fingerprint string, startupTimeout time.Duration, forceRespawn bool) (*persistentFridaWorker, error) {
+	mapKey := strings.TrimSpace(p.ID)
+	if mapKey == "" {
+		mapKey = fingerprint
+	}
+
+	e.fridaMu.Lock()
+	if e.fridaWorkers == nil {
+		e.fridaWorkers = make(map[string]*persistentFridaWorker)
+	}
+	existing := e.fridaWorkers[mapKey]
+	if existing != nil && !forceRespawn && !existing.dead.Load() && existing.fingerprint == fingerprint {
+		e.fridaMu.Unlock()
+		return existing, nil
+	}
+	if existing != nil {
+		delete(e.fridaWorkers, mapKey)
+	}
+	e.fridaMu.Unlock()
+
+	if existing != nil {
+		existing.close()
+	}
+
+	worker, err := startPersistentFridaWorker(ctx, p, pythonPath, fingerprint, startupTimeout)
+	if err != nil {
+		return nil, err
+	}
+
+	e.fridaMu.Lock()
+	if prev := e.fridaWorkers[mapKey]; prev != nil {
+		// Another goroutine raced and spawned a fresh worker for the same key.
+		if !prev.dead.Load() && prev.fingerprint == fingerprint {
+			e.fridaMu.Unlock()
+			worker.close()
+			return prev, nil
+		}
+		delete(e.fridaWorkers, mapKey)
+		e.fridaWorkers[mapKey] = worker
+		e.fridaMu.Unlock()
+		prev.close()
+		return worker, nil
+	}
+	e.fridaWorkers[mapKey] = worker
+	e.fridaMu.Unlock()
+	return worker, nil
+}
+
+func (e *SignerExecutor) evictFridaWorker(p *SignerProvider, fingerprint string, target *persistentFridaWorker) {
+	mapKey := strings.TrimSpace(p.ID)
+	if mapKey == "" {
+		mapKey = fingerprint
+	}
+	e.fridaMu.Lock()
+	if cur, ok := e.fridaWorkers[mapKey]; ok && cur == target {
+		delete(e.fridaWorkers, mapKey)
+	}
+	e.fridaMu.Unlock()
+	target.close()
+}
+
+// runFridaRPCSigner invokes a Frida RPC export (`script.exports_sync.<export>`)
+// over a reusable, mutex-guarded persistent Python worker process that resolves
+// Android package IDs via enumerate_applications() and auto-respawns on EOF.
+func (e *SignerExecutor) runFridaRPCSigner(ctx context.Context, p *SignerProvider, input SignerInput) (*SignerOutput, error) {
+	if strings.TrimSpace(p.FridaPackage) == "" || strings.TrimSpace(p.FridaExport) == "" {
+		return nil, errors.New("frida_rpc signer requires frida_package and frida_export")
+	}
+	pythonPath, err := ResolveFridaPythonPath(p.FridaPythonPath)
+	if err != nil {
+		return nil, fmt.Errorf("frida_rpc signer: %w", err)
+	}
+
+	timeout := clampSignerTimeout(p.TimeoutSec)
+	fingerprint := fridaSignerFingerprint(p, pythonPath)
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		worker, spawnErr := e.getOrSpawnFridaWorker(ctx, p, pythonPath, fingerprint, timeout, attempt > 0)
+		if spawnErr != nil {
+			return nil, spawnErr
+		}
+		out, callErr := worker.call(ctx, timeout, input)
+		if callErr == nil {
+			return out, nil
+		}
+		lastErr = callErr
+		var broken errFridaWorkerBroken
+		if errors.As(callErr, &broken) {
+			e.evictFridaWorker(p, fingerprint, worker)
+			continue
+		}
+		return nil, callErr
+	}
+	return nil, lastErr
 }
 
 func buildFridaRPCDriverScript(p *SignerProvider) string {
@@ -520,37 +1039,153 @@ func buildFridaRPCDriverScript(p *SignerProvider) string {
 			jsonStringLiteral("script_code not configured for export "+p.FridaExport),
 		)
 	}
-	return fmt.Sprintf(`import json, sys
+	return fmt.Sprintf(`import json, os, re, sys
 import frida
 
-payload = json.loads(sys.stdin.read() or "{}")
 serial = %s
+remote_host = %s
 package = %s
 export_name = %s
 js_code = %s
 
-device = frida.get_device(serial, timeout=5) if serial else frida.get_usb_device(timeout=5)
-session = device.attach(package)
-script = session.create_script(js_code)
-script.load()
-try:
-    fn = getattr(script.exports_sync, export_name)
-    result = fn(payload)
-    if isinstance(result, (dict, list)):
-        print(json.dumps(result))
-    else:
-        print(json.dumps({"sign": "" if result is None else str(result)}))
-finally:
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def get_device(dev_serial, dev_remote):
+    if dev_remote:
+        dm = frida.get_device_manager()
+        return dm.add_remote_device(dev_remote)
+    if dev_serial:
+        try:
+            return frida.get_device(dev_serial, timeout=5)
+        except Exception:
+            for d in frida.enumerate_devices():
+                if d.id == dev_serial:
+                    return d
+            raise
+    return frida.get_usb_device(timeout=5)
+
+
+def resolve_attach_target(device, target):
+    t = str(target).strip()
+    if t.isdigit():
+        return int(t)
     try:
-        script.unload()
+        for app in device.enumerate_applications():
+            if getattr(app, "identifier", "") == t or getattr(app, "name", "") == t:
+                pid = getattr(app, "pid", 0)
+                if pid and pid > 0:
+                    return pid
     except Exception:
         pass
     try:
-        session.detach()
+        for proc in device.enumerate_processes():
+            if getattr(proc, "name", "") == t:
+                return proc.pid
     except Exception:
         pass
+    return t
+
+
+def resolve_export_fn(exports_obj, name):
+    fn = getattr(exports_obj, name, None)
+    if fn is not None:
+        return fn
+    snake = re.sub(r"([A-Z])", r"_\1", name).lower().lstrip("_")
+    fn = getattr(exports_obj, snake, None)
+    if fn is not None:
+        return fn
+    raise AttributeError("Frida RPC export not found: " + name)
+
+
+def main():
+    session = None
+    script = None
+    detached_flag = {"detached": False, "reason": ""}
+
+    try:
+        device = get_device(serial, remote_host)
+        target = resolve_attach_target(device, package)
+        session = device.attach(target)
+
+        def on_detached(reason, crash=None):
+            detached_flag["detached"] = True
+            detached_flag["reason"] = str(reason)
+
+        if hasattr(session, "on"):
+            session.on("detached", on_detached)
+
+        script = session.create_script(js_code)
+        script.load()
+        emit({"__cap_rpc_ready": True, "pid": os.getpid()})
+    except Exception as e:
+        emit({"__cap_rpc_ready": False, "error": str(e), "pid": os.getpid()})
+        sys.exit(1)
+
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            req_id = 0
+            try:
+                req = json.loads(line)
+                req_id = req.get("id", 0)
+                payload = req.get("payload", {})
+            except Exception as e:
+                emit({"__cap_rpc_resp": True, "id": req_id, "ok": False, "error": "invalid json request: " + str(e)})
+                continue
+
+            if detached_flag["detached"]:
+                emit({
+                    "__cap_rpc_resp": True,
+                    "id": req_id,
+                    "ok": False,
+                    "detached": True,
+                    "error": "frida session detached: " + detached_flag["reason"],
+                })
+                break
+
+            try:
+                fn = resolve_export_fn(script.exports_sync, export_name)
+                result = fn(payload)
+                if isinstance(result, (dict, list)):
+                    out_val = result
+                else:
+                    out_val = {"sign": "" if result is None else str(result)}
+                emit({"__cap_rpc_resp": True, "id": req_id, "ok": True, "result": out_val, "pid": os.getpid()})
+            except Exception as e:
+                is_det = detached_flag["detached"] or ("destroyed" in str(e).lower()) or ("detached" in str(e).lower())
+                emit({
+                    "__cap_rpc_resp": True,
+                    "id": req_id,
+                    "ok": False,
+                    "detached": is_det,
+                    "error": str(e),
+                })
+                if is_det:
+                    break
+    finally:
+        if script is not None:
+            try:
+                script.unload()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                session.detach()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    main()
 `,
 		jsonStringLiteral(strings.TrimSpace(p.FridaSerial)),
+		jsonStringLiteral(effectiveFridaRemoteHost(p)),
 		jsonStringLiteral(strings.TrimSpace(p.FridaPackage)),
 		jsonStringLiteral(strings.TrimSpace(p.FridaExport)),
 		jsonStringLiteral(jsCode),

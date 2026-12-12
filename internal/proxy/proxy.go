@@ -37,6 +37,16 @@ type Options struct {
 	// callbacks must return promptly because they delay forwarding.
 	OnStreamEvent func(StreamEvent)
 
+	// OnTLSError is invoked whenever a MITM TLS handshake with a client fails
+	// (for example, due to certificate pinning or an untrusted CA), a leaf
+	// certificate cannot be generated, or an upstream TLS handshake fails.
+	OnTLSError func(host string, err error)
+
+	// StartID seeds the proxy's monotonic flow sequence counter so restarted
+	// proxy instances continue numbering after the highest stored flow ID
+	// (e.g. from store.MaxFlowSeq). When 0, numbering starts at f1.
+	StartID int64
+
 	// RequestInterceptor is called before forwarding each request. It can
 	// modify the request or return a response to short-circuit (mock).
 	// Return (req, nil) to forward, (req, resp) to mock.
@@ -102,7 +112,8 @@ type Proxy struct {
 	companion      *companionFeed
 	companionToken string
 
-	idSeq atomic.Int64
+	idSeq     atomic.Int64
+	streamSeq atomic.Int64
 
 	// pending tracks in-flight requests between the OnRequest and
 	// OnResponse hooks, keyed by the *http.Request pointer goproxy carries
@@ -146,6 +157,12 @@ func New(opts Options) (*Proxy, error) {
 
 	gp := goproxy.NewProxyHttpServer()
 	gp.Verbose = false
+	if opts.OnTLSError != nil {
+		gp.Logger = &tlsErrorLogger{
+			base:       gp.Logger,
+			onTLSError: opts.OnTLSError,
+		}
+	}
 	if opts.InsecureSkipUpstreamVerify {
 		if gp.Tr == nil {
 			gp.Tr = &http.Transport{}
@@ -179,6 +196,9 @@ func New(opts Options) (*Proxy, error) {
 		companionToken: companionToken,
 		pending:        make(map[*http.Request]*pendingFlow),
 	}
+	if opts.StartID > 0 {
+		p.idSeq.Store(opts.StartID)
+	}
 
 	if opts.DisableCompanionAPI {
 		p.server.Handler = gp
@@ -196,9 +216,22 @@ func New(opts Options) (*Proxy, error) {
 	// cached modern X.509v3 leaf certs with our own CA rather than goproxy's
 	// baked-in default — this ensures Android 12–15 Conscrypt / Chrome / Apple
 	// trust compliance (<=366d validity, DNS/IP SANs, EKU ServerAuth, AKI, full chain).
+	tlsConfigFactory := NewTLSConfigFromCA(caCert)
+	if opts.OnTLSError != nil {
+		baseFactory := tlsConfigFactory
+		onTLSErr := opts.OnTLSError
+		tlsConfigFactory = func(host string, ctx *goproxy.ProxyCtx) (*tls.Config, error) {
+			cfg, err := baseFactory(host, ctx)
+			if err != nil {
+				onTLSErr(host, err)
+				return nil, err
+			}
+			return cfg, nil
+		}
+	}
 	mitm := &goproxy.ConnectAction{
 		Action:    goproxy.ConnectMitm,
-		TLSConfig: NewTLSConfigFromCA(caCert),
+		TLSConfig: tlsConfigFactory,
 	}
 	gp.OnRequest().HandleConnectFunc(func(host string, ctx *goproxy.ProxyCtx) (*goproxy.ConnectAction, string) {
 		return mitm, host
@@ -286,6 +319,13 @@ func (p *Proxy) onResponse(resp *http.Response, ctx *goproxy.ProxyCtx) *http.Res
 	}
 
 	if resp == nil {
+		if ctx != nil && ctx.Error != nil && p.opts.OnTLSError != nil && isTLSError(ctx.Error) {
+			host := req.URL.Host
+			if host == "" {
+				host = req.Host
+			}
+			p.opts.OnTLSError(host, ctx.Error)
+		}
 		if p.companion != nil {
 			errMsg := "upstream request failed"
 			if ctx != nil && ctx.Error != nil {
@@ -398,4 +438,46 @@ func loadOrCreateCA(dir string) (tls.Certificate, error) {
 		cert.Leaf = leaf
 	}
 	return cert, nil
+}
+
+// tlsErrorLogger wraps goproxy's Logger so MITM client TLS handshake failures
+// emitted by goproxy ("Cannot handshake client <host> <err>") are forwarded
+// directly to Options.OnTLSError with the original host and Go error value.
+type tlsErrorLogger struct {
+	base       goproxy.Logger
+	onTLSError func(host string, err error)
+}
+
+func (l *tlsErrorLogger) Printf(format string, v ...any) {
+	if l.onTLSError != nil && strings.Contains(format, "Cannot handshake client") && len(v) >= 3 {
+		host := fmt.Sprint(v[1])
+		var tlsErr error
+		if e, ok := v[2].(error); ok {
+			tlsErr = e
+		} else {
+			tlsErr = errors.New(fmt.Sprint(v[2]))
+		}
+		l.onTLSError(host, tlsErr)
+	}
+	if l.base != nil {
+		l.base.Printf(format, v...)
+	}
+}
+
+func isTLSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var recErr tls.RecordHeaderError
+	var unkAuth x509.UnknownAuthorityError
+	var certInvalid x509.CertificateInvalidError
+	var hostErr x509.HostnameError
+	if errors.As(err, &recErr) || errors.As(err, &unkAuth) || errors.As(err, &certInvalid) || errors.As(err, &hostErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "tls:") ||
+		strings.Contains(msg, "x509:") ||
+		strings.Contains(msg, "certificate") ||
+		strings.Contains(msg, "handshake")
 }

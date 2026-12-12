@@ -1099,3 +1099,47 @@ func TestCollectorSyntaxWithSpecialCharsAndNewlines(t *testing.T) {
 		}
 	}
 }
+
+func TestStalkerCollectorRegsBeforeAfterAndIncludeMem(t *testing.T) {
+	cfgOn := CollectorConfig{
+		TargetModule: "libsign.so",
+		TargetSymbol: "sign_v2",
+		Arch:         "arm64",
+		IncludeRegs:  true,
+		IncludeMem:   true,
+		IncludeCalls: true,
+	}
+	colOn := GenerateCollector("stalker", cfgOn)
+	for _, needle := range []string{
+		"const INCLUDE_MEM = true;",
+		"regs_before: regsBefore",
+		"regs_before: pendingBefore",
+		"regs_after: regsAfter",
+		"extractMemSpec",
+		"mem_write",
+		"mem_read",
+		"mem_value_hex",
+	} {
+		if !strings.Contains(colOn.Code, needle) {
+			t.Errorf("stalker collector (IncludeMem=true) missing %q", needle)
+		}
+	}
+
+	// Verify regs_after is only captured AFTER iterator.keep() in the non-CF branch.
+	keepIdx := strings.Index(colOn.Code, "pendingBefore = INCLUDE_REGS")
+	afterIdx := strings.Index(colOn.Code, "const regsAfter = INCLUDE_REGS")
+	keepBetween := -1
+	if keepIdx >= 0 && afterIdx > keepIdx {
+		keepBetween = strings.Index(colOn.Code[keepIdx:afterIdx], "iterator.keep()")
+	}
+	if keepIdx < 0 || afterIdx < 0 || keepBetween < 0 {
+		t.Errorf("expected iterator.keep() between regs_before capture and regs_after capture")
+	}
+
+	cfgOff := cfgOn
+	cfgOff.IncludeMem = false
+	colOff := GenerateCollector("stalker", cfgOff)
+	if !strings.Contains(colOff.Code, "const INCLUDE_MEM = false;") {
+		t.Errorf("stalker collector (IncludeMem=false) should emit INCLUDE_MEM = false")
+	}
+}

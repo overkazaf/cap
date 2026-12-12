@@ -4,9 +4,12 @@
 package sqlite
 
 import (
+	"context"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +19,10 @@ import (
 	"github.com/overkazaf/cap/internal/types"
 )
 
-var _ store.Store = (*SQLiteStore)(nil)
+var (
+	_ store.Store       = (*SQLiteStore)(nil)
+	_ store.StreamStore = (*SQLiteStore)(nil)
+)
 
 // ErrNotFound is returned (wrapped) by operations that reference a flow ID
 // that does not exist in the store.
@@ -51,6 +57,31 @@ CREATE TABLE IF NOT EXISTS flows (
 CREATE INDEX IF NOT EXISTS idx_flows_host   ON flows(host);
 CREATE INDEX IF NOT EXISTS idx_flows_method ON flows(method);
 CREATE INDEX IF NOT EXISTS idx_flows_status ON flows(status);
+
+CREATE TABLE IF NOT EXISTS ws_frames (
+	id          TEXT PRIMARY KEY,
+	flow_id     TEXT NOT NULL,
+	timestamp   INTEGER NOT NULL,
+	direction   TEXT NOT NULL DEFAULT '',
+	opcode      TEXT NOT NULL DEFAULT '',
+	opcode_num  INTEGER NOT NULL DEFAULT 0,
+	payload     TEXT NOT NULL DEFAULT '',
+	payload_b64 TEXT NOT NULL DEFAULT '',
+	size        INTEGER NOT NULL DEFAULT 0,
+	is_final    INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_ws_frames_flow_id ON ws_frames(flow_id, timestamp);
+
+CREATE TABLE IF NOT EXISTS sse_events (
+	id          TEXT PRIMARY KEY,
+	flow_id     TEXT NOT NULL,
+	timestamp   INTEGER NOT NULL,
+	event       TEXT NOT NULL DEFAULT '',
+	event_id    TEXT NOT NULL DEFAULT '',
+	data        TEXT NOT NULL DEFAULT '',
+	retry       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sse_events_flow_id ON sse_events(flow_id, timestamp);
 `
 
 const flowColumns = `id, timestamp, method, url, host, path, req_headers, req_body, req_body_type,
@@ -207,9 +238,9 @@ func (s *SQLiteStore) ListFlows(filter types.FlowFilter) ([]*types.Flow, error) 
 			if tok == "" {
 				continue
 			}
-			where = append(where, "(id LIKE ? ESCAPE '\\' OR method LIKE ? ESCAPE '\\' OR host LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR CAST(status AS TEXT) LIKE ? ESCAPE '\\' OR CAST(req_body AS TEXT) LIKE ? ESCAPE '\\')")
+			where = append(where, "(id LIKE ? ESCAPE '\\' OR method LIKE ? ESCAPE '\\' OR host LIKE ? ESCAPE '\\' OR path LIKE ? ESCAPE '\\' OR url LIKE ? ESCAPE '\\' OR CAST(status AS TEXT) LIKE ? ESCAPE '\\' OR CAST(req_body AS TEXT) LIKE ? ESCAPE '\\' OR CAST(resp_body AS TEXT) LIKE ? ESCAPE '\\')")
 			p := likePattern(tok)
-			args = append(args, p, p, p, p, p, p, p)
+			args = append(args, p, p, p, p, p, p, p, p)
 		}
 	}
 
@@ -256,13 +287,220 @@ func (s *SQLiteStore) ListFlows(filter types.FlowFilter) ([]*types.Flow, error) 
 	return flows, nil
 }
 
-// DeleteFlow removes the flow with the given ID. Deleting a non-existent ID
-// is not an error.
+// DeleteFlow removes the flow with the given ID along with any captured
+// WebSocket frames or SSE events associated with it. Deleting a non-existent
+// ID is not an error.
 func (s *SQLiteStore) DeleteFlow(id string) error {
+	if _, err := s.db.Exec("DELETE FROM ws_frames WHERE flow_id = ?", id); err != nil {
+		return fmt.Errorf("sqlite: DeleteFlow %q ws_frames: %w", id, err)
+	}
+	if _, err := s.db.Exec("DELETE FROM sse_events WHERE flow_id = ?", id); err != nil {
+		return fmt.Errorf("sqlite: DeleteFlow %q sse_events: %w", id, err)
+	}
 	if _, err := s.db.Exec("DELETE FROM flows WHERE id = ?", id); err != nil {
 		return fmt.Errorf("sqlite: DeleteFlow %q: %w", id, err)
 	}
 	return nil
+}
+
+// SaveWSFrame inserts or updates a captured WebSocket frame linked to a flow.
+func (s *SQLiteStore) SaveWSFrame(ctx context.Context, frame *types.WSFrame) error {
+	if frame == nil {
+		return errors.New("sqlite: SaveWSFrame: frame is nil")
+	}
+	if strings.TrimSpace(frame.FlowID) == "" {
+		return errors.New("sqlite: SaveWSFrame: flow_id is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	cp := *frame
+	if strings.TrimSpace(cp.ID) == "" {
+		cp.ID = fmt.Sprintf("%s-ws-%d", cp.FlowID, time.Now().UnixNano())
+	}
+	cp.Normalize()
+
+	isFinal := 0
+	if cp.IsFinal {
+		isFinal = 1
+	}
+
+	const q = `INSERT INTO ws_frames (id, flow_id, timestamp, direction, opcode, opcode_num, payload, payload_b64, size, is_final)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			flow_id = excluded.flow_id,
+			timestamp = excluded.timestamp,
+			direction = excluded.direction,
+			opcode = excluded.opcode,
+			opcode_num = excluded.opcode_num,
+			payload = excluded.payload,
+			payload_b64 = excluded.payload_b64,
+			size = excluded.size,
+			is_final = excluded.is_final`
+
+	if _, err := s.db.ExecContext(ctx, q,
+		cp.ID, cp.FlowID, cp.Timestamp.UnixNano(), cp.Direction,
+		cp.OpcodeName, cp.Opcode, cp.Payload, cp.PayloadB64, cp.Size, isFinal,
+	); err != nil {
+		return fmt.Errorf("sqlite: SaveWSFrame %q: %w", cp.ID, err)
+	}
+	return nil
+}
+
+// GetWSFrames returns all captured WebSocket frames for flowID in chronological order.
+func (s *SQLiteStore) GetWSFrames(ctx context.Context, flowID string) ([]*types.WSFrame, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	const q = `SELECT id, flow_id, timestamp, direction, opcode, opcode_num, payload, payload_b64, size, is_final
+		FROM ws_frames WHERE flow_id = ? ORDER BY timestamp ASC, rowid ASC`
+	rows, err := s.db.QueryContext(ctx, q, flowID)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: GetWSFrames %q: %w", flowID, err)
+	}
+	defer rows.Close()
+
+	out := make([]*types.WSFrame, 0)
+	for rows.Next() {
+		var f types.WSFrame
+		var tsNano int64
+		var isFinal int
+		if err := rows.Scan(
+			&f.ID, &f.FlowID, &tsNano, &f.Direction,
+			&f.OpcodeName, &f.Opcode, &f.Payload, &f.PayloadB64, &f.Size, &isFinal,
+		); err != nil {
+			return nil, fmt.Errorf("sqlite: GetWSFrames %q: scan: %w", flowID, err)
+		}
+		f.Timestamp = time.Unix(0, tsNano).UTC()
+		f.IsFinal = isFinal != 0
+		f.Len = f.Size
+		if f.PayloadB64 != "" {
+			if raw, err := base64.StdEncoding.DecodeString(f.PayloadB64); err == nil {
+				f.Data = raw
+			}
+		} else if f.Payload != "" {
+			f.Data = []byte(f.Payload)
+		}
+		out = append(out, &f)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: GetWSFrames %q: %w", flowID, err)
+	}
+	return out, nil
+}
+
+// SaveSSEEvent inserts or updates a captured Server-Sent Event linked to a flow.
+func (s *SQLiteStore) SaveSSEEvent(ctx context.Context, ev *types.SSEEvent) error {
+	if ev == nil {
+		return errors.New("sqlite: SaveSSEEvent: event is nil")
+	}
+	if strings.TrimSpace(ev.FlowID) == "" {
+		return errors.New("sqlite: SaveSSEEvent: flow_id is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	cp := *ev
+	if strings.TrimSpace(cp.ID) == "" {
+		cp.ID = fmt.Sprintf("%s-sse-%d", cp.FlowID, time.Now().UnixNano())
+	}
+	cp.Normalize()
+
+	const q = `INSERT INTO sse_events (id, flow_id, timestamp, event, event_id, data, retry)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			flow_id = excluded.flow_id,
+			timestamp = excluded.timestamp,
+			event = excluded.event,
+			event_id = excluded.event_id,
+			data = excluded.data,
+			retry = excluded.retry`
+
+	if _, err := s.db.ExecContext(ctx, q,
+		cp.ID, cp.FlowID, cp.Timestamp.UnixNano(), cp.Event, cp.EventID, cp.Data, cp.Retry,
+	); err != nil {
+		return fmt.Errorf("sqlite: SaveSSEEvent %q: %w", cp.ID, err)
+	}
+	return nil
+}
+
+// GetSSEEvents returns all captured Server-Sent Events for flowID in chronological order.
+func (s *SQLiteStore) GetSSEEvents(ctx context.Context, flowID string) ([]*types.SSEEvent, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	const q = `SELECT id, flow_id, timestamp, event, event_id, data, retry
+		FROM sse_events WHERE flow_id = ? ORDER BY timestamp ASC, rowid ASC`
+	rows, err := s.db.QueryContext(ctx, q, flowID)
+	if err != nil {
+		return nil, fmt.Errorf("sqlite: GetSSEEvents %q: %w", flowID, err)
+	}
+	defer rows.Close()
+
+	out := make([]*types.SSEEvent, 0)
+	for rows.Next() {
+		var e types.SSEEvent
+		var tsNano int64
+		if err := rows.Scan(
+			&e.ID, &e.FlowID, &tsNano, &e.Event, &e.EventID, &e.Data, &e.Retry,
+		); err != nil {
+			return nil, fmt.Errorf("sqlite: GetSSEEvents %q: scan: %w", flowID, err)
+		}
+		e.Timestamp = time.Unix(0, tsNano).UTC()
+		e.EventType = e.Event
+		out = append(out, &e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("sqlite: GetSSEEvents %q: %w", flowID, err)
+	}
+	return out, nil
+}
+
+// MaxFlowSeq scans persisted flow IDs with the canonical "f<N>" numeric format
+// and returns the maximum numeric sequence value, or 0 when none exist.
+func (s *SQLiteStore) MaxFlowSeq(ctx context.Context) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM flows WHERE id LIKE 'f%'`)
+	if err != nil {
+		return 0, fmt.Errorf("sqlite: MaxFlowSeq: %w", err)
+	}
+	defer rows.Close()
+
+	var maxSeq int64
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return 0, fmt.Errorf("sqlite: MaxFlowSeq: scan: %w", err)
+		}
+		if seq, ok := parseFlowSeqID(id); ok && seq > maxSeq {
+			maxSeq = seq
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("sqlite: MaxFlowSeq: %w", err)
+	}
+	return maxSeq, nil
+}
+
+func parseFlowSeqID(id string) (int64, bool) {
+	if len(id) < 2 || id[0] != 'f' {
+		return 0, false
+	}
+	suffix := id[1:]
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return 0, false
+		}
+	}
+	v, err := strconv.ParseInt(suffix, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
 }
 
 // UpdateTags replaces the tag set of the flow with the given ID.

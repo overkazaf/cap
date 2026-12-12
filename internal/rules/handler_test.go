@@ -1,6 +1,8 @@
 package rules_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -547,5 +549,93 @@ func TestBreakpointOnResponse(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for ResponseHandler to complete after resolving the breakpoint")
+	}
+}
+
+func TestBreakpointPhaseAndCompressedResponseBodyFix(t *testing.T) {
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(`{"vip":false}`))
+	_ = gw.Close()
+
+	e := rules.NewEngine()
+	e.AddRule(&rules.Rule{
+		ID:      "bp-gzip-resp",
+		Name:    "break-vip",
+		Enabled: true,
+		Match:   rules.Matcher{Path: "/api/vip"},
+		Action:  rules.Action{Type: rules.ActionBreakpoint, BreakOnReq: true, BreakOnResp: true},
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/api/vip", nil)
+	ctx := &goproxy.ProxyCtx{Req: req}
+
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		e.RequestHandler()(req, ctx)
+	}()
+
+	reqBPID := waitForPendingBreakpoint(t, e)
+	reqPending := e.ListPendingBreakpoints()
+	if reqPending[0].Phase != "request" || reqPending[0].Status != 0 {
+		t.Fatalf("request breakpoint phase=%q status=%d, want request/0", reqPending[0].Phase, reqPending[0].Status)
+	}
+	if err := e.ResolveBreakpoint(reqBPID, &rules.BreakpointResolution{Action: "forward"}); err != nil {
+		t.Fatalf("resolve req bp: %v", err)
+	}
+	<-reqDone
+
+	hdr := make(http.Header)
+	hdr.Set("Content-Type", "application/json")
+	hdr.Set("Content-Encoding", "gzip")
+	hdr.Set("Transfer-Encoding", "chunked")
+	origResp := &http.Response{
+		StatusCode: 200,
+		Header:     hdr,
+		Body:       io.NopCloser(bytes.NewReader(gzBuf.Bytes())),
+		Request:    req,
+	}
+
+	respCh := make(chan *http.Response, 1)
+	go func() {
+		respCh <- e.ResponseHandler()(origResp, ctx)
+	}()
+
+	respBPID := waitForPendingBreakpoint(t, e)
+	respPending := e.ListPendingBreakpoints()
+	if respPending[0].Phase != "response" || respPending[0].Status != 200 {
+		t.Fatalf("response breakpoint phase=%q status=%d, want response/200", respPending[0].Phase, respPending[0].Status)
+	}
+	if respPending[0].Body != `{"vip":false}` {
+		t.Fatalf("response breakpoint body = %q, want decompressed JSON", respPending[0].Body)
+	}
+
+	if err := e.ResolveBreakpoint(respBPID, &rules.BreakpointResolution{
+		Action:      "forward",
+		Status:      200,
+		RespHeaders: map[string]string{"Content-Encoding": "gzip", "X-Bypass": "1"},
+		RespBody:    []byte(`{"vip":true}`),
+	}); err != nil {
+		t.Fatalf("resolve resp bp: %v", err)
+	}
+
+	select {
+	case resp := <-respCh:
+		if resp.Header.Get("Content-Encoding") != "" {
+			t.Errorf("Content-Encoding = %q, want empty after replacing body", resp.Header.Get("Content-Encoding"))
+		}
+		if resp.Header.Get("Transfer-Encoding") != "" {
+			t.Errorf("Transfer-Encoding = %q, want empty after replacing body", resp.Header.Get("Transfer-Encoding"))
+		}
+		if resp.Header.Get("X-Bypass") != "1" {
+			t.Errorf("X-Bypass = %q, want 1", resp.Header.Get("X-Bypass"))
+		}
+		body, _ := io.ReadAll(resp.Body)
+		if string(body) != `{"vip":true}` {
+			t.Errorf("body = %q, want %q", body, `{"vip":true}`)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for response breakpoint")
 	}
 }

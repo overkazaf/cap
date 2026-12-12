@@ -12,16 +12,22 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"github.com/overkazaf/cap/internal/httpcodec"
 )
 
 const (
-	maxGatewayReqBodyBytes = 4 * 1024 * 1024
-	maxUpstreamRespBytes   = 10 * 1024 * 1024
-	gatewayShutdownTimeout = 5 * time.Second
+	maxGatewayReqBodyBytes  = 4 * 1024 * 1024
+	maxUpstreamRespBytes    = 10 * 1024 * 1024
+	maxCapturedPayloadBytes = 16 * 1024
+	gatewayShutdownTimeout  = 5 * time.Second
 )
 
 // routeRateLimiter implements a lightweight thread-safe token bucket per route.
@@ -151,8 +157,13 @@ func (m *Manager) Start(addr string) error {
 	return nil
 }
 
-// Stop gracefully shuts down the embedded Open API Gateway HTTP server.
+// Stop gracefully shuts down the embedded Open API Gateway HTTP server
+// and closes any persistent signer worker processes.
 func (m *Manager) Stop() error {
+	if m.signerExec != nil {
+		m.signerExec.Close()
+	}
+
 	m.srvMu.Lock()
 	srv := m.httpSrv
 	wasRunning := m.running
@@ -626,6 +637,9 @@ func withRefreshContext(ctx context.Context, currentSlug, targetRefreshSlug, acc
 type upstreamAttemptOutcome struct {
 	resp             *http.Response
 	body             []byte
+	decodedChanged   bool
+	reqHeaders       map[string]string
+	reqBody          string
 	redactedFinalURL string
 	signedParams     map[string]string
 	signedHeaders    map[string]string
@@ -633,6 +647,38 @@ type upstreamAttemptOutcome struct {
 	errCode          int
 	errMsg           string
 	upstreamFailure  bool
+}
+
+// CapturePayloadsEnabled reports whether gateway invocation records should
+// include bounded request/response headers and bodies (up to 16 KiB).
+// Defaults to true unless explicitly set to false in GatewayConfig on disk.
+func (m *Manager) CapturePayloadsEnabled() bool {
+	if m == nil {
+		return true
+	}
+	if m.GetConfig().CapturePayloads {
+		return true
+	}
+	if strings.TrimSpace(m.dir) == "" {
+		return true
+	}
+	raw, err := os.ReadFile(filepath.Join(m.dir, fileGatewayConfig))
+	if err != nil {
+		return true
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		return true
+	}
+	v, exists := rawMap["capture_payloads"]
+	if !exists {
+		return true
+	}
+	var enabled bool
+	if err := json.Unmarshal(v, &enabled); err != nil {
+		return true
+	}
+	return enabled
 }
 
 // executeRoutePipeline implements the full gateway execution chain:
@@ -674,6 +720,8 @@ func (m *Manager) executeRoutePipeline(ctx context.Context, route *ServiceRoute,
 		}
 	}
 
+	capturePayloads := m.CapturePayloadsEnabled()
+
 	finishErr := func(httpCode int, errMsg string, extraHeaders map[string]string) (*TestInvokeResult, int) {
 		safeErr := redactSecrets(errMsg, secrets...)
 		elapsed := time.Since(start).Milliseconds()
@@ -681,6 +729,14 @@ func (m *Manager) executeRoutePipeline(ctx context.Context, route *ServiceRoute,
 		rec.StatusCode = httpCode
 		rec.OK = false
 		rec.Error = safeErr
+		if capturePayloads {
+			if len(rec.ReqHeaders) == 0 && len(req.Headers) > 0 {
+				rec.ReqHeaders = captureRedactedHeaders(req.Headers, secrets)
+			}
+			if rec.ReqBody == "" && req.Body != "" {
+				rec.ReqBody = truncateCapturedPayload(redactSecrets(req.Body, secrets...), maxCapturedPayloadBytes)
+			}
+		}
 		m.recordInvocation(rec)
 		return &TestInvokeResult{
 			OK:               false,
@@ -723,6 +779,12 @@ func (m *Manager) executeRoutePipeline(ctx context.Context, route *ServiceRoute,
 				rec.UpstreamURL = cached.upstreamURL
 				rec.LatencyMs = elapsed
 				rec.OK = true
+				if capturePayloads {
+					rec.ReqHeaders = captureRedactedHeaders(req.Headers, secrets)
+					rec.ReqBody = truncateCapturedPayload(redactSecrets(req.Body, secrets...), maxCapturedPayloadBytes)
+					rec.RespHeaders = captureRedactedHeaders(cached.headers, secrets)
+					rec.RespBody = truncateCapturedPayload(redactSecrets(cached.body, secrets...), maxCapturedPayloadBytes)
+				}
 				m.recordInvocation(rec)
 
 				hdrs := cloneStringMap(cached.headers)
@@ -1074,10 +1136,11 @@ func (m *Manager) executeRoutePipeline(ctx context.Context, route *ServiceRoute,
 		currentProxy := initialProxy
 
 		var (
-			upstreamResp *http.Response
-			upstreamBody []byte
-			lastErr      error
-			retriesUsed  int
+			upstreamResp           *http.Response
+			upstreamBody           []byte
+			upstreamDecodedChanged bool
+			lastErr                error
+			retriesUsed            int
 		)
 
 		for attempt := 0; attempt <= maxRetries; attempt++ {
@@ -1176,8 +1239,10 @@ func (m *Manager) executeRoutePipeline(ctx context.Context, route *ServiceRoute,
 			if activeProxy != nil {
 				m.proxies.RecordResult(activeProxy.ID, true, hopMs, nil)
 			}
+			decodedBody, _, decodedChanged := httpcodec.DecodeBodyFromHTTPHeader(resp.Header, bodyBytes)
 			upstreamResp = resp
-			upstreamBody = bodyBytes
+			upstreamBody = decodedBody
+			upstreamDecodedChanged = decodedChanged
 			lastErr = nil
 			break
 		}
@@ -1188,6 +1253,8 @@ func (m *Manager) executeRoutePipeline(ctx context.Context, route *ServiceRoute,
 				errMsg = fmt.Sprintf("upstream request failed: %v", lastErr)
 			}
 			return upstreamAttemptOutcome{
+				reqHeaders:       cloneStringMap(headers),
+				reqBody:          renderedBody,
 				redactedFinalURL: redactedFinalURL,
 				retriesUsed:      retriesUsed,
 				errCode:          http.StatusBadGateway,
@@ -1199,6 +1266,9 @@ func (m *Manager) executeRoutePipeline(ctx context.Context, route *ServiceRoute,
 		return upstreamAttemptOutcome{
 			resp:             upstreamResp,
 			body:             upstreamBody,
+			decodedChanged:   upstreamDecodedChanged,
+			reqHeaders:       cloneStringMap(headers),
+			reqBody:          renderedBody,
 			redactedFinalURL: redactedFinalURL,
 			signedParams:     signedParams,
 			signedHeaders:    signedHeaders,
@@ -1210,6 +1280,14 @@ func (m *Manager) executeRoutePipeline(ctx context.Context, route *ServiceRoute,
 	rec.Retries = outcome.retriesUsed
 
 	if outcome.errMsg != "" || outcome.resp == nil {
+		if capturePayloads {
+			if len(outcome.reqHeaders) > 0 {
+				rec.ReqHeaders = captureRedactedHeaders(outcome.reqHeaders, secrets)
+			}
+			if outcome.reqBody != "" {
+				rec.ReqBody = truncateCapturedPayload(redactSecrets(outcome.reqBody, secrets...), maxCapturedPayloadBytes)
+			}
+		}
 		if outcome.upstreamFailure && route.CircuitFailThreshold > 0 {
 			circuitResolved = true
 			m.circuits.RecordFailure(route.Slug, route.CircuitFailThreshold, route.CircuitCooldownSec, redactSecrets(outcome.errMsg, secrets...))
@@ -1273,6 +1351,14 @@ func (m *Manager) executeRoutePipeline(ctx context.Context, route *ServiceRoute,
 			retryOutcome := attemptUpstream(refreshedAcc)
 			rec.Retries += retryOutcome.retriesUsed
 			if retryOutcome.errMsg != "" || retryOutcome.resp == nil {
+				if capturePayloads {
+					if len(retryOutcome.reqHeaders) > 0 {
+						rec.ReqHeaders = captureRedactedHeaders(retryOutcome.reqHeaders, secrets)
+					}
+					if retryOutcome.reqBody != "" {
+						rec.ReqBody = truncateCapturedPayload(redactSecrets(retryOutcome.reqBody, secrets...), maxCapturedPayloadBytes)
+					}
+				}
 				if retryOutcome.upstreamFailure && route.CircuitFailThreshold > 0 {
 					circuitResolved = true
 					m.circuits.RecordFailure(route.Slug, route.CircuitFailThreshold, route.CircuitCooldownSec, redactSecrets(retryOutcome.errMsg, secrets...))
@@ -1327,6 +1413,10 @@ func (m *Manager) executeRoutePipeline(ctx context.Context, route *ServiceRoute,
 			respHeaders[k] = strings.Join(vals, ", ")
 		}
 	}
+	if outcome.decodedChanged {
+		deleteHeaderFold(respHeaders, "Content-Encoding")
+		deleteHeaderFold(respHeaders, "Content-Length")
+	}
 
 	var parsedData any
 	if trimmed := bytes.TrimSpace(outcome.body); len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
@@ -1354,6 +1444,12 @@ func (m *Manager) executeRoutePipeline(ctx context.Context, route *ServiceRoute,
 	rec.StatusCode = outcome.resp.StatusCode
 	rec.LatencyMs = elapsed
 	rec.OK = ok
+	if capturePayloads {
+		rec.ReqHeaders = captureRedactedHeaders(outcome.reqHeaders, secrets)
+		rec.ReqBody = truncateCapturedPayload(redactSecrets(outcome.reqBody, secrets...), maxCapturedPayloadBytes)
+		rec.RespHeaders = captureRedactedHeaders(respHeaders, secrets)
+		rec.RespBody = truncateCapturedPayload(redactSecrets(string(outcome.body), secrets...), maxCapturedPayloadBytes)
+	}
 	m.recordInvocation(rec)
 
 	res := &TestInvokeResult{
@@ -1756,6 +1852,37 @@ func hasKeyFold(m map[string]string, key string) bool {
 		}
 	}
 	return false
+}
+
+func deleteHeaderFold(m map[string]string, key string) {
+	for k := range m {
+		if strings.EqualFold(k, key) {
+			delete(m, k)
+		}
+	}
+}
+
+func truncateCapturedPayload(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.ValidString(s[:cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func captureRedactedHeaders(hdrs map[string]string, secrets []string) map[string]string {
+	if len(hdrs) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(hdrs))
+	for k, v := range hdrs {
+		redacted := redactSecrets(v, secrets...)
+		out[k] = truncateCapturedPayload(redacted, 4096)
+	}
+	return out
 }
 
 func clientIPFromRequest(r *http.Request) string {

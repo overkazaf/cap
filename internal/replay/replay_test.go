@@ -1,6 +1,8 @@
 package replay_test
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"net/http"
@@ -318,5 +320,45 @@ func TestReplayTimeout(t *testing.T) {
 	}
 	if result.Original != flow {
 		t.Error("result.Original should still be set to the original flow on failure")
+	}
+}
+
+func TestReplayDecompressesGzipResponse(t *testing.T) {
+	wantBody := `{"token":"decoded-ok","count":42}`
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, _ = gw.Write([]byte(wantBody))
+	_ = gw.Close()
+	gzBytes := gzBuf.Bytes()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(gzBytes)
+	}))
+	defer server.Close()
+
+	// Explicitly set Accept-Encoding so net/http does not auto-gunzip;
+	// httpcodec.DecodeBody must handle it cleanly.
+	flow := &types.Flow{
+		ID:          "f-gz",
+		Method:      "GET",
+		URL:         server.URL + "/gz",
+		ReqHeaders:  map[string]string{"Accept-Encoding": "gzip"},
+		Status:      200,
+		RespHeaders: map[string]string{"Content-Encoding": "gzip", "Content-Type": "application/json"},
+		RespBody:    gzBytes,
+	}
+
+	result, err := replay.Replay(flow, replay.Options{})
+	if err != nil {
+		t.Fatalf("Replay returned error: %v", err)
+	}
+	if string(result.Replayed.RespBody) != wantBody {
+		t.Fatalf("Replayed.RespBody = %q, want %q", result.Replayed.RespBody, wantBody)
+	}
+	if result.Diff.BodyDiff != "identical" {
+		t.Errorf("Diff.BodyDiff = %q, want identical", result.Diff.BodyDiff)
 	}
 }

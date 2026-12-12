@@ -105,6 +105,16 @@ func diagnoseDetachReason(reason, mode string) string {
 	}
 }
 
+const (
+	// MaxTraceLines bounds the per-session lossless [CAP_TRACE] ring buffer
+	// so large Stalker / Java call traces are never truncated by the 1,000-line
+	// GUI console event buffer.
+	MaxTraceLines       = 50000
+	maxTrackedTraceSess = 5
+	defaultRPCTimeout   = 15 * time.Second
+	capTracePrefix      = "[CAP_TRACE]"
+)
+
 // Manager owns the Frida script store, toolchain configuration, and active
 // instrumentation session lifecycle.
 type Manager struct {
@@ -121,6 +131,17 @@ type Manager struct {
 	seq     atomic.Int64
 	onEvent func(LogEvent)
 	onState func(*SessionState)
+
+	traceMu            sync.RWMutex
+	traceLines         map[string][]string
+	traceSessionOrder  []string
+	lastTraceSessionID string
+}
+
+type rpcCallReply struct {
+	OK     bool
+	Result any
+	Error  string
 }
 
 type activeSession struct {
@@ -133,6 +154,10 @@ type activeSession struct {
 	tempFiles  []string
 	stopping   atomic.Bool
 	doneCh     chan struct{}
+	rpcSeq     atomic.Int64
+	rpcMu      sync.Mutex
+	rpcPending map[string]chan rpcCallReply
+	rpcClosed  bool
 }
 
 // NewManager creates a Manager backed by capDir (e.g. ~/.cap).
@@ -145,8 +170,9 @@ func NewManager(capDir string) (*Manager, error) {
 	cacheDir := filepath.Join(capDir, "frida-cache")
 	_ = os.MkdirAll(cacheDir, 0755)
 	return &Manager{
-		scripts:  store,
-		cacheDir: cacheDir,
+		scripts:    store,
+		cacheDir:   cacheDir,
+		traceLines: make(map[string][]string),
 		state: &SessionState{
 			Status: StatusIdle,
 			Events: []LogEvent{},
@@ -339,13 +365,14 @@ func (m *Manager) StartSession(cfg SessionConfig) (*SessionState, error) {
 	}
 
 	sess := &activeSession{
-		id:        sessionID,
-		driver:    driver,
-		cmd:       cmd,
-		cancel:    cancel,
-		stdin:     stdin,
-		tempFiles: tempFiles,
-		doneCh:    make(chan struct{}),
+		id:         sessionID,
+		driver:     driver,
+		cmd:        cmd,
+		cancel:     cancel,
+		stdin:      stdin,
+		tempFiles:  tempFiles,
+		doneCh:     make(chan struct{}),
+		rpcPending: make(map[string]chan rpcCallReply),
 	}
 
 	scriptName := strings.TrimSpace(cfg.ScriptName)
@@ -426,6 +453,269 @@ func (m *Manager) ResumeSession() error {
 	return sess.sendControl(map[string]any{"cmd": "resume"})
 }
 
+// ListRPCExports queries the live Frida script's rpc.exports names via the
+// active Python Bridge session. Passing an empty sessionID targets the
+// currently active session.
+func (m *Manager) ListRPCExports(ctx context.Context, sessionID string) ([]string, error) {
+	sess, err := m.resolveRPCSession(sessionID)
+	if err != nil {
+		return nil, err
+	}
+	reply, err := sess.callControl(ctx, map[string]any{"cmd": "rpc_list"})
+	if err != nil {
+		return nil, err
+	}
+	if !reply.OK {
+		return nil, fmt.Errorf("frida rpc_list failed: %s", reply.Error)
+	}
+	rawList, _ := reply.Result.([]any)
+	out := make([]string, 0, len(rawList))
+	for _, item := range rawList {
+		if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	return out, nil
+}
+
+// CallRPC invokes method on the live Frida script's rpc.exports with arguments
+// decoded from argsJSON (JSON array, single JSON value, or empty string for no
+// arguments). Returns a map matching `{ok, result, error, duration_ms}`.
+func (m *Manager) CallRPC(ctx context.Context, sessionID, method, argsJSON string) (map[string]any, error) {
+	method = strings.TrimSpace(method)
+	if method == "" {
+		return nil, fmt.Errorf("rpc method name is required")
+	}
+	sess, err := m.resolveRPCSession(sessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	args, err := parseRPCArgsJSON(argsJSON)
+	if err != nil {
+		return nil, err
+	}
+
+	start := time.Now()
+	reply, err := sess.callControl(ctx, map[string]any{
+		"cmd":    "rpc_call",
+		"method": method,
+		"args":   args,
+	})
+	elapsedMs := time.Since(start).Milliseconds()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"ok":          reply.OK,
+		"result":      reply.Result,
+		"error":       reply.Error,
+		"duration_ms": elapsedMs,
+	}, nil
+}
+
+// EvalJS evaluates an arbitrary JavaScript snippet inside the live attached
+// Frida session without unloading the main hook script. Returns a map matching
+// `{ok, result, error, duration_ms}`.
+func (m *Manager) EvalJS(ctx context.Context, sessionID, code string) (map[string]any, error) {
+	if strings.TrimSpace(code) == "" {
+		return nil, fmt.Errorf("eval code cannot be empty")
+	}
+	sess, err := m.resolveRPCSession(sessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	start := time.Now()
+	reply, err := sess.callControl(ctx, map[string]any{
+		"cmd":  "eval",
+		"code": code,
+	})
+	elapsedMs := time.Since(start).Milliseconds()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"ok":          reply.OK,
+		"result":      reply.Result,
+		"error":       reply.Error,
+		"duration_ms": elapsedMs,
+	}, nil
+}
+
+// GetTraceLines returns a snapshot copy of all captured [CAP_TRACE] lines
+// (up to MaxTraceLines = 50,000) for sessionID. When sessionID is empty, it
+// returns lines for the active session or most recent session with traces.
+func (m *Manager) GetTraceLines(sessionID string) []string {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		m.mu.Lock()
+		if m.active != nil {
+			sid = m.active.id
+		} else if m.state != nil && m.state.ID != "" {
+			sid = m.state.ID
+		}
+		m.mu.Unlock()
+	}
+
+	m.traceMu.RLock()
+	defer m.traceMu.RUnlock()
+	if sid == "" {
+		sid = m.lastTraceSessionID
+	}
+	lines := m.traceLines[sid]
+	if len(lines) == 0 && sid != m.lastTraceSessionID && sessionID == "" {
+		lines = m.traceLines[m.lastTraceSessionID]
+	}
+	out := make([]string, len(lines))
+	copy(out, lines)
+	return out
+}
+
+func (m *Manager) resolveRPCSession(sessionID string) (*activeSession, error) {
+	m.mu.Lock()
+	sess := m.active
+	m.mu.Unlock()
+
+	if sess == nil || sess.stdin == nil || sess.driver != DriverPythonBridge {
+		return nil, fmt.Errorf("RPC / eval requires an active Python Bridge session")
+	}
+	if sid := strings.TrimSpace(sessionID); sid != "" && sess.id != sid {
+		return nil, fmt.Errorf("session %q is not the active Frida session", sid)
+	}
+	return sess, nil
+}
+
+func parseRPCArgsJSON(argsJSON string) ([]any, error) {
+	trimmed := strings.TrimSpace(argsJSON)
+	if trimmed == "" {
+		return []any{}, nil
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+		return nil, fmt.Errorf("invalid rpc args JSON: %w", err)
+	}
+	if arr, ok := parsed.([]any); ok {
+		return arr, nil
+	}
+	return []any{parsed}, nil
+}
+
+func (s *activeSession) callControl(ctx context.Context, payload map[string]any) (rpcCallReply, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultRPCTimeout)
+		defer cancel()
+	}
+
+	reqID := fmt.Sprintf("rpc-%d", s.rpcSeq.Add(1))
+	ch := make(chan rpcCallReply, 1)
+
+	s.rpcMu.Lock()
+	if s.rpcClosed {
+		s.rpcMu.Unlock()
+		return rpcCallReply{}, fmt.Errorf("frida session has exited")
+	}
+	if s.rpcPending == nil {
+		s.rpcPending = make(map[string]chan rpcCallReply)
+	}
+	s.rpcPending[reqID] = ch
+	s.rpcMu.Unlock()
+
+	cleanup := func() {
+		s.rpcMu.Lock()
+		delete(s.rpcPending, reqID)
+		s.rpcMu.Unlock()
+	}
+
+	payload["id"] = reqID
+	if err := s.sendControl(payload); err != nil {
+		cleanup()
+		return rpcCallReply{}, err
+	}
+
+	select {
+	case rep, ok := <-ch:
+		cleanup()
+		if !ok {
+			return rpcCallReply{}, fmt.Errorf("frida session ended while awaiting RPC reply")
+		}
+		return rep, nil
+	case <-ctx.Done():
+		cleanup()
+		return rpcCallReply{}, fmt.Errorf("frida RPC %v timed out or cancelled: %w", payload["cmd"], ctx.Err())
+	case <-s.doneCh:
+		cleanup()
+		return rpcCallReply{}, fmt.Errorf("frida session exited before RPC reply arrived")
+	}
+}
+
+func (s *activeSession) deliverRPCReply(reqID string, rep rpcCallReply) {
+	s.rpcMu.Lock()
+	ch, ok := s.rpcPending[reqID]
+	if ok {
+		delete(s.rpcPending, reqID)
+	}
+	s.rpcMu.Unlock()
+	if ok {
+		select {
+		case ch <- rep:
+		default:
+		}
+	}
+}
+
+func (s *activeSession) failAllPendingRPC(reason string) {
+	s.rpcMu.Lock()
+	s.rpcClosed = true
+	pending := s.rpcPending
+	s.rpcPending = nil
+	s.rpcMu.Unlock()
+
+	for _, ch := range pending {
+		select {
+		case ch <- rpcCallReply{OK: false, Error: reason}:
+		default:
+		}
+		close(ch)
+	}
+}
+
+func (m *Manager) recordTraceLineIfPresent(sessionID, text string) {
+	idx := strings.Index(text, capTracePrefix)
+	if idx < 0 {
+		return
+	}
+	line := strings.TrimSpace(text[idx:])
+	if line == "" {
+		return
+	}
+
+	m.traceMu.Lock()
+	defer m.traceMu.Unlock()
+	if m.traceLines == nil {
+		m.traceLines = make(map[string][]string)
+	}
+	buf, exists := m.traceLines[sessionID]
+	if !exists {
+		m.traceSessionOrder = append(m.traceSessionOrder, sessionID)
+		for len(m.traceSessionOrder) > maxTrackedTraceSess {
+			evict := m.traceSessionOrder[0]
+			m.traceSessionOrder = m.traceSessionOrder[1:]
+			delete(m.traceLines, evict)
+		}
+	}
+	buf = append(buf, line)
+	if len(buf) > MaxTraceLines {
+		buf = buf[len(buf)-MaxTraceLines:]
+	}
+	m.traceLines[sessionID] = buf
+	m.lastTraceSessionID = sessionID
+}
+
 // StopSession detaches cleanly and terminates the running Frida driver process.
 func (m *Manager) StopSession() error {
 	m.mu.Lock()
@@ -482,6 +772,7 @@ func (s *activeSession) sendControl(payload map[string]any) error {
 
 func (m *Manager) monitorSession(sess *activeSession, stdout, stderr io.ReadCloser) {
 	defer close(sess.doneCh)
+	defer sess.failAllPendingRPC("frida session exited")
 	defer cleanupTempFiles(sess.tempFiles)
 
 	var wg sync.WaitGroup
@@ -494,7 +785,7 @@ func (m *Manager) monitorSession(sess *activeSession, stdout, stderr io.ReadClos
 		for scanner.Scan() {
 			line := scanner.Text()
 			if sess.driver == DriverPythonBridge {
-				m.handleBridgeLine(sess.id, line)
+				m.handleBridgeLine(sess, line)
 			} else {
 				m.handleCLILine(sess.id, line, false)
 			}
@@ -566,13 +857,15 @@ func (m *Manager) monitorSession(sess *activeSession, stdout, stderr io.ReadClos
 	}
 }
 
-func (m *Manager) handleBridgeLine(sessionID, line string) {
+func (m *Manager) handleBridgeLine(sess *activeSession, line string) {
+	sessionID := sess.id
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return
 	}
 	var msg map[string]any
 	if err := json.Unmarshal([]byte(trimmed), &msg); err != nil {
+		m.recordTraceLineIfPresent(sessionID, trimmed)
 		m.appendEvent(sessionID, LogEvent{
 			Level:    "console",
 			Category: "script",
@@ -584,11 +877,23 @@ func (m *Manager) handleBridgeLine(sessionID, line string) {
 
 	msgType, _ := msg["type"].(string)
 	switch msgType {
+	case "rpc_result":
+		reqID, _ := msg["id"].(string)
+		okVal, _ := msg["ok"].(bool)
+		errStr, _ := msg["error"].(string)
+		sess.deliverRPCReply(reqID, rpcCallReply{
+			OK:     okVal,
+			Result: msg["result"],
+			Error:  errStr,
+		})
 	case "lifecycle":
 		evName, _ := msg["event"].(string)
 		m.handleLifecycleEvent(sessionID, evName, msg)
 	case "send":
 		dataHex, _ := msg["data_hex"].(string)
+		if payloadStr, ok := msg["payload"].(string); ok {
+			m.recordTraceLineIfPresent(sessionID, payloadStr)
+		}
 		ev := buildEventFromSendPayload(msg["payload"], dataHex, trimmed)
 		m.appendEvent(sessionID, ev)
 	case "console":
@@ -597,6 +902,7 @@ func (m *Manager) handleBridgeLine(sessionID, line string) {
 			lvl = "info"
 		}
 		text, _ := msg["message"].(string)
+		m.recordTraceLineIfPresent(sessionID, text)
 		m.appendEvent(sessionID, LogEvent{
 			Level:    normalizeConsoleLevel(lvl),
 			Category: inferCategory(text),
@@ -735,10 +1041,15 @@ func (m *Manager) handleCLILine(sessionID, line string, isStderr bool) {
 		jsonPart := strings.TrimSpace(trimmed[idx+len(cliStructuredPrefix):])
 		var parsed any
 		if json.Unmarshal([]byte(jsonPart), &parsed) == nil {
+			if payloadStr, ok := parsed.(string); ok {
+				m.recordTraceLineIfPresent(sessionID, payloadStr)
+			}
 			m.appendEvent(sessionID, buildEventFromSendPayload(parsed, "", trimmed))
 			return
 		}
 	}
+
+	m.recordTraceLineIfPresent(sessionID, trimmed)
 
 	lvl := "console"
 	if isStderr {

@@ -2,13 +2,16 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/overkazaf/cap/internal/types"
 )
@@ -42,10 +45,65 @@ type StreamEvent struct {
 	Type        StreamEventType
 	Direction   StreamDirection
 	Opcode      string
+	IsFinal     bool
 	Event       string
 	LastEventID string
+	Retry       int
 	Payload     []byte
 	Truncated   bool
+}
+
+// ToWSFrame converts a StreamEventWebSocketFrame into a normalized *types.WSFrame
+// ready for SQLite persistence and JSON/Wails emission. Returns nil for non-WS events.
+func (e StreamEvent) ToWSFrame() *types.WSFrame {
+	if e.Type != StreamEventWebSocketFrame {
+		return nil
+	}
+	payloadBytes := bytes.Clone(e.Payload)
+	var text string
+	if e.Opcode == "text" || utf8.Valid(payloadBytes) {
+		text = string(payloadBytes)
+	}
+	b64 := ""
+	if len(payloadBytes) > 0 {
+		b64 = base64.StdEncoding.EncodeToString(payloadBytes)
+	}
+	frame := &types.WSFrame{
+		ID:         e.ID,
+		FlowID:     e.FlowID,
+		Direction:  types.NormalizeWSDirection(string(e.Direction)),
+		OpcodeName: e.Opcode,
+		Opcode:     types.WSNameToOpcode(e.Opcode),
+		Payload:    text,
+		PayloadB64: b64,
+		Size:       len(payloadBytes),
+		Timestamp:  e.Timestamp,
+		Data:       payloadBytes,
+		Len:        len(payloadBytes),
+		IsFinal:    e.IsFinal,
+	}
+	frame.Normalize()
+	return frame
+}
+
+// ToSSEEvent converts a StreamEventSSE into a normalized *types.SSEEvent
+// ready for SQLite persistence and JSON/Wails emission. Returns nil for non-SSE events.
+func (e StreamEvent) ToSSEEvent() *types.SSEEvent {
+	if e.Type != StreamEventSSE {
+		return nil
+	}
+	ev := &types.SSEEvent{
+		ID:        e.ID,
+		FlowID:    e.FlowID,
+		Event:     e.Event,
+		EventType: e.Event,
+		EventID:   e.LastEventID,
+		Data:      string(e.Payload),
+		Retry:     e.Retry,
+		Timestamp: e.Timestamp,
+	}
+	ev.Normalize()
+	return ev
 }
 
 func normalizeLimits(opts *Options) {
@@ -110,8 +168,12 @@ func captureBody(body io.ReadCloser, limit int64) ([]byte, io.ReadCloser, error)
 	}, nil
 }
 
-func (p *Proxy) nextStreamID() string {
-	return fmt.Sprintf("s%d", p.idSeq.Add(1))
+func (p *Proxy) nextStreamID(flowID string) string {
+	seq := p.streamSeq.Add(1)
+	if flowID != "" {
+		return fmt.Sprintf("%s-s%d", flowID, seq)
+	}
+	return fmt.Sprintf("s%d", seq)
 }
 
 func (p *Proxy) emitStreamEvent(event StreamEvent) {
@@ -249,12 +311,13 @@ func (parser *websocketFrameParser) Feed(data []byte, direction StreamDirection,
 
 func (body *websocketCaptureBody) emitFrame(direction StreamDirection, fin bool, opcode byte, payload []byte, truncated bool) {
 	body.proxy.emitStreamEvent(StreamEvent{
-		ID:        body.proxy.nextStreamID(),
+		ID:        body.proxy.nextStreamID(body.flowID),
 		FlowID:    body.flowID,
-		Timestamp: time.Now(),
+		Timestamp: time.Now().UTC(),
 		Type:      StreamEventWebSocketFrame,
 		Direction: direction,
 		Opcode:    websocketOpcodeName(fin, opcode),
+		IsFinal:   fin,
 		Payload:   append([]byte{}, payload...),
 		Truncated: truncated,
 	})
@@ -396,6 +459,7 @@ type sseParser struct {
 	lineTruncated bool
 	eventName     string
 	lastEventID   string
+	retry         int
 	data          []byte
 	dataTruncated bool
 }
@@ -427,10 +491,11 @@ func (parser *sseParser) completeLine(body *sseCaptureBody) {
 
 	if len(line) == 0 {
 		if len(parser.data) > 0 {
-			body.emitEvent(parser.eventName, parser.lastEventID, parser.data, parser.lineTruncated || parser.dataTruncated)
+			body.emitEvent(parser.eventName, parser.lastEventID, parser.retry, parser.data, parser.lineTruncated || parser.dataTruncated)
 		}
 		parser.eventName = ""
 		parser.lastEventID = ""
+		parser.retry = 0
 		parser.data = parser.data[:0]
 		parser.lineTruncated = false
 		parser.dataTruncated = false
@@ -468,6 +533,10 @@ func (parser *sseParser) completeLine(body *sseCaptureBody) {
 		if !bytes.ContainsRune(value, 0) {
 			parser.lastEventID = string(value)
 		}
+	case "retry":
+		if n, err := strconv.Atoi(strings.TrimSpace(string(value))); err == nil && n >= 0 {
+			parser.retry = n
+		}
 	}
 }
 
@@ -480,22 +549,24 @@ func (parser *sseParser) Finish(body *sseCaptureBody) {
 		parser.line = nil
 	}
 	if len(parser.data) > 0 {
-		body.emitEvent(parser.eventName, parser.lastEventID, parser.data, parser.lineTruncated || parser.dataTruncated)
+		body.emitEvent(parser.eventName, parser.lastEventID, parser.retry, parser.data, parser.lineTruncated || parser.dataTruncated)
 		parser.data = nil
 		parser.eventName = ""
 		parser.lastEventID = ""
+		parser.retry = 0
 	}
 }
 
-func (body *sseCaptureBody) emitEvent(eventName, lastEventID string, payload []byte, truncated bool) {
+func (body *sseCaptureBody) emitEvent(eventName, lastEventID string, retry int, payload []byte, truncated bool) {
 	body.proxy.emitStreamEvent(StreamEvent{
-		ID:          body.proxy.nextStreamID(),
+		ID:          body.proxy.nextStreamID(body.flowID),
 		FlowID:      body.flowID,
-		Timestamp:   time.Now(),
+		Timestamp:   time.Now().UTC(),
 		Type:        StreamEventSSE,
 		Direction:   StreamDirectionServerClient,
 		Event:       eventName,
 		LastEventID: lastEventID,
+		Retry:       retry,
 		Payload:     append([]byte{}, payload...),
 		Truncated:   truncated,
 	})

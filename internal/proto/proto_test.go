@@ -1,6 +1,9 @@
 package proto_test
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
 	"encoding/binary"
 	"testing"
 
@@ -192,4 +195,125 @@ func TestFormatFields(t *testing.T) {
 	if got != want {
 		t.Errorf("FormatFields() =\n%q\nwant\n%q", got, want)
 	}
+}
+
+func makeGRPCFrame(flag byte, payload []byte) []byte {
+	out := make([]byte, 5+len(payload))
+	out[0] = flag
+	binary.BigEndian.PutUint32(out[1:5], uint32(len(payload)))
+	copy(out[5:], payload)
+	return out
+}
+
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write(data); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestIsGRPCContentType(t *testing.T) {
+	yes := []string{
+		"application/grpc",
+		"application/grpc+proto",
+		"application/grpc-web",
+		"application/grpc-web+proto",
+		"application/grpc-web-text",
+		"Application/GRPC-Web+Proto; charset=utf-8",
+	}
+	for _, ct := range yes {
+		if !proto.IsGRPCContentType(ct) {
+			t.Errorf("IsGRPCContentType(%q) = false, want true", ct)
+		}
+	}
+	no := []string{"", "application/json", "application/protobuf", "text/plain"}
+	for _, ct := range no {
+		if proto.IsGRPCContentType(ct) {
+			t.Errorf("IsGRPCContentType(%q) = true, want false", ct)
+		}
+	}
+}
+
+func TestUnwrapAndDecodeGRPCFrames(t *testing.T) {
+	msg1 := append(encodeVarintField(1, 42), encodeLengthDelimitedField(2, []byte("alpha"))...)
+	msg2 := append(encodeVarintField(1, 99), encodeLengthDelimitedField(2, []byte("beta"))...)
+
+	t.Run("single uncompressed frame auto-decoded", func(t *testing.T) {
+		framed := makeGRPCFrame(0x00, msg1)
+		frames, ok, err := proto.UnwrapGRPCFrames(framed)
+		if err != nil || !ok || len(frames) != 1 {
+			t.Fatalf("UnwrapGRPCFrames: frames=%d ok=%v err=%v", len(frames), ok, err)
+		}
+		fields, err := proto.Decode(framed)
+		if err != nil {
+			t.Fatalf("Decode(gRPC): %v", err)
+		}
+		if len(fields) != 2 || fields[0].Value != uint64(42) || fields[1].Value != "alpha" {
+			t.Fatalf("unexpected decoded fields: %+v", fields)
+		}
+		if !proto.IsProtobuf(framed) {
+			t.Errorf("IsProtobuf(gRPC framed) = false, want true")
+		}
+	})
+
+	t.Run("gzip compressed frame", func(t *testing.T) {
+		framed := makeGRPCFrame(0x01, gzipBytes(t, msg1))
+		frames, ok, err := proto.UnwrapGRPCFrames(framed)
+		if err != nil || !ok || len(frames) != 1 || !bytes.Equal(frames[0], msg1) {
+			t.Fatalf("UnwrapGRPCFrames(gzip): ok=%v err=%v len=%d", ok, err, len(frames))
+		}
+		fields, err := proto.Decode(framed)
+		if err != nil || len(fields) != 2 || fields[1].Value != "alpha" {
+			t.Fatalf("Decode(gzip gRPC): fields=%+v err=%v", fields, err)
+		}
+	})
+
+	t.Run("multi-message stream with grpc-web trailer", func(t *testing.T) {
+		var stream []byte
+		stream = append(stream, makeGRPCFrame(0x00, msg1)...)
+		stream = append(stream, makeGRPCFrame(0x01, gzipBytes(t, msg2))...)
+		stream = append(stream, makeGRPCFrame(0x80, []byte("grpc-status:0\r\n"))...)
+
+		msgs, err := proto.DecodeGRPC(stream)
+		if err != nil {
+			t.Fatalf("DecodeGRPC: %v", err)
+		}
+		if len(msgs) != 2 {
+			t.Fatalf("len(msgs) = %d, want 2", len(msgs))
+		}
+		if msgs[0][1].Value != "alpha" || msgs[1][1].Value != "beta" {
+			t.Fatalf("unexpected messages: %+v", msgs)
+		}
+
+		// Decode() wraps multi-message streams into embedded message fields.
+		wrapped, err := proto.Decode(stream)
+		if err != nil || len(wrapped) != 2 {
+			t.Fatalf("Decode(multi-msg): len=%d err=%v", len(wrapped), err)
+		}
+		if wrapped[0].TypeName != "embedded" || wrapped[1].TypeName != "embedded" {
+			t.Fatalf("expected embedded stream wrappers, got %+v", wrapped)
+		}
+	})
+
+	t.Run("grpc-web-text base64", func(t *testing.T) {
+		framed := makeGRPCFrame(0x00, msg1)
+		b64 := []byte(base64.StdEncoding.EncodeToString(framed))
+		frames, ok, err := proto.UnwrapGRPCFramesWithContentType("application/grpc-web-text", b64)
+		if err != nil || !ok || len(frames) != 1 || !bytes.Equal(frames[0], msg1) {
+			t.Fatalf("grpc-web-text unwrap failed: ok=%v err=%v len=%d", ok, err, len(frames))
+		}
+	})
+
+	t.Run("raw protobuf returns ok=false", func(t *testing.T) {
+		frames, ok, err := proto.UnwrapGRPCFrames(msg1)
+		if err != nil || ok || len(frames) != 0 {
+			t.Fatalf("raw proto should not match gRPC framing: frames=%d ok=%v err=%v", len(frames), ok, err)
+		}
+	})
 }

@@ -13,11 +13,13 @@ import (
 	"github.com/overkazaf/cap/internal/fsutil"
 	"github.com/overkazaf/cap/internal/gateway"
 	"github.com/overkazaf/cap/internal/notes"
+	"github.com/overkazaf/cap/internal/retools"
 )
 
 var (
 	validPromoteSlugRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 	slugFallbackRe     = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+	javaPublicClassRe  = regexp.MustCompile(`(?m)^\s*public\s+(?:final\s+)?class\s+([A-Za-z_][A-Za-z0-9_]*)\b`)
 )
 
 // PromoteToSigner validates and registers a signer in the Open API Gateway
@@ -32,7 +34,7 @@ func (m *Manager) PromoteToSigner(ctx context.Context, req PromoteSignerRequest)
 		}
 	}
 
-	notesMgr, gwMgr, _, flowLookup := m.getDeps()
+	notesMgr, gwMgr, retoolsMgr, flowLookup := m.getDeps()
 	if gwMgr == nil {
 		return nil, errors.New("pipeline: gateway manager is not configured")
 	}
@@ -86,9 +88,13 @@ func (m *Manager) PromoteToSigner(ctx context.Context, req PromoteSignerRequest)
 	}
 
 	// Derive a safe script filename slug and atomically persist script code for script engines.
-	var scriptPath string
+	var (
+		scriptPath    string
+		scriptSlug    string
+		unidbgMainCls string
+	)
 	if engine != EngineHTTP && strings.TrimSpace(scriptCode) != "" {
-		scriptSlug := routeSlug
+		scriptSlug = routeSlug
 		if scriptSlug == "" {
 			scriptSlug = deriveSafeSlug(signerName, "signer")
 		}
@@ -99,18 +105,53 @@ func (m *Manager) PromoteToSigner(ctx context.Context, req PromoteSignerRequest)
 		if err := os.MkdirAll(scriptsDir, 0o700); err != nil {
 			return nil, fmt.Errorf("pipeline: create gateway scripts dir: %w", err)
 		}
-		fileName := scriptSlug + engineScriptExt(engine)
-		candidatePath := filepath.Join(scriptsDir, fileName)
-		if err := ensureWithinDir(scriptsDir, candidatePath); err != nil {
-			return nil, err
+
+		if engine == EngineUnidbg {
+			unidbgMainCls = extractJavaPublicClass(scriptCode, "UnidbgHarness")
+			harnessDir := filepath.Join(scriptsDir, scriptSlug)
+			if err := ensureWithinDir(scriptsDir, harnessDir); err != nil {
+				return nil, err
+			}
+			if err := os.MkdirAll(harnessDir, 0o700); err != nil {
+				return nil, fmt.Errorf("pipeline: create unidbg harness dir: %w", err)
+			}
+			candidatePath := filepath.Join(harnessDir, unidbgMainCls+".java")
+			if err := ensureWithinDir(harnessDir, candidatePath); err != nil {
+				return nil, err
+			}
+			if err := fsutil.WriteFileAtomic(candidatePath, []byte(scriptCode), 0o600); err != nil {
+				return nil, fmt.Errorf("pipeline: write unidbg harness: %w", err)
+			}
+			scriptPath = candidatePath
+		} else {
+			fileName := scriptSlug + engineScriptExt(engine)
+			candidatePath := filepath.Join(scriptsDir, fileName)
+			if err := ensureWithinDir(scriptsDir, candidatePath); err != nil {
+				return nil, err
+			}
+			if err := fsutil.WriteFileAtomic(candidatePath, []byte(scriptCode), 0o600); err != nil {
+				return nil, fmt.Errorf("pipeline: write signer script: %w", err)
+			}
+			scriptPath = candidatePath
 		}
-		if err := fsutil.WriteFileAtomic(candidatePath, []byte(scriptCode), 0o600); err != nil {
-			return nil, fmt.Errorf("pipeline: write signer script: %w", err)
-		}
-		scriptPath = candidatePath
 	}
 
-	provider := buildGatewaySignerProvider(gwMgr, req, signerName, engine, scriptCode, command, endpointURL, scriptPath)
+	var workerPoolID string
+	if engine == EngineUnidbg && endpointURL == "" && command == "" {
+		if scriptSlug == "" {
+			scriptSlug = routeSlug
+			if scriptSlug == "" {
+				scriptSlug = deriveSafeSlug(signerName, "unidbg")
+			}
+		}
+		savedWorker, wErr := provisionUnidbgManagedWorker(gwMgr, retoolsMgr, req, signerName, scriptSlug, scriptPath, unidbgMainCls)
+		if wErr != nil {
+			return nil, fmt.Errorf("pipeline: provision unidbg managed worker: %w", wErr)
+		}
+		workerPoolID = savedWorker.ID
+	}
+
+	provider := buildGatewaySignerProvider(gwMgr, req, signerName, engine, scriptCode, command, endpointURL, scriptPath, workerPoolID)
 	savedSigner, err := gwMgr.SaveSigner(provider)
 	if err != nil {
 		return nil, fmt.Errorf("pipeline: save gateway signer: %w", err)
@@ -200,7 +241,7 @@ func (m *Manager) PromoteToSigner(ctx context.Context, req PromoteSignerRequest)
 func buildGatewaySignerProvider(
 	gwMgr *gateway.Manager,
 	req PromoteSignerRequest,
-	signerName, engine, scriptCode, command, endpointURL, scriptPath string,
+	signerName, engine, scriptCode, command, endpointURL, scriptPath, workerPoolID string,
 ) gateway.SignerProvider {
 	p := gateway.SignerProvider{
 		Name:        signerName,
@@ -245,14 +286,13 @@ func buildGatewaySignerProvider(
 		if endpointURL != "" {
 			p.Kind = gateway.SignerKindUnidbgHTTP
 			p.EndpointURL = endpointURL
+		} else if workerPoolID != "" {
+			p.Kind = gateway.SignerKindUnidbgHTTP
+			p.WorkerPoolID = workerPoolID
 		} else {
 			p.Kind = gateway.SignerKindScript
 			p.Runtime = "sh"
-			if command != "" {
-				p.ScriptCode = "#!/bin/sh\n" + command + "\n"
-			} else {
-				p.ScriptCode = fmt.Sprintf("#!/bin/sh\n# Unidbg harness saved at: %s\nprintf '{\"sign\":\"\"}\\n'\n", scriptPath)
-			}
+			p.ScriptCode = "#!/bin/sh\n" + command + "\n"
 		}
 	case EngineQiling:
 		if endpointURL != "" {
@@ -269,13 +309,194 @@ func buildGatewaySignerProvider(
 		}
 	}
 
+	if workerPoolID != "" {
+		p.Description += " | worker_pool=" + workerPoolID
+	}
 	if scriptPath != "" {
-		p.Description += " · script: " + scriptPath
+		p.Description += " | script=" + scriptPath
 	}
 	if req.PoolSize > 0 {
-		p.Description += fmt.Sprintf(" · pool_size=%d", req.PoolSize)
+		p.Description += fmt.Sprintf(" | pool_size=%d", req.PoolSize)
 	}
 	return p
+}
+
+func extractJavaPublicClass(code, fallback string) string {
+	if m := javaPublicClassRe.FindStringSubmatch(code); len(m) == 2 && m[1] != "" {
+		return m[1]
+	}
+	return fallback
+}
+
+func provisionUnidbgManagedWorker(
+	gwMgr *gateway.Manager,
+	retoolsMgr *retools.Manager,
+	req PromoteSignerRequest,
+	signerName, scriptSlug, javaPath, mainClass string,
+) (*gateway.ManagedWorkerSpec, error) {
+	replicas := req.PoolSize
+	if replicas < 1 {
+		replicas = 1
+	}
+	if replicas > 8 {
+		replicas = 8
+	}
+	if mainClass == "" {
+		mainClass = "UnidbgHarness"
+	}
+
+	scriptsDir := filepath.Join(gwMgr.Dir(), "scripts")
+	if err := os.MkdirAll(scriptsDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create scripts dir: %w", err)
+	}
+	workDir := filepath.Dir(javaPath)
+	if strings.TrimSpace(javaPath) == "" {
+		workDir = filepath.Join(scriptsDir, scriptSlug)
+		_ = os.MkdirAll(workDir, 0o700)
+	}
+
+	launcherPath := filepath.Join(scriptsDir, scriptSlug+"-unidbg-worker.sh")
+	if err := ensureWithinDir(scriptsDir, launcherPath); err != nil {
+		return nil, err
+	}
+
+	launcherScript := buildUnidbgWorkerLauncherScript(workDir, javaPath, mainClass)
+	if err := fsutil.WriteFileAtomic(launcherPath, []byte(launcherScript), 0o700); err != nil {
+		return nil, fmt.Errorf("write unidbg worker launcher: %w", err)
+	}
+
+	workerEnv := map[string]string{
+		"CAP_UNIDBG_MAIN_CLASS": mainClass,
+		"CAP_UNIDBG_JAVA_FILE":  javaPath,
+	}
+	if retoolsMgr != nil {
+		tc := retoolsMgr.GetToolchain(false)
+		if tc.Java.Path != "" {
+			workerEnv["JAVA_BIN"] = tc.Java.Path
+		}
+		if tc.JavacPath != "" {
+			workerEnv["JAVAC_BIN"] = tc.JavacPath
+		}
+		if tc.JavaHome != "" {
+			workerEnv["JAVA_HOME"] = tc.JavaHome
+		}
+		if cp := resolveUnidbgWorkerClasspath(tc); cp != "" {
+			workerEnv["CAP_UNIDBG_CLASSPATH"] = cp
+		}
+	}
+
+	workerName := signerName + " (Unidbg Worker)"
+	var existingID string
+	var existingBasePort int
+	existingWorkers := gwMgr.ListWorkers()
+	for _, w := range existingWorkers {
+		if strings.EqualFold(w.Name, workerName) {
+			existingID = w.ID
+			existingBasePort = w.BasePort
+			break
+		}
+	}
+
+	basePort := allocateWorkerBasePort(existingWorkers, existingID, existingBasePort, replicas)
+	spec := gateway.ManagedWorkerSpec{
+		ID:          existingID,
+		Name:        workerName,
+		Kind:        gateway.WorkerKindUnidbgHTTP,
+		Command:     launcherPath,
+		WorkDir:     workDir,
+		Env:         workerEnv,
+		BasePort:    basePort,
+		Instances:   replicas,
+		HealthPath:  "/health",
+		SignPath:    "/sign",
+		AutoRestart: true,
+		Enabled:     true,
+		Description: fmt.Sprintf("Managed Unidbg HTTP signer pool for %s (%d replicas)", signerName, replicas),
+	}
+	return gwMgr.SaveWorker(spec)
+}
+
+func resolveUnidbgWorkerClasspath(tc retools.ToolchainInfo) string {
+	var jars []string
+	if tc.UnidbgMode == retools.UnidbgModeM2Cache && tc.Unidbg.Path != "" {
+		m2Repo := filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(tc.Unidbg.Path))))
+		if resolved, err := retools.ResolveM2ClasspathOffline(m2Repo, tc.Unidbg.Path, tc.Unidbg.Version); err == nil && len(resolved) > 0 {
+			jars = resolved
+		}
+	}
+	if len(jars) == 0 && len(tc.UnidbgJars) > 0 {
+		jars = tc.UnidbgJars
+	}
+	return strings.Join(jars, string(os.PathListSeparator))
+}
+
+func allocateWorkerBasePort(existing []gateway.ManagedWorkerSpec, excludeID string, preferredBase, instances int) int {
+	overlaps := func(base int) bool {
+		end := base + instances - 1
+		for _, w := range existing {
+			if excludeID != "" && w.ID == excludeID {
+				continue
+			}
+			wInst := w.Instances
+			if wInst < 1 {
+				wInst = 1
+			}
+			wStart := w.BasePort
+			wEnd := wStart + wInst - 1
+			if base <= wEnd && end >= wStart {
+				return true
+			}
+		}
+		return false
+	}
+
+	if preferredBase >= 1024 && preferredBase+instances-1 <= 65535 && !overlaps(preferredBase) {
+		return preferredBase
+	}
+	port := 18899
+	for port+instances-1 <= 65535 {
+		if !overlaps(port) {
+			return port
+		}
+		port += instances
+	}
+	return 18899
+}
+
+func posixSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func buildUnidbgWorkerLauncherScript(workDir, javaPath, mainClass string) string {
+	return fmt.Sprintf(`#!/bin/sh
+set -eu
+
+WORK_DIR=%s
+JAVA_FILE=%s
+MAIN_CLASS=%s
+JAVA_BIN="${JAVA_BIN:-java}"
+JAVAC_BIN="${JAVAC_BIN:-javac}"
+BUILD_DIR="$WORK_DIR/classes-${CAP_WORKER_INDEX:-0}"
+
+mkdir -p "$BUILD_DIR"
+
+CP="$BUILD_DIR"
+if [ -n "${CAP_UNIDBG_CLASSPATH:-}" ]; then
+    CP="$CP:$CAP_UNIDBG_CLASSPATH"
+fi
+
+if [ -n "$JAVA_FILE" ] && [ -f "$JAVA_FILE" ]; then
+    if [ ! -f "$BUILD_DIR/$MAIN_CLASS.class" ] || [ "$JAVA_FILE" -nt "$BUILD_DIR/$MAIN_CLASS.class" ]; then
+        if [ -n "${CAP_UNIDBG_CLASSPATH:-}" ]; then
+            "$JAVAC_BIN" -encoding UTF-8 -cp "$CAP_UNIDBG_CLASSPATH" -d "$BUILD_DIR" "$JAVA_FILE"
+        else
+            "$JAVAC_BIN" -encoding UTF-8 -d "$BUILD_DIR" "$JAVA_FILE"
+        fi
+    fi
+fi
+
+exec "$JAVA_BIN" -cp "$CP" "$MAIN_CLASS"
+`, posixSingleQuote(workDir), posixSingleQuote(javaPath), posixSingleQuote(mainClass))
 }
 
 func fallbackScriptCode(scriptCode, command string) string {

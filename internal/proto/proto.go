@@ -13,9 +13,14 @@
 package proto
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -48,6 +53,154 @@ const (
 // well-formed 64-bit varint never needs more than 10 bytes (7 payload bits
 // per byte); anything longer is malformed input, not a slow-but-valid one.
 const maxVarintBytes = 10
+
+// maxGRPCDecompressedBytes caps per-frame gzip decompression in gRPC streams
+// to protect against zip bombs.
+const maxGRPCDecompressedBytes = 16 * 1024 * 1024
+
+// IsGRPCContentType reports whether ct is a gRPC or gRPC-Web media type
+// (e.g. "application/grpc", "application/grpc+proto", "application/grpc-web",
+// "application/grpc-web+proto", "application/grpc-web-text").
+func IsGRPCContentType(ct string) bool {
+	trimmed := strings.TrimSpace(ct)
+	if trimmed == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(trimmed)
+	if err != nil {
+		if semi := strings.IndexByte(trimmed, ';'); semi >= 0 {
+			mediaType = trimmed[:semi]
+		} else {
+			mediaType = trimmed
+		}
+	}
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	return mediaType == "application/grpc" ||
+		strings.HasPrefix(mediaType, "application/grpc+") ||
+		strings.HasPrefix(mediaType, "application/grpc-web")
+}
+
+// UnwrapGRPCFrames parses one or more gRPC / gRPC-Web length-prefixed frames
+// (`[flag:1B][length:4B BE][payload:length bytes]`), supporting:
+//   - 0x00: uncompressed protobuf message frame
+//   - 0x01: gzip-compressed protobuf message frame (decompressed up to 16 MiB)
+//   - 0x80 / 0x81: gRPC-Web trailer frames (validated and skipped)
+//
+// It returns (messages, isGRPC, err). When data does not start with a valid
+// gRPC frame flag or is shorter than the 5-byte frame header, it returns
+// (nil, false, nil) so callers can fall back to raw protobuf decoding.
+func UnwrapGRPCFrames(data []byte) ([][]byte, bool, error) {
+	if len(data) < 5 {
+		return nil, false, nil
+	}
+	if !isGRPCFrameFlag(data[0]) {
+		return nil, false, nil
+	}
+
+	var frames [][]byte
+	parsedAny := false
+	i := 0
+	for i < len(data) {
+		if len(data)-i < 5 {
+			if !parsedAny {
+				return nil, false, nil
+			}
+			return nil, true, fmt.Errorf("proto: truncated gRPC frame header at offset %d", i)
+		}
+		flag := data[i]
+		if !isGRPCFrameFlag(flag) {
+			if !parsedAny {
+				return nil, false, nil
+			}
+			return nil, true, fmt.Errorf("proto: invalid gRPC frame flag 0x%02x at offset %d", flag, i)
+		}
+		frameLen := binary.BigEndian.Uint32(data[i+1 : i+5])
+		i += 5
+		if uint64(frameLen) > uint64(len(data)-i) {
+			if !parsedAny {
+				return nil, false, fmt.Errorf("proto: gRPC frame declares length %d, only %d bytes remain", frameLen, len(data)-i)
+			}
+			return nil, true, fmt.Errorf("proto: truncated gRPC frame at offset %d (declared %d, remaining %d)", i-5, frameLen, len(data)-i)
+		}
+
+		payload := data[i : i+int(frameLen)]
+		i += int(frameLen)
+		parsedAny = true
+
+		// gRPC-Web trailer frame (MSB set): skip trailer metadata bytes.
+		if flag&0x80 != 0 {
+			continue
+		}
+
+		if flag == 0x01 {
+			decomp, err := gunzipBounded(payload, maxGRPCDecompressedBytes)
+			if err != nil {
+				return nil, true, fmt.Errorf("proto: decompress gRPC frame: %w", err)
+			}
+			payload = decomp
+		}
+		msg := make([]byte, len(payload))
+		copy(msg, payload)
+		frames = append(frames, msg)
+	}
+
+	return frames, parsedAny, nil
+}
+
+// UnwrapGRPCFramesWithContentType handles both binary gRPC/gRPC-Web and
+// base64-encoded application/grpc-web-text bodies.
+func UnwrapGRPCFramesWithContentType(ct string, data []byte) ([][]byte, bool, error) {
+	if strings.Contains(strings.ToLower(ct), "grpc-web-text") {
+		cleaned := strings.TrimSpace(string(data))
+		if cleaned != "" {
+			if raw, err := base64.StdEncoding.DecodeString(cleaned); err == nil {
+				return UnwrapGRPCFrames(raw)
+			}
+		}
+	}
+	return UnwrapGRPCFrames(data)
+}
+
+func isGRPCFrameFlag(b byte) bool {
+	return b == 0x00 || b == 0x01 || b == 0x80 || b == 0x81
+}
+
+func gunzipBounded(raw []byte, limit int64) ([]byte, error) {
+	gr, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	defer gr.Close()
+	out, err := io.ReadAll(io.LimitReader(gr, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(out)) > limit {
+		return nil, fmt.Errorf("decompressed frame exceeds %d byte limit", limit)
+	}
+	return out, nil
+}
+
+// DecodeGRPC unwraps one or more gRPC / gRPC-Web length-prefixed frames and
+// decodes each contained protobuf message into its field list.
+func DecodeGRPC(data []byte) ([][]Field, error) {
+	frames, ok, err := UnwrapGRPCFrames(data)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("proto: input is not gRPC-framed")
+	}
+	out := make([][]Field, 0, len(frames))
+	for idx, frame := range frames {
+		fields, decErr := decodeRaw(frame)
+		if decErr != nil {
+			return nil, fmt.Errorf("proto: decode gRPC message %d: %w", idx, decErr)
+		}
+		out = append(out, fields)
+	}
+	return out, nil
+}
 
 // IsProtobuf reports whether data looks like schema-less protobuf wire
 // data. It is a heuristic: data that parses as valid JSON, or that decodes
@@ -112,6 +265,42 @@ func looksLikeText(data []byte) bool {
 // length-delimited field whose declared length runs past the end of data,
 // or an unsupported wire type).
 func Decode(data []byte) ([]Field, error) {
+	// Valid raw protobuf tags never start with field number 0 (bytes 0x00..0x07),
+	// whereas gRPC/gRPC-Web frames always begin with 0x00/0x01/0x80/0x81.
+	if len(data) >= 5 && isGRPCFrameFlag(data[0]) {
+		frames, ok, err := UnwrapGRPCFrames(data)
+		if err != nil && ok {
+			return nil, err
+		}
+		if ok && err == nil {
+			if len(frames) == 0 {
+				return nil, nil
+			}
+			if len(frames) == 1 {
+				return decodeRaw(frames[0])
+			}
+			// Multi-message gRPC stream: wrap each decoded message cleanly as
+			// an indexed embedded field so callers can inspect all stream messages.
+			out := make([]Field, 0, len(frames))
+			for idx, frame := range frames {
+				fields, decErr := decodeRaw(frame)
+				if decErr != nil {
+					return nil, fmt.Errorf("proto: decode gRPC frame %d: %w", idx, decErr)
+				}
+				out = append(out, Field{
+					Number:   idx + 1,
+					WireType: wireBytes,
+					TypeName: "embedded",
+					Fields:   fields,
+				})
+			}
+			return out, nil
+		}
+	}
+	return decodeRaw(data)
+}
+
+func decodeRaw(data []byte) ([]Field, error) {
 	var fields []Field
 
 	i := 0
@@ -195,7 +384,7 @@ func Decode(data []byte) ([]Field, error) {
 // decodeLengthDelimited interprets the payload of a wire type 2 field:
 // embedded message first, then UTF-8 string, then raw bytes.
 func decodeLengthDelimited(fieldNumber, wireType int, payload []byte) Field {
-	if embedded, err := Decode(payload); err == nil && len(embedded) > 0 {
+	if embedded, err := decodeRaw(payload); err == nil && len(embedded) > 0 {
 		return Field{
 			Number:   fieldNumber,
 			WireType: wireType,

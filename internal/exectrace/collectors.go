@@ -125,40 +125,41 @@ func generateStalkerCollector(cfg CollectorConfig) *GeneratedCollector {
 		targetExpr = "mod.base"
 	}
 
-	regSnippet := `      const regs = {};`
+	regSnippet := `  return {};`
 	if cfg.IncludeRegs {
 		switch cfg.Arch {
 		case "arm":
-			regSnippet = `      const regs = {
-        r0: ctx.r0.toString(), r1: ctx.r1.toString(), r2: ctx.r2.toString(), r3: ctx.r3.toString(),
-        r4: ctx.r4.toString(), r5: ctx.r5.toString(), r6: ctx.r6.toString(), r7: ctx.r7.toString(),
-        sp: ctx.sp.toString(), lr: ctx.lr.toString(), pc: ctx.pc.toString()
-      };`
+			regSnippet = `  return {
+    r0: ctx.r0.toString(), r1: ctx.r1.toString(), r2: ctx.r2.toString(), r3: ctx.r3.toString(),
+    r4: ctx.r4.toString(), r5: ctx.r5.toString(), r6: ctx.r6.toString(), r7: ctx.r7.toString(),
+    sp: ctx.sp.toString(), lr: ctx.lr.toString(), pc: ctx.pc.toString()
+  };`
 		case "x86_64":
-			regSnippet = `      const regs = {
-        rax: ctx.rax.toString(), rbx: ctx.rbx.toString(), rcx: ctx.rcx.toString(), rdx: ctx.rdx.toString(),
-        rsi: ctx.rsi.toString(), rdi: ctx.rdi.toString(), rsp: ctx.rsp.toString(), rbp: ctx.rbp.toString(),
-        rip: ctx.rip.toString()
-      };`
+			regSnippet = `  return {
+    rax: ctx.rax.toString(), rbx: ctx.rbx.toString(), rcx: ctx.rcx.toString(), rdx: ctx.rdx.toString(),
+    rsi: ctx.rsi.toString(), rdi: ctx.rdi.toString(), rsp: ctx.rsp.toString(), rbp: ctx.rbp.toString(),
+    rip: ctx.rip.toString()
+  };`
 		default: // arm64
-			regSnippet = `      const regs = {
-        x0: ctx.x0.toString(), x1: ctx.x1.toString(), x2: ctx.x2.toString(), x3: ctx.x3.toString(),
-        x4: ctx.x4.toString(), x5: ctx.x5.toString(), x6: ctx.x6.toString(), x7: ctx.x7.toString(),
-        x8: ctx.x8.toString(), sp: ctx.sp.toString(), lr: ctx.lr.toString(), pc: ctx.pc.toString()
-      };`
+			regSnippet = `  return {
+    x0: ctx.x0.toString(), x1: ctx.x1.toString(), x2: ctx.x2.toString(), x3: ctx.x3.toString(),
+    x4: ctx.x4.toString(), x5: ctx.x5.toString(), x6: ctx.x6.toString(), x7: ctx.x7.toString(),
+    x8: ctx.x8.toString(), sp: ctx.sp.toString(), lr: ctx.lr.toString(), pc: ctx.pc.toString()
+  };`
 		}
 	}
 
 	pkgComment := sanitizeComment(nonEmpty(cfg.TargetPackage, "com.example.app"))
 	symName := nonEmpty(cfg.TargetSymbol, "target_entry")
 
-	code := fmt.Sprintf(`// cap ExecTrace — Frida Stalker Module-Bounded Instruction & Call Collector
+	code := fmt.Sprintf(`// cap ExecTrace — Frida Stalker Module-Bounded Instruction, Memory & Call Collector
 // Paste directly into cap Frida Studio or run via: frida -U -f %s -l cap_stalker_trace.js
 'use strict';
 
 const TARGET_MODULE = %s;
 const MAX_EVENTS = %d;
 const INCLUDE_REGS = %t;
+const INCLUDE_MEM = %t;
 const INCLUDE_CALLS = %t;
 
 let seq = 0;
@@ -169,6 +170,104 @@ function emit(ev) {
   ev.seq = ++seq;
   ev.ts = Date.now();
   console.log('[CAP_TRACE] ' + JSON.stringify(ev));
+}
+
+function snapshotRegs(ctx) {
+%s
+}
+
+function isControlFlowMnem(mnem) {
+  if (!mnem) return false;
+  if (mnem === 'b' || mnem === 'bl' || mnem === 'blr' || mnem === 'br' ||
+      mnem === 'blx' || mnem === 'bx' || mnem === 'cbz' || mnem === 'cbnz' ||
+      mnem === 'tbz' || mnem === 'tbnz' || mnem === 'ret' || mnem === 'retaa' ||
+      mnem === 'retab' || mnem === 'svc' || mnem === 'call' || mnem === 'jmp' ||
+      mnem === 'syscall') {
+    return true;
+  }
+  return mnem.indexOf('b.') === 0 || (mnem.charAt(0) === 'j' && mnem.length <= 4);
+}
+
+function inferMemSize(mnem, op) {
+  if (op && typeof op.size === 'number' && op.size > 0) return op.size;
+  if (!mnem) return 8;
+  if (mnem.indexOf('b') === mnem.length - 1 && (mnem.indexOf('ldr') === 0 || mnem.indexOf('str') === 0)) return 1;
+  if (mnem.indexOf('h') === mnem.length - 1 && (mnem.indexOf('ldr') === 0 || mnem.indexOf('str') === 0)) return 2;
+  if (mnem === 'ldp' || mnem === 'stp') return 16;
+  return 8;
+}
+
+function extractMemSpec(insn) {
+  if (!INCLUDE_MEM || !insn || !insn.operands) return null;
+  const mnem = (insn.mnemonic || '').toLowerCase();
+  const isStore = mnem.indexOf('st') === 0 || mnem === 'push';
+  for (let i = 0; i < insn.operands.length; i++) {
+    const op = insn.operands[i];
+    if (op && op.type === 'mem' && op.value) {
+      const writeOp = isStore || (mnem.indexOf('mov') === 0 && i === 0);
+      return {
+        base: op.value.base || '',
+        index: op.value.index || '',
+        scale: op.value.scale || 1,
+        disp: op.value.disp || 0,
+        size: inferMemSize(mnem, op),
+        isWrite: writeOp
+      };
+    }
+  }
+  return null;
+}
+
+function resolveRegPtr(ctx, name) {
+  if (!name) return null;
+  const key = name.toLowerCase();
+  if (ctx[key] !== undefined && ctx[key] !== null) return ctx[key];
+  // Map ARM64 w0..w28 -> x0..x28 for memory index/base computation.
+  if (key.charAt(0) === 'w' && key.length >= 2) {
+    const xKey = 'x' + key.slice(1);
+    if (ctx[xKey] !== undefined && ctx[xKey] !== null) return ctx[xKey];
+  }
+  return null;
+}
+
+function resolveMemAddr(ctx, spec) {
+  if (!spec) return null;
+  try {
+    let basePtr = resolveRegPtr(ctx, spec.base);
+    if (!basePtr) return null;
+    let addr = ptr(basePtr.toString());
+    if (spec.index) {
+      const idxPtr = resolveRegPtr(ctx, spec.index);
+      if (idxPtr) {
+        const idxVal = uint64(idxPtr.toString());
+        const scale = spec.scale || 1;
+        addr = addr.add(idxVal.mul(scale));
+      }
+    }
+    if (spec.disp) {
+      addr = addr.add(spec.disp);
+    }
+    return addr;
+  } catch (_) {
+    return null;
+  }
+}
+
+function readMemHex(addrPtr, size) {
+  if (!addrPtr || addrPtr.isNull() || size <= 0) return '';
+  try {
+    const n = Math.min(size, 16);
+    const buf = addrPtr.readByteArray(n);
+    if (!buf) return '';
+    const bytes = new Uint8Array(buf);
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) {
+      out += ('0' + bytes[i].toString(16)).slice(-2);
+    }
+    return out;
+  } catch (_) {
+    return '';
+  }
 }
 
 function attachStalker() {
@@ -222,27 +321,96 @@ function attachStalker() {
               const mnem = insn.mnemonic;
               const ops = insn.opStr;
               const addrStr = addr.toString();
-              iterator.putCallout((ctx) => {
-                if (seq >= MAX_EVENTS) return;
-%s
-                const kind = (mnem === 'bl' || mnem === 'blr' || mnem === 'call') ? 'call'
-                  : (mnem === 'ret' || mnem === 'retaa' || mnem === 'retab') ? 'ret' : 'insn';
-                emit({
-                  kind: kind,
-                  source: 'stalker',
-                  arch: %s,
-                  thread_id: tid,
-                  module: TARGET_MODULE,
-                  module_base: modStart.toString(),
-                  address: addrStr,
-                  offset: offsetStr,
-                  mnemonic: mnem,
-                  operands: ops,
-                  regs_after: INCLUDE_REGS ? regs : undefined
+              const isCF = isControlFlowMnem(mnem);
+              const memSpec = extractMemSpec(insn);
+              const kind = (mnem === 'bl' || mnem === 'blr' || mnem === 'call') ? 'call'
+                : (mnem === 'ret' || mnem === 'retaa' || mnem === 'retab') ? 'ret' : 'insn';
+
+              if (isCF) {
+                // Control-flow instruction: capture accurate pre-instruction state before iterator.keep().
+                iterator.putCallout((ctx) => {
+                  if (seq >= MAX_EVENTS) return;
+                  const regsBefore = INCLUDE_REGS ? snapshotRegs(ctx) : undefined;
+                  emit({
+                    kind: kind,
+                    source: 'stalker',
+                    arch: %s,
+                    thread_id: tid,
+                    module: TARGET_MODULE,
+                    module_base: modStart.toString(),
+                    address: addrStr,
+                    offset: offsetStr,
+                    mnemonic: mnem,
+                    operands: ops,
+                    regs_before: regsBefore
+                  });
                 });
-              });
+                iterator.keep();
+              } else {
+                // Non-branch instruction: capture regs_before prior to execution and regs_after post-keep.
+                let pendingBefore = undefined;
+                let pendingMemAddr = null;
+                let pendingMemHex = '';
+                iterator.putCallout((ctx) => {
+                  if (seq >= MAX_EVENTS) return;
+                  pendingBefore = INCLUDE_REGS ? snapshotRegs(ctx) : undefined;
+                  if (memSpec) {
+                    pendingMemAddr = resolveMemAddr(ctx, memSpec);
+                    if (pendingMemAddr && !memSpec.isWrite) {
+                      pendingMemHex = readMemHex(pendingMemAddr, memSpec.size);
+                    } else {
+                      pendingMemHex = '';
+                    }
+                  }
+                });
+                iterator.keep();
+                iterator.putCallout((ctx) => {
+                  if (seq >= MAX_EVENTS) return;
+                  const regsAfter = INCLUDE_REGS ? snapshotRegs(ctx) : undefined;
+                  const ev = {
+                    kind: kind,
+                    source: 'stalker',
+                    arch: %s,
+                    thread_id: tid,
+                    module: TARGET_MODULE,
+                    module_base: modStart.toString(),
+                    address: addrStr,
+                    offset: offsetStr,
+                    mnemonic: mnem,
+                    operands: ops,
+                    regs_before: pendingBefore,
+                    regs_after: regsAfter
+                  };
+                  if (memSpec && pendingMemAddr) {
+                    const memHex = memSpec.isWrite ? readMemHex(pendingMemAddr, memSpec.size) : pendingMemHex;
+                    ev.mem_addr = pendingMemAddr.toString();
+                    ev.mem_size = memSpec.size;
+                    ev.mem_value_hex = memHex;
+                    emit(ev);
+                    emit({
+                      kind: memSpec.isWrite ? 'mem_write' : 'mem_read',
+                      source: 'stalker',
+                      arch: %s,
+                      thread_id: tid,
+                      module: TARGET_MODULE,
+                      module_base: modStart.toString(),
+                      address: addrStr,
+                      offset: offsetStr,
+                      mem_addr: pendingMemAddr.toString(),
+                      mem_size: memSpec.size,
+                      mem_value_hex: memHex
+                    });
+                  } else {
+                    emit(ev);
+                  }
+                  pendingBefore = undefined;
+                  pendingMemAddr = null;
+                  pendingMemHex = '';
+                });
+              }
+            } else {
+              iterator.keep();
             }
-            iterator.keep();
             insn = iterator.next();
           }
         }
@@ -291,11 +459,14 @@ if (!attachStalker()) {
 		jsonQuote(cfg.TargetModule),
 		cfg.MaxEvents,
 		cfg.IncludeRegs,
+		cfg.IncludeMem,
 		cfg.IncludeCalls,
+		regSnippet,
 		targetExpr,
 		jsonQuote(cfg.Arch),
 		jsonQuote(symName),
-		regSnippet,
+		jsonQuote(cfg.Arch),
+		jsonQuote(cfg.Arch),
 		jsonQuote(cfg.Arch),
 		jsonQuote(symName),
 	)

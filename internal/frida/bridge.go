@@ -6,6 +6,7 @@ package frida
 const pythonBridgeScript = `#!/usr/bin/env python3
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -143,6 +144,152 @@ def on_detached(reason, crash):
     _stop_event.set()
 
 
+def _camel_to_snake(name):
+    s1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s1).lower()
+
+
+def _emit_rpc_result(req_id, ok, result=None, error=""):
+    emit({
+        "type": "rpc_result",
+        "id": str(req_id or ""),
+        "ok": bool(ok),
+        "result": result,
+        "error": str(error or ""),
+    })
+
+
+def _handle_rpc_list(req_id):
+    script = _state.get("script")
+    if script is None:
+        _emit_rpc_result(req_id, False, None, "no active Frida script loaded")
+        return
+    try:
+        exports = []
+        if hasattr(script, "list_exports_sync"):
+            exports = list(script.list_exports_sync() or [])
+        elif hasattr(script, "list_exports"):
+            exports = list(script.list_exports() or [])
+        else:
+            exp_obj = getattr(script, "exports_sync", None) or getattr(script, "exports", None)
+            if exp_obj is not None:
+                exports = [k for k in dir(exp_obj) if not k.startswith("_") and callable(getattr(exp_obj, k, None))]
+        cleaned = sorted(str(x) for x in exports if not str(x).startswith("__cap"))
+        _emit_rpc_result(req_id, True, cleaned, "")
+    except Exception as exc:
+        _emit_rpc_result(req_id, False, None, str(exc))
+
+
+def _handle_rpc_call(req_id, method, args):
+    script = _state.get("script")
+    if script is None:
+        _emit_rpc_result(req_id, False, None, "no active Frida script loaded")
+        return
+    method_name = str(method or "").strip()
+    if not method_name:
+        _emit_rpc_result(req_id, False, None, "rpc method name is required")
+        return
+    try:
+        exp_obj = getattr(script, "exports_sync", None) or getattr(script, "exports", None)
+        if exp_obj is None:
+            _emit_rpc_result(req_id, False, None, "script does not expose rpc.exports")
+            return
+        fn = None
+        for cand in (method_name, _camel_to_snake(method_name), method_name.replace("-", "_")):
+            if cand and hasattr(exp_obj, cand):
+                fn = getattr(exp_obj, cand)
+                break
+        if fn is None:
+            _emit_rpc_result(req_id, False, None, "rpc export not found: " + method_name)
+            return
+        if args is None:
+            res = fn()
+        elif isinstance(args, list):
+            res = fn(*args)
+        else:
+            res = fn(args)
+        _emit_rpc_result(req_id, True, res, "")
+    except Exception as exc:
+        _emit_rpc_result(req_id, False, None, str(exc))
+
+
+def _handle_eval(req_id, code):
+    session = _state.get("session")
+    if session is None:
+        _emit_rpc_result(req_id, False, None, "no active Frida session")
+        return
+    src = str(code or "")
+    if not src.strip():
+        _emit_rpc_result(req_id, False, None, "eval code cannot be empty")
+        return
+    eval_script = None
+    try:
+        wrapper = """'use strict';
+function __capNormalize(val, depth) {
+  if (depth > 6) return String(val);
+  if (val === null || val === undefined) return val;
+  var t = typeof val;
+  if (t === 'string' || t === 'number' || t === 'boolean') return val;
+  if (val instanceof ArrayBuffer) {
+    var bytes = new Uint8Array(val);
+    var hex = [];
+    for (var i = 0; i < Math.min(bytes.length, 4096); i++) {
+      hex.push(('0' + bytes[i].toString(16)).slice(-2));
+    }
+    return { __type: 'ArrayBuffer', length: bytes.length, hex: hex.join('') };
+  }
+  if (typeof NativePointer !== 'undefined' && val instanceof NativePointer) return val.toString();
+  if (typeof Int64 !== 'undefined' && val instanceof Int64) return val.toString();
+  if (typeof UInt64 !== 'undefined' && val instanceof UInt64) return val.toString();
+  if (Array.isArray(val)) {
+    return val.slice(0, 256).map(function(item) { return __capNormalize(item, depth + 1); });
+  }
+  if (t === 'object') {
+    var out = {};
+    var keys = Object.keys(val);
+    for (var j = 0; j < Math.min(keys.length, 128); j++) {
+      var k = keys[j];
+      try { out[k] = __capNormalize(val[k], depth + 1); } catch (e) { out[k] = String(e); }
+    }
+    return out;
+  }
+  return String(val);
+}
+rpc.exports = {
+  capEval: async function(codeStr) {
+    var val;
+    try {
+      val = (0, eval)('(' + codeStr + ')');
+    } catch (_exprErr) {
+      val = (0, eval)(codeStr);
+    }
+    if (val && typeof val.then === 'function') {
+      val = await val;
+    }
+    return __capNormalize(val, 0);
+  }
+};
+"""
+        eval_script = session.create_script(wrapper)
+        eval_script.on("message", on_script_message)
+        try:
+            eval_script.set_log_handler(on_script_log)
+        except Exception:
+            pass
+        eval_script.load()
+        exp_obj = getattr(eval_script, "exports_sync", None) or getattr(eval_script, "exports", None)
+        res = exp_obj.cap_eval(src)
+        _emit_rpc_result(req_id, True, res, "")
+    except Exception as exc:
+        _emit_rpc_result(req_id, False, None, str(exc))
+    finally:
+        if eval_script is not None:
+            try:
+                eval_script.unload()
+            except Exception:
+                pass
+
+
 def stdin_loop():
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -176,6 +323,18 @@ def stdin_loop():
                     emit({"type": "lifecycle", "event": "resumed", "pid": pid})
                 except Exception as exc:
                     emit({"type": "error", "description": "Resume failed: " + str(exc)})
+        elif action == "rpc_list":
+            req_id = cmd.get("id", "")
+            threading.Thread(target=_handle_rpc_list, args=(req_id,), daemon=True).start()
+        elif action == "rpc_call":
+            req_id = cmd.get("id", "")
+            method = cmd.get("method", "")
+            args = cmd.get("args", [])
+            threading.Thread(target=_handle_rpc_call, args=(req_id, method, args), daemon=True).start()
+        elif action == "eval":
+            req_id = cmd.get("id", "")
+            code = cmd.get("code", "")
+            threading.Thread(target=_handle_eval, args=(req_id, code), daemon=True).start()
         elif action == "detach":
             _stop_event.set()
             break

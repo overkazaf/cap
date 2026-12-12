@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/elazarl/goproxy"
+
+	"github.com/overkazaf/cap/internal/httpcodec"
 )
 
 // RequestHandler returns a goproxy request handler (for
@@ -62,7 +64,7 @@ func (e *Engine) RequestHandler() func(req *http.Request, ctx *goproxy.ProxyCtx)
 			if !rule.Action.BreakOnReq {
 				return req, nil
 			}
-			bpID, _ := e.CreateBreakpoint(rule, method, fullURL, headers, body)
+			bpID, _ := e.CreateBreakpointWithPhase(rule, "request", 0, method, fullURL, headers, body)
 			res, err := e.WaitForBreakpoint(bpID, DefaultBreakpointTimeout)
 			if err != nil {
 				// Timed out (or otherwise failed to resolve): fail open
@@ -110,7 +112,9 @@ func (e *Engine) ResponseHandler() func(resp *http.Response, ctx *goproxy.ProxyC
 			if !rule.Action.BreakOnResp || req == nil {
 				return resp
 			}
-			bpID, _ := e.CreateBreakpoint(rule, req.Method, req.URL.String(), headerMap(resp.Header), readAndRestoreResponseBody(resp))
+			rawRespBody := readAndRestoreResponseBody(resp)
+			displayBody, _, _ := httpcodec.DecodeBodyFromHTTPHeader(resp.Header, rawRespBody)
+			bpID, _ := e.CreateBreakpointWithPhase(rule, "response", resp.StatusCode, req.Method, req.URL.String(), headerMap(resp.Header), displayBody)
 			res, err := e.WaitForBreakpoint(bpID, DefaultBreakpointTimeout)
 			if err != nil {
 				// Timed out: fail open, returning the original response.
@@ -270,5 +274,7 @@ func setRequestBody(req *http.Request, body []byte) {
 func setResponseBody(resp *http.Response, body []byte) {
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
+	resp.Header.Del("Content-Encoding")
+	resp.Header.Del("Transfer-Encoding")
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
 }

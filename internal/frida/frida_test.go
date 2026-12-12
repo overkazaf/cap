@@ -1,8 +1,10 @@
 package frida
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -359,4 +361,137 @@ func TestSummarizePayloadMap(t *testing.T) {
 		t.Errorf("got %q", s)
 	}
 	_ = fmt.Sprintf("ok")
+}
+
+func TestPythonBridgeScriptSyntax(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available for syntax check")
+	}
+	tmp := filepath.Join(t.TempDir(), "bridge.py")
+	if err := os.WriteFile(tmp, []byte(pythonBridgeScript), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(py, "-m", "py_compile", tmp).CombinedOutput()
+	if err != nil {
+		t.Fatalf("pythonBridgeScript has syntax error: %v\n%s", err, out)
+	}
+}
+
+func TestSessionRPCEvalAndLosslessTraceBuffer(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock python requires unix")
+	}
+
+	dir := t.TempDir()
+	mockPy := filepath.Join(dir, "mock-python3")
+	mockScript := `#!/bin/sh
+if [ "$1" = "-c" ]; then
+  echo "PY=3.11.8"
+  echo "FRIDA=16.5.9"
+  exit 0
+fi
+echo '{"type":"lifecycle","event":"attached","pid":9001,"target":"com.demo.app","paused":false}'
+echo '{"type":"lifecycle","event":"loaded","pid":9001}'
+# Emit 1200 [CAP_TRACE] lines to prove lossless capture beyond MaxSessionEvents (1000)
+i=1
+while [ "$i" -le 1200 ]; do
+  echo "{\"type\":\"console\",\"level\":\"info\",\"message\":\"[CAP_TRACE] {\\\"seq\\\":$i,\\\"kind\\\":\\\"insn\\\"}\"}"
+  i=$((i + 1))
+done
+while IFS= read -r line; do
+  req_id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"cmd":"rpc_list"'*)
+      echo "{\"type\":\"rpc_result\",\"id\":\"$req_id\",\"ok\":true,\"result\":[\"signRequest\",\"decryptBody\"],\"error\":\"\"}"
+      ;;
+    *'"cmd":"rpc_call"'*)
+      echo "{\"type\":\"rpc_result\",\"id\":\"$req_id\",\"ok\":true,\"result\":{\"sig\":\"deadbeef\"},\"error\":\"\"}"
+      ;;
+    *'"cmd":"eval"'*)
+      echo "{\"type\":\"rpc_result\",\"id\":\"$req_id\",\"ok\":true,\"result\":42,\"error\":\"\"}"
+      ;;
+    *'"cmd":"detach"'*)
+      echo '{"type":"lifecycle","event":"detached","reason":"application-requested"}'
+      exit 0
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(mockPy, []byte(mockScript), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.SetToolchainConfig(ToolchainConfig{PythonPath: mockPy})
+
+	st, err := mgr.StartSession(SessionConfig{
+		Target:     "com.demo.app",
+		Mode:       ModeAttach,
+		ScriptCode: "rpc.exports = { signRequest: function() { return 'deadbeef'; } };",
+		NoPause:    true,
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(mgr.GetTraceLines(st.ID)) >= 1200 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	// Verify RPC list, call, and eval work live while session is running.
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	exports, err := mgr.ListRPCExports(ctx, st.ID)
+	if err != nil {
+		t.Fatalf("ListRPCExports: %v", err)
+	}
+	if len(exports) != 2 || exports[0] != "signRequest" || exports[1] != "decryptBody" {
+		t.Fatalf("ListRPCExports = %v, want [signRequest decryptBody]", exports)
+	}
+
+	callRes, err := mgr.CallRPC(ctx, st.ID, "signRequest", `["payload=1"]`)
+	if err != nil {
+		t.Fatalf("CallRPC: %v", err)
+	}
+	if okVal, _ := callRes["ok"].(bool); !okVal {
+		t.Fatalf("CallRPC ok=false: %+v", callRes)
+	}
+	resMap, _ := callRes["result"].(map[string]any)
+	if resMap["sig"] != "deadbeef" {
+		t.Fatalf("CallRPC result = %+v, want sig=deadbeef", callRes)
+	}
+
+	evalRes, err := mgr.EvalJS(ctx, st.ID, "21 * 2")
+	if err != nil {
+		t.Fatalf("EvalJS: %v", err)
+	}
+	if okVal, _ := evalRes["ok"].(bool); !okVal || evalRes["result"] != float64(42) {
+		t.Fatalf("EvalJS = %+v, want ok=true result=42", evalRes)
+	}
+
+	if err := mgr.StopSession(); err != nil {
+		t.Fatalf("StopSession: %v", err)
+	}
+
+	// Console events are capped at MaxSessionEvents (1000), while GetTraceLines retains all 1200 lines!
+	snap := mgr.GetSessionState()
+	if len(snap.Events) > MaxSessionEvents {
+		t.Errorf("Events len = %d, exceeds MaxSessionEvents=%d", len(snap.Events), MaxSessionEvents)
+	}
+	traces := mgr.GetTraceLines(st.ID)
+	if len(traces) != 1200 {
+		t.Fatalf("GetTraceLines len = %d, want 1200 (lossless beyond 1000-line GUI cap)", len(traces))
+	}
+	if !strings.HasPrefix(traces[0], "[CAP_TRACE]") || !strings.Contains(traces[1199], `"seq":1200`) {
+		t.Errorf("unexpected first/last trace lines: %q ... %q", traces[0], traces[1199])
+	}
 }

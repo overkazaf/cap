@@ -180,26 +180,29 @@ type DevicePreset struct {
 
 // SignerProvider defines a pluggable request-signing backend.
 type SignerProvider struct {
-	ID            string            `json:"id"`
-	Name          string            `json:"name"`
-	Kind          string            `json:"kind"` // "script"|"http"|"unidbg_http"|"frida_rpc"|"builtin_hmac"
-	Enabled       bool              `json:"enabled"`
-	Description   string            `json:"description,omitempty"`
-	Runtime       string            `json:"runtime,omitempty"` // "python3"|"node"|"sh"
-	ScriptCode    string            `json:"script_code,omitempty"`
-	EndpointURL   string            `json:"endpoint_url,omitempty"`
-	WorkerPoolID  string            `json:"worker_pool_id,omitempty"`
-	HTTPMethod    string            `json:"http_method,omitempty"`
-	TimeoutSec    int               `json:"timeout_sec,omitempty"`
-	Headers       map[string]string `json:"headers,omitempty"`
-	HMACAlgorithm string            `json:"hmac_algorithm,omitempty"` // "md5"|"sha1"|"sha256"|"hmac-sha256"
-	HMACSecret    string            `json:"hmac_secret,omitempty"`
-	FridaSerial   string            `json:"frida_serial,omitempty"`
-	FridaPackage  string            `json:"frida_package,omitempty"`
-	FridaExport   string            `json:"frida_export,omitempty"`
-	InjectTarget  string            `json:"inject_target,omitempty"` // "query"|"header"|"body_json"
-	InjectField   string            `json:"inject_field,omitempty"`
-	OutputMapping map[string]string `json:"output_mapping,omitempty"`
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Kind            string            `json:"kind"` // "script"|"http"|"unidbg_http"|"frida_rpc"|"builtin_hmac"
+	Enabled         bool              `json:"enabled"`
+	Description     string            `json:"description,omitempty"`
+	Runtime         string            `json:"runtime,omitempty"` // "python3"|"node"|"sh"
+	ScriptCode      string            `json:"script_code,omitempty"`
+	EndpointURL     string            `json:"endpoint_url,omitempty"`
+	WorkerPoolID    string            `json:"worker_pool_id,omitempty"`
+	HTTPMethod      string            `json:"http_method,omitempty"`
+	TimeoutSec      int               `json:"timeout_sec,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	HMACAlgorithm   string            `json:"hmac_algorithm,omitempty"` // "md5"|"sha1"|"sha256"|"hmac-sha256"
+	HMACSecret      string            `json:"hmac_secret,omitempty"`
+	FridaSerial     string            `json:"frida_serial,omitempty"`
+	FridaPackage    string            `json:"frida_package,omitempty"`
+	FridaExport     string            `json:"frida_export,omitempty"`
+	FridaPythonPath string            `json:"frida_python_path,omitempty"`
+	FridaRemoteHost string            `json:"frida_remote_host,omitempty"`
+	FridaPort       int               `json:"frida_port,omitempty"`
+	InjectTarget    string            `json:"inject_target,omitempty"` // "query"|"header"|"body_json"
+	InjectField     string            `json:"inject_field,omitempty"`
+	OutputMapping   map[string]string `json:"output_mapping,omitempty"`
 }
 
 // SignerInput is the normalized request payload delivered to a signer backend.
@@ -414,11 +417,22 @@ type PublishFlowOptions struct {
 
 // GatewayConfig holds runtime settings for the embedded Open API Gateway.
 type GatewayConfig struct {
-	ListenAddr  string   `json:"listen_addr"` // default "127.0.0.1:9090"
-	RequireAuth bool     `json:"require_auth"`
-	APIKeys     []string `json:"api_keys,omitempty"`
-	CORSOrigins []string `json:"cors_origins,omitempty"`
-	MaxLogs     int      `json:"max_logs,omitempty"`
+	ListenAddr      string   `json:"listen_addr"` // default "127.0.0.1:9090"
+	RequireAuth     bool     `json:"require_auth"`
+	APIKeys         []string `json:"api_keys,omitempty"`
+	CORSOrigins     []string `json:"cors_origins,omitempty"`
+	MaxLogs         int      `json:"max_logs,omitempty"`
+	CapturePayloads bool     `json:"capture_payloads"`
+}
+
+// DefaultGatewayConfig returns a GatewayConfig populated with recommended defaults
+// (including CapturePayloads enabled).
+func DefaultGatewayConfig() GatewayConfig {
+	return GatewayConfig{
+		ListenAddr:      DefaultListenAddr,
+		MaxLogs:         DefaultMaxLogs,
+		CapturePayloads: true,
+	}
 }
 
 // GatewayStatus describes the live server lifecycle state emitted to listeners.
@@ -431,30 +445,34 @@ type GatewayStatus struct {
 
 // InvocationRecord captures telemetry for a single gateway route execution.
 type InvocationRecord struct {
-	ID               string `json:"id"`
-	Timestamp        string `json:"timestamp"`
-	RouteID          string `json:"route_id,omitempty"`
-	RouteSlug        string `json:"route_slug"`
-	Method           string `json:"method"`
-	UpstreamURL      string `json:"upstream_url"`
-	StatusCode       int    `json:"status_code"`
-	LatencyMs        int64  `json:"latency_ms"`
-	ProxyID          string `json:"proxy_id,omitempty"`
-	ProxyName        string `json:"proxy_name,omitempty"`
-	DeviceID         string `json:"device_id,omitempty"`
-	DeviceName       string `json:"device_name,omitempty"`
-	AccountID        string `json:"account_id,omitempty"`
-	AccountName      string `json:"account_name,omitempty"`
-	SignerID         string `json:"signer_id,omitempty"`
-	SignerMs         int64  `json:"signer_ms,omitempty"`
-	Retries          int    `json:"retries,omitempty"`
-	CacheHit         bool   `json:"cache_hit,omitempty"`
-	CircuitTripped   bool   `json:"circuit_tripped,omitempty"`
-	RefreshTriggered bool   `json:"refresh_triggered,omitempty"`
-	TLSProfile       string `json:"tls_profile,omitempty"`
-	OK               bool   `json:"ok"`
-	Error            string `json:"error,omitempty"`
-	ClientIP         string `json:"client_ip,omitempty"`
+	ID               string            `json:"id"`
+	Timestamp        string            `json:"timestamp"`
+	RouteID          string            `json:"route_id,omitempty"`
+	RouteSlug        string            `json:"route_slug"`
+	Method           string            `json:"method"`
+	UpstreamURL      string            `json:"upstream_url"`
+	StatusCode       int               `json:"status_code"`
+	LatencyMs        int64             `json:"latency_ms"`
+	ProxyID          string            `json:"proxy_id,omitempty"`
+	ProxyName        string            `json:"proxy_name,omitempty"`
+	DeviceID         string            `json:"device_id,omitempty"`
+	DeviceName       string            `json:"device_name,omitempty"`
+	AccountID        string            `json:"account_id,omitempty"`
+	AccountName      string            `json:"account_name,omitempty"`
+	SignerID         string            `json:"signer_id,omitempty"`
+	SignerMs         int64             `json:"signer_ms,omitempty"`
+	Retries          int               `json:"retries,omitempty"`
+	CacheHit         bool              `json:"cache_hit,omitempty"`
+	CircuitTripped   bool              `json:"circuit_tripped,omitempty"`
+	RefreshTriggered bool              `json:"refresh_triggered,omitempty"`
+	TLSProfile       string            `json:"tls_profile,omitempty"`
+	OK               bool              `json:"ok"`
+	Error            string            `json:"error,omitempty"`
+	ClientIP         string            `json:"client_ip,omitempty"`
+	ReqBody          string            `json:"req_body,omitempty"`
+	RespBody         string            `json:"resp_body,omitempty"`
+	ReqHeaders       map[string]string `json:"req_headers,omitempty"`
+	RespHeaders      map[string]string `json:"resp_headers,omitempty"`
 }
 
 // GatewayStats summarizes gateway health, traffic, and resource pool metrics.

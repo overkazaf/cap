@@ -21,12 +21,10 @@ package main
 import (
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"os"
 	"os/signal"
-	"encoding/binary"
 	"syscall"
 	"unsafe"
 )
@@ -67,53 +65,13 @@ func main() {
 }
 
 func handle(client net.Conn, proxy string) {
-	defer client.Close()
-
 	origDst, err := getOriginalDst(client)
 	if err != nil {
+		client.Close()
 		log.Printf("getOriginalDst: %v", err)
 		return
 	}
-
-	proxyConn, err := net.Dial("tcp", proxy)
-	if err != nil {
-		log.Printf("dial proxy %s: %v", proxy, err)
-		return
-	}
-	defer proxyConn.Close()
-
-	connectReq := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", origDst, origDst)
-	if _, err := proxyConn.Write([]byte(connectReq)); err != nil {
-		log.Printf("write CONNECT: %v", err)
-		return
-	}
-
-	buf := make([]byte, 4096)
-	n, err := proxyConn.Read(buf)
-	if err != nil {
-		log.Printf("read CONNECT response: %v", err)
-		return
-	}
-	resp := string(buf[:n])
-	if len(resp) < 12 || resp[9] != '2' {
-		log.Printf("CONNECT %s failed: %s", origDst, resp[:min(len(resp), 60)])
-		return
-	}
-
-	relay(client, proxyConn)
-}
-
-func relay(a, b net.Conn) {
-	done := make(chan struct{}, 2)
-	go func() {
-		io.Copy(b, a)
-		done <- struct{}{}
-	}()
-	go func() {
-		io.Copy(a, b)
-		done <- struct{}{}
-	}()
-	<-done
+	forwardRedirected(client, proxy, origDst)
 }
 
 // getOriginalDst retrieves the original destination address from a
@@ -149,9 +107,7 @@ func getOriginalDst(conn net.Conn) (string, error) {
 			0,
 		)
 		if errno == 0 {
-			portBytes := make([]byte, 2)
-			binary.BigEndian.PutUint16(portBytes, addr.Port)
-			port := binary.BigEndian.Uint16(portBytes)
+			port := decodeNetworkPort(addr.Port)
 			ip := net.IPv4(addr.Addr[0], addr.Addr[1], addr.Addr[2], addr.Addr[3])
 			origDst = fmt.Sprintf("%s:%d", ip, port)
 			return
@@ -170,9 +126,7 @@ func getOriginalDst(conn net.Conn) (string, error) {
 			0,
 		)
 		if errno == 0 {
-			portBytes := make([]byte, 2)
-			binary.BigEndian.PutUint16(portBytes, addr6.Port)
-			port := binary.BigEndian.Uint16(portBytes)
+			port := decodeNetworkPort(addr6.Port)
 			ip := net.IP(addr6.Addr[:])
 			origDst = fmt.Sprintf("[%s]:%d", ip, port)
 			return

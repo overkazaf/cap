@@ -4988,7 +4988,6 @@ rpc.exports = {
                       bind:checked={rEnabled}
                       size="xs"
                       label={rEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}
-                      labelPosition="left"
                     />
                     {#if selectedRoute && !isNewRoute}
                       {#if confirmDeleteRouteId === selectedRoute.id}
@@ -5300,7 +5299,7 @@ rpc.exports = {
                             bind:value={rMtlsCertPath}
                             mode="file"
                             exts={['pem', 'crt', 'cer', 'key']}
-                            dialogTitle={$t('gateway.routes.editor.browsePemTitle')}
+                            title={$t('gateway.routes.editor.browsePemTitle')}
                             placeholder={$t('gateway.routes.editor.mtlsCertPlaceholder')}
                             size="sm"
                             on:change={resetMtlsValidation}
@@ -5312,7 +5311,7 @@ rpc.exports = {
                             bind:value={rMtlsKeyPath}
                             mode="file"
                             exts={['pem', 'crt', 'cer', 'key']}
-                            dialogTitle={$t('gateway.routes.editor.browsePemTitle')}
+                            title={$t('gateway.routes.editor.browsePemTitle')}
                             placeholder={$t('gateway.routes.editor.mtlsKeyPlaceholder')}
                             size="sm"
                             on:change={resetMtlsValidation}
@@ -5336,7 +5335,7 @@ rpc.exports = {
                           bind:value={rMtlsCaPath}
                           mode="file"
                           exts={['pem', 'crt', 'cer']}
-                          dialogTitle={$t('gateway.routes.editor.browsePemTitle')}
+                          title={$t('gateway.routes.editor.browsePemTitle')}
                           placeholder={$t('gateway.routes.editor.mtlsCaPlaceholder')}
                           size="sm"
                         />
@@ -6257,7 +6256,6 @@ rpc.exports = {
                         bind:checked={dEnabled}
                         size="xs"
                         label={dEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}
-                        labelPosition="left"
                       />
                       {#if selectedDevice && !isNewDevice}
                         {#if confirmDeleteDeviceId === selectedDevice.id}
@@ -6560,7 +6558,6 @@ rpc.exports = {
                     bind:checked={sEnabled}
                     size="xs"
                     label={sEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}
-                    labelPosition="left"
                   />
                   {#if selectedSigner && !isNewSigner}
                     {#if confirmDeleteSignerId === selectedSigner.id}
@@ -7419,7 +7416,6 @@ rpc.exports = {
                         bind:checked={aEnabled}
                         size="xs"
                         label={aEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}
-                        labelPosition="left"
                       />
                       {#if selectedAccount && !isNewAccount}
                         {#if confirmDeleteAccountId === selectedAccount.id}
@@ -7825,7 +7821,6 @@ rpc.exports = {
                         bind:checked={wEnabled}
                         size="xs"
                         label={wEnabled ? $t('gateway.routes.editor.enabled') : $t('gateway.routes.editor.disabled')}
-                        labelPosition="left"
                       />
                       {#if selectedWorker && !isNewWorker}
                         {#if confirmDeleteWorkerId === selectedWorker.id}

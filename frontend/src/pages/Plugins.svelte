@@ -163,6 +163,47 @@
     } catch (_) {}
   }
 
+  function sanitizePluginFilename(name) {
+    return String(name || '')
+      .trim()
+      .replace(/[ /\\.]/g, '-')
+      .toLowerCase()
+  }
+
+  function resolvePluginFilePath(pluginObj, dir) {
+    const base = String(dir || '').replace(/[\\/]+$/, '')
+    if (!base) return ''
+    if (pluginObj?.file_path) return String(pluginObj.file_path)
+    const slug = sanitizePluginFilename(pluginObj?.name)
+    if (!slug) return base
+    return `${base}/${slug}.json`
+  }
+
+  async function revealInSystem(targetPath, fallbackDir = '') {
+    const clean = String(targetPath || '').trim()
+    const cleanFallback = String(fallbackDir || '').trim()
+    if (!clean && !cleanFallback) return
+    const app = api()
+    if (app?.OpenFileInSystem) {
+      try {
+        await app.OpenFileInSystem(clean || cleanFallback)
+        toast.info(translate('tools.plugins.toast.revealedFolder'))
+        return
+      } catch (e) {
+        if (cleanFallback && cleanFallback !== clean) {
+          try {
+            await app.OpenFileInSystem(cleanFallback)
+            toast.info(translate('tools.plugins.toast.revealedFolder'))
+            return
+          } catch (_) {}
+        }
+        toast.error(translate('tools.plugins.toast.revealFailed', { error: e?.message || e }))
+        return
+      }
+    }
+    await copyToClipboard(clean || cleanFallback, translate('tools.plugins.toast.dirCopied'))
+  }
+
   async function loadPlugins(notify = false) {
     const app = api()
     if (!app?.ListPlugins) return
@@ -929,6 +970,14 @@
           <button
             type="button"
             class="dir-btn"
+            title={$t('tools.plugins.revealFolderTitle')}
+            on:click={() => revealInSystem(pluginDir)}
+          >
+            <Icon name="external-link" size={11} />
+          </button>
+          <button
+            type="button"
+            class="dir-btn"
             title={$t('tools.plugins.copyPathTitle')}
             on:click={() => copyToClipboard(pluginDir, translate('tools.plugins.toast.dirCopied'))}
           >
@@ -1079,6 +1128,17 @@
           <div class="toolbar-actions">
             {#if dirty}
               <Badge variant="warning" size="xs" dot>{$t('tools.plugins.unsaved')}</Badge>
+            {/if}
+            {#if selectedPlugin}
+              <Button
+                variant="ghost"
+                size="xs"
+                icon="external-link"
+                title={$t('tools.plugins.revealPluginFileTitle')}
+                on:click={() => revealInSystem(resolvePluginFilePath(selectedPlugin, pluginDir), pluginDir)}
+              >
+                {$t('tools.plugins.revealFolderBtn')}
+              </Button>
             {/if}
             <Button
               variant="ghost"

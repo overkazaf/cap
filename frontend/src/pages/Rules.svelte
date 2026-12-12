@@ -48,13 +48,22 @@
   let eBreakResp = false
 
   // Breakpoint resolution editable copy
+  let bpPhase = 'request' // 'request' | 'response'
   let bpMethod = ''
   let bpURL = ''
   let bpHeadersText = ''
   let bpBody = ''
+  let bpRespStatus = 200
+  let bpRespHeadersText = ''
+  let bpRespBody = ''
   let bpMockStatus = 200
+  let bpMockHeadersText = 'Content-Type: application/json'
   let bpMockRespBody = ''
   let resolvingBP = false
+
+  function getBpPhase(bp) {
+    return String(bp?.phase || '').toLowerCase() === 'response' ? 'response' : 'request'
+  }
 
   const actionSpecs = [
     { value: 'mock', icon: 'sparkles', variant: 'accent' },
@@ -189,11 +198,16 @@
     selectedBP = bp
     editRule = null
     isNew = false
+    bpPhase = getBpPhase(bp)
     bpMethod = bp.method || 'GET'
     bpURL = bp.url || ''
     bpHeadersText = formatHeadersMap(bp.headers)
     bpBody = bp.body || ''
+    bpRespStatus = Number(bp.status) || 200
+    bpRespHeadersText = formatHeadersMap(bp.headers)
+    bpRespBody = bp.body || ''
     bpMockStatus = 200
+    bpMockHeadersText = 'Content-Type: application/json'
     bpMockRespBody = ''
   }
 
@@ -338,13 +352,33 @@
     if (!app?.ResolveBreakpoint) return
     resolvingBP = true
     try {
-      const url = useEdited ? bpURL : bp.url
-      const method = useEdited ? bpMethod : bp.method
-      const body = useEdited ? bpBody : ''
-      const headers = useEdited ? parseHeaders(bpHeadersText) : bp.headers || {}
-      const status = action === 'mock' ? Number(bpMockStatus) || 200 : 0
-      const respBody = action === 'mock' ? bpMockRespBody : ''
-      await app.ResolveBreakpoint(bp.id, action, url, method, body, headers, status, {}, respBody)
+      const phase = getBpPhase(bp)
+      let url = ''
+      let method = ''
+      let body = ''
+      let headers = {}
+      let status = 0
+      let respHeaders = {}
+      let respBody = ''
+
+      if (action === 'drop') {
+        // Drop discards the request or response with 403
+      } else if (action === 'mock') {
+        status = Number(bpMockStatus) || 200
+        respHeaders = parseHeaders(bpMockHeadersText)
+        respBody = bpMockRespBody
+      } else if (phase === 'response') {
+        status = useEdited ? (Number(bpRespStatus) || 0) : (Number(bp.status) || 0)
+        respHeaders = useEdited ? parseHeaders(bpRespHeadersText) : (bp.headers || {})
+        respBody = useEdited ? bpRespBody : (bp.body ?? '')
+      } else {
+        url = useEdited ? bpURL : (bp.url || '')
+        method = useEdited ? bpMethod : (bp.method || '')
+        body = useEdited ? bpBody : (bp.body ?? '')
+        headers = useEdited ? parseHeaders(bpHeadersText) : (bp.headers || {})
+      }
+
+      await app.ResolveBreakpoint(bp.id, action, url, method, body, headers, status, respHeaders, respBody)
       if (selectedBP?.id === bp.id) selectedBP = null
       await loadBPs()
       const msgKey =
@@ -362,11 +396,25 @@
   }
 
   function formatJsonField(which) {
-    const raw = which === 'mock' ? eMockBody : which === 'req' ? eReplaceBody : eReplaceRespBody
+    const raw =
+      which === 'mock'
+        ? eMockBody
+        : which === 'req'
+          ? eReplaceBody
+          : which === 'bp-req'
+            ? bpBody
+            : which === 'bp-resp'
+              ? bpRespBody
+              : which === 'bp-mock'
+                ? bpMockRespBody
+                : eReplaceRespBody
     try {
       const pretty = JSON.stringify(JSON.parse(raw), null, 2)
       if (which === 'mock') eMockBody = pretty
       else if (which === 'req') eReplaceBody = pretty
+      else if (which === 'bp-req') bpBody = pretty
+      else if (which === 'bp-resp') bpRespBody = pretty
+      else if (which === 'bp-mock') bpMockRespBody = pretty
       else eReplaceRespBody = pretty
       toast.info(translate('tools.rules.toast.jsonFormatted'))
     } catch (_) {
@@ -435,10 +483,17 @@
             <Badge variant="warning" size="xs" dot pulse mono>{pendingBPs.length}</Badge>
           </div>
           {#each pendingBPs as bp (bp.id)}
+            {@const phase = getBpPhase(bp)}
             <div class="bp-card" class:active={selectedBP?.id === bp.id}>
               <button type="button" class="bp-select" on:click={() => inspectBP(bp)}>
                 <div class="bp-row-top">
+                  <Badge variant={phase === 'response' ? 'purple' : 'info'} size="xs" mono>
+                    {phase === 'response' ? $t('tools.rules.phaseResponse') : $t('tools.rules.phaseRequest')}
+                  </Badge>
                   <Badge variant="method" method={bp.method} size="xs" />
+                  {#if phase === 'response' && bp.status}
+                    <Badge status={bp.status} size="xs" />
+                  {/if}
                   <span class="bp-rule truncate">{bp.rule_name || $t('tools.rules.defaultBreakpointName')}</span>
                   <span class="bp-time mono tabular-nums">{formatTime(bp.timestamp)}</span>
                 </div>
@@ -547,15 +602,20 @@
         <div class="editor-topbar">
           <div class="editor-head-left">
             <Badge variant="warning" size="sm" dot pulse>{$t('tools.rules.pausedBreakpoint')}</Badge>
+            <Badge variant={bpPhase === 'response' ? 'purple' : 'info'} size="sm" mono>
+              {bpPhase === 'response' ? $t('tools.rules.phaseResponse') : $t('tools.rules.phaseRequest')}
+            </Badge>
             <span class="editor-title mono truncate">{selectedBP.rule_name || selectedBP.id}</span>
           </div>
           <div class="editor-head-actions">
             <Button variant="success" size="sm" icon="play" loading={resolvingBP} on:click={() => resolveBP(selectedBP, 'forward', true)}>
               {$t('tools.rules.forwardEdited')}
             </Button>
-            <Button variant="secondary" size="sm" icon="sparkles" loading={resolvingBP} on:click={() => resolveBP(selectedBP, 'mock', true)}>
-              {$t('tools.rules.mockResponse')}
-            </Button>
+            {#if bpPhase === 'request'}
+              <Button variant="secondary" size="sm" icon="sparkles" loading={resolvingBP} on:click={() => resolveBP(selectedBP, 'mock', true)}>
+                {$t('tools.rules.mockResponse')}
+              </Button>
+            {/if}
             <Button variant="danger" size="sm" icon="ban" loading={resolvingBP} on:click={() => resolveBP(selectedBP, 'drop')}>
               {$t('tools.rules.drop403')}
             </Button>
@@ -563,47 +623,85 @@
         </div>
 
         <div class="editor-scroll">
-          <div class="form-card cap-card">
-            <div class="card-head">
-              <span class="card-title">{$t('tools.rules.interceptedPayload')}</span>
-              <span class="card-hint mono tabular-nums">{$t('tools.rules.capturedAt', { time: formatTime(selectedBP.timestamp) })}</span>
-            </div>
-            <div class="form-grid-2">
-              <div class="form-field">
-                <label class="f-label" for="bp-method">{$t('tools.rules.method')}</label>
-                <input id="bp-method" type="text" class="cap-input mono" bind:value={bpMethod} />
+          {#if bpPhase === 'response'}
+            <div class="form-card cap-card">
+              <div class="card-head">
+                <span class="card-title">{$t('tools.rules.interceptedResponse')}</span>
+                <span class="card-hint mono tabular-nums">{$t('tools.rules.capturedAt', { time: formatTime(selectedBP.timestamp) })}</span>
               </div>
-              <div class="form-field span-2">
-                <label class="f-label" for="bp-url">{$t('tools.rules.url')}</label>
-                <input id="bp-url" type="text" class="cap-input mono" bind:value={bpURL} />
+              <div class="bp-req-context">
+                <Badge variant="method" method={selectedBP.method || 'GET'} size="xs" />
+                <span class="mono truncate" title={selectedBP.url}>{selectedBP.url}</span>
               </div>
-            </div>
-            <div class="form-field">
-              <label class="f-label" for="bp-headers">{$t('tools.rules.headersPerLine')}</label>
-              <textarea id="bp-headers" class="cap-textarea mono" rows="5" bind:value={bpHeadersText}></textarea>
-            </div>
-            <div class="form-field">
-              <label class="f-label" for="bp-body">{$t('tools.rules.body')}</label>
-              <textarea id="bp-body" class="cap-textarea mono" rows="6" bind:value={bpBody}></textarea>
-            </div>
-          </div>
-
-          <div class="form-card cap-card">
-            <div class="card-head">
-              <span class="card-title">{$t('tools.rules.optionalMockTitle')}</span>
-              <span class="card-hint">{$t('tools.rules.optionalMockHint')}</span>
-            </div>
-            <div class="form-row-inline">
               <div class="form-field small">
-                <label class="f-label" for="bp-mock-status">{$t('tools.rules.httpStatus')}</label>
-                <input id="bp-mock-status" type="number" class="cap-input mono tabular-nums" bind:value={bpMockStatus} />
+                <label class="f-label" for="bp-resp-status">{$t('tools.rules.httpStatusCode')}</label>
+                <input id="bp-resp-status" type="number" class="cap-input mono tabular-nums" bind:value={bpRespStatus} />
+              </div>
+              <div class="form-field">
+                <label class="f-label" for="bp-resp-headers">{$t('tools.rules.responseHeadersLabel')}</label>
+                <textarea id="bp-resp-headers" class="cap-textarea mono" rows="5" bind:value={bpRespHeadersText}></textarea>
+              </div>
+              <div class="form-field">
+                <div class="label-row">
+                  <label class="f-label" for="bp-resp-body">{$t('tools.rules.responseBodyLabel')}</label>
+                  <button type="button" class="mini-action" on:click={() => formatJsonField('bp-resp')}>{$t('tools.rules.formatJson')}</button>
+                </div>
+                <textarea id="bp-resp-body" class="cap-textarea mono" rows="8" bind:value={bpRespBody}></textarea>
               </div>
             </div>
-            <div class="form-field">
-              <label class="f-label" for="bp-mock-body">{$t('tools.rules.mockResponseBody')}</label>
-              <textarea id="bp-mock-body" class="cap-textarea mono" rows="4" bind:value={bpMockRespBody} placeholder={'{"mocked": true}'}></textarea>
+          {:else}
+            <div class="form-card cap-card">
+              <div class="card-head">
+                <span class="card-title">{$t('tools.rules.interceptedPayload')}</span>
+                <span class="card-hint mono tabular-nums">{$t('tools.rules.capturedAt', { time: formatTime(selectedBP.timestamp) })}</span>
+              </div>
+              <div class="form-grid-2">
+                <div class="form-field">
+                  <label class="f-label" for="bp-method">{$t('tools.rules.method')}</label>
+                  <input id="bp-method" type="text" class="cap-input mono" bind:value={bpMethod} />
+                </div>
+                <div class="form-field span-2">
+                  <label class="f-label" for="bp-url">{$t('tools.rules.url')}</label>
+                  <input id="bp-url" type="text" class="cap-input mono" bind:value={bpURL} />
+                </div>
+              </div>
+              <div class="form-field">
+                <label class="f-label" for="bp-headers">{$t('tools.rules.headersPerLine')}</label>
+                <textarea id="bp-headers" class="cap-textarea mono" rows="5" bind:value={bpHeadersText}></textarea>
+              </div>
+              <div class="form-field">
+                <div class="label-row">
+                  <label class="f-label" for="bp-body">{$t('tools.rules.body')}</label>
+                  <button type="button" class="mini-action" on:click={() => formatJsonField('bp-req')}>{$t('tools.rules.formatJson')}</button>
+                </div>
+                <textarea id="bp-body" class="cap-textarea mono" rows="6" bind:value={bpBody}></textarea>
+              </div>
             </div>
-          </div>
+
+            <div class="form-card cap-card">
+              <div class="card-head">
+                <span class="card-title">{$t('tools.rules.optionalMockTitle')}</span>
+                <span class="card-hint">{$t('tools.rules.optionalMockHint')}</span>
+              </div>
+              <div class="form-row-inline">
+                <div class="form-field small">
+                  <label class="f-label" for="bp-mock-status">{$t('tools.rules.httpStatus')}</label>
+                  <input id="bp-mock-status" type="number" class="cap-input mono tabular-nums" bind:value={bpMockStatus} />
+                </div>
+              </div>
+              <div class="form-field">
+                <label class="f-label" for="bp-mock-headers">{$t('tools.rules.mockResponseHeaders')}</label>
+                <textarea id="bp-mock-headers" class="cap-textarea mono" rows="3" bind:value={bpMockHeadersText} placeholder="Content-Type: application/json"></textarea>
+              </div>
+              <div class="form-field">
+                <div class="label-row">
+                  <label class="f-label" for="bp-mock-body">{$t('tools.rules.mockResponseBody')}</label>
+                  <button type="button" class="mini-action" on:click={() => formatJsonField('bp-mock')}>{$t('tools.rules.formatJson')}</button>
+                </div>
+                <textarea id="bp-mock-body" class="cap-textarea mono" rows="4" bind:value={bpMockRespBody} placeholder={'{"mocked": true}'}></textarea>
+              </div>
+            </div>
+          {/if}
         </div>
 
       {:else if editRule || isNew}
@@ -1489,6 +1587,19 @@
     font-size: var(--text-sm);
     font-weight: 600;
     color: var(--text-primary);
+  }
+
+  .bp-req-context {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    min-width: 0;
   }
 
   .check-desc {

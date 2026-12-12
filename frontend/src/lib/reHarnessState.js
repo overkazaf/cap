@@ -594,6 +594,145 @@ export async function listREHarnessRuns() {
   }
 }
 
+/**
+ * Inspect a historical harness run in the panel without mutating the active RE case.
+ */
+export function selectHistoricalHarnessRun(runItem) {
+  const normalized = normalizeHarnessRun(runItem)
+  if (!normalized) return null
+  ++loadRunGen
+  reHarnessActiveCaseId.set(String(normalized.case_id || '').trim())
+  reHarnessRun.set(normalized)
+  syncRunStatus(normalized)
+  return normalized
+}
+
+const COMMON_HTML_ENTITIES = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  ndash: '-',
+  mdash: '--',
+  hellip: '...',
+  rarr: '->',
+  larr: '<-',
+  harr: '<->',
+  times: 'x',
+  middot: '.',
+  bull: '-',
+  copy: '(c)',
+}
+
+function decodeHtmlEntitiesFallback(text) {
+  return String(text || '').replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (match, ent) => {
+    if (ent.startsWith('#x') || ent.startsWith('#X')) {
+      const cp = Number.parseInt(ent.slice(2), 16)
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match
+    }
+    if (ent.startsWith('#')) {
+      const cp = Number.parseInt(ent.slice(1), 10)
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match
+    }
+    const key = ent.toLowerCase()
+    return Object.prototype.hasOwnProperty.call(COMMON_HTML_ENTITIES, key)
+      ? COMMON_HTML_ENTITIES[key]
+      : match
+  })
+}
+
+function serializeHtmlNodeToMarkdown(node) {
+  if (!node) return ''
+  if (node.nodeType === 3) {
+    return String(node.nodeValue || '')
+  }
+  if (node.nodeType !== 1) return ''
+  const tag = String(node.tagName || '').toLowerCase()
+  if (tag === 'style' || tag === 'script' || tag === 'noscript' || tag === 'head' || tag === 'svg') {
+    return ''
+  }
+  if (tag === 'br') return '\n'
+  if (tag === 'hr') return '\n\n---\n\n'
+  if (tag === 'pre') {
+    const code = String(node.textContent || '').replace(/\r\n/g, '\n').trimEnd()
+    return code ? `\n\n\`\`\`\n${code}\n\`\`\`\n\n` : ''
+  }
+  if (tag === 'code') {
+    const inline = String(node.textContent || '').trim()
+    return inline ? `\`${inline}\`` : ''
+  }
+  if (tag === 'tr') {
+    const cells = Array.from(node.children || [])
+      .filter((ch) => {
+        const ct = String(ch.tagName || '').toLowerCase()
+        return ct === 'th' || ct === 'td'
+      })
+      .map((ch) => String(ch.textContent || '').replace(/\s+/g, ' ').trim())
+    return cells.length > 0 ? `\n| ${cells.join(' | ')} |` : ''
+  }
+  const inner = Array.from(node.childNodes || [])
+    .map(serializeHtmlNodeToMarkdown)
+    .join('')
+  if (/^h[1-6]$/.test(tag)) {
+    const level = Number(tag[1]) || 2
+    const clean = inner.replace(/\s+/g, ' ').trim()
+    return clean ? `\n\n${'#'.repeat(level)} ${clean}\n\n` : ''
+  }
+  if (tag === 'li') {
+    const clean = inner.replace(/\s+/g, ' ').trim()
+    return clean ? `\n- ${clean}` : ''
+  }
+  if (tag === 'p' || tag === 'div' || tag === 'section' || tag === 'article' || tag === 'blockquote' || tag === 'table' || tag === 'ul' || tag === 'ol' || tag === 'figcaption') {
+    const clean = inner.trim()
+    return clean ? `\n\n${clean}\n\n` : ''
+  }
+  return inner
+}
+
+/**
+ * Convert an arXiv HTML writeup cleanly into readable Markdown/plain text with
+ * zero residual tags or undecoded entities (inert DOMParser + pure fallback).
+ */
+export function htmlToMarkdownText(rawHtml) {
+  const src = String(rawHtml || '')
+  if (!src.trim()) return ''
+
+  try {
+    if (typeof DOMParser !== 'undefined') {
+      const parser = new DOMParser()
+      const doc = parser.parseFromString(src, 'text/html')
+      if (doc?.body) {
+        const md = serializeHtmlNodeToMarkdown(doc.body)
+          .replace(/\r\n/g, '\n')
+          .replace(/[ \t]+\n/g, '\n')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim()
+        if (md) return md
+      }
+    }
+  } catch (_) {}
+
+  // Pure fallback when DOMParser is unavailable
+  let text = src
+    .replace(/\r\n/g, '\n')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<head\b[^>]*>[\s\S]*?<\/head>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|section|article|blockquote|pre|table|ul|ol|h[1-6])>/gi, '\n\n')
+    .replace(/<\/(?:tr|li)>/gi, '\n')
+    .replace(/<\/(?:td|th)>/gi, ' | ')
+    .replace(/<[^>]+>/g, '')
+
+  text = decodeHtmlEntitiesFallback(text)
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+  return text
+}
+
 export async function startREHarness(req = {}) {
   const api = appApi()
   if (!api?.StartREHarness) {

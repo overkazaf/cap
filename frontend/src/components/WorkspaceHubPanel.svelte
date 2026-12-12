@@ -1,8 +1,18 @@
 <script>
   import { onMount, tick } from 'svelte'
+  import '../lib/locales/platform.js'
+  import '../lib/locales/pipeline.js'
   import { t, translate } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
   import { copyToClipboard, formatBytes, formatCount, formatTime } from '../lib/format.js'
+  import {
+    TARGET_PLATFORMS,
+    activeTargetPlatform,
+    getPersistedPlatform,
+    getPlatformStorageKey,
+    setActiveTargetPlatform,
+  } from '../lib/platformWorkflow.js'
+  import { refreshRECases } from '../lib/notebookState.js'
   import {
     WORKSPACE_MILESTONE_KEYS,
     workspacesList,
@@ -108,6 +118,7 @@
   let formTargetApk = ''
   let formPackageName = ''
   let formTargetSo = ''
+  let formPlatform = 'android'
   let formDomainsText = ''
   let formDescription = ''
   let formError = ''
@@ -439,6 +450,7 @@
     formTargetApk = ''
     formPackageName = ''
     formTargetSo = ''
+    formPlatform = $activeTargetPlatform || 'android'
     formDomainsText = ''
     formDescription = ''
     formError = ''
@@ -459,6 +471,7 @@
     formTargetApk = ws.target_apk || ''
     formPackageName = ws.package_name || ''
     formTargetSo = ws.target_so || ''
+    formPlatform = getPersistedPlatform(ws.id)
     formDomainsText = (ws.scoped_domains || []).join(', ')
     formDescription = ws.description || ''
     formError = ''
@@ -502,15 +515,83 @@
     }
   }
 
+  function inferPlatformFromPath(filePath) {
+    const lower = String(filePath || '').trim().toLowerCase()
+    if (lower.endsWith('.ipa')) return 'ios'
+    if (lower.endsWith('.wxapkg')) return 'miniapp'
+    if (lower.endsWith('.har') || lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.wasm')) {
+      return 'web'
+    }
+    if (lower.endsWith('.apk') || lower.endsWith('.xapk') || lower.endsWith('.apks') || lower.endsWith('.aab')) {
+      return 'android'
+    }
+    if (lower.endsWith('.exe') || lower.endsWith('.dll') || lower.endsWith('.dylib') || lower.endsWith('.elf')) {
+      return 'desktop'
+    }
+    return ''
+  }
+
   async function handlePickApk() {
     try {
-      const picked = await pickAPKFile()
+      const app = window?.go?.wailsgui?.App
+      let picked = ''
+      if (typeof app?.OpenFileDialog === 'function') {
+        picked = String(
+          (await app.OpenFileDialog(translate('pipeline.modal.pickTargetTitle'), [
+            '*.apk',
+            '*.xapk',
+            '*.apks',
+            '*.ipa',
+            '*.wxapkg',
+            '*.har',
+            '*.so',
+            '*.dylib',
+            '*.dll',
+            '*.exe',
+          ])) || '',
+        ).trim()
+      } else {
+        picked = await pickAPKFile()
+      }
       if (picked) {
         formTargetApk = picked
+        const inferred = inferPlatformFromPath(picked)
+        if (inferred) {
+          formPlatform = inferred
+        }
         if (!formName.trim()) {
-          const base = apkBasename(picked).replace(/\.apk$/i, '')
+          const base = apkBasename(picked).replace(
+            /\.(apk|xapk|apks|aab|ipa|wxapkg|har|so|dylib|dll|exe)$/i,
+            '',
+          )
           if (base) formName = base
         }
+      }
+    } catch (err) {
+      toast.error(
+        translate('workspace.toast.actionFailed', { error: err?.message || String(err) }),
+      )
+    }
+  }
+
+  async function handlePickTargetSo() {
+    try {
+      const app = window?.go?.wailsgui?.App
+      if (typeof app?.OpenFileDialog !== 'function') {
+        toast.warning(translate('pipeline.errors.filePickerUnavailable'))
+        return
+      }
+      const picked = String(
+        (await app.OpenFileDialog(translate('pipeline.modal.pickBinaryTitle'), [
+          '*.so',
+          '*.dylib',
+          '*.dll',
+          '*.dex',
+          '*.bin',
+        ])) || '',
+      ).trim()
+      if (picked) {
+        formTargetSo = picked
       }
     } catch (err) {
       toast.error(
@@ -535,16 +616,21 @@
     formError = ''
     formSaving = true
     try {
+      const cleanApk = formTargetApk.trim()
+      const cleanPkg = formPackageName.trim()
+      const cleanSo = formTargetSo.trim()
+      const cleanDomains = parseScopedDomains(formDomainsText)
       if (modalMode === 'create') {
         const created = await createWorkspace({
           name: cleanName,
           description: formDescription.trim(),
-          target_apk: formTargetApk.trim(),
-          package_name: formPackageName.trim(),
-          target_so: formTargetSo.trim(),
+          target_apk: cleanApk,
+          package_name: cleanPkg,
+          target_so: cleanSo,
           workspace_dir: cleanDir,
-          scoped_domains: parseScopedDomains(formDomainsText),
+          scoped_domains: cleanDomains,
         })
+        setActiveTargetPlatform(formPlatform, created?.id || '')
         toast.success(
           translate('workspace.toast.created', { name: created?.name || cleanName }),
         )
@@ -555,9 +641,48 @@
           name: cleanName,
           description: formDescription.trim(),
           workspace_dir: cleanDir,
-          scoped_domains: parseScopedDomains(formDomainsText),
+          scoped_domains: cleanDomains,
           migrate_files: showMigrateCheckbox ? Boolean(formMigrateFiles) : false,
         })
+        const targetsChanged =
+          cleanApk !== String(editingWorkspace.target_apk || '').trim() ||
+          cleanPkg !== String(editingWorkspace.package_name || '').trim() ||
+          cleanSo !== String(editingWorkspace.target_so || '').trim()
+        const app = window?.go?.wailsgui?.App
+        if (targetsChanged && typeof app?.UpsertRECase === 'function') {
+          let existingCase = null
+          if (typeof app?.GetRECase === 'function') {
+            existingCase = await app.GetRECase(editingWorkspace.id).catch(() => null)
+          }
+          await app.UpsertRECase({
+            id: editingWorkspace.id,
+            name: cleanName,
+            description: formDescription.trim(),
+            target_apk: cleanApk,
+            package_name: cleanPkg,
+            target_so: cleanSo,
+            target_domain: existingCase?.target_domain || '',
+            apk_sha256: existingCase?.apk_sha256 || '',
+            apk_size_bytes: Number(existingCase?.apk_size_bytes) || 0,
+            native_libs: Array.isArray(existingCase?.native_libs) ? existingCase.native_libs : [],
+            workspace_dir: cleanDir,
+            scoped_domains: cleanDomains,
+            status: existingCase?.status || editingWorkspace.status || 'active',
+          })
+          await Promise.all([
+            refreshWorkspaces().catch(() => null),
+            refreshRECases().catch(() => null),
+          ])
+        }
+        if (editingWorkspace.id === String($activeWorkspace?.id || '').trim()) {
+          setActiveTargetPlatform(formPlatform, editingWorkspace.id)
+        } else {
+          try {
+            if (typeof localStorage !== 'undefined') {
+              localStorage.setItem(getPlatformStorageKey(editingWorkspace.id), formPlatform)
+            }
+          } catch (_) {}
+        }
         toast.success(
           translate('workspace.toast.updated', { name: updated?.name || cleanName }),
         )
@@ -1540,48 +1665,63 @@
           {/if}
         </div>
 
-        <!-- Target APK & Package (shown in Create mode) -->
-        {#if modalMode === 'create'}
+        <!-- Target Platform & Binary / Package Binding (shown in both Create & Edit modes) -->
+        <div class="form-field">
+          <label class="field-label" for="ws-platform-select">
+            {$t('pipeline.modal.platformLabel')}
+          </label>
+          <select
+            id="ws-platform-select"
+            class="cap-input full-input"
+            bind:value={formPlatform}
+          >
+            {#each TARGET_PLATFORMS as plat (plat.id)}
+              <option value={plat.id}>{$t(plat.labelKey)}</option>
+            {/each}
+          </select>
+        </div>
+
+        <div class="form-field">
+          <label class="field-label" for="ws-apk-input">
+            {$t('workspace.hub.modal.apkLabel')}
+            <span class="opt-tag">{$t('workspace.hub.modal.optionalTag')}</span>
+          </label>
+          <div class="path-picker-row">
+            <input
+              id="ws-apk-input"
+              type="text"
+              class="cap-input full-input mono"
+              class:privacy-blur-target={$privacyConfig.enabled && Boolean(formTargetApk)}
+              bind:value={formTargetApk}
+              placeholder={$t('pipeline.modal.apkPathPlaceholder')}
+            />
+            <Button variant="secondary" size="sm" icon="folder" on:click={handlePickApk}>
+              {$t('pipeline.modal.browseBtn')}
+            </Button>
+          </div>
+        </div>
+
+        <div class="form-row-2">
           <div class="form-field">
-            <label class="field-label" for="ws-apk-input">
-              {$t('workspace.hub.modal.apkLabel')}
+            <label class="field-label" for="ws-pkg-input">
+              {$t('workspace.hub.modal.packageLabel')}
+              <span class="opt-tag">{$t('workspace.hub.modal.optionalTag')}</span>
+            </label>
+            <input
+              id="ws-pkg-input"
+              type="text"
+              class="cap-input full-input mono"
+              bind:value={formPackageName}
+              placeholder={$t('workspace.hub.modal.packagePlaceholder')}
+            />
+          </div>
+
+          <div class="form-field">
+            <label class="field-label" for="ws-so-input">
+              {$t('workspace.hub.modal.targetSoLabel')}
               <span class="opt-tag">{$t('workspace.hub.modal.optionalTag')}</span>
             </label>
             <div class="path-picker-row">
-              <input
-                id="ws-apk-input"
-                type="text"
-                class="cap-input full-input mono"
-                class:privacy-blur-target={$privacyConfig.enabled && Boolean(formTargetApk)}
-                bind:value={formTargetApk}
-                placeholder={$t('workspace.hub.modal.apkPlaceholder')}
-              />
-              <Button variant="secondary" size="sm" icon="box" on:click={handlePickApk}>
-                {$t('workspace.hub.modal.pickApkBtn')}
-              </Button>
-            </div>
-          </div>
-
-          <div class="form-row-2">
-            <div class="form-field">
-              <label class="field-label" for="ws-pkg-input">
-                {$t('workspace.hub.modal.packageLabel')}
-                <span class="opt-tag">{$t('workspace.hub.modal.optionalTag')}</span>
-              </label>
-              <input
-                id="ws-pkg-input"
-                type="text"
-                class="cap-input full-input mono"
-                bind:value={formPackageName}
-                placeholder={$t('workspace.hub.modal.packagePlaceholder')}
-              />
-            </div>
-
-            <div class="form-field">
-              <label class="field-label" for="ws-so-input">
-                {$t('workspace.hub.modal.targetSoLabel')}
-                <span class="opt-tag">{$t('workspace.hub.modal.optionalTag')}</span>
-              </label>
               <input
                 id="ws-so-input"
                 type="text"
@@ -1589,9 +1729,17 @@
                 bind:value={formTargetSo}
                 placeholder={$t('workspace.hub.modal.targetSoPlaceholder')}
               />
+              <Button
+                variant="secondary"
+                size="sm"
+                icon="folder"
+                iconOnly={true}
+                title={$t('pipeline.modal.pickBinaryTitle')}
+                on:click={handlePickTargetSo}
+              />
             </div>
           </div>
-        {/if}
+        </div>
 
         <!-- Scoped Domains -->
         <div class="form-field">
@@ -2857,8 +3005,7 @@
     position: fixed;
     inset: 0;
     z-index: var(--z-modal);
-    background: rgba(8, 10, 15, 0.58);
-    backdrop-filter: blur(4px);
+    background: rgba(8, 10, 15, 0.68);
     display: flex;
     align-items: center;
     justify-content: center;

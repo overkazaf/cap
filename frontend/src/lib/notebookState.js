@@ -12,6 +12,7 @@ export const ARTIFACT_KINDS = ['address', 'symbol', 'api', 'key', 'secret', 'hoo
 export const NOTE_CATEGORIES = ['observation', 'hypothesis', 'finding', 'snippet', 'todo']
 
 export const RE_MODULES = [
+  'pkgvault',
   're-defense',
   're-static',
   'trace',
@@ -20,10 +21,37 @@ export const RE_MODULES = [
   're-crypto',
   'recon',
   'flows',
+  'rules',
+  'plugins',
   'gateway',
   'capture',
+  'terminal',
   'general',
 ]
+
+// Verified Icon.svelte names & i18n label keys for every RE module
+export const RE_MODULE_META = Object.freeze({
+  pkgvault: { id: 'pkgvault', icon: 'box', labelKey: 'notebook.modules.pkgvault' },
+  're-defense': { id: 're-defense', icon: 'shield', labelKey: 'notebook.modules.re-defense' },
+  're-static': { id: 're-static', icon: 'file-code', labelKey: 'notebook.modules.re-static' },
+  trace: { id: 'trace', icon: 'git-branch', labelKey: 'notebook.modules.trace' },
+  frida: { id: 'frida', icon: 'zap', labelKey: 'notebook.modules.frida' },
+  're-emulate': { id: 're-emulate', icon: 'cpu', labelKey: 'notebook.modules.re-emulate' },
+  're-crypto': { id: 're-crypto', icon: 'key', labelKey: 'notebook.modules.re-crypto' },
+  recon: { id: 'recon', icon: 'radar', labelKey: 'notebook.modules.recon' },
+  flows: { id: 'flows', icon: 'activity', labelKey: 'notebook.modules.flows' },
+  rules: { id: 'rules', icon: 'sliders', labelKey: 'notebook.modules.rules' },
+  plugins: { id: 'plugins', icon: 'puzzle', labelKey: 'notebook.modules.plugins' },
+  gateway: { id: 'gateway', icon: 'globe', labelKey: 'notebook.modules.gateway' },
+  capture: { id: 'capture', icon: 'radio', labelKey: 'notebook.modules.capture' },
+  terminal: { id: 'terminal', icon: 'terminal', labelKey: 'notebook.modules.terminal' },
+  general: { id: 'general', icon: 'bookmark', labelKey: 'notebook.modules.general' },
+})
+
+export function getREModuleMeta(moduleId) {
+  const clean = String(moduleId || '').trim().toLowerCase()
+  return RE_MODULE_META[clean] || RE_MODULE_META.general
+}
 
 export const reCases = writable([])
 export const activeRECase = writable(null)

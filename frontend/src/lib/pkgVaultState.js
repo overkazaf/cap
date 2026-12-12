@@ -834,6 +834,55 @@ export async function bindPkgToCase(id, caseID = '') {
   return item
 }
 
+export function hasWxapkgRpc() {
+  const api = appApi()
+  return Boolean(
+    api &&
+      (typeof api.ListWxapkgFiles === 'function' ||
+        typeof api.UnpackWxapkg === 'function' ||
+        typeof api.ReadWxapkgEntry === 'function'),
+  )
+}
+
+export async function listWxapkgFiles(pkgIDOrPath) {
+  const rpc = requireRpc('ListWxapkgFiles')
+  const raw = await rpc(String(pkgIDOrPath || '').trim())
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((entry) => ({
+      path: String(entry?.path ?? entry?.name ?? '').trim(),
+      size: nonNegativeInt(entry?.size ?? entry?.size_bytes),
+      offset: nonNegativeInt(entry?.offset),
+    }))
+    .filter((entry) => Boolean(entry.path))
+}
+
+export async function readWxapkgEntry(pkgIDOrPath, entryPath) {
+  const rpc = requireRpc('ReadWxapkgEntry')
+  const raw = await rpc(String(pkgIDOrPath || '').trim(), String(entryPath || '').trim())
+  return typeof raw === 'string' ? raw : String(raw ?? '')
+}
+
+export async function unpackWxapkg(pkgIDOrPath, wxid = '') {
+  const rpc = requireRpc('UnpackWxapkg')
+  const raw = await rpc(String(pkgIDOrPath || '').trim(), String(wxid || '').trim())
+  const src = raw && typeof raw === 'object' ? raw : {}
+  return {
+    out_dir: String(src.out_dir ?? '').trim(),
+    file_count: nonNegativeInt(src.file_count),
+    decrypted: Boolean(src.decrypted),
+    sample_files: Array.isArray(src.sample_files)
+      ? src.sample_files.map((f) => String(f || '').trim()).filter(Boolean)
+      : [],
+  }
+}
+
+export async function importHarToFlows(filePath) {
+  const rpc = requireRpc('ImportHARFile')
+  const count = await rpc(String(filePath || '').trim())
+  return nonNegativeInt(count)
+}
+
 export async function listConnectedAndroidDevices() {
   const api = appApi()
   if (!api?.ListDevices) return []

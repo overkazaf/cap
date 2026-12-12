@@ -546,6 +546,76 @@
     scanningApk = false
   }
 
+  async function handlePickCaseTargetFile() {
+    const a = api()
+    try {
+      let picked = ''
+      if (typeof a?.OpenFileDialog === 'function') {
+        picked = String(
+          (await a.OpenFileDialog(translate('notebook.caseModal.pickTargetTitle'), [
+            '*.apk',
+            '*.xapk',
+            '*.apks',
+            '*.ipa',
+            '*.wxapkg',
+            '*.har',
+            '*.so',
+            '*.dylib',
+            '*.dll',
+            '*.exe',
+          ])) || '',
+        ).trim()
+      } else if (typeof a?.PickAPKFile === 'function') {
+        picked = String((await a.PickAPKFile()) || '').trim()
+      } else {
+        toast.warning(translate('notebook.errors.filePickerUnavailable'))
+        return
+      }
+      if (destroyed || !picked) return
+      const suggestedName = basename(picked).replace(
+        /\.(apk|xapk|apks|ipa|wxapkg|har|so|dylib|dll|exe)$/i,
+        '',
+      )
+      caseForm = {
+        ...caseForm,
+        target_apk: picked,
+        name: caseForm.name.trim() ? caseForm.name : suggestedName,
+      }
+    } catch (e) {
+      if (!destroyed) {
+        toast.error(translate('notebook.errors.apkScanFailed', { error: e?.message || e }))
+      }
+    }
+  }
+
+  async function handlePickCaseBinaryFile() {
+    const a = api()
+    if (typeof a?.OpenFileDialog !== 'function') {
+      toast.warning(translate('notebook.errors.filePickerUnavailable'))
+      return
+    }
+    try {
+      const picked = String(
+        (await a.OpenFileDialog(translate('notebook.caseModal.pickBinaryTitle'), [
+          '*.so',
+          '*.dylib',
+          '*.dll',
+          '*.dex',
+          '*.bin',
+        ])) || '',
+      ).trim()
+      if (destroyed || !picked) return
+      caseForm = {
+        ...caseForm,
+        target_so: picked,
+      }
+    } catch (e) {
+      if (!destroyed) {
+        toast.error(String(e?.message || e))
+      }
+    }
+  }
+
   async function handleScanAPK() {
     const apkPath = String(caseForm.target_apk || '').trim()
     if (!apkPath) {
@@ -2296,6 +2366,14 @@
             <Button
               variant="secondary"
               size="sm"
+              icon="folder"
+              on:click={handlePickCaseTargetFile}
+            >
+              {$t('notebook.caseModal.browseBtn')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
               icon="radar"
               loading={scanningApk}
               on:click={handleScanAPK}
@@ -2385,13 +2463,23 @@
               {/each}
             </select>
           {/if}
-          <input
-            id="case-so-input"
-            type="text"
-            class="cap-input mono"
-            bind:value={caseForm.target_so}
-            placeholder={$t('notebook.caseModal.targetSoPlaceholder')}
-          />
+          <div class="apk-scan-row">
+            <input
+              id="case-so-input"
+              type="text"
+              class="cap-input mono apk-input"
+              bind:value={caseForm.target_so}
+              placeholder={$t('notebook.caseModal.targetSoPlaceholder')}
+            />
+            <Button
+              variant="secondary"
+              size="sm"
+              icon="folder"
+              on:click={handlePickCaseBinaryFile}
+            >
+              {$t('notebook.caseModal.browseBtn')}
+            </Button>
+          </div>
         </div>
 
         <div class="modal-grid-2">
@@ -3763,8 +3851,7 @@
     position: fixed;
     inset: 0;
     z-index: var(--z-modal);
-    background: rgba(0, 0, 0, 0.58);
-    backdrop-filter: blur(4px);
+    background: rgba(0, 0, 0, 0.68);
     display: flex;
     align-items: center;
     justify-content: center;

@@ -10,6 +10,7 @@
   import { selectedAgentSkillIds } from '../lib/reHarnessState.js'
   import { pkgVaultItems } from '../lib/pkgVaultState.js'
   import { pipelineHubTab } from '../lib/pipelineState.js'
+  import { activeTargetPlatform } from '../lib/platformWorkflow.js'
   import {
     privacyConfig,
     maskLocalPath,
@@ -52,6 +53,7 @@
   // Inline Preview Intel drawer state
   let previewOpen = false
   let searchingIntel = false
+  let launching = false
   let previewResult = null
   let previewError = ''
   let selectedIntelMap = {} // key -> normalized IntelItem
@@ -71,23 +73,48 @@
   }
 
   $: vaultList = Array.isArray($pkgVaultItems) ? $pkgVaultItems : []
+  $: hasActiveCaseTarget = Boolean(
+    $activeRECase && ($activeRECase.target_apk || $activeRECase.package_name || $activeRECase.target_so),
+  )
+  $: if (!hasActiveCaseTarget && bindingChoice === 'none') {
+    bindingChoice = ''
+  }
 
-  $: boundTarget = resolveBoundTarget(bindingChoice, $activeRECase, vaultList)
+  $: boundTarget = resolveBoundTarget(bindingChoice, $activeRECase, vaultList, $activeTargetPlatform)
   $: hasAnyTargetBinding = Boolean(
-    boundTarget.targetApk || boundTarget.packageName || boundTarget.targetSo,
+    boundTarget.targetApk || boundTarget.targetPath || boundTarget.packageName || boundTarget.targetSo,
   )
 
   $: selectedIntelList = Object.values(selectedIntelMap)
   $: selectedIntelCount = selectedIntelList.length
   $: previewItems = Array.isArray(previewResult?.items) ? previewResult.items : []
 
-  function resolveBoundTarget(choice, activeCase, vaultItems) {
+  function isAndroidPackageTarget(filePath, platform = '') {
+    const cleanPath = String(filePath || '').trim().toLowerCase()
+    const cleanPlat = String(platform || '').trim().toLowerCase()
+    if (cleanPlat === 'android') return true
+    if (
+      cleanPath.endsWith('.apk') ||
+      cleanPath.endsWith('.aab') ||
+      cleanPath.endsWith('.xapk') ||
+      cleanPath.endsWith('.apks')
+    ) {
+      return !cleanPlat || cleanPlat === 'android'
+    }
+    return false
+  }
+
+  function resolveBoundTarget(choice, activeCase, vaultItems, activePlatform = 'android') {
+    const defaultPlatform = String(activePlatform || 'android').trim().toLowerCase() || 'android'
     if (choice === 'none') {
       return {
         label: '',
         targetApk: '',
+        targetPath: '',
+        packageId: '',
         packageName: '',
         targetSo: '',
+        platform: defaultPlatform,
         source: 'none',
       }
     }
@@ -95,29 +122,43 @@
       const pkgId = choice.slice(4)
       const found = (vaultItems || []).find((p) => p && p.id === pkgId)
       if (found) {
+        const pkgPlatform = String(found.platform || '').trim().toLowerCase() || defaultPlatform
+        const rawPath = String(found.file_path || '').trim()
+        const isAndroid = isAndroidPackageTarget(rawPath, pkgPlatform)
         return {
           label: String(found.name || found.file_name || found.package_name || '').trim(),
-          targetApk: String(found.file_path || '').trim(),
+          targetApk: isAndroid ? rawPath : '',
+          targetPath: rawPath,
+          packageId: String(found.id || '').trim(),
           packageName: String(found.package_name || '').trim(),
           targetSo: String(found.primary_so || '').trim(),
+          platform: pkgPlatform,
           source: 'vault',
         }
       }
     }
     if (activeCase && (activeCase.target_apk || activeCase.package_name || activeCase.target_so)) {
+      const rawApk = String(activeCase.target_apk || '').trim()
+      const isAndroid = rawApk ? isAndroidPackageTarget(rawApk, defaultPlatform) : defaultPlatform === 'android'
       return {
         label: String(activeCase.name || activeCase.package_name || '').trim(),
-        targetApk: String(activeCase.target_apk || '').trim(),
+        targetApk: isAndroid ? rawApk : '',
+        targetPath: rawApk,
+        packageId: '',
         packageName: String(activeCase.package_name || '').trim(),
         targetSo: String(activeCase.target_so || '').trim(),
+        platform: defaultPlatform,
         source: 'case',
       }
     }
     return {
       label: '',
       targetApk: '',
+      targetPath: '',
+      packageId: '',
       packageName: '',
       targetSo: '',
+      platform: defaultPlatform,
       source: 'none',
     }
   }
@@ -192,7 +233,7 @@
   }
 
   function clearBinding() {
-    bindingChoice = 'none'
+    bindingChoice = hasActiveCaseTarget ? 'none' : ''
   }
 
   function openPackagesVault() {
@@ -218,6 +259,7 @@
       packageName: boundTarget.packageName,
       targetSO: boundTarget.targetSo,
       role: 'static-analyst',
+      platform: boundTarget.platform || $activeTargetPlatform || 'android',
     })
 
     if (!cleanGoal && !boundTarget.packageName && !boundTarget.targetSo) {
@@ -286,7 +328,8 @@
     void copyToClipboard(clean, translate('oneShotIntel.card.openUrlBtn'))
   }
 
-  function handleLaunchOneShot() {
+  async function handleLaunchOneShot() {
+    if (launching) return
     const cleanGoal = String(goal || '').trim()
     if (!cleanGoal) {
       toast.warning(translate('oneShotIntel.card.goalRequiredToast'))
@@ -302,6 +345,7 @@
     const caseId = String(activeCase?.id || '').trim()
     const caseName = String(activeCase?.name || boundTarget.label || '').trim()
     const flowId = String($breakthroughDossier?.flow_id || '').trim()
+    const targetPlatform = boundTarget.platform || $activeTargetPlatform || 'android'
     const hasActiveSources = Array.isArray(intelPolicy.sources) && intelPolicy.sources.length > 0
     const effectivePolicy = normalizeIntelPolicy({
       ...intelPolicy,
@@ -309,34 +353,46 @@
       auto_scout_first: hasActiveSources && Boolean(intelPolicy.auto_scout_first),
     })
 
-    // Non-blocking launch: immediately open the AI Swarm War-Room so the operator watches live progress!
+    launching = true
+    // Open the AI Swarm War-Room so the operator can watch live progress while awaiting RPC confirmation.
     aiDrawerMode.set('swarm')
     aiDrawerFullscreen.set(true)
     openAISwarmDrawer({ caseId, goal: cleanGoal })
-    toast.success(translate('oneShotIntel.card.launchedToast'))
 
-    void startOneShotReverse({
-      case_id: caseId,
-      case_name: caseName,
-      goal: cleanGoal,
-      target_apk: boundTarget.targetApk,
-      package_name: boundTarget.packageName,
-      target_so: boundTarget.targetSo,
-      flow_id: flowId,
-      device_serial: '',
-      include_dynamic: includeDynamic,
-      intel_policy: effectivePolicy,
-      selected_intel: selectedIntelList,
-      role_models: {},
-      skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
-      locale: $locale,
-    }).catch((err) => {
-      toast.error(
-        translate('oneShotIntel.card.launchFailedToast', {
-          error: err?.message || String(err || 'unknown'),
-        }),
-      )
-    })
+    try {
+      await startOneShotReverse({
+        case_id: caseId,
+        case_name: caseName,
+        goal: cleanGoal,
+        target_platform: targetPlatform,
+        target_apk: boundTarget.targetApk,
+        package_id: boundTarget.packageId,
+        target_path: boundTarget.targetPath,
+        package_name: boundTarget.packageName,
+        target_so: boundTarget.targetSo,
+        flow_id: flowId,
+        device_serial: '',
+        include_dynamic: includeDynamic,
+        intel_policy: effectivePolicy,
+        selected_intel: selectedIntelList,
+        role_models: {},
+        skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+        locale: $locale,
+      })
+      if (!destroyed) {
+        toast.success(translate('oneShotIntel.card.launchedToast'))
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(
+          translate('oneShotIntel.card.launchFailedToast', {
+            error: err?.message || String(err || 'unknown'),
+          }),
+        )
+      }
+    } finally {
+      if (!destroyed) launching = false
+    }
   }
 
   function handleGoalKeydown(e) {
@@ -401,10 +457,11 @@
           variant="primary"
           size="md"
           icon="zap"
+          loading={launching}
           title={$t('oneShotIntel.card.launchBtn')}
           on:click={handleLaunchOneShot}
         >
-          {$t('oneShotIntel.card.launchShortBtn')}
+          {launching ? $t('oneShotIntel.card.launchingBtn') : $t('oneShotIntel.card.launchShortBtn')}
         </Button>
       </div>
     </div>
@@ -478,17 +535,19 @@
             class="os-emb-target-select"
             aria-label={$t('oneShotIntel.card.pkgVaultQuickPick')}
             title={hasAnyTargetBinding
-              ? maskTooltipPath(boundTarget.targetApk || boundTarget.packageName || boundTarget.label, $privacyConfig)
+              ? maskTooltipPath(boundTarget.targetApk || boundTarget.targetPath || boundTarget.packageName || boundTarget.label, $privacyConfig)
               : $t('oneShotIntel.card.optionalHint')}
             value={bindingChoice}
             on:change={handleBindingChange}
           >
-            <option value="">
-              {$activeRECase && ($activeRECase.target_apk || $activeRECase.package_name)
-                ? `${$t('oneShotIntel.card.activeCaseTarget')}: ${$activeRECase.package_name || $activeRECase.name}`
-                : $t('oneShotIntel.card.noPkgBound')}
-            </option>
-            <option value="none">{$t('oneShotIntel.card.noPkgBound')}</option>
+            {#if hasActiveCaseTarget}
+              <option value="">
+                {$t('oneShotIntel.card.activeCaseTarget')}: {$activeRECase?.package_name || $activeRECase?.name}
+              </option>
+              <option value="none">{$t('oneShotIntel.card.noPkgBound')}</option>
+            {:else}
+              <option value="">{$t('oneShotIntel.card.noPkgBound')}</option>
+            {/if}
             {#each vaultList as pkg (pkg.id)}
               <option value={`pkg:${pkg.id}`}>
                 {pkg.name || pkg.file_name}{pkg.package_name ? ` (${pkg.package_name})` : ''}
@@ -578,12 +637,14 @@
           value={bindingChoice}
           on:change={handleBindingChange}
         >
-          <option value="">
-            {$activeRECase && ($activeRECase.target_apk || $activeRECase.package_name)
-              ? `${$t('oneShotIntel.card.activeCaseTarget')}: ${$activeRECase.package_name || $activeRECase.name}`
-              : $t('oneShotIntel.card.noPkgBound')}
-          </option>
-          <option value="none">{$t('oneShotIntel.card.noPkgBound')}</option>
+          {#if hasActiveCaseTarget}
+            <option value="">
+              {$t('oneShotIntel.card.activeCaseTarget')}: {$activeRECase?.package_name || $activeRECase?.name}
+            </option>
+            <option value="none">{$t('oneShotIntel.card.noPkgBound')}</option>
+          {:else}
+            <option value="">{$t('oneShotIntel.card.noPkgBound')}</option>
+          {/if}
           {#each vaultList as pkg (pkg.id)}
             <option value={`pkg:${pkg.id}`}>
               {pkg.name || pkg.file_name}{pkg.package_name ? ` (${pkg.package_name})` : ''}
@@ -610,14 +671,19 @@
               <span class="truncate">{boundTarget.packageName}</span>
             </span>
           {/if}
-          {#if boundTarget.targetApk}
+          {#if boundTarget.targetApk || boundTarget.targetPath}
+            {@const displayTargetPath = boundTarget.targetApk || boundTarget.targetPath}
             <span
               class="os-ctx-chip mono truncate privacy-blur-target"
-              title={maskTooltipPath(boundTarget.targetApk, $privacyConfig)}
+              title={maskTooltipPath(displayTargetPath, $privacyConfig)}
             >
               <Icon name="box" size={10} />
-              <span class="os-ctx-k">{$t('oneShotIntel.card.apkChip')}</span>
-              <span class="truncate">{maskLocalPath(boundTarget.targetApk, $privacyConfig)}</span>
+              <span class="os-ctx-k">
+                {boundTarget.targetApk
+                  ? $t('oneShotIntel.card.apkChip')
+                  : $t('oneShotIntel.card.targetLabelShort')}
+              </span>
+              <span class="truncate">{maskLocalPath(displayTargetPath, $privacyConfig)}</span>
             </span>
           {/if}
           {#if boundTarget.targetSo}
@@ -724,9 +790,10 @@
           variant="primary"
           size="sm"
           icon="zap"
+          loading={launching}
           on:click={handleLaunchOneShot}
         >
-          {$t('oneShotIntel.card.launchBtn')}
+          {launching ? $t('oneShotIntel.card.launchingBtn') : $t('oneShotIntel.card.launchBtn')}
         </Button>
       </div>
     </div>

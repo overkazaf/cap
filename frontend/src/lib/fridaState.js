@@ -68,10 +68,11 @@ export function openFridaStudio({
   if (target) fridaState.target = target
   if (mode === 'spawn' || mode === 'attach' || mode === 'launch_attach') fridaState.mode = mode
   if (leftTab) fridaState.leftTab = leftTab
+  const normalizedCategory = scriptCategory === 'ssl' ? 'unpin' : (scriptCategory || 'trace')
   if (scriptCode) {
     fridaState.scriptId = ''
     fridaState.scriptName = scriptName || 'DeepTrace Hook'
-    fridaState.scriptCategory = scriptCategory || 'trace'
+    fridaState.scriptCategory = normalizedCategory
     fridaState.scriptDescription = scriptDescription || ''
     fridaState.scriptCode = scriptCode
     fridaState.scriptBuiltin = false
@@ -86,7 +87,7 @@ export function openFridaStudio({
     target,
     mode,
     scriptName,
-    scriptCategory,
+    scriptCategory: normalizedCategory,
     scriptDescription,
     scriptCode,
     leftTab,

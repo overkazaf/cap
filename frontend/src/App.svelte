@@ -1314,7 +1314,7 @@
         </StageShell>
       {:else if $currentPage === 'publish-hub'}
         <StageShell
-          stageNumber="05"
+          stageNumber="04"
           stageTitle={$t('common.nav.pages.publish-hub.title')}
           tabs={publishHubTabs}
           activeTab={activePublishTab}

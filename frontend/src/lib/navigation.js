@@ -19,6 +19,9 @@ export function isRESection(pageId) {
 // canonical 4-workspace hubs + sub-tabs.
 const LEGACY_ROUTES = {
   notebook: { page: 'pipeline', hubTab: 'notebook' },
+  general: { page: 'pipeline', hubTab: 'notebook' },
+  pkgvault: { page: 'pipeline', hubTab: 'packages' },
+  packages: { page: 'pipeline', hubTab: 'packages' },
   marketplace: { page: 'pipeline', hubTab: 'marketplace' },
   'stage-intake': { page: 'capture-hub', subTab: 'capture' },
   'stage-1-intake': { page: 'capture-hub', subTab: 'capture' },

@@ -19,7 +19,6 @@ import {
 } from './copilotState.js'
 import { openFridaStudio } from './fridaState.js'
 import {
-  reLabState,
   reLabHandoff,
   openRELab,
 } from './reLabState.js'
@@ -629,18 +628,25 @@ export function advanceToDeepTrace(dossier) {
   const d = dossier || get(breakthroughDossier)
   if (!d) return false
 
+  const activeCase = get(activeRECase) || {}
   const searchKeywords = normalizeStringList(d.static_blueprint?.search_keywords)
   const signParams = extractSignParamNames(d)
+  const targetHints = normalizeStringList(d.static_blueprint?.target_hints)
+  const nativeHints = normalizeStringList(d.static_blueprint?.native_hints)
 
   deepTraceHandoff.set({
     ts: Date.now(),
-    flowId: d.flow_id || '',
+    flowId: String(d.flow_id || '').trim(),
+    method: String(d.method || '').trim().toUpperCase(),
+    goal: String(d.goal || '').trim(),
     searchKeywords,
     signParams,
-    host: d.host || '',
-    path: d.path || '',
-    targetHints: normalizeStringList(d.static_blueprint?.target_hints),
-    nativeHints: normalizeStringList(d.static_blueprint?.native_hints),
+    host: String(d.host || '').trim(),
+    path: String(d.path || '').trim(),
+    targetHints,
+    nativeHints,
+    packageName: String(activeCase.package_name || '').trim(),
+    apkPath: String(activeCase.target_apk || '').trim(),
   })
 
   navigate('trace')
@@ -655,6 +661,8 @@ export function advanceToStaticWorkspace(dossier) {
 
   const plat = normalizeTargetPlatform(d.target_platform || get(activeTargetPlatform))
   const searchKeywords = normalizeStringList(d.static_blueprint?.search_keywords)
+  const nativeHints = normalizeStringList(d.static_blueprint?.native_hints)
+  const targetHints = normalizeStringList(d.static_blueprint?.target_hints)
   const primarySeed = searchKeywords[0] || d.path || d.host || ''
 
   if (plat === 'web' || plat === 'miniapp') {
@@ -670,40 +678,42 @@ export function advanceToStaticWorkspace(dossier) {
   }
 
   const activeCase = get(activeRECase) || {}
-  const nativeHints = normalizeStringList(d.static_blueprint?.native_hints)
-  const targetHints = normalizeStringList(d.static_blueprint?.target_hints)
   const subTab =
     plat === 'ios' || (nativeHints.length > 0 && !activeCase.target_apk)
       ? 'native'
       : 'jadx'
-
-  if (primarySeed) {
-    reLabState.jadxSearchQuery = primarySeed
-    reLabState.jadxLeftTab = 'search'
-    reLabState.nativeSearch = primarySeed
-    if (plat === 'ios') {
-      reLabState.nativeMode = 'ios'
-      reLabState.iosSearch = primarySeed
-    }
-  }
+  const nativeMode = plat === 'ios' ? 'ios' : ''
+  const jadxSearchQuery = primarySeed || targetHints[0] || ''
+  const jadxLeftTab = jadxSearchQuery ? 'search' : ''
+  const nativeSearch = primarySeed || nativeHints[0] || ''
+  const iosSearch = plat === 'ios' ? (primarySeed || targetHints[0] || nativeHints[0] || '') : ''
 
   openRELab({
     subTab,
+    nativeMode,
     apkPath: String(activeCase.target_apk || '').trim(),
     binaryPath: String(activeCase.target_so || '').trim(),
     packageName: String(activeCase.package_name || '').trim(),
+    jadxSearchQuery,
+    jadxLeftTab,
+    nativeSearch,
+    iosSearch,
   })
 
-  reLabHandoff.update((prev) => ({
-    ...(prev || {}),
-    ts: Date.now(),
-    flowId: d.flow_id || '',
-    host: d.host || '',
-    path: d.path || '',
-    searchKeywords,
-    targetHints,
-    nativeHints,
-  }))
+  reLabHandoff.update((prev) =>
+    prev
+      ? {
+          ...prev,
+          ts: Date.now(),
+          flowId: String(d.flow_id || '').trim(),
+          host: String(d.host || '').trim(),
+          path: String(d.path || '').trim(),
+          searchKeywords,
+          targetHints,
+          nativeHints,
+        }
+      : null
+  )
 
   closeBreakthroughDrawer()
   toast.success(translate('breakthrough.toast.staticReady', { target: 'RELab' }))

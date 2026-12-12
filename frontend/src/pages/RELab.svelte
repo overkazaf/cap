@@ -4,15 +4,16 @@
   import { t, translate, locale } from '../lib/i18n.js'
   import { reLabState as S, reLabHandoff, pageForSubTab } from '../lib/reLabState.js'
   import { navigate } from '../lib/navigation.js'
-  import { openFridaStudio } from '../lib/fridaState.js'
   import { openAIHealModal, updateAIHealSession } from '../lib/aiState.js'
-  import { openNoteDrawer, openCase3DBlackboard, activeRECase } from '../lib/notebookState.js'
+  import { activeRECase } from '../lib/notebookState.js'
   import { openPromoteModal } from '../lib/pipelineState.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard, formatBytes, formatDuration } from '../lib/format.js'
+  import { formatBytes, formatDuration } from '../lib/format.js'
   import { hasPrimaryMod, MOD_LABEL } from '../lib/shortcuts.js'
   import { registerCommands } from '../lib/commandPalette.js'
   import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
+  import { saveTextArtifact, copyTextWithFeedback } from '../lib/exportUtils.js'
+  import { handoffToFrida, handoffTo3DBlackboard, handoffToNote } from '../lib/reHandoff.js'
 
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
@@ -20,6 +21,15 @@
   import SplitPane from '../components/SplitPane.svelte'
   import CodeEditor from '../components/CodeEditor.svelte'
   import EmptyState from '../components/EmptyState.svelte'
+  import PathPickerInput from '../components/ui/PathPickerInput.svelte'
+  import REHandoffBar from '../components/ui/REHandoffBar.svelte'
+  import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
+  import CollapsibleDrawer from '../components/ui/CollapsibleDrawer.svelte'
+  import SearchInput from '../components/ui/SearchInput.svelte'
+  import MetricStrip from '../components/ui/MetricStrip.svelte'
+  import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
+  import REToolchainDrawer from '../components/relab/REToolchainDrawer.svelte'
 
   export let section = 're-static'
 
@@ -116,6 +126,7 @@
   let projDirty = Boolean(S.projDirty)
   let savingProject = false
   let showConfigStrip = true
+  let showEmuAdvanced = false
   let emuEditorRef = null
 
   // DeepTrace -> Harness modal/drawer
@@ -264,6 +275,7 @@
 
   // Collector Generator Drawer
   let showCollectorDrawer = false
+  let showCollectorAdvanced = false
   let collectorKind = 'stalker'
   let collectorCfg = {
     target_package: '',
@@ -583,16 +595,10 @@
   }
 
   // ==================== Derived Computations ====================
+  $: caseApkPath = String($activeRECase?.target_apk || '').trim()
+
   $: toolchainPills = [
     { key: 'r2', label: 'r2', ready: Boolean(toolchain?.r2_ready), info: toolchain?.r2 },
-    { key: 'java', label: 'Java', ready: Boolean(toolchain?.java?.ready), info: toolchain?.java },
-    { key: 'unidbg', label: 'Unidbg', ready: Boolean(toolchain?.unidbg_ready), info: toolchain?.unidbg },
-    { key: 'qiling', label: 'Qiling', ready: Boolean(toolchain?.qiling_ready), info: toolchain?.qiling },
-    { key: 'angr', label: 'angr', ready: Boolean(toolchain?.angr_ready), info: toolchain?.angr },
-  ]
-
-  $: staticToolchainPills = [
-    { key: 'r2', label: 'r2', ready: Boolean(toolchain?.r2_ready), info: toolchain?.r2, action: 'drawer' },
     {
       key: 'jadx',
       label: 'JADX',
@@ -604,11 +610,260 @@
             issue: jadxInfo.issue || $t('reLab.jadx.jadxFallback'),
           }
         : null,
-      action: 'jadx',
+    },
+    { key: 'java', label: 'Java', ready: Boolean(toolchain?.java?.ready), info: toolchain?.java },
+    { key: 'unidbg', label: 'Unidbg', ready: Boolean(toolchain?.unidbg_ready), info: toolchain?.unidbg },
+    { key: 'qiling', label: 'Qiling', ready: Boolean(toolchain?.qiling_ready), info: toolchain?.qiling },
+    { key: 'angr', label: 'angr', ready: Boolean(toolchain?.angr_ready), info: toolchain?.angr },
+  ]
+
+  $: toolchainReadyCount = toolchainPills.filter((p) => p.ready).length
+  $: toolchainSummaryTooltip = toolchainPills.map((p) => tooltipForTool(p)).join('\n')
+
+  // Reactive SegmentedTabs & MetricStrip definitions (reactive to $t)
+  $: staticSubTabs = [
+    { id: 'native', label: $t('reLab.tabs.native'), icon: 'cpu' },
+    {
+      id: 'jadx',
+      label: $t('reLab.tabs.jadx'),
+      icon: 'file-code',
+      count: jadxWorkspace?.class_count > 0 ? jadxWorkspace.class_count : undefined,
     },
   ]
 
-  $: emulateToolchainPills = toolchainPills.filter((p) => p.key !== 'r2')
+  $: emulateSubTabs = [
+    {
+      id: 'emulate',
+      label: $t('reLab.tabs.emulate'),
+      icon: 'play',
+      dot: isJobRunning,
+      dotTone: 'success',
+      pulse: isJobRunning,
+    },
+    {
+      id: 'exectrace',
+      label: $t('reLab.tabs.exectrace'),
+      icon: 'activity',
+      count: traceSessions.length > 0 ? traceSessions.length : undefined,
+    },
+  ]
+
+  $: defenseSubTabs = [
+    {
+      id: 'audit',
+      label: $t('reLab.deobf.views.audit'),
+      icon: 'shield',
+      count: protectionReport ? riskScore : undefined,
+    },
+    { id: 'scripts', label: $t('reLab.deobf.views.scripts'), icon: 'code' },
+    { id: 'vmp_trace', label: $t('reLab.deobf.views.vmpTrace'), icon: 'radar' },
+    { id: 'tls', label: $t('reLab.deobf.views.tls'), icon: 'lock' },
+  ]
+
+  $: cryptoSubTabs = [
+    {
+      id: 'pipeline',
+      label: $t('reLab.cryptolab.modes.pipeline'),
+      icon: 'sparkles',
+      count: cryptoSteps.length > 0 ? cryptoSteps.length : undefined,
+    },
+    { id: 'protobuf', label: $t('reLab.cryptolab.modes.protobuf'), icon: 'layers' },
+    { id: 'dfa', label: $t('reLab.cryptolab.modes.dfa'), icon: 'key' },
+  ]
+
+  $: nativeModeTabs = [
+    { id: 'r2', label: $t('reLab.native.ios.modeR2'), icon: 'cpu' },
+    { id: 'ios', label: $t('reLab.native.ios.modeIOS'), icon: 'smartphone' },
+  ]
+
+  $: symBridgeTabs = [
+    { id: 'export', label: $t('reLab.native.symbolBridge.exportTab') },
+    { id: 'import', label: $t('reLab.native.symbolBridge.importTab') },
+  ]
+
+  $: iosLeftTabs = [
+    { id: 'objc_classes', label: $t('reLab.native.ios.tabs.objc_classes'), count: iosReport?.objc_classes?.length || 0 },
+    { id: 'objc_selectors', label: $t('reLab.native.ios.tabs.objc_selectors'), count: iosReport?.objc_selectors?.length || 0 },
+    { id: 'exports', label: $t('reLab.native.ios.tabs.exports'), count: iosReport?.exported_symbols?.length || 0 },
+    {
+      id: 'dylibs',
+      label: $t('reLab.native.ios.tabs.dylibs'),
+      count: (iosReport?.linked_dylibs?.length || 0) + (iosReport?.frameworks?.length || 0),
+    },
+  ]
+
+  $: nativeLeftTabs = [
+    { id: 'functions', label: $t('reLab.native.tabs.functions'), count: nativeFunctions.length },
+    { id: 'exports', label: $t('reLab.native.tabs.exports'), count: nativeExports.length },
+    { id: 'imports', label: $t('reLab.native.tabs.imports'), count: nativeImports.length },
+    { id: 'strings', label: $t('reLab.native.tabs.strings'), count: nativeStrings.length },
+    { id: 'xrefs', label: $t('reLab.native.tabs.xrefs'), count: nativeXRefs.length },
+  ]
+
+  $: funcViewTabs = [
+    { id: 'disasm', label: $t('reLab.native.inspector.disasmTab') },
+    { id: 'pseudoc', label: $t('reLab.native.inspector.pseudoCTab') },
+    { id: 'xrefs', label: $t('reLab.native.inspector.xrefsTab') },
+  ]
+
+  $: emuEngineFilterTabs = [
+    { id: 'all', label: $t('reLab.emulate.engineAll') },
+    { id: 'unidbg', label: 'unidbg' },
+    { id: 'qiling', label: 'qiling' },
+    { id: 'angr', label: 'angr' },
+    { id: 'radare2', label: 'radare2' },
+  ]
+
+  $: jobConsoleFilterTabs = [
+    { id: 'all', label: $t('reLab.emulate.console.filterAll'), count: jobEventCounts.all },
+    { id: 'result', label: '[CAP_RE]', count: jobEventCounts.result },
+    { id: 'stdout', label: $t('reLab.emulate.console.filterStdout'), count: jobEventCounts.stdout },
+    { id: 'stderr', label: $t('reLab.emulate.console.filterStderr'), count: jobEventCounts.stderr },
+    { id: 'system', label: $t('reLab.emulate.console.filterSystem'), count: jobEventCounts.system },
+  ]
+
+  $: autoStubTabs = [
+    { id: 'combined', label: $t('reLab.emulate.autoStub.tabs.combined') },
+    { id: 'jni', label: $t('reLab.emulate.autoStub.tabs.jni') },
+    { id: 'io', label: $t('reLab.emulate.autoStub.tabs.io') },
+    { id: 'sysprop', label: $t('reLab.emulate.autoStub.tabs.sysprop') },
+  ]
+
+  $: jadxLeftTabs = [
+    { id: 'classes', label: $t('reLab.jadx.classesTab'), count: filteredJadxClasses.length },
+    { id: 'search', label: $t('reLab.jadx.hitsTab'), count: jadxSearchHits.length },
+  ]
+
+  $: jadxLinkFilterTabs = [
+    { id: 'all', label: $t('reLab.jadx.linker.filterAll') },
+    { id: 'static_export', label: $t('reLab.jadx.linker.filterStatic') },
+    { id: 'dynamic_register', label: $t('reLab.jadx.linker.filterDynamic') },
+    { id: 'unresolved', label: $t('reLab.jadx.linker.filterUnresolved') },
+  ]
+
+  $: tlsCompatTabs = [
+    { id: 'flutter', label: $t('reLab.deobf.tls.kinds.flutter') },
+    { id: 'cronet', label: $t('reLab.deobf.tls.kinds.cronet') },
+    { id: 'mtls_observer', label: $t('reLab.deobf.tls.kinds.mtls_observer') },
+  ]
+
+  $: traceImportModeTabs = [
+    { id: 'paste', label: $t('reLab.exectrace.importDrawer.modePaste') },
+    { id: 'file', label: $t('reLab.exectrace.importDrawer.modeFile') },
+  ]
+
+  $: traceViewTabs = [
+    {
+      id: 'overview',
+      label: $t('reLab.exectrace.views.overview'),
+      count: traceSummary?.crypto_hits?.length > 0 ? traceSummary.crypto_hits.length : undefined,
+    },
+    { id: 'events', label: $t('reLab.exectrace.views.events') },
+    {
+      id: 'taint',
+      label: $t('reLab.exectrace.views.taint'),
+      count: taintResult?.tainted_steps?.length > 0 ? taintResult.tainted_steps.length : undefined,
+    },
+    { id: 'diff', label: $t('reLab.exectrace.views.diff') },
+  ]
+
+  $: cryptoEncTabs = [
+    { id: 'utf8', label: 'utf8' },
+    { id: 'hex', label: 'hex' },
+    { id: 'base64', label: 'base64' },
+  ]
+
+  $: cryptoOutTabs = [
+    { id: 'utf8', label: 'UTF-8' },
+    { id: 'hex', label: 'Hex' },
+    { id: 'base64', label: 'Base64' },
+  ]
+
+  $: cryptoLangTabs = [
+    { id: 'python', label: 'Python' },
+    { id: 'go', label: 'Go' },
+    { id: 'js', label: 'JS' },
+    { id: 'frida', label: 'Frida' },
+  ]
+
+  $: dfaEngineTabs = [
+    { id: 'unidbg', label: 'Unidbg (Java)' },
+    { id: 'qiling', label: 'Qiling (Python)' },
+  ]
+
+  $: tlsProfileTabs = tlsProfiles.map((prof) => ({ id: prof.id, label: prof.name }))
+
+  $: cryptoOpCategoryTabs = cryptoOpCategories.map((cat) => ({
+    id: cat,
+    label: cat === 'all' ? $t('reLab.cryptolab.pipeline.catAll') : cat,
+  }))
+
+  $: emuAdvancedCount = [
+    Boolean(projArgsText.trim()),
+    projEngine === 'angr' && Boolean(projFindAddr.trim()),
+    projEngine === 'angr' && Boolean(projAvoidAddr.trim()),
+    projEngine === 'qiling' && Boolean(projRootFS.trim()),
+    Number(projTimeoutSec) !== 60,
+  ].filter(Boolean).length
+
+  $: collectorAdvancedCount = [
+    Boolean(collectorCfg.target_offset?.trim()),
+    collectorCfg.arch !== 'arm64',
+    Number(collectorCfg.max_events) !== 50000,
+    Boolean(collectorCfg.binary_path?.trim()),
+    Boolean(collectorCfg.apk_path?.trim()),
+    Boolean(collectorCfg.rootfs?.trim()),
+    !collectorCfg.include_regs || !collectorCfg.include_mem || !collectorCfg.include_calls,
+  ].filter(Boolean).length
+
+  $: vmpMetricItems = vmpTraceAnalysis
+    ? [
+        { id: 'insns', label: $t('reLab.deobf.vmpAnalyzer.kpis.insns'), value: (vmpTraceAnalysis.total_instructions || 0).toLocaleString(), icon: 'cpu' },
+        { id: 'pcs', label: $t('reLab.deobf.vmpAnalyzer.kpis.uniquePcs'), value: (vmpTraceAnalysis.unique_pcs || 0).toLocaleString() },
+        { id: 'disp', label: $t('reLab.deobf.vmpAnalyzer.kpis.dispatchers'), value: vmpTraceAnalysis.dispatcher_candidates?.length || 0, tone: 'accent' },
+        { id: 'hdl', label: $t('reLab.deobf.vmpAnalyzer.kpis.handlers'), value: vmpTraceAnalysis.handler_entries?.length || 0, tone: 'purple' },
+        { id: 'mem', label: $t('reLab.deobf.vmpAnalyzer.kpis.memSpots'), value: vmpTraceAnalysis.memory_hotspots?.length || 0, tone: 'warning' },
+        { id: 'ext', label: $t('reLab.deobf.vmpAnalyzer.kpis.extCalls'), value: vmpTraceAnalysis.external_calls?.length || 0, tone: 'success' },
+      ]
+    : []
+
+  $: traceDiffMetricItems = diffResult
+    ? [
+        { id: 'a', label: $t('reLab.exectrace.diff.insnsA'), value: (diffResult.total_insns_a || 0).toLocaleString() },
+        { id: 'b', label: $t('reLab.exectrace.diff.insnsB'), value: (diffResult.total_insns_b || 0).toLocaleString() },
+        { id: 'pref', label: $t('reLab.exectrace.diff.prefixLen'), value: (diffResult.common_prefix_len || 0).toLocaleString(), tone: 'success' },
+        { id: 'div', label: $t('reLab.exectrace.diff.divergences'), value: diffResult.divergence_points?.length || 0, tone: 'danger' },
+      ]
+    : []
+
+  $: traceOverviewMetricItems = activeTrace
+    ? [
+        { id: 'ev', label: $t('reLab.exectrace.overview.kpis.totalEvents'), value: (activeTrace.total_events || 0).toLocaleString(), icon: 'activity' },
+        { id: 'insns', label: $t('reLab.exectrace.overview.kpis.insns'), value: (activeTrace.insn_count || 0).toLocaleString(), tone: 'accent' },
+        { id: 'mem', label: $t('reLab.exectrace.overview.kpis.memOps'), value: (activeTrace.mem_op_count || 0).toLocaleString(), tone: 'warning' },
+        { id: 'calls', label: $t('reLab.exectrace.overview.kpis.calls'), value: (activeTrace.call_count || 0).toLocaleString(), tone: 'purple' },
+        { id: 'pcs', label: $t('reLab.exectrace.overview.kpis.uniquePcs'), value: (activeTrace.unique_pcs || 0).toLocaleString(), tone: 'success' },
+      ]
+    : []
+
+  $: symbolBridgeFilename = (() => {
+    const base = (binaryAnalysis?.file_name || iosReport?.file_name || 'symbols').replace(/[^a-zA-Z0-9._-]+/g, '_')
+    const ext = symExportFormat === 'json' ? 'json' : `${symExportFormat}.py`
+    return `${base}.${ext}`
+  })()
+
+  $: cryptoExportFilename = (() => {
+    const extMap = { python: 'py', go: 'go', js: 'js', frida: 'js' }
+    return `cap_crypto_recipe.${extMap[cryptoExportLang] || 'txt'}`
+  })()
+
+  $: cryptoOutputText = cryptoResult
+    ? (cryptoOutputTab === 'hex'
+        ? (cryptoResult.output_hex || '')
+        : cryptoOutputTab === 'base64'
+          ? (cryptoResult.output_base64 || '')
+          : (cryptoResult.output_utf8 || ''))
+    : ''
 
   // Sub-Tab 1 derived
   $: nativeFunctions = binaryAnalysis?.functions || []
@@ -1187,50 +1442,18 @@
   $: jadxVisibleLineLimit = jadxShowAllLines ? jadxAllSourceLines.length : Math.max(3000, jadxHighlightLine + 200)
   $: jadxVisibleLines = jadxAllSourceLines.slice(0, jadxVisibleLineLimit)
 
-  async function pickNativeFile(title, exts, onSelected) {
-    const app = api()
-    if (app?.OpenFileDialog) {
-      try {
-        const picked = await app.OpenFileDialog(title, exts)
-        if (picked && typeof picked === 'string' && picked.trim()) {
-          onSelected(picked.trim())
-        }
-        return
-      } catch (e) {
-        toast.error(e?.message || String(e))
-        return
-      }
-    }
-    if (exts.includes('apk') && app?.PickAPKFile) {
-      try {
-        const picked = await app.PickAPKFile()
-        if (picked && typeof picked === 'string' && picked.trim()) {
-          onSelected(picked.trim())
-        }
-        return
-      } catch (e) {
-        toast.error(e?.message || String(e))
-        return
-      }
-    }
-    toast.info(translate('reLab.toast.rpcUnavailable', { name: 'OpenFileDialog' }))
+  function copyText(text) {
+    return copyTextWithFeedback(text, { label: translate('reLab.toast.copied') })
   }
 
-  async function saveTextWithNativeDialog(filename, content, mime = 'text/plain;charset=utf-8') {
-    const app = api()
-    if (app?.SaveTextWithDialog) {
-      try {
-        const saved = await app.SaveTextWithDialog(filename, content)
-        if (saved) {
-          toast.success(translate('reLab.toast.codeSaved'))
-        }
-        return
-      } catch (e) {
-        toast.error(e?.message || String(e))
-        return
-      }
-    }
-    downloadTextFile(filename, content, mime)
+  async function saveJadxSource() {
+    if (!jadxClassSource?.source) return
+    const simple = String(jadxClassSource.class_name || 'Class').split(/[.$]/).pop() || 'Class'
+    await saveTextArtifact({
+      filename: `${simple}.java`,
+      content: jadxClassSource.source,
+      toastLabel: translate('reLab.toast.codeSaved'),
+    })
   }
 
   async function pinFindingTo3DBlackboard({
@@ -1258,13 +1481,13 @@
           artifact_path: artifactPath || '',
         })
         toast.success(translate('reLab.toast.pinned3d'))
-        openCase3DBlackboard(caseId)
+        handoffTo3DBlackboard(caseId)
         return
       } catch (e) {
         toast.error(e?.message || String(e))
       }
     }
-    openNoteDrawer({
+    handoffToNote({
       tab: 'artifact',
       kind: noteKind,
       label: title || 'RE Finding',
@@ -1442,16 +1665,46 @@
     toast.success(translate('reLab.toast.fridaHookPrepared', { target: targetLabel }))
   }
 
-  function downloadTextFile(filename, content, mime = 'text/plain;charset=utf-8') {
-    const blob = new Blob([content], { type: mime })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
+  function isLikelyIOSBinaryPath(path) {
+    const lower = String(path || '').trim().toLowerCase()
+    if (!lower) return false
+    return (
+      lower.endsWith('.ipa') ||
+      lower.endsWith('.dylib') ||
+      lower.endsWith('.macho') ||
+      lower.endsWith('.framework') ||
+      lower.includes('.app/') ||
+      lower.includes('.app\\') ||
+      lower.includes('.framework/')
+    )
+  }
+
+  function handleBinaryPathPicked(pickedPath) {
+    const p = String(pickedPath || '').trim()
+    if (!p) return
+    if (isLikelyIOSBinaryPath(p)) {
+      nativeMode = 'ios'
+    } else if (p.toLowerCase().endsWith('.so') || p.toLowerCase().endsWith('.elf')) {
+      nativeMode = 'r2'
+    }
+  }
+
+  function smartAnalyzeBinary() {
+    const p = binaryPath.trim()
+    if (!p) {
+      toast.warning(translate('reLab.toast.enterBinaryFirst'))
+      return
+    }
+    const lower = p.toLowerCase()
+    if (isLikelyIOSBinaryPath(p)) {
+      nativeMode = 'ios'
+      return analyzeIOSBinary()
+    }
+    if (lower.endsWith('.so') || lower.endsWith('.elf')) {
+      nativeMode = 'r2'
+      return analyzeBinary()
+    }
+    return nativeMode === 'ios' ? analyzeIOSBinary() : analyzeBinary()
   }
 
   function tooltipForTool(pill) {
@@ -1894,9 +2147,11 @@
 
   function downloadSymbolBridge() {
     if (!symExportOutput) return
-    const base = (binaryAnalysis?.file_name || iosReport?.file_name || 'symbols').replace(/[^a-zA-Z0-9._-]+/g, '_')
-    const ext = symExportFormat === 'json' ? 'json' : `${symExportFormat}.py`
-    downloadTextFile(`${base}.${ext}`, symExportOutput)
+    return saveTextArtifact({
+      filename: symbolBridgeFilename,
+      content: symExportOutput,
+      toastLabel: translate('reLab.toast.codeSaved'),
+    })
   }
 
   async function importSymbolBridge() {
@@ -2979,7 +3234,7 @@
   }
 
   function sendScriptToFrida(name, category, description, code, targetPkg = '') {
-    openFridaStudio({
+    handoffToFrida({
       target: targetPkg || stealthOpts.target_package || genTargetPkg || '',
       scriptName: name || 'RE Lab Script',
       scriptCategory: category || 'native',
@@ -3418,8 +3673,11 @@
       const content = await app.ExportExecTrace(selectedTraceId, format)
       const ext = format === 'markdown' ? 'md' : format === 'jsonl' ? 'jsonl' : 'tenet.txt'
       const slug = (activeTrace?.name || selectedTraceId).replace(/[^a-zA-Z0-9._-]+/g, '_')
-      downloadTextFile(`${slug}.${ext}`, content)
-      toast.success(translate('reLab.toast.exportedTrace', { format: format.toUpperCase() }))
+      await saveTextArtifact({
+        filename: `${slug}.${ext}`,
+        content,
+        toastLabel: translate('reLab.toast.exportedTrace', { format: format.toUpperCase() }),
+      })
     } catch (e) {
       toast.error(translate('reLab.toast.exportFailed', { err: e?.message || e }))
     }
@@ -3621,9 +3879,11 @@
 
   function saveExportedCryptoCode() {
     if (!cryptoExportedCode) return
-    const extMap = { python: 'py', go: 'go', js: 'js', frida: 'js' }
-    const ext = extMap[cryptoExportLang] || 'txt'
-    saveTextWithNativeDialog(`cap_crypto_recipe.${ext}`, cryptoExportedCode)
+    return saveTextArtifact({
+      filename: cryptoExportFilename,
+      content: cryptoExportedCode,
+      toastLabel: translate('reLab.toast.codeSaved'),
+    })
   }
 
   async function diffProtobufPayloads() {
@@ -3985,7 +4245,7 @@
     if (!fn) return
     const fileLabel = binaryAnalysis?.file_name || binaryPath.split(/[\\/]/).pop() || 'native'
     const isJni = Boolean(fn.is_jni || String(fn.name || '').startsWith('Java_') || String(fn.name || '').includes('JNI_OnLoad'))
-    openNoteDrawer({
+    handoffToNote({
       tab: 'artifact',
       kind: isJni ? 'symbol' : 'address',
       label: fn.name || fn.addr || 'Native Function',
@@ -3999,7 +4259,7 @@
   function pinBinarySummaryToNotes() {
     if (!binaryAnalysis) return
     const jniCount = (binaryAnalysis.exports || []).filter((e) => e.is_jni || String(e.name || '').startsWith('Java_')).length
-    openNoteDrawer({
+    handoffToNote({
       tab: 'artifact',
       kind: 'symbol',
       label: binaryAnalysis.file_name || 'Binary Analysis',
@@ -4023,7 +4283,7 @@
       obf.length ? `- Obfuscation: ${obf.join(', ')}` : '',
       vmp.length ? `- VMP Indicators: ${vmp.join(', ')}` : '',
     ].filter(Boolean)
-    openNoteDrawer({
+    handoffToNote({
       tab: 'note',
       category: 'finding',
       module: 're-defense',
@@ -4036,7 +4296,7 @@
 
   function pinDfaKeyToNotes(keyHex, label) {
     if (!keyHex) return
-    openNoteDrawer({
+    handoffToNote({
       tab: 'artifact',
       kind: 'key',
       label: label || 'White-Box AES-128 Key',
@@ -4212,200 +4472,67 @@
   <!-- ==================== 1. TOP STRIP: Focused Single-Tier Section Bar ==================== -->
   <header class="top-strip">
     {#if section === 're-static'}
-      <div class="subtab-nav" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'native'}
-          class="subtab-btn"
-          class:active={subTab === 'native'}
-          on:click={() => goSubTab('native')}
-        >
-          <Icon name="cpu" size={13} />
-          <span>{$t('reLab.tabs.native')}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'jadx'}
-          class="subtab-btn"
-          class:active={subTab === 'jadx'}
-          on:click={() => goSubTab('jadx')}
-        >
-          <Icon name="file-code" size={13} />
-          <span>{$t('reLab.tabs.jadx')}</span>
-          {#if jadxWorkspace?.class_count > 0}
-            <span class="tab-cnt mono tabular-nums">{jadxWorkspace.class_count}</span>
-          {/if}
-        </button>
-      </div>
+      <SegmentedTabs
+        items={staticSubTabs}
+        active={subTab}
+        variant="segmented"
+        size="sm"
+        on:change={(e) => goSubTab(e.detail.id)}
+      />
 
       <div class="strip-spacer"></div>
 
-      <div class="toolchain-strip">
-        <span class="strip-label">{$t('reLab.toolchain.label')}</span>
-        <div class="tc-pills">
-          {#each staticToolchainPills as pill (pill.key)}
-            <button
-              type="button"
-              class="tc-pill"
-              class:ready={pill.ready}
-              title={tooltipForTool(pill)}
-              on:click={() => {
-                if (pill.action === 'jadx') detectJadx()
-                else showToolchainDrawer = !showToolchainDrawer
-              }}
-            >
-              <span class="tc-dot"></span>
-              <span class="mono">{pill.label}</span>
-            </button>
-          {/each}
-        </div>
-        <Button
-          variant="ghost"
-          size="xs"
-          icon="refresh"
-          iconOnly
-          loading={probingToolchain || probingJadx}
-          title={$t('reLab.toolchain.reprobe')}
-          on:click={() => {
-            loadToolchain(true)
-            detectJadx()
-          }}
-        />
-        <Button
-          variant="secondary"
-          size="xs"
-          icon="settings"
-          active={showToolchainDrawer}
-          on:click={() => (showToolchainDrawer = !showToolchainDrawer)}
-        >
-          {$t('reLab.toolchain.configBtn')}
-        </Button>
-      </div>
+      <Button
+        variant="secondary"
+        size="xs"
+        icon="sliders"
+        iconRight={showToolchainDrawer ? 'chevron-up' : 'chevron-down'}
+        active={showToolchainDrawer}
+        title={toolchainSummaryTooltip}
+        on:click={() => (showToolchainDrawer = !showToolchainDrawer)}
+      >
+        <span class="tc-btn-dot" class:all-ok={toolchainReadyCount === toolchainPills.length}></span>
+        <span>{$t('ui.toolchain')}</span>
+        <span class="mono tabular-nums">{toolchainReadyCount}/{toolchainPills.length}</span>
+      </Button>
     {:else if section === 're-emulate'}
-      <div class="subtab-nav" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'emulate'}
-          class="subtab-btn"
-          class:active={subTab === 'emulate'}
-          on:click={() => goSubTab('emulate')}
-        >
-          <Icon name="play" size={13} />
-          <span>{$t('reLab.tabs.emulate')}</span>
-          {#if isJobRunning}
-            <span class="live-dot"></span>
-          {/if}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'exectrace'}
-          class="subtab-btn"
-          class:active={subTab === 'exectrace'}
-          on:click={() => goSubTab('exectrace')}
-        >
-          <Icon name="activity" size={13} />
-          <span>{$t('reLab.tabs.exectrace')}</span>
-          {#if traceSessions.length > 0}
-            <span class="tab-cnt mono tabular-nums">{traceSessions.length}</span>
-          {/if}
-        </button>
-      </div>
+      <SegmentedTabs
+        items={emulateSubTabs}
+        active={subTab}
+        variant="segmented"
+        size="sm"
+        on:change={(e) => goSubTab(e.detail.id)}
+      />
 
       <div class="strip-spacer"></div>
 
-      <div class="toolchain-strip">
-        <span class="strip-label">{$t('reLab.toolchain.label')}</span>
-        <div class="tc-pills">
-          {#each emulateToolchainPills as pill (pill.key)}
-            <button
-              type="button"
-              class="tc-pill"
-              class:ready={pill.ready}
-              title={tooltipForTool(pill)}
-              on:click={() => (showToolchainDrawer = !showToolchainDrawer)}
-            >
-              <span class="tc-dot"></span>
-              <span class="mono">{pill.label}</span>
-            </button>
-          {/each}
-        </div>
-        <Button
-          variant="ghost"
-          size="xs"
-          icon="refresh"
-          iconOnly
-          loading={probingToolchain}
-          title={$t('reLab.toolchain.reprobe')}
-          on:click={() => loadToolchain(true)}
-        />
-        <Button
-          variant="secondary"
-          size="xs"
-          icon="settings"
-          active={showToolchainDrawer}
-          on:click={() => (showToolchainDrawer = !showToolchainDrawer)}
-        >
-          {$t('reLab.toolchain.configBtn')}
-        </Button>
-      </div>
+      <Button
+        variant="secondary"
+        size="xs"
+        icon="sliders"
+        iconRight={showToolchainDrawer ? 'chevron-up' : 'chevron-down'}
+        active={showToolchainDrawer}
+        title={toolchainSummaryTooltip}
+        on:click={() => (showToolchainDrawer = !showToolchainDrawer)}
+      >
+        <span class="tc-btn-dot" class:all-ok={toolchainReadyCount === toolchainPills.length}></span>
+        <span>{$t('ui.toolchain')}</span>
+        <span class="mono tabular-nums">{toolchainReadyCount}/{toolchainPills.length}</span>
+      </Button>
     {:else if section === 're-defense'}
-      <div class="subtab-nav" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={deobfView === 'audit'}
-          class="subtab-btn"
-          class:active={deobfView === 'audit'}
-          on:click={() => (deobfView = 'audit')}
-        >
-          <Icon name="shield" size={13} />
-          <span>{$t('reLab.deobf.views.audit')}</span>
-          {#if protectionReport}
-            <span class="tab-cnt mono tabular-nums">{riskScore}</span>
-          {/if}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={deobfView === 'scripts'}
-          class="subtab-btn"
-          class:active={deobfView === 'scripts'}
-          on:click={() => (deobfView = 'scripts')}
-        >
-          <Icon name="code" size={13} />
-          <span>{$t('reLab.deobf.views.scripts')}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={deobfView === 'vmp_trace'}
-          class="subtab-btn"
-          class:active={deobfView === 'vmp_trace'}
-          on:click={() => (deobfView = 'vmp_trace')}
-        >
-          <Icon name="radar" size={13} />
-          <span>{$t('reLab.deobf.views.vmpTrace')}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={deobfView === 'tls'}
-          class="subtab-btn"
-          class:active={deobfView === 'tls'}
-          on:click={() => {
-            deobfView = 'tls'
+      <SegmentedTabs
+        items={defenseSubTabs}
+        active={deobfView}
+        variant="segmented"
+        size="sm"
+        on:change={(e) => {
+          deobfView = e.detail.id
+          if (e.detail.id === 'tls') {
             if (!tlsApkPath && scanPath) tlsApkPath = scanPath
             if (!tlsProfiles.length) loadTlsEnvironment()
-          }}
-        >
-          <Icon name="lock" size={13} />
-          <span>{$t('reLab.deobf.views.tls')}</span>
-        </button>
-      </div>
+          }
+        }}
+      />
 
       <div class="strip-spacer"></div>
 
@@ -4436,44 +4563,13 @@
         </div>
       {/if}
     {:else if section === 're-crypto'}
-      <div class="subtab-nav" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={cryptoMode === 'pipeline'}
-          class="subtab-btn"
-          class:active={cryptoMode === 'pipeline'}
-          on:click={() => (cryptoMode = 'pipeline')}
-        >
-          <Icon name="sparkles" size={13} />
-          <span>{$t('reLab.cryptolab.modes.pipeline')}</span>
-          {#if cryptoSteps.length > 0}
-            <span class="tab-cnt mono tabular-nums">{cryptoSteps.length}</span>
-          {/if}
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={cryptoMode === 'protobuf'}
-          class="subtab-btn"
-          class:active={cryptoMode === 'protobuf'}
-          on:click={() => (cryptoMode = 'protobuf')}
-        >
-          <Icon name="layers" size={13} />
-          <span>{$t('reLab.cryptolab.modes.protobuf')}</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={cryptoMode === 'dfa'}
-          class="subtab-btn"
-          class:active={cryptoMode === 'dfa'}
-          on:click={() => (cryptoMode = 'dfa')}
-        >
-          <Icon name="key" size={13} />
-          <span>{$t('reLab.cryptolab.modes.dfa')}</span>
-        </button>
-      </div>
+      <SegmentedTabs
+        items={cryptoSubTabs}
+        active={cryptoMode}
+        variant="segmented"
+        size="sm"
+        on:change={(e) => (cryptoMode = e.detail.id)}
+      />
 
       <div class="strip-spacer"></div>
 
@@ -4504,104 +4600,20 @@
   </header>
 
   <!-- Collapsible Host Toolchain Config Drawer -->
-  {#if showToolchainDrawer}
-    <section class="drawer-panel cap-card">
-      <div class="drawer-head">
-        <div>
-          <div class="drawer-title">{$t('reLab.toolchain.title')}</div>
-          <div class="drawer-sub">{$t('reLab.toolchain.subtitle')}</div>
-        </div>
-        <Button variant="ghost" size="xs" icon="x" on:click={() => (showToolchainDrawer = false)}>
-          {$t('common.actions.close')}
-        </Button>
-      </div>
-
-      <div class="drawer-grid three-col">
-        <label class="d-field">
-          <span>{$t('reLab.toolchain.r2Path')}</span>
-          <input type="text" class="cap-input mono" bind:value={tcForm.r2_path} placeholder={toolchain?.r2?.path || $t('reLab.toolchain.r2Placeholder')} />
-        </label>
-        <label class="d-field">
-          <span>{$t('reLab.toolchain.javaPath')}</span>
-          <input type="text" class="cap-input mono" bind:value={tcForm.java_path} placeholder={toolchain?.java?.path || $t('reLab.toolchain.javaPlaceholder')} />
-        </label>
-        <label class="d-field">
-          <span>{$t('reLab.toolchain.mvnPath')}</span>
-          <input type="text" class="cap-input mono" bind:value={tcForm.mvn_path} placeholder={toolchain?.mvn?.path || $t('reLab.toolchain.mvnPlaceholder')} />
-        </label>
-        <label class="d-field">
-          <span>{$t('reLab.toolchain.unidbgDir')}</span>
-          <input type="text" class="cap-input mono" bind:value={tcForm.unidbg_dir} placeholder={toolchain?.unidbg?.path || $t('reLab.toolchain.unidbgPlaceholder')} />
-        </label>
-        <label class="d-field">
-          <span>{$t('reLab.toolchain.pythonPath')}</span>
-          <input type="text" class="cap-input mono" bind:value={tcForm.python_path} placeholder={toolchain?.python?.path || $t('reLab.toolchain.pythonPlaceholder')} />
-        </label>
-        <label class="d-field">
-          <span>{$t('reLab.toolchain.qilingPythonPath')}</span>
-          <input type="text" class="cap-input mono" bind:value={tcForm.qiling_python_path} placeholder={toolchain?.qiling?.path || $t('reLab.toolchain.qilingPythonPlaceholder')} />
-        </label>
-        <label class="d-field">
-          <span>{$t('reLab.toolchain.angrPythonPath')}</span>
-          <input type="text" class="cap-input mono" bind:value={tcForm.angr_python_path} placeholder={toolchain?.angr?.path || $t('reLab.toolchain.angrPythonPlaceholder')} />
-        </label>
-        <label class="d-field">
-          <span>{$t('reLab.toolchain.qilingRootfs')}</span>
-          <input type="text" class="cap-input mono" bind:value={tcForm.qiling_rootfs} placeholder={toolchain?.qiling_rootfs || $t('reLab.toolchain.qilingPlaceholder')} />
-        </label>
-        <div class="d-field">
-          <span>{$t('reLab.toolchain.jadxPath')}</span>
-          <div class="inline-action-row">
-            <input type="text" class="cap-input mono flex-1" bind:value={tcForm.jadx_path} placeholder={jadxInfo?.path || $t('reLab.toolchain.jadxPlaceholder')} />
-            <Button variant="secondary" size="xs" icon="folder" title={$t('reLab.toolchain.browseBtn')} on:click={() => pickNativeFile($t('reLab.toolchain.jadxPath'), '*', (p) => { tcForm = { ...tcForm, jadx_path: p } })}>
-              {$t('reLab.toolchain.browseBtn')}
-            </Button>
-          </div>
-        </div>
-      </div>
-
-      <div class="tc-detail-row">
-        {#each toolchainPills as pill (pill.key)}
-          <div class="tc-stat-chip" title={tooltipForTool(pill)}>
-            <Badge variant={pill.ready ? 'success' : 'neutral'} size="xs" dot>{pill.label}</Badge>
-            <span class="mono truncate">
-              {pill.info?.version || pill.info?.issue || '—'}{#if (pill.key === 'qiling' || pill.key === 'angr') && pill.ready && pill.info?.path} · {pill.info.path}{/if}
-            </span>
-          </div>
-        {/each}
-        {#if toolchain?.unidbg_mode}
-          <Badge variant="accent" size="xs" mono>{$t('reLab.toolchain.unidbgModeLabel', { mode: toolchain.unidbg_mode })}</Badge>
-        {/if}
-        {#if toolchain?.unidbg_jars?.length > 0}
-          <Badge variant="info" size="xs" mono>{$t('reLab.toolchain.jarsFound', { count: toolchain.unidbg_jars.length })}</Badge>
-        {/if}
-      </div>
-
-      {#if toolchain?.issues?.length > 0}
-        <div class="issues-box">
-          {#each toolchain.issues as iss, i (i)}
-            <div class="issue-line">
-              <Icon name="alert-triangle" size={12} />
-              <span>{iss}</span>
-            </div>
-          {/each}
-        </div>
-      {/if}
-
-      <div class="drawer-foot">
-        <span class="hint-muted mono">
-          javac: {toolchain?.javac_path || '—'} · qiling: {toolchain?.qiling?.path || toolchain?.python?.path || '—'} · angr: {toolchain?.angr?.path || toolchain?.python?.path || '—'}
-        </span>
-        <div class="strip-spacer"></div>
-        <Button variant="secondary" size="xs" icon="refresh" loading={probingToolchain} on:click={() => loadToolchain(true)}>
-          {$t('reLab.toolchain.reprobe')}
-        </Button>
-        <Button variant="primary" size="xs" icon="check" loading={savingToolchain} on:click={saveToolchainConfig}>
-          {$t('reLab.toolchain.saveProbe')}
-        </Button>
-      </div>
-    </section>
-  {/if}
+  <REToolchainDrawer
+    bind:open={showToolchainDrawer}
+    bind:tcForm
+    {toolchain}
+    {jadxInfo}
+    pills={toolchainPills}
+    probing={probingToolchain || probingJadx}
+    saving={savingToolchain}
+    on:reprobe={() => {
+      loadToolchain(true)
+      detectJadx()
+    }}
+    on:save={saveToolchainConfig}
+  />
 
   <!-- ==================== 2. WORKSPACE CONTENT ==================== -->
   <div class="relab-body">
@@ -4612,39 +4624,40 @@
       <div class="subtab-pane">
         <!-- Binary Path Bar -->
         <section class="action-bar">
-          <div class="input-with-icon wide">
-            <Icon name="file-code" size={13} />
-            <input
-              type="text"
-              class="cap-input mono flex-1"
-              class:privacy-blur-target={$privacyConfig.enabled && Boolean(binaryPath)}
+          <!-- svelte-ignore a11y-no-static-element-interactions -->
+          <div class="path-field-wide" on:keydown={(e) => { if (e.key === 'Enter') smartAnalyzeBinary() }}>
+            <PathPickerInput
               bind:value={binaryPath}
+              mode="file"
+              size="sm"
+              icon="file-code"
+              title="Select Binary / .so / Mach-O / .ipa"
+              exts={['so', 'elf', 'dylib', 'ipa', 'bin', 'macho']}
               placeholder={$t('reLab.native.pathPlaceholder')}
-              on:keydown={(e) => { if (e.key === 'Enter') analyzeBinary() }}
-            />
-            <Button
-              variant="ghost"
-              size="xs"
-              icon="folder"
-              iconOnly
-              title={$t('reLab.toolchain.browseBtn')}
-              on:click={() => pickNativeFile('Select Binary / .so / Mach-O / .ipa', '*.so;*.elf;*.dylib;*.ipa;*.bin;*', (p) => { binaryPath = p })}
+              {caseApkPath}
+              showReveal={true}
+              on:pick={(e) => handleBinaryPathPicked(e.detail.value)}
             />
           </div>
-          <Button variant="primary" size="sm" icon="search" loading={analyzingBinary} on:click={() => { nativeMode = 'r2'; analyzeBinary() }}>
-            {analyzingBinary ? $t('reLab.native.analyzing') : $t('reLab.native.analyzeBtn')}
+          <Button
+            variant="primary"
+            size="sm"
+            icon="search"
+            loading={analyzingBinary || analyzingIOS}
+            on:click={smartAnalyzeBinary}
+          >
+            {analyzingBinary
+              ? $t('reLab.native.analyzing')
+              : analyzingIOS
+                ? $t('reLab.native.ios.analyzing')
+                : $t('reLab.native.analyzeBtn')}
           </Button>
-          <Button variant="secondary" size="sm" icon="smartphone" loading={analyzingIOS} on:click={analyzeIOSBinary}>
-            {analyzingIOS ? $t('reLab.native.ios.analyzing') : $t('reLab.native.ios.analyzeBtn')}
-          </Button>
-          <div class="seg-toggle">
-            <button type="button" class="seg-btn" class:active={nativeMode === 'r2'} on:click={() => (nativeMode = 'r2')}>
-              {$t('reLab.native.ios.modeR2')}
-            </button>
-            <button type="button" class="seg-btn" class:active={nativeMode === 'ios'} on:click={() => (nativeMode = 'ios')}>
-              {$t('reLab.native.ios.modeIOS')}
-            </button>
-          </div>
+          <SegmentedTabs
+            items={nativeModeTabs}
+            bind:active={nativeMode}
+            variant="segmented"
+            size="xs"
+          />
           <Button
             variant="secondary"
             size="sm"
@@ -4659,176 +4672,200 @@
           </Button>
           {#if binaryAnalysis && nativeMode === 'r2'}
             <span class="v-sep"></span>
-            <Button variant="secondary" size="sm" icon="shield" on:click={sendBinaryToProtectionScan}>
-              {$t('reLab.native.scanDeobfBtn')}
-            </Button>
-            <Button variant="subtle" size="sm" icon="play" on:click={() => emulateFunctionIn('unidbg')}>
-              Unidbg
-            </Button>
-            <Button variant="subtle" size="sm" icon="cpu" on:click={() => emulateFunctionIn('qiling')}>
-              Qiling
-            </Button>
-            <Button variant="subtle" size="sm" icon="sparkles" on:click={() => emulateFunctionIn('angr')}>
-              angr
-            </Button>
+            <REHandoffBar
+              size="sm"
+              maxVisible={2}
+              actions={[
+                {
+                  id: 'scan-deobf',
+                  label: $t('reLab.native.scanDeobfBtn'),
+                  icon: 'shield',
+                  primary: true,
+                  onClick: sendBinaryToProtectionScan,
+                },
+                {
+                  id: 'emu-unidbg',
+                  label: 'Unidbg',
+                  icon: 'play',
+                  primary: true,
+                  onClick: () => emulateFunctionIn('unidbg'),
+                },
+                {
+                  id: 'emu-qiling',
+                  label: 'Qiling',
+                  icon: 'cpu',
+                  onClick: () => emulateFunctionIn('qiling'),
+                },
+                {
+                  id: 'emu-angr',
+                  label: 'angr',
+                  icon: 'sparkles',
+                  onClick: () => emulateFunctionIn('angr'),
+                },
+                {
+                  id: 'pin-bin-note',
+                  label: $t('reLab.native.inspector.pinNote'),
+                  icon: 'bookmark',
+                  onClick: pinBinarySummaryToNotes,
+                },
+              ]}
+            />
           {/if}
         </section>
 
         <!-- Collapsible Symbol Bridge Drawer (IDA / Ghidra / JSON) -->
-        {#if showSymbolBridgeDrawer}
-          <section class="drawer-panel cap-card">
-            <div class="drawer-head">
-              <div>
-                <div class="drawer-title">{$t('reLab.native.symbolBridge.title')}</div>
-                <div class="drawer-sub">{$t('reLab.native.symbolBridge.subtitle')}</div>
-              </div>
-              <div class="ph-right">
-                <div class="seg-toggle">
-                  <button type="button" class="seg-btn" class:active={symBridgeTab === 'export'} on:click={() => (symBridgeTab = 'export')}>
-                    {$t('reLab.native.symbolBridge.exportTab')}
-                  </button>
-                  <button type="button" class="seg-btn" class:active={symBridgeTab === 'import'} on:click={() => (symBridgeTab = 'import')}>
-                    {$t('reLab.native.symbolBridge.importTab')}
-                  </button>
-                </div>
-                <Button variant="ghost" size="xs" icon="x" on:click={() => (showSymbolBridgeDrawer = false)}>
-                  {$t('common.actions.close')}
-                </Button>
-              </div>
-            </div>
+        <div class="sub-drawer-wrap" class:is-open={showSymbolBridgeDrawer}>
+          <CollapsibleDrawer
+            bind:open={showSymbolBridgeDrawer}
+            title={$t('reLab.native.symbolBridge.title')}
+            subtitle={$t('reLab.native.symbolBridge.subtitle')}
+            icon="link"
+            maxHeight="52vh"
+            compact
+          >
+            <svelte:fragment slot="headerActions">
+              <SegmentedTabs items={symBridgeTabs} bind:active={symBridgeTab} variant="segmented" size="xs" />
+            </svelte:fragment>
 
             {#if symBridgeTab === 'export'}
-              <div class="drawer-grid four-col">
-                <label class="d-field">
-                  <span>{$t('reLab.native.symbolBridge.formatLabel')}</span>
-                  <select class="cap-input mono" bind:value={symExportFormat}>
-                    <option value="ida">{$t('reLab.native.symbolBridge.formatIda')}</option>
-                    <option value="ghidra">{$t('reLab.native.symbolBridge.formatGhidra')}</option>
-                    <option value="json">{$t('reLab.native.symbolBridge.formatJson')}</option>
-                  </select>
-                </label>
-                <label class="d-field">
-                  <span>{$t('reLab.native.symbolBridge.imageBase')}</span>
-                  <input type="text" class="cap-input mono" bind:value={symImageBase} placeholder="0x0" />
-                </label>
-                <label class="d-field">
-                  <span>{$t('reLab.native.symbolBridge.addCommentAddr')}</span>
-                  <input type="text" class="cap-input mono" bind:value={symNewCmtAddr} placeholder={functionDetail?.addr || '0x1000'} />
-                </label>
-                <label class="d-field">
-                  <span>{$t('reLab.native.symbolBridge.addCommentText')}</span>
-                  <div class="inline-action-row">
-                    <input
-                      type="text"
-                      class="cap-input flex-1"
-                      bind:value={symNewCmtText}
-                      placeholder="AES key schedule"
-                      on:keydown={(e) => { if (e.key === 'Enter') addCustomSymbolComment() }}
-                    />
-                    <Button variant="secondary" size="xs" icon="plus" on:click={addCustomSymbolComment}>
-                      {$t('reLab.native.symbolBridge.addCommentBtn')}
-                    </Button>
-                  </div>
-                </label>
-              </div>
-
-              <div class="drawer-foot">
-                <span class="hint-muted mono">
-                  funcs: {(binaryAnalysis?.functions?.length || 0) + (binaryAnalysis?.exports?.length || 0)} · comments: {symCustomComments.length + (importedSymbolBundle?.comments?.length || 0)} · jni: {jadxLinkReport?.bindings?.length || importedSymbolBundle?.jni_bindings?.length || 0}
-                </span>
-                {#if symCustomComments.length > 0}
-                  <Button variant="ghost" size="xs" icon="trash" on:click={clearCustomSymbolComments}>
-                    {$t('reLab.native.symbolBridge.clearCommentsBtn')} ({symCustomComments.length})
-                  </Button>
-                {/if}
-                <div class="strip-spacer"></div>
-                {#if symExportOutput}
-                  <Button variant="secondary" size="xs" icon="copy" on:click={() => copyToClipboard(symExportOutput, translate('reLab.toast.copied'))}>
-                    {$t('common.actions.copy')}
-                  </Button>
-                  <Button variant="secondary" size="xs" icon="download" on:click={downloadSymbolBridge}>
-                    {$t('reLab.native.symbolBridge.downloadBtn')}
-                  </Button>
-                {/if}
-                <Button variant="primary" size="xs" icon="sparkles" loading={exportingSymbols} on:click={exportSymbolBridge}>
-                  {$t('reLab.native.symbolBridge.exportBtn')}
-                </Button>
-              </div>
-
-              {#if symExportOutput}
-                <pre class="collector-code mono">{symExportOutput}</pre>
-              {/if}
-            {:else}
-              <textarea
-                class="cap-textarea mono"
-                rows="4"
-                bind:value={symImportRaw}
-                placeholder={$t('reLab.native.symbolBridge.importPlaceholder')}
-              ></textarea>
-              <div class="drawer-foot">
-                {#if importedSymbolBundle}
-                  <Badge variant="success" size="xs" mono>
-                    {$t('reLab.native.symbolBridge.importedSummary', {
-                      binary: importedSymbolBundle.binary_name || 'binary',
-                      funcs: importedSymbolBundle.functions?.length || 0,
-                      comments: importedSymbolBundle.comments?.length || 0,
-                      jni: importedSymbolBundle.jni_bindings?.length || 0,
-                    })}
-                  </Badge>
-                {/if}
-                <div class="strip-spacer"></div>
-                {#if importedSymbolBundle}
-                  <Button variant="success" size="xs" icon="check" on:click={applyImportedSymbols}>
-                    {$t('reLab.native.symbolBridge.applyBtn')}
-                  </Button>
-                {/if}
-                <Button variant="primary" size="xs" icon="upload" loading={importingSymbols} disabled={!symImportRaw.trim()} on:click={importSymbolBridge}>
-                  {$t('reLab.native.symbolBridge.importBtn')}
-                </Button>
-              </div>
-              {#if importedSymbolBundle && (importedSymbolBundle.functions?.length > 0 || importedSymbolBundle.comments?.length > 0)}
-                <div class="table-wrap compact-table-box">
-                  <table class="data-table mono">
-                    <thead>
-                      <tr>
-                        <th>Addr</th>
-                        <th>Symbol / Comment</th>
-                        <th>Type</th>
-                        <th></th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {#each (importedSymbolBundle.functions || []).slice(0, 40) as fn, idx (`impfn:${fn.address}:${idx}`)}
-                        <tr>
-                          <td class="accent-txt">{fn.address}</td>
-                          <td class="bold">{fn.name}{fn.comment ? ` — ${fn.comment}` : ''}</td>
-                          <td><Badge variant="info" size="xs" mono>{fn.type || 'function'}</Badge></td>
-                          <td>
-                            <Button variant="ghost" size="xs" on:click={() => { nativeMode = 'r2'; inspectFunction(fn.address, fn.name) }}>
-                              Inspect
-                            </Button>
-                          </td>
-                        </tr>
-                      {/each}
-                      {#each (importedSymbolBundle.comments || []).slice(0, 40) as cmt, idx (`impcmt:${cmt.address}:${idx}`)}
-                        <tr>
-                          <td class="accent-txt">{cmt.address}</td>
-                          <td>{cmt.text}</td>
-                          <td><Badge variant="neutral" size="xs" mono>comment</Badge></td>
-                          <td>
-                            <Button variant="ghost" size="xs" on:click={() => { nativeMode = 'r2'; inspectFunction(cmt.address, cmt.address) }}>
-                              Inspect
-                            </Button>
-                          </td>
-                        </tr>
-                      {/each}
-                    </tbody>
-                  </table>
+              <div class="drawer-stack">
+                <div class="drawer-grid four-col">
+                  <label class="d-field">
+                    <span>{$t('reLab.native.symbolBridge.formatLabel')}</span>
+                    <select class="cap-input mono" bind:value={symExportFormat}>
+                      <option value="ida">{$t('reLab.native.symbolBridge.formatIda')}</option>
+                      <option value="ghidra">{$t('reLab.native.symbolBridge.formatGhidra')}</option>
+                      <option value="json">{$t('reLab.native.symbolBridge.formatJson')}</option>
+                    </select>
+                  </label>
+                  <label class="d-field">
+                    <span>{$t('reLab.native.symbolBridge.imageBase')}</span>
+                    <input type="text" class="cap-input mono" bind:value={symImageBase} placeholder="0x0" />
+                  </label>
+                  <label class="d-field">
+                    <span>{$t('reLab.native.symbolBridge.addCommentAddr')}</span>
+                    <input type="text" class="cap-input mono" bind:value={symNewCmtAddr} placeholder={functionDetail?.addr || '0x1000'} />
+                  </label>
+                  <label class="d-field">
+                    <span>{$t('reLab.native.symbolBridge.addCommentText')}</span>
+                    <div class="inline-action-row">
+                      <input
+                        type="text"
+                        class="cap-input flex-1"
+                        bind:value={symNewCmtText}
+                        placeholder="AES key schedule"
+                        on:keydown={(e) => { if (e.key === 'Enter') addCustomSymbolComment() }}
+                      />
+                      <Button variant="secondary" size="xs" icon="plus" on:click={addCustomSymbolComment}>
+                        {$t('reLab.native.symbolBridge.addCommentBtn')}
+                      </Button>
+                    </div>
+                  </label>
                 </div>
-              {/if}
+
+                <div class="drawer-foot">
+                  <span class="hint-muted mono">
+                    funcs: {(binaryAnalysis?.functions?.length || 0) + (binaryAnalysis?.exports?.length || 0)} · comments: {symCustomComments.length + (importedSymbolBundle?.comments?.length || 0)} · jni: {jadxLinkReport?.bindings?.length || importedSymbolBundle?.jni_bindings?.length || 0}
+                  </span>
+                  {#if symCustomComments.length > 0}
+                    <Button variant="ghost" size="xs" icon="trash" on:click={clearCustomSymbolComments}>
+                      {$t('reLab.native.symbolBridge.clearCommentsBtn')} ({symCustomComments.length})
+                    </Button>
+                  {/if}
+                  <div class="strip-spacer"></div>
+                  {#if symExportOutput}
+                    <Button variant="secondary" size="xs" icon="download" on:click={downloadSymbolBridge}>
+                      {$t('reLab.native.symbolBridge.downloadBtn')}
+                    </Button>
+                  {/if}
+                  <Button variant="primary" size="xs" icon="sparkles" loading={exportingSymbols} on:click={exportSymbolBridge}>
+                    {$t('reLab.native.symbolBridge.exportBtn')}
+                  </Button>
+                </div>
+
+                {#if symExportOutput}
+                  <CodePayloadViewer
+                    content={symExportOutput}
+                    language={symExportFormat === 'json' ? 'json' : 'python'}
+                    filename={symbolBridgeFilename}
+                    maxHeight="200px"
+                    compact
+                  />
+                {/if}
+              </div>
+            {:else}
+              <div class="drawer-stack">
+                <textarea
+                  class="cap-textarea mono"
+                  rows="4"
+                  bind:value={symImportRaw}
+                  placeholder={$t('reLab.native.symbolBridge.importPlaceholder')}
+                ></textarea>
+                <div class="drawer-foot">
+                  {#if importedSymbolBundle}
+                    <Badge variant="success" size="xs" mono>
+                      {$t('reLab.native.symbolBridge.importedSummary', {
+                        binary: importedSymbolBundle.binary_name || 'binary',
+                        funcs: importedSymbolBundle.functions?.length || 0,
+                        comments: importedSymbolBundle.comments?.length || 0,
+                        jni: importedSymbolBundle.jni_bindings?.length || 0,
+                      })}
+                    </Badge>
+                  {/if}
+                  <div class="strip-spacer"></div>
+                  {#if importedSymbolBundle}
+                    <Button variant="success" size="xs" icon="check" on:click={applyImportedSymbols}>
+                      {$t('reLab.native.symbolBridge.applyBtn')}
+                    </Button>
+                  {/if}
+                  <Button variant="primary" size="xs" icon="upload" loading={importingSymbols} disabled={!symImportRaw.trim()} on:click={importSymbolBridge}>
+                    {$t('reLab.native.symbolBridge.importBtn')}
+                  </Button>
+                </div>
+                {#if importedSymbolBundle && (importedSymbolBundle.functions?.length > 0 || importedSymbolBundle.comments?.length > 0)}
+                  <div class="table-wrap compact-table-box">
+                    <table class="data-table mono">
+                      <thead>
+                        <tr>
+                          <th>Addr</th>
+                          <th>Symbol / Comment</th>
+                          <th>Type</th>
+                          <th></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {#each (importedSymbolBundle.functions || []).slice(0, 40) as fn, idx (`impfn:${fn.address}:${idx}`)}
+                          <tr>
+                            <td class="accent-txt">{fn.address}</td>
+                            <td class="bold">{fn.name}{fn.comment ? ` — ${fn.comment}` : ''}</td>
+                            <td><Badge variant="info" size="xs" mono>{fn.type || 'function'}</Badge></td>
+                            <td>
+                              <Button variant="ghost" size="xs" on:click={() => { nativeMode = 'r2'; inspectFunction(fn.address, fn.name) }}>
+                                Inspect
+                              </Button>
+                            </td>
+                          </tr>
+                        {/each}
+                        {#each (importedSymbolBundle.comments || []).slice(0, 40) as cmt, idx (`impcmt:${cmt.address}:${idx}`)}
+                          <tr>
+                            <td class="accent-txt">{cmt.address}</td>
+                            <td>{cmt.text}</td>
+                            <td><Badge variant="neutral" size="xs" mono>comment</Badge></td>
+                            <td>
+                              <Button variant="ghost" size="xs" on:click={() => { nativeMode = 'r2'; inspectFunction(cmt.address, cmt.address) }}>
+                                Inspect
+                              </Button>
+                            </td>
+                          </tr>
+                        {/each}
+                      </tbody>
+                    </table>
+                  </div>
+                {/if}
+              </div>
             {/if}
-          </section>
-        {/if}
+          </CollapsibleDrawer>
+        </div>
 
         <!-- VIEW: iOS Mach-O / IPA Static Inspector -->
         {#if nativeMode === 'ios'}
@@ -4872,34 +4909,52 @@
                 <Badge variant={iosReport.arc ? 'success' : 'warning'} size="xs" mono>{$t('reLab.native.ios.arc')}: {iosReport.arc ? 'ON' : 'OFF'}</Badge>
                 <Badge variant={iosReport.stack_canary ? 'success' : 'warning'} size="xs" mono>{$t('reLab.native.mitigations.canary')}: {iosReport.stack_canary ? 'ON' : 'OFF'}</Badge>
                 <span class="v-sep"></span>
-                <Button variant="primary" size="xs" icon="play" loading={generatingIOSHarness} on:click={generateUnidbgIOSHarness}>
-                  {$t('reLab.native.ios.harnessBtn')}
-                </Button>
-                <Button variant="secondary" size="xs" icon="shield" loading={generatingIOSStealth} on:click={generateIOSStealthScript}>
-                  {$t('reLab.native.ios.stealthBtn')}
-                </Button>
-                <Button variant="secondary" size="xs" icon="zap" on:click={hookIOSTargetInFrida}>
-                  {$t('reLab.native.ios.hookFridaBtn')}
-                </Button>
-                <Button
-                  variant="subtle"
+                <REHandoffBar
                   size="xs"
-                  icon="pin"
-                  on:click={() =>
-                    pinFindingTo3DBlackboard({
-                      phase: 'static_analysis',
-                      kind: 'finding',
-                      title: iosReport.main_binary_name || iosReport.file_name || 'iOS Binary',
-                      value: iosTargetObjCClass
-                        ? `[${iosTargetObjCClass} ${iosTargetObjCSelector || '*'}]`
-                        : (iosTargetSymbol || iosReport.info_plist?.bundle_id || iosReport.file_path || ''),
-                      detail: `${iosReport.file_kind || 'macho'} · ${iosReport.objc_classes?.length || 0} ObjC classes · FairPlay=${iosReport.fairplay_encrypted ? 'ENCRYPTED' : 'CLEAR'}`,
-                      module: 're-static',
-                      artifactPath: iosReport.file_path || binaryPath,
-                    })}
-                >
-                  {$t('reLab.native.ios.pin3dBtn')}
-                </Button>
+                  maxVisible={2}
+                  actions={[
+                    {
+                      id: 'ios-harness',
+                      label: $t('reLab.native.ios.harnessBtn'),
+                      icon: 'play',
+                      tone: 'primary',
+                      primary: true,
+                      loading: generatingIOSHarness,
+                      onClick: generateUnidbgIOSHarness,
+                    },
+                    {
+                      id: 'ios-frida',
+                      label: $t('reLab.native.ios.hookFridaBtn'),
+                      icon: 'zap',
+                      primary: true,
+                      onClick: hookIOSTargetInFrida,
+                    },
+                    {
+                      id: 'ios-stealth',
+                      label: $t('reLab.native.ios.stealthBtn'),
+                      icon: 'shield',
+                      loading: generatingIOSStealth,
+                      onClick: generateIOSStealthScript,
+                    },
+                    {
+                      id: 'ios-pin3d',
+                      label: $t('reLab.native.ios.pin3dBtn'),
+                      icon: 'pin',
+                      onClick: () =>
+                        pinFindingTo3DBlackboard({
+                          phase: 'static_analysis',
+                          kind: 'finding',
+                          title: iosReport.main_binary_name || iosReport.file_name || 'iOS Binary',
+                          value: iosTargetObjCClass
+                            ? `[${iosTargetObjCClass} ${iosTargetObjCSelector || '*'}]`
+                            : (iosTargetSymbol || iosReport.info_plist?.bundle_id || iosReport.file_path || ''),
+                          detail: `${iosReport.file_kind || 'macho'} · ${iosReport.objc_classes?.length || 0} ObjC classes · FairPlay=${iosReport.fairplay_encrypted ? 'ENCRYPTED' : 'CLEAR'}`,
+                          module: 're-static',
+                          artifactPath: iosReport.file_path || binaryPath,
+                        }),
+                    },
+                  ]}
+                />
               </div>
             </section>
 
@@ -4907,34 +4962,11 @@
               <SplitPane direction="horizontal" initialSize={38} minPrimary={24} minSecondary={40} storageKey="cap.relab.ios.hsplit">
                 <!-- LEFT: Searchable ObjC Classes / Selectors / Exports / Dylibs -->
                 <div slot="primary" class="panel-col surface">
-                  <div class="inner-tabs">
-                    {#each [
-                      { id: 'objc_classes', count: iosReport.objc_classes?.length || 0 },
-                      { id: 'objc_selectors', count: iosReport.objc_selectors?.length || 0 },
-                      { id: 'exports', count: iosReport.exported_symbols?.length || 0 },
-                      { id: 'dylibs', count: (iosReport.linked_dylibs?.length || 0) + (iosReport.frameworks?.length || 0) },
-                    ] as tab (tab.id)}
-                      <button
-                        type="button"
-                        class="itab"
-                        class:active={iosLeftTab === tab.id}
-                        on:click={() => (iosLeftTab = tab.id)}
-                      >
-                        <span>{$t(`reLab.native.ios.tabs.${tab.id}`)}</span>
-                        <span class="itab-cnt mono tabular-nums">{tab.count}</span>
-                      </button>
-                    {/each}
+                  <div class="inner-tabs-bar">
+                    <SegmentedTabs items={iosLeftTabs} bind:active={iosLeftTab} variant="underline" size="xs" />
                   </div>
                   <div class="list-toolbar">
-                    <div class="search-box">
-                      <Icon name="search" size={12} />
-                      <input type="text" class="search-input" bind:value={iosSearch} placeholder={$t('reLab.native.ios.searchPlaceholder')} />
-                      {#if iosSearch}
-                        <button type="button" class="mini-icon-btn" title={$t('common.actions.clear')} aria-label={$t('common.actions.clear')} on:click={() => (iosSearch = '')}>
-                          <Icon name="x" size={11} />
-                        </button>
-                      {/if}
-                    </div>
+                    <SearchInput bind:value={iosSearch} placeholder={$t('reLab.native.ios.searchPlaceholder')} size="xs" />
                   </div>
                   <div class="list-scroll">
                     {#if filteredIOSItems.length === 0}
@@ -5146,41 +5178,12 @@
           <SplitPane direction="horizontal" initialSize={36} minPrimary={22} minSecondary={42} storageKey="cap.relab.native.hsplit">
             <!-- LEFT: Functions / Exports / Imports / Strings / XRefs -->
             <div slot="primary" class="panel-col surface">
-              <div class="inner-tabs">
-                {#each [
-                  { id: 'functions', count: nativeFunctions.length },
-                  { id: 'exports', count: nativeExports.length },
-                  { id: 'imports', count: nativeImports.length },
-                  { id: 'strings', count: nativeStrings.length },
-                  { id: 'xrefs', count: nativeXRefs.length },
-                ] as tab (tab.id)}
-                  <button
-                    type="button"
-                    class="itab"
-                    class:active={nativeLeftTab === tab.id}
-                    on:click={() => (nativeLeftTab = tab.id)}
-                  >
-                    <span>{$t(`reLab.native.tabs.${tab.id}`)}</span>
-                    <span class="itab-cnt mono tabular-nums">{tab.count}</span>
-                  </button>
-                {/each}
+              <div class="inner-tabs-bar">
+                <SegmentedTabs items={nativeLeftTabs} bind:active={nativeLeftTab} variant="underline" size="xs" />
               </div>
 
               <div class="list-toolbar">
-                <div class="search-box">
-                  <Icon name="search" size={12} />
-                  <input
-                    type="text"
-                    class="search-input"
-                    bind:value={nativeSearch}
-                    placeholder={$t('reLab.native.searchPlaceholder')}
-                  />
-                  {#if nativeSearch}
-                    <button type="button" class="mini-icon-btn" on:click={() => (nativeSearch = '')}>
-                      <Icon name="x" size={11} />
-                    </button>
-                  {/if}
-                </div>
+                <SearchInput bind:value={nativeSearch} placeholder={$t('reLab.native.searchPlaceholder')} size="xs" />
                 {#if nativeLeftTab === 'functions' || nativeLeftTab === 'exports'}
                   <button
                     type="button"
@@ -5251,7 +5254,7 @@
                     <button
                       type="button"
                       class="sym-row"
-                      on:click={() => copyToClipboard(st.value, translate('reLab.toast.copied'))}
+                      on:click={() => copyText(st.value)}
                     >
                       <span class="sym-addr mono tabular-nums">{st.addr || formatHex(st.offset)}</span>
                       <span class="sym-name mono truncate" title={st.value}>{st.value}</span>
@@ -5306,60 +5309,70 @@
                     </div>
 
                     <div class="ph-right">
-                      <div class="seg-toggle">
-                        <button type="button" class="seg-btn" class:active={funcViewTab === 'disasm'} on:click={() => (funcViewTab = 'disasm')}>
-                          {$t('reLab.native.inspector.disasmTab')}
-                        </button>
-                        <button type="button" class="seg-btn" class:active={funcViewTab === 'pseudoc'} on:click={() => (funcViewTab = 'pseudoc')}>
-                          {$t('reLab.native.inspector.pseudoCTab')}
-                        </button>
-                        <button type="button" class="seg-btn" class:active={funcViewTab === 'xrefs'} on:click={() => (funcViewTab = 'xrefs')}>
-                          {$t('reLab.native.inspector.xrefsTab')}
-                        </button>
-                      </div>
+                      <SegmentedTabs items={funcViewTabs} bind:active={funcViewTab} variant="segmented" size="xs" />
 
                       {#if functionDetail}
                         <span class="v-sep"></span>
-                        <span class="emulate-lbl">{$t('reLab.native.inspector.emulateIn')}</span>
-                        <Button variant="subtle" size="xs" on:click={() => emulateFunctionIn('unidbg', functionDetail)}>Unidbg</Button>
-                        <Button variant="subtle" size="xs" on:click={() => emulateFunctionIn('qiling', functionDetail)}>Qiling</Button>
-                        <Button variant="subtle" size="xs" on:click={() => emulateFunctionIn('angr', functionDetail)}>angr</Button>
-                        <Button variant="secondary" size="xs" icon="zap" on:click={() => hookNativeSymbolInFrida(functionDetail)}>
-                          {$t('reLab.native.inspector.hookFrida')}
-                        </Button>
-                        <Button
-                          variant="subtle"
+                        <REHandoffBar
                           size="xs"
-                          icon="pin"
-                          on:click={() =>
-                            pinFindingTo3DBlackboard({
-                              phase: 'static_analysis',
-                              kind: 'finding',
-                              title: functionDetail.name || functionDetail.addr || 'Native Function',
-                              value: functionDetail.addr ? `${functionDetail.addr} (${functionDetail.name || ''})` : (functionDetail.name || ''),
-                              detail: `${binaryAnalysis?.file_name || ''} · ${binaryAnalysis?.arch || ''} · ${functionDetail.size || 0}B`,
-                              module: 're-static',
-                              artifactPath: binaryAnalysis?.file_path || binaryPath,
-                            })}
-                        >
-                          {$t('reLab.native.inspector.pin3d')}
-                        </Button>
-                        <Button
-                          variant="subtle"
-                          size="xs"
-                          icon="bookmark"
-                          on:click={() => pinNativeFuncToNotes(functionDetail)}
-                        >
-                          {$t('reLab.native.inspector.pinNote')}
-                        </Button>
+                          maxVisible={2}
+                          actions={[
+                            {
+                              id: 'fn-frida',
+                              label: $t('reLab.native.inspector.hookFrida'),
+                              icon: 'zap',
+                              primary: true,
+                              onClick: () => hookNativeSymbolInFrida(functionDetail),
+                            },
+                            {
+                              id: 'fn-unidbg',
+                              label: 'Unidbg',
+                              icon: 'play',
+                              primary: true,
+                              onClick: () => emulateFunctionIn('unidbg', functionDetail),
+                            },
+                            {
+                              id: 'fn-qiling',
+                              label: 'Qiling',
+                              icon: 'cpu',
+                              onClick: () => emulateFunctionIn('qiling', functionDetail),
+                            },
+                            {
+                              id: 'fn-angr',
+                              label: 'angr',
+                              icon: 'sparkles',
+                              onClick: () => emulateFunctionIn('angr', functionDetail),
+                            },
+                            {
+                              id: 'fn-pin3d',
+                              label: $t('reLab.native.inspector.pin3d'),
+                              icon: 'pin',
+                              onClick: () =>
+                                pinFindingTo3DBlackboard({
+                                  phase: 'static_analysis',
+                                  kind: 'finding',
+                                  title: functionDetail.name || functionDetail.addr || 'Native Function',
+                                  value: functionDetail.addr ? `${functionDetail.addr} (${functionDetail.name || ''})` : (functionDetail.name || ''),
+                                  detail: `${binaryAnalysis?.file_name || ''} · ${binaryAnalysis?.arch || ''} · ${functionDetail.size || 0}B`,
+                                  module: 're-static',
+                                  artifactPath: binaryAnalysis?.file_path || binaryPath,
+                                }),
+                            },
+                            {
+                              id: 'fn-note',
+                              label: $t('reLab.native.inspector.pinNote'),
+                              icon: 'bookmark',
+                              onClick: () => pinNativeFuncToNotes(functionDetail),
+                            },
+                          ]}
+                        />
                         <Button
                           variant="ghost"
                           size="xs"
                           icon="copy"
                           on:click={() =>
-                            copyToClipboard(
-                              funcViewTab === 'pseudoc' ? (functionDetail.pseudo_c || '') : (functionDetail.disasm || ''),
-                              translate('reLab.toast.copied')
+                            copyText(
+                              funcViewTab === 'pseudoc' ? (functionDetail.pseudo_c || '') : (functionDetail.disasm || '')
                             )}
                         >
                           {$t('reLab.native.inspector.copyCode')}
@@ -5408,11 +5421,28 @@
                           </tbody>
                         </table>
                       {:else}
-                        <pre class="raw-code mono">{functionDetail.disasm || '—'}</pre>
+                        <div class="viewer-pad">
+                          <CodePayloadViewer
+                            content={functionDetail.disasm || ''}
+                            language="asm"
+                            searchable={true}
+                            filename={`${(functionDetail.name || 'disasm').replace(/[^a-zA-Z0-9._-]+/g, '_')}.asm`}
+                            maxHeight="none"
+                          />
+                        </div>
                       {/if}
                     {:else if funcViewTab === 'pseudoc'}
                       {#if functionDetail.pseudo_c}
-                        <pre class="raw-code mono">{functionDetail.pseudo_c}</pre>
+                        <div class="viewer-pad">
+                          <CodePayloadViewer
+                            content={functionDetail.pseudo_c}
+                            language="c"
+                            lineNumbers={true}
+                            searchable={true}
+                            filename={`${(functionDetail.name || 'pseudoc').replace(/[^a-zA-Z0-9._-]+/g, '_')}.c`}
+                            maxHeight="none"
+                          />
+                        </div>
                       {:else}
                         <EmptyState
                           icon="info"
@@ -5511,17 +5541,13 @@
                     {:else}
                       {#each r2History as entry (entry.id)}
                         <div class="r2-entry">
-                          <div class="r2-entry-cmd">
-                            <span>[0x00000000]&gt; {entry.cmd}</span>
-                            {#if entry.elapsed_ms > 0}
-                              <span class="meta-text tabular-nums">{formatDuration(entry.elapsed_ms)}</span>
-                            {/if}
-                          </div>
-                          {#if entry.error}
-                            <pre class="r2-err">{entry.error}</pre>
-                          {:else}
-                            <pre class="r2-out">{entry.output || '(empty)'}</pre>
-                          {/if}
+                          <CodePayloadViewer
+                            title={`[0x00000000]> ${entry.cmd}${entry.elapsed_ms > 0 ? ` (${formatDuration(entry.elapsed_ms)})` : ''}`}
+                            content={entry.error || entry.output || '(empty)'}
+                            tone={entry.error ? 'error' : 'terminal'}
+                            maxHeight="220px"
+                            compact
+                          />
                         </div>
                       {/each}
                     {/if}
@@ -5540,18 +5566,14 @@
     {:else if subTab === 'emulate'}
       <div class="subtab-pane">
         <!-- Optional Drawer: Generate Harness from DeepTrace -->
-        {#if showTraceGenDrawer}
-          <section class="drawer-panel cap-card">
-            <div class="drawer-head">
-              <div>
-                <div class="drawer-title">{$t('reLab.emulate.fromTraceTitle')}</div>
-                <div class="drawer-sub">{$t('reLab.emulate.fromTraceSub')}</div>
-              </div>
-              <Button variant="ghost" size="xs" icon="x" on:click={() => (showTraceGenDrawer = false)}>
-                {$t('common.actions.close')}
-              </Button>
-            </div>
-
+        <div class="sub-drawer-wrap" class:is-open={showTraceGenDrawer}>
+          <CollapsibleDrawer
+            bind:open={showTraceGenDrawer}
+            title={$t('reLab.emulate.fromTraceTitle')}
+            subtitle={$t('reLab.emulate.fromTraceSub')}
+            icon="sparkles"
+            compact
+          >
             <div class="drawer-grid four-col">
               <label class="d-field">
                 <span>{$t('reLab.emulate.engineLabel')}</span>
@@ -5577,10 +5599,7 @@
                   <input type="number" class="cap-input mono" bind:value={traceGenHttpPort} min="1024" max="65535" disabled={!traceGenHttpMode} />
                 </label>
                 <div class="d-field center-v">
-                  <label class="check-opt">
-                    <input type="checkbox" bind:checked={traceGenHttpMode} />
-                    <span>{$t('reLab.emulate.httpMode')}</span>
-                  </label>
+                  <ToggleSwitch bind:checked={traceGenHttpMode} label={$t('reLab.emulate.httpMode')} size="xs" />
                 </div>
               {:else if traceGenEngine === 'angr'}
                 <label class="d-field">
@@ -5590,7 +5609,7 @@
               {/if}
             </div>
 
-            <div class="drawer-foot">
+            <svelte:fragment slot="footer">
               {#if deepTraceState?.result}
                 <Badge variant="success" size="xs" dot>
                   {$t('reLab.emulate.traceReady', { pkg: deepTraceState.result.package || deepTraceState.package || 'Active Flow' })}
@@ -5602,207 +5621,185 @@
               <Button variant="primary" size="xs" icon="sparkles" loading={generatingHarness} on:click={generateHarnessFromTrace}>
                 {generatingHarness ? $t('reLab.emulate.generating') : $t('reLab.emulate.generateLoadBtn')}
               </Button>
-            </div>
-          </section>
-        {/if}
+            </svelte:fragment>
+          </CollapsibleDrawer>
+        </div>
 
         <!-- Optional Drawer: Unidbg Auto-Stub Assistant -->
-        {#if showAutoStubDrawer}
-          <section class="drawer-panel cap-card">
-            <div class="drawer-head">
-              <div>
-                <div class="drawer-title">{$t('reLab.emulate.autoStub.title')}</div>
-                <div class="drawer-sub">{$t('reLab.emulate.autoStub.subtitle')}</div>
-              </div>
-              <div class="ph-right">
-                {#if autoStubManuallyEdited}
-                  <Badge variant="warning" size="xs">{$t('reLab.emulate.autoStub.manualLockBadge')}</Badge>
-                {/if}
-                <Button variant="secondary" size="xs" icon="terminal" disabled={jobEvents.length === 0} on:click={pullConsoleLogsForAutoStub}>
-                  {$t('reLab.emulate.autoStub.loadConsoleBtn')}
-                </Button>
-                <Button variant="ghost" size="xs" icon="x" on:click={() => (showAutoStubDrawer = false)}>
-                  {$t('common.actions.close')}
-                </Button>
-              </div>
-            </div>
-
-            <textarea
-              class="cap-textarea mono"
-              rows="4"
-              bind:value={autoStubRawLog}
-              on:input={() => (autoStubManuallyEdited = true)}
-              placeholder={$t('reLab.emulate.autoStub.rawPlaceholder')}
-            ></textarea>
-
-            <div class="drawer-foot">
-              <label class="inline-field">
-                <span class="meta-text">{$t('reLab.emulate.autoStub.pkgLabel')}:</span>
-                <input type="text" class="cap-input mono compact-input" bind:value={autoStubPkg} placeholder={stealthOpts.target_package || 'com.example.app'} />
-              </label>
-              <Button variant="secondary" size="xs" icon="zap" loading={generatingEnvSnap} on:click={generateFridaEnvSnapshot}>
-                {$t('reLab.emulate.autoStub.fridaSnapBtn')}
-              </Button>
-              <div class="strip-spacer"></div>
-              <Button variant="primary" size="xs" icon="sparkles" loading={analyzingAutoStub} disabled={!autoStubRawLog.trim()} on:click={analyzeUnidbgLog}>
-                {analyzingAutoStub ? $t('reLab.emulate.autoStub.analyzing') : $t('reLab.emulate.autoStub.analyzeBtn')}
-              </Button>
-            </div>
-
-            {#if autoStubDiagnosis}
-              <div class="summary-banner cap-card">
-                <Badge variant={autoStubDiagnosis.total_errors > 0 ? 'warning' : 'success'} size="xs" mono>
-                  {autoStubDiagnosis.total_errors || 0} errors
-                </Badge>
-                <span>{autoStubDiagnosis.summary || $t('reLab.emulate.autoStub.noIssues')}</span>
-              </div>
-
-              {#if autoStubDiagnosis.missing_jni?.length > 0 || autoStubDiagnosis.missing_files?.length > 0 || autoStubDiagnosis.missing_sys_props?.length > 0 || autoStubDiagnosis.missing_libraries?.length > 0 || autoStubDiagnosis.missing_classes?.length > 0}
-                <div class="findings-grid">
-                  {#if autoStubDiagnosis.missing_jni?.length > 0}
-                    <div class="section-card cap-card">
-                      <div class="card-head">
-                        <Icon name="code" size={12} />
-                        <span>{$t('reLab.emulate.autoStub.cards.jni', { count: autoStubDiagnosis.missing_jni.length })}</span>
-                      </div>
-                      <div class="finding-list">
-                        {#each autoStubDiagnosis.missing_jni as item, idx (`jni:${item.callback}:${item.signature}:${idx}`)}
-                          <div class="finding-item">
-                            <div class="fi-top">
-                              <Badge variant="accent" size="xs" mono>{item.callback}</Badge>
-                              <Badge variant="neutral" size="xs" mono>×{item.count}</Badge>
-                              {#if item.smart_match}
-                                <Badge variant="success" size="xs">{$t('reLab.emulate.autoStub.smartMatch')}</Badge>
-                              {/if}
-                            </div>
-                            <div class="mono fi-pattern">{item.signature}</div>
-                            {#if item.note}<div class="fi-note">{item.note}</div>{/if}
-                          </div>
-                        {/each}
-                      </div>
-                    </div>
-                  {/if}
-
-                  {#if autoStubDiagnosis.missing_files?.length > 0}
-                    <div class="section-card cap-card">
-                      <div class="card-head">
-                        <Icon name="folder" size={12} />
-                        <span>{$t('reLab.emulate.autoStub.cards.files', { count: autoStubDiagnosis.missing_files.length })}</span>
-                      </div>
-                      <div class="finding-list">
-                        {#each autoStubDiagnosis.missing_files as item, idx (`file:${item.path}:${idx}`)}
-                          <div class="finding-item">
-                            <div class="fi-top">
-                              <span class="mono bold truncate">{item.path}</span>
-                              <Badge variant="neutral" size="xs" mono>×{item.count}</Badge>
-                            </div>
-                            {#if item.note}<div class="fi-note">{item.note}</div>{/if}
-                          </div>
-                        {/each}
-                      </div>
-                    </div>
-                  {/if}
-
-                  {#if autoStubDiagnosis.missing_sys_props?.length > 0}
-                    <div class="section-card cap-card">
-                      <div class="card-head">
-                        <Icon name="sliders" size={12} />
-                        <span>{$t('reLab.emulate.autoStub.cards.sysProps', { count: autoStubDiagnosis.missing_sys_props.length })}</span>
-                      </div>
-                      <div class="finding-list">
-                        {#each autoStubDiagnosis.missing_sys_props as item, idx (`sp:${item.key}:${idx}`)}
-                          <div class="finding-item">
-                            <div class="fi-top">
-                              <span class="mono bold">{item.key}</span>
-                              <Badge variant="info" size="xs" mono>{item.suggested_value}</Badge>
-                              <Badge variant="neutral" size="xs" mono>×{item.count}</Badge>
-                            </div>
-                            {#if item.note}<div class="fi-note">{item.note}</div>{/if}
-                          </div>
-                        {/each}
-                      </div>
-                    </div>
-                  {/if}
-
-                  {#if autoStubDiagnosis.missing_libraries?.length > 0 || autoStubDiagnosis.missing_classes?.length > 0}
-                    <div class="section-card cap-card">
-                      {#if autoStubDiagnosis.missing_libraries?.length > 0}
-                        <div class="card-head">
-                          <Icon name="box" size={12} />
-                          <span>{$t('reLab.emulate.autoStub.cards.libs', { count: autoStubDiagnosis.missing_libraries.length })}</span>
-                        </div>
-                        <div class="chip-wrap">
-                          {#each autoStubDiagnosis.missing_libraries as lib, idx (`lib:${lib.name}:${idx}`)}
-                            <Badge variant="danger" size="xs" mono>{lib.name} ×{lib.count}</Badge>
-                          {/each}
-                        </div>
-                      {/if}
-                      {#if autoStubDiagnosis.missing_classes?.length > 0}
-                        <div class="card-head">
-                          <Icon name="layers" size={12} />
-                          <span>{$t('reLab.emulate.autoStub.cards.classes', { count: autoStubDiagnosis.missing_classes.length })}</span>
-                        </div>
-                        <div class="chip-wrap">
-                          {#each autoStubDiagnosis.missing_classes as cls, idx (`cls:${cls}:${idx}`)}
-                            <span class="mono-chip">{cls}</span>
-                          {/each}
-                        </div>
-                      {/if}
-                    </div>
-                  {/if}
-                </div>
+        <div class="sub-drawer-wrap" class:is-open={showAutoStubDrawer}>
+          <CollapsibleDrawer
+            bind:open={showAutoStubDrawer}
+            title={$t('reLab.emulate.autoStub.title')}
+            subtitle={$t('reLab.emulate.autoStub.subtitle')}
+            icon="sparkles"
+            maxHeight="54vh"
+            compact
+          >
+            <svelte:fragment slot="headerActions">
+              {#if autoStubManuallyEdited}
+                <Badge variant="warning" size="xs">{$t('reLab.emulate.autoStub.manualLockBadge')}</Badge>
               {/if}
+              <Button variant="secondary" size="xs" icon="terminal" disabled={jobEvents.length === 0} on:click={pullConsoleLogsForAutoStub}>
+                {$t('reLab.emulate.autoStub.loadConsoleBtn')}
+              </Button>
+            </svelte:fragment>
 
-              {#if hasAnyAutoStubSnippet}
-                <div class="collector-preview">
-                  <div class="cp-head">
-                    <div class="seg-toggle">
-                      <button type="button" class="seg-btn" class:active={autoStubSnippetTab === 'combined'} disabled={!autoStubDiagnosis.combined_java_snippet} on:click={() => (autoStubSnippetTab = 'combined')}>
-                        {$t('reLab.emulate.autoStub.tabs.combined')}
-                      </button>
-                      <button type="button" class="seg-btn" class:active={autoStubSnippetTab === 'jni'} disabled={!autoStubDiagnosis.abstract_jni_snippet} on:click={() => (autoStubSnippetTab = 'jni')}>
-                        {$t('reLab.emulate.autoStub.tabs.jni')}
-                      </button>
-                      <button type="button" class="seg-btn" class:active={autoStubSnippetTab === 'io'} disabled={!autoStubDiagnosis.io_resolver_snippet} on:click={() => (autoStubSnippetTab = 'io')}>
-                        {$t('reLab.emulate.autoStub.tabs.io')}
-                      </button>
-                      <button type="button" class="seg-btn" class:active={autoStubSnippetTab === 'sysprop'} disabled={!autoStubDiagnosis.sys_prop_hook_snippet} on:click={() => (autoStubSnippetTab = 'sysprop')}>
-                        {$t('reLab.emulate.autoStub.tabs.sysprop')}
-                      </button>
-                    </div>
-                    <div class="strip-spacer"></div>
-                    <Button variant="secondary" size="xs" icon="copy" disabled={!activeAutoStubSnippet} on:click={() => copyToClipboard(activeAutoStubSnippet, translate('reLab.toast.copied'))}>
-                      {$t('reLab.emulate.autoStub.copyStubBtn')}
-                    </Button>
-                    <Button variant="primary" size="xs" icon="plus" disabled={!activeAutoStubSnippet} on:click={appendAutoStubToEditor}>
-                      {$t('reLab.emulate.autoStub.appendStubBtn')}
-                    </Button>
+            <div class="drawer-stack">
+              <textarea
+                class="cap-textarea mono"
+                rows="4"
+                bind:value={autoStubRawLog}
+                on:input={() => (autoStubManuallyEdited = true)}
+                placeholder={$t('reLab.emulate.autoStub.rawPlaceholder')}
+              ></textarea>
+
+              <div class="drawer-foot">
+                <label class="inline-field">
+                  <span class="meta-text">{$t('reLab.emulate.autoStub.pkgLabel')}:</span>
+                  <input type="text" class="cap-input mono compact-input" bind:value={autoStubPkg} placeholder={stealthOpts.target_package || 'com.example.app'} />
+                </label>
+                <Button variant="secondary" size="xs" icon="zap" loading={generatingEnvSnap} on:click={generateFridaEnvSnapshot}>
+                  {$t('reLab.emulate.autoStub.fridaSnapBtn')}
+                </Button>
+                <div class="strip-spacer"></div>
+                <Button variant="primary" size="xs" icon="sparkles" loading={analyzingAutoStub} disabled={!autoStubRawLog.trim()} on:click={analyzeUnidbgLog}>
+                  {analyzingAutoStub ? $t('reLab.emulate.autoStub.analyzing') : $t('reLab.emulate.autoStub.analyzeBtn')}
+                </Button>
+              </div>
+
+              {#if autoStubDiagnosis}
+                <div class="summary-banner cap-card">
+                  <Badge variant={autoStubDiagnosis.total_errors > 0 ? 'warning' : 'success'} size="xs" mono>
+                    {autoStubDiagnosis.total_errors || 0} errors
+                  </Badge>
+                  <span>{autoStubDiagnosis.summary || $t('reLab.emulate.autoStub.noIssues')}</span>
+                </div>
+
+                {#if autoStubDiagnosis.missing_jni?.length > 0 || autoStubDiagnosis.missing_files?.length > 0 || autoStubDiagnosis.missing_sys_props?.length > 0 || autoStubDiagnosis.missing_libraries?.length > 0 || autoStubDiagnosis.missing_classes?.length > 0}
+                  <div class="findings-grid">
+                    {#if autoStubDiagnosis.missing_jni?.length > 0}
+                      <div class="section-card cap-card">
+                        <div class="card-head">
+                          <Icon name="code" size={12} />
+                          <span>{$t('reLab.emulate.autoStub.cards.jni', { count: autoStubDiagnosis.missing_jni.length })}</span>
+                        </div>
+                        <div class="finding-list">
+                          {#each autoStubDiagnosis.missing_jni as item, idx (`jni:${item.callback}:${item.signature}:${idx}`)}
+                            <div class="finding-item">
+                              <div class="fi-top">
+                                <Badge variant="accent" size="xs" mono>{item.callback}</Badge>
+                                <Badge variant="neutral" size="xs" mono>×{item.count}</Badge>
+                                {#if item.smart_match}
+                                  <Badge variant="success" size="xs">{$t('reLab.emulate.autoStub.smartMatch')}</Badge>
+                                {/if}
+                              </div>
+                              <div class="mono fi-pattern">{item.signature}</div>
+                              {#if item.note}<div class="fi-note">{item.note}</div>{/if}
+                            </div>
+                          {/each}
+                        </div>
+                      </div>
+                    {/if}
+
+                    {#if autoStubDiagnosis.missing_files?.length > 0}
+                      <div class="section-card cap-card">
+                        <div class="card-head">
+                          <Icon name="folder" size={12} />
+                          <span>{$t('reLab.emulate.autoStub.cards.files', { count: autoStubDiagnosis.missing_files.length })}</span>
+                        </div>
+                        <div class="finding-list">
+                          {#each autoStubDiagnosis.missing_files as item, idx (`file:${item.path}:${idx}`)}
+                            <div class="finding-item">
+                              <div class="fi-top">
+                                <span class="mono bold truncate">{item.path}</span>
+                                <Badge variant="neutral" size="xs" mono>×{item.count}</Badge>
+                              </div>
+                              {#if item.note}<div class="fi-note">{item.note}</div>{/if}
+                            </div>
+                          {/each}
+                        </div>
+                      </div>
+                    {/if}
+
+                    {#if autoStubDiagnosis.missing_sys_props?.length > 0}
+                      <div class="section-card cap-card">
+                        <div class="card-head">
+                          <Icon name="sliders" size={12} />
+                          <span>{$t('reLab.emulate.autoStub.cards.sysProps', { count: autoStubDiagnosis.missing_sys_props.length })}</span>
+                        </div>
+                        <div class="finding-list">
+                          {#each autoStubDiagnosis.missing_sys_props as item, idx (`sp:${item.key}:${idx}`)}
+                            <div class="finding-item">
+                              <div class="fi-top">
+                                <span class="mono bold">{item.key}</span>
+                                <Badge variant="info" size="xs" mono>{item.suggested_value}</Badge>
+                                <Badge variant="neutral" size="xs" mono>×{item.count}</Badge>
+                              </div>
+                              {#if item.note}<div class="fi-note">{item.note}</div>{/if}
+                            </div>
+                          {/each}
+                        </div>
+                      </div>
+                    {/if}
+
+                    {#if autoStubDiagnosis.missing_libraries?.length > 0 || autoStubDiagnosis.missing_classes?.length > 0}
+                      <div class="section-card cap-card">
+                        {#if autoStubDiagnosis.missing_libraries?.length > 0}
+                          <div class="card-head">
+                            <Icon name="box" size={12} />
+                            <span>{$t('reLab.emulate.autoStub.cards.libs', { count: autoStubDiagnosis.missing_libraries.length })}</span>
+                          </div>
+                          <div class="chip-wrap">
+                            {#each autoStubDiagnosis.missing_libraries as lib, idx (`lib:${lib.name}:${idx}`)}
+                              <Badge variant="danger" size="xs" mono>{lib.name} ×{lib.count}</Badge>
+                            {/each}
+                          </div>
+                        {/if}
+                        {#if autoStubDiagnosis.missing_classes?.length > 0}
+                          <div class="card-head">
+                            <Icon name="layers" size={12} />
+                            <span>{$t('reLab.emulate.autoStub.cards.classes', { count: autoStubDiagnosis.missing_classes.length })}</span>
+                          </div>
+                          <div class="chip-wrap">
+                            {#each autoStubDiagnosis.missing_classes as cls, idx (`cls:${cls}:${idx}`)}
+                              <span class="mono-chip">{cls}</span>
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
                   </div>
-                  {#if activeAutoStubSnippet}
-                    <pre class="collector-code mono">{activeAutoStubSnippet}</pre>
-                  {:else}
-                    <div class="r2-output-scroll"><div class="r2-empty">{$t('reLab.emulate.autoStub.noSnippetForTab')}</div></div>
-                  {/if}
-                </div>
+                {/if}
+
+                {#if hasAnyAutoStubSnippet}
+                  <CodePayloadViewer
+                    content={activeAutoStubSnippet}
+                    language="java"
+                    tabs={autoStubTabs}
+                    bind:activeTab={autoStubSnippetTab}
+                    filename={`unidbg_autostub_${autoStubSnippetTab}.java`}
+                    emptyText={$t('reLab.emulate.autoStub.noSnippetForTab')}
+                    maxHeight="200px"
+                    compact
+                  >
+                    <svelte:fragment slot="actions">
+                      <Button variant="primary" size="xs" icon="plus" disabled={!activeAutoStubSnippet} on:click={appendAutoStubToEditor}>
+                        {$t('reLab.emulate.autoStub.appendStubBtn')}
+                      </Button>
+                    </svelte:fragment>
+                  </CodePayloadViewer>
+                {/if}
               {/if}
-            {/if}
-          </section>
-        {/if}
+            </div>
+          </CollapsibleDrawer>
+        </div>
 
         <div class="pane-fill">
           <SplitPane direction="horizontal" initialSize={27} minPrimary={20} minSecondary={52} storageKey="cap.relab.emu.hsplit">
             <!-- LEFT: Saved RE Projects & Templates -->
             <div slot="primary" class="panel-col surface">
               <div class="list-toolbar">
-                <div class="search-box">
-                  <Icon name="search" size={12} />
-                  <input
-                    type="text"
-                    class="search-input"
-                    bind:value={projectSearch}
-                    placeholder={$t('reLab.emulate.searchPlaceholder')}
-                  />
-                </div>
+                <SearchInput bind:value={projectSearch} placeholder={$t('reLab.emulate.searchPlaceholder')} size="xs" />
                 <Button variant="secondary" size="xs" icon="plus" on:click={createNewProject}>
                   {$t('reLab.emulate.newProject')}
                 </Button>
@@ -5815,16 +5812,7 @@
               </div>
 
               <div class="cat-pills">
-                {#each ['all', 'unidbg', 'qiling', 'angr', 'radare2'] as eng (eng)}
-                  <button
-                    type="button"
-                    class="cat-pill"
-                    class:active={projectEngineFilter === eng}
-                    on:click={() => (projectEngineFilter = eng)}
-                  >
-                    {eng === 'all' ? $t('reLab.emulate.engineAll') : eng}
-                  </button>
-                {/each}
+                <SegmentedTabs items={emuEngineFilterTabs} bind:active={projectEngineFilter} variant="pill" size="xs" />
               </div>
 
               <div class="list-scroll padded">
@@ -5906,7 +5894,7 @@
                       {$t('reLab.emulate.configToggle')}
                     </Button>
                     <div class="strip-spacer"></div>
-                    <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(projCode, translate('reLab.toast.copied'))}>
+                    <Button variant="ghost" size="xs" icon="copy" on:click={() => copyText(projCode)}>
                       {$t('common.actions.copy')}
                     </Button>
                     <Button variant="secondary" size="xs" icon="save" loading={savingProject} on:click={saveCurrentProject}>
@@ -5957,20 +5945,33 @@
 
                   {#if showConfigStrip}
                     <div class="config-strip">
-                      <div class="c-field">
+                      <div class="c-field wide-path">
                         <span>{$t('reLab.emulate.fields.binaryPath')}</span>
-                        <div class="inline-action-row">
-                          <input type="text" class="cap-input mono flex-1" bind:value={projBinaryPath} on:input={() => (projDirty = true)} placeholder="/path/to/libtarget.so" />
-                          <Button variant="ghost" size="xs" icon="folder" iconOnly title={$t('reLab.toolchain.browseBtn')} on:click={() => pickNativeFile('Select Binary / .so', '*.so;*.elf;*.dylib;*', (p) => { projBinaryPath = p; projDirty = true })} />
-                        </div>
+                        <PathPickerInput
+                          bind:value={projBinaryPath}
+                          mode="file"
+                          size="xs"
+                          icon="file-code"
+                          title="Select Binary / .so"
+                          exts={['so', 'elf', 'dylib']}
+                          placeholder="/path/to/libtarget.so"
+                          on:change={() => (projDirty = true)}
+                        />
                       </div>
                       {#if projEngine === 'unidbg'}
-                        <div class="c-field">
+                        <div class="c-field wide-path">
                           <span>{$t('reLab.emulate.fields.apkPath')}</span>
-                          <div class="inline-action-row">
-                            <input type="text" class="cap-input mono flex-1" bind:value={projAPKPath} on:input={() => (projDirty = true)} placeholder="/path/to/app.apk" />
-                            <Button variant="ghost" size="xs" icon="folder" iconOnly title={$t('reLab.toolchain.browseBtn')} on:click={() => pickNativeFile('Select APK', '*.apk;*.ipa;*', (p) => { projAPKPath = p; projDirty = true })} />
-                          </div>
+                          <PathPickerInput
+                            bind:value={projAPKPath}
+                            mode="apk"
+                            size="xs"
+                            icon="box"
+                            title="Select APK"
+                            exts={['apk', 'ipa', 'xapk']}
+                            placeholder="/path/to/app.apk"
+                            {caseApkPath}
+                            on:change={() => (projDirty = true)}
+                          />
                         </div>
                         <label class="c-field">
                           <span>{$t('reLab.emulate.fields.targetClass')}</span>
@@ -5985,19 +5986,7 @@
                           <span>{$t('reLab.emulate.fields.targetAddr')}</span>
                           <input type="text" class="cap-input mono" bind:value={projTargetAddr} on:input={() => (projDirty = true)} placeholder="0x401000" />
                         </label>
-                        <label class="c-field">
-                          <span>{$t('reLab.emulate.fields.findAddr')}</span>
-                          <input type="text" class="cap-input mono" bind:value={projFindAddr} on:input={() => (projDirty = true)} placeholder="0x401180" />
-                        </label>
-                        <label class="c-field">
-                          <span>{$t('reLab.emulate.fields.avoidAddr')}</span>
-                          <input type="text" class="cap-input mono" bind:value={projAvoidAddr} on:input={() => (projDirty = true)} placeholder="0x401190" />
-                        </label>
                       {:else if projEngine === 'qiling'}
-                        <label class="c-field">
-                          <span>{$t('reLab.emulate.fields.rootfs')}</span>
-                          <input type="text" class="cap-input mono" bind:value={projRootFS} on:input={() => (projDirty = true)} placeholder="./rootfs/arm64_linux" />
-                        </label>
                         <label class="c-field">
                           <span>{$t('reLab.emulate.fields.targetSymbol')}</span>
                           <input type="text" class="cap-input mono" bind:value={projTargetSymbol} on:input={() => (projDirty = true)} placeholder="Java_com_example_sign" />
@@ -6007,15 +5996,58 @@
                           <input type="text" class="cap-input mono" bind:value={projTargetAddr} on:input={() => (projDirty = true)} placeholder="0x1000" />
                         </label>
                       {/if}
-                      <label class="c-field">
-                        <span>{$t('reLab.emulate.fields.args')}</span>
-                        <input type="text" class="cap-input mono" bind:value={projArgsText} on:input={() => (projDirty = true)} placeholder="arg1 arg2" />
-                      </label>
-                      <label class="c-field narrow">
-                        <span>{$t('reLab.emulate.fields.timeoutSec')}</span>
-                        <input type="number" class="cap-input mono" bind:value={projTimeoutSec} min="5" max="3600" />
-                      </label>
+                      <div class="c-field adv-toggle-cell">
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon="sliders"
+                          iconRight={showEmuAdvanced ? 'chevron-up' : 'chevron-down'}
+                          active={showEmuAdvanced || emuAdvancedCount > 0}
+                          on:click={() => (showEmuAdvanced = !showEmuAdvanced)}
+                        >
+                          {$t('ui.advancedOptions')}
+                          {#if emuAdvancedCount > 0}
+                            <Badge variant="accent" size="xs" mono>{emuAdvancedCount}</Badge>
+                          {/if}
+                        </Button>
+                      </div>
                     </div>
+
+                    {#if showEmuAdvanced}
+                      <div class="config-strip advanced-row">
+                        {#if projEngine === 'angr'}
+                          <label class="c-field">
+                            <span>{$t('reLab.emulate.fields.findAddr')}</span>
+                            <input type="text" class="cap-input mono" bind:value={projFindAddr} on:input={() => (projDirty = true)} placeholder="0x401180" />
+                          </label>
+                          <label class="c-field">
+                            <span>{$t('reLab.emulate.fields.avoidAddr')}</span>
+                            <input type="text" class="cap-input mono" bind:value={projAvoidAddr} on:input={() => (projDirty = true)} placeholder="0x401190" />
+                          </label>
+                        {:else if projEngine === 'qiling'}
+                          <div class="c-field wide-path">
+                            <span>{$t('reLab.emulate.fields.rootfs')}</span>
+                            <PathPickerInput
+                              bind:value={projRootFS}
+                              mode="dir"
+                              size="xs"
+                              icon="folder"
+                              title={$t('reLab.emulate.fields.rootfs')}
+                              placeholder="./rootfs/arm64_linux"
+                              on:change={() => (projDirty = true)}
+                            />
+                          </div>
+                        {/if}
+                        <label class="c-field">
+                          <span>{$t('reLab.emulate.fields.args')}</span>
+                          <input type="text" class="cap-input mono" bind:value={projArgsText} on:input={() => (projDirty = true)} placeholder="arg1 arg2" />
+                        </label>
+                        <label class="c-field narrow">
+                          <span>{$t('reLab.emulate.fields.timeoutSec')}</span>
+                          <input type="number" class="cap-input mono" bind:value={projTimeoutSec} min="5" max="3600" />
+                        </label>
+                      </div>
+                    {/if}
                   {/if}
 
                   <div class="editor-host">
@@ -6036,23 +6068,7 @@
                 <!-- BOTTOM: Live Streaming Job Console + Extracted [CAP_RE] Results -->
                 <div slot="secondary" class="panel-col surface">
                   <div class="console-bar">
-                    <div class="c-tabs">
-                      <button type="button" class="c-tab" class:active={jobConsoleFilter === 'all'} on:click={() => (jobConsoleFilter = 'all')}>
-                        {$t('reLab.emulate.console.filterAll')} <span class="mono">{jobEventCounts.all}</span>
-                      </button>
-                      <button type="button" class="c-tab" class:active={jobConsoleFilter === 'result'} on:click={() => (jobConsoleFilter = 'result')}>
-                        [CAP_RE] <span class="mono">{jobEventCounts.result}</span>
-                      </button>
-                      <button type="button" class="c-tab" class:active={jobConsoleFilter === 'stdout'} on:click={() => (jobConsoleFilter = 'stdout')}>
-                        {$t('reLab.emulate.console.filterStdout')} <span class="mono">{jobEventCounts.stdout}</span>
-                      </button>
-                      <button type="button" class="c-tab" class:active={jobConsoleFilter === 'stderr'} on:click={() => (jobConsoleFilter = 'stderr')}>
-                        {$t('reLab.emulate.console.filterStderr')} <span class="mono">{jobEventCounts.stderr}</span>
-                      </button>
-                      <button type="button" class="c-tab" class:active={jobConsoleFilter === 'system'} on:click={() => (jobConsoleFilter = 'system')}>
-                        {$t('reLab.emulate.console.filterSystem')} <span class="mono">{jobEventCounts.system}</span>
-                      </button>
-                    </div>
+                    <SegmentedTabs items={jobConsoleFilterTabs} bind:active={jobConsoleFilter} variant="pill" size="xs" />
 
                     <div class="c-tools">
                       {#if jobState && jobState.status !== 'idle'}
@@ -6066,14 +6082,10 @@
                           {jobState.status.toUpperCase()} · {formatClock(jobLiveElapsedMs)}
                         </Badge>
                       {/if}
-                      <div class="search-box small">
-                        <Icon name="search" size={11} />
-                        <input type="text" class="search-input" bind:value={jobConsoleSearch} placeholder={$t('reLab.emulate.console.searchPlaceholder')} />
+                      <div class="console-search-box">
+                        <SearchInput bind:value={jobConsoleSearch} placeholder={$t('reLab.emulate.console.searchPlaceholder')} size="xs" />
                       </div>
-                      <label class="check-opt compact">
-                        <input type="checkbox" bind:checked={jobAutoScroll} />
-                        <span>{$t('reLab.emulate.console.autoScroll')}</span>
-                      </label>
+                      <ToggleSwitch bind:checked={jobAutoScroll} label={$t('reLab.emulate.console.autoScroll')} size="xs" />
                       {#if hasREError}
                         <Button
                           variant="secondary"
@@ -6163,36 +6175,47 @@
                             <div class="res-card-top">
                               <Badge variant="success" size="xs" mono>{res.kind || 'result'}</Badge>
                               <span class="res-summary mono truncate">{res.summary}</span>
-                              <Button variant="ghost" size="xs" icon="key" on:click={() => sendJobResultToCryptoLab(res)}>
-                                {$t('reLab.emulate.console.sendToCryptoBtn')}
-                              </Button>
-                              <button
-                                type="button"
-                                class="mini-icon-btn"
-                                title={$t('reLab.native.inspector.pin3d')}
-                                on:click={() =>
-                                  pinFindingTo3DBlackboard({
-                                    phase: 'dynamic_verify',
-                                    kind: 'finding',
-                                    title: `[CAP_RE] ${res.kind || projName || 'Emulation Result'}`,
-                                    value: res.summary || JSON.stringify(res.payload || {}),
-                                    detail: JSON.stringify(res.payload || res, null, 2),
-                                    module: 're-emulate',
-                                  })}
-                              >
-                                <Icon name="pin" size={11} />
-                              </button>
-                              <button
-                                type="button"
-                                class="mini-icon-btn"
-                                title={$t('common.actions.copy')}
-                                on:click={() => copyToClipboard(JSON.stringify(res.payload || res, null, 2), translate('reLab.toast.copied'))}
-                              >
-                                <Icon name="copy" size={11} />
-                              </button>
+                              <REHandoffBar
+                                size="xs"
+                                maxVisible={2}
+                                actions={[
+                                  {
+                                    id: 'res-crypto',
+                                    label: $t('reLab.emulate.console.sendToCryptoBtn'),
+                                    icon: 'key',
+                                    primary: true,
+                                    onClick: () => sendJobResultToCryptoLab(res),
+                                  },
+                                  {
+                                    id: 'res-pin3d',
+                                    label: $t('reLab.native.inspector.pin3d'),
+                                    icon: 'pin',
+                                    onClick: () =>
+                                      pinFindingTo3DBlackboard({
+                                        phase: 'dynamic_verify',
+                                        kind: 'finding',
+                                        title: `[CAP_RE] ${res.kind || projName || 'Emulation Result'}`,
+                                        value: res.summary || JSON.stringify(res.payload || {}),
+                                        detail: JSON.stringify(res.payload || res, null, 2),
+                                        module: 're-emulate',
+                                      }),
+                                  },
+                                  {
+                                    id: 'res-copy',
+                                    label: $t('ui.copy'),
+                                    icon: 'copy',
+                                    onClick: () => copyText(JSON.stringify(res.payload || res, null, 2)),
+                                  },
+                                ]}
+                              />
                             </div>
                             {#if res.payload && Object.keys(res.payload).length > 0}
-                              <pre class="res-payload mono">{JSON.stringify(res.payload, null, 2)}</pre>
+                              <CodePayloadViewer
+                                content={JSON.stringify(res.payload, null, 2)}
+                                language="json"
+                                maxHeight="150px"
+                                compact
+                              />
                             {/if}
                           </div>
                         {/each}
@@ -6239,7 +6262,14 @@
                             {/if}
                           </button>
                           {#if hasData && isExp}
-                            <pre class="ev-detail-pre mono">{JSON.stringify(ev.data, null, 2)}</pre>
+                            <div class="ev-detail-viewer">
+                              <CodePayloadViewer
+                                content={JSON.stringify(ev.data, null, 2)}
+                                language="json"
+                                maxHeight="180px"
+                                compact
+                              />
+                            </div>
                           {/if}
                         </div>
                       {/each}
@@ -6259,23 +6289,18 @@
       <div class="subtab-pane">
         <!-- Top APK / DEX Bar + DetectJadx Badge + Search -->
         <section class="action-bar">
-          <div class="input-with-icon wide">
-            <Icon name="file-code" size={13} />
-            <input
-              type="text"
-              class="cap-input mono flex-1"
-              class:privacy-blur-target={$privacyConfig.enabled && Boolean(jadxApkPath)}
+          <!-- svelte-ignore a11y-no-static-element-interactions -->
+          <div class="path-field-wide" on:keydown={(e) => { if (e.key === 'Enter') decompileWithJadx() }}>
+            <PathPickerInput
               bind:value={jadxApkPath}
+              mode="apk"
+              size="sm"
+              icon="file-code"
+              title="Select APK / DEX"
+              exts={['apk', 'dex', 'jar', 'aar', 'xapk']}
               placeholder={$t('reLab.jadx.apkPlaceholder')}
-              on:keydown={(e) => { if (e.key === 'Enter') decompileWithJadx() }}
-            />
-            <Button
-              variant="ghost"
-              size="xs"
-              icon="folder"
-              iconOnly
-              title={$t('reLab.toolchain.browseBtn')}
-              on:click={() => pickNativeFile('Select APK / DEX', '*.apk;*.dex;*.jar;*.aar', (p) => { jadxApkPath = p })}
+              {caseApkPath}
+              showReveal={true}
             />
           </div>
           <Button variant="primary" size="sm" icon="code" loading={decompilingJadx} on:click={decompileWithJadx}>
@@ -6295,15 +6320,9 @@
 
           {#if jadxWorkspace}
             <span class="v-sep"></span>
-            <div class="search-box jadx-src-search">
-              <Icon name="search" size={12} />
-              <input
-                type="text"
-                class="search-input"
-                bind:value={jadxSearchQuery}
-                placeholder={$t('reLab.jadx.searchPlaceholder')}
-                on:keydown={(e) => { if (e.key === 'Enter') searchJadxSource() }}
-              />
+            <!-- svelte-ignore a11y-no-static-element-interactions -->
+            <div class="jadx-src-search" on:keydown={(e) => { if (e.key === 'Enter') searchJadxSource() }}>
+              <SearchInput bind:value={jadxSearchQuery} placeholder={$t('reLab.jadx.searchPlaceholder')} size="sm" />
             </div>
             <Button variant="secondary" size="sm" icon="search" loading={searchingJadx} disabled={!jadxSearchQuery.trim()} on:click={searchJadxSource}>
               {searchingJadx ? $t('reLab.jadx.searching') : $t('reLab.jadx.searchBtn')}
@@ -6344,28 +6363,13 @@
           <SplitPane direction="horizontal" initialSize={32} minPrimary={22} minSecondary={44} storageKey="cap.relab.jadx.hsplit">
             <!-- LEFT: Class Tree List & Search Hits -->
             <div slot="primary" class="panel-col surface">
-              <div class="inner-tabs">
-                <button type="button" class="itab" class:active={jadxLeftTab === 'classes'} on:click={() => (jadxLeftTab = 'classes')}>
-                  <span>{$t('reLab.jadx.classesTab')}</span>
-                  <span class="itab-cnt mono tabular-nums">{filteredJadxClasses.length}</span>
-                </button>
-                <button type="button" class="itab" class:active={jadxLeftTab === 'search'} on:click={() => (jadxLeftTab = 'search')}>
-                  <span>{$t('reLab.jadx.hitsTab')}</span>
-                  <span class="itab-cnt mono tabular-nums">{jadxSearchHits.length}</span>
-                </button>
+              <div class="inner-tabs-bar">
+                <SegmentedTabs items={jadxLeftTabs} bind:active={jadxLeftTab} variant="underline" size="xs" />
               </div>
 
               {#if jadxLeftTab === 'classes'}
                 <div class="list-toolbar">
-                  <div class="search-box">
-                    <Icon name="search" size={12} />
-                    <input
-                      type="text"
-                      class="search-input"
-                      bind:value={jadxClassFilter}
-                      placeholder={$t('reLab.jadx.classFilterPlaceholder')}
-                    />
-                  </div>
+                  <SearchInput bind:value={jadxClassFilter} placeholder={$t('reLab.jadx.classFilterPlaceholder')} size="xs" />
                   <button
                     type="button"
                     class="filter-chip"
@@ -6450,38 +6454,58 @@
                         {#if jadxHighlightLine > 0}
                           <Badge variant="accent" size="xs" mono>{$t('reLab.jadx.jumpedToLine', { line: jadxHighlightLine })}</Badge>
                         {/if}
-                        <Button
-                          variant="secondary"
+                        <REHandoffBar
                           size="xs"
-                          icon="zap"
-                          on:click={() =>
-                            hookJadxMethodInFrida(
-                              jadxClassSource.class_name,
-                              jadxClassSource.native_methods?.[0]?.method_name || ''
-                            )}
-                        >
-                          {$t('reLab.jadx.hookClassFrida')}
-                        </Button>
-                        <Button
-                          variant="subtle"
-                          size="xs"
-                          icon="pin"
-                          on:click={() =>
-                            pinFindingTo3DBlackboard({
-                              phase: 'static_analysis',
-                              kind: 'finding',
-                              title: jadxClassSource.class_name,
-                              value: jadxHighlightLine > 0 ? `${jadxClassSource.class_name}:${jadxHighlightLine}` : jadxClassSource.class_name,
-                              detail: `${jadxClassSource.line_count || 0} lines · ${jadxClassSource.native_methods?.length || 0} native methods`,
-                              module: 're-static',
-                              artifactPath: jadxApkPath,
-                            })}
-                        >
-                          {$t('reLab.jadx.pin3d')}
-                        </Button>
+                          maxVisible={2}
+                          actions={[
+                            {
+                              id: 'jadx-frida',
+                              label: $t('reLab.jadx.hookClassFrida'),
+                              icon: 'zap',
+                              primary: true,
+                              onClick: () =>
+                                hookJadxMethodInFrida(
+                                  jadxClassSource.class_name,
+                                  jadxClassSource.native_methods?.[0]?.method_name || ''
+                                ),
+                            },
+                            {
+                              id: 'jadx-pin3d',
+                              label: $t('reLab.jadx.pin3d'),
+                              icon: 'pin',
+                              primary: true,
+                              onClick: () =>
+                                pinFindingTo3DBlackboard({
+                                  phase: 'static_analysis',
+                                  kind: 'finding',
+                                  title: jadxClassSource.class_name,
+                                  value: jadxHighlightLine > 0 ? `${jadxClassSource.class_name}:${jadxHighlightLine}` : jadxClassSource.class_name,
+                                  detail: `${jadxClassSource.line_count || 0} lines · ${jadxClassSource.native_methods?.length || 0} native methods`,
+                                  module: 're-static',
+                                  artifactPath: jadxApkPath,
+                                }),
+                            },
+                            {
+                              id: 'jadx-note',
+                              target: 'note',
+                              payload: {
+                                tab: 'artifact',
+                                kind: 'symbol',
+                                label: jadxClassSource.class_name,
+                                value: jadxHighlightLine > 0 ? `${jadxClassSource.class_name}:${jadxHighlightLine}` : jadxClassSource.class_name,
+                                module: 're-static',
+                                note: `${jadxClassSource.line_count || 0} lines · ${jadxClassSource.native_methods?.length || 0} native methods`,
+                                pinned: true,
+                              },
+                            },
+                          ]}
+                        />
                       {/if}
                       {#if jadxClassSource?.source}
-                        <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(jadxClassSource.source, translate('reLab.toast.copied'))}>
+                        <Button variant="ghost" size="xs" icon="download" title={$t('ui.save')} on:click={saveJadxSource}>
+                          {$t('ui.save')}
+                        </Button>
+                        <Button variant="ghost" size="xs" icon="copy" on:click={() => copyText(jadxClassSource.source)}>
                           {$t('common.actions.copy')}
                         </Button>
                       {/if}
@@ -6554,24 +6578,23 @@
                     </div>
                     <div class="ph-right">
                       {#if jadxLinkReport}
-                        <div class="seg-toggle">
-                          <button type="button" class="seg-btn" class:active={jadxLinkFilter === 'all'} on:click={() => (jadxLinkFilter = 'all')}>{$t('reLab.jadx.linker.filterAll')}</button>
-                          <button type="button" class="seg-btn" class:active={jadxLinkFilter === 'static_export'} on:click={() => (jadxLinkFilter = 'static_export')}>{$t('reLab.jadx.linker.filterStatic')}</button>
-                          <button type="button" class="seg-btn" class:active={jadxLinkFilter === 'dynamic_register'} on:click={() => (jadxLinkFilter = 'dynamic_register')}>{$t('reLab.jadx.linker.filterDynamic')}</button>
-                          <button type="button" class="seg-btn" class:active={jadxLinkFilter === 'unresolved'} on:click={() => (jadxLinkFilter = 'unresolved')}>{$t('reLab.jadx.linker.filterUnresolved')}</button>
-                        </div>
+                        <SegmentedTabs items={jadxLinkFilterTabs} bind:active={jadxLinkFilter} variant="segmented" size="xs" />
                       {/if}
                     </div>
                   </div>
 
                   <div class="r2-input-row">
-                    <input
-                      type="text"
-                      class="cap-input mono flex-1"
-                      bind:value={jadxSoPath}
-                      placeholder={$t('reLab.jadx.linker.soPlaceholder')}
-                    />
-                    <Button variant="ghost" size="xs" icon="folder" iconOnly title={$t('reLab.toolchain.browseBtn')} on:click={() => pickNativeFile('Select Native .so', '*.so;*.elf;*', (p) => { jadxSoPath = p })} />
+                    <div class="flex-1">
+                      <PathPickerInput
+                        bind:value={jadxSoPath}
+                        mode="file"
+                        size="xs"
+                        icon="cpu"
+                        title="Select Native .so"
+                        exts={['so', 'elf']}
+                        placeholder={$t('reLab.jadx.linker.soPlaceholder')}
+                      />
+                    </div>
                     <Button variant="ghost" size="xs" icon="code" active={showRegNativesInput} on:click={() => (showRegNativesInput = !showRegNativesInput)}>
                       {$t('reLab.jadx.linker.regNativesToggle')}
                     </Button>
@@ -6635,17 +6658,34 @@
                                 {/if}
                               </td>
                               <td>
-                                <div class="inline-action-row">
-                                  <Button variant="subtle" size="xs" icon="cpu" on:click={() => inspectJadxBindingInR2(b)}>
-                                    {$t('reLab.jadx.linker.inspectR2')}
-                                  </Button>
-                                  <Button variant="subtle" size="xs" icon="play" on:click={() => emulateJadxBindingInUnidbg(b)}>
-                                    {$t('reLab.jadx.linker.emulateUnidbg')}
-                                  </Button>
-                                  <Button variant="subtle" size="xs" icon="zap" on:click={() => hookJadxMethodInFrida(b.java_class, b.java_method)}>
-                                    {$t('reLab.jadx.linker.hookFrida')}
-                                  </Button>
-                                </div>
+                                <REHandoffBar
+                                  size="xs"
+                                  maxVisible={3}
+                                  align="left"
+                                  actions={[
+                                    {
+                                      id: 'jb-r2',
+                                      label: $t('reLab.jadx.linker.inspectR2'),
+                                      icon: 'cpu',
+                                      primary: true,
+                                      onClick: () => inspectJadxBindingInR2(b),
+                                    },
+                                    {
+                                      id: 'jb-unidbg',
+                                      label: $t('reLab.jadx.linker.emulateUnidbg'),
+                                      icon: 'play',
+                                      primary: true,
+                                      onClick: () => emulateJadxBindingInUnidbg(b),
+                                    },
+                                    {
+                                      id: 'jb-frida',
+                                      label: $t('reLab.jadx.linker.hookFrida'),
+                                      icon: 'zap',
+                                      primary: true,
+                                      onClick: () => hookJadxMethodInFrida(b.java_class, b.java_method),
+                                    },
+                                  ]}
+                                />
                               </td>
                             </tr>
                           {/each}
@@ -6679,22 +6719,18 @@
         {#if deobfView === 'audit'}
           <!-- Protection Audit Target Scanner Bar -->
           <section class="action-bar">
-            <div class="input-with-icon wide">
-              <Icon name="shield" size={13} />
-              <input
-                type="text"
-                class="cap-input mono flex-1"
+            <!-- svelte-ignore a11y-no-static-element-interactions -->
+            <div class="path-field-wide" on:keydown={(e) => { if (e.key === 'Enter') scanProtection() }}>
+              <PathPickerInput
                 bind:value={scanPath}
+                mode="file"
+                size="sm"
+                icon="shield"
+                title="Select APK / .so for Protection Audit"
+                exts={['apk', 'so', 'ipa', 'xapk']}
                 placeholder={$t('reLab.deobf.scanPlaceholder')}
-                on:keydown={(e) => { if (e.key === 'Enter') scanProtection() }}
-              />
-              <Button
-                variant="ghost"
-                size="xs"
-                icon="folder"
-                iconOnly
-                title={$t('reLab.toolchain.browseBtn')}
-                on:click={() => pickNativeFile('Select APK / .so for Protection Audit', '*.apk;*.so;*.ipa;*', (p) => { scanPath = p })}
+                {caseApkPath}
+                showReveal={true}
               />
             </div>
             <Button variant="primary" size="sm" icon="radar" loading={scanningProtection} on:click={scanProtection}>
@@ -7097,10 +7133,17 @@
                       </label>
 
                     {:else if selectedGenerator === 'ollvm'}
-                      <label class="d-field">
+                      <div class="d-field">
                         <span>{$t('reLab.deobf.generators.fields.soPath')}</span>
-                        <input type="text" class="cap-input mono" bind:value={genSoPath} placeholder="./libobf.so" />
-                      </label>
+                        <PathPickerInput
+                          bind:value={genSoPath}
+                          mode="file"
+                          size="xs"
+                          icon="file-code"
+                          exts={['so', 'elf']}
+                          placeholder="./libobf.so"
+                        />
+                      </div>
                       <div class="form-grid two-col">
                         <label class="d-field">
                           <span>{$t('reLab.deobf.generators.fields.funcAddr')}</span>
@@ -7126,16 +7169,31 @@
                             <option value="unidbg">unidbg (Java)</option>
                           </select>
                         </label>
-                        <label class="d-field">
+                        <div class="d-field">
                           <span>{$t('reLab.deobf.generators.fields.soPath')}</span>
-                          <input type="text" class="cap-input mono" bind:value={genSoPath} placeholder="./libtarget.so" />
-                        </label>
+                          <PathPickerInput
+                            bind:value={genSoPath}
+                            mode="file"
+                            size="xs"
+                            icon="file-code"
+                            exts={['so', 'elf']}
+                            placeholder="./libtarget.so"
+                          />
+                        </div>
                       </div>
                       {#if genStrEngine === 'unidbg'}
-                        <label class="d-field">
+                        <div class="d-field">
                           <span>{$t('reLab.deobf.generators.fields.apkPath')}</span>
-                          <input type="text" class="cap-input mono" bind:value={genApkPath} placeholder="./target.apk" />
-                        </label>
+                          <PathPickerInput
+                            bind:value={genApkPath}
+                            mode="apk"
+                            size="xs"
+                            icon="box"
+                            exts={['apk', 'xapk']}
+                            placeholder="./target.apk"
+                            {caseApkPath}
+                          />
+                        </div>
                       {/if}
 
                     {:else if selectedGenerator === 'vmp_stalker'}
@@ -7156,10 +7214,18 @@
 
                     {:else if selectedGenerator === 'vmp_unidbg'}
                       <div class="form-grid two-col">
-                        <label class="d-field">
+                        <div class="d-field">
                           <span>{$t('reLab.deobf.generators.fields.apkPath')}</span>
-                          <input type="text" class="cap-input mono" bind:value={genApkPath} placeholder="./target.apk" />
-                        </label>
+                          <PathPickerInput
+                            bind:value={genApkPath}
+                            mode="apk"
+                            size="xs"
+                            icon="box"
+                            exts={['apk', 'xapk']}
+                            placeholder="./target.apk"
+                            {caseApkPath}
+                          />
+                        </div>
                         <label class="d-field">
                           <span>{$t('reLab.deobf.generators.fields.soName')}</span>
                           <input type="text" class="cap-input mono" bind:value={genVmpSoName} placeholder="libvmp.so" />
@@ -7199,52 +7265,71 @@
                     </div>
                     <div class="ph-right">
                       <Button
+                        variant="ghost"
+                        size="xs"
+                        icon="download"
+                        on:click={() =>
+                          saveTextArtifact({
+                            filename: `${(generatedScript.name || 'deobf_script').replace(/[^a-zA-Z0-9._-]+/g, '_')}.${generatedScript.language === 'python' ? 'py' : generatedScript.language === 'java' ? 'java' : 'js'}`,
+                            content: generatedScript.code || '',
+                            toastLabel: translate('reLab.toast.codeSaved'),
+                          })}
+                      >
+                        {$t('ui.save')}
+                      </Button>
+                      <Button
                         variant="secondary"
                         size="xs"
                         icon="copy"
-                        on:click={() => copyToClipboard(generatedScript.code, translate('reLab.toast.copied'))}
+                        on:click={() => copyText(generatedScript.code)}
                       >
                         {$t('reLab.deobf.generators.copyScript')}
                       </Button>
-                      {#if generatedScript.engine === 'frida'}
-                        <Button
-                          variant="primary"
-                          size="xs"
-                          icon="zap"
-                          on:click={() =>
-                            sendScriptToFrida(
-                              generatedScript.name,
-                              generatedScript.category === 'stealth' ? 'anti-detect' : 'native',
-                              generatedScript.description,
-                              generatedScript.code,
-                              stealthOpts.target_package || genTargetPkg
-                            )}
-                        >
-                          {$t('reLab.deobf.generators.openFrida')}
-                        </Button>
-                      {:else}
-                        <Button
-                          variant="primary"
-                          size="xs"
-                          icon="play"
-                          on:click={() =>
-                            loadScriptIntoEmulation(
-                              generatedScript.name,
-                              generatedScript.engine,
-                              generatedScript.description,
-                              generatedScript.code,
+                      <REHandoffBar
+                        size="xs"
+                        maxVisible={2}
+                        actions={generatedScript.engine === 'frida'
+                          ? [
                               {
-                                binary_path: genSoPath,
-                                apk_path: genApkPath,
-                                target_addr: genFuncAddr,
-                                target_class: genVmpClassName,
-                                target_method: genVmpMethodName,
-                              }
-                            )}
-                        >
-                          {$t('reLab.deobf.generators.loadEmu')}
-                        </Button>
-                      {/if}
+                                id: 'deobf-frida',
+                                label: $t('reLab.deobf.generators.openFrida'),
+                                icon: 'zap',
+                                tone: 'primary',
+                                primary: true,
+                                onClick: () =>
+                                  sendScriptToFrida(
+                                    generatedScript.name,
+                                    generatedScript.category === 'stealth' ? 'anti-detect' : 'native',
+                                    generatedScript.description,
+                                    generatedScript.code,
+                                    stealthOpts.target_package || genTargetPkg
+                                  ),
+                              },
+                            ]
+                          : [
+                              {
+                                id: 'deobf-emu',
+                                label: $t('reLab.deobf.generators.loadEmu'),
+                                icon: 'play',
+                                tone: 'primary',
+                                primary: true,
+                                onClick: () =>
+                                  loadScriptIntoEmulation(
+                                    generatedScript.name,
+                                    generatedScript.engine,
+                                    generatedScript.description,
+                                    generatedScript.code,
+                                    {
+                                      binary_path: genSoPath,
+                                      apk_path: genApkPath,
+                                      target_addr: genFuncAddr,
+                                      target_class: genVmpClassName,
+                                      target_method: genVmpMethodName,
+                                    }
+                                  ),
+                              },
+                            ]}
+                      />
                     </div>
                   </div>
 
@@ -7326,32 +7411,7 @@
 
             {#if vmpTraceAnalysis}
               <!-- KPIs -->
-              <div class="kpi-grid six-col">
-                <div class="kpi-card cap-card">
-                  <div class="kpi-val mono tabular-nums">{(vmpTraceAnalysis.total_instructions || 0).toLocaleString()}</div>
-                  <div class="kpi-lbl">{$t('reLab.deobf.vmpAnalyzer.kpis.insns')}</div>
-                </div>
-                <div class="kpi-card cap-card">
-                  <div class="kpi-val mono tabular-nums">{(vmpTraceAnalysis.unique_pcs || 0).toLocaleString()}</div>
-                  <div class="kpi-lbl">{$t('reLab.deobf.vmpAnalyzer.kpis.uniquePcs')}</div>
-                </div>
-                <div class="kpi-card cap-card">
-                  <div class="kpi-val mono tabular-nums accent-txt">{vmpTraceAnalysis.dispatcher_candidates?.length || 0}</div>
-                  <div class="kpi-lbl">{$t('reLab.deobf.vmpAnalyzer.kpis.dispatchers')}</div>
-                </div>
-                <div class="kpi-card cap-card">
-                  <div class="kpi-val mono tabular-nums purple-txt">{vmpTraceAnalysis.handler_entries?.length || 0}</div>
-                  <div class="kpi-lbl">{$t('reLab.deobf.vmpAnalyzer.kpis.handlers')}</div>
-                </div>
-                <div class="kpi-card cap-card">
-                  <div class="kpi-val mono tabular-nums warn-txt">{vmpTraceAnalysis.memory_hotspots?.length || 0}</div>
-                  <div class="kpi-lbl">{$t('reLab.deobf.vmpAnalyzer.kpis.memSpots')}</div>
-                </div>
-                <div class="kpi-card cap-card">
-                  <div class="kpi-val mono tabular-nums success-txt">{vmpTraceAnalysis.external_calls?.length || 0}</div>
-                  <div class="kpi-lbl">{$t('reLab.deobf.vmpAnalyzer.kpis.extCalls')}</div>
-                </div>
-              </div>
+              <MetricStrip items={vmpMetricItems} compact />
 
               {#if vmpTraceAnalysis.summary}
                 <div class="summary-banner cap-card">{vmpTraceAnalysis.summary}</div>
@@ -7544,14 +7604,20 @@
               </div>
 
               <div class="inline-action-row">
-                <input
-                  type="text"
-                  class="cap-input mono flex-1"
-                  bind:value={tlsApkPath}
-                  placeholder={$t('reLab.deobf.tls.apkCertPlaceholder')}
-                  on:keydown={(e) => { if (e.key === 'Enter') scanApkCertificates() }}
-                />
-                <Button variant="ghost" size="sm" icon="folder" iconOnly title={$t('reLab.toolchain.browseBtn')} on:click={() => pickNativeFile('Select APK for Certificate Scan', '*.apk;*.ipa;*', (p) => { tlsApkPath = p })} />
+                <!-- svelte-ignore a11y-no-static-element-interactions -->
+                <div class="flex-1" on:keydown={(e) => { if (e.key === 'Enter') scanApkCertificates() }}>
+                  <PathPickerInput
+                    bind:value={tlsApkPath}
+                    mode="apk"
+                    size="sm"
+                    icon="shield-check"
+                    title="Select APK for Certificate Scan"
+                    exts={['apk', 'ipa', 'xapk']}
+                    placeholder={$t('reLab.deobf.tls.apkCertPlaceholder')}
+                    {caseApkPath}
+                    showReveal={true}
+                  />
+                </div>
                 <Button variant="primary" size="sm" icon="search" loading={scanningTlsCerts} on:click={scanApkCertificates}>
                   {scanningTlsCerts ? $t('reLab.deobf.tls.scanningCerts') : $t('reLab.deobf.tls.scanCertsBtn')}
                 </Button>
@@ -7613,7 +7679,7 @@
                                   class="mini-icon-btn"
                                   title={$t('common.actions.copy')}
                                   aria-label={$t('common.actions.copy')}
-                                  on:click={() => copyToClipboard(cert.spki_sha256 || cert.sha256_fingerprint, translate('reLab.toast.copied'))}
+                                  on:click={() => copyText(cert.spki_sha256 || cert.sha256_fingerprint)}
                                 >
                                   <Icon name="copy" size={11} />
                                 </button>
@@ -7660,7 +7726,7 @@
                             class="mini-icon-btn"
                             title={$t('common.actions.copy')}
                             aria-label={$t('common.actions.copy')}
-                            on:click={() => copyToClipboard(pin.value, translate('reLab.toast.copied'))}
+                            on:click={() => copyText(pin.value)}
                           >
                             <Icon name="copy" size={11} />
                           </button>
@@ -7746,22 +7812,40 @@
                         {#if cert.is_ca}<Badge variant="purple" size="xs">CA</Badge>{/if}
                         {#if cert.self_signed}<Badge variant="warning" size="xs">Self-Signed</Badge>{/if}
                         <div class="strip-spacer"></div>
-                        <Button
-                          variant="subtle"
+                        <REHandoffBar
                           size="xs"
-                          icon="pin"
-                          on:click={() =>
-                            pinFindingTo3DBlackboard({
-                              phase: 'static_analysis',
-                              kind: 'finding',
-                              title: `X.509 Cert: ${cert.common_name || cert.subject}`,
-                              value: cert.spki_sha256 || cert.sha256_fingerprint || cert.serial || '',
-                              detail: `Subject: ${cert.subject}\nIssuer: ${cert.issuer}\nValid: ${String(cert.not_before || '').slice(0, 10)} .. ${String(cert.not_after || '').slice(0, 10)}`,
-                              module: 're-defense',
-                            })}
-                        >
-                          {$t('reLab.deobf.tls.pemPin3d')}
-                        </Button>
+                          maxVisible={2}
+                          actions={[
+                            {
+                              id: 'pem-pin3d',
+                              label: $t('reLab.deobf.tls.pemPin3d'),
+                              icon: 'pin',
+                              primary: true,
+                              onClick: () =>
+                                pinFindingTo3DBlackboard({
+                                  phase: 'static_analysis',
+                                  kind: 'finding',
+                                  title: `X.509 Cert: ${cert.common_name || cert.subject}`,
+                                  value: cert.spki_sha256 || cert.sha256_fingerprint || cert.serial || '',
+                                  detail: `Subject: ${cert.subject}\nIssuer: ${cert.issuer}\nValid: ${String(cert.not_before || '').slice(0, 10)} .. ${String(cert.not_after || '').slice(0, 10)}`,
+                                  module: 're-defense',
+                                }),
+                            },
+                            {
+                              id: 'pem-note',
+                              target: 'note',
+                              payload: {
+                                tab: 'artifact',
+                                kind: 'cert',
+                                label: `X.509 Cert: ${cert.common_name || cert.subject}`,
+                                value: cert.spki_sha256 || cert.sha256_fingerprint || cert.serial || '',
+                                module: 're-defense',
+                                note: `Subject: ${cert.subject} | Issuer: ${cert.issuer}`,
+                                pinned: true,
+                              },
+                            },
+                          ]}
+                        />
                       </div>
                       <div class="fi-note mono">Subject: {cert.subject}</div>
                       <div class="fi-note mono">Issuer: {cert.issuer}</div>
@@ -7772,7 +7856,7 @@
                         <div class="inline-action-row mono fi-note">
                           <span class="meta-text">{$t('reLab.deobf.tls.pemSpki')}:</span>
                           <span class="accent-txt truncate">{cert.spki_sha256}</span>
-                          <button type="button" class="mini-icon-btn" title={$t('common.actions.copy')} on:click={() => copyToClipboard(cert.spki_sha256, translate('reLab.toast.copied'))}>
+                          <button type="button" class="mini-icon-btn" title={$t('common.actions.copy')} on:click={() => copyText(cert.spki_sha256)}>
                             <Icon name="copy" size={11} />
                           </button>
                         </div>
@@ -7781,7 +7865,7 @@
                         <div class="inline-action-row mono fi-note">
                           <span class="meta-text">{$t('reLab.deobf.tls.pemSha256')}:</span>
                           <span class="truncate">{cert.sha256_fingerprint}</span>
-                          <button type="button" class="mini-icon-btn" title={$t('common.actions.copy')} on:click={() => copyToClipboard(cert.sha256_fingerprint, translate('reLab.toast.copied'))}>
+                          <button type="button" class="mini-icon-btn" title={$t('common.actions.copy')} on:click={() => copyText(cert.sha256_fingerprint)}>
                             <Icon name="copy" size={11} />
                           </button>
                         </div>
@@ -7796,6 +7880,14 @@
                       {/if}
                     </div>
                   {/each}
+                  <CodePayloadViewer
+                    title={$t('reLab.deobf.tls.pemTitle')}
+                    language="json"
+                    content={JSON.stringify(tlsCertPemResult, null, 2)}
+                    filename="x509_cert_inspect.json"
+                    maxHeight="180px"
+                    compact
+                  />
                 </div>
               {/if}
             </div>
@@ -7810,17 +7902,27 @@
                 </div>
                 <div class="d-field">
                   <span>{$t('reLab.deobf.tls.certPath')}</span>
-                  <div class="inline-action-row">
-                    <input type="text" class="cap-input mono flex-1" bind:value={tlsMtlsCertPath} placeholder="/path/to/client.crt.pem" />
-                    <Button variant="ghost" size="xs" icon="folder" iconOnly title={$t('reLab.toolchain.browseBtn')} on:click={() => pickNativeFile('Select Client Cert PEM', '*.pem;*.crt;*.cer;*', (p) => { tlsMtlsCertPath = p })} />
-                  </div>
+                  <PathPickerInput
+                    bind:value={tlsMtlsCertPath}
+                    mode="file"
+                    size="xs"
+                    icon="file-text"
+                    title="Select Client Cert PEM"
+                    exts={['pem', 'crt', 'cer']}
+                    placeholder="/path/to/client.crt.pem"
+                  />
                 </div>
                 <div class="d-field">
                   <span>{$t('reLab.deobf.tls.keyPath')}</span>
-                  <div class="inline-action-row">
-                    <input type="text" class="cap-input mono flex-1" bind:value={tlsMtlsKeyPath} placeholder="/path/to/client.key.pem" />
-                    <Button variant="ghost" size="xs" icon="folder" iconOnly title={$t('reLab.toolchain.browseBtn')} on:click={() => pickNativeFile('Select Client Key PEM', '*.pem;*.key;*', (p) => { tlsMtlsKeyPath = p })} />
-                  </div>
+                  <PathPickerInput
+                    bind:value={tlsMtlsKeyPath}
+                    mode="file"
+                    size="xs"
+                    icon="key"
+                    title="Select Client Key PEM"
+                    exts={['pem', 'key']}
+                    placeholder="/path/to/client.key.pem"
+                  />
                 </div>
                 <div class="inline-action-row">
                   <div class="strip-spacer"></div>
@@ -7890,16 +7992,13 @@
                 {/if}
 
                 <div class="cat-pills inline-pills">
-                  {#each tlsProfiles as prof (prof.id)}
-                    <button
-                      type="button"
-                      class="cat-pill"
-                      class:active={tlsSelectedProfileId === prof.id}
-                      on:click={() => selectTlsProfile(prof.id)}
-                    >
-                      {prof.name}
-                    </button>
-                  {/each}
+                  <SegmentedTabs
+                    items={tlsProfileTabs}
+                    active={tlsSelectedProfileId}
+                    variant="pill"
+                    size="xs"
+                    on:change={(e) => selectTlsProfile(e.detail.id)}
+                  />
                 </div>
 
                 {#if selectedTlsProfile}
@@ -7922,7 +8021,7 @@
                             class="mini-icon-btn"
                             title={$t('common.actions.copy')}
                             aria-label={$t('common.actions.copy')}
-                            on:click={() => copyToClipboard(ja3.ja3_hash, translate('reLab.toast.copied'))}
+                            on:click={() => copyText(ja3.ja3_hash)}
                           >
                             <Icon name="copy" size={11} />
                           </button>
@@ -7944,17 +8043,7 @@
                 <Icon name="zap" size={13} />
                 <span>{$t('reLab.deobf.tls.compatTitle')}</span>
                 <div class="strip-spacer"></div>
-                <div class="seg-toggle">
-                  <button type="button" class="seg-btn" class:active={tlsCompatKind === 'flutter'} on:click={() => (tlsCompatKind = 'flutter')}>
-                    {$t('reLab.deobf.tls.kinds.flutter')}
-                  </button>
-                  <button type="button" class="seg-btn" class:active={tlsCompatKind === 'cronet'} on:click={() => (tlsCompatKind = 'cronet')}>
-                    {$t('reLab.deobf.tls.kinds.cronet')}
-                  </button>
-                  <button type="button" class="seg-btn" class:active={tlsCompatKind === 'mtls_observer'} on:click={() => (tlsCompatKind = 'mtls_observer')}>
-                    {$t('reLab.deobf.tls.kinds.mtls_observer')}
-                  </button>
-                </div>
+                <SegmentedTabs items={tlsCompatTabs} bind:active={tlsCompatKind} variant="segmented" size="xs" />
               </div>
 
               {#if tlsCompatKind === 'flutter'}
@@ -8039,24 +8128,43 @@
               <div class="drawer-foot">
                 <div class="strip-spacer"></div>
                 {#if tlsGeneratedScript}
-                  <Button variant="secondary" size="xs" icon="copy" on:click={() => copyToClipboard(tlsGeneratedScript.code, translate('reLab.toast.copied'))}>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon="download"
+                    on:click={() =>
+                      saveTextArtifact({
+                        filename: `${(tlsGeneratedScript.name || 'tls_compat').replace(/[^a-zA-Z0-9._-]+/g, '_')}.js`,
+                        content: tlsGeneratedScript.code || '',
+                        toastLabel: translate('reLab.toast.codeSaved'),
+                      })}
+                  >
+                    {$t('ui.save')}
+                  </Button>
+                  <Button variant="secondary" size="xs" icon="copy" on:click={() => copyText(tlsGeneratedScript.code)}>
                     {$t('common.actions.copy')}
                   </Button>
-                  <Button
-                    variant="success"
+                  <REHandoffBar
                     size="xs"
-                    icon="zap"
-                    on:click={() =>
-                      sendScriptToFrida(
-                        tlsGeneratedScript.name,
-                        'unpin',
-                        tlsGeneratedScript.description,
-                        tlsGeneratedScript.code,
-                        tlsGeneratedScript.package_name || ''
-                      )}
-                  >
-                    {$t('reLab.deobf.tls.openFrida')}
-                  </Button>
+                    maxVisible={2}
+                    actions={[
+                      {
+                        id: 'tls-frida',
+                        label: $t('reLab.deobf.tls.openFrida'),
+                        icon: 'zap',
+                        tone: 'success',
+                        primary: true,
+                        onClick: () =>
+                          sendScriptToFrida(
+                            tlsGeneratedScript.name,
+                            'unpin',
+                            tlsGeneratedScript.description,
+                            tlsGeneratedScript.code,
+                            tlsGeneratedScript.package_name || ''
+                          ),
+                      },
+                    ]}
+                  />
                 {/if}
                 <Button variant="primary" size="xs" icon="sparkles" loading={generatingTlsScript} on:click={generateTlsCompatScript}>
                   {$t('reLab.deobf.tls.generateBtn')}
@@ -8137,72 +8245,107 @@
             <Button variant="subtle" size="xs" icon="download" on:click={() => exportCurrentTrace('tenet')}>Tenet</Button>
             <Button variant="subtle" size="xs" icon="download" on:click={() => exportCurrentTrace('jsonl')}>JSONL</Button>
             <Button variant="subtle" size="xs" icon="download" on:click={() => exportCurrentTrace('markdown')}>Markdown</Button>
+            <span class="v-sep"></span>
+            <REHandoffBar
+              size="xs"
+              maxVisible={1}
+              actions={[
+                {
+                  id: 'trace-pin3d',
+                  label: $t('reLab.native.inspector.pin3d'),
+                  icon: 'pin',
+                  primary: true,
+                  onClick: () =>
+                    pinFindingTo3DBlackboard({
+                      phase: 'dynamic_verify',
+                      kind: 'finding',
+                      title: `ExecTrace: ${activeTrace.name || activeTrace.id}`,
+                      value: `${activeTrace.target_module || 'trace'} · ${activeTrace.insn_count || 0} insns`,
+                      detail: traceSummary?.summary_text || `${activeTrace.total_events || 0} events · ${activeTrace.unique_pcs || 0} unique PCs`,
+                      module: 're-emulate',
+                    }),
+                },
+                {
+                  id: 'trace-note',
+                  target: 'note',
+                  payload: {
+                    tab: 'artifact',
+                    kind: 'trace',
+                    label: `ExecTrace: ${activeTrace.name || activeTrace.id}`,
+                    value: `${activeTrace.target_module || ''} (${activeTrace.insn_count || 0} insns)`,
+                    module: 're-emulate',
+                    note: traceSummary?.summary_text || '',
+                    pinned: true,
+                  },
+                },
+              ]}
+            />
           {/if}
         </section>
 
         <!-- Drawer: Import Execution Trace -->
-        {#if showImportDrawer}
-          <section class="drawer-panel cap-card">
-            <div class="drawer-head">
-              <div class="ph-left">
-                <div class="drawer-title">{$t('reLab.exectrace.importDrawer.title')}</div>
-                <div class="seg-toggle">
-                  <button type="button" class="seg-btn" class:active={importMode === 'paste'} on:click={() => (importMode = 'paste')}>
-                    {$t('reLab.exectrace.importDrawer.modePaste')}
-                  </button>
-                  <button type="button" class="seg-btn" class:active={importMode === 'file'} on:click={() => (importMode = 'file')}>
-                    {$t('reLab.exectrace.importDrawer.modeFile')}
-                  </button>
-                </div>
-              </div>
-              <Button variant="ghost" size="xs" icon="x" on:click={() => (showImportDrawer = false)}>
-                {$t('common.actions.close')}
-              </Button>
-            </div>
+        <div class="sub-drawer-wrap" class:is-open={showImportDrawer}>
+          <CollapsibleDrawer
+            bind:open={showImportDrawer}
+            title={$t('reLab.exectrace.importDrawer.title')}
+            icon="upload"
+            maxHeight="52vh"
+            compact
+          >
+            <svelte:fragment slot="headerActions">
+              <SegmentedTabs items={traceImportModeTabs} bind:active={importMode} variant="segmented" size="xs" />
+            </svelte:fragment>
 
-            <div class="drawer-grid three-col">
-              {#if importMode === 'paste'}
-                <label class="d-field">
-                  <span>{$t('reLab.exectrace.importDrawer.nameLabel')}</span>
-                  <input type="text" class="cap-input mono" bind:value={importName} placeholder={$t('reLab.exectrace.importDrawer.namePlaceholder')} />
-                </label>
-              {:else}
-                <div class="d-field">
-                  <span>{$t('reLab.exectrace.importDrawer.filePathLabel')}</span>
-                  <div class="inline-action-row">
-                    <input type="text" class="cap-input mono flex-1" bind:value={importFilePath} placeholder={$t('reLab.exectrace.importDrawer.filePathPlaceholder')} />
-                    <Button variant="ghost" size="xs" icon="folder" iconOnly title={$t('reLab.toolchain.browseBtn')} on:click={() => pickNativeFile('Select Trace File', '*.log;*.txt;*.jsonl;*.trace;*', (p) => { importFilePath = p })} />
+            <div class="drawer-stack">
+              <div class="drawer-grid three-col">
+                {#if importMode === 'paste'}
+                  <label class="d-field">
+                    <span>{$t('reLab.exectrace.importDrawer.nameLabel')}</span>
+                    <input type="text" class="cap-input mono" bind:value={importName} placeholder={$t('reLab.exectrace.importDrawer.namePlaceholder')} />
+                  </label>
+                {:else}
+                  <div class="d-field">
+                    <span>{$t('reLab.exectrace.importDrawer.filePathLabel')}</span>
+                    <PathPickerInput
+                      bind:value={importFilePath}
+                      mode="file"
+                      size="xs"
+                      icon="file-text"
+                      title="Select Trace File"
+                      exts={['log', 'txt', 'jsonl', 'trace']}
+                      placeholder={$t('reLab.exectrace.importDrawer.filePathPlaceholder')}
+                    />
                   </div>
-                </div>
+                {/if}
+                <label class="d-field">
+                  <span>{$t('reLab.exectrace.importDrawer.formatLabel')}</span>
+                  <select class="cap-input mono" bind:value={importFormat}>
+                    <option value="auto">{$t('reLab.exectrace.importDrawer.formatAuto')}</option>
+                    <option value="unidbg">Unidbg</option>
+                    <option value="stalker">Frida Stalker</option>
+                    <option value="qiling">Qiling</option>
+                    <option value="java_call">Java Call-Tree</option>
+                    <option value="jsonl">JSONL</option>
+                    <option value="tenet">Tenet</option>
+                  </select>
+                </label>
+                <label class="d-field">
+                  <span>{$t('reLab.exectrace.importDrawer.baseHexLabel')}</span>
+                  <input type="text" class="cap-input mono" bind:value={importBaseHex} placeholder="0x7a00000000" />
+                </label>
+              </div>
+
+              {#if importMode === 'paste'}
+                <textarea
+                  class="cap-textarea mono"
+                  rows="5"
+                  bind:value={importRawContent}
+                  placeholder={$t('reLab.exectrace.importDrawer.rawPlaceholder')}
+                ></textarea>
               {/if}
-              <label class="d-field">
-                <span>{$t('reLab.exectrace.importDrawer.formatLabel')}</span>
-                <select class="cap-input mono" bind:value={importFormat}>
-                  <option value="auto">{$t('reLab.exectrace.importDrawer.formatAuto')}</option>
-                  <option value="unidbg">Unidbg</option>
-                  <option value="stalker">Frida Stalker</option>
-                  <option value="qiling">Qiling</option>
-                  <option value="java_call">Java Call-Tree</option>
-                  <option value="jsonl">JSONL</option>
-                  <option value="tenet">Tenet</option>
-                </select>
-              </label>
-              <label class="d-field">
-                <span>{$t('reLab.exectrace.importDrawer.baseHexLabel')}</span>
-                <input type="text" class="cap-input mono" bind:value={importBaseHex} placeholder="0x7a00000000" />
-              </label>
             </div>
 
-            {#if importMode === 'paste'}
-              <textarea
-                class="cap-textarea mono"
-                rows="5"
-                bind:value={importRawContent}
-                placeholder={$t('reLab.exectrace.importDrawer.rawPlaceholder')}
-              ></textarea>
-            {/if}
-
-            <div class="drawer-foot">
+            <svelte:fragment slot="footer">
               <div class="strip-spacer"></div>
               <Button
                 variant="primary"
@@ -8214,163 +8357,218 @@
               >
                 {importingTrace ? $t('reLab.exectrace.importDrawer.importing') : $t('reLab.exectrace.importDrawer.submitBtn')}
               </Button>
-            </div>
-          </section>
-        {/if}
+            </svelte:fragment>
+          </CollapsibleDrawer>
+        </div>
 
         <!-- Drawer: Collector Script Generator -->
-        {#if showCollectorDrawer}
-          <section class="drawer-panel cap-card">
-            <div class="drawer-head">
-              <div>
-                <div class="drawer-title">{$t('reLab.exectrace.collectorDrawer.title')}</div>
-                <div class="drawer-sub">{$t('reLab.exectrace.collectorDrawer.subtitle')}</div>
-              </div>
-              <Button variant="ghost" size="xs" icon="x" on:click={() => (showCollectorDrawer = false)}>
-                {$t('common.actions.close')}
+        <div class="sub-drawer-wrap" class:is-open={showCollectorDrawer}>
+          <CollapsibleDrawer
+            bind:open={showCollectorDrawer}
+            title={$t('reLab.exectrace.collectorDrawer.title')}
+            subtitle={$t('reLab.exectrace.collectorDrawer.subtitle')}
+            icon="code"
+            maxHeight="58vh"
+            compact
+          >
+            <svelte:fragment slot="headerActions">
+              <Button
+                variant="ghost"
+                size="xs"
+                icon="sliders"
+                iconRight={showCollectorAdvanced ? 'chevron-up' : 'chevron-down'}
+                active={showCollectorAdvanced || collectorAdvancedCount > 0}
+                on:click={() => (showCollectorAdvanced = !showCollectorAdvanced)}
+              >
+                {$t('ui.advancedOptions')}
+                {#if collectorAdvancedCount > 0}
+                  <Badge variant="accent" size="xs" mono>{collectorAdvancedCount}</Badge>
+                {/if}
               </Button>
-            </div>
+            </svelte:fragment>
 
-            <div class="drawer-grid four-col">
-              <label class="d-field">
-                <span>{$t('reLab.exectrace.collectorDrawer.kindLabel')}</span>
-                <select class="cap-input mono" bind:value={collectorKind}>
-                  <option value="stalker">{$t('reLab.exectrace.collectorDrawer.kinds.stalker')}</option>
-                  <option value="java_call">{$t('reLab.exectrace.collectorDrawer.kinds.java_call')}</option>
-                  <option value="unidbg">{$t('reLab.exectrace.collectorDrawer.kinds.unidbg')}</option>
-                  <option value="qiling">{$t('reLab.exectrace.collectorDrawer.kinds.qiling')}</option>
-                </select>
-              </label>
-              <label class="d-field">
-                <span>{$t('reLab.exectrace.collectorDrawer.targetPkg')}</span>
-                <input type="text" class="cap-input mono" bind:value={collectorCfg.target_package} placeholder="com.example.app" />
-              </label>
-              {#if collectorKind === 'java_call'}
+            <div class="drawer-stack">
+              <div class="drawer-grid four-col">
                 <label class="d-field">
-                  <span>{$t('reLab.exectrace.collectorDrawer.classFilter')}</span>
-                  <input type="text" class="cap-input mono" bind:value={collectorCfg.class_filter} placeholder="com.example.*" />
-                </label>
-                <label class="d-field">
-                  <span>{$t('reLab.exectrace.collectorDrawer.methodFilter')}</span>
-                  <input type="text" class="cap-input mono" bind:value={collectorCfg.method_filter} placeholder="*" />
-                </label>
-              {:else}
-                <label class="d-field">
-                  <span>{$t('reLab.exectrace.collectorDrawer.targetModule')}</span>
-                  <input type="text" class="cap-input mono" bind:value={collectorCfg.target_module} placeholder="libnative-lib.so" />
-                </label>
-                <label class="d-field">
-                  <span>{$t('reLab.exectrace.collectorDrawer.targetSymbol')}</span>
-                  <input type="text" class="cap-input mono" bind:value={collectorCfg.target_symbol} placeholder="Java_com_example_sign" />
-                </label>
-                <label class="d-field">
-                  <span>{$t('reLab.exectrace.collectorDrawer.targetOffset')}</span>
-                  <input type="text" class="cap-input mono" bind:value={collectorCfg.target_offset} placeholder="0x1234 (opt)" />
-                </label>
-                <label class="d-field">
-                  <span>{$t('reLab.exectrace.collectorDrawer.arch')}</span>
-                  <select class="cap-input mono" bind:value={collectorCfg.arch}>
-                    <option value="arm64">arm64</option>
-                    <option value="arm">arm</option>
-                    <option value="x86_64">x86_64</option>
+                  <span>{$t('reLab.exectrace.collectorDrawer.kindLabel')}</span>
+                  <select class="cap-input mono" bind:value={collectorKind}>
+                    <option value="stalker">{$t('reLab.exectrace.collectorDrawer.kinds.stalker')}</option>
+                    <option value="java_call">{$t('reLab.exectrace.collectorDrawer.kinds.java_call')}</option>
+                    <option value="unidbg">{$t('reLab.exectrace.collectorDrawer.kinds.unidbg')}</option>
+                    <option value="qiling">{$t('reLab.exectrace.collectorDrawer.kinds.qiling')}</option>
                   </select>
                 </label>
-                {#if collectorKind === 'unidbg' || collectorKind === 'qiling'}
+                <label class="d-field">
+                  <span>{$t('reLab.exectrace.collectorDrawer.targetPkg')}</span>
+                  <input type="text" class="cap-input mono" bind:value={collectorCfg.target_package} placeholder="com.example.app" />
+                </label>
+                {#if collectorKind === 'java_call'}
                   <label class="d-field">
-                    <span>{$t('reLab.exectrace.collectorDrawer.binaryPath')}</span>
-                    <input type="text" class="cap-input mono" bind:value={collectorCfg.binary_path} placeholder="./libnative-lib.so" />
+                    <span>{$t('reLab.exectrace.collectorDrawer.classFilter')}</span>
+                    <input type="text" class="cap-input mono" bind:value={collectorCfg.class_filter} placeholder="com.example.*" />
                   </label>
-                {/if}
-                {#if collectorKind === 'unidbg'}
                   <label class="d-field">
-                    <span>{$t('reLab.exectrace.collectorDrawer.apkPath')}</span>
-                    <input type="text" class="cap-input mono" bind:value={collectorCfg.apk_path} placeholder="./app.apk" />
+                    <span>{$t('reLab.exectrace.collectorDrawer.methodFilter')}</span>
+                    <input type="text" class="cap-input mono" bind:value={collectorCfg.method_filter} placeholder="*" />
                   </label>
-                {/if}
-                {#if collectorKind === 'qiling'}
+                {:else}
                   <label class="d-field">
-                    <span>{$t('reLab.exectrace.collectorDrawer.rootfs')}</span>
-                    <input type="text" class="cap-input mono" bind:value={collectorCfg.rootfs} placeholder="./rootfs/arm64_linux" />
+                    <span>{$t('reLab.exectrace.collectorDrawer.targetModule')}</span>
+                    <input type="text" class="cap-input mono" bind:value={collectorCfg.target_module} placeholder="libnative-lib.so" />
                   </label>
-                {/if}
-              {/if}
-              <label class="d-field">
-                <span>{$t('reLab.exectrace.collectorDrawer.maxEvents')}</span>
-                <input type="number" class="cap-input mono" bind:value={collectorCfg.max_events} min="100" max="500000" />
-              </label>
-            </div>
-
-            <div class="drawer-foot">
-              <label class="check-opt"><input type="checkbox" bind:checked={collectorCfg.include_regs} /><span>{$t('reLab.exectrace.collectorDrawer.includeRegs')}</span></label>
-              <label class="check-opt"><input type="checkbox" bind:checked={collectorCfg.include_mem} /><span>{$t('reLab.exectrace.collectorDrawer.includeMem')}</span></label>
-              <label class="check-opt"><input type="checkbox" bind:checked={collectorCfg.include_calls} /><span>{$t('reLab.exectrace.collectorDrawer.includeCalls')}</span></label>
-              <div class="strip-spacer"></div>
-              <Button variant="primary" size="xs" icon="sparkles" loading={generatingCollector} on:click={generateCollector}>
-                {$t('reLab.exectrace.collectorDrawer.generateBtn')}
-              </Button>
-            </div>
-
-            {#if generatedCollector}
-              <div class="collector-preview">
-                <div class="cp-head">
-                  <strong class="mono">{generatedCollector.name}</strong>
-                  <Badge variant="info" size="xs" mono>{generatedCollector.filename}</Badge>
-                  <div class="strip-spacer"></div>
-                  <Button variant="secondary" size="xs" icon="copy" on:click={() => copyToClipboard(generatedCollector.code, translate('reLab.toast.copied'))}>
-                    {$t('common.actions.copy')}
-                  </Button>
-                  {#if generatedCollector.kind === 'stalker' || generatedCollector.kind === 'java_call'}
-                    <Button
-                      variant="primary"
-                      size="xs"
-                      icon="zap"
-                      on:click={() =>
-                        sendScriptToFrida(
-                          generatedCollector.name,
-                          'trace',
-                          generatedCollector.description,
-                          generatedCollector.code,
-                          collectorCfg.target_package
-                        )}
-                    >
-                      {$t('reLab.exectrace.collectorDrawer.openFrida')}
-                    </Button>
-                  {:else}
-                    <Button
-                      variant="primary"
-                      size="xs"
-                      icon="play"
-                      on:click={() => {
-                        showCollectorDrawer = false
-                        loadScriptIntoEmulation(
-                          generatedCollector.name,
-                          generatedCollector.kind,
-                          generatedCollector.description,
-                          generatedCollector.code,
-                          {
-                            binary_path: collectorCfg.binary_path,
-                            apk_path: collectorCfg.apk_path,
-                            rootfs: collectorCfg.rootfs,
-                          }
-                        )
-                      }}
-                    >
-                      {$t('reLab.exectrace.collectorDrawer.loadEmu')}
-                    </Button>
-                  {/if}
-                </div>
-                <pre class="collector-code mono">{generatedCollector.code}</pre>
-                {#if generatedCollector.usage_steps?.length}
-                  <div class="cp-steps">
-                    {#each generatedCollector.usage_steps as st, idx (idx)}
-                      <div>{idx + 1}. {st}</div>
-                    {/each}
-                  </div>
+                  <label class="d-field">
+                    <span>{$t('reLab.exectrace.collectorDrawer.targetSymbol')}</span>
+                    <input type="text" class="cap-input mono" bind:value={collectorCfg.target_symbol} placeholder="Java_com_example_sign" />
+                  </label>
                 {/if}
               </div>
-            {/if}
-          </section>
-        {/if}
+
+              {#if showCollectorAdvanced}
+                <div class="adv-subpanel">
+                  <div class="drawer-grid four-col">
+                    {#if collectorKind !== 'java_call'}
+                      <label class="d-field">
+                        <span>{$t('reLab.exectrace.collectorDrawer.targetOffset')}</span>
+                        <input type="text" class="cap-input mono" bind:value={collectorCfg.target_offset} placeholder="0x1234 (opt)" />
+                      </label>
+                      <label class="d-field">
+                        <span>{$t('reLab.exectrace.collectorDrawer.arch')}</span>
+                        <select class="cap-input mono" bind:value={collectorCfg.arch}>
+                          <option value="arm64">arm64</option>
+                          <option value="arm">arm</option>
+                          <option value="x86_64">x86_64</option>
+                        </select>
+                      </label>
+                    {/if}
+                    <label class="d-field">
+                      <span>{$t('reLab.exectrace.collectorDrawer.maxEvents')}</span>
+                      <input type="number" class="cap-input mono" bind:value={collectorCfg.max_events} min="100" max="500000" />
+                    </label>
+                    {#if collectorKind === 'unidbg' || collectorKind === 'qiling'}
+                      <div class="d-field">
+                        <span>{$t('reLab.exectrace.collectorDrawer.binaryPath')}</span>
+                        <PathPickerInput
+                          bind:value={collectorCfg.binary_path}
+                          mode="file"
+                          size="xs"
+                          icon="file-code"
+                          exts={['so', 'elf']}
+                          placeholder="./libnative-lib.so"
+                        />
+                      </div>
+                    {/if}
+                    {#if collectorKind === 'unidbg'}
+                      <div class="d-field">
+                        <span>{$t('reLab.exectrace.collectorDrawer.apkPath')}</span>
+                        <PathPickerInput
+                          bind:value={collectorCfg.apk_path}
+                          mode="apk"
+                          size="xs"
+                          icon="box"
+                          exts={['apk', 'xapk']}
+                          placeholder="./app.apk"
+                          {caseApkPath}
+                        />
+                      </div>
+                    {/if}
+                    {#if collectorKind === 'qiling'}
+                      <div class="d-field">
+                        <span>{$t('reLab.exectrace.collectorDrawer.rootfs')}</span>
+                        <PathPickerInput
+                          bind:value={collectorCfg.rootfs}
+                          mode="dir"
+                          size="xs"
+                          icon="folder"
+                          placeholder="./rootfs/arm64_linux"
+                        />
+                      </div>
+                    {/if}
+                  </div>
+                  <div class="toggle-row">
+                    <ToggleSwitch bind:checked={collectorCfg.include_regs} label={$t('reLab.exectrace.collectorDrawer.includeRegs')} size="xs" />
+                    <ToggleSwitch bind:checked={collectorCfg.include_mem} label={$t('reLab.exectrace.collectorDrawer.includeMem')} size="xs" />
+                    <ToggleSwitch bind:checked={collectorCfg.include_calls} label={$t('reLab.exectrace.collectorDrawer.includeCalls')} size="xs" />
+                  </div>
+                </div>
+              {/if}
+
+              <div class="drawer-foot">
+                <div class="strip-spacer"></div>
+                <Button variant="primary" size="xs" icon="sparkles" loading={generatingCollector} on:click={generateCollector}>
+                  {$t('reLab.exectrace.collectorDrawer.generateBtn')}
+                </Button>
+              </div>
+
+              {#if generatedCollector}
+                <div class="collector-preview">
+                  <CodePayloadViewer
+                    title={generatedCollector.name}
+                    language={generatedCollector.kind || 'js'}
+                    content={generatedCollector.code || ''}
+                    filename={generatedCollector.filename || 'collector.js'}
+                    maxHeight="200px"
+                    compact
+                  >
+                    <svelte:fragment slot="actions">
+                      <REHandoffBar
+                        size="xs"
+                        maxVisible={1}
+                        actions={generatedCollector.kind === 'stalker' || generatedCollector.kind === 'java_call'
+                          ? [
+                              {
+                                id: 'col-frida',
+                                label: $t('reLab.exectrace.collectorDrawer.openFrida'),
+                                icon: 'zap',
+                                tone: 'primary',
+                                primary: true,
+                                onClick: () =>
+                                  sendScriptToFrida(
+                                    generatedCollector.name,
+                                    'trace',
+                                    generatedCollector.description,
+                                    generatedCollector.code,
+                                    collectorCfg.target_package
+                                  ),
+                              },
+                            ]
+                          : [
+                              {
+                                id: 'col-emu',
+                                label: $t('reLab.exectrace.collectorDrawer.loadEmu'),
+                                icon: 'play',
+                                tone: 'primary',
+                                primary: true,
+                                onClick: () => {
+                                  showCollectorDrawer = false
+                                  loadScriptIntoEmulation(
+                                    generatedCollector.name,
+                                    generatedCollector.kind,
+                                    generatedCollector.description,
+                                    generatedCollector.code,
+                                    {
+                                      binary_path: collectorCfg.binary_path,
+                                      apk_path: collectorCfg.apk_path,
+                                      rootfs: collectorCfg.rootfs,
+                                    }
+                                  )
+                                },
+                              },
+                            ]}
+                      />
+                    </svelte:fragment>
+                  </CodePayloadViewer>
+                  {#if generatedCollector.usage_steps?.length}
+                    <div class="cp-steps">
+                      {#each generatedCollector.usage_steps as st, idx (idx)}
+                        <div>{idx + 1}. {st}</div>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
+            </div>
+          </CollapsibleDrawer>
+        </div>
 
         <!-- Main ExecTrace SplitPane -->
         <div class="pane-fill">
@@ -8378,10 +8576,7 @@
             <!-- LEFT: Saved Sessions List -->
             <div slot="primary" class="panel-col surface">
               <div class="list-toolbar">
-                <div class="search-box">
-                  <Icon name="search" size={12} />
-                  <input type="text" class="search-input" bind:value={traceListSearch} placeholder={$t('reLab.exectrace.searchSessions')} />
-                </div>
+                <SearchInput bind:value={traceListSearch} placeholder={$t('reLab.exectrace.searchSessions')} size="xs" />
               </div>
 
               <div class="list-scroll padded">
@@ -8429,22 +8624,8 @@
 
             <!-- RIGHT: Multi-View Analysis (Overview | Events | Taint | Diff) -->
             <div slot="secondary" class="panel-col">
-              <div class="inner-tabs">
-                {#each ['overview', 'events', 'taint', 'diff'] as tab (tab)}
-                  <button
-                    type="button"
-                    class="itab"
-                    class:active={traceViewTab === tab}
-                    on:click={() => (traceViewTab = tab)}
-                  >
-                    <span>{$t(`reLab.exectrace.views.${tab}`)}</span>
-                    {#if tab === 'overview' && traceSummary?.crypto_hits?.length > 0}
-                      <Badge variant="warning" size="xs" mono>{traceSummary.crypto_hits.length}</Badge>
-                    {:else if tab === 'taint' && taintResult?.tainted_steps?.length > 0}
-                      <Badge variant="accent" size="xs" mono>{taintResult.tainted_steps.length}</Badge>
-                    {/if}
-                  </button>
-                {/each}
+              <div class="inner-tabs-bar">
+                <SegmentedTabs items={traceViewTabs} bind:active={traceViewTab} variant="underline" size="xs" />
               </div>
 
               {#if traceViewTab === 'diff'}
@@ -8488,24 +8669,7 @@
                     </div>
 
                     {#if diffResult}
-                      <div class="kpi-grid four-col">
-                        <div class="kpi-card cap-card">
-                          <div class="kpi-val mono tabular-nums">{diffResult.total_insns_a || 0}</div>
-                          <div class="kpi-lbl">{$t('reLab.exectrace.diff.insnsA')}</div>
-                        </div>
-                        <div class="kpi-card cap-card">
-                          <div class="kpi-val mono tabular-nums">{diffResult.total_insns_b || 0}</div>
-                          <div class="kpi-lbl">{$t('reLab.exectrace.diff.insnsB')}</div>
-                        </div>
-                        <div class="kpi-card cap-card">
-                          <div class="kpi-val mono tabular-nums success-txt">{diffResult.common_prefix_len || 0}</div>
-                          <div class="kpi-lbl">{$t('reLab.exectrace.diff.prefixLen')}</div>
-                        </div>
-                        <div class="kpi-card cap-card">
-                          <div class="kpi-val mono tabular-nums danger-txt">{diffResult.divergence_points?.length || 0}</div>
-                          <div class="kpi-lbl">{$t('reLab.exectrace.diff.divergences')}</div>
-                        </div>
-                      </div>
+                      <MetricStrip items={traceDiffMetricItems} compact />
 
                       {#if diffResult.summary}
                         <div class="summary-banner cap-card">{diffResult.summary}</div>
@@ -8622,28 +8786,7 @@
               {:else if traceViewTab === 'overview'}
                 <!-- VIEW 1: Overview (KPIs, Crypto Hits, Memory Heatmap, Hot Functions & Loops) -->
                 <div class="scroll-workspace">
-                  <div class="kpi-grid five-col">
-                    <div class="kpi-card cap-card">
-                      <div class="kpi-val mono tabular-nums">{(activeTrace.total_events || 0).toLocaleString()}</div>
-                      <div class="kpi-lbl">{$t('reLab.exectrace.overview.kpis.totalEvents')}</div>
-                    </div>
-                    <div class="kpi-card cap-card">
-                      <div class="kpi-val mono tabular-nums accent-txt">{(activeTrace.insn_count || 0).toLocaleString()}</div>
-                      <div class="kpi-lbl">{$t('reLab.exectrace.overview.kpis.insns')}</div>
-                    </div>
-                    <div class="kpi-card cap-card">
-                      <div class="kpi-val mono tabular-nums warn-txt">{(activeTrace.mem_op_count || 0).toLocaleString()}</div>
-                      <div class="kpi-lbl">{$t('reLab.exectrace.overview.kpis.memOps')}</div>
-                    </div>
-                    <div class="kpi-card cap-card">
-                      <div class="kpi-val mono tabular-nums purple-txt">{(activeTrace.call_count || 0).toLocaleString()}</div>
-                      <div class="kpi-lbl">{$t('reLab.exectrace.overview.kpis.calls')}</div>
-                    </div>
-                    <div class="kpi-card cap-card">
-                      <div class="kpi-val mono tabular-nums success-txt">{(activeTrace.unique_pcs || 0).toLocaleString()}</div>
-                      <div class="kpi-lbl">{$t('reLab.exectrace.overview.kpis.uniquePcs')}</div>
-                    </div>
-                  </div>
+                  <MetricStrip items={traceOverviewMetricItems} compact />
 
                   {#if traceSummary?.summary_text}
                     <div class="summary-banner cap-card">
@@ -9203,22 +9346,15 @@
                       <Badge variant="neutral" size="xs" mono>{filteredCryptoOps.length}</Badge>
                     </div>
                     <div class="list-toolbar">
-                      <div class="search-box">
-                        <Icon name="search" size={12} />
-                        <input type="text" class="search-input" bind:value={cryptoOpSearch} placeholder={$t('reLab.cryptolab.pipeline.opSearchPlaceholder')} />
-                      </div>
+                      <SearchInput bind:value={cryptoOpSearch} placeholder={$t('reLab.cryptolab.pipeline.opSearchPlaceholder')} size="xs" />
                     </div>
                     <div class="cat-pills">
-                      {#each cryptoOpCategories as cat (cat)}
-                        <button
-                          type="button"
-                          class="cat-pill"
-                          class:active={cryptoOpCategory === cat}
-                          on:click={() => (cryptoOpCategory = cat)}
-                        >
-                          {cat === 'all' ? $t('reLab.cryptolab.pipeline.catAll') : cat}
-                        </button>
-                      {/each}
+                      <SegmentedTabs
+                        items={cryptoOpCategoryTabs}
+                        bind:active={cryptoOpCategory}
+                        variant="pill"
+                        size="xs"
+                      />
                     </div>
                     <div class="list-scroll padded">
                       {#each filteredCryptoOps as op (op.name)}
@@ -9338,13 +9474,7 @@
                     <Icon name="file-text" size={13} />
                     <span>{$t('reLab.cryptolab.pipeline.inputTitle')}</span>
                     <div class="strip-spacer"></div>
-                    <div class="seg-toggle">
-                      {#each ['utf8', 'hex', 'base64'] as enc (enc)}
-                        <button type="button" class="seg-btn mono" class:active={cryptoInputEncoding === enc} on:click={() => (cryptoInputEncoding = enc)}>
-                          {enc}
-                        </button>
-                      {/each}
-                    </div>
+                    <SegmentedTabs items={cryptoEncTabs} bind:active={cryptoInputEncoding} variant="segmented" size="xs" />
                     {#if cryptoResult}
                       <Button variant="ghost" size="xs" icon="repeat" on:click={swapCryptoOutputToInput}>
                         {$t('reLab.cryptolab.pipeline.swapBtn')}
@@ -9400,8 +9530,20 @@
                           {/if}
                         </div>
                         <div class="findings-grid">
-                          <pre class="collector-code mono">{cryptoIdentify.jwt.header_json}</pre>
-                          <pre class="collector-code mono">{cryptoIdentify.jwt.payload_json}</pre>
+                          <CodePayloadViewer
+                            title="JWT Header"
+                            language="json"
+                            content={cryptoIdentify.jwt.header_json || ''}
+                            maxHeight="180px"
+                            compact
+                          />
+                          <CodePayloadViewer
+                            title="JWT Payload"
+                            language="json"
+                            content={cryptoIdentify.jwt.payload_json || ''}
+                            maxHeight="180px"
+                            compact
+                          />
                         </div>
                       </div>
                     {/if}
@@ -9432,58 +9574,61 @@
                               : $t('reLab.cryptolab.pipeline.inputDecodeFailed'))}
                       </Badge>
                       <div class="strip-spacer"></div>
-                      <div class="seg-toggle">
-                        <button type="button" class="seg-btn mono" class:active={cryptoOutputTab === 'utf8'} on:click={() => (cryptoOutputTab = 'utf8')}>UTF-8</button>
-                        <button type="button" class="seg-btn mono" class:active={cryptoOutputTab === 'hex'} on:click={() => (cryptoOutputTab = 'hex')}>Hex</button>
-                        <button type="button" class="seg-btn mono" class:active={cryptoOutputTab === 'base64'} on:click={() => (cryptoOutputTab = 'base64')}>Base64</button>
-                      </div>
-                      <Button
-                        variant="subtle"
+                      <REHandoffBar
                         size="xs"
-                        icon="pin"
-                        on:click={() =>
-                          pinFindingTo3DBlackboard({
-                            phase: 'algo_restore',
-                            kind: 'crypto_key',
-                            title: `CryptoLab Pipeline (${cryptoSteps.map((s) => s.op).join(' -> ') || 'raw'})`,
-                            value: cryptoOutputTab === 'hex'
-                              ? (cryptoResult.output_hex || '')
-                              : cryptoOutputTab === 'base64'
-                                ? (cryptoResult.output_base64 || '')
-                                : (cryptoResult.output_utf8 || ''),
-                            detail: `Steps: ${cryptoSteps.map((s) => s.op).join(' -> ')}\nLength: ${cryptoResult.byte_len || 0} B`,
-                            module: 're-crypto',
-                            noteKind: 'key',
-                          })}
-                      >
-                        {$t('reLab.cryptolab.pipeline.pin3dBtn')}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        icon="copy"
-                        on:click={() =>
-                          copyToClipboard(
-                            cryptoOutputTab === 'hex'
-                              ? cryptoResult.output_hex
-                              : cryptoOutputTab === 'base64'
-                                ? cryptoResult.output_base64
-                                : cryptoResult.output_utf8,
-                            translate('reLab.toast.copied')
-                          )}
-                      >
-                        {$t('common.actions.copy')}
-                      </Button>
+                        maxVisible={2}
+                        actions={[
+                          {
+                            id: 'crypto-pin3d',
+                            label: $t('reLab.cryptolab.pipeline.pin3dBtn'),
+                            icon: 'pin',
+                            primary: true,
+                            onClick: () =>
+                              pinFindingTo3DBlackboard({
+                                phase: 'algo_restore',
+                                kind: 'crypto_key',
+                                title: `CryptoLab Pipeline (${cryptoSteps.map((s) => s.op).join(' -> ') || 'raw'})`,
+                                value: cryptoOutputText,
+                                detail: `Steps: ${cryptoSteps.map((s) => s.op).join(' -> ')}\nLength: ${cryptoResult.byte_len || 0} B`,
+                                module: 're-crypto',
+                                noteKind: 'key',
+                              }),
+                          },
+                          {
+                            id: 'crypto-note',
+                            target: 'note',
+                            payload: {
+                              tab: 'artifact',
+                              kind: 'key',
+                              label: `CryptoLab (${cryptoSteps.map((s) => s.op).join(' -> ') || 'raw'})`,
+                              value: cryptoOutputText,
+                              module: 're-crypto',
+                              note: `Length: ${cryptoResult.byte_len || 0} B`,
+                              pinned: true,
+                            },
+                          },
+                          {
+                            id: 'crypto-swap',
+                            label: $t('reLab.cryptolab.pipeline.swapBtn'),
+                            icon: 'repeat',
+                            onClick: swapCryptoOutputToInput,
+                          },
+                        ]}
+                      />
                     </div>
 
                     {#if cryptoResult.error}
                       <div class="danger-txt mono fi-note">{cryptoResult.error}</div>
                     {/if}
-                    <pre class="collector-code mono crypto-out-pre">{cryptoOutputTab === 'hex'
-                      ? (cryptoResult.output_hex || '')
-                      : cryptoOutputTab === 'base64'
-                        ? (cryptoResult.output_base64 || '')
-                        : (cryptoResult.output_utf8 || '')}</pre>
+                    <CodePayloadViewer
+                      content={cryptoOutputText}
+                      tabs={cryptoOutTabs}
+                      bind:activeTab={cryptoOutputTab}
+                      filename={`crypto_output_${cryptoOutputTab}.txt`}
+                      tone={cryptoResult.error ? 'error' : 'default'}
+                      maxHeight="210px"
+                      compact
+                    />
 
                     {#if cryptoResult.steps?.length > 0}
                       <div class="form-section-label">{$t('reLab.cryptolab.pipeline.traceTitle', { count: cryptoResult.steps.length })}</div>
@@ -9521,40 +9666,27 @@
                       <Icon name="code" size={13} />
                       <span>{$t('reLab.cryptolab.pipeline.exportCodeTitle')}</span>
                       <div class="strip-spacer"></div>
-                      <div class="seg-toggle">
-                        {#each [
-                          { id: 'python', label: 'Python' },
-                          { id: 'go', label: 'Go' },
-                          { id: 'js', label: 'JS' },
-                          { id: 'frida', label: 'Frida' },
-                        ] as lg (lg.id)}
-                          <button
-                            type="button"
-                            class="seg-btn mono"
-                            class:active={cryptoExportLang === lg.id}
-                            on:click={() => (cryptoExportLang = lg.id)}
-                          >
-                            {lg.label}
-                          </button>
-                        {/each}
-                      </div>
+                      <SegmentedTabs items={cryptoLangTabs} bind:active={cryptoExportLang} variant="segmented" size="xs" />
                       <Button variant="primary" size="xs" icon="code" loading={exportingCryptoCode} on:click={exportCryptoRecipeCode}>
                         {exportingCryptoCode ? $t('reLab.cryptolab.pipeline.exportingCode') : $t('reLab.cryptolab.pipeline.exportCodeBtn')}
                       </Button>
                     </div>
 
                     {#if cryptoExportedCode}
-                      <div class="drawer-foot compact-foot">
-                        <Badge variant="accent" size="xs" mono>{cryptoExportLang}</Badge>
-                        <div class="strip-spacer"></div>
-                        <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(cryptoExportedCode, translate('reLab.toast.copied'))}>
-                          {$t('common.actions.copy')}
-                        </Button>
-                        <Button variant="secondary" size="xs" icon="save" on:click={saveExportedCryptoCode}>
-                          {$t('reLab.cryptolab.pipeline.saveCodeBtn')}
-                        </Button>
-                      </div>
-                      <pre class="collector-code mono crypto-out-pre">{cryptoExportedCode}</pre>
+                      <CodePayloadViewer
+                        language={cryptoExportLang}
+                        content={cryptoExportedCode}
+                        filename={cryptoExportFilename}
+                        searchable={true}
+                        maxHeight="260px"
+                        compact
+                      >
+                        <svelte:fragment slot="actions">
+                          <Button variant="secondary" size="xs" icon="save" on:click={saveExportedCryptoCode}>
+                            {$t('reLab.cryptolab.pipeline.saveCodeBtn')}
+                          </Button>
+                        </svelte:fragment>
+                      </CodePayloadViewer>
                     {/if}
                   </div>
                 {/if}
@@ -9681,25 +9813,33 @@
                       {/each}
                     </div>
                   {/if}
+                  <CodePayloadViewer
+                    title={$t('reLab.cryptolab.protobuf.diffTitle')}
+                    language="json"
+                    content={JSON.stringify(protoDiffResult, null, 2)}
+                    filename="protobuf_diff.json"
+                    maxHeight="160px"
+                    compact
+                  />
                 {/if}
               </div>
             {/if}
 
             {#if protoEncodedHex}
-              <div class="section-card cap-card">
-                <div class="card-head">
-                  <Icon name="check-circle" size={13} />
-                  <span>{$t('reLab.cryptolab.protobuf.encodedOutput', { bytes: Math.floor(protoEncodedHex.length / 2) })}</span>
-                  <div class="strip-spacer"></div>
+              <CodePayloadViewer
+                title={$t('reLab.cryptolab.protobuf.encodedOutput', { bytes: Math.floor(protoEncodedHex.length / 2) })}
+                language="hex"
+                content={protoEncodedHex}
+                filename="protobuf_encoded.hex"
+                maxHeight="140px"
+                compact
+              >
+                <svelte:fragment slot="actions">
                   <Button variant="ghost" size="xs" icon="repeat" on:click={() => { protoInput = protoEncodedHex; decodeProtobuf() }}>
                     {$t('reLab.cryptolab.protobuf.useAsInput')}
                   </Button>
-                  <Button variant="secondary" size="xs" icon="copy" on:click={() => copyToClipboard(protoEncodedHex, translate('reLab.toast.copied'))}>
-                    {$t('common.actions.copy')}
-                  </Button>
-                </div>
-                <pre class="collector-code mono">{protoEncodedHex}</pre>
-              </div>
+                </svelte:fragment>
+              </CodePayloadViewer>
             {/if}
 
             {#if !protoTree}
@@ -9878,14 +10018,43 @@
                       <div class="fi-top">
                         <span class="meta-text">{$t('reLab.cryptolab.dfa.masterKeyLabel')}</span>
                         <div class="strip-spacer"></div>
-                        {#if dfaResult.master_key_hex}
-                          <Button variant="subtle" size="xs" icon="bookmark" on:click={() => pinDfaKeyToNotes(dfaResult.master_key_hex, 'AES-128 Master Key (K0)')}>
-                            {$t('reLab.cryptolab.dfa.pinNote')}
-                          </Button>
-                        {/if}
-                        <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(dfaResult.master_key_hex, translate('reLab.toast.copied'))}>
-                          {$t('common.actions.copy')}
-                        </Button>
+                        <REHandoffBar
+                          size="xs"
+                          maxVisible={2}
+                          actions={[
+                            {
+                              id: 'dfa-k0-note',
+                              label: $t('reLab.cryptolab.dfa.pinNote'),
+                              icon: 'bookmark',
+                              primary: true,
+                              hidden: !dfaResult.master_key_hex,
+                              onClick: () => pinDfaKeyToNotes(dfaResult.master_key_hex, 'AES-128 Master Key (K0)'),
+                            },
+                            {
+                              id: 'dfa-k0-pin3d',
+                              label: $t('reLab.cryptolab.pipeline.pin3dBtn'),
+                              icon: 'pin',
+                              hidden: !dfaResult.master_key_hex,
+                              onClick: () =>
+                                pinFindingTo3DBlackboard({
+                                  phase: 'algo_restore',
+                                  kind: 'crypto_key',
+                                  title: 'AES-128 Master Key (K0)',
+                                  value: dfaResult.master_key_hex,
+                                  detail: 'White-Box AES-128 Round-9 DFA',
+                                  module: 're-crypto',
+                                  noteKind: 'key',
+                                }),
+                            },
+                            {
+                              id: 'dfa-k0-copy',
+                              label: $t('common.actions.copy'),
+                              icon: 'copy',
+                              primary: true,
+                              onClick: () => copyText(dfaResult.master_key_hex),
+                            },
+                          ]}
+                        />
                       </div>
                       <div class="dfa-key-val mono success-txt">{dfaResult.master_key_hex || '—'}</div>
                     </div>
@@ -9893,14 +10062,43 @@
                       <div class="fi-top">
                         <span class="meta-text">{$t('reLab.cryptolab.dfa.round10KeyLabel')}</span>
                         <div class="strip-spacer"></div>
-                        {#if dfaResult.round10_key_hex}
-                          <Button variant="subtle" size="xs" icon="bookmark" on:click={() => pinDfaKeyToNotes(dfaResult.round10_key_hex, 'AES-128 Round-10 Key (K10)')}>
-                            {$t('reLab.cryptolab.dfa.pinNote')}
-                          </Button>
-                        {/if}
-                        <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(dfaResult.round10_key_hex, translate('reLab.toast.copied'))}>
-                          {$t('common.actions.copy')}
-                        </Button>
+                        <REHandoffBar
+                          size="xs"
+                          maxVisible={2}
+                          actions={[
+                            {
+                              id: 'dfa-k10-note',
+                              label: $t('reLab.cryptolab.dfa.pinNote'),
+                              icon: 'bookmark',
+                              primary: true,
+                              hidden: !dfaResult.round10_key_hex,
+                              onClick: () => pinDfaKeyToNotes(dfaResult.round10_key_hex, 'AES-128 Round-10 Key (K10)'),
+                            },
+                            {
+                              id: 'dfa-k10-pin3d',
+                              label: $t('reLab.cryptolab.pipeline.pin3dBtn'),
+                              icon: 'pin',
+                              hidden: !dfaResult.round10_key_hex,
+                              onClick: () =>
+                                pinFindingTo3DBlackboard({
+                                  phase: 'algo_restore',
+                                  kind: 'crypto_key',
+                                  title: 'AES-128 Round-10 Key (K10)',
+                                  value: dfaResult.round10_key_hex,
+                                  detail: 'White-Box AES-128 Round-9 DFA',
+                                  module: 're-crypto',
+                                  noteKind: 'key',
+                                }),
+                            },
+                            {
+                              id: 'dfa-k10-copy',
+                              label: $t('common.actions.copy'),
+                              icon: 'copy',
+                              primary: true,
+                              onClick: () => copyText(dfaResult.round10_key_hex),
+                            },
+                          ]}
+                        />
                       </div>
                       <div class="dfa-key-val mono accent-txt">{dfaResult.round10_key_hex || '—'}</div>
                     </div>
@@ -9944,22 +10142,34 @@
                 <Icon name="code" size={13} />
                 <span>{$t('reLab.cryptolab.dfa.scriptTitle')}</span>
                 <div class="strip-spacer"></div>
-                <div class="seg-toggle">
-                  <button type="button" class="seg-btn mono" class:active={dfaScriptEngine === 'unidbg'} on:click={() => (dfaScriptEngine = 'unidbg')}>Unidbg (Java)</button>
-                  <button type="button" class="seg-btn mono" class:active={dfaScriptEngine === 'qiling'} on:click={() => (dfaScriptEngine = 'qiling')}>Qiling (Python)</button>
-                </div>
+                <SegmentedTabs items={dfaEngineTabs} bind:active={dfaScriptEngine} variant="segmented" size="xs" />
               </div>
 
               <div class="drawer-grid four-col">
-                <label class="d-field">
+                <div class="d-field">
                   <span>{$t('reLab.cryptolab.dfa.fields.binaryPath')}</span>
-                  <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.binary_path} placeholder="/path/to/libwbaes.so" />
-                </label>
+                  <PathPickerInput
+                    bind:value={dfaScriptCfg.binary_path}
+                    mode="file"
+                    size="xs"
+                    icon="file-code"
+                    exts={['so', 'elf']}
+                    placeholder="/path/to/libwbaes.so"
+                  />
+                </div>
                 {#if dfaScriptEngine === 'unidbg'}
-                  <label class="d-field">
+                  <div class="d-field">
                     <span>{$t('reLab.cryptolab.dfa.fields.apkPath')}</span>
-                    <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.apk_path} placeholder="/path/to/app.apk" />
-                  </label>
+                    <PathPickerInput
+                      bind:value={dfaScriptCfg.apk_path}
+                      mode="apk"
+                      size="xs"
+                      icon="box"
+                      exts={['apk', 'xapk']}
+                      placeholder="/path/to/app.apk"
+                      {caseApkPath}
+                    />
+                  </div>
                   <label class="d-field">
                     <span>{$t('reLab.cryptolab.dfa.fields.targetClass')}</span>
                     <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.target_class} placeholder="com/example/Whitebox" />
@@ -9969,10 +10179,16 @@
                     <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.target_method} placeholder="encrypt" />
                   </label>
                 {:else}
-                  <label class="d-field">
+                  <div class="d-field">
                     <span>{$t('reLab.cryptolab.dfa.fields.rootfs')}</span>
-                    <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.rootfs} placeholder="./rootfs/arm64_linux" />
-                  </label>
+                    <PathPickerInput
+                      bind:value={dfaScriptCfg.rootfs}
+                      mode="dir"
+                      size="xs"
+                      icon="folder"
+                      placeholder="./rootfs/arm64_linux"
+                    />
+                  </div>
                   <label class="d-field">
                     <span>{$t('reLab.cryptolab.dfa.fields.targetSymbol')}</span>
                     <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.target_symbol} placeholder="wb_aes_encrypt" />
@@ -10003,12 +10219,20 @@
               <div class="drawer-foot">
                 <div class="strip-spacer"></div>
                 {#if dfaGeneratedScript}
-                  <Button variant="secondary" size="xs" icon="copy" on:click={() => copyToClipboard(dfaGeneratedScript.code, translate('reLab.toast.copied'))}>
-                    {$t('common.actions.copy')}
-                  </Button>
-                  <Button variant="success" size="xs" icon="play" on:click={loadDfaScriptIntoEmulation}>
-                    {$t('reLab.cryptolab.dfa.loadEmuBtn')}
-                  </Button>
+                  <REHandoffBar
+                    size="xs"
+                    maxVisible={2}
+                    actions={[
+                      {
+                        id: 'dfa-load-emu',
+                        label: $t('reLab.cryptolab.dfa.loadEmuBtn'),
+                        icon: 'play',
+                        tone: 'success',
+                        primary: true,
+                        onClick: loadDfaScriptIntoEmulation,
+                      },
+                    ]}
+                  />
                 {/if}
                 <Button variant="primary" size="xs" icon="sparkles" loading={generatingDfaScript} on:click={generateDfaScript}>
                   {$t('reLab.cryptolab.dfa.generateBtn')}
@@ -10017,12 +10241,14 @@
 
               {#if dfaGeneratedScript}
                 <div class="collector-preview">
-                  <div class="cp-head">
-                    <strong class="mono">{dfaGeneratedScript.title}</strong>
-                    <Badge variant={engineVariant(dfaGeneratedScript.engine)} size="xs" mono>{dfaGeneratedScript.engine}</Badge>
-                    <Badge variant="neutral" size="xs" mono>{dfaGeneratedScript.file_name}</Badge>
-                  </div>
-                  <pre class="collector-code mono">{dfaGeneratedScript.code}</pre>
+                  <CodePayloadViewer
+                    title={dfaGeneratedScript.title}
+                    language={dfaGeneratedScript.engine || dfaScriptEngine}
+                    content={dfaGeneratedScript.code || ''}
+                    filename={dfaGeneratedScript.file_name || 'dfa_fault.txt'}
+                    maxHeight="240px"
+                    compact
+                  />
                   {#if dfaGeneratedScript.notes?.length}
                     <div class="cp-steps">
                       {#each dfaGeneratedScript.notes as n, idx (idx)}
@@ -10050,70 +10276,16 @@
     overflow: hidden;
   }
 
-  /* ==================== Top Strip & Toolchain Pills ==================== */
+  /* ==================== Top Strip & Toolchain Button ==================== */
   .top-strip {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 7px 14px;
+    padding: 5px 14px;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-default);
     flex-wrap: wrap;
     flex-shrink: 0;
-  }
-
-  .subtab-nav {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    padding: 2px;
-    border-radius: var(--radius-md);
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-default);
-  }
-
-  .subtab-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 26px;
-    padding: 0 11px;
-    border: 1px solid transparent;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .subtab-btn:hover {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-  }
-
-  .subtab-btn.active {
-    background: var(--bg-elevated);
-    border-color: var(--accent-border);
-    color: var(--accent);
-    box-shadow: var(--shadow-sm);
-  }
-
-  .live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--status-success);
-    animation: cap-pulse 1.6s ease-in-out infinite;
-  }
-
-  .tab-cnt {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    color: var(--text-secondary);
   }
 
   .strip-spacer {
@@ -10136,81 +10308,48 @@
     flex-wrap: wrap;
   }
 
-  .tc-pills {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .tc-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 22px;
-    padding: 0 7px;
-    border-radius: var(--radius-full);
-    border: 1px solid var(--border-default);
-    background: var(--bg-elevated);
-    color: var(--text-muted);
-    font-size: 10.5px;
-    cursor: pointer;
-    transition: border-color var(--transition-fast), color var(--transition-fast);
-  }
-
-  .tc-pill:hover {
-    border-color: var(--border-strong);
-    color: var(--text-primary);
-  }
-
-  .tc-pill.ready {
-    color: var(--text-primary);
-    border-color: var(--status-success-border);
-    background: var(--status-success-bg);
-  }
-
-  .tc-dot {
+  .tc-btn-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--text-faint);
+    background: var(--status-warning);
+    flex-shrink: 0;
   }
 
-  .tc-pill.ready .tc-dot {
+  .tc-btn-dot.all-ok {
     background: var(--status-success);
   }
 
   /* ==================== Drawers ==================== */
-  .drawer-panel {
-    margin: 10px 14px 0;
-    padding: 12px 14px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-md);
+  .sub-drawer-wrap {
+    flex-shrink: 0;
+  }
+
+  .sub-drawer-wrap.is-open {
+    margin: 8px 14px 0;
+  }
+
+  .drawer-stack {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    flex-shrink: 0;
-    max-height: 55vh;
-    overflow-y: auto;
   }
 
-  .drawer-head {
+  .adv-subpanel {
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-panel);
+    border: 1px solid var(--border-subtle);
   }
 
-  .drawer-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .drawer-sub {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    margin-top: 2px;
+  .toggle-row {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    flex-wrap: wrap;
   }
 
   .drawer-grid {
@@ -10245,22 +10384,6 @@
 
   .d-field.narrow-med {
     width: 220px;
-  }
-
-  .tc-detail-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
-    align-items: center;
-  }
-
-  .tc-stat-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    max-width: 260px;
-    font-size: 11px;
-    color: var(--text-muted);
   }
 
   .issues-box {
@@ -10335,23 +10458,16 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 14px;
+    padding: 7px 14px;
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border-default);
     flex-wrap: wrap;
     flex-shrink: 0;
   }
 
-  .input-with-icon {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--text-muted);
-  }
-
-  .input-with-icon.wide {
-    flex: 1;
-    min-width: 240px;
+  .path-field-wide {
+    flex: 1 1 280px;
+    min-width: 220px;
   }
 
   .flex-1 {
@@ -10395,47 +10511,14 @@
     color: var(--text-muted);
   }
 
-  .inner-tabs {
+  .inner-tabs-bar {
     display: flex;
+    align-items: center;
+    padding: 0 6px;
     border-bottom: 1px solid var(--border-default);
     background: var(--bg-panel);
     flex-shrink: 0;
     overflow-x: auto;
-  }
-
-  .itab {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    height: 33px;
-    padding: 0 11px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .itab:hover {
-    color: var(--text-primary);
-  }
-
-  .itab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-    background: var(--bg-surface);
-  }
-
-  .itab-cnt {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    color: var(--text-muted);
   }
 
   .list-toolbar {
@@ -10445,35 +10528,6 @@
     padding: 7px 8px;
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
-  }
-
-  .search-box {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 26px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    color: var(--text-muted);
-    min-width: 0;
-  }
-
-  .search-box.small {
-    flex: 0 0 140px;
-    height: 22px;
-  }
-
-  .search-input {
-    flex: 1;
-    min-width: 0;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    outline: none;
   }
 
   .filter-chip {
@@ -10605,46 +10659,15 @@
     max-width: 240px;
   }
 
-  .emulate-lbl {
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .seg-toggle {
-    display: inline-flex;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-default);
-  }
-
-  .seg-btn {
-    height: 22px;
-    padding: 0 9px;
-    border: none;
-    border-radius: var(--radius-xs);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  .seg-btn.active {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-  }
-
-  .seg-btn:disabled {
-    opacity: 0.42;
-    cursor: not-allowed;
-  }
-
   .code-viewer-scroll {
     flex: 1;
     min-height: 0;
     overflow: auto;
     background: var(--bg-input);
+  }
+
+  .viewer-pad {
+    padding: 8px;
   }
 
   .center-loading {
@@ -10702,15 +10725,6 @@
 
   .jump-link:hover {
     text-decoration: underline;
-  }
-
-  .raw-code {
-    padding: 12px 14px;
-    font-size: 12px;
-    line-height: 1.55;
-    color: var(--text-primary);
-    white-space: pre;
-    margin: 0;
   }
 
   .xrefs-grid {
@@ -10781,28 +10795,6 @@
     font-size: var(--text-xs);
   }
 
-  .r2-entry-cmd {
-    display: flex;
-    justify-content: space-between;
-    color: var(--accent);
-    font-weight: 600;
-    margin-bottom: 3px;
-  }
-
-  .r2-out {
-    margin: 0;
-    color: var(--text-primary);
-    white-space: pre-wrap;
-    word-break: break-word;
-    line-height: 1.45;
-  }
-
-  .r2-err {
-    margin: 0;
-    color: var(--status-danger);
-    white-space: pre-wrap;
-  }
-
   /* ==================== Sub-Tab 2: Emulation & Symbolic ==================== */
   .left-action-banner {
     padding: 0 8px 7px;
@@ -10816,25 +10808,6 @@
     overflow-x: auto;
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
-  }
-
-  .cat-pill {
-    height: 20px;
-    padding: 0 8px;
-    border-radius: var(--radius-full);
-    border: 1px solid var(--border-default);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 10.5px;
-    font-weight: 500;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .cat-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
   }
 
   .item-card {
@@ -10933,10 +10906,17 @@
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
     gap: 7px;
-    padding: 8px 10px;
+    padding: 7px 10px;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-default);
     flex-shrink: 0;
+    align-items: end;
+  }
+
+  .config-strip.advanced-row {
+    background: var(--bg-panel);
+    padding-top: 6px;
+    padding-bottom: 6px;
   }
 
   .c-field {
@@ -10948,8 +10928,18 @@
     min-width: 0;
   }
 
+  .c-field.wide-path {
+    min-width: 210px;
+  }
+
+  .c-field.adv-toggle-cell {
+    align-items: flex-end;
+    justify-content: flex-end;
+    flex-direction: row;
+  }
+
   .c-field .cap-input {
-    height: 26px;
+    height: 24px;
     font-size: 11.5px;
   }
 
@@ -10973,38 +10963,15 @@
     flex-shrink: 0;
   }
 
-  .c-tabs,
   .c-tools {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     flex-wrap: wrap;
   }
 
-  .c-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 22px;
-    padding: 0 7px;
-    border-radius: var(--radius-xs);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  .c-tab:hover {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-  }
-
-  .c-tab.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
+  .console-search-box {
+    width: 150px;
   }
 
   .cap-re-results {
@@ -11015,7 +10982,7 @@
     flex-direction: column;
     gap: 6px;
     flex-shrink: 0;
-    max-height: 150px;
+    max-height: 170px;
     overflow-y: auto;
   }
 
@@ -11039,6 +11006,9 @@
     border: 1px solid var(--status-success-border);
     border-radius: var(--radius-sm);
     padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
   }
 
   .res-card-top {
@@ -11051,17 +11021,6 @@
     flex: 1;
     font-size: 11.5px;
     color: var(--text-primary);
-  }
-
-  .res-payload {
-    margin: 5px 0 0;
-    padding: 5px 7px;
-    border-radius: var(--radius-xs);
-    background: var(--bg-input);
-    font-size: 11px;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-all;
   }
 
   .console-stream {
@@ -11130,13 +11089,9 @@
     word-break: break-word;
   }
 
-  .ev-detail-pre {
-    margin: 0;
-    padding: 6px 10px 8px 22px;
+  .ev-detail-viewer {
+    padding: 4px 8px 6px 20px;
     border-top: 1px solid var(--border-subtle);
-    font-size: 11px;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
   }
 
   /* ==================== Sub-Tab 3: Deobf / Anti-Debug / VMP ==================== */
@@ -11541,25 +11496,7 @@
     flex-wrap: wrap;
   }
 
-  .cap-textarea {
-    width: 100%;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    color: var(--text-primary);
-    font-size: 11.5px;
-    line-height: 1.5;
-    resize: vertical;
-    outline: none;
-  }
-
-  .cap-textarea:focus {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
-  /* KPI Grid */
+  /* 4-Column DFA Grid */
   .kpi-grid {
     display: grid;
     gap: 10px;
@@ -11567,34 +11504,6 @@
 
   .kpi-grid.four-col {
     grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-
-  .kpi-grid.five-col {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-  }
-
-  .kpi-grid.six-col {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-  }
-
-  .kpi-card {
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
-
-  .kpi-val {
-    font-size: 18px;
-    font-weight: 700;
-    color: var(--text-primary);
-  }
-
-  .kpi-lbl {
-    font-size: 10.5px;
-    color: var(--text-muted);
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
   }
 
   .summary-banner {
@@ -11623,16 +11532,6 @@
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border-subtle);
     font-size: var(--text-xs);
-  }
-
-  .collector-code {
-    margin: 0;
-    padding: 8px 10px;
-    max-height: 180px;
-    overflow: auto;
-    font-size: 11px;
-    line-height: 1.45;
-    color: var(--text-primary);
   }
 
   .cp-steps {
@@ -12045,12 +11944,6 @@
     gap: 6px 8px;
   }
 
-  .crypto-out-pre {
-    max-height: 200px;
-    white-space: pre-wrap;
-    word-break: break-all;
-  }
-
   .trace-step-btn {
     display: flex;
     align-items: center;
@@ -12164,10 +12057,6 @@
 
   .full-span {
     grid-column: 1 / -1;
-  }
-
-  .compact-foot {
-    padding-top: 2px;
   }
 
   .jadx-nm-chip {

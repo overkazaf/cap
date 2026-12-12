@@ -3,16 +3,27 @@
   import '../lib/locales/frida.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { fridaState as S, fridaHandoff } from '../lib/fridaState.js'
-  import { openRELab, openRELabCrypto } from '../lib/reLabState.js'
   import { openAIHealModal } from '../lib/aiState.js'
-  import { activeRECase, openCase3DBlackboard, refreshRECases } from '../lib/notebookState.js'
+  import { activeRECase, refreshRECases } from '../lib/notebookState.js'
   import { loadAISwarmSession } from '../lib/aiSwarmState.js'
-  import { navigate } from '../lib/navigation.js'
   import { toast } from '../lib/toast.js'
-  import { copyToClipboard } from '../lib/format.js'
   import { hasPrimaryMod, MOD_LABEL } from '../lib/shortcuts.js'
   import { registerCommands } from '../lib/commandPalette.js'
   import { privacyConfig, maskLocalPath, maskPathsInText } from '../lib/privacyState.js'
+  import { saveTextArtifact, copyTextWithFeedback } from '../lib/exportUtils.js'
+  import {
+    handoffTo3DBlackboard,
+    handoffToNote,
+    handoffToCryptoLab,
+    handoffToDeepTrace,
+    handoffToStaticRE,
+  } from '../lib/reHandoff.js'
+  import {
+    workbenchDevices,
+    workbenchDevicesLoading,
+    refreshDevicesShared,
+    pickPreferredDevice,
+  } from '../lib/workbenchContext.js'
 
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
@@ -20,6 +31,13 @@
   import SplitPane from '../components/SplitPane.svelte'
   import CodeEditor from '../components/CodeEditor.svelte'
   import EmptyState from '../components/EmptyState.svelte'
+  import CollapsibleDrawer from '../components/ui/CollapsibleDrawer.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
+  import SearchInput from '../components/ui/SearchInput.svelte'
+  import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
+  import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
+  import REHandoffBar from '../components/ui/REHandoffBar.svelte'
+  import PathPickerInput from '../components/ui/PathPickerInput.svelte'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
@@ -201,7 +219,7 @@
 
       if (openBlackboardAfter) {
         studioFullscreen = false
-        openCase3DBlackboard(res?.case_id || '')
+        handoffTo3DBlackboard(res?.case_id || '')
       }
     } catch (e) {
       toast.error(
@@ -300,26 +318,28 @@
     toast.info(translate('frida.toast.aiCowriterUndone'))
   }
 
-  // Device & Server state
-  let devices = []
+  // Device & Server state (device list shared via workbenchContext)
   let selectedDevice = S.selectedDevice
   let serverStatus = null
   let toolchain = null
   let refreshingEnv = false
   let serverBusy = false
+  let mounted = false
+
+  // Unified Server & Env CollapsibleDrawer state ('compat' | 'deploy' | 'runtime')
+  let envDrawerOpen = false
+  let envDrawerTab = 'compat'
 
   // Compatibility & Stability Advisor state
   let compatReport = null
   let checkingCompat = false
-  let showCompatPanel = false
   let compatDismissed = false
   let applyingFix = ''
   let syncingHost = false
   let compatSeq = 0
   let compatDebounceTimer = null
 
-  // Inline Deploy & Runtime Config panels
-  let showDeployPanel = false
+  // Deploy & Runtime Config state
   let deployVersion = ''
   let deployArch = ''
   let deployRemoteName = 'frida-server'
@@ -330,7 +350,6 @@
   let deploying = false
   let deployProgress = null
 
-  let showRuntimePanel = false
   let customPythonPath = ''
   let customFridaCLIPath = ''
   let savingRuntime = false
@@ -557,10 +576,202 @@
     : compatReport?.risk_level === 'caution'
       ? 'warning'
       : 'success'
-  $: showCompatCard = Boolean(
-    compatReport && (showCompatPanel || showDeployPanel || (compatReport.risk_level === 'high' && !compatDismissed))
-  )
   $: startupLogText = serverStatus?.startup_log || compatReport?.startup_log || ''
+  $: envDrawerSubtitle = compatReport?.device_summary || [
+    selectedDevice,
+    serverStatus?.frida_arch,
+    serverStatus?.server_version ? `v${serverStatus.server_version}` : '',
+    serverStatus?.running && serverStatus?.port ? `:${serverStatus.port}` : '',
+  ].filter(Boolean).join(' · ')
+  $: serverPillMeta = buildServerPillSummary(serverStatus, compatReport, compatIssues.length, toolchain, $t)
+  $: envDrawerTabs = [
+    {
+      id: 'compat',
+      label: $t('frida.drawerTabs.compat'),
+      icon: compatReport?.risk_level === 'high' ? 'alert-circle' : compatReport?.risk_level === 'caution' ? 'alert-triangle' : 'shield-check',
+      dot: Boolean(compatReport),
+      dotTone: compatReport?.risk_level === 'high' ? 'danger' : compatReport?.risk_level === 'caution' ? 'warning' : 'success',
+      pulse: compatReport?.risk_level === 'high',
+      count: compatIssues.length > 0 ? compatIssues.length : undefined,
+    },
+    { id: 'deploy', label: $t('frida.drawerTabs.deploy'), icon: 'download', dot: Boolean(serverStatus?.running || serverStatus?.binary_path), dotTone: serverStatus?.running ? 'success' : 'warning' },
+    { id: 'runtime', label: $t('frida.drawerTabs.runtime'), icon: 'settings', dot: Boolean(toolchain), dotTone: runtimeBadgeVariant },
+  ]
+  $: targetModeTabs = [
+    { id: 'spawn', label: $t('frida.targetBar.modeSpawn'), disabled: isSessionRunning },
+    {
+      id: 'launch_attach',
+      label: $t('frida.targetBar.modeLaunchAttach'),
+      title: $t('frida.targetBar.modeLaunchAttachTitle'),
+      dot: Boolean(compatReport?.recommend_launch_attach),
+      dotTone: 'success',
+      count: compatReport?.recommend_launch_attach ? $t('frida.targetBar.modeRecommendedTag') : undefined,
+      disabled: isSessionRunning,
+    },
+    { id: 'attach', label: $t('frida.targetBar.modeAttach'), disabled: isSessionRunning },
+  ]
+  $: leftTabs = [
+    { id: 'scripts', label: $t('frida.leftTabs.scripts'), icon: 'file-code', count: scripts.length },
+    { id: 'codeshare', label: $t('frida.leftTabs.codeshare'), icon: 'globe' },
+    { id: 'trace', label: $t('frida.leftTabs.trace'), icon: 'git-branch' },
+  ]
+  $: scriptCategoryTabs = CATEGORIES.map((cat) => ({
+    id: cat,
+    label: cat === 'all' ? $t('frida.scripts.allCategories') : $t(`frida.scripts.categories.${cat}`),
+  }))
+  $: aiModeTabs = AI_COWRITER_MODES.map((m) => ({ id: m, label: $t(`frida.aiCowriter.modes.${m}`) }))
+  $: consoleTabs = [
+    { id: 'logs', label: $t('frida.console.tabLogs'), icon: 'terminal', count: eventCounts.all },
+    { id: 'rpc', label: $t('frida.console.tabRpc'), icon: 'code', count: rpcExports.length > 0 ? rpcExports.length : undefined, dot: rpcExports.length === 0 && isSessionRunning, dotTone: 'success', pulse: isSessionRunning },
+  ]
+  $: consoleFilterTabs = [
+    { id: 'all', label: $t('frida.console.filterAll'), count: eventCounts.all },
+    { id: 'hook', label: $t('frida.console.filterHook'), count: eventCounts.hook },
+    { id: 'console', label: $t('frida.console.filterConsole'), count: eventCounts.console },
+    { id: 'error', label: $t('frida.console.filterError'), count: eventCounts.error },
+    { id: 'system', label: $t('frida.console.filterSystem'), count: eventCounts.system },
+  ]
+  $: evidenceScopeTabs = [
+    { id: 'all', label: $t('frida.evidence.logScopeAll', { count: events.length }), disabled: !evidenceIncludeLogs },
+    { id: 'filtered', label: $t('frida.evidence.logScopeFiltered', { count: filteredEvents.length }), disabled: !evidenceIncludeLogs || filteredEvents.length === 0 },
+  ]
+  $: sharedOverflowHandoffs = buildSharedOverflowHandoffs(target, scriptName, scriptCode, $activeRECase, $t)
+  $: execTraceHandoffAction = {
+    id: 'frida-exectrace',
+    target: 'exectrace',
+    icon: 'activity',
+    label: importingExecTrace
+      ? $t('frida.console.importingTrace')
+      : capTraceEventCount > 0
+        ? `${$t('frida.console.importTraceBtn')} (${capTraceEventCount})`
+        : $t('frida.console.importTraceBtn'),
+    title: $t('frida.console.importTraceTitle'),
+    primary: true,
+    tone: capTraceEventCount > 0 ? 'primary' : 'secondary',
+    loading: importingExecTrace,
+    disabled: importingExecTrace || (!activeSessionId && capTraceEventCount === 0),
+    onClick: importStalkerTraceToExecTrace,
+  }
+  $: editorHandoffActions = [
+    { id: 'ed-ev', target: 'note', icon: 'bookmark', label: $t('frida.editor.captureEvidence'), title: $t('frida.editor.captureEvidenceTitle'), primary: true, tone: 'subtle', onClick: pinFridaScriptToNotes },
+    ...sharedOverflowHandoffs,
+  ]
+  $: consoleHandoffActions = [
+    execTraceHandoffAction,
+    { id: 'con-ev', target: 'note', icon: 'bookmark', label: $t('frida.console.captureEvidenceBtn'), title: $t('frida.console.captureEvidenceTitle'), primary: true, tone: 'subtle', onClick: openEvidenceCaptureModal },
+    ...sharedOverflowHandoffs,
+  ]
+  $: rpcToolbarHandoffActions = [
+    execTraceHandoffAction,
+    { id: 'rpc-ev', target: 'note', icon: 'bookmark', label: $t('frida.console.captureEvidenceBtn'), onClick: openEvidenceCaptureModal },
+    ...sharedOverflowHandoffs,
+  ]
+
+  $: if (mounted && $workbenchDevices.length > 0 && !$workbenchDevices.some((d) => d.serial === selectedDevice)) {
+    const preferred = pickPreferredDevice($workbenchDevices, selectedDevice)
+    if (preferred?.serial && preferred.serial !== selectedDevice) {
+      selectedDevice = preferred.serial
+      void refreshServerStatus()
+    }
+  }
+
+  function buildSharedOverflowHandoffs(curTarget, curScriptName, curScriptCode, activeCase, tr) {
+    return [
+      { id: 'ho-bb3d', target: 'blackboard3d', onClick: () => { studioFullscreen = false; handoffTo3DBlackboard(activeCase?.id || '') } },
+      { id: 'ho-trace', target: 'deeptrace', onClick: () => { studioFullscreen = false; handoffToDeepTrace({ packageName: curTarget.trim() }) } },
+      {
+        id: 'ho-note',
+        target: 'note',
+        label: tr('ui.quickNote'),
+        onClick: () => {
+          studioFullscreen = false
+          handoffToNote({ module: 'frida', title: curScriptName.trim() || 'Frida Script', content: curScriptCode, category: 'frida' })
+        },
+      },
+    ]
+  }
+
+  function buildResultHandoffActions(prefix, title, resultVal, outputText, tr) {
+    return [
+      { id: `${prefix}-crypto`, target: 'cryptolab', label: tr('frida.rpc.sendToCryptoLab'), title: tr('frida.rpc.sendToCryptoLabTitle'), primary: true, onClick: () => sendResultToCryptoLab(resultVal) },
+      { id: `${prefix}-note`, target: 'note', onClick: () => { studioFullscreen = false; handoffToNote({ module: 'frida', title, content: outputText, category: 'frida' }) } },
+    ]
+  }
+
+  function buildServerPillSummary(srv, compat, issueCount, tc, tr) {
+    const parts = [tr('frida.topbar.server')]
+    if (srv?.server_version) parts.push(`v${srv.server_version}`)
+    else if (srv?.running) parts.push(tr('frida.topbar.running'))
+    else if (srv?.binary_path) parts.push(tr('frida.topbar.stopped'))
+    else parts.push(tr('frida.topbar.missing'))
+    if (srv?.frida_arch) parts.push(`(${srv.frida_arch})`)
+    if (srv?.running && srv?.port) parts.push(`:${srv.port}`)
+
+    let tone = 'neutral'
+    let pulse = false
+    if (compat?.risk_level === 'high' || srv?.version_match === 'major_mismatch') {
+      tone = 'danger'
+      pulse = true
+    } else if (compat?.risk_level === 'caution' || srv?.version_match === 'minor_diff' || (tc && tc.driver !== 'python-bridge')) {
+      tone = 'warning'
+    } else if (srv?.running) {
+      tone = 'success'
+      pulse = true
+    } else if (srv?.binary_path) {
+      tone = 'warning'
+    }
+
+    let alertTag = null
+    if (compat?.risk_level === 'high') alertTag = { variant: 'danger', text: tr('frida.topbar.compatHigh', { count: issueCount }) }
+    else if (compat?.risk_level === 'caution') alertTag = { variant: 'warning', text: tr('frida.topbar.compatCaution', { count: issueCount }) }
+    else if (tc && tc.driver === 'none') alertTag = { variant: 'danger', text: tr('frida.topbar.runtimeMissing') }
+    else if (tc && tc.driver === 'frida-cli') alertTag = { variant: 'warning', text: 'CLI' }
+    else if (srv?.running && srv?.pid) alertTag = { variant: 'success', text: `#${srv.pid}` }
+    else if (srv?.binary_path && !srv?.running) alertTag = { variant: 'warning', text: tr('frida.topbar.stopped') }
+
+    const runtimeDesc = tc?.driver === 'python-bridge'
+      ? `${tr('frida.topbar.bridgeReady')} v${tc.frida_version}`
+      : tc?.driver === 'frida-cli'
+        ? tr('frida.topbar.cliFallback')
+        : tr('frida.topbar.runtimeMissing')
+
+    return {
+      label: parts.join(' '),
+      tone,
+      pulse,
+      alertTag,
+      title: `${parts.join(' ')} · ${runtimeDesc} — ${tr('frida.topbar.serverEnvTitle')}`,
+    }
+  }
+
+  function toggleEnvDrawer() {
+    if (envDrawerOpen) {
+      closeEnvDrawer()
+      return
+    }
+    if (compatReport?.risk_level === 'high') {
+      envDrawerTab = 'compat'
+    } else if (toolchain && toolchain.driver === 'none') {
+      envDrawerTab = 'runtime'
+    } else if (selectedDevice && !serverStatus?.binary_path) {
+      envDrawerTab = 'deploy'
+    }
+    envDrawerOpen = true
+    compatDismissed = false
+  }
+
+  function closeEnvDrawer() {
+    envDrawerOpen = false
+    if (compatReport?.risk_level === 'high') {
+      compatDismissed = true
+    }
+  }
+
+  function openEnvDrawerTab(tab) {
+    envDrawerTab = tab
+    envDrawerOpen = true
+    compatDismissed = false
+  }
 
   // Register Command Palette shortcuts
   $: {
@@ -585,10 +796,7 @@
           category: 'Frida',
           icon: 'download',
           keywords: 'frida server deploy push download',
-          run: () => {
-            showDeployPanel = true
-            showRuntimePanel = false
-          },
+          run: () => openEnvDrawerTab('deploy'),
         },
       ])
     }
@@ -663,6 +871,16 @@
     }
   }
 
+  function formatEventPayloadJson(payload) {
+    const entries = payloadEntries(payload)
+    if (entries.length === 0) return ''
+    try {
+      return JSON.stringify(Object.fromEntries(entries), null, 2)
+    } catch (_) {
+      return entries.map(([k, v]) => `${k}: ${formatPayloadValue(v)}`).join('\n')
+    }
+  }
+
   // ==================== Backend Loading ====================
 
   async function loadEnvironment(forceToolchain = false) {
@@ -672,7 +890,7 @@
     try {
       const [tc, devs, settings] = await Promise.all([
         app.GetFridaToolchain?.(forceToolchain).catch(() => null),
-        app.ListDevices?.().catch(() => []),
+        refreshDevicesShared({ force: forceToolchain }),
         app.GetSettings?.().catch(() => null),
       ])
       if (tc) toolchain = tc
@@ -683,10 +901,14 @@
           deployPort = Number(settings.frida_default_port) || 27042
         }
       }
-      devices = Array.isArray(devs) ? devs : []
-      if (devices.length > 0 && !devices.some((d) => d.serial === selectedDevice)) {
-        const ready = devices.find((d) => d.state === 'device') || devices[0]
-        selectedDevice = ready.serial
+      const list = Array.isArray(devs) ? devs : []
+      if (list.length > 0) {
+        const preferred = pickPreferredDevice(list, selectedDevice)
+        if (preferred?.serial) {
+          selectedDevice = preferred.serial
+        }
+      } else if (!list.some((d) => d.serial === selectedDevice)) {
+        selectedDevice = ''
       }
       if (selectedDevice) {
         await refreshServerStatus()
@@ -731,6 +953,10 @@
       )
       if (reqId === compatSeq && rep) {
         compatReport = rep
+        if (rep.risk_level === 'high' && !compatDismissed && !envDrawerOpen && !deploying) {
+          envDrawerTab = 'compat'
+          envDrawerOpen = true
+        }
       }
     } catch (_) {
     } finally {
@@ -777,8 +1003,7 @@
   async function deployRecommendedVersion(ver) {
     if (!ver || deploying) return
     deployVersion = ver
-    showDeployPanel = true
-    showRuntimePanel = false
+    openEnvDrawerTab('deploy')
     await handleDeployServer()
   }
 
@@ -919,7 +1144,11 @@
       }
       await diagnoseCompatibility(deployVersion)
       toast.success(translate('frida.toast.deployDone', { msg: res?.message || 'OK' }))
-      showDeployPanel = false
+      if (compatReport?.risk_level !== 'high') {
+        envDrawerOpen = false
+      } else {
+        envDrawerTab = 'compat'
+      }
     } catch (e) {
       toast.error(translate('frida.toast.deployFailed', { err: e?.message || e }))
     } finally {
@@ -1203,34 +1432,22 @@
     const text = filteredEvents
       .map((ev) => `[${formatEventTime(ev.timestamp_ms)}] [${ev.level.toUpperCase()}] [${ev.category}] ${ev.message}`)
       .join('\n')
-    copyToClipboard(text, translate('frida.toast.copiedConsole'))
+    void copyTextWithFeedback(text, {
+      label: translate('frida.toast.copiedConsole'),
+      maskPrivacy: true,
+    })
   }
 
   async function exportConsoleJsonl() {
     const lines = filteredEvents.map((ev) => JSON.stringify(ev)).join('\n')
     const filename = `frida-${(target || 'session').replace(/[^a-zA-Z0-9._-]+/g, '_')}.jsonl`
-    const app = api()
-    if (typeof app?.SaveTextWithDialog === 'function') {
-      try {
-        const savedPath = await app.SaveTextWithDialog(filename, lines)
-        if (savedPath) {
-          toast.success(translate('frida.toast.exportedJsonl', { count: filteredEvents.length }))
-        }
-        return
-      } catch (_) {
-        // Fallback to browser Blob download
-      }
-    }
-    const blob = new Blob([lines], { type: 'application/x-ndjson;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
-    toast.success(translate('frida.toast.exportedJsonl', { count: filteredEvents.length }))
+    await saveTextArtifact({
+      filename,
+      content: lines,
+      mime: 'application/x-ndjson;charset=utf-8',
+      maskPrivacy: true,
+      toastLabel: translate('frida.toast.exportedJsonl', { count: filteredEvents.length }),
+    })
   }
 
   // ==================== Interactive RPC, Live JS Eval & ExecTrace Import ====================
@@ -1482,11 +1699,11 @@
     }
   }
 
-  function sendResultToCryptoLab(val) {
+  function sendResultToCryptoLab(val, encoding = 'utf8') {
     const input = extractCryptoInputText(val)
     if (!input) return
     studioFullscreen = false
-    openRELabCrypto({ input })
+    handoffToCryptoLab({ input, inputEncoding: encoding })
     toast.success(translate('frida.toast.sentToCryptoLab'))
   }
 
@@ -1535,7 +1752,7 @@
         const res = await app.ImportExecTraceFromFrida(activeSessionId, defaultName)
         studioFullscreen = false
         toast.success(translate('frida.toast.importTraceSuccess', { name: res?.name || defaultName }))
-        openRELab({ subTab: 'exectrace', traceId: res?.id || '' })
+        handoffToStaticRE({ subTab: 'exectrace', traceId: res?.id || '' })
         return
       }
 
@@ -1555,7 +1772,7 @@
         toast.success(
           translate('frida.toast.importTraceFallbackSuccess', { count: localTraceLines.length })
         )
-        openRELab({ subTab: 'exectrace', traceId: res?.id || '' })
+        handoffToStaticRE({ subTab: 'exectrace', traceId: res?.id || '' })
         return
       }
 
@@ -1748,9 +1965,8 @@
         e.preventDefault()
         return
       }
-      if (showDeployPanel || showRuntimePanel) {
-        showDeployPanel = false
-        showRuntimePanel = false
+      if (envDrawerOpen) {
+        closeEnvDrawer()
         e.preventDefault()
         return
       }
@@ -1800,6 +2016,7 @@
       if (h) applyHandoff(h)
     })
     await Promise.all([loadEnvironment(false), loadScripts(), restoreSessionAndTrace()])
+    mounted = true
     if (scriptCode && editorRef?.resetHistory) {
       editorRef.resetHistory(scriptCode)
     }
@@ -1823,7 +2040,7 @@
 <svelte:window on:keydown={handleKeydown} />
 
 <div class="frida-page" class:studio-fullscreen={studioFullscreen}>
-  <!-- 1. Top Control Strip: Device + frida-server Lifecycle + Host Toolchain -->
+  <!-- 1. Top Control Strip: Device + Unified Server & Env Pill -->
   <section class="env-strip">
     <div class="env-group">
       <span class="strip-label">
@@ -1835,10 +2052,10 @@
         bind:value={selectedDevice}
         on:change={refreshServerStatus}
       >
-        {#if devices.length === 0}
+        {#if $workbenchDevices.length === 0}
           <option value="">{$t('frida.topbar.noDevices')}</option>
         {:else}
-          {#each devices as d (d.serial)}
+          {#each $workbenchDevices as d (d.serial)}
             <option value={d.serial}>{d.serial} ({d.state})</option>
           {/each}
         {/if}
@@ -1848,7 +2065,7 @@
         size="xs"
         icon="refresh"
         iconOnly
-        loading={refreshingEnv}
+        loading={refreshingEnv || $workbenchDevicesLoading}
         title={$t('frida.topbar.refreshDevices')}
         on:click={() => loadEnvironment(true)}
       />
@@ -1856,42 +2073,25 @@
 
     <span class="v-sep"></span>
 
-    <!-- Server Status & Controls -->
+    <!-- Unified Server, Compat & Runtime Status Pill -->
     <div class="env-group">
-      <span class="strip-label">
-        <Icon name="shield" size={13} />
-        <span>{$t('frida.topbar.server')}</span>
-      </span>
-
-      <Badge variant={serverBadgeVariant} size="xs" dot pulse={Boolean(serverStatus?.running)}>
-        {#if serverStatus?.running}
-          {$t('frida.topbar.running')}{serverStatus.pid ? ` #${serverStatus.pid}` : ''}
-        {:else if serverStatus?.binary_path}
-          {$t('frida.topbar.stopped')}
-        {:else}
-          {$t('frida.topbar.missing')}
+      <button
+        type="button"
+        class="server-env-pill tone-{serverPillMeta.tone}"
+        class:active={envDrawerOpen}
+        title={serverPillMeta.title}
+        aria-expanded={envDrawerOpen}
+        on:click={toggleEnvDrawer}
+      >
+        <span class="pill-dot tone-{serverPillMeta.tone}" class:pulse={serverPillMeta.pulse} aria-hidden="true"></span>
+        <span class="pill-main mono truncate">{serverPillMeta.label}</span>
+        {#if serverPillMeta.alertTag}
+          <Badge variant={serverPillMeta.alertTag.variant} size="xs" mono>
+            {serverPillMeta.alertTag.text}
+          </Badge>
         {/if}
-      </Badge>
-
-      {#if serverStatus?.frida_arch}
-        <Badge variant="neutral" size="xs" mono>{serverStatus.frida_arch}</Badge>
-      {/if}
-      {#if serverStatus?.server_version}
-        <Badge
-          variant={serverStatus.version_match === 'major_mismatch'
-            ? 'danger'
-            : serverStatus.version_match === 'minor_diff'
-              ? 'warning'
-              : 'info'}
-          size="xs"
-          mono
-        >
-          v{serverStatus.server_version}
-        </Badge>
-      {/if}
-      {#if serverStatus?.running && serverStatus?.port}
-        <Badge variant="neutral" size="xs" mono>:{serverStatus.port}</Badge>
-      {/if}
+        <Icon name={envDrawerOpen ? 'chevron-up' : 'chevron-down'} size={12} />
+      </button>
 
       {#if serverStatus?.running}
         <Button variant="danger" size="xs" icon="square" loading={serverBusy} on:click={handleStopServer}>
@@ -1902,75 +2102,9 @@
           {$t('frida.topbar.startServer')}
         </Button>
       {/if}
-
-      <Button
-        variant="secondary"
-        size="xs"
-        icon="download"
-        active={showDeployPanel}
-        disabled={!selectedDevice}
-        on:click={() => {
-          showDeployPanel = !showDeployPanel
-          if (showDeployPanel) showRuntimePanel = false
-        }}
-      >
-        {$t('frida.topbar.deployServer')}
-      </Button>
-
-      {#if compatReport}
-        <button
-          type="button"
-          class="compat-pill risk-{compatReport.risk_level}"
-          class:active={showCompatCard}
-          title={$t('frida.topbar.compatTitle')}
-          on:click={() => {
-            if (showCompatCard) {
-              showCompatPanel = false
-              compatDismissed = true
-            } else {
-              showCompatPanel = true
-              compatDismissed = false
-            }
-          }}
-        >
-          <Badge variant={compatBadgeVariant} size="xs" dot pulse={compatReport.risk_level === 'high'}>
-            {#if compatReport.risk_level === 'high'}
-              {$t('frida.topbar.compatHigh', { count: compatIssues.length })}
-            {:else if compatReport.risk_level === 'caution'}
-              {$t('frida.topbar.compatCaution', { count: compatIssues.length })}
-            {:else}
-              {$t('frida.topbar.compatSafe')}
-            {/if}
-          </Badge>
-          <Icon name={showCompatCard ? 'chevron-up' : 'chevron-down'} size={11} />
-        </button>
-      {/if}
     </div>
 
     <div class="env-spacer"></div>
-
-    <!-- Host Toolchain Readiness Pill -->
-    <button
-      type="button"
-      class="runtime-pill"
-      class:active={showRuntimePanel}
-      title={$t('frida.topbar.configureRuntime')}
-      on:click={() => {
-        showRuntimePanel = !showRuntimePanel
-        if (showRuntimePanel) showDeployPanel = false
-      }}
-    >
-      <Badge variant={runtimeBadgeVariant} size="xs" dot>
-        {#if toolchain?.driver === 'python-bridge'}
-          {$t('frida.topbar.bridgeReady')} v{toolchain.frida_version}
-        {:else if toolchain?.driver === 'frida-cli'}
-          {$t('frida.topbar.cliFallback')}
-        {:else}
-          {$t('frida.topbar.runtimeMissing')}
-        {/if}
-      </Badge>
-      <Icon name="settings" size={12} />
-    </button>
 
     <Button
       variant={studioFullscreen ? 'primary' : 'secondary'}
@@ -1983,40 +2117,75 @@
     </Button>
   </section>
 
-  <!-- Device Compatibility & Anti-Reboot Advisor Card -->
-  {#if showCompatCard && compatReport}
-    <section class="compat-card risk-{compatReport.risk_level}">
-      <div class="compat-head">
-        <div class="compat-head-left">
-          <span class="compat-icon risk-{compatReport.risk_level}">
-            <Icon
-              name={compatReport.risk_level === 'high'
-                ? 'alert-circle'
-                : compatReport.risk_level === 'caution'
-                  ? 'alert-triangle'
-                  : 'shield-check'}
-              size={14}
-            />
-          </span>
-          <div class="compat-title-block">
-            <div class="compat-title-row">
-              <span class="compat-title">{$t('frida.compat.title')}</span>
-              <Badge variant={compatBadgeVariant} size="xs" dot>
-                {#if compatReport.risk_level === 'high'}
-                  {$t('frida.compat.riskHigh')}
-                {:else if compatReport.risk_level === 'caution'}
-                  {$t('frida.compat.riskCaution')}
+  <!-- Unified Collapsible Drawer: Compat | Deploy | Runtime -->
+  <div class="env-drawer-wrap" class:open={envDrawerOpen}>
+    <CollapsibleDrawer
+      bind:open={envDrawerOpen}
+      title={$t('ui.serverAndEnv')}
+      subtitle={envDrawerSubtitle}
+      icon="shield"
+      compact={true}
+      maxHeight="420px"
+      on:close={() => {
+        if (compatReport?.risk_level === 'high') compatDismissed = true
+      }}
+    >
+      <SegmentedTabs
+        slot="headerActions"
+        items={envDrawerTabs}
+        bind:active={envDrawerTab}
+        variant="segmented"
+        size="xs"
+        ariaLabel={$t('ui.serverAndEnv')}
+      />
+
+      {#if envDrawerTab === 'compat'}
+        <div class="drawer-tab-stack">
+          <div class="compat-summary-bar">
+            <div class="compat-env-pills">
+              {#if compatReport}
+                <Badge variant={compatBadgeVariant} size="xs" dot pulse={compatReport.risk_level === 'high'}>
+                  {#if compatReport.risk_level === 'high'}
+                    {$t('frida.compat.riskHigh')}
+                  {:else if compatReport.risk_level === 'caution'}
+                    {$t('frida.compat.riskCaution')}
+                  {:else}
+                    {$t('frida.compat.riskSafe')}
+                  {/if}
+                </Badge>
+              {/if}
+              <Badge variant={serverBadgeVariant} size="xs" dot pulse={Boolean(serverStatus?.running)}>
+                {#if serverStatus?.running}
+                  {$t('frida.topbar.running')}{serverStatus.pid ? ` #${serverStatus.pid}` : ''}
+                {:else if serverStatus?.binary_path}
+                  {$t('frida.topbar.stopped')}
                 {:else}
-                  {$t('frida.compat.riskSafe')}
+                  {$t('frida.topbar.missing')}
                 {/if}
               </Badge>
-              <span class="compat-device mono truncate">{compatReport.device_summary}</span>
-            </div>
-            <div class="compat-env-pills">
-              {#if compatReport.is_pixel_tensor}
+              {#if serverStatus?.frida_arch}
+                <Badge variant="neutral" size="xs" mono>{serverStatus.frida_arch}</Badge>
+              {/if}
+              {#if serverStatus?.server_version}
+                <Badge
+                  variant={serverStatus.version_match === 'major_mismatch'
+                    ? 'danger'
+                    : serverStatus.version_match === 'minor_diff'
+                      ? 'warning'
+                      : 'info'}
+                  size="xs"
+                  mono
+                >
+                  v{serverStatus.server_version}
+                </Badge>
+              {/if}
+              {#if serverStatus?.running && serverStatus?.port}
+                <Badge variant="neutral" size="xs" mono>:{serverStatus.port}</Badge>
+              {/if}
+              {#if compatReport?.is_pixel_tensor}
                 <Badge variant="purple" size="xs" mono>{$t('frida.compat.pillPixelTensor')}</Badge>
               {/if}
-              {#if compatReport.selinux_mode}
+              {#if compatReport?.selinux_mode}
                 <Badge
                   variant={compatReport.selinux_mode === 'Enforcing' ? 'warning' : 'success'}
                   size="xs"
@@ -2025,7 +2194,7 @@
                   {$t('frida.compat.pillSelinux', { val: compatReport.selinux_mode })}
                 </Badge>
               {/if}
-              {#if compatReport.android_sdk >= 33}
+              {#if compatReport && compatReport.android_sdk >= 33}
                 <Badge
                   variant={compatReport.usap_enabled === 'false'
                     ? 'success'
@@ -2044,312 +2213,320 @@
                   {/if}
                 </Badge>
               {/if}
-              {#if compatReport.root_framework}
+              {#if compatReport?.root_framework}
                 <Badge variant="neutral" size="xs" mono>
                   {$t('frida.compat.pillRoot', { val: compatReport.root_framework })}
                 </Badge>
               {/if}
-              {#if compatReport.zygisk_modules?.length > 0}
+              {#if compatReport?.zygisk_modules?.length > 0}
                 <Badge variant="warning" size="xs" mono>
                   {$t('frida.compat.pillZygisk', { count: compatReport.zygisk_modules.length })}
                 </Badge>
               {/if}
-              {#if compatReport.stale_temp_found}
+              {#if compatReport?.stale_temp_found}
                 <Badge variant="danger" size="xs" mono>{$t('frida.compat.pillStaleTemp')}</Badge>
               {/if}
             </div>
-          </div>
-        </div>
-        <div class="compat-head-actions">
-          <Button
-            variant="ghost"
-            size="xs"
-            icon="refresh"
-            loading={checkingCompat}
-            on:click={() => diagnoseCompatibility(deployVersion)}
-          >
-            {$t('frida.compat.recheck')}
-          </Button>
-          <Button
-            variant="ghost"
-            size="xs"
-            icon="x"
-            on:click={() => {
-              showCompatPanel = false
-              compatDismissed = true
-            }}
-          >
-            {$t('frida.compat.collapse')}
-          </Button>
-        </div>
-      </div>
 
-      {#if compatIssues.length > 0}
-        <div class="compat-issues">
-          {#each compatIssues as iss (iss.id + ':' + iss.title)}
-            <div class="compat-issue sev-{iss.severity}">
-              <span class="ci-icon sev-{iss.severity}">
-                <Icon
-                  name={iss.severity === 'critical'
-                    ? 'alert-circle'
-                    : iss.severity === 'warning'
-                      ? 'alert-triangle'
-                      : 'info'}
-                  size={13}
-                />
-              </span>
-              <div class="ci-body">
-                <div class="ci-title">{iss.title}</div>
-                <div class="ci-detail">{iss.detail}</div>
-              </div>
-              {#if iss.fix_action}
+            <div class="compat-bar-actions">
+              {#if serverStatus?.binary_path}
                 <Button
-                  variant={iss.severity === 'critical' ? 'primary' : 'secondary'}
+                  variant="ghost"
                   size="xs"
-                  icon="zap"
-                  loading={applyingFix === iss.fix_action}
+                  icon="refresh"
+                  loading={applyingFix === 'graceful_restart'}
                   disabled={Boolean(applyingFix)}
-                  on:click={() => applyStabilityFix(iss.fix_action)}
+                  on:click={() => applyStabilityFix('graceful_restart')}
                 >
-                  {applyingFix === iss.fix_action
-                    ? $t('frida.compat.applyingFix')
-                    : $t(`frida.compat.fixActions.${iss.fix_action}`)}
+                  {$t('frida.compat.fixActions.graceful_restart')}
                 </Button>
               {/if}
-            </div>
-          {/each}
-        </div>
-      {:else}
-        <div class="compat-safe-note">
-          <Icon name="check-circle" size={13} />
-          <span>{$t('frida.compat.noIssuesSummary', { device: compatReport.device_summary })}</span>
-        </div>
-      {/if}
-
-      {#if compatReport.recommend_launch_attach && mode !== 'launch_attach'}
-        <div class="compat-tip-row">
-          <Icon name="shield" size={12} />
-          <span class="compat-tip-text">{$t('frida.compat.launchAttachHint')}</span>
-          <Button variant="secondary" size="xs" icon="shield-check" on:click={switchToLaunchAttach}>
-            {$t('frida.compat.useLaunchAttach')}
-          </Button>
-        </div>
-      {/if}
-
-      {#if startupLogText}
-        <div class="compat-log-box">
-          <div class="compat-log-head">
-            <Icon name="terminal" size={12} />
-            <span>{$t('frida.compat.startupLogTitle')}</span>
-          </div>
-          <pre class="compat-log-pre mono">{startupLogText}</pre>
-        </div>
-      {/if}
-
-      {#if compatRecommended.length > 0}
-        <div class="compat-picks-bar">
-          <span class="compat-picks-label">{$t('frida.compat.quickPicksLabel')}</span>
-          <div class="compat-picks-list">
-            {#each compatRecommended as rec (rec.version)}
-              <button
-                type="button"
-                class="ver-chip mono"
-                class:active={selectedStableVer === rec.version}
-                class:primary={rec.primary}
-                title={`${rec.label}: ${rec.note}`}
-                on:click={() => selectRecommendedVersion(rec.version)}
-              >
-                <span>v{rec.version}</span>
-                {#if rec.primary}
-                  <span class="ver-chip-tag">{$t('frida.compat.primaryTag')}</span>
-                {/if}
-              </button>
-            {/each}
-          </div>
-          <div class="env-spacer"></div>
-          <div class="compat-picks-actions">
-            {#if selectedStableVer}
-              <Button
-                variant="primary"
-                size="xs"
-                icon="download"
-                loading={deploying}
-                disabled={!selectedDevice || deploying}
-                on:click={() => deployRecommendedVersion(selectedStableVer)}
-              >
-                {$t('frida.compat.deployStableBtn', { version: selectedStableVer })}
-              </Button>
               <Button
                 variant="secondary"
                 size="xs"
                 icon="refresh"
-                loading={syncingHost}
-                disabled={syncingHost}
-                on:click={() => syncHostFrida(selectedStableVer)}
+                loading={checkingCompat}
+                disabled={!selectedDevice}
+                on:click={() => diagnoseCompatibility(deployVersion)}
               >
-                {syncingHost
-                  ? $t('frida.compat.syncingHost')
-                  : $t('frida.compat.syncHostBtn', { version: selectedStableVer })}
+                {$t('frida.compat.recheck')}
+              </Button>
+            </div>
+          </div>
+
+          {#if !compatReport}
+            <div class="hint-muted">{$t('frida.compat.noReport')}</div>
+          {:else}
+            {#if compatIssues.length > 0}
+              <div class="compat-issues">
+                {#each compatIssues as iss (iss.id + ':' + iss.title)}
+                  <div class="compat-issue sev-{iss.severity}">
+                    <span class="ci-icon sev-{iss.severity}">
+                      <Icon
+                        name={iss.severity === 'critical'
+                          ? 'alert-circle'
+                          : iss.severity === 'warning'
+                            ? 'alert-triangle'
+                            : 'info'}
+                        size={13}
+                      />
+                    </span>
+                    <div class="ci-body">
+                      <div class="ci-title">{iss.title}</div>
+                      <div class="ci-detail">{iss.detail}</div>
+                    </div>
+                    {#if iss.fix_action}
+                      <Button
+                        variant={iss.severity === 'critical' ? 'primary' : 'secondary'}
+                        size="xs"
+                        icon="zap"
+                        loading={applyingFix === iss.fix_action}
+                        disabled={Boolean(applyingFix)}
+                        on:click={() => applyStabilityFix(iss.fix_action)}
+                      >
+                        {applyingFix === iss.fix_action
+                          ? $t('frida.compat.applyingFix')
+                          : $t(`frida.compat.fixActions.${iss.fix_action}`)}
+                      </Button>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {:else}
+              <div class="compat-safe-note">
+                <Icon name="check-circle" size={13} />
+                <span>{$t('frida.compat.noIssuesSummary', { device: compatReport.device_summary })}</span>
+              </div>
+            {/if}
+
+            {#if compatReport.recommend_launch_attach && mode !== 'launch_attach'}
+              <div class="compat-tip-row">
+                <Icon name="shield" size={12} />
+                <span class="compat-tip-text">{$t('frida.compat.launchAttachHint')}</span>
+                <Button variant="secondary" size="xs" icon="shield-check" on:click={switchToLaunchAttach}>
+                  {$t('frida.compat.useLaunchAttach')}
+                </Button>
+              </div>
+            {/if}
+
+            {#if startupLogText}
+              <CodePayloadViewer
+                content={startupLogText}
+                title={$t('frida.compat.startupLogTitle')}
+                language="log"
+                tone={serverStatus?.running ? 'terminal' : 'error'}
+                maxHeight="130px"
+                filename="frida-server-startup.log"
+                searchable={true}
+                privacyMask={true}
+                compact={true}
+              />
+            {/if}
+
+            {#if compatRecommended.length > 0}
+              <div class="compat-picks-bar">
+                <span class="compat-picks-label">{$t('frida.compat.quickPicksLabel')}</span>
+                <div class="compat-picks-list">
+                  {#each compatRecommended as rec (rec.version)}
+                    <button
+                      type="button"
+                      class="ver-chip mono"
+                      class:active={selectedStableVer === rec.version}
+                      title={`${rec.label}: ${rec.note}`}
+                      on:click={() => selectRecommendedVersion(rec.version)}
+                    >
+                      <span>v{rec.version}</span>
+                      {#if rec.primary}
+                        <span class="ver-chip-tag">{$t('frida.compat.primaryTag')}</span>
+                      {/if}
+                    </button>
+                  {/each}
+                </div>
+                <div class="env-spacer"></div>
+                <div class="compat-picks-actions">
+                  {#if selectedStableVer}
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      icon="download"
+                      loading={deploying}
+                      disabled={!selectedDevice || deploying}
+                      on:click={() => deployRecommendedVersion(selectedStableVer)}
+                    >
+                      {$t('frida.compat.deployStableBtn', { version: selectedStableVer })}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon="refresh"
+                      loading={syncingHost}
+                      disabled={syncingHost}
+                      on:click={() => syncHostFrida(selectedStableVer)}
+                    >
+                      {syncingHost
+                        ? $t('frida.compat.syncingHost')
+                        : $t('frida.compat.syncHostBtn', { version: selectedStableVer })}
+                    </Button>
+                  {/if}
+                </div>
+              </div>
+            {/if}
+          {/if}
+        </div>
+      {:else if envDrawerTab === 'deploy'}
+        <div class="drawer-tab-stack">
+          <div class="drawer-desc">{$t('frida.deploy.subtitle')}</div>
+
+          <div class="drawer-grid">
+            <label class="d-field">
+              <span>{$t('frida.deploy.versionLabel')}</span>
+              <input
+                type="text"
+                class="cap-input mono"
+                bind:value={deployVersion}
+                on:input={scheduleCompatibilityCheck}
+                placeholder={toolchain?.frida_version || $t('frida.deploy.versionPlaceholder')}
+              />
+            </label>
+            <label class="d-field">
+              <span>{$t('frida.deploy.archLabel')}</span>
+              <select class="cap-input mono" bind:value={deployArch}>
+                <option value="">{$t('frida.deploy.archAuto')} {serverStatus?.frida_arch ? `(${serverStatus.frida_arch})` : ''}</option>
+                <option value="arm64">arm64</option>
+                <option value="arm">arm</option>
+                <option value="x86_64">x86_64</option>
+                <option value="x86">x86</option>
+              </select>
+            </label>
+            <label class="d-field">
+              <span>{$t('frida.deploy.remoteNameLabel')}</span>
+              <input
+                type="text"
+                class="cap-input mono"
+                bind:value={deployRemoteName}
+                placeholder="frida-server"
+                title={$t('frida.deploy.remoteNameHint')}
+              />
+            </label>
+            <label class="d-field">
+              <span>{$t('frida.deploy.portLabel')}</span>
+              <input type="number" class="cap-input mono" bind:value={deployPort} min="1024" max="65535" />
+            </label>
+          </div>
+
+          <div class="d-field">
+            <span>{$t('frida.deploy.localBinLabel')}</span>
+            <PathPickerInput
+              bind:value={deployLocalBin}
+              mode="file"
+              size="xs"
+              placeholder={$t('frida.deploy.localBinPlaceholder')}
+              title={$t('frida.deploy.localBinLabel')}
+            />
+          </div>
+
+          <div class="drawer-actions-row">
+            <ToggleSwitch bind:checked={deployAutoStart} label={$t('frida.deploy.autoStart')} size="xs" />
+            <ToggleSwitch bind:checked={deployForwardPort} label={$t('frida.deploy.forwardPort')} size="xs" />
+            <div class="env-spacer"></div>
+            {#if deployProgress}
+              <span class="deploy-status mono">
+                [{deployProgress.percent}%] {deployProgress.detail}
+              </span>
+            {/if}
+            {#if serverStatus?.running}
+              <Button variant="danger" size="xs" icon="square" loading={serverBusy} on:click={handleStopServer}>
+                {$t('frida.topbar.stopServer')}
+              </Button>
+            {:else if serverStatus?.binary_path}
+              <Button variant="success" size="xs" icon="play" loading={serverBusy} on:click={handleStartServer}>
+                {$t('frida.topbar.startServer')}
               </Button>
             {/if}
-            {#if serverStatus?.binary_path}
-              <Button
-                variant="ghost"
+            <Button
+              variant="primary"
+              size="sm"
+              icon="download"
+              loading={deploying}
+              disabled={!selectedDevice || deploying}
+              on:click={handleDeployServer}
+            >
+              {deploying ? $t('frida.deploy.deploying') : $t('frida.deploy.deployBtn')}
+            </Button>
+          </div>
+        </div>
+      {:else}
+        <div class="drawer-tab-stack">
+          <div class="compat-summary-bar">
+            <div class="compat-env-pills">
+              <Badge variant={runtimeBadgeVariant} size="xs" dot>
+                {#if toolchain?.driver === 'python-bridge'}
+                  {$t('frida.topbar.bridgeReady')} v{toolchain.frida_version}
+                {:else if toolchain?.driver === 'frida-cli'}
+                  {$t('frida.topbar.cliFallback')}
+                {:else}
+                  {$t('frida.topbar.runtimeMissing')}
+                {/if}
+              </Badge>
+              <span class="drawer-desc">{$t('frida.runtimeConfig.subtitle')}</span>
+            </div>
+          </div>
+
+          <div class="drawer-grid two-col">
+            <div class="d-field">
+              <span>{$t('frida.runtimeConfig.pythonLabel')}</span>
+              <PathPickerInput
+                bind:value={customPythonPath}
+                mode="file"
                 size="xs"
-                icon="refresh"
-                loading={applyingFix === 'graceful_restart'}
-                disabled={Boolean(applyingFix)}
-                on:click={() => applyStabilityFix('graceful_restart')}
-              >
-                {$t('frida.compat.fixActions.graceful_restart')}
-              </Button>
-            {/if}
+                showCopy={true}
+                placeholder={$t('frida.runtimeConfig.pythonPlaceholder')}
+                title={$t('frida.runtimeConfig.pythonLabel')}
+              />
+            </div>
+            <div class="d-field">
+              <span>{$t('frida.runtimeConfig.cliLabel')}</span>
+              <PathPickerInput
+                bind:value={customFridaCLIPath}
+                mode="file"
+                size="xs"
+                showCopy={true}
+                placeholder={$t('frida.runtimeConfig.cliPlaceholder')}
+                title={$t('frida.runtimeConfig.cliLabel')}
+              />
+            </div>
+          </div>
+
+          {#if toolchain?.issues?.length > 0}
+            <div class="issues-box">
+              {#each toolchain.issues as iss}
+                <div class="issue-line">
+                  <Icon name="alert-triangle" size={12} />
+                  <span>{maskPathsInText(iss, $privacyConfig)}</span>
+                </div>
+              {/each}
+            </div>
+          {/if}
+
+          <div class="drawer-actions-row">
+            <span class="mono hint-muted">
+              {$t('frida.runtimeConfig.detectedPython')}: <span class:privacy-blur-target={$privacyConfig.enabled && Boolean(toolchain?.python_path)}>{toolchain?.python_path ? maskLocalPath(toolchain.python_path, $privacyConfig, { isDir: false }) : '—'}</span> · {$t('frida.runtimeConfig.detectedFrida')}: {toolchain?.frida_version || '—'}
+              {#if toolchain?.driver !== 'python-bridge'}
+                · {$t('frida.runtimeConfig.installHint')}
+              {/if}
+            </span>
+            <div class="env-spacer"></div>
+            <Button variant="secondary" size="xs" icon="refresh" loading={refreshingEnv} on:click={() => loadEnvironment(true)}>
+              {$t('frida.runtimeConfig.reprobe')}
+            </Button>
+            <Button variant="primary" size="sm" icon="check" loading={savingRuntime} on:click={saveRuntimeConfig}>
+              {$t('frida.runtimeConfig.saveProbe')}
+            </Button>
           </div>
         </div>
       {/if}
-    </section>
-  {/if}
-
-  <!-- Optional Collapsible: Deploy frida-server Panel -->
-  {#if showDeployPanel}
-    <section class="drawer-panel cap-card">
-      <div class="drawer-head">
-        <div>
-          <div class="drawer-title">{$t('frida.deploy.title')}</div>
-          <div class="drawer-sub">{$t('frida.deploy.subtitle')}</div>
-        </div>
-        <Button variant="ghost" size="xs" icon="x" on:click={() => (showDeployPanel = false)}>
-          {$t('frida.deploy.close')}
-        </Button>
-      </div>
-
-      <div class="drawer-grid">
-        <label class="d-field">
-          <span>{$t('frida.deploy.versionLabel')}</span>
-          <input
-            type="text"
-            class="cap-input mono"
-            bind:value={deployVersion}
-            on:input={scheduleCompatibilityCheck}
-            placeholder={toolchain?.frida_version || $t('frida.deploy.versionPlaceholder')}
-          />
-        </label>
-        <label class="d-field">
-          <span>{$t('frida.deploy.archLabel')}</span>
-          <select class="cap-input mono" bind:value={deployArch}>
-            <option value="">{$t('frida.deploy.archAuto')} {serverStatus?.frida_arch ? `(${serverStatus.frida_arch})` : ''}</option>
-            <option value="arm64">arm64</option>
-            <option value="arm">arm</option>
-            <option value="x86_64">x86_64</option>
-            <option value="x86">x86</option>
-          </select>
-        </label>
-        <label class="d-field">
-          <span>{$t('frida.deploy.remoteNameLabel')}</span>
-          <input
-            type="text"
-            class="cap-input mono"
-            bind:value={deployRemoteName}
-            placeholder="frida-server"
-            title={$t('frida.deploy.remoteNameHint')}
-          />
-        </label>
-        <label class="d-field narrow">
-          <span>{$t('frida.deploy.portLabel')}</span>
-          <input type="number" class="cap-input mono" bind:value={deployPort} min="1024" max="65535" />
-        </label>
-      </div>
-
-      <div class="drawer-row">
-        <label class="d-field wide">
-          <span>{$t('frida.deploy.localBinLabel')}</span>
-          <input
-            type="text"
-            class="cap-input mono"
-            bind:value={deployLocalBin}
-            placeholder={$t('frida.deploy.localBinPlaceholder')}
-          />
-        </label>
-      </div>
-
-      <div class="drawer-foot">
-        <label class="check-opt">
-          <input type="checkbox" bind:checked={deployAutoStart} />
-          <span>{$t('frida.deploy.autoStart')}</span>
-        </label>
-        <label class="check-opt">
-          <input type="checkbox" bind:checked={deployForwardPort} />
-          <span>{$t('frida.deploy.forwardPort')}</span>
-        </label>
-        <div class="env-spacer"></div>
-        {#if deployProgress}
-          <span class="deploy-status mono">
-            [{deployProgress.percent}%] {deployProgress.detail}
-          </span>
-        {/if}
-        <Button variant="primary" size="sm" icon="download" loading={deploying} on:click={handleDeployServer}>
-          {deploying ? $t('frida.deploy.deploying') : $t('frida.deploy.deployBtn')}
-        </Button>
-      </div>
-    </section>
-  {/if}
-
-  <!-- Optional Collapsible: Host Runtime Config Panel -->
-  {#if showRuntimePanel}
-    <section class="drawer-panel cap-card">
-      <div class="drawer-head">
-        <div>
-          <div class="drawer-title">{$t('frida.runtimeConfig.title')}</div>
-          <div class="drawer-sub">{$t('frida.runtimeConfig.subtitle')}</div>
-        </div>
-        <Button variant="ghost" size="xs" icon="x" on:click={() => (showRuntimePanel = false)}>
-          {$t('frida.deploy.close')}
-        </Button>
-      </div>
-
-      <div class="drawer-grid two-col">
-        <label class="d-field">
-          <span>{$t('frida.runtimeConfig.pythonLabel')}</span>
-          <input
-            type="text"
-            class="cap-input mono"
-            bind:value={customPythonPath}
-            placeholder={$t('frida.runtimeConfig.pythonPlaceholder')}
-          />
-        </label>
-        <label class="d-field">
-          <span>{$t('frida.runtimeConfig.cliLabel')}</span>
-          <input
-            type="text"
-            class="cap-input mono"
-            bind:value={customFridaCLIPath}
-            placeholder={$t('frida.runtimeConfig.cliPlaceholder')}
-          />
-        </label>
-      </div>
-
-      {#if toolchain?.issues?.length > 0}
-        <div class="issues-box">
-          {#each toolchain.issues as iss}
-            <div class="issue-line">
-              <Icon name="alert-triangle" size={12} />
-              <span>{maskPathsInText(iss, $privacyConfig)}</span>
-            </div>
-          {/each}
-        </div>
-      {/if}
-
-      <div class="drawer-foot">
-        <span class="mono hint-muted">
-          {$t('frida.runtimeConfig.detectedPython')}: <span class:privacy-blur-target={$privacyConfig.enabled && Boolean(toolchain?.python_path)}>{toolchain?.python_path ? maskLocalPath(toolchain.python_path, $privacyConfig, { isDir: false }) : '—'}</span> · {$t('frida.runtimeConfig.detectedFrida')}: {toolchain?.frida_version || '—'}
-        </span>
-        <div class="env-spacer"></div>
-        <Button variant="primary" size="sm" icon="check" loading={savingRuntime} on:click={saveRuntimeConfig}>
-          {$t('frida.runtimeConfig.saveProbe')}
-        </Button>
-      </div>
-    </section>
-  {/if}
+    </CollapsibleDrawer>
+  </div>
 
   <!-- 2. Target & Session Action Bar -->
   <section class="target-bar">
@@ -2384,16 +2561,12 @@
       {#if showProcPicker}
         <div class="proc-dropdown">
           <div class="proc-head">
-            <Icon name="search" size={12} />
-            <input
-              type="text"
-              class="proc-search"
+            <SearchInput
               bind:value={procFilter}
               placeholder={$t('frida.targetBar.processSearch')}
+              size="xs"
             />
-            <button type="button" class="mini-icon-btn" on:click={() => (showProcPicker = false)}>
-              <Icon name="x" size={12} />
-            </button>
+            <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showProcPicker = false)} />
           </div>
           <div class="proc-list">
             {#each filteredProcs.slice(0, 120) as p (p.pid + ':' + p.identifier + ':' + p.name)}
@@ -2412,45 +2585,16 @@
     </div>
 
     <!-- Mode Segmented Toggle -->
-    <div class="seg-toggle" role="group">
-      <button
-        type="button"
-        class="seg-btn"
-        class:active={mode === 'spawn'}
-        disabled={isSessionRunning}
-        on:click={() => (mode = 'spawn')}
-      >
-        {$t('frida.targetBar.modeSpawn')}
-      </button>
-      <button
-        type="button"
-        class="seg-btn"
-        class:active={mode === 'launch_attach'}
-        disabled={isSessionRunning}
-        title={$t('frida.targetBar.modeLaunchAttachTitle')}
-        on:click={() => (mode = 'launch_attach')}
-      >
-        <span>{$t('frida.targetBar.modeLaunchAttach')}</span>
-        {#if compatReport?.recommend_launch_attach}
-          <span class="seg-rec">{$t('frida.targetBar.modeRecommendedTag')}</span>
-        {/if}
-      </button>
-      <button
-        type="button"
-        class="seg-btn"
-        class:active={mode === 'attach'}
-        disabled={isSessionRunning}
-        on:click={() => (mode = 'attach')}
-      >
-        {$t('frida.targetBar.modeAttach')}
-      </button>
-    </div>
+    <SegmentedTabs
+      items={targetModeTabs}
+      bind:active={mode}
+      variant="segmented"
+      size="xs"
+      ariaLabel={$t('frida.targetBar.targetLabel')}
+    />
 
     {#if mode === 'spawn' && !isSessionRunning}
-      <label class="check-opt compact">
-        <input type="checkbox" bind:checked={noPause} />
-        <span>{$t('frida.targetBar.noPause')}</span>
-      </label>
+      <ToggleSwitch bind:checked={noPause} label={$t('frida.targetBar.noPause')} size="xs" />
     {/if}
 
     <!-- Primary Session Buttons -->
@@ -2519,50 +2663,28 @@
     <SplitPane direction="horizontal" initialSize={27} minPrimary={20} minSecondary={52} storageKey="cap.frida.hsplit">
       <!-- LEFT PANE -->
       <div slot="primary" class="left-pane">
-        <div class="left-tabs" role="tablist">
-          <button
-            type="button"
-            class="ltab"
-            class:active={leftTab === 'scripts'}
-            on:click={() => (leftTab = 'scripts')}
-          >
-            <Icon name="file-code" size={13} />
-            <span>{$t('frida.leftTabs.scripts')}</span>
-            <span class="ltab-cnt mono">{scripts.length}</span>
-          </button>
-          <button
-            type="button"
-            class="ltab"
-            class:active={leftTab === 'codeshare'}
-            on:click={() => (leftTab = 'codeshare')}
-          >
-            <Icon name="globe" size={13} />
-            <span>{$t('frida.leftTabs.codeshare')}</span>
-          </button>
-          <button
-            type="button"
-            class="ltab"
-            class:active={leftTab === 'trace'}
-            on:click={() => {
-              leftTab = 'trace'
-              restoreSessionAndTrace()
+        <div class="left-tabs-wrap">
+          <SegmentedTabs
+            items={leftTabs}
+            active={leftTab}
+            variant="underline"
+            size="sm"
+            ariaLabel={$t('frida.leftTabs.scripts')}
+            on:change={({ detail }) => {
+              leftTab = detail.id
+              if (detail.id === 'trace') restoreSessionAndTrace()
             }}
-          >
-            <Icon name="git-branch" size={13} />
-            <span>{$t('frida.leftTabs.trace')}</span>
-          </button>
+          />
         </div>
 
         <!-- Tab 1: Script Library -->
         {#if leftTab === 'scripts'}
           <div class="left-toolbar">
-            <div class="search-box">
-              <Icon name="search" size={12} />
-              <input
-                type="text"
-                class="search-input"
+            <div class="left-search-wrap">
+              <SearchInput
                 bind:value={scriptSearch}
                 placeholder={$t('frida.scripts.searchPlaceholder')}
+                size="xs"
               />
             </div>
             <Button variant="secondary" size="xs" icon="plus" on:click={createNewScript}>
@@ -2578,17 +2700,13 @@
             />
           </div>
 
-          <div class="cat-pills">
-            {#each CATEGORIES as cat}
-              <button
-                type="button"
-                class="cat-pill"
-                class:active={scriptCategoryFilter === cat}
-                on:click={() => (scriptCategoryFilter = cat)}
-              >
-                {cat === 'all' ? $t('frida.scripts.allCategories') : $t(`frida.scripts.categories.${cat}`)}
-              </button>
-            {/each}
+          <div class="cat-tabs-wrap">
+            <SegmentedTabs
+              items={scriptCategoryTabs}
+              bind:active={scriptCategoryFilter}
+              variant="pill"
+              size="xs"
+            />
           </div>
 
           <div class="left-scroll">
@@ -2639,18 +2757,18 @@
         <!-- Tab 2: CodeShare Explorer & App Fingerprint -->
         {:else if leftTab === 'codeshare'}
           <div class="cs-controls">
-            <div class="cs-search-row">
-              <input
-                type="text"
-                class="cap-input cs-input"
-                bind:value={codeshareQuery}
-                placeholder={$t('frida.codeshare.searchPlaceholder')}
-                on:keydown={(e) => { if (e.key === 'Enter') searchCodeShare(false) }}
-              />
-              <Button variant="primary" size="xs" icon="search" loading={codeshareLoading} on:click={() => searchCodeShare(false)}>
+            <form class="cs-search-row" on:submit|preventDefault={() => searchCodeShare(false)}>
+              <div class="cs-search-field">
+                <SearchInput
+                  bind:value={codeshareQuery}
+                  placeholder={$t('frida.codeshare.searchPlaceholder')}
+                  size="xs"
+                />
+              </div>
+              <Button type="submit" variant="primary" size="xs" icon="search" loading={codeshareLoading}>
                 {$t('frida.codeshare.searchBtn')}
               </Button>
-            </div>
+            </form>
             <div class="cs-action-row">
               <Button variant="secondary" size="xs" icon="flame" loading={codeshareLoading} on:click={() => searchCodeShare(true)}>
                 {$t('frida.codeshare.browsePopular')}
@@ -2732,12 +2850,12 @@
               </div>
 
               <div class="trace-opts">
-                <label class="check-opt"><input type="checkbox" bind:checked={traceGenOpts.include_java} /><span>{$t('frida.fromTrace.includeJava')} ({traceState.result.java_trace?.length || 0})</span></label>
-                <label class="check-opt"><input type="checkbox" bind:checked={traceGenOpts.include_dex_xrefs} /><span>{$t('frida.fromTrace.includeDex')} ({traceState.result.dex_xrefs?.length || 0})</span></label>
-                <label class="check-opt"><input type="checkbox" bind:checked={traceGenOpts.include_native} /><span>{$t('frida.fromTrace.includeNative')} ({traceState.result.native_trace?.length || 0})</span></label>
-                <label class="check-opt"><input type="checkbox" bind:checked={traceGenOpts.include_crypto} /><span>{$t('frida.fromTrace.includeCrypto')}</span></label>
-                <label class="check-opt"><input type="checkbox" bind:checked={traceGenOpts.include_ssl_unpin} /><span>{$t('frida.fromTrace.includeUnpin')}</span></label>
-                <label class="check-opt"><input type="checkbox" bind:checked={traceGenOpts.include_backtrace} /><span>{$t('frida.fromTrace.includeBacktrace')}</span></label>
+                <ToggleSwitch bind:checked={traceGenOpts.include_java} label={`${$t('frida.fromTrace.includeJava')} (${traceState.result.java_trace?.length || 0})`} size="xs" />
+                <ToggleSwitch bind:checked={traceGenOpts.include_dex_xrefs} label={`${$t('frida.fromTrace.includeDex')} (${traceState.result.dex_xrefs?.length || 0})`} size="xs" />
+                <ToggleSwitch bind:checked={traceGenOpts.include_native} label={`${$t('frida.fromTrace.includeNative')} (${traceState.result.native_trace?.length || 0})`} size="xs" />
+                <ToggleSwitch bind:checked={traceGenOpts.include_crypto} label={$t('frida.fromTrace.includeCrypto')} size="xs" />
+                <ToggleSwitch bind:checked={traceGenOpts.include_ssl_unpin} label={$t('frida.fromTrace.includeUnpin')} size="xs" />
+                <ToggleSwitch bind:checked={traceGenOpts.include_backtrace} label={$t('frida.fromTrace.includeBacktrace')} size="xs" />
               </div>
 
               <Button variant="primary" size="sm" icon="zap" fullWidth loading={generatingHook} on:click={generateFromTrace}>
@@ -2756,7 +2874,7 @@
                 description={$t('frida.fromTrace.noTraceDesc')}
                 compact
               >
-                <Button variant="secondary" size="xs" icon="arrow-right" on:click={() => navigate('trace')}>
+                <Button variant="secondary" size="xs" icon="arrow-right" on:click={() => handoffToDeepTrace({ packageName: target.trim() })}>
                   {$t('frida.fromTrace.openDeepTrace')}
                 </Button>
               </EmptyState>
@@ -2784,7 +2902,7 @@
                 {/each}
               </select>
               {#if dirty}
-                <Badge variant="warning" size="xs">●</Badge>
+                <Badge variant="warning" size="xs" dot />
               {/if}
               <div class="env-spacer"></div>
               <Button
@@ -2807,16 +2925,13 @@
                   {$t('frida.editor.undoAiReplace')}
                 </Button>
               {/if}
+              <REHandoffBar actions={editorHandoffActions} maxVisible={1} size="xs" />
               <Button
-                variant="subtle"
+                variant="ghost"
                 size="xs"
-                icon="bookmark"
-                title={$t('frida.editor.captureEvidenceTitle')}
-                on:click={pinFridaScriptToNotes}
+                icon="copy"
+                on:click={() => copyTextWithFeedback(scriptCode, { label: translate('frida.toast.copiedJs') })}
               >
-                {$t('frida.editor.captureEvidence')}
-              </Button>
-              <Button variant="ghost" size="xs" icon="copy" on:click={() => copyToClipboard(scriptCode, translate('frida.toast.copiedJs'))}>
                 {$t('frida.editor.copyJs')}
               </Button>
               <Button variant="secondary" size="xs" icon="save" loading={savingScript} on:click={saveCurrentScript}>
@@ -2862,18 +2977,12 @@
                   </div>
 
                   <div class="ai-cw-body">
-                    <div class="ai-cw-modes" role="group">
-                      {#each AI_COWRITER_MODES as m}
-                        <button
-                          type="button"
-                          class="ai-mode-pill"
-                          class:active={aiCowriterActionMode === m}
-                          on:click={() => (aiCowriterActionMode = m)}
-                        >
-                          {$t(`frida.aiCowriter.modes.${m}`)}
-                        </button>
-                      {/each}
-                    </div>
+                    <SegmentedTabs
+                      items={aiModeTabs}
+                      bind:active={aiCowriterActionMode}
+                      variant="pill"
+                      size="xs"
+                    />
 
                     <div class="ai-cw-presets">
                       <span class="ai-cw-label">{$t('frida.aiCowriter.presetsLabel')}</span>
@@ -2901,18 +3010,9 @@
                     </label>
 
                     <div class="ai-cw-checks">
-                      <label class="check-opt compact">
-                        <input type="checkbox" bind:checked={aiCowriterIncludeCode} />
-                        <span>{$t('frida.aiCowriter.includeCurrentCode')}</span>
-                      </label>
-                      <label class="check-opt compact">
-                        <input type="checkbox" bind:checked={aiCowriterIncludeLogs} />
-                        <span>{$t('frida.aiCowriter.includeRecentLogs', { count: Math.min(events.length, 120) })}</span>
-                      </label>
-                      <label class="check-opt compact">
-                        <input type="checkbox" bind:checked={aiCowriterIncludeCase} />
-                        <span>{$t('frida.aiCowriter.includeCaseContext')}</span>
-                      </label>
+                      <ToggleSwitch bind:checked={aiCowriterIncludeCode} label={$t('frida.aiCowriter.includeCurrentCode')} size="xs" />
+                      <ToggleSwitch bind:checked={aiCowriterIncludeLogs} label={$t('frida.aiCowriter.includeRecentLogs', { count: Math.min(events.length, 120) })} size="xs" />
+                      <ToggleSwitch bind:checked={aiCowriterIncludeCase} label={$t('frida.aiCowriter.includeCaseContext')} size="xs" />
                     </div>
 
                     <div class="ai-cw-run-row">
@@ -2973,9 +3073,15 @@
                         {/if}
 
                         {#if aiCowriterResult.script}
-                          <div class="ai-cw-code-wrap">
-                            <pre class="ai-cw-code mono">{aiCowriterResult.script}</pre>
-                          </div>
+                          <CodePayloadViewer
+                            content={aiCowriterResult.script}
+                            language="js"
+                            lineNumbers={true}
+                            wrap={false}
+                            maxHeight="220px"
+                            filename="frida-ai-draft.js"
+                            compact={true}
+                          />
 
                           <div class="ai-cw-apply-bar">
                             <Button
@@ -3005,15 +3111,6 @@
                                 {$t('frida.aiCowriter.applyHotReload')}
                               </Button>
                             {/if}
-                            <div class="env-spacer"></div>
-                            <Button
-                              variant="ghost"
-                              size="xs"
-                              icon="copy"
-                              on:click={() => copyToClipboard(aiCowriterResult.script, translate('frida.toast.copiedJs'))}
-                            >
-                              {$t('frida.aiCowriter.copyDraft')}
-                            </Button>
                           </div>
                         {/if}
                       </div>
@@ -3028,55 +3125,25 @@
           <div slot="secondary" class="console-pane">
             <div class="console-bar">
               <div class="console-mode-group">
-                <div class="seg-toggle compact-seg" role="tablist">
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={consolePaneTab === 'logs'}
-                    class="seg-btn"
-                    class:active={consolePaneTab === 'logs'}
-                    on:click={() => (consolePaneTab = 'logs')}
-                  >
-                    <Icon name="terminal" size={11} />
-                    <span>{$t('frida.console.tabLogs')}</span>
-                    <span class="mono">{eventCounts.all}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={consolePaneTab === 'rpc'}
-                    class="seg-btn"
-                    class:active={consolePaneTab === 'rpc'}
-                    on:click={openRpcWorkbenchTab}
-                  >
-                    <Icon name="code" size={11} />
-                    <span>{$t('frida.console.tabRpc')}</span>
-                    {#if rpcExports.length > 0}
-                      <span class="mono">{rpcExports.length}</span>
-                    {:else if isSessionRunning}
-                      <span class="rpc-live-dot"></span>
-                    {/if}
-                  </button>
-                </div>
+                <SegmentedTabs
+                  items={consoleTabs}
+                  active={consolePaneTab}
+                  variant="segmented"
+                  size="xs"
+                  ariaLabel={$t('frida.console.title')}
+                  on:change={({ detail }) => {
+                    if (detail.id === 'rpc') openRpcWorkbenchTab()
+                    else consolePaneTab = 'logs'
+                  }}
+                />
 
                 {#if consolePaneTab === 'logs'}
-                  <div class="c-tabs">
-                    <button type="button" class="c-tab" class:active={consoleFilter === 'all'} on:click={() => (consoleFilter = 'all')}>
-                      {$t('frida.console.filterAll')} <span class="mono">{eventCounts.all}</span>
-                    </button>
-                    <button type="button" class="c-tab" class:active={consoleFilter === 'hook'} on:click={() => (consoleFilter = 'hook')}>
-                      {$t('frida.console.filterHook')} <span class="mono">{eventCounts.hook}</span>
-                    </button>
-                    <button type="button" class="c-tab" class:active={consoleFilter === 'console'} on:click={() => (consoleFilter = 'console')}>
-                      {$t('frida.console.filterConsole')} <span class="mono">{eventCounts.console}</span>
-                    </button>
-                    <button type="button" class="c-tab" class:active={consoleFilter === 'error'} on:click={() => (consoleFilter = 'error')}>
-                      {$t('frida.console.filterError')} <span class="mono">{eventCounts.error}</span>
-                    </button>
-                    <button type="button" class="c-tab" class:active={consoleFilter === 'system'} on:click={() => (consoleFilter = 'system')}>
-                      {$t('frida.console.filterSystem')} <span class="mono">{eventCounts.system}</span>
-                    </button>
-                  </div>
+                  <SegmentedTabs
+                    items={consoleFilterTabs}
+                    bind:active={consoleFilter}
+                    variant="pill"
+                    size="xs"
+                  />
                 {:else}
                   <div class="rpc-bar-meta">
                     <Badge variant={isSessionRunning ? 'success' : 'neutral'} size="xs" dot pulse={isSessionRunning}>
@@ -3090,42 +3157,15 @@
 
               <div class="c-tools">
                 {#if consolePaneTab === 'logs'}
-                  <div class="search-box small">
-                    <Icon name="search" size={11} />
-                    <input
-                      type="text"
-                      class="search-input"
+                  <div class="console-search-wrap">
+                    <SearchInput
                       bind:value={consoleSearch}
                       placeholder={$t('frida.console.searchPlaceholder')}
+                      size="xs"
                     />
                   </div>
-                  <label class="check-opt compact">
-                    <input type="checkbox" bind:checked={autoScroll} />
-                    <span>{$t('frida.console.autoScroll')}</span>
-                  </label>
-                  <Button
-                    variant={capTraceEventCount > 0 ? 'primary' : 'secondary'}
-                    size="xs"
-                    icon="activity"
-                    loading={importingExecTrace}
-                    disabled={importingExecTrace || (!activeSessionId && capTraceEventCount === 0)}
-                    title={$t('frida.console.importTraceTitle')}
-                    on:click={importStalkerTraceToExecTrace}
-                  >
-                    {importingExecTrace ? $t('frida.console.importingTrace') : $t('frida.console.importTraceBtn')}
-                    {#if capTraceEventCount > 0 && !importingExecTrace}
-                      ({capTraceEventCount})
-                    {/if}
-                  </Button>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon="bookmark"
-                    title={$t('frida.console.captureEvidenceTitle')}
-                    on:click={openEvidenceCaptureModal}
-                  >
-                    {$t('frida.console.captureEvidenceBtn')}
-                  </Button>
+                  <ToggleSwitch bind:checked={autoScroll} label={$t('frida.console.autoScroll')} size="xs" />
+                  <REHandoffBar actions={consoleHandoffActions} maxVisible={2} size="xs" />
                   {#if hasFridaErrors}
                     <Button
                       variant="secondary"
@@ -3157,17 +3197,7 @@
                   >
                     {loadingRpcExports ? $t('frida.rpc.refreshingExports') : $t('frida.rpc.refreshExports')}
                   </Button>
-                  <Button
-                    variant={capTraceEventCount > 0 ? 'primary' : 'secondary'}
-                    size="xs"
-                    icon="activity"
-                    loading={importingExecTrace}
-                    disabled={importingExecTrace || (!activeSessionId && capTraceEventCount === 0)}
-                    title={$t('frida.console.importTraceTitle')}
-                    on:click={importStalkerTraceToExecTrace}
-                  >
-                    {importingExecTrace ? $t('frida.console.importingTrace') : $t('frida.console.importTraceBtn')}
-                  </Button>
+                  <REHandoffBar actions={rpcToolbarHandoffActions} maxVisible={1} size="xs" />
                   {#if rpcEvalHistory.length > 0}
                     <Button variant="ghost" size="xs" icon="trash" on:click={clearRpcHistory}>
                       {$t('frida.rpc.clearHistory')}
@@ -3199,7 +3229,7 @@
                     icon="layers"
                     on:click={() => {
                       studioFullscreen = false
-                      openCase3DBlackboard(lastSavedEvidence?.case_id || '')
+                      handoffTo3DBlackboard(lastSavedEvidence?.case_id || '')
                     }}
                   >
                     {$t('frida.evidence.openBlackboardBtn')}
@@ -3259,24 +3289,51 @@
                       </button>
 
                       {#if hasDetails && isExpanded}
-                        <div class="ev-detail mono">
-                          {#each payloadEntries(ev.payload) as [k, v]}
-                            <div class="kv-row">
-                              <span class="kv-k">{k}</span>
-                              <pre class="kv-v">{formatPayloadValue(v)}</pre>
-                            </div>
-                          {/each}
+                        {@const payloadJson = formatEventPayloadJson(ev.payload)}
+                        <div class="ev-detail">
+                          {#if payloadJson}
+                            <CodePayloadViewer
+                              content={payloadJson}
+                              title={$t('frida.console.payloadTitle')}
+                              language="json"
+                              maxHeight="180px"
+                              filename={`frida-event-${ev.seq}.json`}
+                              privacyMask={true}
+                              compact={true}
+                            />
+                          {/if}
                           {#if ev.data_hex}
-                            <div class="kv-row">
-                              <span class="kv-k">{$t('frida.console.binaryData')}</span>
-                              <pre class="kv-v">{ev.data_hex}</pre>
-                            </div>
+                            <CodePayloadViewer
+                              content={ev.data_hex}
+                              title={$t('frida.console.binaryData')}
+                              language="hex"
+                              maxHeight="140px"
+                              filename={`frida-event-${ev.seq}.hex`}
+                              compact={true}
+                            >
+                              <svelte:fragment slot="actions">
+                                <Button
+                                  variant="secondary"
+                                  size="xs"
+                                  icon="key"
+                                  title={$t('frida.rpc.sendToCryptoLabTitle')}
+                                  on:click={() => sendResultToCryptoLab(ev.data_hex, 'hex')}
+                                >
+                                  {$t('frida.rpc.sendToCryptoLab')}
+                                </Button>
+                              </svelte:fragment>
+                            </CodePayloadViewer>
                           {/if}
                           {#if ev.payload?.stack}
-                            <div class="kv-row">
-                              <span class="kv-k">{$t('frida.console.stackTrace')}</span>
-                              <pre class="kv-v stack">{ev.payload.stack}</pre>
-                            </div>
+                            <CodePayloadViewer
+                              content={ev.payload.stack}
+                              title={$t('frida.console.stackTrace')}
+                              language="stack"
+                              maxHeight="160px"
+                              wrap={false}
+                              privacyMask={true}
+                              compact={true}
+                            />
                           {/if}
                         </div>
                       {/if}
@@ -3394,40 +3451,31 @@
                     </div>
 
                     {#if rpcLastResult}
-                      <div class="rpc-result-box" class:is-err={!rpcLastResult.ok}>
-                        <div class="rpc-res-head">
+                      {@const rpcOutputText = rpcLastResult.ok ? formatRpcValue(rpcLastResult.result) : rpcLastResult.error}
+                      <CodePayloadViewer
+                        content={rpcOutputText}
+                        title={rpcLastResult.method}
+                        language={rpcLastResult.ok ? 'json' : 'error'}
+                        tone={rpcLastResult.ok ? 'default' : 'error'}
+                        maxHeight="150px"
+                        filename={`frida-rpc-${(rpcLastResult.method || 'result').replace(/[^a-zA-Z0-9._-]+/g, '_')}.json`}
+                        privacyMask={true}
+                        compact={true}
+                      >
+                        <svelte:fragment slot="actions">
                           <Badge variant={rpcLastResult.ok ? 'success' : 'danger'} size="xs" dot>
                             {rpcLastResult.ok ? $t('frida.rpc.statusOk') : $t('frida.rpc.statusErr')}
                           </Badge>
-                          <span class="mono rpc-res-method truncate">{rpcLastResult.method}</span>
                           <Badge variant="neutral" size="xs" mono>{rpcLastResult.duration_ms}ms</Badge>
-                          <div class="env-spacer"></div>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            icon="copy"
-                            on:click={() =>
-                              copyToClipboard(
-                                rpcLastResult.ok ? formatRpcValue(rpcLastResult.result) : rpcLastResult.error,
-                                translate('frida.toast.rpcResultCopied')
-                              )}
-                          >
-                            {$t('frida.rpc.copyResult')}
-                          </Button>
                           {#if rpcLastResult.ok && extractCryptoInputText(rpcLastResult.result)}
-                            <Button
-                              variant="secondary"
+                            <REHandoffBar
                               size="xs"
-                              icon="key"
-                              title={$t('frida.rpc.sendToCryptoLabTitle')}
-                              on:click={() => sendResultToCryptoLab(rpcLastResult.result)}
-                            >
-                              {$t('frida.rpc.sendToCryptoLab')}
-                            </Button>
+                              maxVisible={2}
+                              actions={buildResultHandoffActions('rpc-res', `RPC ${rpcLastResult.method}`, rpcLastResult.result, rpcOutputText, $t)}
+                            />
                           {/if}
-                        </div>
-                        <pre class="rpc-res-pre mono">{rpcLastResult.ok ? formatRpcValue(rpcLastResult.result) : rpcLastResult.error}</pre>
-                      </div>
+                        </svelte:fragment>
+                      </CodePayloadViewer>
                     {/if}
                   </section>
 
@@ -3478,39 +3526,30 @@
                     </div>
 
                     {#if evalLastResult}
-                      <div class="rpc-result-box" class:is-err={!evalLastResult.ok}>
-                        <div class="rpc-res-head">
+                      {@const evalOutputText = evalLastResult.ok ? formatRpcValue(evalLastResult.result) : evalLastResult.error}
+                      <CodePayloadViewer
+                        content={evalOutputText}
+                        language={evalLastResult.ok ? 'json' : 'error'}
+                        tone={evalLastResult.ok ? 'default' : 'error'}
+                        maxHeight="150px"
+                        filename="frida-eval-result.json"
+                        privacyMask={true}
+                        compact={true}
+                      >
+                        <svelte:fragment slot="actions">
                           <Badge variant={evalLastResult.ok ? 'success' : 'danger'} size="xs" dot>
                             {evalLastResult.ok ? $t('frida.rpc.statusOk') : $t('frida.rpc.statusErr')}
                           </Badge>
                           <Badge variant="neutral" size="xs" mono>{evalLastResult.duration_ms}ms</Badge>
-                          <div class="env-spacer"></div>
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            icon="copy"
-                            on:click={() =>
-                              copyToClipboard(
-                                evalLastResult.ok ? formatRpcValue(evalLastResult.result) : evalLastResult.error,
-                                translate('frida.toast.rpcResultCopied')
-                              )}
-                          >
-                            {$t('frida.rpc.copyResult')}
-                          </Button>
                           {#if evalLastResult.ok && extractCryptoInputText(evalLastResult.result)}
-                            <Button
-                              variant="secondary"
+                            <REHandoffBar
                               size="xs"
-                              icon="key"
-                              title={$t('frida.rpc.sendToCryptoLabTitle')}
-                              on:click={() => sendResultToCryptoLab(evalLastResult.result)}
-                            >
-                              {$t('frida.rpc.sendToCryptoLab')}
-                            </Button>
+                              maxVisible={2}
+                              actions={buildResultHandoffActions('eval-res', 'Frida JS Eval Result', evalLastResult.result, evalOutputText, $t)}
+                            />
                           {/if}
-                        </div>
-                        <pre class="rpc-res-pre mono">{evalLastResult.ok ? formatRpcValue(evalLastResult.result) : evalLastResult.error}</pre>
-                      </div>
+                        </svelte:fragment>
+                      </CodePayloadViewer>
                     {/if}
 
                     <div class="rpc-hist-block">
@@ -3543,7 +3582,11 @@
                                   type="button"
                                   class="mini-icon-btn"
                                   title={$t('frida.rpc.copyResult')}
-                                  on:click={() => copyToClipboard(histOut, translate('frida.toast.rpcResultCopied'))}
+                                  on:click={() =>
+                                    copyTextWithFeedback(histOut, {
+                                      label: translate('frida.toast.rpcResultCopied'),
+                                      maskPrivacy: true,
+                                    })}
                                 >
                                   <Icon name="copy" size={11} />
                                 </button>
@@ -3646,59 +3689,48 @@
           </label>
 
           <div class="ev-check-card">
-            <label class="ev-check-row">
-              <input
-                type="checkbox"
+            <div class="ev-check-row">
+              <ToggleSwitch
                 bind:checked={evidenceIncludeScript}
+                label={$t('frida.evidence.includeScript')}
                 disabled={!scriptCode || !scriptCode.trim()}
+                size="xs"
               />
-              <span class="ev-check-label">{$t('frida.evidence.includeScript')}</span>
               <span class="ev-check-meta mono">
                 {$t('frida.evidence.scriptMeta', { lines: scriptLineCount, chars: scriptCharCount })}
               </span>
-            </label>
+            </div>
 
             <div class="ev-check-row">
-              <label class="ev-check-inline">
-                <input
-                  type="checkbox"
-                  bind:checked={evidenceIncludeLogs}
-                  disabled={events.length === 0}
-                />
-                <span class="ev-check-label">{$t('frida.evidence.includeLogs')}</span>
-              </label>
+              <ToggleSwitch
+                bind:checked={evidenceIncludeLogs}
+                label={$t('frida.evidence.includeLogs')}
+                disabled={events.length === 0}
+                size="xs"
+              />
 
               {#if events.length > 0}
-                <div class="ev-scope-pills" role="group">
-                  <button
-                    type="button"
-                    class="ev-scope-btn"
-                    class:active={evidenceLogScope === 'all'}
-                    disabled={!evidenceIncludeLogs}
-                    on:click={() => (evidenceLogScope = 'all')}
-                  >
-                    {$t('frida.evidence.logScopeAll', { count: events.length })}
-                  </button>
-                  <button
-                    type="button"
-                    class="ev-scope-btn"
-                    class:active={evidenceLogScope === 'filtered'}
-                    disabled={!evidenceIncludeLogs || filteredEvents.length === 0}
-                    on:click={() => (evidenceLogScope = 'filtered')}
-                  >
-                    {$t('frida.evidence.logScopeFiltered', { count: filteredEvents.length })}
-                  </button>
+                <div class="ev-scope-wrap">
+                  <SegmentedTabs
+                    items={evidenceScopeTabs}
+                    bind:active={evidenceLogScope}
+                    variant="segmented"
+                    size="xs"
+                  />
                 </div>
               {:else}
                 <span class="ev-check-meta">{$t('frida.evidence.noLogsHint')}</span>
               {/if}
             </div>
 
-            <label class="ev-check-row">
-              <input type="checkbox" bind:checked={evidenceAddToBlackboard} />
-              <span class="ev-check-label">{$t('frida.evidence.addToBlackboard')}</span>
+            <div class="ev-check-row">
+              <ToggleSwitch
+                bind:checked={evidenceAddToBlackboard}
+                label={$t('frida.evidence.addToBlackboard')}
+                size="xs"
+              />
               <Badge variant="purple" size="xs">Phase 2 · Dynamic</Badge>
-            </label>
+            </div>
           </div>
         </div>
 
@@ -3792,57 +3824,86 @@
     font-size: var(--text-xs);
   }
 
-  .runtime-pill {
+  .server-env-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
     height: 26px;
-    padding: 0 8px;
+    max-width: 420px;
+    padding: 0 9px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-default);
     background: var(--bg-elevated);
-    color: var(--text-secondary);
+    color: var(--text-primary);
+    font-size: var(--text-xs);
     cursor: pointer;
     transition: border-color var(--transition-fast), background var(--transition-fast);
   }
 
-  .runtime-pill:hover,
-  .runtime-pill.active {
+  .server-env-pill:hover,
+  .server-env-pill.active {
     border-color: var(--accent-border);
     background: var(--accent-soft);
-    color: var(--text-primary);
   }
 
-  /* ==================== Collapsible Drawer Panels ==================== */
-  .drawer-panel {
-    margin: 10px 14px 0;
-    padding: 12px 14px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-md);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
+  .server-env-pill.tone-danger {
+    border-color: var(--status-danger-border);
+    background: var(--status-danger-bg);
+  }
+
+  .server-env-pill.tone-warning {
+    border-color: var(--status-warning-border);
+    background: var(--status-warning-bg);
+  }
+
+  .pill-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--text-muted);
+  }
+
+  .pill-dot.tone-success {
+    background: var(--status-success);
+  }
+
+  .pill-dot.tone-warning {
+    background: var(--status-warning);
+  }
+
+  .pill-dot.tone-danger {
+    background: var(--status-danger);
+  }
+
+  .pill-dot.pulse {
+    animation: cap-pulse 1.8s ease-in-out infinite;
+  }
+
+  .pill-main {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    min-width: 0;
+  }
+
+  /* ==================== Unified Server & Env Drawer ==================== */
+  .env-drawer-wrap {
     flex-shrink: 0;
   }
 
-  .drawer-head {
+  .env-drawer-wrap.open {
+    margin: 8px 14px 0;
+  }
+
+  .drawer-tab-stack {
     display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
+    flex-direction: column;
+    gap: 9px;
   }
 
-  .drawer-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .drawer-sub {
+  .drawer-desc {
     font-size: var(--text-xs);
     color: var(--text-muted);
-    margin-top: 2px;
   }
 
   .drawer-grid {
@@ -3855,11 +3916,6 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .drawer-row {
-    display: flex;
-    gap: 10px;
-  }
-
   .d-field {
     display: flex;
     flex-direction: column;
@@ -3868,16 +3924,13 @@
     color: var(--text-secondary);
   }
 
-  .d-field.wide {
-    flex: 1;
-  }
-
-  .drawer-foot {
+  .drawer-actions-row {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 12px;
     padding-top: 6px;
     border-top: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
   }
 
   .deploy-status {
@@ -3962,15 +4015,6 @@
     color: var(--text-muted);
   }
 
-  .proc-search {
-    flex: 1;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    outline: none;
-  }
-
   .proc-list {
     overflow-y: auto;
     max-height: 270px;
@@ -4022,47 +4066,6 @@
     color: var(--text-muted);
   }
 
-  .seg-toggle {
-    display: inline-flex;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-default);
-  }
-
-  .seg-btn {
-    height: 22px;
-    padding: 0 9px;
-    border: none;
-    border-radius: calc(var(--radius-sm) - 2px);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  .seg-btn.active {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    box-shadow: var(--shadow-sm);
-  }
-
-  .check-opt {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-    cursor: pointer;
-    user-select: none;
-  }
-
-  .check-opt.compact {
-    gap: 4px;
-    font-size: 11px;
-  }
-
   .session-actions {
     display: flex;
     align-items: center;
@@ -4101,45 +4104,11 @@
     background: var(--bg-surface);
   }
 
-  .left-tabs {
-    display: flex;
-    border-bottom: 1px solid var(--border-default);
+  .left-tabs-wrap {
+    padding: 2px 6px 0;
     background: var(--bg-panel);
+    border-bottom: 1px solid var(--border-default);
     flex-shrink: 0;
-  }
-
-  .ltab {
-    flex: 1;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 5px;
-    height: 34px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .ltab:hover {
-    color: var(--text-primary);
-  }
-
-  .ltab.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-    background: var(--bg-surface);
-  }
-
-  .ltab-cnt {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: 99px;
-    background: var(--bg-subtle);
-    color: var(--text-muted);
   }
 
   .left-toolbar {
@@ -4150,60 +4119,16 @@
     border-bottom: 1px solid var(--border-subtle);
   }
 
-  .search-box {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 26px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    color: var(--text-muted);
-  }
-
-  .search-box.small {
-    flex: 0 0 150px;
-    height: 22px;
-  }
-
-  .search-input {
+  .left-search-wrap,
+  .cs-search-field {
     flex: 1;
     min-width: 0;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    outline: none;
   }
 
-  .cat-pills {
-    display: flex;
-    gap: 4px;
-    padding: 6px 8px;
-    overflow-x: auto;
+  .cat-tabs-wrap {
+    padding: 5px 8px;
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
-  }
-
-  .cat-pill {
-    height: 20px;
-    padding: 0 7px;
-    border-radius: 99px;
-    border: 1px solid var(--border-default);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 10px;
-    font-weight: 500;
-    white-space: nowrap;
-    cursor: pointer;
-  }
-
-  .cat-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
   }
 
   .left-scroll {
@@ -4295,12 +4220,6 @@
   .cs-action-row {
     display: flex;
     gap: 6px;
-  }
-
-  .cs-input {
-    flex: 1;
-    height: 26px;
-    font-size: var(--text-xs);
   }
 
   .cs-card {
@@ -4504,42 +4423,16 @@
     flex-shrink: 0;
   }
 
-  .c-tabs {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .c-tab {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 22px;
-    padding: 0 8px;
-    border-radius: var(--radius-xs);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11px;
-    font-weight: 500;
-    cursor: pointer;
-  }
-
-  .c-tab:hover {
-    color: var(--text-primary);
-    background: var(--bg-hover);
-  }
-
-  .c-tab.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
-
   .c-tools {
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .console-search-wrap {
+    width: 165px;
+    flex-shrink: 0;
   }
 
   .console-stream {
@@ -4618,34 +4511,7 @@
     border-top: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    font-size: 11px;
-  }
-
-  .kv-row {
-    display: grid;
-    grid-template-columns: 110px minmax(0, 1fr);
-    gap: 8px;
-    align-items: start;
-  }
-
-  .kv-k {
-    color: var(--text-muted);
-    font-weight: 600;
-    word-break: break-word;
-  }
-
-  .kv-v {
-    margin: 0;
-    color: var(--text-primary);
-    white-space: pre-wrap;
-    word-break: break-all;
-    line-height: 1.4;
-  }
-
-  .kv-v.stack {
-    color: var(--text-secondary);
-    font-size: 10.5px;
+    gap: 6px;
   }
 
   .mini-icon-btn {
@@ -4679,129 +4545,12 @@
   }
 
   /* ==================== Stability & Compatibility Advisor ==================== */
-  .compat-pill {
-    display: inline-flex;
+  .compat-summary-bar {
+    display: flex;
     align-items: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 7px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-elevated);
-    color: var(--text-secondary);
-    cursor: pointer;
-    transition: border-color var(--transition-fast), background var(--transition-fast);
-  }
-
-  .compat-pill:hover,
-  .compat-pill.active {
-    border-color: var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--text-primary);
-  }
-
-  .compat-pill.risk-high {
-    border-color: var(--status-danger-border);
-    background: var(--status-danger-bg);
-  }
-
-  .compat-pill.risk-caution {
-    border-color: var(--status-warning-border);
-    background: var(--status-warning-bg);
-  }
-
-  .compat-card {
-    margin: 8px 14px 0;
-    padding: 10px 12px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-md);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    flex-shrink: 0;
-  }
-
-  .compat-card.risk-high {
-    border-color: var(--status-danger-border);
-    box-shadow: inset 3px 0 0 var(--status-danger);
-  }
-
-  .compat-card.risk-caution {
-    border-color: var(--status-warning-border);
-    box-shadow: inset 3px 0 0 var(--status-warning);
-  }
-
-  .compat-card.risk-safe {
-    border-color: var(--status-success-border);
-    box-shadow: inset 3px 0 0 var(--status-success);
-  }
-
-  .compat-head {
-    display: flex;
-    align-items: flex-start;
     justify-content: space-between;
-    gap: 10px;
-  }
-
-  .compat-head-left {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    min-width: 0;
-    flex: 1;
-  }
-
-  .compat-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 24px;
-    height: 24px;
-    border-radius: var(--radius-sm);
-    flex-shrink: 0;
-    margin-top: 1px;
-  }
-
-  .compat-icon.risk-high {
-    color: var(--status-danger);
-    background: var(--status-danger-bg);
-  }
-
-  .compat-icon.risk-caution {
-    color: var(--status-warning);
-    background: var(--status-warning-bg);
-  }
-
-  .compat-icon.risk-safe {
-    color: var(--status-success);
-    background: var(--status-success-bg);
-  }
-
-  .compat-title-block {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    min-width: 0;
-    flex: 1;
-  }
-
-  .compat-title-row {
-    display: flex;
-    align-items: center;
     gap: 8px;
     flex-wrap: wrap;
-  }
-
-  .compat-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .compat-device {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
   }
 
   .compat-env-pills {
@@ -4809,12 +4558,14 @@
     align-items: center;
     gap: 5px;
     flex-wrap: wrap;
+    min-width: 0;
+    flex: 1;
   }
 
-  .compat-head-actions {
+  .compat-bar-actions {
     display: flex;
     align-items: center;
-    gap: 4px;
+    gap: 5px;
     flex-shrink: 0;
   }
 
@@ -4906,36 +4657,6 @@
     min-width: 0;
   }
 
-  .compat-log-box {
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--status-danger-border);
-    background: var(--bg-input);
-    overflow: hidden;
-  }
-
-  .compat-log-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 8px;
-    background: var(--status-danger-bg);
-    color: var(--status-danger);
-    font-size: 11px;
-    font-weight: 600;
-  }
-
-  .compat-log-pre {
-    margin: 0;
-    padding: 6px 8px;
-    max-height: 110px;
-    overflow: auto;
-    font-size: 10.5px;
-    line-height: 1.4;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
   .compat-picks-bar {
     display: flex;
     align-items: center;
@@ -4999,22 +4720,6 @@
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
-  }
-
-  .seg-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .seg-rec {
-    font-size: 9.5px;
-    line-height: 1.2;
-    padding: 1px 4px;
-    border-radius: var(--radius-xs);
-    background: var(--status-success-bg);
-    color: var(--status-success);
-    font-weight: 600;
   }
 
   /* ==================== Fullscreen Studio Mode ==================== */
@@ -5090,37 +4795,6 @@
     display: flex;
     flex-direction: column;
     gap: 9px;
-  }
-
-  .ai-cw-modes {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-  }
-
-  .ai-mode-pill {
-    height: 22px;
-    padding: 0 8px;
-    border-radius: var(--radius-full);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    color: var(--text-secondary);
-    font-size: 11px;
-    cursor: pointer;
-    transition: border-color var(--transition-fast), background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .ai-mode-pill:hover {
-    border-color: var(--border-strong);
-    color: var(--text-primary);
-  }
-
-  .ai-mode-pill.active {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 600;
   }
 
   .ai-cw-presets {
@@ -5250,23 +4924,6 @@
     gap: 3px;
     font-size: 11px;
     color: var(--text-secondary);
-  }
-
-  .ai-cw-code-wrap {
-    max-height: 220px;
-    overflow: auto;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-input);
-    padding: 8px;
-  }
-
-  .ai-cw-code {
-    margin: 0;
-    font-size: 11px;
-    line-height: 1.45;
-    color: var(--text-primary);
-    white-space: pre;
   }
 
   .ai-cw-apply-bar {
@@ -5418,52 +5075,14 @@
     color: var(--text-primary);
   }
 
-  .ev-check-inline {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    cursor: pointer;
-  }
-
-  .ev-check-label {
-    font-size: var(--text-sm);
-    color: var(--text-primary);
+  .ev-check-meta,
+  .ev-scope-wrap {
+    margin-left: auto;
   }
 
   .ev-check-meta {
-    margin-left: auto;
     font-size: 11px;
     color: var(--text-muted);
-  }
-
-  .ev-scope-pills {
-    margin-left: auto;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-  }
-
-  .ev-scope-btn {
-    height: 22px;
-    padding: 0 8px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    color: var(--text-secondary);
-    font-size: 11px;
-    cursor: pointer;
-  }
-
-  .ev-scope-btn.active {
-    border-color: var(--accent);
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .ev-scope-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
   }
 
   .ev-modal-foot {
@@ -5482,17 +5101,6 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
-  }
-
-  .compact-seg {
-    padding: 1px;
-  }
-
-  .rpc-live-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--status-success);
   }
 
   .rpc-bar-meta {
@@ -5704,50 +5312,6 @@
   .rpc-preset-chip:disabled {
     opacity: 0.45;
     cursor: not-allowed;
-  }
-
-  .rpc-result-box {
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--status-success-border);
-    background: var(--bg-input);
-    overflow: hidden;
-  }
-
-  .rpc-result-box.is-err {
-    border-color: var(--status-danger-border);
-  }
-
-  .rpc-res-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 8px;
-    background: var(--bg-surface);
-    border-bottom: 1px solid var(--border-subtle);
-    flex-wrap: wrap;
-  }
-
-  .rpc-res-method {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text-primary);
-    max-width: 160px;
-  }
-
-  .rpc-res-pre {
-    margin: 0;
-    padding: 7px 9px;
-    max-height: 140px;
-    overflow: auto;
-    font-size: 11px;
-    line-height: 1.45;
-    color: var(--text-primary);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-
-  .rpc-result-box.is-err .rpc-res-pre {
-    color: var(--status-danger);
   }
 
   .rpc-hist-block {

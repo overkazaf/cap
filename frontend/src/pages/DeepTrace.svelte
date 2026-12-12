@@ -9,14 +9,33 @@
   import EmptyState from '../components/EmptyState.svelte'
   import FlowSearchPicker from '../components/FlowSearchPicker.svelte'
   import TraceGraph from '../components/TraceGraph.svelte'
+  import PathPickerInput from '../components/ui/PathPickerInput.svelte'
+  import MetricStrip from '../components/ui/MetricStrip.svelte'
+  import REHandoffBar from '../components/ui/REHandoffBar.svelte'
+  import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
+  import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
+  import SearchInput from '../components/ui/SearchInput.svelte'
+  import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
   import { toast } from '../lib/toast.js'
-  import { openFridaStudio } from '../lib/fridaState.js'
-  import { openRELab, openRELabCrypto } from '../lib/reLabState.js'
   import { deepTraceHandoff } from '../lib/breakthroughState.js'
-  import { activeRECase, openNoteDrawer, openCase3DBlackboard, refreshRECases } from '../lib/notebookState.js'
+  import { activeRECase, refreshRECases } from '../lib/notebookState.js'
   import { loadAISwarmSession } from '../lib/aiSwarmState.js'
-  import { copyToClipboard, formatBytes, formatDuration } from '../lib/format.js'
+  import { formatBytes, formatDuration } from '../lib/format.js'
   import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
+  import { saveTextArtifact, copyTextWithFeedback, revealPathInSystem } from '../lib/exportUtils.js'
+  import {
+    handoffToFrida,
+    handoffToStaticRE,
+    handoffToCryptoLab,
+    handoffTo3DBlackboard,
+    handoffToNote,
+  } from '../lib/reHandoff.js'
+  import {
+    workbenchDevices,
+    workbenchDevicesLoading,
+    refreshDevicesShared,
+    pickPreferredDevice,
+  } from '../lib/workbenchContext.js'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
@@ -30,6 +49,12 @@
     { stage: 'java_search', stage_index: 6, icon: 'file-code' },
     { stage: 'native_analysis', stage_index: 7, icon: 'cpu' },
     { stage: 'graph_build', stage_index: 8, icon: 'git-branch' },
+  ]
+
+  const TOOLCHAIN_ITEMS = [
+    { key: 'adb', pathKey: 'adb_path', verKey: 'adb_version', missKey: 'tools.deepTrace.toolsStrip.adbMissing', missIcon: 'alert-circle' },
+    { key: 'jadx', pathKey: 'jadx_path', verKey: 'jadx_version', missKey: 'tools.deepTrace.toolsStrip.jadxMissing', missIcon: 'info' },
+    { key: 'r2', pathKey: 'r2_path', verKey: 'r2_version', missKey: 'tools.deepTrace.toolsStrip.r2Missing', missIcon: 'info' },
   ]
 
   function makeInitialStages() {
@@ -54,15 +79,14 @@
   let handoffLockedFlowId = ''
   let packageName = ''
   let apkPath = ''
-  let showLocalApk = false
   let forceRefresh = false
+  let configExpanded = false
+  let toolsMenuOpen = false
 
-  let adbDevices = []
   let selectedSerial = ''
   let deviceApps = []
   let loadingApps = false
   let showAppPicker = false
-  let pickingApk = false
   let loadingMermaid = false
   let pinningBlackboard = false
   let breakthroughContext = null
@@ -220,10 +244,7 @@
     }
     if (!apkPath.trim()) {
       const handoffApk = String(handoff?.apkPath || $activeRECase?.target_apk || '').trim()
-      if (handoffApk) {
-        apkPath = handoffApk
-        showLocalApk = true
-      }
+      if (handoffApk) apkPath = handoffApk
     }
 
     const primarySeed = signParams[0] || searchKeywords[0] || targetHints[0] || nativeHints[0] || ''
@@ -235,6 +256,7 @@
     handoffLockedFlowId = fid
     lastHydratedFlowId = ''
     selectedFlowId = fid
+    if (result) configExpanded = true
     const hit = flows.find((f) => f.id === fid)
     if (hit) {
       selectedFlowObj = hit
@@ -435,7 +457,6 @@
       if (st.package) packageName = st.package
       if (st.apk_path) {
         apkPath = st.apk_path
-        showLocalApk = true
       }
       forceRefresh = Boolean(st.force_refresh)
       traceStatus = st.status || 'idle'
@@ -472,6 +493,7 @@
       } else {
         stopElapsedTimer(elapsedMs)
         if (result) {
+          configExpanded = false
           showLiveConsole = false
           activeView = pickBestResultTab(result)
           autoExpandTopParams(result)
@@ -502,30 +524,22 @@
 
   async function loadDeviceApps(explicitSerial = '') {
     const app = api()
-    if (!app?.ListDevices || !app?.ListApps) return
+    if (!app?.ListApps) return
     loadingApps = true
     try {
-      const devices = (await app.ListDevices()) || []
-      adbDevices = Array.isArray(devices) ? devices : []
-      if (!adbDevices.length) {
+      const devices = await refreshDevicesShared({ force: !explicitSerial })
+      if (!devices.length) {
         selectedSerial = ''
         toast.warning(translate('tools.deepTrace.toast.noDevice'))
         deviceApps = []
         showAppPicker = false
         return
       }
-      const onlineDevices = adbDevices.filter((d) => d?.state === 'device')
-      const desiredSerial = String(explicitSerial || selectedSerial || '').trim()
-      let chosen = desiredSerial
-        ? adbDevices.find((d) => d.serial === desiredSerial && (d.state === 'device' || onlineDevices.length === 0))
-        : null
-      if (!chosen) {
-        chosen = adbDevices.find((d) => d?.state === 'device') || adbDevices[0]
-      }
+      const chosen = pickPreferredDevice(devices, explicitSerial || selectedSerial)
       selectedSerial = chosen?.serial || ''
       const apps = (await app.ListApps(selectedSerial)) || []
       deviceApps = Array.isArray(apps) ? apps : []
-      showAppPicker = deviceApps.length > 0 || adbDevices.length > 1
+      showAppPicker = deviceApps.length > 0 || devices.length > 1
       if (!deviceApps.length) {
         toast.info(translate('tools.deepTrace.toast.noApps'))
       }
@@ -536,31 +550,22 @@
     }
   }
 
-  async function pickLocalApkFile() {
-    const app = api()
-    if (typeof app?.OpenFileDialog !== 'function') {
-      showLocalApk = true
-      toast.info(translate('traceGraph.toast.fileDialogUnavailable'))
-      return
-    }
-    if (pickingApk) return
-    pickingApk = true
-    try {
-      const selected = await app.OpenFileDialog(translate('traceGraph.filePicker.title'), '*.apk;*.so;*.dex')
-      const cleanPath = String(selected || '').trim()
-      if (cleanPath) {
-        apkPath = cleanPath
-        showLocalApk = true
-        toast.success(
-          translate('traceGraph.toast.filePicked', {
-            path: maskLocalPath(cleanPath, $privacyConfig, { isDir: false }),
-          })
-        )
+  function handleApkPicked(ev) {
+    const picked = String(ev?.detail?.value || '').trim()
+    const source = ev?.detail?.source || ''
+    if (!picked) return
+    if (source === 'case-apk') {
+      const c = $activeRECase
+      if (c?.package_name && !packageName.trim()) {
+        packageName = c.package_name
       }
-    } catch (e) {
-      toast.error(translate('traceGraph.toast.filePickFailed', { error: e?.message || String(e) }))
-    } finally {
-      pickingApk = false
+      toast.info(translate('tools.deepTrace.activeCaseApkApplied', { name: c?.name || c?.package_name || 'Case' }))
+    } else if (source === 'dialog') {
+      toast.success(
+        translate('traceGraph.toast.filePicked', {
+          path: maskLocalPath(picked, $privacyConfig, { isDir: false }),
+        })
+      )
     }
   }
 
@@ -643,6 +648,7 @@
       detail: translate('tools.deepTrace.log.completed', { dex, java, nat, edges }),
     })
 
+    configExpanded = false
     showLiveConsole = false
     activeView = pickBestResultTab(res)
     autoExpandTopParams(res)
@@ -810,36 +816,9 @@
   }
 
   function copyConsoleLogs() {
-    const text = traceLogs
-      .map((l) => `[${formatElapsedClock(l.elapsed_ms)}] [${l.stage}] ${l.detail}`)
-      .join('\n')
-    copyToClipboard(text, translate('tools.deepTrace.toast.logCopied'))
-  }
-
-  function triggerBlobDownload(filename, content, mimeType) {
-    const blob = new Blob([content], { type: mimeType })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = filename
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
-  }
-
-  async function saveTextFile(filename, content, mimeType) {
-    const app = api()
-    if (typeof app?.SaveTextWithDialog === 'function') {
-      try {
-        const saved = await app.SaveTextWithDialog(filename, content)
-        return Boolean(saved)
-      } catch (_) {
-        // Fallback to browser Blob download
-      }
-    }
-    triggerBlobDownload(filename, content, mimeType)
-    return true
+    void copyTextWithFeedback(formattedTraceLogText, {
+      label: translate('tools.deepTrace.toast.logCopied'),
+    })
   }
 
   function safeFileStem() {
@@ -850,19 +829,29 @@
 
   function copyMarkdownReport() {
     const md = result?.report?.markdown || result?.summary || ''
-    copyToClipboard(md, translate('tools.deepTrace.toast.markdownCopied'))
+    void copyTextWithFeedback(md, {
+      label: translate('tools.deepTrace.toast.markdownCopied'),
+    })
   }
 
   async function downloadMarkdownReport() {
     const md = result?.report?.markdown || result?.summary || ''
-    const saved = await saveTextFile(`${safeFileStem()}.md`, md, 'text/markdown;charset=utf-8')
-    if (saved) toast.success(translate('tools.deepTrace.toast.markdownDownloaded'))
+    await saveTextArtifact({
+      filename: `${safeFileStem()}.md`,
+      content: md,
+      mime: 'text/markdown;charset=utf-8',
+      toastLabel: translate('tools.deepTrace.toast.markdownDownloaded'),
+    })
   }
 
   async function downloadJsonReport() {
     const json = JSON.stringify(result, null, 2)
-    const saved = await saveTextFile(`${safeFileStem()}.json`, json, 'application/json;charset=utf-8')
-    if (saved) toast.success(translate('tools.deepTrace.toast.jsonDownloaded'))
+    await saveTextArtifact({
+      filename: `${safeFileStem()}.json`,
+      content: json,
+      mime: 'application/json;charset=utf-8',
+      toastLabel: translate('tools.deepTrace.toast.jsonDownloaded'),
+    })
   }
 
   async function resolveMermaidText() {
@@ -902,7 +891,9 @@
       toast.warning(translate('traceGraph.toast.mermaidEmpty'))
       return
     }
-    copyToClipboard(text, translate('tools.deepTrace.toast.mermaidCopied'))
+    await copyTextWithFeedback(text, {
+      label: translate('tools.deepTrace.toast.mermaidCopied'),
+    })
   }
 
   async function exportMermaidDiagram() {
@@ -911,8 +902,27 @@
       toast.warning(translate('traceGraph.toast.mermaidEmpty'))
       return
     }
-    const saved = await saveTextFile(`${safeFileStem()}.mmd`, text, 'text/plain;charset=utf-8')
-    if (saved) toast.success(translate('traceGraph.toast.mermaidSaved'))
+    await saveTextArtifact({
+      filename: `${safeFileStem()}.mmd`,
+      content: text,
+      mime: 'text/plain;charset=utf-8',
+      toastLabel: translate('traceGraph.toast.mermaidSaved'),
+    })
+  }
+
+  function openGeneratedFridaHook(gen, { scriptName = '', scriptCategory = 'trace', scriptDescription = '' } = {}) {
+    handoffToFrida(
+      {
+        target: gen.target_package || result?.package || packageName.trim(),
+        scriptName: scriptName || gen.script_name || 'DeepTrace Hook',
+        scriptCategory,
+        scriptDescription: scriptDescription || gen.summary || '',
+        scriptCode: gen.code || '',
+        leftTab: 'trace',
+        generatedHook: gen,
+      },
+      { toastMessage: translate('tools.deepTrace.toast.fridaHookReady', { summary: gen.summary }) }
+    )
   }
 
   async function hookTraceInFrida() {
@@ -921,24 +931,10 @@
     try {
       const gen = await app.GenerateFridaHookFromTrace({
         target_package: result?.package || packageName.trim(),
-        include_java: true,
-        include_dex_xrefs: true,
-        include_native: true,
-        include_crypto: true,
-        include_ssl_unpin: false,
-        include_backtrace: true,
-        max_hooks: 18,
+        include_java: true, include_dex_xrefs: true, include_native: true,
+        include_crypto: true, include_ssl_unpin: false, include_backtrace: true, max_hooks: 18,
       })
-      openFridaStudio({
-        target: gen.target_package || result?.package || packageName.trim(),
-        scriptName: gen.script_name || 'DeepTrace Hook',
-        scriptCategory: 'trace',
-        scriptDescription: gen.summary || '',
-        scriptCode: gen.code || '',
-        leftTab: 'trace',
-        generatedHook: gen,
-      })
-      toast.success(translate('tools.deepTrace.toast.fridaHookReady', { summary: gen.summary }))
+      openGeneratedFridaHook(gen)
     } catch (e) {
       toast.error(translate('tools.deepTrace.toast.fridaHookFailed', { error: e?.message || e }))
     }
@@ -950,26 +946,17 @@
     try {
       const gen = await app.GenerateFridaHookFromTrace({
         target_package: result?.package || packageName.trim(),
-        include_java: mod.layer !== 'native',
-        include_dex_xrefs: mod.layer !== 'native',
+        include_java: mod.layer !== 'native', include_dex_xrefs: mod.layer !== 'native',
         include_native: mod.layer === 'native' || (mod.native_libs?.length || 0) > 0,
-        include_crypto: mod.layer === 'crypto',
-        include_ssl_unpin: false,
-        include_backtrace: true,
+        include_crypto: mod.layer === 'crypto', include_ssl_unpin: false, include_backtrace: true,
         selected_classes: mod.package_prefix ? [mod.package_prefix] : [],
-        selected_native_sos: mod.native_libs || [],
-        max_hooks: 16,
+        selected_native_sos: mod.native_libs || [], max_hooks: 16,
       })
-      openFridaStudio({
-        target: gen.target_package || result?.package || packageName.trim(),
+      openGeneratedFridaHook(gen, {
         scriptName: `Hook · ${mod.name}`,
         scriptCategory: mod.layer === 'native' ? 'native' : 'trace',
         scriptDescription: gen.summary || mod.role || '',
-        scriptCode: gen.code || '',
-        leftTab: 'trace',
-        generatedHook: gen,
       })
-      toast.success(translate('tools.deepTrace.toast.fridaHookReady', { summary: gen.summary }))
     } catch (e) {
       toast.error(translate('tools.deepTrace.toast.fridaHookFailed', { error: e?.message || e }))
     }
@@ -986,16 +973,7 @@
         [{ kind: 'native', so_file: soBase, symbol: nr.function, source: 'native_trace', reason: nr.address || '' }],
         true
       )
-      openFridaStudio({
-        target: gen.target_package || result?.package || packageName.trim(),
-        scriptName: gen.script_name,
-        scriptCategory: 'native',
-        scriptDescription: gen.summary || '',
-        scriptCode: gen.code || '',
-        leftTab: 'trace',
-        generatedHook: gen,
-      })
-      toast.success(translate('tools.deepTrace.toast.fridaHookReady', { summary: gen.summary }))
+      openGeneratedFridaHook(gen, { scriptName: gen.script_name, scriptCategory: 'native' })
     } catch (e) {
       toast.error(translate('tools.deepTrace.toast.fridaHookFailed', { error: e?.message || e }))
     }
@@ -1017,21 +995,23 @@
     if (app?.GenerateREHarnessFromTrace) {
       try {
         const harness = await app.GenerateREHarnessFromTrace('unidbg', opts)
-        openRELab({
-          subTab: 'emulate',
-          apkPath: resolvedApk,
-          binaryPath: harness?.binary_path || resolvedSo,
-          engine: harness?.engine || 'unidbg',
-          generatedHarness: harness,
-        })
-        toast.success(translate('tools.deepTrace.toast.reLabReady', { name: harness?.name || 'Unidbg' }))
+        handoffToStaticRE(
+          {
+            subTab: 'emulate',
+            apkPath: resolvedApk,
+            binaryPath: harness?.binary_path || resolvedSo,
+            engine: harness?.engine || 'unidbg',
+            generatedHarness: harness,
+          },
+          { toastMessage: translate('tools.deepTrace.toast.reLabReady', { name: harness?.name || 'Unidbg' }) }
+        )
         return
       } catch (e) {
         toast.info(translate('tools.deepTrace.toast.reLabFallback', { error: e?.message || e }))
       }
     }
 
-    openRELab({
+    handoffToStaticRE({
       subTab: 'emulate',
       apkPath: resolvedApk,
       binaryPath: resolvedSo,
@@ -1042,7 +1022,7 @@
   function scanProtectionInRELab(targetPath = '') {
     const resolvedApk = String(result?.apk_path || apkPath || '').trim()
     const resolvedTarget = String(targetPath || resolvedApk || result?.native_trace?.[0]?.so_file || '').trim()
-    openRELab({
+    handoffToStaticRE({
       subTab: 'deobf',
       apkPath: resolvedApk,
       scanPath: resolvedTarget,
@@ -1142,16 +1122,18 @@
       address,
       reason,
     })
-    openFridaStudio({
-      serial: selectedSerial,
-      target: pkg,
-      scriptName: title || `Hook · ${displayTarget.slice(0, 48)}`,
-      scriptCategory: isNative ? 'native' : 'trace',
-      scriptDescription: reason || displayTarget,
-      scriptCode: snippet,
-      leftTab: 'scripts',
-    })
-    toast.success(translate('traceGraph.toast.fridaHookPrepared', { target: displayTarget }))
+    handoffToFrida(
+      {
+        serial: selectedSerial,
+        target: pkg,
+        scriptName: title || `Hook · ${displayTarget.slice(0, 48)}`,
+        scriptCategory: isNative ? 'native' : 'trace',
+        scriptDescription: reason || displayTarget,
+        scriptCode: snippet,
+        leftTab: 'scripts',
+      },
+      { toastMessage: translate('traceGraph.toast.fridaHookPrepared', { target: displayTarget }) }
+    )
   }
 
   function openItemInStaticRE({ isNative = false, query = '', className = '', methodName = '', soFile = '' } = {}) {
@@ -1160,14 +1142,16 @@
     if (isNative) {
       const soBase = String(soFile || '').split('/').pop()
       const searchStr = String(query || soBase || '').trim()
-      openRELab({
-        subTab: 'native',
-        apkPath: resolvedApk,
-        binaryPath: resolveSoBinaryPath(soFile),
-        packageName: resolvedPkg,
-        nativeSearch: searchStr,
-      })
-      toast.success(translate('traceGraph.toast.staticREOpened', { target: searchStr || soBase || 'Native' }))
+      handoffToStaticRE(
+        {
+          subTab: 'native',
+          apkPath: resolvedApk,
+          binaryPath: resolveSoBinaryPath(soFile),
+          packageName: resolvedPkg,
+          nativeSearch: searchStr,
+        },
+        { toastMessage: translate('traceGraph.toast.staticREOpened', { target: searchStr || soBase || 'Native' }) }
+      )
       return
     }
     const parsed = parseJavaSymbol(query, className, methodName)
@@ -1180,14 +1164,16 @@
         ? parsed.methodName
         : ''
     const jadxSearchQuery = cleanMethod || shortClass || String(query || '').trim()
-    openRELab({
-      subTab: 'jadx',
-      apkPath: resolvedApk,
-      packageName: resolvedPkg,
-      jadxSearchQuery,
-      jadxLeftTab: 'search',
-    })
-    toast.success(translate('traceGraph.toast.staticREOpened', { target: jadxSearchQuery || 'JADX' }))
+    handoffToStaticRE(
+      {
+        subTab: 'jadx',
+        apkPath: resolvedApk,
+        packageName: resolvedPkg,
+        jadxSearchQuery,
+        jadxLeftTab: 'search',
+      },
+      { toastMessage: translate('traceGraph.toast.staticREOpened', { target: jadxSearchQuery || 'JADX' }) }
+    )
   }
 
   async function pinItemTo3DBlackboard({ title = '', value = '', detail = '', kind = 'symbol', phase = 'static', artifactPath = '' } = {}) {
@@ -1217,8 +1203,9 @@
           refreshRECases(),
           loadAISwarmSession(resolvedCaseId),
         ])
-        toast.success(translate('traceGraph.toast.pinnedBlackboard', { title: cleanTitle }))
-        openCase3DBlackboard(resolvedCaseId)
+        handoffTo3DBlackboard(resolvedCaseId, {
+          toastMessage: translate('traceGraph.toast.pinnedBlackboard', { title: cleanTitle }),
+        })
         return
       } catch (e) {
         toast.warning(translate('traceGraph.toast.pinBlackboardFallback', { error: e?.message || String(e) }))
@@ -1227,7 +1214,7 @@
       }
     }
 
-    openNoteDrawer({
+    handoffToNote({
       tab: 'artifact',
       kind: kind === 'endpoint' ? 'api' : 'symbol',
       label: cleanTitle.slice(0, 80),
@@ -1241,8 +1228,10 @@
   function identifyValueInCryptoLab(sampleVal) {
     const clean = String(sampleVal ?? '').trim()
     if (!clean) return
-    openRELabCrypto({ input: clean })
-    toast.success(translate('traceGraph.toast.cryptoOpened'))
+    handoffToCryptoLab(
+      { input: clean },
+      { toastMessage: translate('traceGraph.toast.cryptoOpened') }
+    )
   }
 
   function hookGraphNodeInFrida(node) {
@@ -1349,112 +1338,39 @@
     }
   }
 
-  function stepStatusVariant(status) {
-    if (status === 'ok') return 'success'
-    if (status === 'running') return 'accent'
-    if (status === 'cancelled') return 'warning'
-    if (status === 'skip' || status === 'pending') return 'neutral'
-    return 'danger'
+  const STEP_VARIANTS = { ok: 'success', running: 'accent', cancelled: 'warning', skip: 'neutral', pending: 'neutral' }
+  const STEP_ICONS = { ok: 'check-circle', running: 'refresh', cancelled: 'ban', skip: 'minus', pending: 'clock' }
+  const CONF_VARIANTS = { high: 'success', medium: 'warning' }
+  const CONF_COLORS = { high: 'var(--status-success)', medium: 'var(--status-warning)' }
+  const LAYER_VARIANTS = { entry: 'info', business: 'accent', network: 'accent', crypto: 'warning', native: 'danger', sdk: 'purple', http: 'success' }
+  const SRC_VARIANTS = { java: 'accent', native: 'danger', dex_bytecode: 'purple' }
+  const ROLE_VARIANTS = { sign: 'warning', auth: 'danger', timestamp: 'info', identifier: 'purple' }
+  const OBF_VARIANTS = { heavy: 'danger', moderate: 'warning' }
+  const KNOWN_KEYS = {
+    stepStatus: new Set(['pending', 'running', 'ok', 'skip', 'error', 'cancelled']),
+    layers: new Set(['entry', 'business', 'network', 'crypto', 'native', 'sdk', 'http']),
+    sources: new Set(['dex_bytecode', 'dex_string', 'java', 'native']),
+    roles: new Set(['sign', 'auth', 'timestamp', 'identifier', 'pagination', 'param']),
+    locations: new Set(['query', 'header', 'body', 'sign']),
+    obfuscationLevel: new Set(['none', 'moderate', 'heavy']),
   }
 
-  function stepStatusIcon(status) {
-    if (status === 'ok') return 'check-circle'
-    if (status === 'running') return 'refresh'
-    if (status === 'cancelled') return 'ban'
-    if (status === 'skip') return 'minus'
-    if (status === 'pending') return 'clock'
-    return 'x-circle'
-  }
-
-  function stepStatusLabel(status, tr) {
-    const valid = ['pending', 'running', 'ok', 'skip', 'error', 'cancelled']
-    const key = valid.includes(status) ? status : 'error'
-    return tr(`tools.deepTrace.stepStatus.${key}`)
-  }
-
-  function stageLabel(stageName, tr) {
-    const known = PIPELINE_STAGES.some((s) => s.stage === stageName)
-    return known ? tr(`tools.deepTrace.stages.${stageName}`) : stageName
-  }
-
-  function confidenceVariant(level) {
-    if (level === 'high') return 'success'
-    if (level === 'medium') return 'warning'
-    return 'danger'
-  }
-
-  function confidenceColorVar(level) {
-    if (level === 'high') return 'var(--status-success)'
-    if (level === 'medium') return 'var(--status-warning)'
-    return 'var(--status-danger)'
-  }
-
-  function layerVariant(layer) {
-    switch (layer) {
-      case 'entry':
-        return 'info'
-      case 'business':
-        return 'accent'
-      case 'network':
-        return 'accent'
-      case 'crypto':
-        return 'warning'
-      case 'native':
-        return 'danger'
-      case 'sdk':
-        return 'purple'
-      case 'http':
-        return 'success'
-      default:
-        return 'neutral'
-    }
-  }
-
-  function layerLabel(layer, tr) {
-    const known = ['entry', 'business', 'network', 'crypto', 'native', 'sdk', 'http']
-    return known.includes(layer) ? tr(`tools.deepTrace.report.layers.${layer}`) : layer || '—'
-  }
-
-  function sourceLabel(src, tr) {
-    const known = ['dex_bytecode', 'dex_string', 'java', 'native']
-    return known.includes(src) ? tr(`tools.deepTrace.report.sources.${src}`) : src || '—'
-  }
-
-  function sourceVariant(src) {
-    if (src === 'java') return 'accent'
-    if (src === 'native') return 'danger'
-    if (src === 'dex_bytecode') return 'purple'
-    return 'success'
-  }
-
-  function roleVariant(role) {
-    if (role === 'sign') return 'warning'
-    if (role === 'auth') return 'danger'
-    if (role === 'timestamp') return 'info'
-    if (role === 'identifier') return 'purple'
-    return 'neutral'
-  }
-
-  function roleLabel(role, tr) {
-    const known = ['sign', 'auth', 'timestamp', 'identifier', 'pagination', 'param']
-    return known.includes(role) ? tr(`tools.deepTrace.report.roles.${role}`) : role || '—'
-  }
-
-  function locationLabel(loc, tr) {
-    const known = ['query', 'header', 'body', 'sign']
-    return known.includes(loc) ? tr(`tools.deepTrace.report.locations.${loc}`) : loc || '—'
-  }
-
-  function obfuscationVariant(level) {
-    if (level === 'heavy') return 'danger'
-    if (level === 'moderate') return 'warning'
-    return 'success'
-  }
-
-  function obfuscationLabel(level, tr) {
-    const known = ['none', 'moderate', 'heavy']
-    return known.includes(level) ? tr(`tools.deepTrace.report.obfuscationLevel.${level}`) : level || '—'
-  }
+  const stepStatusVariant = (s) => STEP_VARIANTS[s] || 'danger'
+  const stepStatusIcon = (s) => STEP_ICONS[s] || 'x-circle'
+  const stepStatusLabel = (s, tr) => tr(`tools.deepTrace.stepStatus.${KNOWN_KEYS.stepStatus.has(s) ? s : 'error'}`)
+  const stageLabel = (name, tr) => (PIPELINE_STAGES.some((s) => s.stage === name) ? tr(`tools.deepTrace.stages.${name}`) : name)
+  const confidenceVariant = (l) => CONF_VARIANTS[l] || 'danger'
+  const confidenceColorVar = (l) => CONF_COLORS[l] || 'var(--status-danger)'
+  const layerVariant = (l) => LAYER_VARIANTS[l] || 'neutral'
+  const sourceVariant = (s) => SRC_VARIANTS[s] || 'success'
+  const roleVariant = (r) => ROLE_VARIANTS[r] || 'neutral'
+  const obfuscationVariant = (l) => OBF_VARIANTS[l] || 'success'
+  const reportKeyLabel = (group, val, tr) => (KNOWN_KEYS[group].has(val) ? tr(`tools.deepTrace.report.${group}.${val}`) : val || '—')
+  const layerLabel = (v, tr) => reportKeyLabel('layers', v, tr)
+  const sourceLabel = (v, tr) => reportKeyLabel('sources', v, tr)
+  const roleLabel = (v, tr) => reportKeyLabel('roles', v, tr)
+  const locationLabel = (v, tr) => reportKeyLabel('locations', v, tr)
+  const obfuscationLabel = (v, tr) => reportKeyLabel('obfuscationLevel', v, tr)
 
   $: report = result?.report || null
   $: confidenceScore = Math.max(0, Math.min(100, Number(report?.confidence_score) || 0))
@@ -1499,17 +1415,6 @@
       (n.strings || []).some((s) => s.toLowerCase().includes(q))
   )
 
-  function applyActiveCaseAPK() {
-    const c = $activeRECase
-    if (!c?.target_apk) return
-    apkPath = c.target_apk
-    showLocalApk = true
-    if (c.package_name && !packageName.trim()) {
-      packageName = c.package_name
-    }
-    toast.info(translate('tools.deepTrace.activeCaseApkApplied', { name: c.name || c.package_name || 'Case' }))
-  }
-
   function pinTraceResultToNotes() {
     if (!result) return
     const pkg = result.package || packageName || 'target'
@@ -1534,7 +1439,7 @@
       highlights.length ? `\n### Highlights\n${highlights.join('\n')}` : '',
       nativeLibs.length ? `\nNative refs: ${nativeLibs.map((x) => `\`${x}\``).join(', ')}` : '',
     ].filter(Boolean)
-    openNoteDrawer({
+    handoffToNote({
       tab: 'note',
       category: 'finding',
       module: 'trace',
@@ -1543,6 +1448,149 @@
       content: lines.join('\n'),
       pinned: true,
     })
+  }
+
+  function buildToolchainTooltip(status, probing, tr) {
+    if (probing && !status) return tr('tools.deepTrace.toolsStrip.checking')
+    if (!status) return tr('tools.deepTrace.toolsStrip.pureGoReady')
+    const fmt = (name, ok, ver) =>
+      `${name}: ${ok ? (ver || tr('tools.deepTrace.toolsStrip.installed')) : tr('tools.deepTrace.toolsStrip.missing')}`
+    return [
+      fmt('adb', status.adb, status.adb_version),
+      fmt('jadx', status.jadx, status.jadx_version),
+      fmt('r2', status.r2, status.r2_version),
+      tr('tools.deepTrace.toolsStrip.pureGoReady'),
+    ].join('\n')
+  }
+
+  function handleWindowMouseDown(e) {
+    if (toolsMenuOpen && !e.target?.closest?.('.toolchain-trigger, .toolchain-popover')) {
+      toolsMenuOpen = false
+    }
+  }
+
+  function handleWindowKeyDown(e) {
+    if (toolsMenuOpen && e.key === 'Escape') {
+      toolsMenuOpen = false
+    }
+  }
+
+  function buildStandardHandoffs({ tr, isPinning = false, isNative = false, tone, fridaLabel, fridaTone, onFrida, onStatic, onPin, onEmulate, pinPrimary = false }) {
+    const out = [
+      { id: 'frida', target: 'frida', label: fridaLabel || tr('traceGraph.handoffs.hookInFrida'), tone: fridaTone || tone, primary: true, onClick: onFrida },
+      { id: 'staticre', target: 'staticre', icon: isNative ? 'cpu' : 'code', label: tr('traceGraph.handoffs.openStaticRE'), tone, primary: true, onClick: onStatic },
+    ]
+    if (onEmulate) {
+      out.push({ id: 'emulate', target: 'emulate', label: tr('tools.deepTrace.report.emulateNative'), primary: Boolean(onEmulate.primary), onClick: onEmulate.fn || onEmulate })
+    }
+    if (onPin) {
+      out.push({ id: 'blackboard3d', target: 'blackboard3d', label: tr('traceGraph.handoffs.pinBlackboard'), tone, disabled: isPinning, primary: pinPrimary, onClick: onPin })
+    }
+    return out
+  }
+
+  const buildReportHandoffActions = (tr) => [
+    { id: 'frida', target: 'frida', label: tr('tools.deepTrace.report.hookInFrida'), tone: 'primary', primary: true, onClick: () => hookTraceInFrida() },
+    { id: 'emulate', target: 'emulate', label: tr('tools.deepTrace.report.emulateInRELab'), primary: true, onClick: () => emulateTraceInRELab() },
+    { id: 'defense', target: 'defense', label: tr('tools.deepTrace.report.scanProtection'), onClick: () => scanProtectionInRELab() },
+    { id: 'note', target: 'note', label: tr('tools.deepTrace.report.pinToNotes'), onClick: () => pinTraceResultToNotes() },
+  ]
+
+  const buildOriginHopActions = (hop, isPinning, tr) => {
+    const isNative = hop.layer === 'native'
+    const soFile = isNative ? (hop.file || hop.module || '') : ''
+    const title = `Origin · ${hop.title || hop.symbol || 'hop'}`
+    return buildStandardHandoffs({
+      tr, isPinning, isNative, tone: 'ghost', pinPrimary: true,
+      onFrida: () => hookItemInFrida({ isNative, soFile, symbol: hop.symbol || hop.title || '', title, reason: hop.detail || hop.evidence || '' }),
+      onStatic: () => openItemInStaticRE({ isNative, soFile, query: hop.symbol || hop.module || hop.title || '' }),
+      onPin: () => pinItemTo3DBlackboard({
+        title, value: hop.symbol || hop.title || '',
+        detail: [hop.file, hop.detail, hop.evidence].filter(Boolean).join('\n'),
+        kind: hop.layer === 'http' ? 'endpoint' : 'symbol', phase: hop.layer === 'http' ? 'traffic' : 'static',
+      }),
+    })
+  }
+
+  const buildModuleHandoffActions = (mod, tr) =>
+    buildStandardHandoffs({
+      tr, isNative: mod.layer === 'native', tone: 'ghost',
+      fridaLabel: tr('tools.deepTrace.report.hookModule'),
+      onFrida: () => hookModuleInFrida(mod),
+      onStatic: () => openItemInStaticRE({ isNative: mod.layer === 'native', soFile: mod.native_libs?.[0] || '', query: mod.package_prefix || mod.name }),
+    })
+
+  const buildParamCryptoActions = (pp, tr) => [
+    {
+      id: 'cryptolab', target: 'cryptolab', label: tr('traceGraph.handoffs.identifyCrypto'),
+      title: tr('traceGraph.handoffs.identifyCryptoTitle', { val: clipText(pp.sample_value, 48) }),
+      tone: 'accent', primary: true, onClick: () => identifyValueInCryptoLab(pp.sample_value),
+    },
+  ]
+
+  const buildGraphNodeHandoffActions = (node, isPinning, tr) => {
+    if (!node) return []
+    const isNative = node.layer === 'native' || node.kind === 'native_lib' || node.kind === 'native_fn' || String(node.label || '').endsWith('.so')
+    const isSo = String(node.label || '').endsWith('.so')
+    return buildStandardHandoffs({
+      tr, isPinning, isNative, fridaTone: 'primary',
+      onFrida: () => hookGraphNodeInFrida(node),
+      onStatic: () => openGraphNodeInStaticRE(node),
+      onPin: () => pinGraphNodeToBlackboard(node),
+      onEmulate: isNative ? { primary: false, fn: () => emulateTraceInRELab({ so_file: isSo ? node.label : (node.file || ''), function: isSo ? '' : node.label }) } : null,
+    })
+  }
+
+  const buildDexXrefActions = (xr, isPinning, tr) => {
+    const shortName = `${xr.class_name.split('.').pop()}.${xr.method_name}`
+    const hasNativeSo = Boolean(xr.is_native && xr.loads_library?.length)
+    return buildStandardHandoffs({
+      tr, isPinning, isNative: hasNativeSo,
+      onFrida: () => hookItemInFrida({ isNative: false, className: xr.class_name, methodName: xr.method_name, title: `DEX · ${shortName}`, reason: `${xr.dex_file || 'DEX'} · ${(xr.matched_terms || []).join(', ')}` }),
+      onStatic: () => openItemInStaticRE({ isNative: hasNativeSo, className: xr.class_name, methodName: xr.method_name, soFile: xr.loads_library?.[0] || '', query: xr.method_name || xr.class_name }),
+      onPin: () => pinItemTo3DBlackboard({
+        title: `DEX XRef · ${shortName}`, value: `${xr.class_name}.${xr.method_name}${xr.descriptor || ''}`,
+        detail: [xr.dex_file ? `DEX: ${xr.dex_file}` : '', xr.matched_terms?.length ? `Terms: ${xr.matched_terms.join(', ')}` : '', xr.loads_library?.length ? `Loads: ${xr.loads_library.join(', ')}` : ''].filter(Boolean).join('\n'),
+        kind: 'symbol', phase: 'static',
+      }),
+    })
+  }
+
+  const buildJavaRefActions = (jr, isPinning, tr) => {
+    const label = `${(jr.class || '').split('.').pop()}${jr.method ? `.${jr.method}` : ''}`
+    return buildStandardHandoffs({
+      tr, isPinning, isNative: false,
+      onFrida: () => hookItemInFrida({ isNative: false, className: jr.class, methodName: jr.method, title: `Java · ${label}`, reason: `${jr.file || ''}${jr.line ? `:${jr.line}` : ''}` }),
+      onStatic: () => openItemInStaticRE({ isNative: false, className: jr.class, methodName: jr.method, query: jr.method || jr.class || jr.file }),
+      onPin: () => pinItemTo3DBlackboard({
+        title: `Java · ${label}`, value: `${jr.class || ''}${jr.method ? `.${jr.method}()` : ''}`,
+        detail: [jr.file ? `${jr.file}:${jr.line || ''}` : '', jr.annotation || '', jr.snippet ? jr.snippet.slice(0, 400) : ''].filter(Boolean).join('\n'),
+        kind: 'symbol', phase: 'static',
+      }),
+    })
+  }
+
+  const buildNativeRefActions = (nr, isPinning, tr) =>
+    buildStandardHandoffs({
+      tr, isPinning, isNative: false,
+      fridaLabel: tr('tools.deepTrace.report.hookModule'),
+      onFrida: () => hookNativeRefInFrida(nr),
+      onStatic: () => openItemInStaticRE({ isNative: true, soFile: nr.so_file, query: nr.function || nr.so_file }),
+      onEmulate: { primary: true, fn: () => emulateTraceInRELab(nr) },
+      onPin: () => pinItemTo3DBlackboard({
+        title: `Native · ${(nr.so_file || '').split('/').pop()}!${nr.function}`,
+        value: `${nr.so_file} :: ${nr.function}${nr.address ? ` (${nr.address})` : ''}`,
+        detail: [nr.calls?.length ? `Calls: ${nr.calls.slice(0, 8).join(', ')}` : '', nr.strings?.length ? `Strings: ${nr.strings.slice(0, 6).join(', ')}` : ''].filter(Boolean).join('\n'),
+        kind: 'symbol', phase: 'static', artifactPath: nr.so_file || '',
+      }),
+    })
+
+  const buildSoChipActions = (so, tr) => {
+    const soBase = String(so || '').split('/').pop() || so
+    return [
+      { id: 'staticre', target: 'staticre', icon: 'cpu', label: tr('traceGraph.handoffs.openStaticRE'), title: tr('traceGraph.handoffs.soOpenStaticTitle', { so: soBase }), tone: 'ghost', primary: true, onClick: () => openItemInStaticRE({ isNative: true, soFile: so, query: soBase }) },
+      { id: 'frida', target: 'frida', label: tr('tools.deepTrace.report.hookModule'), title: tr('traceGraph.handoffs.soHookFridaTitle', { so: soBase }), tone: 'ghost', primary: true, onClick: () => hookItemInFrida({ isNative: true, soFile: soBase, title: `Native · ${soBase}`, reason: `APK library ${so}` }) },
+    ]
   }
 
   // Inspector upstream/downstream links for selected graph node
@@ -1564,6 +1612,48 @@
 
   $: totalDexEvidenceCount = (result?.dex_xrefs?.length || 0) + (result?.dex_strings?.length || 0)
   $: graphCount = report?.graph?.nodes?.length || result?.call_graph?.length || 0
+  $: showFullConfig = !result || configExpanded
+  $: toolsReadyCount = toolsStatus ? [toolsStatus.adb, toolsStatus.jadx, toolsStatus.r2].filter(Boolean).length : 0
+  $: toolchainTooltip = buildToolchainTooltip(toolsStatus, checkingTools, $t)
+  $: summaryMethod = selectedFlow?.method || report?.request_anatomy?.method || ''
+  $: summaryStatus = selectedFlow?.status || report?.request_anatomy?.status || 0
+  $: summaryEndpoint = selectedFlow
+    ? `${selectedFlow.host || ''}${selectedFlow.path || ''}`
+    : report?.request_anatomy
+      ? `${report.request_anatomy.host || ''}${report.request_anatomy.path || ''}`
+      : (result?.flow_id || selectedFlowId || '')
+  $: summaryTarget =
+    result?.package ||
+    packageName.trim() ||
+    (apkPath.trim() ? maskLocalPath(apkPath.trim(), $privacyConfig, { isDir: false }) : '')
+
+  $: formattedTraceLogText = traceLogs
+    .map((l) => `[${formatElapsedClock(l.elapsed_ms)}] [${stageLabel(l.stage, $t)}] ${l.detail}`)
+    .join('\n')
+
+  $: liveHitItems = [
+    { id: 'dex', label: $t('tools.deepTrace.metrics.dexStrings'), value: liveCounts.dex_matches, icon: 'database', tone: 'success' },
+    { id: 'java', label: $t('tools.deepTrace.metrics.javaRefs'), value: liveCounts.java_matches, icon: 'file-code', tone: 'default' },
+    { id: 'native', label: $t('tools.deepTrace.metrics.nativeSo'), value: liveCounts.native_matches, icon: 'cpu', tone: 'purple' },
+    { id: 'edges', label: $t('tools.deepTrace.metrics.callEdges'), value: liveCounts.graph_edges, icon: 'git-branch', tone: 'accent' },
+  ]
+
+  $: metricItems = result
+    ? [
+        { id: 'pipeline', label: $t('tools.deepTrace.metrics.pipeline'), value: `${okStepsCount}/${result.steps?.length || 0}`, icon: 'list', tone: okStepsCount === (result.steps?.length || 0) ? 'success' : 'warning', onClick: () => (activeView = 'steps') },
+        { id: 'edges', label: $t('tools.deepTrace.metrics.callEdges'), value: report?.graph?.edges?.length ?? result.call_graph?.length ?? 0, icon: 'git-branch', tone: 'accent', onClick: () => (activeView = 'graph') },
+        { id: 'dex', label: $t('tools.deepTrace.metrics.dexStrings'), value: totalDexEvidenceCount, icon: 'database', tone: 'success', onClick: () => (activeView = 'dex') },
+        { id: 'java', label: $t('tools.deepTrace.metrics.javaRefs'), value: result.java_trace?.length || 0, icon: 'file-code', tone: 'default', onClick: () => (activeView = 'java') },
+        { id: 'native', label: $t('tools.deepTrace.metrics.nativeSo'), value: result.native_trace?.length || 0, icon: 'cpu', tone: (result.native_trace?.length || 0) > 0 ? 'purple' : 'neutral', onClick: () => (activeView = 'native') },
+        ...(elapsedMs > 0 ? [{ id: 'elapsed', label: $t('tools.deepTrace.elapsedLabel'), value: formatElapsedClock(elapsedMs), icon: 'clock', tone: 'neutral' }] : []),
+      ]
+    : []
+
+  $: dexSubTabs = [
+    { id: 'all', label: `${$t('tools.deepTrace.dexTabs.all')} (${filteredDexXRefs.length + filteredDex.length})` },
+    { id: 'xrefs', label: $t('tools.deepTrace.dexTabs.xrefs', { count: filteredDexXRefs.length }) },
+    { id: 'strings', label: $t('tools.deepTrace.dexTabs.strings', { count: filteredDex.length }) },
+  ]
 
   $: tabs = result
     ? [
@@ -1598,306 +1688,347 @@
   })
 </script>
 
+<svelte:window on:mousedown={handleWindowMouseDown} on:keydown={handleWindowKeyDown} />
+
 <div class="trace-page">
   <!-- Top Configuration & Toolchain Readiness Panel -->
-  <section class="config-panel">
-    <!-- Toolchain Status Strip -->
-    <div class="tools-strip">
-      <div class="tools-left">
-        <span class="tools-label">{$t('tools.deepTrace.toolsStrip.label')}</span>
-        {#if checkingTools && !toolsStatus}
-          <span class="tools-probing">{$t('tools.deepTrace.toolsStrip.checking')}</span>
-        {:else if toolsStatus}
-          <span
-            class="tool-pill"
-            class:ready={toolsStatus.adb}
-            title={toolsStatus.adb
-              ? `${toolsStatus.adb_path || 'adb'}${toolsStatus.adb_version ? ` · ${toolsStatus.adb_version}` : ''}`
-              : $t('tools.deepTrace.toolsStrip.adbMissing')}
-          >
-            <Icon name={toolsStatus.adb ? 'check-circle' : 'alert-circle'} size={12} />
-            <span class="mono">adb</span>
-            {#if toolsStatus.adb && toolsStatus.adb_version}
-              <span class="tool-ver mono truncate">{toolsStatus.adb_version}</span>
-            {/if}
+  <section class="config-panel" class:collapsed={!showFullConfig}>
+    {#if !showFullConfig}
+      <!-- Auto-Collapsed Sleek ~38px Summary Bar -->
+      <div class="config-summary-bar">
+        <div class="summary-target">
+          {#if summaryMethod}
+            <Badge variant="method" method={summaryMethod} size="xs" />
+          {/if}
+          {#if summaryStatus}
+            <Badge variant="status" status={summaryStatus} size="xs" />
+          {/if}
+          <span class="summary-endpoint mono truncate" title={clipText(summaryEndpoint, 140)}>
+            {summaryEndpoint}
           </span>
-          <span
-            class="tool-pill"
-            class:ready={toolsStatus.jadx}
-            title={toolsStatus.jadx
-              ? `${toolsStatus.jadx_path || 'jadx'}${toolsStatus.jadx_version ? ` · ${toolsStatus.jadx_version}` : ''}`
-              : $t('tools.deepTrace.toolsStrip.jadxMissing')}
-          >
-            <Icon name={toolsStatus.jadx ? 'check-circle' : 'info'} size={12} />
-            <span class="mono">jadx</span>
-            {#if toolsStatus.jadx && toolsStatus.jadx_version}
-              <span class="tool-ver mono truncate">{toolsStatus.jadx_version}</span>
-            {/if}
-          </span>
-          <span
-            class="tool-pill"
-            class:ready={toolsStatus.r2}
-            title={toolsStatus.r2
-              ? `${toolsStatus.r2_path || 'r2'}${toolsStatus.r2_version ? ` · ${toolsStatus.r2_version}` : ''}`
-              : $t('tools.deepTrace.toolsStrip.r2Missing')}
-          >
-            <Icon name={toolsStatus.r2 ? 'check-circle' : 'info'} size={12} />
-            <span class="mono">r2</span>
-            {#if toolsStatus.r2 && toolsStatus.r2_version}
-              <span class="tool-ver mono truncate">{toolsStatus.r2_version}</span>
-            {/if}
-          </span>
-        {/if}
-      </div>
-
-      <div class="tools-right">
-        <Badge variant="success" size="xs" dot>{$t('tools.deepTrace.toolsStrip.pureGoReady')}</Badge>
-        <button
-          type="button"
-          class="inline-link"
-          disabled={checkingTools}
-          title={$t('tools.deepTrace.toolsStrip.refreshTitle')}
-          on:click={() => loadToolsStatus(true)}
-        >
-          <Icon name="refresh" size={11} />
-        </button>
-      </div>
-    </div>
-
-    <!-- Flow / Package / Primary CTA Grid -->
-    <div class="config-grid">
-      <div class="field flow-field">
-        <div class="field-head">
-          <label class="field-label" for="trace-flow-select">{$t('tools.deepTrace.capturedFlow')}</label>
-          <button
-            type="button"
-            class="inline-link"
-            on:click={() => loadFlows(true)}
-            disabled={loadingFlows}
-            title={$t('tools.deepTrace.refreshFlowsTitle')}
-          >
-            <Icon name="refresh" size={11} />
-            <span>{loadingFlows ? $t('tools.deepTrace.refreshing') : $t('tools.deepTrace.availableCount', { count: totalFlowCount || flows.length })}</span>
-          </button>
-        </div>
-        <FlowSearchPicker
-          id="trace-flow-select"
-          {flows}
-          bind:selectedFlowId
-          {selectedFlow}
-          totalCount={totalFlowCount || flows.length}
-          disabled={tracing}
-          loading={loadingFlows}
-          placeholder={$t('tools.deepTrace.selectFlowPlaceholder')}
-          onSearch={handleFlowSearch}
-          on:select={(e) => {
-            if (e.detail?.flow) selectedFlowObj = e.detail.flow
-          }}
-        />
-      </div>
-
-      <div class="field pkg-field">
-        <div class="field-head">
-          <label class="field-label" for="trace-pkg-input">{$t('tools.deepTrace.targetPackage')}</label>
-          <button
-            type="button"
-            class="inline-link"
-            on:click={() => loadDeviceApps()}
-            disabled={loadingApps || tracing}
-            title={$t('tools.deepTrace.pickFromDeviceTitle')}
-          >
-            <Icon name="smartphone" size={11} />
-            <span>{loadingApps ? $t('tools.deepTrace.queryingAdb') : $t('tools.deepTrace.pickFromDevice')}</span>
-          </button>
-        </div>
-        <div class="pkg-input-wrap">
-          <input
-            id="trace-pkg-input"
-            type="text"
-            bind:value={packageName}
-            disabled={tracing}
-            class="cap-input mono pkg-input"
-            placeholder="com.example.app"
-            on:keydown={(e) => {
-              if (e.key === 'Enter' && canRun) runTrace()
-            }}
-          />
-          {#if showAppPicker}
-            <div class="app-dropdown">
-              <div class="dropdown-head">
-                <span class="truncate">{$t('tools.deepTrace.installedPackages', { count: deviceApps.length })}</span>
-                {#if adbDevices.length > 1}
-                  <select
-                    class="cap-input mono dropdown-dev-select"
-                    aria-label={$t('traceGraph.devicePicker.deviceLabel')}
-                    bind:value={selectedSerial}
-                    disabled={loadingApps}
-                    on:change={() => loadDeviceApps(selectedSerial)}
-                  >
-                    {#each adbDevices as dev (dev.serial)}
-                      <option value={dev.serial}>{dev.serial} ({dev.state})</option>
-                    {/each}
-                  </select>
-                {:else if selectedSerial}
-                  <span class="dropdown-serial mono truncate">{selectedSerial}</span>
-                {/if}
-                <button type="button" class="dropdown-close" title={$t('common.actions.close')} on:click={() => (showAppPicker = false)}>
-                  <Icon name="x" size={12} />
-                </button>
-              </div>
-              <div class="dropdown-list">
-                {#if deviceApps.length === 0}
-                  <div class="dropdown-empty">{$t('traceGraph.devicePicker.emptyForDevice')}</div>
-                {:else}
-                  {#each deviceApps as app (app.package)}
-                    <button type="button" class="dropdown-item mono" on:click={() => pickApp(app.package)}>
-                      <Icon name="box" size={12} />
-                      <span class="truncate">{app.package}</span>
-                    </button>
-                  {/each}
-                {/if}
-              </div>
-            </div>
+          {#if summaryTarget}
+            <span class="summary-sep" aria-hidden="true">·</span>
+            <span
+              class="summary-pkg mono truncate"
+              class:privacy-blur-target={$privacyConfig.enabled && !result?.package && !packageName.trim() && Boolean(apkPath.trim())}
+              title={clipText(summaryTarget, 120)}
+            >
+              {summaryTarget}
+            </span>
           {/if}
         </div>
-      </div>
 
-      <div class="field action-field">
-        {#if tracing}
-          <Button
-            variant="danger"
-            size="md"
-            icon="square"
-            loading={cancelling}
-            disabled={cancelling}
-            on:click={cancelTrace}
+        <div class="summary-actions">
+          <button
+            type="button"
+            class="toolchain-badge toolchain-trigger"
+            class:active={toolsMenuOpen}
+            class:all-ready={toolsReadyCount === 3}
+            title={toolchainTooltip}
+            aria-expanded={toolsMenuOpen}
+            on:click={() => (toolsMenuOpen = !toolsMenuOpen)}
           >
-            {cancelling ? $t('tools.deepTrace.cancelling') : $t('tools.deepTrace.cancelTrace')}
-          </Button>
-        {:else}
-          <Button
-            variant="primary"
-            size="md"
-            icon="radar"
-            disabled={!canRun}
-            on:click={runTrace}
-          >
-            {$t('tools.deepTrace.runTrace')}
-          </Button>
-        {/if}
-      </div>
-    </div>
+            <Icon name="shield-check" size={12} />
+            <span>{$t('ui.toolchain')}</span>
+            <span class="tc-count mono tabular-nums">{checkingTools && !toolsStatus ? '…' : `${toolsReadyCount}/3`}</span>
+          </button>
 
-    <!-- Advanced Options Row (Local APK Path + Force Re-decompile) -->
-    <div class="options-row">
-      <button
-        type="button"
-        class="apk-toggle"
-        class:active={showLocalApk || Boolean(apkPath.trim())}
-        on:click={() => (showLocalApk = !showLocalApk)}
-      >
-        <Icon name={showLocalApk ? 'chevron-down' : 'chevron-right'} size={12} />
-        <Icon name="folder" size={12} />
-        <span>{$t('tools.deepTrace.localApkToggle')}</span>
-        {#if apkPath.trim() && !showLocalApk}
-          <span class="apk-badge mono truncate">{apkPath.trim()}</span>
-        {/if}
-      </button>
+          {#if !tracing}
+            <Button
+              variant="ghost"
+              size="xs"
+              icon="terminal"
+              active={showLiveConsole}
+              title={showLiveConsole ? $t('tools.deepTrace.liveConsole.hideConsole') : $t('tools.deepTrace.liveConsole.showConsole')}
+              on:click={() => (showLiveConsole = !showLiveConsole)}
+            >
+              {showLiveConsole ? $t('tools.deepTrace.liveConsole.hideConsole') : $t('tools.deepTrace.liveConsole.showConsole')}
+            </Button>
+            <Button
+              variant="primary"
+              size="xs"
+              icon="refresh"
+              disabled={!canRun}
+              on:click={runTrace}
+            >
+              {$t('ui.rerun')}
+            </Button>
+          {:else}
+            <Button
+              variant="danger"
+              size="xs"
+              icon="square"
+              loading={cancelling}
+              disabled={cancelling}
+              on:click={cancelTrace}
+            >
+              {cancelling ? $t('tools.deepTrace.cancelling') : $t('tools.deepTrace.cancelTrace')}
+            </Button>
+          {/if}
 
-      {#if showLocalApk}
-        <div class="apk-inline-input">
-          <input
-            type="text"
-            class="cap-input mono apk-path-input"
-            bind:value={apkPath}
-            disabled={tracing}
-            placeholder={$t('tools.deepTrace.localApkPlaceholder')}
-            aria-label={$t('tools.deepTrace.localApkLabel')}
-          />
           <Button
             variant="secondary"
             size="xs"
-            icon="folder"
-            loading={pickingApk}
-            disabled={tracing || pickingApk}
-            title={$t('traceGraph.filePicker.browseTitle')}
-            on:click={pickLocalApkFile}
+            icon="sliders"
+            on:click={() => (configExpanded = true)}
           >
-            {$t('traceGraph.filePicker.browseBtn')}
+            {$t('ui.editConfig')}
           </Button>
-          {#if apkPath && !tracing}
-            <button type="button" class="icon-clear" title={$t('common.actions.clear')} on:click={() => (apkPath = '')}>
-              <Icon name="x" size={12} />
+        </div>
+      </div>
+    {:else}
+      <!-- Flow / Package / Primary CTA Grid -->
+      <div class="config-grid">
+        <div class="field flow-field">
+          <div class="field-head">
+            <label class="field-label" for="trace-flow-select">{$t('tools.deepTrace.capturedFlow')}</label>
+            <button
+              type="button"
+              class="inline-link"
+              on:click={() => loadFlows(true)}
+              disabled={loadingFlows}
+              title={$t('tools.deepTrace.refreshFlowsTitle')}
+            >
+              <Icon name="refresh" size={11} />
+              <span>{loadingFlows ? $t('tools.deepTrace.refreshing') : $t('tools.deepTrace.availableCount', { count: totalFlowCount || flows.length })}</span>
             </button>
+          </div>
+          <FlowSearchPicker
+            id="trace-flow-select"
+            {flows}
+            bind:selectedFlowId
+            {selectedFlow}
+            totalCount={totalFlowCount || flows.length}
+            disabled={tracing}
+            loading={loadingFlows}
+            placeholder={$t('tools.deepTrace.selectFlowPlaceholder')}
+            onSearch={handleFlowSearch}
+            on:select={(e) => {
+              if (e.detail?.flow) selectedFlowObj = e.detail.flow
+            }}
+          />
+        </div>
+
+        <div class="field pkg-field">
+          <div class="field-head">
+            <label class="field-label" for="trace-pkg-input">{$t('tools.deepTrace.targetPackage')}</label>
+            <button
+              type="button"
+              class="inline-link"
+              on:click={() => loadDeviceApps()}
+              disabled={loadingApps || $workbenchDevicesLoading || tracing}
+              title={$t('tools.deepTrace.pickFromDeviceTitle')}
+            >
+              <Icon name="smartphone" size={11} />
+              <span>{loadingApps || $workbenchDevicesLoading ? $t('tools.deepTrace.queryingAdb') : $t('tools.deepTrace.pickFromDevice')}</span>
+            </button>
+          </div>
+          <div class="pkg-input-wrap">
+            <input
+              id="trace-pkg-input"
+              type="text"
+              bind:value={packageName}
+              disabled={tracing}
+              class="cap-input mono pkg-input"
+              placeholder="com.example.app"
+              on:keydown={(e) => {
+                if (e.key === 'Enter' && canRun) runTrace()
+              }}
+            />
+            {#if showAppPicker}
+              <div class="app-dropdown">
+                <div class="dropdown-head">
+                  <span class="truncate">{$t('tools.deepTrace.installedPackages', { count: deviceApps.length })}</span>
+                  {#if $workbenchDevices.length > 1}
+                    <select
+                      class="cap-input mono dropdown-dev-select"
+                      aria-label={$t('traceGraph.devicePicker.deviceLabel')}
+                      bind:value={selectedSerial}
+                      disabled={loadingApps}
+                      on:change={() => loadDeviceApps(selectedSerial)}
+                    >
+                      {#each $workbenchDevices as dev (dev.serial)}
+                        <option value={dev.serial}>{dev.serial} ({dev.state})</option>
+                      {/each}
+                    </select>
+                  {:else if selectedSerial}
+                    <span class="dropdown-serial mono truncate">{selectedSerial}</span>
+                  {/if}
+                  <button type="button" class="dropdown-close" title={$t('ui.close')} on:click={() => (showAppPicker = false)}>
+                    <Icon name="x" size={12} />
+                  </button>
+                </div>
+                <div class="dropdown-list">
+                  {#if deviceApps.length === 0}
+                    <div class="dropdown-empty">{$t('traceGraph.devicePicker.emptyForDevice')}</div>
+                  {:else}
+                    {#each deviceApps as app (app.package)}
+                      <button type="button" class="dropdown-item mono" on:click={() => pickApp(app.package)}>
+                        <Icon name="box" size={12} />
+                        <span class="truncate">{app.package}</span>
+                      </button>
+                    {/each}
+                  {/if}
+                </div>
+              </div>
+            {/if}
+          </div>
+        </div>
+
+        <div class="field action-field">
+          {#if tracing}
+            <Button
+              variant="danger"
+              size="md"
+              icon="square"
+              loading={cancelling}
+              disabled={cancelling}
+              on:click={cancelTrace}
+            >
+              {cancelling ? $t('tools.deepTrace.cancelling') : $t('tools.deepTrace.cancelTrace')}
+            </Button>
+          {:else}
+            <Button
+              variant="primary"
+              size="md"
+              icon="radar"
+              disabled={!canRun}
+              on:click={runTrace}
+            >
+              {$t('tools.deepTrace.runTrace')}
+            </Button>
           {/if}
         </div>
-      {:else if !tracing}
-        <Button
-          variant="ghost"
-          size="xs"
-          icon="folder"
-          loading={pickingApk}
-          disabled={pickingApk}
-          title={$t('traceGraph.filePicker.browseTitle')}
-          on:click={pickLocalApkFile}
+      </div>
+
+      <!-- Options Row (Local APK PathPickerInput + Force Re-decompile + Toolchain Badge) -->
+      <div class="options-row">
+        <span class="opt-label">{$t('tools.deepTrace.localApkToggle')}</span>
+        <div class="apk-picker-wrap">
+          <PathPickerInput
+            bind:value={apkPath}
+            mode="apk"
+            exts={['apk', 'so', 'dex']}
+            size="xs"
+            disabled={tracing}
+            title={$t('traceGraph.filePicker.title')}
+            placeholder={$t('tools.deepTrace.localApkPlaceholder')}
+            ariaLabel={$t('tools.deepTrace.localApkLabel')}
+            caseApkPath={$activeRECase?.target_apk || ''}
+            showClear={true}
+            on:pick={handleApkPicked}
+          />
+        </div>
+
+        <div class="options-spacer"></div>
+
+        <div class="force-wrap" title={$t('tools.deepTrace.forceRefreshTooltip')}>
+          <ToggleSwitch
+            bind:checked={forceRefresh}
+            disabled={tracing}
+            size="xs"
+            label={$t('tools.deepTrace.forceRefreshLabel')}
+          />
+        </div>
+
+        <button
+          type="button"
+          class="toolchain-badge toolchain-trigger"
+          class:active={toolsMenuOpen}
+          class:all-ready={toolsReadyCount === 3}
+          title={toolchainTooltip}
+          aria-expanded={toolsMenuOpen}
+          on:click={() => (toolsMenuOpen = !toolsMenuOpen)}
         >
-          {$t('traceGraph.filePicker.browseBtn')}
-        </Button>
-      {/if}
+          <Icon name="shield-check" size={12} />
+          <span>{$t('ui.toolchain')}</span>
+          <span class="tc-count mono tabular-nums">{checkingTools && !toolsStatus ? '…' : `${toolsReadyCount}/3`}</span>
+        </button>
 
-      {#if $activeRECase?.target_apk && !tracing}
-        <Button
-          variant="subtle"
-          size="xs"
-          icon="bookmark"
-          title={$t('tools.deepTrace.useActiveCaseApkTitle', { name: $activeRECase.name || $activeRECase.package_name || '' })}
-          on:click={applyActiveCaseAPK}
-        >
-          {$t('tools.deepTrace.useActiveCaseApkBtn')}
-        </Button>
-      {/if}
-
-      <div class="options-spacer"></div>
-
-      <label class="force-check" title={$t('tools.deepTrace.forceRefreshTooltip')}>
-        <input type="checkbox" bind:checked={forceRefresh} disabled={tracing} />
-        <span>{$t('tools.deepTrace.forceRefreshLabel')}</span>
-      </label>
-
-      {#if result && !tracing}
-        <Button
-          variant="ghost"
-          size="xs"
-          icon="terminal"
-          active={showLiveConsole}
-          on:click={() => (showLiveConsole = !showLiveConsole)}
-        >
-          {showLiveConsole ? $t('tools.deepTrace.liveConsole.hideConsole') : $t('tools.deepTrace.liveConsole.showConsole')}
-        </Button>
-      {/if}
-    </div>
-
-    {#if selectedFlow}
-      <div class="flow-preview">
-        <Badge variant="method" method={selectedFlow.method} size="xs" />
-        {#if selectedFlow.status}
-          <Badge variant="status" status={selectedFlow.status} size="xs" />
+        {#if result && !tracing}
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="terminal"
+            active={showLiveConsole}
+            on:click={() => (showLiveConsole = !showLiveConsole)}
+          >
+            {showLiveConsole ? $t('tools.deepTrace.liveConsole.hideConsole') : $t('tools.deepTrace.liveConsole.showConsole')}
+          </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="chevron-up"
+            on:click={() => (configExpanded = false)}
+          >
+            {$t('ui.collapse')}
+          </Button>
         {/if}
-        <span class="preview-url mono truncate" title={clipText(selectedFlow.url || `${selectedFlow.host}${selectedFlow.path}`, 120)}>
-          {selectedFlow.host}{selectedFlow.path}
-        </span>
-        {#if selectedFlow.latency_ms}
-          <span class="preview-meta mono tabular-nums">{formatDuration(selectedFlow.latency_ms)}</span>
-        {/if}
-        {#if signHints.length > 0}
-          <div class="sign-strip">
-            <Icon name="key" size={12} />
-            <span class="sign-label">{$t('tools.deepTrace.signParams')}</span>
-            {#each signHints.slice(0, 3) as sh}
-              <Badge variant="warning" size="xs" mono>{sh.param_name}</Badge>
+      </div>
+
+      {#if selectedFlow}
+        <div class="flow-preview">
+          <Badge variant="method" method={selectedFlow.method} size="xs" />
+          {#if selectedFlow.status}
+            <Badge variant="status" status={selectedFlow.status} size="xs" />
+          {/if}
+          <span class="preview-url mono truncate" title={clipText(selectedFlow.url || `${selectedFlow.host}${selectedFlow.path}`, 120)}>
+            {selectedFlow.host}{selectedFlow.path}
+          </span>
+          {#if selectedFlow.latency_ms}
+            <span class="preview-meta mono tabular-nums">{formatDuration(selectedFlow.latency_ms)}</span>
+          {/if}
+          {#if signHints.length > 0}
+            <div class="sign-strip">
+              <Icon name="key" size={12} />
+              <span class="sign-label">{$t('tools.deepTrace.signParams')}</span>
+              {#each signHints.slice(0, 3) as sh}
+                <Badge variant="warning" size="xs" mono>{sh.param_name}</Badge>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+    {/if}
+
+    {#if toolsMenuOpen}
+      <div class="toolchain-popover" role="dialog" aria-label={$t('ui.toolchain')}>
+        <div class="tc-pop-head">
+          <span class="tc-pop-title">{$t('tools.deepTrace.toolsStrip.label')}</span>
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="refresh"
+            loading={checkingTools}
+            disabled={checkingTools}
+            title={$t('tools.deepTrace.toolsStrip.refreshTitle')}
+            on:click={() => loadToolsStatus(true)}
+          />
+        </div>
+        <div class="tc-pop-list">
+          {#if checkingTools && !toolsStatus}
+            <div class="tc-probing">{$t('tools.deepTrace.toolsStrip.checking')}</div>
+          {:else if toolsStatus}
+            {#each TOOLCHAIN_ITEMS as tc (tc.key)}
+              {@const ok = Boolean(toolsStatus[tc.key])}
+              {@const ver = toolsStatus[tc.verKey]}
+              <div
+                class="tool-pill"
+                class:ready={ok}
+                title={ok ? `${toolsStatus[tc.pathKey] || tc.key}${ver ? ` · ${ver}` : ''}` : $t(tc.missKey)}
+              >
+                <Icon name={ok ? 'check-circle' : tc.missIcon} size={12} />
+                <span class="mono">{tc.key}</span>
+                <span class="tool-ver mono truncate">
+                  {ok ? (ver || $t('tools.deepTrace.toolsStrip.installed')) : $t('tools.deepTrace.toolsStrip.missing')}
+                </span>
+              </div>
             {/each}
-          </div>
-        {/if}
+          {/if}
+        </div>
+        <div class="tc-pop-foot">
+          <Badge variant="success" size="xs" dot>{$t('tools.deepTrace.toolsStrip.pureGoReady')}</Badge>
+        </div>
       </div>
     {/if}
 
@@ -2058,32 +2189,17 @@
       </div>
 
       {#if !result}
-        <div class="live-hits-bar">
-          <div class="live-hit">
-            <span class="hit-k">{$t('tools.deepTrace.metrics.dexStrings')}</span>
-            <span class="hit-v mono tabular-nums success">{liveCounts.dex_matches}</span>
-          </div>
-          <div class="live-hit">
-            <span class="hit-k">{$t('tools.deepTrace.metrics.javaRefs')}</span>
-            <span class="hit-v mono tabular-nums">{liveCounts.java_matches}</span>
-          </div>
-          <div class="live-hit">
-            <span class="hit-k">{$t('tools.deepTrace.metrics.nativeSo')}</span>
-            <span class="hit-v mono tabular-nums">{liveCounts.native_matches}</span>
-          </div>
-          <div class="live-hit">
-            <span class="hit-k">{$t('tools.deepTrace.metrics.callEdges')}</span>
-            <span class="hit-v mono tabular-nums accent">{liveCounts.graph_edges}</span>
-          </div>
-
-          {#if traceStatus === 'cancelled'}
-            <span class="state-banner warn">{$t('tools.deepTrace.cancelledBanner')}</span>
-          {:else if traceStatus === 'error' && traceError}
-            <span class="state-banner err truncate" title={clipText(traceError, 120)}>
-              {$t('tools.deepTrace.errorBanner', { error: traceError })}
-            </span>
-          {/if}
-        </div>
+        <MetricStrip items={liveHitItems} dense={true}>
+          <svelte:fragment slot="right">
+            {#if traceStatus === 'cancelled'}
+              <span class="state-banner warn">{$t('tools.deepTrace.cancelledBanner')}</span>
+            {:else if traceStatus === 'error' && traceError}
+              <span class="state-banner err truncate" title={clipText(traceError, 120)}>
+                {$t('tools.deepTrace.errorBanner', { error: traceError })}
+              </span>
+            {/if}
+          </svelte:fragment>
+        </MetricStrip>
       {/if}
 
       <div class="console-box">
@@ -2121,83 +2237,42 @@
 
   <!-- Trace Results -->
   {#if result}
-    <!-- Metrics Summary Strip -->
-    <section class="metrics-strip">
-      <div class="metric-card">
-        <span class="metric-label">{$t('tools.deepTrace.metrics.pipeline')}</span>
-        <span class="metric-val mono tabular-nums">{okStepsCount}/{result.steps?.length || 0}</span>
-      </div>
-      <div class="metric-card">
-        <span class="metric-label">{$t('tools.deepTrace.metrics.callEdges')}</span>
-        <span class="metric-val mono tabular-nums accent">{report?.graph?.edges?.length ?? result.call_graph?.length ?? 0}</span>
-      </div>
-      <div class="metric-card">
-        <span class="metric-label">{$t('tools.deepTrace.metrics.dexStrings')}</span>
-        <span class="metric-val mono tabular-nums success">{totalDexEvidenceCount}</span>
-      </div>
-      <div class="metric-card">
-        <span class="metric-label">{$t('tools.deepTrace.metrics.javaRefs')}</span>
-        <span class="metric-val mono tabular-nums">{result.java_trace?.length || 0}</span>
-      </div>
-      <div class="metric-card">
-        <span class="metric-label">{$t('tools.deepTrace.metrics.nativeSo')}</span>
-        <span class="metric-val mono tabular-nums">{result.native_trace?.length || 0}</span>
-      </div>
-      {#if elapsedMs > 0}
-        <div class="metric-card">
-          <span class="metric-label">{$t('tools.deepTrace.elapsedLabel')}</span>
-          <span class="metric-val mono tabular-nums">{formatElapsedClock(elapsedMs)}</span>
-        </div>
-      {/if}
-      <div class="tools-used">
-        <span class="metric-label">{$t('tools.deepTrace.metrics.engines')}</span>
-        <div class="tool-pills">
-          {#if result.tools_used?.length}
-            {#each result.tools_used as tool}
-              <Badge variant="info" size="xs" mono>{tool}</Badge>
-            {/each}
-          {:else}
-            <Badge variant="neutral" size="xs" mono>{$t('tools.deepTrace.metrics.pureGo')}</Badge>
-          {/if}
-        </div>
-      </div>
-    </section>
+    <!-- Sleek 32px MetricStrip -->
+    <div class="metrics-wrap">
+      <MetricStrip items={metricItems} compact={true}>
+        <svelte:fragment slot="right">
+          <div class="tools-used">
+            <span class="engines-label">{$t('tools.deepTrace.metrics.engines')}</span>
+            <div class="tool-pills">
+              {#if result.tools_used?.length}
+                {#each result.tools_used as tool}
+                  <Badge variant="info" size="xs" mono>{tool}</Badge>
+                {/each}
+              {:else}
+                <Badge variant="neutral" size="xs" mono>{$t('tools.deepTrace.metrics.pureGo')}</Badge>
+              {/if}
+            </div>
+          </div>
+        </svelte:fragment>
+      </MetricStrip>
+    </div>
 
-    <!-- Tabs & Inline Filter Bar -->
+    <!-- Tabs & Inline Search Bar -->
     <div class="tabs-bar">
-      <div class="tabs-list" role="tablist">
-        {#each tabs as tab (tab.id)}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeView === tab.id}
-            class="tab-btn"
-            class:active={activeView === tab.id}
-            on:click={() => (activeView = tab.id)}
-          >
-            <Icon name={tab.icon} size={13} />
-            <span>{tab.label}</span>
-            {#if tab.count !== null}
-              <span class="tab-count mono tabular-nums">{tab.count}</span>
-            {/if}
-          </button>
-        {/each}
-      </div>
+      <SegmentedTabs
+        items={tabs}
+        bind:active={activeView}
+        variant="underline"
+        size="sm"
+      />
 
       {#if activeView === 'dex' || activeView === 'java' || activeView === 'native'}
-        <div class="filter-box">
-          <Icon name="search" size={13} />
-          <input
-            type="text"
-            class="filter-input"
+        <div class="tabs-filter-wrap">
+          <SearchInput
             bind:value={filterQuery}
+            size="xs"
             placeholder={$t('tools.deepTrace.filterPlaceholder')}
           />
-          {#if filterQuery}
-            <button type="button" class="filter-clear" on:click={() => (filterQuery = '')} title={$t('tools.deepTrace.clearFilterTitle')}>
-              <Icon name="x" size={12} />
-            </button>
-          {/if}
         </div>
       {/if}
     </div>
@@ -2234,18 +2309,11 @@
                   </Badge>
                   <span class="exec-pkg mono">{result.package || packageName}</span>
                   <div class="exec-exports">
-                    <Button variant="primary" size="xs" icon="zap" on:click={hookTraceInFrida}>
-                      {$t('tools.deepTrace.report.hookInFrida')}
-                    </Button>
-                    <Button variant="secondary" size="xs" icon="cpu" on:click={() => emulateTraceInRELab()}>
-                      {$t('tools.deepTrace.report.emulateInRELab')}
-                    </Button>
-                    <Button variant="secondary" size="xs" icon="shield" on:click={() => scanProtectionInRELab()}>
-                      {$t('tools.deepTrace.report.scanProtection')}
-                    </Button>
-                    <Button variant="subtle" size="xs" icon="bookmark" on:click={pinTraceResultToNotes}>
-                      {$t('tools.deepTrace.report.pinToNotes')}
-                    </Button>
+                    <REHandoffBar
+                      actions={buildReportHandoffActions($t)}
+                      maxVisible={2}
+                      size="xs"
+                    />
                     <Button variant="secondary" size="xs" icon="copy" on:click={copyMarkdownReport}>
                       {$t('tools.deepTrace.report.copyMarkdown')}
                     </Button>
@@ -2351,50 +2419,12 @@
                         <div class="hop-evidence mono">{hop.evidence}</div>
                       {/if}
                       <div class="hop-actions">
-                        <Button
-                          variant="ghost"
+                        <REHandoffBar
+                          actions={buildOriginHopActions(hop, pinningBlackboard, $t)}
+                          maxVisible={3}
+                          align="left"
                           size="xs"
-                          icon="zap"
-                          on:click={() =>
-                            hookItemInFrida({
-                              isNative: hop.layer === 'native',
-                              soFile: hop.layer === 'native' ? (hop.file || hop.module || '') : '',
-                              symbol: hop.symbol || hop.title || '',
-                              title: `Origin · ${hop.title || hop.symbol || 'hop'}`,
-                              reason: hop.detail || hop.evidence || '',
-                            })}
-                        >
-                          {$t('traceGraph.handoffs.hookInFrida')}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          icon={hop.layer === 'native' ? 'cpu' : 'code'}
-                          on:click={() =>
-                            openItemInStaticRE({
-                              isNative: hop.layer === 'native',
-                              soFile: hop.layer === 'native' ? (hop.file || hop.module || '') : '',
-                              query: hop.symbol || hop.module || hop.title || '',
-                            })}
-                        >
-                          {$t('traceGraph.handoffs.openStaticRE')}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          icon="layers"
-                          disabled={pinningBlackboard}
-                          on:click={() =>
-                            pinItemTo3DBlackboard({
-                              title: `Origin · ${hop.title || hop.symbol || 'hop'}`,
-                              value: hop.symbol || hop.title || '',
-                              detail: [hop.file, hop.detail, hop.evidence].filter(Boolean).join('\n'),
-                              kind: hop.layer === 'http' ? 'endpoint' : 'symbol',
-                              phase: hop.layer === 'http' ? 'traffic' : 'static',
-                            })}
-                        >
-                          {$t('traceGraph.handoffs.pinBlackboard')}
-                        </Button>
+                        />
                       </div>
                     </div>
                   </div>
@@ -2464,9 +2494,12 @@
                       >
                         {$t('tools.deepTrace.report.filterEvidence')}
                       </Button>
-                      <Button variant="ghost" size="xs" icon="zap" on:click={() => hookModuleInFrida(mod)}>
-                        {$t('tools.deepTrace.report.hookModule')}
-                      </Button>
+                      <REHandoffBar
+                        actions={buildModuleHandoffActions(mod, $t)}
+                        maxVisible={2}
+                        align="left"
+                        size="xs"
+                      />
                     </div>
                   </div>
                 {/each}
@@ -2506,15 +2539,11 @@
                       <div class="prov-sample-cell">
                         <span class="prov-sample mono truncate" title={clipText(pp.sample_value, 100)}>{pp.sample_value || '—'}</span>
                         {#if pp.sample_value}
-                          <button
-                            type="button"
-                            class="prov-crypto-btn"
-                            title={$t('traceGraph.handoffs.identifyCryptoTitle', { val: clipText(pp.sample_value, 48) })}
-                            on:click={() => identifyValueInCryptoLab(pp.sample_value)}
-                          >
-                            <Icon name="key" size={11} />
-                            <span>{$t('traceGraph.handoffs.identifyCrypto')}</span>
-                          </button>
+                          <REHandoffBar
+                            actions={buildParamCryptoActions(pp, $t)}
+                            maxVisible={1}
+                            size="xs"
+                          />
                         {/if}
                       </div>
                       <button type="button" class="prov-hits-btn align-right" on:click={() => toggleParamExpand(pKey)}>
@@ -2536,14 +2565,23 @@
                                 <button
                                   type="button"
                                   class="mini-copy"
-                                  title={$t('common.actions.copy')}
-                                  on:click={() => copyToClipboard(ref.snippet || ref.symbol, translate('tools.deepTrace.toast.symbolCopied'))}
+                                  title={$t('ui.copy')}
+                                  on:click={() =>
+                                    copyTextWithFeedback(ref.snippet || ref.symbol, {
+                                      label: translate('tools.deepTrace.toast.symbolCopied'),
+                                    })}
                                 >
                                   <Icon name="copy" size={11} />
                                 </button>
                               </div>
                               {#if ref.snippet}
-                                <pre class="prov-ref-snip mono">{ref.snippet}</pre>
+                                <CodePayloadViewer
+                                  content={ref.snippet}
+                                  language={ref.source === 'java' ? 'java' : ref.source === 'native' ? 'asm' : 'text'}
+                                  compact={true}
+                                  maxHeight="180px"
+                                  wrap={true}
+                                />
                               {/if}
                             </div>
                           {/each}
@@ -2840,56 +2878,39 @@
                 {/if}
 
                 <div class="insp-actions">
-                  <Button
-                    variant="primary"
+                  <REHandoffBar
+                    actions={buildGraphNodeHandoffActions(selectedGraphNode, pinningBlackboard, $t)}
+                    maxVisible={2}
+                    align="left"
                     size="xs"
-                    icon="zap"
-                    on:click={() => hookGraphNodeInFrida(selectedGraphNode)}
-                  >
-                    {$t('traceGraph.handoffs.hookInFrida')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    icon={selectedGraphNode.layer === 'native' ? 'cpu' : 'code'}
-                    on:click={() => openGraphNodeInStaticRE(selectedGraphNode)}
-                  >
-                    {$t('traceGraph.handoffs.openStaticRE')}
-                  </Button>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon="layers"
-                    disabled={pinningBlackboard}
-                    on:click={() => pinGraphNodeToBlackboard(selectedGraphNode)}
-                  >
-                    {$t('traceGraph.handoffs.pinBlackboard')}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    icon="copy"
-                    on:click={() =>
-                      copyToClipboard(
-                        `${selectedGraphNode.label}${selectedGraphNode.sublabel ? `.${selectedGraphNode.sublabel}` : ''}`,
-                        translate('tools.deepTrace.toast.symbolCopied')
-                      )}
-                  >
-                    {$t('tools.deepTrace.graphInspector.copySymbol')}
-                  </Button>
-                  <Button variant="ghost" size="xs" icon="database" on:click={() => jumpToEvidence('dex', selectedGraphNode.label)}>
-                    {$t('tools.deepTrace.graphInspector.jumpDex')}
-                  </Button>
-                  {#if result.java_trace?.length > 0}
-                    <Button variant="ghost" size="xs" icon="file-code" on:click={() => jumpToEvidence('java', selectedGraphNode.label)}>
-                      {$t('tools.deepTrace.graphInspector.jumpJava')}
+                  />
+                  <div class="insp-nav-actions">
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon="copy"
+                      on:click={() =>
+                        copyTextWithFeedback(
+                          `${selectedGraphNode.label}${selectedGraphNode.sublabel ? `.${selectedGraphNode.sublabel}` : ''}`,
+                          { label: translate('tools.deepTrace.toast.symbolCopied') }
+                        )}
+                    >
+                      {$t('tools.deepTrace.graphInspector.copySymbol')}
                     </Button>
-                  {/if}
-                  {#if result.native_trace?.length > 0}
-                    <Button variant="ghost" size="xs" icon="cpu" on:click={() => jumpToEvidence('native', selectedGraphNode.label)}>
-                      {$t('tools.deepTrace.graphInspector.jumpNative')}
+                    <Button variant="ghost" size="xs" icon="database" on:click={() => jumpToEvidence('dex', selectedGraphNode.label)}>
+                      {$t('tools.deepTrace.graphInspector.jumpDex')}
                     </Button>
-                  {/if}
+                    {#if result.java_trace?.length > 0}
+                      <Button variant="ghost" size="xs" icon="file-code" on:click={() => jumpToEvidence('java', selectedGraphNode.label)}>
+                        {$t('tools.deepTrace.graphInspector.jumpJava')}
+                      </Button>
+                    {/if}
+                    {#if result.native_trace?.length > 0}
+                      <Button variant="ghost" size="xs" icon="cpu" on:click={() => jumpToEvidence('native', selectedGraphNode.label)}>
+                        {$t('tools.deepTrace.graphInspector.jumpNative')}
+                      </Button>
+                    {/if}
+                  </div>
                 </div>
               </div>
             {:else}
@@ -2906,15 +2927,12 @@
       <!-- ==================== UPGRADED DEX & XREFS TAB ==================== -->
       {:else if activeView === 'dex'}
         <div class="dex-subbar">
-          <button type="button" class="f-pill" class:active={dexSubView === 'all'} on:click={() => (dexSubView = 'all')}>
-            {$t('tools.deepTrace.dexTabs.all')} ({filteredDexXRefs.length + filteredDex.length})
-          </button>
-          <button type="button" class="f-pill" class:active={dexSubView === 'xrefs'} on:click={() => (dexSubView = 'xrefs')}>
-            {$t('tools.deepTrace.dexTabs.xrefs', { count: filteredDexXRefs.length })}
-          </button>
-          <button type="button" class="f-pill" class:active={dexSubView === 'strings'} on:click={() => (dexSubView = 'strings')}>
-            {$t('tools.deepTrace.dexTabs.strings', { count: filteredDex.length })}
-          </button>
+          <SegmentedTabs
+            items={dexSubTabs}
+            bind:active={dexSubView}
+            variant="pill"
+            size="xs"
+          />
         </div>
 
         <div class="cards-stack">
@@ -2931,66 +2949,22 @@
                     {/if}
                   </div>
                   <div class="ev-actions">
-                    <Button
-                      variant="secondary"
+                    <REHandoffBar
+                      actions={buildDexXrefActions(xr, pinningBlackboard, $t)}
+                      maxVisible={2}
                       size="xs"
-                      icon="zap"
-                      on:click={() =>
-                        hookItemInFrida({
-                          isNative: false,
-                          className: xr.class_name,
-                          methodName: xr.method_name,
-                          title: `DEX · ${xr.class_name.split('.').pop()}.${xr.method_name}`,
-                          reason: `${xr.dex_file || 'DEX'} · ${(xr.matched_terms || []).join(', ')}`,
-                        })}
-                    >
-                      {$t('traceGraph.handoffs.hookInFrida')}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      icon={xr.is_native && xr.loads_library?.length ? 'cpu' : 'code'}
-                      on:click={() =>
-                        openItemInStaticRE({
-                          isNative: Boolean(xr.is_native && xr.loads_library?.length),
-                          className: xr.class_name,
-                          methodName: xr.method_name,
-                          soFile: xr.loads_library?.[0] || '',
-                          query: xr.method_name || xr.class_name,
-                        })}
-                    >
-                      {$t('traceGraph.handoffs.openStaticRE')}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      icon="layers"
-                      disabled={pinningBlackboard}
-                      on:click={() =>
-                        pinItemTo3DBlackboard({
-                          title: `DEX XRef · ${xr.class_name.split('.').pop()}.${xr.method_name}`,
-                          value: `${xr.class_name}.${xr.method_name}${xr.descriptor || ''}`,
-                          detail: [
-                            xr.dex_file ? `DEX: ${xr.dex_file}` : '',
-                            xr.matched_terms?.length ? `Terms: ${xr.matched_terms.join(', ')}` : '',
-                            xr.loads_library?.length ? `Loads: ${xr.loads_library.join(', ')}` : '',
-                          ]
-                            .filter(Boolean)
-                            .join('\n'),
-                          kind: 'symbol',
-                          phase: 'static',
-                        })}
-                    >
-                      {$t('traceGraph.handoffs.pinBlackboard')}
-                    </Button>
+                    />
                     <Button
                       variant="ghost"
                       size="xs"
                       icon="copy"
-                      on:click={() => copyToClipboard(`${xr.class_name}.${xr.method_name}${xr.descriptor || ''}`, translate('tools.deepTrace.toast.symbolCopied'))}
-                    >
-                      {$t('common.actions.copy')}
-                    </Button>
+                      iconOnly={true}
+                      title={$t('ui.copy')}
+                      on:click={() =>
+                        copyTextWithFeedback(`${xr.class_name}.${xr.method_name}${xr.descriptor || ''}`, {
+                          label: translate('tools.deepTrace.toast.symbolCopied'),
+                        })}
+                    />
                   </div>
                 </div>
                 <div class="xref-sig mono">
@@ -3059,9 +3033,12 @@
                     variant="ghost"
                     size="xs"
                     icon="copy"
-                    on:click={() => copyToClipboard(dm.string, translate('tools.deepTrace.toast.dexCopied'))}
+                    on:click={() =>
+                      copyTextWithFeedback(dm.string, {
+                        label: translate('tools.deepTrace.toast.dexCopied'),
+                      })}
                   >
-                    {$t('common.actions.copy')}
+                    {$t('ui.copy')}
                   </Button>
                 </div>
                 <div class="dex-value mono">{dm.string}</div>
@@ -3110,71 +3087,34 @@
                     {/if}
                   </div>
                   <div class="ev-actions">
-                    <Button
-                      variant="secondary"
+                    <REHandoffBar
+                      actions={buildJavaRefActions(jr, pinningBlackboard, $t)}
+                      maxVisible={2}
                       size="xs"
-                      icon="zap"
-                      on:click={() =>
-                        hookItemInFrida({
-                          isNative: false,
-                          className: jr.class,
-                          methodName: jr.method,
-                          title: `Java · ${(jr.class || '').split('.').pop()}${jr.method ? `.${jr.method}` : ''}`,
-                          reason: `${jr.file || ''}${jr.line ? `:${jr.line}` : ''}`,
-                        })}
-                    >
-                      {$t('traceGraph.handoffs.hookInFrida')}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      icon="code"
-                      on:click={() =>
-                        openItemInStaticRE({
-                          isNative: false,
-                          className: jr.class,
-                          methodName: jr.method,
-                          query: jr.method || jr.class || jr.file,
-                        })}
-                    >
-                      {$t('traceGraph.handoffs.openStaticRE')}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      icon="layers"
-                      disabled={pinningBlackboard}
-                      on:click={() =>
-                        pinItemTo3DBlackboard({
-                          title: `Java · ${(jr.class || '').split('.').pop()}${jr.method ? `.${jr.method}` : ''}`,
-                          value: `${jr.class || ''}${jr.method ? `.${jr.method}()` : ''}`,
-                          detail: [
-                            jr.file ? `${jr.file}:${jr.line || ''}` : '',
-                            jr.annotation || '',
-                            jr.snippet ? jr.snippet.slice(0, 400) : '',
-                          ]
-                            .filter(Boolean)
-                            .join('\n'),
-                          kind: 'symbol',
-                          phase: 'static',
-                        })}
-                    >
-                      {$t('traceGraph.handoffs.pinBlackboard')}
-                    </Button>
+                    />
                     <Button
                       variant="ghost"
                       size="xs"
                       icon="copy"
+                      iconOnly={true}
+                      title={$t('ui.copy')}
                       on:click={() =>
-                        copyToClipboard(jr.snippet || `${jr.class}.${jr.method}`, translate('tools.deepTrace.toast.javaCopied'))}
-                    >
-                      {$t('common.actions.copy')}
-                    </Button>
+                        copyTextWithFeedback(jr.snippet || `${jr.class}.${jr.method}`, {
+                          label: translate('tools.deepTrace.toast.javaCopied'),
+                        })}
+                    />
                   </div>
                 </div>
                 <div class="ref-symbol mono">{jr.class}{jr.method ? `.${jr.method}()` : ''}</div>
                 {#if jr.snippet}
-                  <pre class="code-viewer mono">{jr.snippet}</pre>
+                  <CodePayloadViewer
+                    content={jr.snippet}
+                    language="java"
+                    lineNumbers={true}
+                    compact={true}
+                    maxHeight="280px"
+                    wrap={false}
+                  />
                 {/if}
                 {#if jr.native_methods?.length > 0}
                   <div class="native-methods-row">
@@ -3213,56 +3153,22 @@
                     {/if}
                   </div>
                   <div class="ev-actions">
-                    <Button variant="secondary" size="xs" icon="zap" on:click={() => hookNativeRefInFrida(nr)}>
-                      {$t('tools.deepTrace.report.hookModule')}
-                    </Button>
-                    <Button
-                      variant="secondary"
+                    <REHandoffBar
+                      actions={buildNativeRefActions(nr, pinningBlackboard, $t)}
+                      maxVisible={3}
                       size="xs"
-                      icon="code"
-                      on:click={() =>
-                        openItemInStaticRE({
-                          isNative: true,
-                          soFile: nr.so_file,
-                          query: nr.function || nr.so_file,
-                        })}
-                    >
-                      {$t('traceGraph.handoffs.openStaticRE')}
-                    </Button>
-                    <Button variant="secondary" size="xs" icon="cpu" on:click={() => emulateTraceInRELab(nr)}>
-                      {$t('tools.deepTrace.report.emulateNative')}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      icon="layers"
-                      disabled={pinningBlackboard}
-                      on:click={() =>
-                        pinItemTo3DBlackboard({
-                          title: `Native · ${(nr.so_file || '').split('/').pop()}!${nr.function}`,
-                          value: `${nr.so_file} :: ${nr.function}${nr.address ? ` (${nr.address})` : ''}`,
-                          detail: [
-                            nr.calls?.length ? `Calls: ${nr.calls.slice(0, 8).join(', ')}` : '',
-                            nr.strings?.length ? `Strings: ${nr.strings.slice(0, 6).join(', ')}` : '',
-                          ]
-                            .filter(Boolean)
-                            .join('\n'),
-                          kind: 'symbol',
-                          phase: 'static',
-                          artifactPath: nr.so_file || '',
-                        })}
-                    >
-                      {$t('traceGraph.handoffs.pinBlackboard')}
-                    </Button>
+                    />
                     <Button
                       variant="ghost"
                       size="xs"
                       icon="copy"
+                      iconOnly={true}
+                      title={$t('ui.copy')}
                       on:click={() =>
-                        copyToClipboard(`${nr.so_file} :: ${nr.function} (${nr.address || ''})`, translate('tools.deepTrace.toast.symbolCopied'))}
-                    >
-                      {$t('common.actions.copy')}
-                    </Button>
+                        copyTextWithFeedback(`${nr.so_file} :: ${nr.function} (${nr.address || ''})`, {
+                          label: translate('tools.deepTrace.toast.symbolCopied'),
+                        })}
+                    />
                   </div>
                 </div>
 
@@ -3290,8 +3196,15 @@
 
                 {#if nr.strings?.length > 0}
                   <div class="nr-group">
-                    <span class="ctx-label">{$t('tools.deepTrace.strings', { count: nr.strings.length })}</span>
-                    <pre class="code-viewer mono">{nr.strings.slice(0, 15).join('\n')}</pre>
+                    <CodePayloadViewer
+                      content={nr.strings.slice(0, 50).join('\n')}
+                      title={$t('tools.deepTrace.strings', { count: nr.strings.length })}
+                      language="strings"
+                      searchable={nr.strings.length > 8}
+                      compact={true}
+                      maxHeight="220px"
+                      wrap={true}
+                    />
                   </div>
                 {/if}
               </div>
@@ -3343,11 +3256,22 @@
                     <div>
                       <div class="apk-pkg mono">{result.apk_info.package || result.package}</div>
                       {#if result.apk_path}
-                        <div
-                          class="apk-path mono truncate"
-                          class:privacy-blur-target={$privacyConfig.enabled}
-                          title={clipText(maskTooltipPath(result.apk_path, $privacyConfig, { isDir: false }), 120)}
-                        >{maskLocalPath(result.apk_path, $privacyConfig, { isDir: false })}</div>
+                        <div class="apk-path-row">
+                          <span
+                            class="apk-path mono truncate"
+                            class:privacy-blur-target={$privacyConfig.enabled}
+                            title={clipText(maskTooltipPath(result.apk_path, $privacyConfig, { isDir: false }), 120)}
+                          >{maskLocalPath(result.apk_path, $privacyConfig, { isDir: false })}</span>
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            icon="external-link"
+                            iconOnly={true}
+                            title={$t('ui.openInSystem')}
+                            aria-label={$t('ui.reveal')}
+                            on:click={() => revealPathInSystem(result.apk_path)}
+                          />
+                        </div>
                       {/if}
                     </div>
                   </div>
@@ -3364,39 +3288,19 @@
                 {#if result.apk_info.so_files?.length > 0}
                   <div class="apk-sub">
                     <div class="apk-sub-label">{$t('tools.deepTrace.nativeLibraries', { count: result.apk_info.so_files.length })}</div>
-                    <div class="chip-wrap">
+                    <div class="so-list">
                       {#each result.apk_info.so_files as so}
-                        {@const soBase = String(so || '').split('/').pop() || so}
-                        <span class="so-chip-group">
-                          <button
-                            type="button"
-                            class="so-chip-main mono"
-                            title={$t('traceGraph.handoffs.soOpenStaticTitle', { so: soBase })}
-                            on:click={() =>
-                              openItemInStaticRE({
-                                isNative: true,
-                                soFile: so,
-                                query: soBase,
-                              })}
-                          >
+                        <div class="so-item">
+                          <span class="so-item-name mono truncate" title={so}>
                             <Icon name="cpu" size={11} />
-                            <span>{so}</span>
-                          </button>
-                          <button
-                            type="button"
-                            class="so-chip-hook"
-                            title={$t('traceGraph.handoffs.soHookFridaTitle', { so: soBase })}
-                            on:click={() =>
-                              hookItemInFrida({
-                                isNative: true,
-                                soFile: soBase,
-                                title: `Native · ${soBase}`,
-                                reason: `APK library ${so}`,
-                              })}
-                          >
-                            <Icon name="zap" size={11} />
-                          </button>
-                        </span>
+                            <span class="truncate">{so}</span>
+                          </span>
+                          <REHandoffBar
+                            actions={buildSoChipActions(so, $t)}
+                            maxVisible={2}
+                            size="xs"
+                          />
+                        </div>
                       {/each}
                     </div>
                   </div>
@@ -3439,45 +3343,48 @@
 
           {#if traceLogs.length > 0}
             <div class="section-block">
-              <div class="section-head-row">
-                <h3 class="section-heading">{$t('tools.deepTrace.traceLog')}</h3>
-                <Button variant="ghost" size="xs" icon="copy" on:click={copyConsoleLogs}>
-                  {$t('tools.deepTrace.copyLog')}
-                </Button>
-              </div>
-              <div class="log-stream cap-card mono">
-                {#each traceLogs as entry}
-                  <div class="log-line s-{entry.status}">
-                    <span class="log-time tabular-nums">[{formatElapsedClock(entry.elapsed_ms)}]</span>
-                    <span class="log-stage">[{stageLabel(entry.stage, $t)}]</span>
-                    <span class="log-msg">{entry.detail}</span>
-                  </div>
-                {/each}
-              </div>
+              <CodePayloadViewer
+                content={formattedTraceLogText}
+                title={$t('tools.deepTrace.traceLog')}
+                language="log"
+                tone="terminal"
+                filename={`${safeFileStem()}.log`}
+                searchable={true}
+                compact={true}
+                maxHeight="220px"
+                wrap={true}
+              />
             </div>
           {/if}
         </div>
 
       <!-- ==================== MERMAID TAB ==================== -->
       {:else if activeView === 'mermaid'}
-        <div class="doc-card cap-card">
-          <div class="doc-toolbar">
-            <span class="doc-title">{$t('tools.deepTrace.mermaidTitle')}</span>
-            <div class="doc-toolbar-actions">
-              {#if !result.mermaid}
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon="refresh"
-                  loading={loadingMermaid}
-                  disabled={loadingMermaid}
-                  on:click={fetchMermaidDiagram}
-                >
-                  {loadingMermaid ? $t('traceGraph.mermaid.fetching') : $t('traceGraph.mermaid.fetchBtn')}
-                </Button>
-              {/if}
+        <CodePayloadViewer
+          content={result.mermaid || ''}
+          title={$t('tools.deepTrace.mermaidTitle')}
+          language="mermaid"
+          filename={result.mermaid ? `${safeFileStem()}.mmd` : ''}
+          lineNumbers={true}
+          searchable={true}
+          wrap={true}
+          maxHeight="520px"
+          emptyText={$t('tools.deepTrace.noMermaid')}
+        >
+          <svelte:fragment slot="actions">
+            {#if !result.mermaid}
               <Button
                 variant="secondary"
+                size="xs"
+                icon="refresh"
+                loading={loadingMermaid}
+                disabled={loadingMermaid}
+                on:click={fetchMermaidDiagram}
+              >
+                {loadingMermaid ? $t('traceGraph.mermaid.fetching') : $t('traceGraph.mermaid.fetchBtn')}
+              </Button>
+              <Button
+                variant="ghost"
                 size="xs"
                 icon="copy"
                 loading={loadingMermaid}
@@ -3497,10 +3404,9 @@
               >
                 {$t('traceGraph.mermaid.saveBtn')}
               </Button>
-            </div>
-          </div>
-          <pre class="doc-pre mermaid-pre mono">{result.mermaid || $t('tools.deepTrace.noMermaid')}</pre>
-        </div>
+            {/if}
+          </svelte:fragment>
+        </CodePayloadViewer>
       {/if}
     </div>
   {:else if !tracing && traceStatus === 'idle'}
@@ -3556,6 +3462,183 @@
 </div>
 
 <style>
+  /* Shared typography, color & flex helpers */
+  .tc-probing,
+  .sign-label,
+  .hop-module,
+  .ev-offset,
+  .ctx-label {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+
+  .preview-meta, .stage-counter {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .log-empty,
+  .prov-no-refs,
+  .step-idx {
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+  }
+
+  .exec-pkg,
+  .hop-title,
+  .step-name,
+  .nr-func,
+  .prereq-name {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .hop-detail,
+  .insp-text,
+  .step-detail {
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+    line-height: 1.5;
+  }
+
+  .tc-pop-list,
+  .field,
+  .insp-block,
+  .dex-ctx-block,
+  .native-methods-row,
+  .nr-group {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .tc-pop-head, .field-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .summary-actions, .ev-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .options-row, .hop-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .exec-head-row, .hop-symbol-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .options-spacer, .hop-spacer {
+    flex: 1;
+  }
+
+  .summary-sep, .log-time {
+    color: var(--text-faint);
+    flex-shrink: 0;
+  }
+
+  .stepper-node.s-ok .node-icon,
+  .log-line.s-ok .log-msg,
+  .timeline-icon.s-ok {
+    color: var(--status-success);
+  }
+
+  .stepper-node.s-error .node-icon,
+  .state-banner.err,
+  .log-line.s-error .log-msg,
+  .timeline-icon.s-error {
+    color: var(--status-danger);
+  }
+
+  .stepper-node.s-cancelled .node-icon,
+  .state-banner.warn,
+  .log-line.s-cancelled .log-msg,
+  .timeline-icon.s-cancelled {
+    color: var(--status-warning);
+  }
+
+  .stepper-node.s-running .node-icon,
+  .stepper-node.s-running .node-sub,
+  .prov-expand-btn:hover {
+    color: var(--accent);
+  }
+
+  .log-line.s-skip .log-msg,
+  .timeline-icon.s-skip,
+  .ref-line {
+    color: var(--text-faint);
+  }
+
+  .icon-clear:hover,
+  .stepper-node.s-running .node-label,
+  .stepper-node.s-ok .node-label,
+  .collapse-toggle:hover {
+    color: var(--text-primary);
+  }
+
+  .dropdown-close:hover,
+  .dropdown-item:hover,
+  .mini-copy:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .inline-link:hover:not(:disabled), .symbol-link:hover {
+    text-decoration: underline;
+  }
+
+  .sub-block, .apk-sub {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .section-block, .timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .report-section, .cards-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .neighbor-list, .xref-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .chip-wrap, .insp-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .reasons-row,
+  .apk-badges,
+  .so-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
   .trace-page {
     display: flex;
     flex-direction: column;
@@ -3566,58 +3649,128 @@
 
   /* Configuration Panel */
   .config-panel {
+    position: relative;
+    z-index: var(--z-dropdown);
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-default);
-    padding: 10px 16px 12px;
+    padding: 9px 16px 10px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 8px;
     flex-shrink: 0;
   }
 
-  .tools-strip {
+  .config-panel.collapsed {
+    padding: 5px 14px;
+    gap: 6px;
+  }
+
+  .config-summary-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding-bottom: 8px;
-    border-bottom: 1px solid var(--border-subtle);
-    flex-wrap: wrap;
+    min-height: 28px;
+    min-width: 0;
   }
 
-  .tools-left,
-  .tools-right {
+  .summary-target {
     display: flex;
     align-items: center;
     gap: 7px;
-    flex-wrap: wrap;
+    min-width: 0;
+    flex: 1;
   }
 
-  .tools-label {
+  .summary-endpoint {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+    min-width: 0;
+  }
+
+  .summary-pkg {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+    max-width: 240px;
+    flex-shrink: 1;
+  }
+
+  .toolchain-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .toolchain-badge:hover, .toolchain-badge.active {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .toolchain-badge.all-ready {
+    border-color: var(--status-success-border);
+    background: var(--status-success-bg);
+    color: var(--status-success);
+  }
+
+  .tc-count {
+    font-size: 10.5px;
+    font-weight: 600;
+    opacity: 0.9;
+  }
+
+  .toolchain-popover {
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 14px;
+    width: 280px;
+    padding: 10px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-md);
+    z-index: var(--z-dropdown);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tc-pop-title {
     font-size: 10.5px;
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: var(--text-faint);
-  }
-
-  .tools-probing {
-    font-size: var(--text-xs);
     color: var(--text-muted);
   }
 
+  .tc-pop-foot {
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
   .tool-pill {
-    display: inline-flex;
+    display: flex;
     align-items: center;
-    gap: 5px;
-    height: 22px;
+    gap: 6px;
+    height: 24px;
     padding: 0 8px;
-    border-radius: var(--radius-full);
+    border-radius: var(--radius-sm);
     background: var(--bg-subtle);
     border: 1px solid var(--border-default);
     color: var(--text-muted);
     font-size: 11px;
-    max-width: 190px;
   }
 
   .tool-pill.ready {
@@ -3628,8 +3781,9 @@
 
   .tool-ver {
     font-size: 10px;
-    opacity: 0.8;
-    max-width: 96px;
+    opacity: 0.85;
+    margin-left: auto;
+    max-width: 145px;
   }
 
   .config-grid {
@@ -3637,12 +3791,6 @@
     align-items: flex-end;
     gap: 10px;
     flex-wrap: wrap;
-  }
-
-  .field {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
   }
 
   .flow-field {
@@ -3657,13 +3805,6 @@
 
   .action-field {
     flex-shrink: 0;
-  }
-
-  .field-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
   }
 
   .field-label {
@@ -3685,10 +3826,6 @@
     cursor: pointer;
     padding: 0;
     transition: opacity var(--transition-fast);
-  }
-
-  .inline-link:hover:not(:disabled) {
-    text-decoration: underline;
   }
 
   .inline-link:disabled {
@@ -3739,11 +3876,6 @@
     border-radius: var(--radius-xs);
   }
 
-  .dropdown-close:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
   .dropdown-list {
     max-height: 220px;
     overflow-y: auto;
@@ -3765,63 +3897,17 @@
     text-align: left;
   }
 
-  .dropdown-item:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .options-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-
-  .apk-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    height: 26px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
+  .opt-label {
     font-size: var(--text-xs);
-    cursor: pointer;
-    transition: all var(--transition-fast);
+    font-weight: 600;
+    color: var(--text-muted);
+    white-space: nowrap;
   }
 
-  .apk-toggle:hover {
-    border-color: var(--border-strong);
-    color: var(--text-primary);
-  }
-
-  .apk-toggle.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
-
-  .apk-badge {
-    max-width: 180px;
-    font-size: 10.5px;
-    opacity: 0.85;
-  }
-
-  .apk-inline-input {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex: 1;
+  .apk-picker-wrap {
+    flex: 1 1 260px;
     min-width: 220px;
-    max-width: 460px;
-  }
-
-  .apk-path-input {
-    flex: 1;
-    height: 26px;
-    font-size: var(--text-xs);
+    max-width: 480px;
   }
 
   .icon-clear {
@@ -3833,27 +3919,9 @@
     padding: 3px;
   }
 
-  .icon-clear:hover {
-    color: var(--text-primary);
-  }
-
-  .options-spacer {
-    flex: 1;
-  }
-
-  .force-check {
+  .force-wrap {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-    cursor: pointer;
-    user-select: none;
-  }
-
-  .force-check input {
-    accent-color: var(--accent);
-    cursor: pointer;
   }
 
   .flow-preview {
@@ -3874,12 +3942,6 @@
     min-width: 0;
   }
 
-  .preview-meta {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
   .sign-strip {
     display: inline-flex;
     align-items: center;
@@ -3888,11 +3950,6 @@
     border-left: 1px solid var(--border-default);
     color: var(--status-warning);
     flex-shrink: 0;
-  }
-
-  .sign-label {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
   }
 
   /* Progress Panel */
@@ -3934,12 +3991,6 @@
     display: inline-flex;
     color: var(--accent);
     animation: cap-spin 1s linear infinite;
-    flex-shrink: 0;
-  }
-
-  .stage-counter {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
     flex-shrink: 0;
   }
 
@@ -4079,31 +4130,10 @@
     animation: cap-spin 1s linear infinite;
   }
 
-  .stepper-node.s-running .node-icon {
-    color: var(--accent);
-  }
-
-  .stepper-node.s-ok .node-icon {
-    color: var(--status-success);
-  }
-
-  .stepper-node.s-error .node-icon {
-    color: var(--status-danger);
-  }
-
-  .stepper-node.s-cancelled .node-icon {
-    color: var(--status-warning);
-  }
-
   .node-label {
     font-size: 11px;
     font-weight: 600;
     color: var(--text-secondary);
-  }
-
-  .stepper-node.s-running .node-label,
-  .stepper-node.s-ok .node-label {
-    color: var(--text-primary);
   }
 
   .node-sub {
@@ -4111,59 +4141,10 @@
     color: var(--text-faint);
   }
 
-  .stepper-node.s-running .node-sub {
-    color: var(--accent);
-  }
-
-  .live-hits-bar {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .live-hit {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 6px;
-    padding: 3px 9px;
-    border-radius: var(--radius-xs);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .hit-k {
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .hit-v {
-    font-size: var(--text-xs);
-    font-weight: 700;
-    color: var(--text-primary);
-  }
-
-  .hit-v.success {
-    color: var(--status-success);
-  }
-
-  .hit-v.accent {
-    color: var(--accent);
-  }
-
   .state-banner {
-    margin-left: auto;
     font-size: var(--text-xs);
     font-weight: 500;
     max-width: 420px;
-  }
-
-  .state-banner.warn {
-    color: var(--status-warning);
-  }
-
-  .state-banner.err {
-    color: var(--status-danger);
   }
 
   .console-box {
@@ -4214,11 +4195,6 @@
     gap: 3px;
   }
 
-  .log-empty {
-    font-size: var(--text-xs);
-    color: var(--text-faint);
-  }
-
   .log-line {
     font-size: var(--text-xs);
     line-height: 1.5;
@@ -4227,78 +4203,29 @@
     color: var(--text-secondary);
   }
 
-  .log-time {
-    color: var(--text-faint);
-    flex-shrink: 0;
-  }
-
   .log-stage {
     color: var(--accent);
     flex-shrink: 0;
   }
 
-  .log-line.s-ok .log-msg {
-    color: var(--status-success);
-  }
-
-  .log-line.s-skip .log-msg {
-    color: var(--text-faint);
-  }
-
-  .log-line.s-cancelled .log-msg {
-    color: var(--status-warning);
-  }
-
-  .log-line.s-error .log-msg {
-    color: var(--status-danger);
-  }
-
-  /* Metrics Strip */
-  .metrics-strip {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 16px;
-    background: var(--bg-surface);
+  /* Metrics Strip & Tabs Bar */
+  .metrics-wrap {
+    padding: 5px 14px 4px;
+    background: var(--bg-header);
     border-bottom: 1px solid var(--border-subtle);
-    flex-wrap: wrap;
     flex-shrink: 0;
   }
 
-  .metric-card {
-    display: flex;
-    align-items: baseline;
-    gap: 6px;
-    padding: 4px 10px;
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-  }
-
-  .metric-label {
-    font-size: var(--text-xs);
+  .engines-label {
+    font-size: 11px;
     color: var(--text-muted);
-  }
-
-  .metric-val {
-    font-size: var(--text-sm);
-    font-weight: 700;
-    color: var(--text-primary);
-  }
-
-  .metric-val.accent {
-    color: var(--accent);
-  }
-
-  .metric-val.success {
-    color: var(--status-success);
+    font-weight: 500;
   }
 
   .tools-used {
-    margin-left: auto;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
   }
 
   .tool-pills {
@@ -4307,104 +4234,21 @@
     flex-wrap: wrap;
   }
 
-  /* Tabs Bar */
   .tabs-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 0 16px;
+    padding: 2px 14px 0;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-default);
     flex-shrink: 0;
   }
 
-  .tabs-list {
-    display: flex;
-    align-items: center;
-    gap: 2px;
-    overflow-x: auto;
-  }
-
-  .tab-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 38px;
-    padding: 0 11px;
-    border: none;
-    border-bottom: 2px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: color var(--transition-fast), border-color var(--transition-fast);
-  }
-
-  .tab-btn:hover {
-    color: var(--text-primary);
-  }
-
-  .tab-btn.active {
-    color: var(--accent);
-    border-bottom-color: var(--accent);
-  }
-
-  .tab-count {
-    font-size: 10px;
-    padding: 1px 5px;
-    border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    color: var(--text-muted);
-  }
-
-  .tab-btn.active .tab-count {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .filter-box {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    height: 26px;
-    padding: 0 8px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    color: var(--text-muted);
+  .tabs-filter-wrap {
     width: 210px;
     flex-shrink: 0;
-  }
-
-  .filter-box:focus-within {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
-  .filter-input {
-    border: none;
-    background: transparent;
-    outline: none;
-    font-size: var(--text-xs);
-    color: var(--text-primary);
-    flex: 1;
-    min-width: 0;
-  }
-
-  .filter-clear {
-    border: none;
-    background: transparent;
-    color: var(--text-faint);
-    cursor: pointer;
-    display: flex;
-    padding: 1px;
-  }
-
-  .filter-clear:hover {
-    color: var(--text-primary);
+    padding-bottom: 3px;
   }
 
   /* Main Results Viewport */
@@ -4497,19 +4341,6 @@
     gap: 10px;
   }
 
-  .exec-head-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-
-  .exec-pkg {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
   .exec-exports {
     margin-left: auto;
     display: flex;
@@ -4537,12 +4368,6 @@
     font-weight: 500;
   }
 
-  .reasons-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
   .reason-pill {
     display: inline-flex;
     align-items: center;
@@ -4553,12 +4378,6 @@
     border: 1px solid var(--border-subtle);
     color: var(--text-muted);
     font-size: 11px;
-  }
-
-  .report-section {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
   }
 
   .section-title-block h3 {
@@ -4577,7 +4396,6 @@
   .origin-timeline {
     display: flex;
     flex-direction: column;
-    gap: 0;
   }
 
   .origin-hop {
@@ -4627,35 +4445,6 @@
     gap: 6px;
   }
 
-  .hop-head {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .hop-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .hop-module {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-  }
-
-  .hop-spacer {
-    flex: 1;
-  }
-
-  .hop-symbol-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-
   .symbol-link {
     border: none;
     background: transparent;
@@ -4668,20 +4457,10 @@
     word-break: break-all;
   }
 
-  .symbol-link:hover {
-    text-decoration: underline;
-  }
-
   .hop-file {
     font-size: 11px;
     color: var(--text-faint);
     max-width: 340px;
-  }
-
-  .hop-detail {
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-    line-height: 1.5;
   }
 
   .hop-evidence {
@@ -4692,6 +4471,15 @@
     border-radius: var(--radius-xs);
     padding: 5px 8px;
     word-break: break-all;
+  }
+
+  .hop-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    padding-top: 5px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   /* Modules Matrix */
@@ -4750,6 +4538,7 @@
     margin-top: auto;
     padding-top: 6px;
     border-top: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
   }
 
   /* Parameter Provenance Table */
@@ -4757,8 +4546,7 @@
     overflow: hidden;
   }
 
-  .prov-thead,
-  .prov-row {
+  .prov-thead, .prov-row {
     display: grid;
     grid-template-columns: 1.4fr 86px 96px 1.6fr 84px;
     align-items: center;
@@ -4786,11 +4574,7 @@
 
   .prov-row {
     width: 100%;
-    border: none;
-    background: transparent;
     color: var(--text-primary);
-    text-align: left;
-    cursor: pointer;
     font-size: var(--text-xs);
     transition: background var(--transition-fast);
   }
@@ -4868,22 +4652,25 @@
     border-radius: var(--radius-xs);
   }
 
-  .mini-copy:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
+  .prov-expand-btn, .prov-hits-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    cursor: pointer;
+    text-align: left;
+    color: inherit;
   }
 
-  .prov-ref-snip {
-    margin: 0;
-    font-size: 11px;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-all;
+  .prov-sample-cell {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
   }
 
-  .prov-no-refs {
-    font-size: var(--text-xs);
-    color: var(--text-faint);
+  .prov-sample-cell .prov-sample {
+    flex: 1;
+    min-width: 0;
   }
 
   /* Request Anatomy & Security Posture */
@@ -4952,12 +4739,6 @@
     font-size: var(--text-xs);
     font-weight: 600;
     color: var(--text-primary);
-  }
-
-  .sub-block {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
   }
 
   .sub-k {
@@ -5031,12 +4812,6 @@
     gap: 12px;
   }
 
-  .insp-badges {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-  }
-
   .insp-symbol-box {
     padding: 8px 10px;
     border-radius: var(--radius-sm);
@@ -5056,24 +4831,6 @@
     color: var(--accent);
     margin-top: 2px;
     word-break: break-all;
-  }
-
-  .insp-block {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-
-  .insp-text {
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-    line-height: 1.5;
-  }
-
-  .neighbor-list {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
   }
 
   .neighbor-btn {
@@ -5098,43 +4855,25 @@
 
   .insp-actions {
     display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
+    flex-direction: column;
+    gap: 6px;
     padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
   }
 
-  /* ==================== DEX XREFS & EVIDENCE TABS ==================== */
+  .insp-nav-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  /* ==================== DEX, EVIDENCE & PIPELINE TABS ==================== */
   .dex-subbar {
     display: flex;
     align-items: center;
     gap: 6px;
     margin-bottom: 12px;
     flex-wrap: wrap;
-  }
-
-  .f-pill {
-    padding: 3px 9px;
-    height: 24px;
-    font-size: 11px;
-    font-weight: 500;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-default);
-    background: var(--bg-surface);
-    color: var(--text-muted);
-    cursor: pointer;
-    transition: all var(--transition-fast);
-  }
-
-  .f-pill:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  .f-pill.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
   }
 
   .xref-sig {
@@ -5157,29 +4896,11 @@
     font-size: var(--text-xs);
   }
 
-  .xref-row {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
   .steps-layout {
     display: flex;
     flex-direction: column;
     gap: 18px;
     max-width: 980px;
-  }
-
-  .section-block {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .section-head-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
   }
 
   .section-heading {
@@ -5188,12 +4909,6 @@
     text-transform: uppercase;
     letter-spacing: 0.06em;
     color: var(--text-muted);
-  }
-
-  .timeline {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
   }
 
   .timeline-card {
@@ -5211,22 +4926,6 @@
     flex-shrink: 0;
   }
 
-  .timeline-icon.s-ok {
-    color: var(--status-success);
-  }
-
-  .timeline-icon.s-skip {
-    color: var(--text-faint);
-  }
-
-  .timeline-icon.s-cancelled {
-    color: var(--status-warning);
-  }
-
-  .timeline-icon.s-error {
-    color: var(--status-danger);
-  }
-
   .timeline-main {
     flex: 1;
     min-width: 0;
@@ -5241,30 +4940,13 @@
     gap: 8px;
   }
 
-  .step-idx {
-    font-size: var(--text-xs);
-    color: var(--text-faint);
-  }
-
-  .step-name {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
   .step-dur {
     margin-left: auto;
     font-size: var(--text-xs);
     color: var(--text-muted);
   }
 
-  .step-detail {
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-    line-height: 1.5;
-  }
-
-  /* APK Card */
+  /* APK Card & Evidence Cards */
   .apk-card {
     padding: 14px;
     display: flex;
@@ -5306,24 +4988,22 @@
     color: var(--text-primary);
   }
 
+  .apk-path-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
   .apk-path {
     font-size: var(--text-xs);
     color: var(--text-muted);
-    max-width: 460px;
-  }
-
-  .apk-badges {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
+    max-width: 440px;
   }
 
   .apk-sub {
     padding-top: 10px;
     border-top: 1px solid var(--border-subtle);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
   }
 
   .apk-sub-label {
@@ -5346,16 +5026,6 @@
     width: fit-content;
   }
 
-  .collapse-toggle:hover {
-    color: var(--text-primary);
-  }
-
-  .chip-wrap {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-  }
-
   .mono-chip {
     font-family: var(--font-mono);
     font-size: 11px;
@@ -5365,12 +5035,6 @@
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
     word-break: break-all;
-  }
-
-  .cards-stack {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
   }
 
   .evidence-card {
@@ -5396,18 +5060,6 @@
     color: var(--text-muted);
   }
 
-  .ev-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-
-  .ev-offset {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-  }
-
   .dex-value {
     font-size: var(--text-sm);
     color: var(--status-success);
@@ -5418,27 +5070,10 @@
     word-break: break-all;
   }
 
-  .dex-ctx-block,
-  .native-methods-row,
-  .nr-group {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-
-  .ctx-label {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-  }
-
   .ref-file {
     font-size: var(--text-xs);
     color: var(--accent);
     font-weight: 500;
-  }
-
-  .ref-line {
-    color: var(--text-faint);
   }
 
   .ref-symbol {
@@ -5446,59 +5081,28 @@
     color: var(--text-secondary);
   }
 
-  .nr-func {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .code-viewer {
-    font-size: var(--text-xs);
-    line-height: 1.6;
-    color: var(--text-primary);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-sm);
-    padding: 10px 12px;
-    overflow-x: auto;
-    margin: 0;
-  }
-
-  .doc-card {
-    overflow: hidden;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .doc-toolbar {
-    display: flex;
+  .so-item {
+    display: inline-flex;
     align-items: center;
-    justify-content: space-between;
-    padding: 9px 14px;
-    background: var(--bg-elevated);
-    border-bottom: 1px solid var(--border-subtle);
+    gap: 8px;
+    padding: 3px 6px 3px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    max-width: 100%;
   }
 
-  .doc-title {
-    font-size: var(--text-xs);
-    font-weight: 600;
+  .so-item-name {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
     color: var(--text-secondary);
+    max-width: 240px;
+    min-width: 0;
   }
 
-  .doc-pre {
-    padding: 14px;
-    font-size: var(--text-xs);
-    line-height: 1.65;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
-    word-break: break-word;
-    margin: 0;
-  }
-
-  .mermaid-pre {
-    color: var(--status-success);
-  }
-
+  /* Onboarding, Device Picker & Breakthrough Banner */
   .onboarding-wrap {
     flex: 1;
     overflow-y: auto;
@@ -5550,19 +5154,12 @@
     gap: 6px;
   }
 
-  .prereq-name {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
   .prereq-desc {
     font-size: var(--text-xs);
     color: var(--text-muted);
     line-height: 1.45;
   }
 
-  /* Multi-device picker controls inside app dropdown */
   .dropdown-dev-select {
     height: 22px;
     max-width: 155px;
@@ -5585,7 +5182,6 @@
     text-align: center;
   }
 
-  /* Breakthrough Context Banner */
   .bt-ctx-banner {
     display: flex;
     flex-direction: column;
@@ -5708,111 +5304,6 @@
 
   .bt-chip:hover {
     filter: brightness(1.08);
-  }
-
-  /* Origin chain & Provenance interactive handoffs */
-  .hop-actions {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    flex-wrap: wrap;
-    padding-top: 5px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .prov-expand-btn,
-  .prov-hits-btn {
-    border: none;
-    background: transparent;
-    padding: 0;
-    cursor: pointer;
-    text-align: left;
-    color: inherit;
-  }
-
-  .prov-expand-btn:hover {
-    color: var(--accent);
-  }
-
-  .prov-sample-cell {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .prov-sample-cell .prov-sample {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .prov-crypto-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    height: 20px;
-    padding: 0 6px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--accent);
-    font-size: 10px;
-    font-weight: 600;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .prov-crypto-btn:hover {
-    background: var(--accent);
-    color: var(--bg-app);
-  }
-
-  /* Interactive APK .so chips */
-  .so-chip-group {
-    display: inline-flex;
-    align-items: stretch;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
-    overflow: hidden;
-  }
-
-  .so-chip-main,
-  .so-chip-hook {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11px;
-    cursor: pointer;
-    padding: 2px 7px;
-    transition: background var(--transition-fast), color var(--transition-fast);
-  }
-
-  .so-chip-main:hover {
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .so-chip-hook {
-    padding: 2px 6px;
-    border-left: 1px solid var(--border-subtle);
-    color: var(--status-warning);
-  }
-
-  .so-chip-hook:hover {
-    background: var(--status-warning-bg);
-    color: var(--status-warning);
-  }
-
-  .doc-toolbar-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
   }
 
   @media (max-width: 1060px) {

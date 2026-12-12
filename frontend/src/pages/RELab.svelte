@@ -618,7 +618,7 @@
   ]
 
   $: toolchainReadyCount = toolchainPills.filter((p) => p.ready).length
-  $: toolchainSummaryTooltip = toolchainPills.map((p) => tooltipForTool(p)).join('\n')
+  $: toolchainSummaryTooltip = toolchainPills.map((p) => tooltipForTool(p, $privacyConfig)).join('\n')
 
   // Reactive SegmentedTabs & MetricStrip definitions (reactive to $t)
   $: staticSubTabs = [
@@ -1707,11 +1707,12 @@
     return nativeMode === 'ios' ? analyzeIOSBinary() : analyzeBinary()
   }
 
-  function tooltipForTool(pill) {
+  function tooltipForTool(pill, privCfg) {
     const info = pill.info
     if (!info) return `${pill.label}`
     if (pill.ready) {
-      return `${pill.label}: ${info.version || 'OK'}${info.path ? ` (${info.path})` : ''}`
+      const maskedPath = info.path ? maskLocalPath(info.path, privCfg, { forceTextRedact: true }) : ''
+      return `${pill.label}: ${info.version || 'OK'}${maskedPath ? ` (${maskedPath})` : ''}`
     }
     return `${pill.label}: ${info.issue || 'Missing'}${info.install ? ` — ${info.install}` : ''}`
   }

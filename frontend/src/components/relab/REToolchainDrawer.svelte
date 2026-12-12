@@ -1,6 +1,7 @@
 <script>
   import { createEventDispatcher } from 'svelte'
   import { t } from '../../lib/i18n.js'
+  import { privacyConfig, maskLocalPath } from '../../lib/privacyState.js'
   import Icon from '../Icon.svelte'
   import Badge from '../Badge.svelte'
   import Button from '../Button.svelte'
@@ -27,11 +28,17 @@
 
   const dispatch = createEventDispatcher()
 
-  function tooltipForTool(pill) {
+  function maskPath(p, privCfg, opts = {}) {
+    if (!p) return ''
+    return maskLocalPath(p, privCfg, opts)
+  }
+
+  function tooltipForTool(pill, privCfg) {
     const info = pill?.info
     if (!info) return String(pill?.label || '')
     if (pill.ready) {
-      return `${pill.label}: ${info.version || 'OK'}${info.path ? ` (${info.path})` : ''}`
+      const maskedPath = info.path ? maskLocalPath(info.path, privCfg, { forceTextRedact: true }) : ''
+      return `${pill.label}: ${info.version || 'OK'}${maskedPath ? ` (${maskedPath})` : ''}`
     }
     return `${pill.label}: ${info.issue || 'Missing'}${info.install ? ` — ${info.install}` : ''}`
   }
@@ -185,10 +192,10 @@
 
       <div class="tc-detail-row">
         {#each pills as pill (pill.key)}
-          <div class="tc-stat-chip" title={tooltipForTool(pill)}>
+          <div class="tc-stat-chip" title={tooltipForTool(pill, $privacyConfig)}>
             <Badge variant={pill.ready ? 'success' : 'neutral'} size="xs" dot>{pill.label}</Badge>
             <span class="mono truncate">
-              {pill.info?.version || pill.info?.issue || '—'}{#if (pill.key === 'qiling' || pill.key === 'angr') && pill.ready && pill.info?.path} · {pill.info.path}{/if}
+              {pill.info?.version || pill.info?.issue || '—'}{#if (pill.key === 'qiling' || pill.key === 'angr') && pill.ready && pill.info?.path} · {maskPath(pill.info.path, $privacyConfig, { forceTextRedact: true })}{/if}
             </span>
           </div>
         {/each}
@@ -214,7 +221,7 @@
 
     <svelte:fragment slot="footer">
       <span class="tc-foot-hint mono truncate">
-        javac: {toolchain?.javac_path || '—'} · qiling: {toolchain?.qiling?.path || toolchain?.python?.path || '—'} · angr: {toolchain?.angr?.path || toolchain?.python?.path || '—'}
+        javac: {maskPath(toolchain?.javac_path, $privacyConfig, { forceTextRedact: true }) || '—'} · qiling: {maskPath(toolchain?.qiling?.path || toolchain?.python?.path, $privacyConfig, { forceTextRedact: true }) || '—'} · angr: {maskPath(toolchain?.angr?.path || toolchain?.python?.path, $privacyConfig, { forceTextRedact: true }) || '—'}
       </span>
       <div class="tc-foot-spacer"></div>
       <Button variant="secondary" size="xs" icon="refresh" loading={probing} on:click={() => dispatch('reprobe')}>

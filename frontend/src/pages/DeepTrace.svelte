@@ -821,11 +821,13 @@
     })
   }
 
-  function safeFileStem() {
-    const pkg = (result?.package || packageName || 'app').replace(/[^a-zA-Z0-9._-]+/g, '_')
-    const fid = (result?.flow_id || selectedFlowId || 'flow').replace(/[^a-zA-Z0-9._-]+/g, '_')
+  function safeFileStem(res = result, pkgName = packageName, flowId = selectedFlowId) {
+    const pkg = (res?.package || pkgName || 'app').replace(/[^a-zA-Z0-9._-]+/g, '_')
+    const fid = (res?.flow_id || flowId || 'flow').replace(/[^a-zA-Z0-9._-]+/g, '_')
     return `deeptrace-${pkg}-${fid}`
   }
+
+  $: traceFileStem = safeFileStem(result, packageName, selectedFlowId)
 
   function copyMarkdownReport() {
     const md = result?.report?.markdown || result?.summary || ''
@@ -3348,7 +3350,7 @@
                 title={$t('tools.deepTrace.traceLog')}
                 language="log"
                 tone="terminal"
-                filename={`${safeFileStem()}.log`}
+                filename={`${traceFileStem}.log`}
                 searchable={true}
                 compact={true}
                 maxHeight="220px"
@@ -3364,7 +3366,7 @@
           content={result.mermaid || ''}
           title={$t('tools.deepTrace.mermaidTitle')}
           language="mermaid"
-          filename={result.mermaid ? `${safeFileStem()}.mmd` : ''}
+          filename={result.mermaid ? `${traceFileStem}.mmd` : ''}
           lineNumbers={true}
           searchable={true}
           wrap={true}

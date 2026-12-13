@@ -144,6 +144,18 @@ func ValidateBaseURL(raw string) (*url.URL, error) {
 
 // Complete executes one non-streaming chat completion request against profile.
 func (c *Client) Complete(ctx context.Context, profile ProviderConfig, systemPrompt, userPrompt string) (*CompletionResponse, error) {
+	return c.CompleteWithImages(ctx, profile, systemPrompt, userPrompt, nil)
+}
+
+// CompleteWithImages executes one non-streaming chat completion request with
+// optional multimodal image attachments on the user turn.
+func (c *Client) CompleteWithImages(ctx context.Context, profile ProviderConfig, systemPrompt, userPrompt string, images []ImageAttachment) (*CompletionResponse, error) {
+	return c.CompleteMessages(ctx, profile, buildSystemUserMessages(systemPrompt, userPrompt, images))
+}
+
+// CompleteMessages executes one non-streaming multi-message (and optional
+// multimodal image) chat completion request against profile.
+func (c *Client) CompleteMessages(ctx context.Context, profile ProviderConfig, messages []Message) (*CompletionResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -153,7 +165,11 @@ func (c *Client) Complete(ctx context.Context, profile ProviderConfig, systemPro
 	if err != nil {
 		return nil, err
 	}
-	return c.completeOnce(ctx, p, baseURL, systemPrompt, userPrompt, secrets)
+	prepared, err := prepareMessagesForRequest(messages)
+	if err != nil {
+		return nil, sanitizeProviderError(err, secrets...)
+	}
+	return c.completeOnceMessagesStream(ctx, p, baseURL, prepared, secrets, nil)
 }
 
 // CompleteResilient executes a chat completion request with automatic retries
@@ -164,12 +180,31 @@ func (c *Client) CompleteResilient(ctx context.Context, profile ProviderConfig, 
 	return c.CompleteResilientStream(ctx, profile, systemPrompt, userPrompt, policy, nil)
 }
 
+// CompleteResilientWithImages executes a resilient chat completion request with
+// optional multimodal image attachments on the user turn.
+func (c *Client) CompleteResilientWithImages(ctx context.Context, profile ProviderConfig, systemPrompt, userPrompt string, images []ImageAttachment, policy RetryPolicy) (*CompletionResponse, error) {
+	return c.CompleteMessagesResilientStream(ctx, profile, buildSystemUserMessages(systemPrompt, userPrompt, images), policy, nil)
+}
+
+// CompleteMessagesResilient executes a resilient multi-message (and optional
+// multimodal) chat completion request.
+func (c *Client) CompleteMessagesResilient(ctx context.Context, profile ProviderConfig, messages []Message, policy RetryPolicy) (*CompletionResponse, error) {
+	return c.CompleteMessagesResilientStream(ctx, profile, messages, policy, nil)
+}
+
 // CompleteResilientStream executes a chat completion request with SSE / NDJSON
 // streaming when supported by the provider and onDelta != nil, transparently
 // falling back to standard JSON parsing when the endpoint responds with
 // application/json or when onDelta == nil. Full retry, backoff, timeout floor,
 // max_tokens step-down, and secret-redaction semantics match CompleteResilient.
 func (c *Client) CompleteResilientStream(ctx context.Context, profile ProviderConfig, systemPrompt, userPrompt string, policy RetryPolicy, onDelta StreamDeltaFunc) (*CompletionResponse, error) {
+	return c.CompleteMessagesResilientStream(ctx, profile, buildSystemUserMessages(systemPrompt, userPrompt, nil), policy, onDelta)
+}
+
+// CompleteMessagesResilientStream executes a resilient, optionally streaming
+// chat completion request from a structured slice of Message turns (supporting
+// multimodal ImageAttachment entries on user messages).
+func (c *Client) CompleteMessagesResilientStream(ctx context.Context, profile ProviderConfig, messages []Message, policy RetryPolicy, onDelta StreamDeltaFunc) (*CompletionResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -186,6 +221,10 @@ func (c *Client) CompleteResilientStream(ctx context.Context, profile ProviderCo
 	if err != nil {
 		return nil, err
 	}
+	prepared, err := prepareMessagesForRequest(messages)
+	if err != nil {
+		return nil, sanitizeProviderError(err, secrets...)
+	}
 
 	transientRetries := 0
 	retryAttempt := 0
@@ -194,7 +233,7 @@ func (c *Client) CompleteResilientStream(ctx context.Context, profile ProviderCo
 			return nil, sanitizeProviderError(ctx.Err(), secrets...)
 		}
 
-		resp, err := c.completeOnceStream(ctx, p, baseURL, systemPrompt, userPrompt, secrets, onDelta)
+		resp, err := c.completeOnceMessagesStream(ctx, p, baseURL, prepared, secrets, onDelta)
 		if err == nil {
 			return resp, nil
 		}
@@ -485,11 +524,189 @@ func computeBackoffWithJitter(base, maxDelay time.Duration, attempt int) time.Du
 	return jittered
 }
 
+func buildSystemUserMessages(systemPrompt, userPrompt string, images []ImageAttachment) []Message {
+	return []Message{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: userPrompt, Images: images},
+	}
+}
+
+func prepareMessagesForRequest(messages []Message) ([]Message, error) {
+	if len(messages) == 0 {
+		return nil, errors.New("at least one chat message is required")
+	}
+	out := make([]Message, len(messages))
+	totalImages := 0
+	var totalBytes int64
+	for i, msg := range messages {
+		role := strings.ToLower(strings.TrimSpace(msg.Role))
+		if role == "" {
+			role = "user"
+		}
+		var cleanImgs []ImageAttachment
+		if len(msg.Images) > 0 {
+			var err error
+			cleanImgs, err = SanitizeImageAttachments(msg.Images)
+			if err != nil {
+				return nil, err
+			}
+			totalImages += len(cleanImgs)
+			if totalImages > MaxImageAttachments {
+				return nil, fmt.Errorf("too many image attachments across messages: %d (max %d)", totalImages, MaxImageAttachments)
+			}
+			for _, img := range cleanImgs {
+				totalBytes += img.SizeBytes
+			}
+			if totalBytes > MaxImageTotalDecodedBytes {
+				return nil, fmt.Errorf("total image attachment size %d exceeds maximum %d bytes (12 MiB)", totalBytes, MaxImageTotalDecodedBytes)
+			}
+		}
+		out[i] = Message{
+			Role:    role,
+			Content: msg.Content,
+			Images:  cleanImgs,
+		}
+	}
+	return out, nil
+}
+
+func serializeOpenAIMessages(messages []Message) []map[string]any {
+	out := make([]map[string]any, 0, len(messages))
+	for _, msg := range messages {
+		if len(msg.Images) == 0 {
+			out = append(out, map[string]any{
+				"role":    msg.Role,
+				"content": msg.Content,
+			})
+			continue
+		}
+		parts := make([]map[string]any, 0, 1+len(msg.Images))
+		parts = append(parts, map[string]any{
+			"type": "text",
+			"text": msg.Content,
+		})
+		for _, img := range msg.Images {
+			parts = append(parts, map[string]any{
+				"type": "image_url",
+				"image_url": map[string]string{
+					"url": "data:" + img.MimeType + ";base64," + img.DataBase64,
+				},
+			})
+		}
+		out = append(out, map[string]any{
+			"role":    msg.Role,
+			"content": parts,
+		})
+	}
+	return out
+}
+
+func serializeAnthropicPayload(messages []Message) (systemPrompt string, out []map[string]any) {
+	var sysParts []string
+	out = make([]map[string]any, 0, len(messages))
+	for _, msg := range messages {
+		if msg.Role == "system" {
+			if strings.TrimSpace(msg.Content) != "" {
+				sysParts = append(sysParts, msg.Content)
+			}
+			continue
+		}
+		role := msg.Role
+		if role != "assistant" {
+			role = "user"
+		}
+		if len(msg.Images) == 0 {
+			out = append(out, map[string]any{
+				"role":    role,
+				"content": msg.Content,
+			})
+			continue
+		}
+		blocks := make([]map[string]any, 0, 1+len(msg.Images))
+		blocks = append(blocks, map[string]any{
+			"type": "text",
+			"text": msg.Content,
+		})
+		for _, img := range msg.Images {
+			blocks = append(blocks, map[string]any{
+				"type": "image",
+				"source": map[string]string{
+					"type":       "base64",
+					"media_type": img.MimeType,
+					"data":       img.DataBase64,
+				},
+			})
+		}
+		out = append(out, map[string]any{
+			"role":    role,
+			"content": blocks,
+		})
+	}
+	return strings.Join(sysParts, "\n\n"), out
+}
+
+func serializeGeminiPayload(messages []Message) (systemPrompt string, contents []map[string]any) {
+	var sysParts []string
+	contents = make([]map[string]any, 0, len(messages))
+	for _, msg := range messages {
+		if msg.Role == "system" {
+			if strings.TrimSpace(msg.Content) != "" {
+				sysParts = append(sysParts, msg.Content)
+			}
+			continue
+		}
+		role := "user"
+		if msg.Role == "assistant" || msg.Role == "model" {
+			role = "model"
+		}
+		parts := make([]map[string]any, 0, 1+len(msg.Images))
+		parts = append(parts, map[string]any{
+			"text": msg.Content,
+		})
+		for _, img := range msg.Images {
+			parts = append(parts, map[string]any{
+				"inlineData": map[string]string{
+					"mimeType": img.MimeType,
+					"data":     img.DataBase64,
+				},
+			})
+		}
+		contents = append(contents, map[string]any{
+			"role":  role,
+			"parts": parts,
+		})
+	}
+	return strings.Join(sysParts, "\n\n"), contents
+}
+
+func serializeOllamaMessages(messages []Message) []map[string]any {
+	out := make([]map[string]any, 0, len(messages))
+	for _, msg := range messages {
+		entry := map[string]any{
+			"role":    msg.Role,
+			"content": msg.Content,
+		}
+		if len(msg.Images) > 0 {
+			imgs := make([]string, 0, len(msg.Images))
+			for _, img := range msg.Images {
+				imgs = append(imgs, img.DataBase64)
+			}
+			entry["images"] = imgs
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
 func (c *Client) completeOnce(ctx context.Context, p ProviderConfig, baseURL *url.URL, systemPrompt, userPrompt string, secrets []string) (*CompletionResponse, error) {
 	return c.completeOnceStream(ctx, p, baseURL, systemPrompt, userPrompt, secrets, nil)
 }
 
 func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseURL *url.URL, systemPrompt, userPrompt string, secrets []string, onDelta StreamDeltaFunc) (*CompletionResponse, error) {
+	return c.completeOnceMessagesStream(ctx, p, baseURL, buildSystemUserMessages(systemPrompt, userPrompt, nil), secrets, onDelta)
+}
+
+func (c *Client) completeOnceMessagesStream(ctx context.Context, p ProviderConfig, baseURL *url.URL, messages []Message, secrets []string, onDelta StreamDeltaFunc) (*CompletionResponse, error) {
 	timeout := c.attemptTimeout(p)
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -507,11 +724,8 @@ func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseU
 	case ProviderOpenAICompat, ProviderCAPFreeRelay:
 		endpoint = joinEndpoint(baseURL, "/chat/completions")
 		body := map[string]any{
-			"model": p.Model,
-			"messages": []map[string]string{
-				{"role": "system", "content": systemPrompt},
-				{"role": "user", "content": userPrompt},
-			},
+			"model":       p.Model,
+			"messages":    serializeOpenAIMessages(messages),
 			"max_tokens":  p.MaxTokens,
 			"temperature": p.Temperature,
 		}
@@ -525,13 +739,12 @@ func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseU
 
 	case ProviderAnthropic:
 		endpoint = joinAnthropicEndpoint(baseURL)
+		systemPrompt, anthropicMsgs := serializeAnthropicPayload(messages)
 		body := map[string]any{
 			"model":       p.Model,
 			"max_tokens":  p.MaxTokens,
 			"temperature": p.Temperature,
-			"messages": []map[string]string{
-				{"role": "user", "content": userPrompt},
-			},
+			"messages":    anthropicMsgs,
 		}
 		if strings.TrimSpace(systemPrompt) != "" {
 			body["system"] = systemPrompt
@@ -552,13 +765,9 @@ func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseU
 		if err != nil {
 			return nil, sanitizeProviderError(err, secrets...)
 		}
+		systemPrompt, geminiContents := serializeGeminiPayload(messages)
 		body := map[string]any{
-			"contents": []map[string]any{
-				{
-					"role":  "user",
-					"parts": []map[string]string{{"text": userPrompt}},
-				},
-			},
+			"contents": geminiContents,
 			"generationConfig": map[string]any{
 				"maxOutputTokens": p.MaxTokens,
 				"temperature":     p.Temperature,
@@ -577,12 +786,9 @@ func (c *Client) completeOnceStream(ctx context.Context, p ProviderConfig, baseU
 	case ProviderOllama:
 		endpoint = joinEndpoint(baseURL, "/api/chat")
 		body := map[string]any{
-			"model":  p.Model,
-			"stream": wantStream,
-			"messages": []map[string]string{
-				{"role": "system", "content": systemPrompt},
-				{"role": "user", "content": userPrompt},
-			},
+			"model":    p.Model,
+			"stream":   wantStream,
+			"messages": serializeOllamaMessages(messages),
 			"options": map[string]any{
 				"temperature": p.Temperature,
 				"num_predict": p.MaxTokens,

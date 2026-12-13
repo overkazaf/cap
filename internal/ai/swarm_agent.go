@@ -290,11 +290,12 @@ type SwarmSession struct {
 	CaseName              string                      `json:"case_name,omitempty"`
 	Goal                  string                      `json:"goal"`
 	RoleTasks             map[string]string           `json:"role_tasks,omitempty"`
-	ExecutionMode         string                      `json:"execution_mode"`      // "oneshot" | "adaptive" | "staged" | "concurrent"
+	ExecutionMode         string                      `json:"execution_mode"` // "oneshot" | "adaptive" | "staged" | "concurrent"
 	IntelPolicy           *SwarmIntelPolicy           `json:"intel_policy,omitempty"`
 	IntelLeads            []intel.IntelItem           `json:"intel_leads,omitempty"`
-	MaxConcurrency        int                         `json:"max_concurrency"`     // 1..6 (default 4)
-	MaxStepsPerAgent      int                         `json:"max_steps_per_agent"` // 1..200 or -1 (unlimited)
+	ContextImages         []ImageAttachment           `json:"context_images,omitempty"` // metadata-only persisted summary; DataBase64 always stripped on disk
+	MaxConcurrency        int                         `json:"max_concurrency"`          // 1..6 (default 4)
+	MaxStepsPerAgent      int                         `json:"max_steps_per_agent"`      // 1..200 or -1 (unlimited)
 	InfiniteMode          bool                        `json:"infinite_mode,omitempty"`
 	CurrentRound          int                         `json:"current_round,omitempty"`
 	MaxRounds             int                         `json:"max_rounds,omitempty"`
@@ -348,6 +349,7 @@ func (s *SwarmSession) Clone() *SwarmSession {
 	}
 	cp.IntelPolicy = s.IntelPolicy.Clone()
 	cp.IntelLeads = cloneIntelItems(s.IntelLeads)
+	cp.ContextImages = StripImageBase64(s.ContextImages)
 	cp.WorkingMemory = s.WorkingMemory.Clone()
 	cp.Milestones = cloneMilestones(s.Milestones)
 	cp.SteeringHistory = cloneSteeringNotes(s.SteeringHistory)
@@ -377,7 +379,7 @@ type SwarmRunRequest struct {
 	FollowUp            string               `json:"follow_up,omitempty"`
 	TargetRoles         []string             `json:"target_roles,omitempty"`
 	CuratedContext      *SwarmCuratedContext `json:"curated_context,omitempty"`
-	ExecutionMode       string               `json:"execution_mode,omitempty"`      // "oneshot" | "adaptive" (default) | "staged" | "concurrent"
+	ExecutionMode       string               `json:"execution_mode,omitempty"` // "oneshot" | "adaptive" (default) | "staged" | "concurrent"
 	IntelPolicy         *SwarmIntelPolicy    `json:"intel_policy,omitempty"`
 	MaxConcurrency      int                  `json:"max_concurrency,omitempty"`     // 1..6
 	MaxStepsPerAgent    int                  `json:"max_steps_per_agent,omitempty"` // 1..200 or -1
@@ -396,6 +398,7 @@ type SwarmRunRequest struct {
 	TargetSO            string               `json:"target_so,omitempty"`
 	DeviceSerial        string               `json:"device_serial,omitempty"`
 	CaseContextSummary  string               `json:"case_context_summary,omitempty"`
+	ContextImages       []ImageAttachment    `json:"context_images,omitempty"`
 	Locale              string               `json:"locale,omitempty"`
 	Resume              bool                 `json:"resume,omitempty"`
 }
@@ -479,6 +482,7 @@ type activeSwarmRun struct {
 	emitMu                 sync.Mutex
 	emitFn                 func(SwarmEvent)
 	path                   string
+	contextImages          []ImageAttachment // sanitized in-memory images for kickoff multimodal turns; never persisted to disk
 	steeringMu             sync.Mutex
 	steering               []SwarmSteeringNote
 	steeringConsumed       map[string]map[string]bool // noteID -> role -> consumed
@@ -1001,6 +1005,7 @@ func (r *SwarmRunner) CancelAll() {
 			continue
 		}
 		_ = os.Chmod(dir, 0o700)
+		f.snap.ContextImages = StripImageBase64(f.snap.ContextImages)
 		data, err := json.MarshalIndent(f.snap, "", "  ")
 		if err != nil {
 			continue
@@ -1115,6 +1120,7 @@ func (r *SwarmRunner) SteerSwarm(caseID, role, message string) bool {
 		return false
 	}
 	_ = os.Chmod(r.swarmDir, 0o700)
+	sess.ContextImages = StripImageBase64(sess.ContextImages)
 	data, err := json.MarshalIndent(sess, "", "  ")
 	if err != nil {
 		return false
@@ -1163,6 +1169,15 @@ func (r *SwarmRunner) RunSwarm(
 		return nil, errors.New("goal is required")
 	}
 
+	var contextImages []ImageAttachment
+	if len(req.ContextImages) > 0 {
+		sanitizedImgs, imgErr := SanitizeImageAttachments(req.ContextImages)
+		if imgErr != nil {
+			return nil, fmt.Errorf("invalid context_images: %w", imgErr)
+		}
+		contextImages = sanitizedImgs
+	}
+
 	// Register active slot early so concurrent launches for the same case are rejected cleanly.
 	runCtx, cancel := context.WithCancel(ctx)
 	active := &activeSwarmRun{
@@ -1171,6 +1186,7 @@ func (r *SwarmRunner) RunSwarm(
 		cancelledRoles: make(map[string]bool),
 		emitFn:         emit,
 		path:           path,
+		contextImages:  contextImages,
 	}
 	if err := r.registerActiveRun(caseID, active); err != nil {
 		cancel()
@@ -1543,6 +1559,13 @@ func (r *SwarmRunner) RunSwarm(
 
 	// Resolve and persist effective per-stage external intel policy.
 	session.IntelPolicy = ResolveEffectiveSwarmIntelPolicy(req, existing)
+
+	// Persist ONLY metadata (never raw base64) for attached visual reference screenshots.
+	if len(contextImages) > 0 {
+		session.ContextImages = StripImageBase64(contextImages)
+	} else if len(session.ContextImages) > 0 {
+		session.ContextImages = StripImageBase64(session.ContextImages)
+	}
 
 	// Attach operator-curated upstream context onto targeted/downstream lanes and
 	// append a bounded audit record to session.HandoffHistory.
@@ -2000,7 +2023,7 @@ func (r *SwarmRunner) RunSwarm(
 	})
 
 	snapForSynth := r.snapshotActive(active)
-	synthesis, synthCancelled := r.synthesizeSwarm(runCtx, snapForSynth, synthProfile, locale)
+	synthesis, synthCancelled := r.synthesizeSwarm(runCtx, snapForSynth, synthProfile, locale, active.contextImages)
 	if synthCancelled || runCtx.Err() != nil {
 		r.mu.Lock()
 		active.session.Status = SwarmStatusCancelled
@@ -2423,7 +2446,14 @@ func (r *SwarmRunner) executeLane(
 
 		turnProfile := effectiveSwarmTurnProfile(profile, 0)
 		llmStart := time.Now()
-		comp, err := r.client.CompleteResilient(laneCtx, turnProfile, systemPrompt, userPrompt, retryPolicy)
+		var comp *CompletionResponse
+		var err error
+		if iter == 0 && (round == 1 || len(steps) == 0) && len(active.contextImages) > 0 &&
+			(spec.Role == SwarmRoleStatic || spec.Role == SwarmRoleDynamic || laneIdx == 0) {
+			comp, err = r.client.CompleteResilientWithImages(laneCtx, turnProfile, systemPrompt, userPrompt, active.contextImages, retryPolicy)
+		} else {
+			comp, err = r.client.CompleteResilient(laneCtx, turnProfile, systemPrompt, userPrompt, retryPolicy)
+		}
 		llmLatencyMs := time.Since(llmStart).Milliseconds()
 
 		if laneCtx.Err() != nil {
@@ -3145,6 +3175,7 @@ func (r *SwarmRunner) synthesizeSwarm(
 	sessSnap *SwarmSession,
 	synthProfile ProviderConfig,
 	locale string,
+	contextImages []ImageAttachment,
 ) (*SwarmSynthesis, bool) {
 	if ctx.Err() != nil {
 		return nil, true
@@ -3156,12 +3187,21 @@ func (r *SwarmRunner) synthesizeSwarm(
 	userPrompt := buildSwarmSynthesisUserPrompt(sessSnap, cfg.RedactSecrets)
 
 	start := time.Now()
-	comp, err := r.client.CompleteResilient(ctx, effectiveSwarmTurnProfile(synthProfile, 0), systemPrompt, userPrompt, RetryPolicy{
+	synthRetry := RetryPolicy{
 		MaxRetries:    2,
 		BaseDelay:     r.retryBaseDelay,
 		MaxDelay:      r.retryMaxDelay,
 		MinTimeoutSec: DefaultResilientAgentTimeoutSec,
-	})
+	}
+	var (
+		comp *CompletionResponse
+		err  error
+	)
+	if len(contextImages) > 0 {
+		comp, err = r.client.CompleteResilientWithImages(ctx, effectiveSwarmTurnProfile(synthProfile, 0), systemPrompt, userPrompt, contextImages, synthRetry)
+	} else {
+		comp, err = r.client.CompleteResilient(ctx, effectiveSwarmTurnProfile(synthProfile, 0), systemPrompt, userPrompt, synthRetry)
+	}
 	latencyMs := time.Since(start).Milliseconds()
 
 	if ctx.Err() != nil {
@@ -3885,6 +3925,12 @@ func buildSwarmLaneUserPromptWithChallenge(
 		b.WriteByte('\n')
 	}
 
+	if imgPrompt := formatContextImagesPrompt(sess.ContextImages, clean); imgPrompt != "" {
+		b.WriteByte('\n')
+		b.WriteString(imgPrompt)
+		b.WriteByte('\n')
+	}
+
 	if ctxSum := strings.TrimSpace(caseContextSummary); ctxSum != "" {
 		c := clean(ctxSum)
 		if len(c) > maxSwarmContextBytes {
@@ -4106,6 +4152,28 @@ func buildSwarmLaneUserPromptWithChallenge(
 	return b.String()
 }
 
+func formatContextImagesPrompt(imgs []ImageAttachment, clean func(string) string) string {
+	if len(imgs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(imgs))
+	for i, img := range imgs {
+		name := strings.TrimSpace(img.Name)
+		if name == "" {
+			name = fmt.Sprintf("screenshot-%d", i+1)
+		}
+		label := clean(name)
+		if note := strings.TrimSpace(img.Note); note != "" {
+			label = fmt.Sprintf("%s (%s)", label, clean(note))
+		}
+		parts = append(parts, label)
+	}
+	return fmt.Sprintf(
+		"## Visual Reference Context\nAttached %d visual reference screenshot(s): %s. Inspect them carefully for target screens, visible API modules, fields, headers, and UI flows.",
+		len(imgs), strings.Join(parts, ", "),
+	)
+}
+
 func buildSwarmSynthesisSystemPrompt(locale string) string {
 	var b strings.Builder
 	b.WriteString("You are CAP's 4-Phase RE Swarm Lead Synthesizer.\n")
@@ -4153,6 +4221,11 @@ func buildSwarmSynthesisUserPrompt(sess *SwarmSession, redact bool) string {
 	}
 	fmt.Fprintf(&b, "Swarm Goal: %s\n", clean(sess.Goal))
 	fmt.Fprintf(&b, "Execution Mode: %s\n\n", sess.ExecutionMode)
+
+	if imgPrompt := formatContextImagesPrompt(sess.ContextImages, clean); imgPrompt != "" {
+		b.WriteString(imgPrompt)
+		b.WriteString("\n\n")
+	}
 
 	b.WriteString("=== Specialist Lanes ===\n")
 	for _, lane := range sess.Lanes {
@@ -4310,6 +4383,7 @@ func (r *SwarmRunner) persistSession(act *activeSwarmRun, path string) error {
 	}
 	_ = os.Chmod(r.swarmDir, 0o700)
 
+	snap.ContextImages = StripImageBase64(snap.ContextImages)
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal swarm session: %w", err)
@@ -4375,6 +4449,7 @@ func readSwarmSessionFile(path string) (*SwarmSession, bool, error) {
 		sess.CurrentRound = 1
 	}
 	sess.ExecutionMode = normalizeSwarmExecMode(sess.ExecutionMode)
+	sess.ContextImages = StripImageBase64(sess.ContextImages)
 	sess.MaxConcurrency = normalizeSwarmConcurrency(sess.MaxConcurrency)
 	sess.MaxStepsPerAgent = normalizeSwarmMaxSteps(sess.MaxStepsPerAgent)
 	sess.MaxRounds = normalizeSwarmMaxRounds(sess.MaxRounds, sess.InfiniteMode)

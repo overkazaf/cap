@@ -262,22 +262,51 @@ type SymbolBundle struct {
 
 // IOSArchInfo describes one Mach-O architecture slice.
 type IOSArchInfo struct {
-	Arch        string `json:"arch"`
-	CPUType     string `json:"cpu_type"`
-	CPUSubtype  string `json:"cpu_subtype,omitempty"`
-	Bits        int    `json:"bits"`
-	FileType    string `json:"file_type"`
-	MinOS       string `json:"min_os,omitempty"`
-	SDKVersion  string `json:"sdk_version,omitempty"`
-	Platform    string `json:"platform,omitempty"`
-	PIE         bool   `json:"pie"`
-	NX          bool   `json:"nx"`
-	ARC         bool   `json:"arc"`
-	StackCanary bool   `json:"stack_canary"`
-	Encrypted   bool   `json:"encrypted"`
-	CryptID     uint32 `json:"crypt_id"`
-	CryptOff    uint32 `json:"crypt_off,omitempty"`
-	CryptSize   uint32 `json:"crypt_size,omitempty"`
+	Arch            string `json:"arch"`
+	CPUType         string `json:"cpu_type"`
+	CPUSubtype      string `json:"cpu_subtype,omitempty"`
+	Bits            int    `json:"bits"`
+	FileType        string `json:"file_type"`
+	MinOS           string `json:"min_os,omitempty"`
+	SDKVersion      string `json:"sdk_version,omitempty"`
+	Platform        string `json:"platform,omitempty"`
+	PIE             bool   `json:"pie"`
+	NX              bool   `json:"nx"`
+	ARC             bool   `json:"arc"`
+	StackCanary     bool   `json:"stack_canary"`
+	RestrictSegment bool   `json:"restrict_segment,omitempty"`
+	UsesSwift       bool   `json:"uses_swift,omitempty"`
+	Encrypted       bool   `json:"encrypted"`
+	CryptID         uint32 `json:"crypt_id"`
+	CryptOff        uint32 `json:"crypt_off,omitempty"`
+	CryptSize       uint32 `json:"crypt_size,omitempty"`
+}
+
+// IOSSwiftMetadata summarizes Swift runtime presence, discovered Swift
+// modules, recognized iOS networking/crypto libraries, and demangled/identified
+// Swift symbols extracted statically from Mach-O headers, sections, and symtab.
+type IOSSwiftMetadata struct {
+	UsesSwift          bool     `json:"uses_swift"`
+	RuntimeLibraries   []string `json:"runtime_libraries,omitempty"`
+	Modules            []string `json:"modules,omitempty"`
+	DetectedFrameworks []string `json:"detected_frameworks,omitempty"`
+	Symbols            []string `json:"symbols,omitempty"`
+	RawSymbolCount     int      `json:"raw_symbol_count"`
+}
+
+// IOSSecurityHardening summarizes static Mach-O binary hardening mitigations.
+// FairPlayEncryptedFlag is strictly informational metadata read from
+// LC_ENCRYPTION_INFO / LC_ENCRYPTION_INFO_64 (cryptid != 0) with no decryption.
+type IOSSecurityHardening struct {
+	PIE                   bool   `json:"pie"`
+	NX                    bool   `json:"nx"`
+	ARC                   bool   `json:"arc"`
+	StackCanary           bool   `json:"stack_canary"`
+	FairPlayEncryptedFlag bool   `json:"fairplay_encrypted_flag"`
+	CryptID               uint32 `json:"crypt_id"`
+	RestrictSegment       bool   `json:"restrict_segment"`
+	HardeningScore        int    `json:"hardening_score"`
+	Summary               string `json:"summary"`
 }
 
 // IOSPlistInfo captures key security and packaging fields from an iOS app's
@@ -316,30 +345,36 @@ type IOSEntitlements struct {
 // IOSBinaryReport aggregates static analysis findings for a standalone Mach-O,
 // Universal Fat Mach-O, or .ipa archive.
 type IOSBinaryReport struct {
-	FilePath          string           `json:"file_path"`
-	FileName          string           `json:"file_name"`
-	FileKind          string           `json:"file_kind"` // "macho" | "fat-macho" | "ipa"
-	FileSize          int64            `json:"file_size"`
-	MainBinaryName    string           `json:"main_binary_name,omitempty"`
-	IsUniversal       bool             `json:"is_universal"`
-	Architectures     []IOSArchInfo    `json:"architectures"`
-	PIE               bool             `json:"pie"`
-	NX                bool             `json:"nx"`
-	ARC               bool             `json:"arc"`
-	StackCanary       bool             `json:"stack_canary"`
-	FairPlayEncrypted bool             `json:"fairplay_encrypted"`
-	CryptID           uint32           `json:"crypt_id"`
-	MinOS             string           `json:"min_os,omitempty"`
-	LinkedDylibs      []string         `json:"linked_dylibs"`
-	Frameworks        []string         `json:"frameworks"`
-	ObjCClasses       []string         `json:"objc_classes"`
-	ObjCSelectors     []string         `json:"objc_selectors"`
-	ExportedSymbols   []string         `json:"exported_symbols,omitempty"`
-	InfoPlist         *IOSPlistInfo    `json:"info_plist,omitempty"`
-	Entitlements      *IOSEntitlements `json:"entitlements,omitempty"`
-	Warnings          []string         `json:"warnings,omitempty"`
-	Summary           string           `json:"summary"`
-	AnalyzedAt        string           `json:"analyzed_at"`
+	FilePath              string                `json:"file_path"`
+	FileName              string                `json:"file_name"`
+	FileKind              string                `json:"file_kind"` // "macho" | "fat-macho" | "ipa"
+	FileSize              int64                 `json:"file_size"`
+	MainBinaryName        string                `json:"main_binary_name,omitempty"`
+	IsUniversal           bool                  `json:"is_universal"`
+	Architectures         []IOSArchInfo         `json:"architectures"`
+	PIE                   bool                  `json:"pie"`
+	NX                    bool                  `json:"nx"`
+	ARC                   bool                  `json:"arc"`
+	StackCanary           bool                  `json:"stack_canary"`
+	FairPlayEncrypted     bool                  `json:"fairplay_encrypted"`
+	FairPlayEncryptedFlag bool                  `json:"fairplay_encrypted_flag"`
+	CryptID               uint32                `json:"crypt_id"`
+	MinOS                 string                `json:"min_os,omitempty"`
+	LinkedDylibs          []string              `json:"linked_dylibs"`
+	Frameworks            []string              `json:"frameworks"`
+	ObjCClasses           []string              `json:"objc_classes"`
+	ObjCSelectors         []string              `json:"objc_selectors"`
+	ObjCSelRefs           []string              `json:"objc_selrefs,omitempty"`
+	PriorityObjCClasses   []string              `json:"priority_objc_classes,omitempty"`
+	PriorityObjCSelectors []string              `json:"priority_objc_selectors,omitempty"`
+	ExportedSymbols       []string              `json:"exported_symbols,omitempty"`
+	Swift                 *IOSSwiftMetadata     `json:"swift,omitempty"`
+	Hardening             *IOSSecurityHardening `json:"hardening,omitempty"`
+	InfoPlist             *IOSPlistInfo         `json:"info_plist,omitempty"`
+	Entitlements          *IOSEntitlements      `json:"entitlements,omitempty"`
+	Warnings              []string              `json:"warnings,omitempty"`
+	Summary               string                `json:"summary"`
+	AnalyzedAt            string                `json:"analyzed_at"`
 }
 
 // UnidbgIOSOptions configures GenerateUnidbgIOSHarness.

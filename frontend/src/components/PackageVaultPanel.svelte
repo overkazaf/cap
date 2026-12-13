@@ -1,6 +1,7 @@
 <script>
-  import { onMount, onDestroy, tick } from 'svelte'
+  import { onMount, onDestroy } from 'svelte'
   import '../lib/locales/pkgVault.js'
+  import '../lib/locales/pkgDownload.js'
   import { t, translate } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
   import { formatDuration } from '../lib/format.js'
@@ -26,7 +27,6 @@
     pkgVaultLoading,
     pkgVaultCounts,
     pkgVaultDir,
-    pkgDownloadProgress,
     filterPackagesLocal,
     formatBytesCompact,
     getPlatformBadgeMeta,
@@ -34,8 +34,8 @@
     parseTagsInput,
     canInstallOnAndroid,
     refreshPackages,
+    importPackageFile,
     pickAndImportPackage,
-    downloadPackageURL,
     scanPackageDir,
     pickAndScanPackageDir,
     listDeviceApps,
@@ -46,13 +46,18 @@
     deletePkg,
     openPkgFolder,
     bindPkgToCase,
-    subscribePkgDownloadProgress,
     hasWxapkgRpc,
     listWxapkgFiles,
     readWxapkgEntry,
     unpackWxapkg,
     importHarToFlows,
   } from '../lib/pkgVaultState.js'
+  import {
+    activeDownloadCount,
+    hasDownloadManagerRpc,
+    initDownloadListeners,
+    refreshPackageDownloads,
+  } from '../lib/pkgDownloadState.js'
 
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
@@ -66,6 +71,7 @@
   import ToggleSwitch from './ui/ToggleSwitch.svelte'
   import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
   import REHandoffBar from './ui/REHandoffBar.svelte'
+  import PackageDownloadManager from './PackageDownloadManager.svelte'
 
   export let onBindAndIntake = null
   export let onLaunchSwarm = null
@@ -105,16 +111,8 @@
   let pullTagsInput = ''
   let pullingPackageName = ''
 
-  // Download URL drawer state
-  let dlUrl = ''
-  let dlName = ''
-  let dlPlatform = ''
-  let dlCategory = 'other'
-  let dlTagsInput = ''
-  let dlSha256 = ''
-  let dlNotes = ''
-  let downloading = false
-  let dlUrlInputEl = null
+  // Track completed download tasks already synchronized into Package Vault
+  const handledCompletedDownloadIds = new Set()
 
   // Selected package & inspector state
   let selectedId = ''
@@ -138,6 +136,19 @@
   let wxEntryContent = ''
   let wxError = ''
   let wxReadSeq = 0
+
+  // Desktop Electron (.asar) Archive Browser state
+  let asarBrowserOpen = false
+  let asarUnpacking = false
+  let asarListing = false
+  let asarReadingEntry = false
+  let asarUnpackResult = null
+  let asarFiles = []
+  let asarSearch = ''
+  let asarSelectedPath = ''
+  let asarEntryContent = ''
+  let asarError = ''
+  let asarReadSeq = 0
 
   // Inline metadata editor state
   let lastEditedId = ''
@@ -193,6 +204,7 @@
     (Number($pkgVaultCounts?.platforms?.desktop) || 0)
 
   $: filteredPullApps = filterPullApps(pullApps, pullSearch)
+  $: downloadDefaultPlatform = mapVaultPlatformToDownload(activePlatform)
 
   const IOS_DEDICATED_META_KEYS = new Set([
     'url_schemes',
@@ -229,6 +241,7 @@
     : []
 
   $: filteredWxFiles = filterWxFiles(wxFiles, wxSearch)
+  $: filteredAsarFiles = filterWxFiles(asarFiles, asarSearch)
 
   $: selectedLibsToRender = selectedPkg
     ? showAllNativeLibs
@@ -290,13 +303,53 @@
     selectedPkg,
     bindingAction,
     wxListing,
+    asarListing,
     importingHar,
     $t,
   )
 
   $: wxFileName = wxSelectedPath ? wxSelectedPath.split('/').pop() || 'wx-entry.js' : ''
+  $: asarFileName = asarSelectedPath ? asarSelectedPath.split('/').pop() || 'asar-entry.js' : ''
 
-  function buildPkgQuickActions(pkg, curBindingAction, curWxListing, curImportingHar, _t) {
+  function inferMultiPlatformStaticMode(pkg) {
+    if (!pkg) return 'elf'
+    const fmt = String(pkg.format || '').trim().toLowerCase()
+    const fp = String(pkg.file_path || pkg.file_name || '').trim().toLowerCase().replace(/[\\/]+$/, '')
+    if (pkg.platform === 'ios' || fmt === 'ipa' || fp.endsWith('.ipa')) return 'ios'
+    if (
+      fmt === 'exe' ||
+      fmt === 'dll' ||
+      fmt === 'sys' ||
+      fmt === 'ocx' ||
+      fmt === 'pe' ||
+      fp.endsWith('.exe') ||
+      fp.endsWith('.dll') ||
+      fp.endsWith('.sys') ||
+      fp.endsWith('.ocx')
+    ) {
+      return 'pe'
+    }
+    if (
+      fmt === 'app' ||
+      fmt === 'dmg' ||
+      fmt === 'asar' ||
+      fp.endsWith('.app') ||
+      fp.endsWith('.dmg') ||
+      fp.endsWith('.asar')
+    ) {
+      return 'macos'
+    }
+    return 'elf'
+  }
+
+  function isAsarPackage(pkg) {
+    if (!pkg) return false
+    const fmt = String(pkg.format || '').trim().toLowerCase()
+    const fp = String(pkg.file_path || pkg.file_name || '').trim().toLowerCase()
+    return fmt === 'asar' || fp.endsWith('.asar')
+  }
+
+  function buildPkgQuickActions(pkg, curBindingAction, curWxListing, curAsarListing, curImportingHar, _t) {
     if (!pkg) return []
     const busy = Boolean(curBindingAction)
     const swarmAction = {
@@ -341,7 +394,7 @@
         },
       ]
     }
-    if (pkg.platform === 'ios') {
+    if (pkg.platform === 'ios' || inferMultiPlatformStaticMode(pkg) === 'ios') {
       return [
         {
           id: 'ios_analyze',
@@ -400,19 +453,42 @@
         swarmAction,
       ]
     }
-    return [
+    const desktopMode = inferMultiPlatformStaticMode(pkg)
+    const staticLabel =
+      desktopMode === 'pe'
+        ? _t('mp.pkgVault.peStaticReBtn')
+        : desktopMode === 'macos'
+          ? _t('mp.pkgVault.macosStaticReBtn')
+          : _t('pkgVault.pipelineActions.nativeStaticReBtn')
+    const staticIcon = desktopMode === 'pe' ? 'box' : desktopMode === 'macos' ? 'layers' : 'file-code'
+    const actions = [
       {
-        id: 'desktop_r2',
-        label: _t('pkgVault.pipelineActions.nativeStaticReBtn'),
-        icon: 'file-code',
+        id: 'desktop_static',
+        label: staticLabel,
+        icon: staticIcon,
         primary: true,
         tone: 'primary',
-        loading: curBindingAction === 'desktop_r2',
-        disabled: busy && curBindingAction !== 'desktop_r2',
-        onClick: () => handlePipelineAction('desktop_r2'),
+        loading: curBindingAction === 'desktop_static',
+        disabled: busy && curBindingAction !== 'desktop_static',
+        onClick: () => handlePipelineAction('desktop_static'),
       },
-      swarmAction,
     ]
+    if (isAsarPackage(pkg)) {
+      actions.push({
+        id: 'asar_browse',
+        label: _t('mp.pkgVault.browseAsarBtn'),
+        icon: 'folder',
+        primary: true,
+        tone: 'secondary',
+        loading: curAsarListing,
+        onClick: () => {
+          asarBrowserOpen = true
+          if (asarFiles.length === 0) void handleListAsarFiles()
+        },
+      })
+    }
+    actions.push(swarmAction)
+    return actions
   }
 
   // ==================== Helpers ====================
@@ -440,6 +516,18 @@
     wxEntryContent = ''
     wxError = ''
     wxReadSeq += 1
+    // Reset Electron ASAR browser state when switching packages
+    asarBrowserOpen = isAsarPackage(item)
+    asarUnpacking = false
+    asarListing = false
+    asarReadingEntry = false
+    asarUnpackResult = null
+    asarFiles = []
+    asarSearch = ''
+    asarSelectedPath = ''
+    asarEntryContent = ''
+    asarError = ''
+    asarReadSeq += 1
   }
 
   function isHarPackage(pkg) {
@@ -552,14 +640,24 @@
     return minSdk ? `min API ${minSdk}` : `target API ${targetSdk}`
   }
 
-  const KNOWN_DOWNLOAD_STATUSES = new Set([
-    'starting',
-    'downloading',
-    'verifying',
-    'inspecting',
-    'completed',
-    'error',
-  ])
+  function mapVaultPlatformToDownload(platform) {
+    const clean = String(platform || '').trim().toLowerCase()
+    if (clean === 'android' || clean === 'ios' || clean === 'miniapp') return clean
+    return 'auto'
+  }
+
+  function findVaultPackageByTask(items, pkgId, filePath) {
+    const list = Array.isArray(items) ? items : []
+    if (pkgId) {
+      const byId = list.find((item) => item && item.id === pkgId)
+      if (byId) return byId
+    }
+    if (filePath) {
+      const byPath = list.find((item) => item && item.file_path === filePath)
+      if (byPath) return byPath
+    }
+    return null
+  }
 
   function platformCount(platform, counts, items) {
     if (platform === 'all') return Number(counts?.total) || (Array.isArray(items) ? items.length : 0)
@@ -569,15 +667,6 @@
   function categoryCount(category, counts, items) {
     if (category === 'all') return Number(counts?.total) || (Array.isArray(items) ? items.length : 0)
     return Number(counts?.categories?.[category]) || 0
-  }
-
-  function formatDownloadStatus(status, _t) {
-    const clean = String(status || '').trim().toLowerCase()
-    const normalized = clean === 'done' ? 'completed' : clean
-    if (KNOWN_DOWNLOAD_STATUSES.has(normalized)) {
-      return _t(`pkgVault.downloadStatus.${normalized}`)
-    }
-    return normalized || _t('pkgVault.downloadStatus.downloading')
   }
 
   function safeErrorMessage(err) {
@@ -758,10 +847,15 @@
       pullCategory = defaultImportCategory !== 'all' ? defaultImportCategory : 'other'
       await loadAdbDevices()
       await loadPullApps()
-    } else if (mode === 'download') {
-      dlCategory = defaultImportCategory !== 'all' ? defaultImportCategory : 'other'
-      await tick()
-      dlUrlInputEl?.focus?.()
+    } else if (mode === 'download' && hasDownloadManagerRpc()) {
+      void refreshPackageDownloads().catch(() => {})
+    }
+  }
+
+  function openDownloadDrawer() {
+    activeDrawer = 'download'
+    if (hasDownloadManagerRpc()) {
+      void refreshPackageDownloads().catch(() => {})
     }
   }
 
@@ -794,43 +888,115 @@
     }
   }
 
-  async function handleDownloadSubmit() {
-    if (downloading) return
-    const trimmedUrl = String(dlUrl || '').trim()
-    if (!trimmedUrl) {
-      toast.warning(translate('pkgVault.errors.urlRequired'))
-      dlUrlInputEl?.focus?.()
-      return
-    }
-    if (!/^https?:\/\//i.test(trimmedUrl)) {
-      toast.warning(translate('pkgVault.errors.invalidUrl'))
-      dlUrlInputEl?.focus?.()
-      return
-    }
-    downloading = true
+  async function syncCompletedDownloadTask(task) {
+    if (!task || destroyed) return
+    const taskId = String(task.id || '').trim()
+    if (taskId && handledCompletedDownloadIds.has(taskId)) return
+    if (taskId) handledCompletedDownloadIds.add(taskId)
     try {
-      const item = await downloadPackageURL({
-        url: trimmedUrl,
-        name: dlName.trim(),
-        platform: dlPlatform,
-        category: dlCategory,
-        tags: parseTagsInput(dlTagsInput),
-        notes: dlNotes.trim(),
-        expected_sha256: dlSha256.trim(),
-      })
-      if (destroyed || !item) return
-      selectPackage(item)
-      toast.success(translate('pkgVault.toast.downloaded', { name: item.name || item.file_name }))
-      dlUrl = ''
-      dlName = ''
-      dlSha256 = ''
-      dlNotes = ''
+      await refreshPackages()
+    } catch (_) {}
+    if (destroyed) return
+    const found = findVaultPackageByTask(
+      pkgVaultItems.get(),
+      String(task.package_id || '').trim(),
+      String(task.file_path || '').trim(),
+    )
+    if (found) {
+      selectPackage(found)
+    }
+  }
+
+  function handleBackgroundDownloadEvent(task, prevTask) {
+    if (destroyed || !task) return
+    const taskId = String(task.id || '').trim()
+    if (task.status !== 'completed') {
+      if (taskId) handledCompletedDownloadIds.delete(taskId)
+      return
+    }
+    if (prevTask?.status === 'completed') return
+    if (activeDrawer !== 'download') {
+      void syncCompletedDownloadTask(task)
+    }
+  }
+
+  async function handleDownloadManagerCompleted(e) {
+    const task = e?.detail?.task
+    if (!task) return
+    await syncCompletedDownloadTask(task)
+  }
+
+  async function handleDownloadManagerOpen(e) {
+    const task = e?.detail?.task
+    if (!task || destroyed) return
+    const pkgId = String(task.package_id || '').trim()
+    const filePath = String(task.file_path || '').trim()
+    if (!pkgId && !filePath) return
+    let found = findVaultPackageByTask(pkgVaultItems.get(), pkgId, filePath)
+    if (!found) {
+      try {
+        await refreshPackages()
+      } catch (_) {}
+      if (destroyed) return
+      found = findVaultPackageByTask(pkgVaultItems.get(), pkgId, filePath)
+    }
+    if (!found) return
+    if (!filteredPackages.some((item) => item.id === found.id)) {
+      resetFilters()
+    }
+    selectPackage(found)
+  }
+
+  async function handleDownloadManagerUse(e) {
+    const task = e?.detail?.task
+    if (!task || destroyed) return
+    const pkgId = String(task.package_id || '').trim()
+    const filePath = String(task.file_path || '').trim()
+    let found = findVaultPackageByTask(pkgVaultItems.get(), pkgId, filePath)
+    if (!found && (pkgId || filePath)) {
+      try {
+        await refreshPackages()
+      } catch (_) {}
+      if (destroyed) return
+      found = findVaultPackageByTask(pkgVaultItems.get(), pkgId, filePath)
+    }
+    if (!found && filePath) {
+      try {
+        found = await importPackageFile({
+          file_path: filePath,
+          category:
+            task.category || (defaultImportCategory !== 'all' ? defaultImportCategory : 'other'),
+          copy_into_vault: false,
+          source: 'download',
+          source_ref: task.url || '',
+        })
+      } catch (err) {
+        if (!destroyed) {
+          toast.error(translate('pkgVault.errors.importFailed', { error: safeErrorMessage(err) }))
+        }
+        return
+      }
+    }
+    if (!found || destroyed) return
+    if (!filteredPackages.some((item) => item.id === found.id)) {
+      resetFilters()
+    }
+    selectPackage(found)
+    if (bindingAction) return
+    bindingAction = 'download_use'
+    try {
+      const { bound } = await bindAndRefreshCase(found)
+      if (!destroyed) {
+        toast.success(
+          translate('pkgVault.toast.boundToCase', { name: bound.name || bound.file_name }),
+        )
+      }
     } catch (err) {
       if (!destroyed) {
-        toast.error(translate('pkgVault.errors.downloadFailed', { error: safeErrorMessage(err) }))
+        toast.error(translate('pkgVault.errors.bindFailed', { error: safeErrorMessage(err) }))
       }
     } finally {
-      if (!destroyed) downloading = false
+      if (!destroyed) bindingAction = ''
     }
   }
 
@@ -990,10 +1156,11 @@
           binaryPath: bound.file_path || selectedPkg.file_path,
           packageName: bound.package_name || selectedPkg.package_name || '',
         })
-      } else if (action === 'desktop_r2') {
+      } else if (action === 'desktop_static' || action === 'desktop_r2') {
+        const targetMode = inferMultiPlatformStaticMode(bound || selectedPkg)
         openRELab({
           subTab: 'native',
-          nativeMode: 'r2',
+          nativeMode: targetMode,
           binaryPath: bound.file_path || selectedPkg.file_path,
           packageName: bound.package_name || selectedPkg.package_name || '',
         })
@@ -1117,6 +1284,89 @@
     await revealPathInSystem(clean)
   }
 
+  async function handleListAsarFiles() {
+    if (!selectedPkg?.file_path || asarListing) return
+    const app = window?.go?.wailsgui?.App
+    if (typeof app?.ListASARFiles !== 'function') {
+      asarError = translate('mp.pkgVault.asarRpcUnavailable')
+      return
+    }
+    asarBrowserOpen = true
+    asarListing = true
+    asarError = ''
+    try {
+      const files = await app.ListASARFiles(selectedPkg.file_path)
+      if (destroyed) return
+      asarFiles = Array.isArray(files) ? files : []
+    } catch (err) {
+      if (!destroyed) {
+        asarError = safeErrorMessage(err)
+        toast.error(translate('mp.pkgVault.asarListFail', { err: asarError }))
+      }
+    } finally {
+      if (!destroyed) asarListing = false
+    }
+  }
+
+  async function handleUnpackAsar() {
+    if (!selectedPkg?.file_path || asarUnpacking) return
+    const app = window?.go?.wailsgui?.App
+    if (typeof app?.UnpackASAR !== 'function') {
+      asarError = translate('mp.pkgVault.asarRpcUnavailable')
+      return
+    }
+    asarBrowserOpen = true
+    asarUnpacking = true
+    asarError = ''
+    try {
+      const res = await app.UnpackASAR(selectedPkg.file_path)
+      if (destroyed) return
+      asarUnpackResult = res || null
+      toast.success(
+        translate('mp.pkgVault.asarUnpackedToast', {
+          count: res?.file_count ?? 0,
+          name: selectedPkg.name || selectedPkg.file_name,
+        }),
+      )
+      if (asarFiles.length === 0 && typeof app?.ListASARFiles === 'function') {
+        await handleListAsarFiles()
+      }
+    } catch (err) {
+      if (!destroyed) {
+        asarError = safeErrorMessage(err)
+        toast.error(translate('mp.pkgVault.asarUnpackFail', { err: asarError }))
+      }
+    } finally {
+      if (!destroyed) asarUnpacking = false
+    }
+  }
+
+  async function handleSelectAsarEntry(entryPath) {
+    if (!selectedPkg?.file_path || !entryPath) return
+    const app = window?.go?.wailsgui?.App
+    if (typeof app?.ReadASAREntry !== 'function') {
+      asarError = translate('mp.pkgVault.asarRpcUnavailable')
+      return
+    }
+    const seq = ++asarReadSeq
+    asarSelectedPath = entryPath
+    asarReadingEntry = true
+    asarEntryContent = ''
+    asarError = ''
+    try {
+      const text = await app.ReadASAREntry(selectedPkg.file_path, entryPath)
+      if (destroyed || seq !== asarReadSeq) return
+      asarEntryContent = String(text ?? '')
+    } catch (err) {
+      if (!destroyed && seq === asarReadSeq) {
+        asarError = safeErrorMessage(err)
+        toast.error(translate('mp.pkgVault.asarReadFail', { err: asarError }))
+      }
+    } finally {
+      if (!destroyed && seq === asarReadSeq) asarReadingEntry = false
+    }
+  }
+
   async function handleInstallToAndroid() {
     if (!selectedPkg || installing) return
     installing = true
@@ -1171,7 +1421,10 @@
   // ==================== Lifecycle ====================
   onMount(() => {
     void handleRefresh()
-    unsubDownload = subscribePkgDownloadProgress()
+    unsubDownload = initDownloadListeners(handleBackgroundDownloadEvent)
+    if (hasDownloadManagerRpc()) {
+      void refreshPackageDownloads().catch(() => {})
+    }
   })
 
   onDestroy(() => {
@@ -1262,7 +1515,7 @@
               class:active={activeDrawer === 'download'}
               on:click={() => {
                 importMenuOpen = false
-                toggleDrawer('download')
+                openDownloadDrawer()
               }}
             >
               <Icon name="download" size={13} />
@@ -1271,6 +1524,21 @@
           </div>
         {/if}
       </div>
+
+      <Button
+        variant="secondary"
+        size="sm"
+        icon="download"
+        active={activeDrawer === 'download' || $activeDownloadCount > 0}
+        title={$t('pkgVault.actions.downloadsTooltip')}
+        aria-expanded={activeDrawer === 'download'}
+        on:click={() => toggleDrawer('download')}
+      >
+        <span>{$t('pkgVault.actions.downloadsBtn')}</span>
+        {#if $activeDownloadCount > 0}
+          <span class="dl-count-badge mono tabular-nums">{$activeDownloadCount}</span>
+        {/if}
+      </Button>
 
       <Button
         variant="secondary"
@@ -1517,157 +1785,30 @@
     </div>
   </CollapsibleDrawer>
 
-  <!-- ==================== Inline Acquisition Drawer: Download URL ==================== -->
+  <!-- ==================== Inline Acquisition Drawer: Package Download Manager ==================== -->
   <CollapsibleDrawer
     open={activeDrawer === 'download'}
-    title={$t('pkgVault.downloadDrawer.title')}
-    subtitle={$t('pkgVault.downloadDrawer.subtitle')}
+    title={$t('pkgDownload.title')}
+    subtitle={$t('pkgDownload.subtitle')}
     icon="download"
     compact={true}
     on:close={() => (activeDrawer = '')}
   >
-      <div class="dl-form">
-        <div class="dl-url-row">
-          <div class="field-group flex-grow">
-            <label class="field-label" for="dl-url-input">{$t('pkgVault.downloadDrawer.urlLabel')}</label>
-            <input
-              id="dl-url-input"
-              bind:this={dlUrlInputEl}
-              type="url"
-              class="cap-input mono"
-              bind:value={dlUrl}
-              disabled={downloading}
-              placeholder={$t('pkgVault.downloadDrawer.urlPlaceholder')}
-              on:keydown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  handleDownloadSubmit()
-                }
-              }}
-            />
-          </div>
-          <div class="dl-submit-col">
-            <Button
-              variant="primary"
-              size="sm"
-              icon="download"
-              loading={downloading}
-              on:click={handleDownloadSubmit}
-            >
-              {downloading ? $t('pkgVault.downloadDrawer.downloadingBtn') : $t('pkgVault.downloadDrawer.startBtn')}
-            </Button>
-          </div>
-        </div>
+    <svelte:fragment slot="headerActions">
+      {#if $activeDownloadCount > 0}
+        <Badge variant="accent" size="xs" dot={true} pulse={true} mono={true}>
+          {$activeDownloadCount}
+        </Badge>
+      {/if}
+    </svelte:fragment>
 
-        <div class="dl-grid">
-          <div class="field-group">
-            <label class="field-label" for="dl-name-input">{$t('pkgVault.downloadDrawer.nameLabel')}</label>
-            <input
-              id="dl-name-input"
-              type="text"
-              class="cap-input"
-              bind:value={dlName}
-              disabled={downloading}
-              placeholder={$t('pkgVault.downloadDrawer.namePlaceholder')}
-            />
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="dl-platform-select">{$t('pkgVault.downloadDrawer.platformLabel')}</label>
-            <select id="dl-platform-select" class="cap-input" bind:value={dlPlatform} disabled={downloading}>
-              <option value="">{$t('pkgVault.downloadDrawer.platformAuto')}</option>
-              {#each PKG_EDITABLE_PLATFORMS as plat (plat)}
-                <option value={plat}>{$t(getPlatformBadgeMeta(plat).labelKey)}</option>
-              {/each}
-            </select>
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="dl-cat-select">{$t('pkgVault.downloadDrawer.categoryLabel')}</label>
-            <select id="dl-cat-select" class="cap-input" bind:value={dlCategory} disabled={downloading}>
-              {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
-                <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
-              {/each}
-            </select>
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="dl-tags-input">{$t('pkgVault.downloadDrawer.tagsLabel')}</label>
-            <input
-              id="dl-tags-input"
-              type="text"
-              class="cap-input"
-              bind:value={dlTagsInput}
-              disabled={downloading}
-              placeholder={$t('pkgVault.downloadDrawer.tagsPlaceholder')}
-            />
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="dl-sha-input">{$t('pkgVault.downloadDrawer.sha256Label')}</label>
-            <input
-              id="dl-sha-input"
-              type="text"
-              class="cap-input mono"
-              bind:value={dlSha256}
-              disabled={downloading}
-              placeholder={$t('pkgVault.downloadDrawer.sha256Placeholder')}
-            />
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="dl-notes-input">{$t('pkgVault.downloadDrawer.notesLabel')}</label>
-            <input
-              id="dl-notes-input"
-              type="text"
-              class="cap-input"
-              bind:value={dlNotes}
-              disabled={downloading}
-              placeholder={$t('pkgVault.downloadDrawer.notesPlaceholder')}
-            />
-          </div>
-        </div>
-
-        {#if $pkgDownloadProgress}
-          {@const prog = $pkgDownloadProgress}
-          <div class="dl-progress-card" class:is-error={prog.status === 'error'} class:is-done={prog.status === 'completed'}>
-            <div class="dl-progress-head">
-              <div class="dl-progress-meta">
-                <Badge
-                  variant={prog.status === 'error' ? 'danger' : prog.status === 'completed' ? 'success' : 'accent'}
-                  size="xs"
-                  dot={true}
-                  pulse={prog.status === 'downloading' || prog.status === 'starting' || prog.status === 'verifying' || prog.status === 'inspecting'}
-                >
-                  {formatDownloadStatus(prog.status, $t)}
-                </Badge>
-                <span class="dl-progress-file mono truncate">
-                  {prog.filename || prog.url}
-                </span>
-              </div>
-              <div class="dl-progress-nums mono tabular-nums">
-                {#if prog.total_bytes > 0}
-                  <span>{formatBytesCompact(prog.downloaded_bytes)} / {formatBytesCompact(prog.total_bytes)}</span>
-                {:else if prog.downloaded_bytes > 0}
-                  <span>{formatBytesCompact(prog.downloaded_bytes)}</span>
-                {/if}
-                <span class="dl-progress-pct">{prog.percent}%</span>
-              </div>
-            </div>
-
-            <div class="dl-bar-track">
-              <div class="dl-bar-fill" style="width: {prog.percent}%"></div>
-            </div>
-
-            {#if prog.error}
-              <div class="dl-error-text">
-                <Icon name="alert-circle" size={12} />
-                <span>{maskPathsInText(prog.error, $privacyConfig)}</span>
-              </div>
-            {/if}
-          </div>
-        {/if}
-      </div>
+    <PackageDownloadManager
+      defaultPlatform={downloadDefaultPlatform}
+      defaultCategory={defaultImportCategory !== 'all' ? defaultImportCategory : 'other'}
+      on:completed={handleDownloadManagerCompleted}
+      on:openPackage={handleDownloadManagerOpen}
+      on:useInOneShot={handleDownloadManagerUse}
+    />
   </CollapsibleDrawer>
 
   <!-- ==================== Compact Platform & Category Filter Strip ==================== -->
@@ -1716,6 +1857,9 @@
             </Button>
             <Button variant="secondary" size="sm" icon="usb" on:click={() => toggleDrawer('pull')}>
               {$t('pkgVault.actions.pullDeviceBtn')}
+            </Button>
+            <Button variant="secondary" size="sm" icon="download" on:click={openDownloadDrawer}>
+              {$t('pkgVault.actions.downloadUrlBtn')}
             </Button>
           </EmptyState>
         </div>
@@ -2344,6 +2488,130 @@
               </div>
             {/if}
 
+            {#if isAsarPackage(selectedPkg) && asarBrowserOpen}
+              <div class="wx-browser-box">
+                <div class="wx-browser-head">
+                  <Icon name="layers" size={12} />
+                  <span>{$t('mp.pkgVault.asarTitle')}</span>
+                </div>
+
+                <div class="wx-controls">
+                  <div class="wx-action-row">
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      icon="box"
+                      loading={asarUnpacking}
+                      on:click={handleUnpackAsar}
+                    >
+                      {asarUnpacking
+                        ? $t('mp.pkgVault.asarUnpackingBtn')
+                        : $t('mp.pkgVault.asarUnpackBtn')}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon="list"
+                      loading={asarListing}
+                      on:click={handleListAsarFiles}
+                    >
+                      {asarListing
+                        ? $t('mp.pkgVault.asarListingBtn')
+                        : $t('mp.pkgVault.asarBrowseBtn')}
+                    </Button>
+                  </div>
+                </div>
+
+                {#if asarUnpackResult}
+                  <div class="wx-unpack-result">
+                    <div class="wx-unpack-badges">
+                      <Badge variant="success" size="xs" mono={true}>
+                        {$t('mp.pkgVault.asarUnpackedSummary', { count: asarUnpackResult.file_count ?? 0 })}
+                      </Badge>
+                    </div>
+                    {#if asarUnpackResult.out_dir}
+                      <div class="wx-outdir-row">
+                        <code
+                          class="wx-outdir-path truncate"
+                          class:privacy-blur-target={$privacyConfig.enabled}
+                          title={maskTooltipPath(asarUnpackResult.out_dir, $privacyConfig, { isDir: true })}
+                        >
+                          {maskLocalPath(asarUnpackResult.out_dir, $privacyConfig, { isDir: true })}
+                        </code>
+                        <button
+                          type="button"
+                          class="text-action-btn"
+                          on:click={() => handleOpenWxOutDir(asarUnpackResult.out_dir)}
+                        >
+                          <Icon name="folder" size={11} />
+                          <span>{$t('mp.pkgVault.asarOpenOutDirBtn')}</span>
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if asarError}
+                  <div class="wx-error-box">
+                    <Icon name="alert-circle" size={12} />
+                    <span>{asarError}</span>
+                  </div>
+                {/if}
+
+                {#if asarFiles.length > 0}
+                  <div class="wx-filter-row">
+                    <div class="flex-grow">
+                      <SearchInput
+                        bind:value={asarSearch}
+                        size="xs"
+                        placeholder={$t('mp.pkgVault.asarSearchPlaceholder')}
+                      />
+                    </div>
+                    <span class="wx-count mono tabular-nums">
+                      {filteredAsarFiles.length}/{asarFiles.length}
+                    </span>
+                  </div>
+
+                  <div class="wx-file-list">
+                    {#each filteredAsarFiles.slice(0, 300) as entry (entry.path)}
+                      <button
+                        type="button"
+                        class="wx-file-item"
+                        class:active={asarSelectedPath === entry.path}
+                        on:click={() => handleSelectAsarEntry(entry.path)}
+                      >
+                        <Icon name="file-code" size={11} />
+                        <span class="wx-file-path mono truncate" title={entry.path}>{entry.path}</span>
+                        {#if entry.unpacked}
+                          <Badge variant="info" size="xs" mono={true}>{$t('mp.relab.macos.asar.unpackedTag')}</Badge>
+                        {/if}
+                        <span class="wx-file-size mono tabular-nums">{formatBytesCompact(entry.size)}</span>
+                      </button>
+                    {/each}
+                  </div>
+                {:else if !asarListing && !asarError}
+                  <div class="wx-empty-hint">{$t('mp.pkgVault.asarEmptyFiles')}</div>
+                {/if}
+
+                {#if asarSelectedPath}
+                  {#if asarReadingEntry}
+                    <div class="wx-empty-hint">{$t('mp.pkgVault.asarLoadingEntry')}</div>
+                  {:else}
+                    <CodePayloadViewer
+                      content={asarEntryContent}
+                      title={asarSelectedPath}
+                      filename={asarFileName}
+                      searchable={true}
+                      lineNumbers={true}
+                      privacyMask={true}
+                      compact={true}
+                      maxHeight="240px"
+                    />
+                  {/if}
+                {/if}
+              </div>
+            {/if}
+
             {#if canInstallOnAndroid(selectedPkg)}
               <div class="android-install-box">
                 <div class="install-row">
@@ -2794,110 +3062,20 @@
     color: var(--text-muted);
   }
 
-  /* Download Form */
-  .dl-form {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .dl-url-row {
-    display: flex;
-    align-items: flex-end;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .dl-submit-col {
-    flex-shrink: 0;
-  }
-
-  .dl-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px 10px;
-  }
-
-  .dl-progress-card {
-    padding: 10px 12px;
-    border-radius: var(--radius-md);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-default);
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
-
-  .dl-progress-card.is-error {
-    border-color: var(--status-danger-border);
-    background: var(--status-danger-bg);
-  }
-
-  .dl-progress-card.is-done {
-    border-color: var(--status-success-border);
-  }
-
-  .dl-progress-head {
-    display: flex;
+  /* Active Download Counter Pill */
+  .dl-count-badge {
+    display: inline-flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-  }
-
-  .dl-progress-meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-
-  .dl-progress-file {
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-  }
-
-  .dl-progress-nums {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .dl-progress-pct {
-    color: var(--text-primary);
-    font-weight: 600;
-  }
-
-  .dl-bar-track {
-    height: 6px;
+    justify-content: center;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
     border-radius: var(--radius-full);
-    background: var(--bg-input);
-    overflow: hidden;
-  }
-
-  .dl-bar-fill {
-    height: 100%;
     background: var(--accent);
-    border-radius: var(--radius-full);
-    transition: width var(--transition-base);
-  }
-
-  .dl-progress-card.is-done .dl-bar-fill {
-    background: var(--status-success);
-  }
-
-  .dl-progress-card.is-error .dl-bar-fill {
-    background: var(--status-danger);
-  }
-
-  .dl-error-text {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    color: var(--status-danger);
+    color: var(--text-inverse);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
   }
 
   /* ==================== Filter Bar ==================== */
@@ -3693,16 +3871,6 @@
     .inspector-pane {
       position: static;
       max-height: none;
-    }
-
-    .dl-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-
-  @media (max-width: 720px) {
-    .dl-grid {
-      grid-template-columns: minmax(0, 1fr);
     }
   }
 </style>

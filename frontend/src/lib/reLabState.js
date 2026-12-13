@@ -1,6 +1,19 @@
 import { writable } from 'svelte/store'
 import { navigate } from './navigation.js'
 
+export const VALID_NATIVE_MODES = Object.freeze(['elf', 'ios', 'pe', 'macos'])
+
+/**
+ * Normalize native static analyzer mode cleanly.
+ * Accepts canonical 'elf' | 'ios' | 'pe' | 'macos' and maps legacy 'r2' -> 'elf'.
+ */
+export function normalizeNativeMode(raw) {
+  const clean = String(raw || '').trim().toLowerCase()
+  if (clean === 'r2' || clean === 'elf') return 'elf'
+  if (clean === 'ios' || clean === 'pe' || clean === 'macos') return clean
+  return ''
+}
+
 export function pageForSubTab(subTab) {
   switch (subTab) {
     case 'native':
@@ -25,10 +38,10 @@ export const reLabState = {
   lastStaticTab: 'native', // 'native' | 'jadx'
   lastEmulateTab: 'emulate', // 'emulate' | 'exectrace'
 
-  // Sub-tab 1: Native Binary & Radare2 + iOS Mach-O/IPA + Symbol Bridge
+  // Sub-tab 1: Native Binary & Radare2 + iOS Mach-O/IPA + Windows PE + macOS/ASAR + Symbol Bridge
   binaryPath: '',
   binaryAnalysis: null,
-  nativeMode: 'r2', // 'r2' | 'ios'
+  nativeMode: 'elf', // 'elf' | 'ios' | 'pe' | 'macos'
   nativeLeftTab: 'functions', // 'functions' | 'exports' | 'imports' | 'strings' | 'xrefs'
   nativeSearch: '',
   nativeJniOnly: false,
@@ -38,12 +51,24 @@ export const reLabState = {
   r2Cmd: 'iI',
   r2History: [],
   iosReport: null,
-  iosLeftTab: 'objc_classes', // 'objc_classes' | 'objc_selectors' | 'exports' | 'dylibs'
+  iosLeftTab: 'objc_classes', // 'objc_classes' | 'objc_selectors' | 'exports' | 'dylibs' | 'swift'
   iosSearch: '',
   iosTargetObjCClass: '',
   iosTargetObjCSelector: '',
   iosTargetSymbol: '',
   iosTargetOffset: '',
+  peReport: null,
+  peViewTab: 'mitigations', // 'mitigations' | 'sections' | 'imports' | 'exports' | 'endpoints'
+  peSearch: '',
+  macReport: null,
+  macViewTab: 'overview', // 'overview' | 'entitlements' | 'dylibs' | 'asar'
+  macDylibSearch: '',
+  macAsarPath: '',
+  macAsarFiles: [],
+  macAsarSearch: '',
+  macAsarSelected: '',
+  macAsarContent: '',
+  macAsarUnpackResult: null,
   symExportFormat: 'ida', // 'ida' | 'ghidra' | 'json'
   symImageBase: '0x0',
   symExportOutput: '',
@@ -246,6 +271,7 @@ export const reLabHandoff = writable(null)
  */
 export function openRELab({
   subTab = '',
+  tab = '',
   deobfView = '',
   cryptoMode = '',
   nativeMode = '',
@@ -267,11 +293,23 @@ export function openRELab({
   const validTabs = ['native', 'emulate', 'jadx', 'deobf', 'exectrace', 'cryptolab']
   const validDeobfViews = ['audit', 'scripts', 'vmp_trace', 'tls']
   const validCryptoModes = ['pipeline', 'protobuf', 'dfa']
-  const validNativeModes = ['r2', 'ios']
+  const normNativeMode = normalizeNativeMode(nativeMode)
+
+  const tabAliasMap = {
+    're-static': 'native',
+    're-emulate': 'emulate',
+    're-defense': 'deobf',
+    're-crypto': 'cryptolab',
+  }
+  const requestedSubTab = validTabs.includes(subTab)
+    ? subTab
+    : validTabs.includes(tab)
+      ? tab
+      : (tabAliasMap[String(tab || '').trim()] || '')
 
   let targetSubTab = reLabState.subTab || 'native'
-  if (validTabs.includes(subTab)) {
-    targetSubTab = subTab
+  if (requestedSubTab) {
+    targetSubTab = requestedSubTab
   } else if (validDeobfViews.includes(deobfView)) {
     targetSubTab = 'deobf'
   } else if (validCryptoModes.includes(cryptoMode)) {
@@ -280,7 +318,7 @@ export function openRELab({
     targetSubTab = 'emulate'
   } else if (scanPath) {
     targetSubTab = 'deobf'
-  } else if (binaryPath || validNativeModes.includes(nativeMode)) {
+  } else if (binaryPath || normNativeMode) {
     targetSubTab = 'native'
   }
 
@@ -291,8 +329,8 @@ export function openRELab({
     reLabState.lastEmulateTab = targetSubTab
   }
 
-  if (validNativeModes.includes(nativeMode)) {
-    reLabState.nativeMode = nativeMode
+  if (normNativeMode) {
+    reLabState.nativeMode = normNativeMode
   }
   if (iosSearch) {
     reLabState.iosSearch = iosSearch
@@ -383,7 +421,7 @@ export function openRELab({
     subTab: targetSubTab,
     deobfView: validDeobfViews.includes(deobfView) ? deobfView : (scanPath ? 'audit' : ''),
     cryptoMode: validCryptoModes.includes(cryptoMode) ? cryptoMode : '',
-    nativeMode: validNativeModes.includes(nativeMode) ? nativeMode : '',
+    nativeMode: normNativeMode,
     binaryPath,
     apkPath,
     packageName,

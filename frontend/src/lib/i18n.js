@@ -1,5 +1,6 @@
 import { writable, derived, get } from 'svelte/store'
 import { uiPrimitives } from './locales/uiPrimitives.js'
+import { multiPlatform } from './locales/multiPlatform.js'
 
 export const LOCALE_STORAGE_KEY = 'cap-locale'
 
@@ -155,5 +156,6 @@ export async function syncLocaleFromSettings() {
   return get(locale)
 }
 
-// Register shared UI primitives locale namespace automatically
+// Register shared UI primitives and multi-platform locale namespaces automatically
 registerMessages('ui', uiPrimitives)
+registerMessages('mp', multiPlatform)

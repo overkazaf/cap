@@ -9,7 +9,7 @@
   import { toast } from '../lib/toast.js'
   import { hasPrimaryMod, MOD_LABEL } from '../lib/shortcuts.js'
   import { registerCommands } from '../lib/commandPalette.js'
-  import { privacyConfig, maskLocalPath, maskPathsInText } from '../lib/privacyState.js'
+  import { privacyConfig, maskLocalPath, maskTooltipPath, maskPathsInText } from '../lib/privacyState.js'
   import { saveTextArtifact, copyTextWithFeedback } from '../lib/exportUtils.js'
   import {
     handoffTo3DBlackboard,
@@ -319,6 +319,7 @@
   }
 
   // Device & Server state (device list shared via workbenchContext)
+  let targetSource = S.selectedDevice === 'local' ? 'local' : 'mobile' // 'mobile' | 'local'
   let selectedDevice = S.selectedDevice
   let serverStatus = null
   let toolchain = null
@@ -523,12 +524,31 @@
     )
   })
 
+  $: isLocalTarget = targetSource === 'local'
+  $: targetSourceTabs = [
+    {
+      id: 'mobile',
+      label: $t('mp.frida.targetSource.mobile'),
+      icon: 'smartphone',
+      disabled: isSessionRunning,
+    },
+    {
+      id: 'local',
+      label: $t('mp.frida.targetSource.local'),
+      icon: 'cpu',
+      disabled: isSessionRunning,
+    },
+  ]
+
   $: filteredProcs = processes.filter((p) => {
     const q = procFilter.trim().toLowerCase()
     if (!q) return true
     return (
       (p.name || '').toLowerCase().includes(q) ||
       (p.identifier || '').toLowerCase().includes(q) ||
+      (p.user || '').toLowerCase().includes(q) ||
+      (p.arch || '').toLowerCase().includes(q) ||
+      (p.path || '').toLowerCase().includes(q) ||
       String(p.pid || '').includes(q)
     )
   })
@@ -603,10 +623,10 @@
       id: 'launch_attach',
       label: $t('frida.targetBar.modeLaunchAttach'),
       title: $t('frida.targetBar.modeLaunchAttachTitle'),
-      dot: Boolean(compatReport?.recommend_launch_attach),
+      dot: !isLocalTarget && Boolean(compatReport?.recommend_launch_attach),
       dotTone: 'success',
-      count: compatReport?.recommend_launch_attach ? $t('frida.targetBar.modeRecommendedTag') : undefined,
-      disabled: isSessionRunning,
+      count: !isLocalTarget && compatReport?.recommend_launch_attach ? $t('frida.targetBar.modeRecommendedTag') : undefined,
+      disabled: isSessionRunning || isLocalTarget,
     },
     { id: 'attach', label: $t('frida.targetBar.modeAttach'), disabled: isSessionRunning },
   ]
@@ -667,11 +687,33 @@
     ...sharedOverflowHandoffs,
   ]
 
-  $: if (mounted && $workbenchDevices.length > 0 && !$workbenchDevices.some((d) => d.serial === selectedDevice)) {
+  $: if (mounted && !isLocalTarget && $workbenchDevices.length > 0 && !$workbenchDevices.some((d) => d.serial === selectedDevice)) {
     const preferred = pickPreferredDevice($workbenchDevices, selectedDevice)
     if (preferred?.serial && preferred.serial !== selectedDevice) {
       selectedDevice = preferred.serial
       void refreshServerStatus()
+    }
+  }
+
+  function handleTargetSourceChange(nextSource) {
+    if (nextSource !== 'mobile' && nextSource !== 'local') return
+    if (nextSource === targetSource) return
+    targetSource = nextSource
+    processes = []
+    showProcPicker = false
+    procFilter = ''
+    if (nextSource === 'local') {
+      selectedDevice = 'local'
+      if (mode === 'launch_attach') mode = 'attach'
+    } else {
+      const preferred = pickPreferredDevice($workbenchDevices, '')
+      selectedDevice = preferred?.serial || ''
+      if (selectedDevice) {
+        void refreshServerStatus()
+      } else {
+        serverStatus = null
+        compatReport = null
+      }
     }
   }
 
@@ -902,19 +944,25 @@
         }
       }
       const list = Array.isArray(devs) ? devs : []
-      if (list.length > 0) {
-        const preferred = pickPreferredDevice(list, selectedDevice)
-        if (preferred?.serial) {
-          selectedDevice = preferred.serial
-        }
-      } else if (!list.some((d) => d.serial === selectedDevice)) {
-        selectedDevice = ''
-      }
-      if (selectedDevice) {
-        await refreshServerStatus()
-      } else {
+      if (isLocalTarget) {
+        selectedDevice = 'local'
         serverStatus = null
         compatReport = null
+      } else {
+        if (list.length > 0) {
+          const preferred = pickPreferredDevice(list, selectedDevice)
+          if (preferred?.serial) {
+            selectedDevice = preferred.serial
+          }
+        } else if (!list.some((d) => d.serial === selectedDevice)) {
+          selectedDevice = ''
+        }
+        if (selectedDevice) {
+          await refreshServerStatus()
+        } else {
+          serverStatus = null
+          compatReport = null
+        }
       }
     } finally {
       refreshingEnv = false
@@ -1175,7 +1223,33 @@
 
   async function loadProcesses() {
     const app = api()
-    if (!app?.ListFridaProcesses || loadingProcs) return
+    if (loadingProcs) return
+    if (isLocalTarget) {
+      if (typeof app?.ListLocalProcesses !== 'function') {
+        toast.info(translate('mp.frida.localProcessUnavailable'))
+        return
+      }
+      loadingProcs = true
+      try {
+        const list = await app.ListLocalProcesses('')
+        processes = (Array.isArray(list) ? list : []).map((p) => ({
+          pid: Number(p?.pid) || 0,
+          name: String(p?.name || ''),
+          identifier: String(p?.name || ''),
+          path: String(p?.path || ''),
+          user: String(p?.user || ''),
+          arch: String(p?.arch || ''),
+          running: true,
+        }))
+        showProcPicker = true
+      } catch (e) {
+        toast.error(e?.message || String(e))
+      } finally {
+        loadingProcs = false
+      }
+      return
+    }
+    if (!app?.ListFridaProcesses) return
     loadingProcs = true
     try {
       const remoteHost = serverStatus?.forwarded ? serverStatus.remote_endpoint : ''
@@ -1190,6 +1264,12 @@
   }
 
   function pickProcess(p) {
+    if (isLocalTarget) {
+      target = p.pid > 0 ? String(p.pid) : (p.name || p.identifier || '')
+      mode = 'attach'
+      showProcPicker = false
+      return
+    }
     target = p.identifier || (p.pid > 0 ? String(p.pid) : p.name)
     if (p.running && p.pid > 0) {
       mode = 'attach'
@@ -1296,13 +1376,13 @@
     lastSessionError = ''
     try {
       const portNum = Number(deployPort) || 27042
-      const remoteHost = serverStatus?.forwarded
+      const remoteHost = !isLocalTarget && serverStatus?.forwarded
         ? (serverStatus.remote_endpoint || `127.0.0.1:${portNum}`)
         : ''
       session = await app.StartFridaSession({
-        serial: selectedDevice,
+        serial: isLocalTarget ? 'local' : selectedDevice,
         target: tTarget,
-        mode,
+        mode: isLocalTarget && mode === 'launch_attach' ? 'attach' : mode,
         script_code: scriptCode,
         script_id: scriptId,
         script_name: scriptName || 'Untitled Script',
@@ -1894,9 +1974,18 @@
 
   function applyHandoff(h) {
     if (!h) return
-    if (h.serial) selectedDevice = h.serial
+    if (h.serial === 'local') {
+      targetSource = 'local'
+      selectedDevice = 'local'
+      if (mode === 'launch_attach') mode = 'attach'
+    } else if (h.serial) {
+      targetSource = 'mobile'
+      selectedDevice = h.serial
+    }
     if (h.target) target = h.target
-    if (h.mode === 'spawn' || h.mode === 'attach' || h.mode === 'launch_attach') mode = h.mode
+    if (h.mode === 'spawn' || h.mode === 'attach' || h.mode === 'launch_attach') {
+      mode = targetSource === 'local' && h.mode === 'launch_attach' ? 'attach' : h.mode
+    }
     if (h.leftTab) leftTab = h.leftTab
     if (h.scriptCode) {
       scriptId = ''
@@ -2040,67 +2129,95 @@
 <svelte:window on:keydown={handleKeydown} />
 
 <div class="frida-page" class:studio-fullscreen={studioFullscreen}>
-  <!-- 1. Top Control Strip: Device + Unified Server & Env Pill -->
+  <!-- 1. Top Control Strip: Target Source + Device + Unified Server & Env Pill -->
   <section class="env-strip">
     <div class="env-group">
-      <span class="strip-label">
-        <Icon name="smartphone" size={13} />
-        <span>{$t('frida.topbar.device')}</span>
-      </span>
-      <select
-        class="cap-input device-select mono"
-        bind:value={selectedDevice}
-        on:change={refreshServerStatus}
-      >
-        {#if $workbenchDevices.length === 0}
-          <option value="">{$t('frida.topbar.noDevices')}</option>
-        {:else}
-          {#each $workbenchDevices as d (d.serial)}
-            <option value={d.serial}>{d.serial} ({d.state})</option>
-          {/each}
-        {/if}
-      </select>
-      <Button
-        variant="ghost"
+      <SegmentedTabs
+        items={targetSourceTabs}
+        active={targetSource}
+        variant="segmented"
         size="xs"
-        icon="refresh"
-        iconOnly
-        loading={refreshingEnv || $workbenchDevicesLoading}
-        title={$t('frida.topbar.refreshDevices')}
-        on:click={() => loadEnvironment(true)}
+        ariaLabel={$t('frida.topbar.device')}
+        on:change={(e) => handleTargetSourceChange(e.detail.id)}
       />
+
+      {#if isLocalTarget}
+        <Badge variant="accent" size="xs" dot>{$t('mp.frida.localBadge')}</Badge>
+        <span class="local-hint truncate" title={$t('mp.frida.localHint')}>{$t('mp.frida.localHint')}</span>
+      {:else}
+        <select
+          class="cap-input device-select mono"
+          bind:value={selectedDevice}
+          on:change={refreshServerStatus}
+        >
+          {#if $workbenchDevices.length === 0}
+            <option value="">{$t('frida.topbar.noDevices')}</option>
+          {:else}
+            {#each $workbenchDevices as d (d.serial)}
+              <option value={d.serial}>{d.serial} ({d.state})</option>
+            {/each}
+          {/if}
+        </select>
+        <Button
+          variant="ghost"
+          size="xs"
+          icon="refresh"
+          iconOnly
+          loading={refreshingEnv || $workbenchDevicesLoading}
+          title={$t('frida.topbar.refreshDevices')}
+          on:click={() => loadEnvironment(true)}
+        />
+      {/if}
     </div>
 
     <span class="v-sep"></span>
 
     <!-- Unified Server, Compat & Runtime Status Pill -->
     <div class="env-group">
-      <button
-        type="button"
-        class="server-env-pill tone-{serverPillMeta.tone}"
-        class:active={envDrawerOpen}
-        title={serverPillMeta.title}
-        aria-expanded={envDrawerOpen}
-        on:click={toggleEnvDrawer}
-      >
-        <span class="pill-dot tone-{serverPillMeta.tone}" class:pulse={serverPillMeta.pulse} aria-hidden="true"></span>
-        <span class="pill-main mono truncate">{serverPillMeta.label}</span>
-        {#if serverPillMeta.alertTag}
-          <Badge variant={serverPillMeta.alertTag.variant} size="xs" mono>
-            {serverPillMeta.alertTag.text}
-          </Badge>
-        {/if}
-        <Icon name={envDrawerOpen ? 'chevron-up' : 'chevron-down'} size={12} />
-      </button>
+      {#if isLocalTarget}
+        <Button
+          variant="secondary"
+          size="xs"
+          icon="settings"
+          active={envDrawerOpen}
+          on:click={() => {
+            if (envDrawerOpen) {
+              closeEnvDrawer()
+            } else {
+              openEnvDrawerTab('runtime')
+            }
+          }}
+        >
+          {$t('frida.drawerTabs.runtime')}
+        </Button>
+      {:else}
+        <button
+          type="button"
+          class="server-env-pill tone-{serverPillMeta.tone}"
+          class:active={envDrawerOpen}
+          title={serverPillMeta.title}
+          aria-expanded={envDrawerOpen}
+          on:click={toggleEnvDrawer}
+        >
+          <span class="pill-dot tone-{serverPillMeta.tone}" class:pulse={serverPillMeta.pulse} aria-hidden="true"></span>
+          <span class="pill-main mono truncate">{serverPillMeta.label}</span>
+          {#if serverPillMeta.alertTag}
+            <Badge variant={serverPillMeta.alertTag.variant} size="xs" mono>
+              {serverPillMeta.alertTag.text}
+            </Badge>
+          {/if}
+          <Icon name={envDrawerOpen ? 'chevron-up' : 'chevron-down'} size={12} />
+        </button>
 
-      {#if serverStatus?.running}
-        <Button variant="danger" size="xs" icon="square" loading={serverBusy} on:click={handleStopServer}>
-          {$t('frida.topbar.stopServer')}
-        </Button>
-      {:else if serverStatus?.binary_path}
-        <Button variant="success" size="xs" icon="play" loading={serverBusy} on:click={handleStartServer}>
-          {$t('frida.topbar.startServer')}
-        </Button>
+        {#if serverStatus?.running}
+          <Button variant="danger" size="xs" icon="square" loading={serverBusy} on:click={handleStopServer}>
+            {$t('frida.topbar.stopServer')}
+          </Button>
+        {:else if serverStatus?.binary_path}
+          <Button variant="success" size="xs" icon="play" loading={serverBusy} on:click={handleStartServer}>
+            {$t('frida.topbar.startServer')}
+          </Button>
+        {/if}
       {/if}
     </div>
 
@@ -2548,7 +2665,7 @@
           size="xs"
           icon="list"
           loading={loadingProcs}
-          disabled={!selectedDevice}
+          disabled={!isLocalTarget && !selectedDevice}
           on:click={() => {
             if (showProcPicker) showProcPicker = false
             else loadProcesses()
@@ -2563,22 +2680,41 @@
           <div class="proc-head">
             <SearchInput
               bind:value={procFilter}
-              placeholder={$t('frida.targetBar.processSearch')}
+              placeholder={isLocalTarget ? $t('mp.capture.desktop.processFilterPlaceholder') : $t('frida.targetBar.processSearch')}
               size="xs"
             />
+            <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={loadingProcs} title={$t('mp.common.refresh')} on:click={loadProcesses} />
             <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showProcPicker = false)} />
           </div>
           <div class="proc-list">
-            {#each filteredProcs.slice(0, 120) as p (p.pid + ':' + p.identifier + ':' + p.name)}
-              <button type="button" class="proc-item" on:click={() => pickProcess(p)}>
-                <span class="proc-dot" class:running={p.running}></span>
-                <span class="proc-ident mono truncate">{p.identifier || p.name}</span>
-                {#if p.name && p.identifier && p.name !== p.identifier}
-                  <span class="proc-name truncate">{p.name}</span>
-                {/if}
-                <span class="proc-pid mono tabular-nums">{p.pid > 0 ? `#${p.pid}` : '—'}</span>
-              </button>
-            {/each}
+            {#if filteredProcs.length === 0}
+              <div class="proc-empty">
+                {isLocalTarget ? $t('mp.frida.localProcessEmpty') : $t('ui.noMatches')}
+              </div>
+            {:else}
+              {#each filteredProcs.slice(0, 140) as p (p.pid + ':' + p.identifier + ':' + p.name)}
+                <button
+                  type="button"
+                  class="proc-item"
+                  title={p.path ? maskTooltipPath(p.path, $privacyConfig, { isDir: false }) : (p.identifier || p.name)}
+                  on:click={() => pickProcess(p)}
+                >
+                  <span class="proc-dot" class:running={p.running}></span>
+                  <span class="proc-ident mono truncate">{p.identifier || p.name}</span>
+                  {#if isLocalTarget}
+                    {#if p.user}
+                      <span class="proc-meta mono truncate">{p.user}</span>
+                    {/if}
+                    {#if p.arch}
+                      <Badge variant="neutral" size="xs" mono>{p.arch}</Badge>
+                    {/if}
+                  {:else if p.name && p.identifier && p.name !== p.identifier}
+                    <span class="proc-name truncate">{p.name}</span>
+                  {/if}
+                  <span class="proc-pid mono tabular-nums">{p.pid > 0 ? `#${p.pid}` : '—'}</span>
+                </button>
+              {/each}
+            {/if}
           </div>
         </div>
       {/if}
@@ -3796,17 +3932,6 @@
     gap: 7px;
   }
 
-  .strip-label {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--text-muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-
   .v-sep {
     width: 1px;
     height: 18px;
@@ -4062,6 +4187,25 @@
   }
 
   .proc-pid {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .proc-meta {
+    max-width: 78px;
+    font-size: 10.5px;
+    color: var(--text-faint);
+  }
+
+  .proc-empty {
+    padding: 14px 10px;
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+    text-align: center;
+  }
+
+  .local-hint {
+    max-width: 280px;
     font-size: 11px;
     color: var(--text-muted);
   }

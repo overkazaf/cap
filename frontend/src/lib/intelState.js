@@ -61,6 +61,25 @@ export const DEFAULT_ONESHOT_INTEL_POLICY = Object.freeze({
   max_per_source: 4,
 })
 
+export const MAX_ONESHOT_IMAGES = 6
+export const MAX_ONESHOT_IMAGE_BYTES = 4 * 1024 * 1024
+export const ALLOWED_IMAGE_MIMES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+
+const ALLOWED_IMAGE_MIME_SET = new Set(ALLOWED_IMAGE_MIMES)
+const IMAGE_MIME_TO_EXT = Object.freeze({
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+})
+const IMAGE_EXT_TO_MIME = Object.freeze({
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+  gif: 'image/gif',
+})
+
 // Optional runtime bridge registered by aiSwarmState.js so startOneShotReverse
 // updates reactive Swarm stores without coupling this module to svelte/store.
 let swarmBridge = null
@@ -512,6 +531,12 @@ const INTEL_PLATFORM_ALIASES = {
   wxapkg: 'miniapp',
   wechat: 'miniapp',
   desktop: 'desktop',
+  windows: 'desktop',
+  win: 'desktop',
+  macos: 'desktop',
+  mac: 'desktop',
+  darwin: 'desktop',
+  linux: 'desktop',
   protocol: 'desktop',
   electron: 'desktop',
   pc: 'desktop',
@@ -765,26 +790,203 @@ export async function fetchExternalIntelDoc(url, apiOverride = null) {
   return normalizeIntelDocResult(raw, cleanUrl)
 }
 
+// ==================== Multimodal Context Image Helpers ====================
+
 /**
- * Launch One-Shot Pure-Static (+ optional Dynamic) Reverse Mode via Wails RPC `StartOneShotReverse`.
- * Coordinates with aiSwarmState's registered bridge so aiSwarmSession / aiSwarmRunning stay in sync.
+ * Strip an optional `data:<mime>;base64,` URI prefix and whitespace from a base64 string.
  */
-export async function startOneShotReverse(req = {}, opts = {}) {
-  const api = appApi(opts?.apiOverride || null)
-  const bridge = opts?.bridge || swarmBridge
-  if (!api?.StartOneShotReverse) {
-    throw new Error(
-      bridge?.translate
-        ? bridge.translate('oneShotIntel.card.backendUnavailable')
-        : 'StartOneShotReverse backend RPC is unavailable.',
-    )
+export function stripDataUriPrefix(str) {
+  if (str === null || str === undefined) return ''
+  const raw = String(str).trim()
+  if (!raw) return ''
+  const match = raw.match(/^data:[^,]*;base64,([\s\S]*)$/i)
+  const payload = match ? match[1] : raw
+  return payload.replace(/\s+/g, '')
+}
+
+function extractMimeFromDataUri(str) {
+  const raw = String(str || '').trim()
+  const match = raw.match(/^data:([^;,]+);base64,/i)
+  return match ? match[1].trim().toLowerCase() : ''
+}
+
+function normalizeImageMime(rawMime, rawData = '', rawNameOrPath = '') {
+  let candidate = String(rawMime || '').trim().toLowerCase()
+  if (!candidate && rawData) {
+    candidate = extractMimeFromDataUri(rawData)
+  }
+  if (!candidate && rawNameOrPath) {
+    const clean = String(rawNameOrPath).trim()
+    const dot = clean.lastIndexOf('.')
+    if (dot > 0 && dot < clean.length - 1) {
+      const ext = clean.slice(dot + 1).toLowerCase()
+      candidate = IMAGE_EXT_TO_MIME[ext] || ''
+    }
+  }
+  if (candidate === 'image/jpg') return 'image/jpeg'
+  return candidate
+}
+
+function estimateBase64Bytes(b64) {
+  const clean = String(b64 || '')
+  if (!clean) return 0
+  let padding = 0
+  if (clean.endsWith('==')) padding = 2
+  else if (clean.endsWith('=')) padding = 1
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding)
+}
+
+/**
+ * Compact human-readable byte size formatter (`0 B`, `1.5 KB`, `3.2 MB`, `1.25 GB`).
+ */
+export function formatBytesCompact(bytes) {
+  const n = Number(bytes)
+  if (!Number.isFinite(n) || n <= 0) return '0 B'
+  if (n < 1024) return `${Math.round(n)} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+/**
+ * Validate and normalize a single One-Shot multimodal screenshot/image attachment
+ * against MAX_ONESHOT_IMAGES, ALLOWED_IMAGE_MIMES, and MAX_ONESHOT_IMAGE_BYTES.
+ *
+ * Returns `{ ok: true, item }` or `{ ok: false, code, error }`.
+ */
+export function validateImageAttachment(item, existingCount = 0) {
+  const count = clampInt(existingCount, 0, Number.MAX_SAFE_INTEGER, 0)
+  if (count >= MAX_ONESHOT_IMAGES) {
+    return {
+      ok: false,
+      code: 'max_count',
+      error: `Maximum of ${MAX_ONESHOT_IMAGES} reference images allowed.`,
+    }
   }
 
-  const activeCase = bridge?.getActiveCase ? bridge.getActiveCase() : null
+  if (!item || typeof item !== 'object' || Array.isArray(item)) {
+    return {
+      ok: false,
+      code: 'invalid_item',
+      error: 'Invalid image attachment payload.',
+    }
+  }
+
+  const rawData = item.data_base64 ?? item.dataBase64 ?? item.data ?? ''
+  const rawPath = String(item.path ?? '').trim()
+  const rawName = String(item.name ?? '').trim()
+  const mimeType = normalizeImageMime(
+    item.mime_type ?? item.mimeType ?? item.type ?? '',
+    rawData,
+    rawName || rawPath,
+  )
+
+  if (!ALLOWED_IMAGE_MIME_SET.has(mimeType)) {
+    return {
+      ok: false,
+      code: 'unsupported_mime',
+      error: `Unsupported image format "${mimeType || 'unknown'}". Allowed: PNG, JPEG, WebP, GIF.`,
+    }
+  }
+
+  const dataBase64 = stripDataUriPrefix(rawData)
+  if (!dataBase64) {
+    return {
+      ok: false,
+      code: 'empty_data',
+      error: 'Image payload is empty.',
+    }
+  }
+
+  const estimatedBytes = estimateBase64Bytes(dataBase64)
+  const rawSize = Number(item.size_bytes ?? item.size)
+  const sizeBytes = Number.isFinite(rawSize) && rawSize > 0 ? Math.round(rawSize) : estimatedBytes
+
+  if (sizeBytes <= 0 || sizeBytes > MAX_ONESHOT_IMAGE_BYTES || estimatedBytes > MAX_ONESHOT_IMAGE_BYTES) {
+    return {
+      ok: false,
+      code: 'too_large',
+      error: `Image exceeds ${formatBytesCompact(MAX_ONESHOT_IMAGE_BYTES)} limit (${formatBytesCompact(Math.max(sizeBytes, estimatedBytes))}).`,
+    }
+  }
+
+  const fallbackExt = IMAGE_MIME_TO_EXT[mimeType] || 'png'
+  const pathParts = rawPath ? rawPath.replace(/\\/g, '/').split('/').filter(Boolean) : []
+  const baseName = rawName || (pathParts.length > 0 ? pathParts[pathParts.length - 1] : '') || `screenshot-${count + 1}.${fallbackExt}`
+  const id = String(item.id ?? '').trim() || `img-${count + 1}-${baseName.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 20)}`
+
+  return {
+    ok: true,
+    item: {
+      id,
+      name: baseName.slice(0, 120),
+      mime_type: mimeType,
+      data_base64: dataBase64,
+      path: rawPath,
+      width: clampInt(item.width, 0, 32768, 0),
+      height: clampInt(item.height, 0, 32768, 0),
+      size_bytes: sizeBytes,
+      note: String(item.note ?? '').trim().slice(0, 240),
+    },
+  }
+}
+
+export function normalizeContextImages(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) return []
+  const out = []
+  for (const item of rawList) {
+    if (out.length >= MAX_ONESHOT_IMAGES) break
+    const res = validateImageAttachment(item, out.length)
+    if (res.ok && res.item) {
+      out.push(res.item)
+    }
+  }
+  return out
+}
+
+export function hasReadLocalImageRpc(apiOverride = null) {
+  const api = appApi(apiOverride)
+  return typeof api?.ReadLocalImageBase64 === 'function'
+}
+
+/**
+ * Read a local image file via Wails RPC `ReadLocalImageBase64` and validate it
+ * into the canonical ContextImage DTO shape.
+ */
+export async function readLocalImageBase64(filePath, existingCount = 0, apiOverride = null) {
+  const api = appApi(apiOverride)
+  if (typeof api?.ReadLocalImageBase64 !== 'function') {
+    throw new Error('ReadLocalImageBase64 backend RPC is unavailable.')
+  }
+  const cleanPath = String(filePath || '').trim()
+  if (!cleanPath) {
+    throw new Error('Image file path is required.')
+  }
+  const raw = await api.ReadLocalImageBase64(cleanPath)
+  const check = validateImageAttachment(
+    {
+      ...raw,
+      path: raw?.path || cleanPath,
+    },
+    existingCount,
+  )
+  if (!check.ok) {
+    const err = new Error(check.error)
+    err.code = check.code
+    throw err
+  }
+  return check.item
+}
+
+/**
+ * Pure request builder for `StartOneShotReverse` / `StartAISwarm`.
+ * Cleanly normalizes intel policy, selected intel, role models, skills, and `context_images`.
+ */
+export function buildOneShotRequest(req = {}, opts = {}) {
+  const activeCase = opts?.activeCase || null
   const caseId = String(req.case_id ?? activeCase?.id ?? '').trim()
   const caseName = String(req.case_name ?? activeCase?.name ?? '').trim()
   const includeDynamic = Boolean(req.include_dynamic)
-  const laneCount = includeDynamic ? 4 : 3
 
   const roleModels = {}
   if (req.role_models && typeof req.role_models === 'object') {
@@ -801,9 +1003,11 @@ export async function startOneShotReverse(req = {}, opts = {}) {
     ? req.selected_intel.map((item, idx) => normalizeIntelItem(item, idx)).filter(Boolean)
     : []
 
+  const contextImages = normalizeContextImages(req.context_images ?? req.contextImages)
   const targetPlatform = resolveIntelPlatform(req.target_platform ?? req.platform ?? '')
   const packageId = String(req.package_id ?? '').trim()
   const targetPath = String(req.target_path ?? '').trim()
+  const fallbackLocale = String(opts?.locale || 'en').trim() || 'en'
 
   const payload = {
     case_id: caseId,
@@ -818,14 +1022,37 @@ export async function startOneShotReverse(req = {}, opts = {}) {
     include_dynamic: includeDynamic,
     intel_policy: normalizeIntelPolicy(req.intel_policy),
     selected_intel: selectedIntel,
+    context_images: contextImages,
     role_models: roleModels,
     skill_ids: dedupeStrings(req.skill_ids, 40),
-    locale: String(req.locale || (bridge?.getLocale ? bridge.getLocale() : 'en') || 'en').trim(),
+    locale: String(req.locale || fallbackLocale).trim(),
   }
   if (packageId) payload.package_id = packageId
   if (targetPath) payload.target_path = targetPath
+  return payload
+}
 
-  const gen = bridge?.onStart ? bridge.onStart({ caseId, laneCount }) : 0
+/**
+ * Launch One-Shot Pure-Static (+ optional Dynamic) Reverse Mode via Wails RPC `StartOneShotReverse`.
+ * Coordinates with aiSwarmState's registered bridge so aiSwarmSession / aiSwarmRunning stay in sync.
+ */
+export async function startOneShotReverse(req = {}, opts = {}) {
+  const api = appApi(opts?.apiOverride || null)
+  const bridge = opts?.bridge || swarmBridge
+  if (!api?.StartOneShotReverse) {
+    throw new Error(
+      bridge?.translate
+        ? bridge.translate('oneShotIntel.card.backendUnavailable')
+        : 'StartOneShotReverse backend RPC is unavailable.',
+    )
+  }
+
+  const activeCase = bridge?.getActiveCase ? bridge.getActiveCase() : null
+  const bridgeLocale = bridge?.getLocale ? bridge.getLocale() : 'en'
+  const payload = buildOneShotRequest(req, { activeCase, locale: bridgeLocale })
+  const laneCount = payload.include_dynamic ? 4 : 3
+
+  const gen = bridge?.onStart ? bridge.onStart({ caseId: payload.case_id, laneCount }) : 0
 
   try {
     const raw = await api.StartOneShotReverse(payload)

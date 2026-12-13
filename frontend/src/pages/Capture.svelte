@@ -1,5 +1,22 @@
 <script context="module">
   let lastSyncedCopilotDoctorSeq = 0
+  const mpCaptureCache = {
+    iosInitialized: false,
+    iosDevices: [],
+    selectedIosUdid: '',
+    iosToolchain: null,
+    iosApps: [],
+    iosSyslogOutput: '',
+    iosSyslogSource: '',
+    iosWifiSSID: '',
+    iosIncludeProxy: true,
+    iosLastProfile: null,
+    desktopInitialized: false,
+    desktopPlatform: '',
+    desktopSetup: null,
+    desktopToolchain: null,
+    localProcesses: [],
+  }
 </script>
 
 <script>
@@ -38,6 +55,7 @@
   import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
   import REHandoffBar from '../components/ui/REHandoffBar.svelte'
   import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
+  import CollapsibleDrawer from '../components/ui/CollapsibleDrawer.svelte'
 
   const appApi = () => window?.go?.wailsgui?.App
 
@@ -130,6 +148,40 @@
   // Non-ADB CA Export / iOS & Desktop Setup
   let showNonAdbSetup = false
 
+  // iOS Companion Sub-Tab State
+  let iosDevices = mpCaptureCache.iosDevices
+  let selectedIosUdid = mpCaptureCache.selectedIosUdid
+  let iosToolchain = mpCaptureCache.iosToolchain
+  let iosToolchainOpen = false
+  let iosLoading = false
+  let iosTrustingCa = false
+  let iosWifiSSID = mpCaptureCache.iosWifiSSID
+  let iosIncludeProxy = mpCaptureCache.iosIncludeProxy
+  let iosGeneratingProfile = false
+  let iosLastProfile = mpCaptureCache.iosLastProfile
+  let iosApps = mpCaptureCache.iosApps
+  let iosAppsLoading = false
+  let iosAppFilter = ''
+  let iosLaunchingBundle = ''
+  let iosSyslogFilter = ''
+  let iosSyslogLines = 200
+  let iosSyslogOutput = mpCaptureCache.iosSyslogOutput
+  let iosSyslogSource = mpCaptureCache.iosSyslogSource
+  let iosSyslogLoading = false
+
+  // Desktop Sub-Tab State (macOS / Windows)
+  let desktopPlatform = mpCaptureCache.desktopPlatform || 'macos'
+  let desktopSetup = mpCaptureCache.desktopSetup
+  let desktopToolchain = mpCaptureCache.desktopToolchain
+  let desktopToolchainOpen = false
+  let desktopLoading = false
+  let desktopCmdId = ''
+  let macProxyBusy = false
+  let macProxyToggleRev = 0
+  let localProcesses = mpCaptureCache.localProcesses
+  let localProcFilter = ''
+  let localProcsLoading = false
+
   // Collapsible left-column card states (auto-collapse completed setup to eliminate scroll fatigue)
   let setupExpanded = true
   let setupAutoCollapsed = false
@@ -175,6 +227,19 @@
     S.rightTab = rightTab
     S.showWifiPanel = showWifiPanel
     S.showDomainFilter = showDomainFilter
+    mpCaptureCache.iosDevices = iosDevices
+    mpCaptureCache.selectedIosUdid = selectedIosUdid
+    mpCaptureCache.iosToolchain = iosToolchain
+    mpCaptureCache.iosApps = iosApps
+    mpCaptureCache.iosSyslogOutput = iosSyslogOutput
+    mpCaptureCache.iosSyslogSource = iosSyslogSource
+    mpCaptureCache.iosWifiSSID = iosWifiSSID
+    mpCaptureCache.iosIncludeProxy = iosIncludeProxy
+    mpCaptureCache.iosLastProfile = iosLastProfile
+    mpCaptureCache.desktopPlatform = desktopPlatform
+    mpCaptureCache.desktopSetup = desktopSetup
+    mpCaptureCache.desktopToolchain = desktopToolchain
+    mpCaptureCache.localProcesses = localProcesses
   }
 
   $: displayAddr = (isRunning && liveAddr) ? liveAddr : proxyAddr
@@ -376,16 +441,128 @@
   $: deviceSubTabItems = [
     {
       id: 'physical',
-      label: $t('avd.captureTab.physical'),
+      label: $t('mp.capture.tabs.android'),
       icon: 'smartphone',
       count: devices.length > 0 ? devices.length : undefined,
     },
     {
       id: 'avd',
-      label: $t('avd.captureTab.avd'),
+      label: $t('mp.capture.tabs.avd'),
       icon: 'cpu',
     },
+    {
+      id: 'ios',
+      label: $t('mp.capture.tabs.ios'),
+      icon: 'layers',
+      count: iosDevices.length > 0 ? iosDevices.length : undefined,
+    },
+    {
+      id: 'desktop',
+      label: $t('mp.capture.tabs.desktop'),
+      icon: 'terminal',
+    },
   ]
+
+  $: selectedIosDevice = iosDevices.find((d) => d.udid === selectedIosUdid) || null
+  $: isSelectedIosBootedSim = isIosBootedSimulator(selectedIosDevice)
+  $: filteredIosApps = filterIosApps(iosApps, iosAppFilter)
+  $: desktopPlatformTabItems = [
+    { id: 'macos', label: $t('mp.capture.desktop.macos'), icon: 'command' },
+    { id: 'windows', label: $t('mp.capture.desktop.windows'), icon: 'box' },
+  ]
+  $: desktopCommandItems = Array.isArray(desktopSetup?.commands)
+    ? desktopSetup.commands.map((cmd, idx) => ({
+        id: cmd.id || `cmd-${idx}`,
+        label: cmd.title || cmd.id || `Command ${idx + 1}`,
+      }))
+    : []
+  $: activeDesktopCmd = resolveActiveDesktopCmd(desktopSetup?.commands, desktopCmdId)
+  $: desktopMetricItems = buildDesktopMetricItems(desktopSetup, desktopToolchain, $t)
+  $: filteredLocalProcesses = filterLocalProcessList(localProcesses, localProcFilter)
+  $: isMacHostPlatform = String(desktopSetup?.platform || desktopToolchain?.host_os || '').toLowerCase().includes('darwin') || String(desktopSetup?.platform || desktopToolchain?.host_os || '').toLowerCase().includes('mac')
+
+  $: if (deviceSubTab === 'ios' && !mpCaptureCache.iosInitialized && !iosLoading) {
+    mpCaptureCache.iosInitialized = true
+    void refreshIosPanel()
+  }
+  $: if (deviceSubTab === 'desktop' && !mpCaptureCache.desktopInitialized && !desktopLoading) {
+    mpCaptureCache.desktopInitialized = true
+    void initDesktopPanel()
+  }
+
+  function isIosBootedSimulator(dev) {
+    if (!dev || !dev.is_simulator) return false
+    const st = String(dev.state || '').trim().toLowerCase()
+    return st === 'booted' || st === 'connected' || st === 'online'
+  }
+
+  function iosDeviceStateVariant(dev) {
+    const st = String(dev?.state || '').trim().toLowerCase()
+    if (st === 'booted' || st === 'connected' || st === 'online' || st === 'paired') return 'success'
+    if (st === 'shutdown' || st === 'offline' || st === 'disconnected') return 'neutral'
+    return 'info'
+  }
+
+  function filterIosApps(list, query) {
+    if (!Array.isArray(list)) return []
+    const q = String(query || '').trim().toLowerCase()
+    if (!q) return list
+    return list.filter(
+      (a) =>
+        String(a?.bundle_id || '').toLowerCase().includes(q) ||
+        String(a?.name || '').toLowerCase().includes(q),
+    )
+  }
+
+  function filterLocalProcessList(list, query) {
+    if (!Array.isArray(list)) return []
+    const q = String(query || '').trim().toLowerCase()
+    if (!q) return list
+    return list.filter(
+      (p) =>
+        String(p?.name || '').toLowerCase().includes(q) ||
+        String(p?.pid || '').includes(q) ||
+        String(p?.user || '').toLowerCase().includes(q) ||
+        String(p?.arch || '').toLowerCase().includes(q),
+    )
+  }
+
+  function resolveActiveDesktopCmd(commands, curId) {
+    if (!Array.isArray(commands) || commands.length === 0) return null
+    const match = commands.find((c, idx) => (c.id || `cmd-${idx}`) === curId)
+    return match || commands[0]
+  }
+
+  function buildDesktopMetricItems(setup, tc, _t) {
+    const items = []
+    const hostOs = tc?.host_os || setup?.platform || ''
+    items.push({
+      id: 'host-os',
+      icon: 'cpu',
+      label: _t('mp.capture.desktop.hostOs'),
+      value: hostOs || _t('mp.common.unknown'),
+      sub: tc?.host_arch || '',
+      tone: 'neutral',
+    })
+    if (setup) {
+      items.push({
+        id: 'ca-trust',
+        icon: 'shield-check',
+        label: _t('mp.capture.desktop.caTrust'),
+        value: setup.ca_trusted ? _t('mp.capture.desktop.caTrusted') : _t('mp.capture.desktop.caUntrusted'),
+        tone: setup.ca_trusted ? 'success' : 'warning',
+      })
+      items.push({
+        id: 'sys-proxy',
+        icon: 'globe',
+        label: _t('mp.capture.desktop.sysProxy'),
+        value: setup.system_proxy_enabled ? _t('mp.capture.desktop.proxyOn') : _t('mp.capture.desktop.proxyOff'),
+        sub: setup.system_proxy_service || '',
+        tone: setup.system_proxy_enabled ? 'success' : 'neutral',
+      })
+    }
+    return items
+  }
 
   $: captureModeTabItems = [
     {
@@ -1168,6 +1345,284 @@
     logcatError = ''
   }
 
+  // ==================== iOS Companion Actions ====================
+  async function refreshIosPanel() {
+    const api = appApi()
+    const hasDevs = typeof api?.ListIOSDevices === 'function'
+    const hasProbe = typeof api?.ProbeIOSToolchain === 'function'
+    if (!hasDevs && !hasProbe) return
+    iosLoading = true
+    try {
+      const [devs, tc] = await Promise.all([
+        hasDevs ? api.ListIOSDevices().catch(() => []) : Promise.resolve([]),
+        hasProbe ? api.ProbeIOSToolchain().catch(() => null) : Promise.resolve(null),
+      ])
+      if (tc) iosToolchain = tc
+      const list = Array.isArray(devs) ? devs : []
+      iosDevices = list
+      if (list.length > 0) {
+        if (!selectedIosUdid || !list.some((d) => d.udid === selectedIosUdid)) {
+          const preferred = list.find((d) => iosDeviceStateVariant(d) === 'success') || list[0]
+          selectedIosUdid = preferred.udid
+        }
+      } else {
+        selectedIosUdid = ''
+        iosApps = []
+      }
+    } finally {
+      iosLoading = false
+    }
+  }
+
+  function selectIosDevice(dev) {
+    if (!dev?.udid || dev.udid === selectedIosUdid) return
+    selectedIosUdid = dev.udid
+    iosApps = []
+    iosAppFilter = ''
+    iosSyslogOutput = ''
+    iosSyslogSource = ''
+  }
+
+  async function installIosSimulatorCa() {
+    const api = appApi()
+    if (!selectedIosDevice?.udid || iosTrustingCa) return
+    if (typeof api?.InstallIOSSimulatorCA !== 'function') {
+      toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    iosTrustingCa = true
+    try {
+      const res = await api.InstallIOSSimulatorCA(selectedIosDevice.udid)
+      const msg = res?.message || 'OK'
+      if (res?.ok !== false) {
+        addLog(translate('mp.capture.ios.trustSimCaOk', { msg }), 'success')
+        toast.success(translate('mp.capture.ios.trustSimCaOk', { msg }))
+      } else {
+        toast.warning(msg)
+      }
+    } catch (e) {
+      const err = maskPathsInText(e?.message || String(e), $privacyConfig)
+      addLog(translate('mp.capture.ios.trustSimCaFail', { err }), 'error')
+      toast.error(translate('mp.capture.ios.trustSimCaFail', { err }))
+    } finally {
+      iosTrustingCa = false
+    }
+  }
+
+  async function exportIosMobileConfig() {
+    const api = appApi()
+    if (iosGeneratingProfile) return
+    if (typeof api?.GenerateIOSMobileConfig !== 'function') {
+      toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    iosGeneratingProfile = true
+    try {
+      const res = await api.GenerateIOSMobileConfig(iosWifiSSID.trim(), Boolean(iosIncludeProxy))
+      if (!res?.content) {
+        toast.warning(translate('mp.common.rpcUnavailable'))
+        return
+      }
+      iosLastProfile = res
+      const filename = res.filename || 'cap-ios-ca.mobileconfig'
+      await saveTextArtifact({
+        filename,
+        content: res.content,
+        mime: 'application/x-apple-aspen-config;charset=utf-8',
+        toastLabel: translate('mp.capture.ios.exportProfileOk', { name: filename }),
+      })
+      addLog(translate('mp.capture.ios.exportProfileOk', { name: filename }), 'success')
+    } catch (e) {
+      const err = maskPathsInText(e?.message || String(e), $privacyConfig)
+      toast.error(translate('mp.capture.ios.exportProfileFail', { err }))
+    } finally {
+      iosGeneratingProfile = false
+    }
+  }
+
+  async function loadIosApps() {
+    const api = appApi()
+    if (!selectedIosDevice?.udid || iosAppsLoading) return
+    if (typeof api?.ListIOSApps !== 'function') {
+      toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    iosAppsLoading = true
+    try {
+      const list = await api.ListIOSApps(selectedIosDevice.udid, Boolean(selectedIosDevice.is_simulator))
+      iosApps = Array.isArray(list) ? list : []
+    } catch (e) {
+      toast.error(maskPathsInText(e?.message || String(e), $privacyConfig))
+    } finally {
+      iosAppsLoading = false
+    }
+  }
+
+  async function launchIosSimulatorApp(bundleId) {
+    const api = appApi()
+    if (!selectedIosDevice?.udid || !bundleId || iosLaunchingBundle) return
+    if (typeof api?.LaunchIOSSimulatorApp !== 'function') {
+      toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    iosLaunchingBundle = bundleId
+    try {
+      await api.LaunchIOSSimulatorApp(selectedIosDevice.udid, bundleId)
+      addLog(translate('mp.capture.ios.launchedOk', { bundleId }), 'success')
+      toast.success(translate('mp.capture.ios.launchedOk', { bundleId }))
+    } catch (e) {
+      const err = maskPathsInText(e?.message || String(e), $privacyConfig)
+      toast.error(translate('mp.capture.ios.launchFail', { err }))
+    } finally {
+      iosLaunchingBundle = ''
+    }
+  }
+
+  function attachIosAppInFrida(bundleId) {
+    if (!bundleId) return
+    handoffToFrida({
+      serial: selectedIosDevice?.udid || '',
+      target: bundleId,
+      mode: 'attach',
+    })
+  }
+
+  async function captureIosSyslog() {
+    const api = appApi()
+    if (!selectedIosDevice?.udid || iosSyslogLoading) return
+    if (typeof api?.CaptureIOSSyslog !== 'function') {
+      toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    iosSyslogLoading = true
+    try {
+      const res = await api.CaptureIOSSyslog(
+        selectedIosDevice.udid,
+        Boolean(selectedIosDevice.is_simulator),
+        iosSyslogFilter.trim(),
+        Number(iosSyslogLines) || 200,
+      )
+      const text = res?.raw || (Array.isArray(res?.lines) ? res.lines.join('\n') : '')
+      iosSyslogOutput = String(text || '')
+      iosSyslogSource = String(res?.source || '')
+      const count = Array.isArray(res?.lines)
+        ? res.lines.length
+        : (iosSyslogOutput ? iosSyslogOutput.split('\n').length : 0)
+      toast.success(translate('mp.capture.ios.syslogCaptured', { count, source: iosSyslogSource || 'syslog' }))
+    } catch (e) {
+      const err = maskPathsInText(e?.message || String(e), $privacyConfig)
+      toast.error(translate('mp.capture.ios.syslogFail', { err }))
+    } finally {
+      iosSyslogLoading = false
+    }
+  }
+
+  // ==================== Desktop Capture Actions (macOS / Windows) ====================
+  async function initDesktopPanel() {
+    await Promise.all([
+      loadDesktopSetup(''),
+      probeDesktopToolchain(),
+      refreshLocalProcesses(),
+    ])
+  }
+
+  async function loadDesktopSetup(targetPlat = desktopPlatform) {
+    const api = appApi()
+    if (typeof api?.GetDesktopProxySetup !== 'function') return
+    desktopLoading = true
+    try {
+      const res = await api.GetDesktopProxySetup(targetPlat)
+      if (res) {
+        desktopSetup = res
+        const normPlat = String(res.platform || '').toLowerCase()
+        if (!targetPlat) {
+          desktopPlatform = normPlat.includes('win') ? 'windows' : 'macos'
+        }
+        if (Array.isArray(res.commands) && res.commands.length > 0) {
+          const validIds = res.commands.map((c, idx) => c.id || `cmd-${idx}`)
+          if (!validIds.includes(desktopCmdId)) {
+            desktopCmdId = validIds[0]
+          }
+        } else {
+          desktopCmdId = ''
+        }
+      }
+    } catch (e) {
+      toast.error(maskPathsInText(e?.message || String(e), $privacyConfig))
+    } finally {
+      desktopLoading = false
+    }
+  }
+
+  async function probeDesktopToolchain() {
+    const api = appApi()
+    if (typeof api?.ProbeDesktopToolchain !== 'function') return
+    try {
+      const tc = await api.ProbeDesktopToolchain()
+      if (tc) desktopToolchain = tc
+    } catch (_) {}
+  }
+
+  async function handleDesktopPlatformChange(nextPlat) {
+    if (nextPlat !== 'macos' && nextPlat !== 'windows') return
+    desktopPlatform = nextPlat
+    await loadDesktopSetup(nextPlat)
+  }
+
+  async function handleToggleMacProxy(enable) {
+    const api = appApi()
+    if (macProxyBusy) return
+    if (typeof api?.ToggleMacOSProxy !== 'function') {
+      macProxyToggleRev += 1
+      toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    macProxyBusy = true
+    try {
+      const service = desktopSetup?.system_proxy_service || ''
+      const res = await api.ToggleMacOSProxy(service, Boolean(enable))
+      if (res?.ok !== false) {
+        const msg = res?.message || (res?.enabled ? 'ON' : 'OFF')
+        addLog(translate('mp.capture.desktop.proxyToggledOk', { msg }), 'success')
+        toast.success(translate('mp.capture.desktop.proxyToggledOk', { msg }))
+        await loadDesktopSetup(desktopPlatform)
+      } else {
+        macProxyToggleRev += 1
+        toast.error(translate('mp.capture.desktop.proxyToggledFail', { err: res?.message || 'Failed' }))
+      }
+    } catch (e) {
+      macProxyToggleRev += 1
+      const err = maskPathsInText(e?.message || String(e), $privacyConfig)
+      toast.error(translate('mp.capture.desktop.proxyToggledFail', { err }))
+    } finally {
+      macProxyBusy = false
+    }
+  }
+
+  async function refreshLocalProcesses() {
+    const api = appApi()
+    if (localProcsLoading) return
+    if (typeof api?.ListLocalProcesses !== 'function') return
+    localProcsLoading = true
+    try {
+      const list = await api.ListLocalProcesses('')
+      localProcesses = Array.isArray(list) ? list : []
+    } catch (e) {
+      toast.error(maskPathsInText(e?.message || String(e), $privacyConfig))
+    } finally {
+      localProcsLoading = false
+    }
+  }
+
+  function attachLocalProcessInFrida(proc) {
+    if (!proc) return
+    handoffToFrida({
+      serial: 'local',
+      target: proc.pid > 0 ? String(proc.pid) : (proc.name || ''),
+      mode: 'attach',
+    })
+  }
+
   function parentDirOf(path) {
     const clean = String(path || '').trim()
     const idx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'))
@@ -1489,6 +1944,467 @@
           onRefreshDevices={() => refreshDevices(true)}
           onSelectSerial={handleSelectAVDSerial}
         />
+      {:else if deviceSubTab === 'ios'}
+        <!-- iOS Companion Panel -->
+        <section class="cap-card mp-panel-card">
+          <div class="section-head">
+            <div class="mp-head-left">
+              <Icon name="smartphone" size={14} />
+              <span class="section-title-text">{$t('mp.capture.ios.title')}</span>
+              <Badge variant={iosDevices.length > 0 ? 'accent' : 'neutral'} size="xs" mono>{iosDevices.length}</Badge>
+            </div>
+            <div class="section-head-actions">
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="sliders"
+                active={iosToolchainOpen}
+                on:click={() => {
+                  iosToolchainOpen = !iosToolchainOpen
+                  if (iosToolchainOpen && !iosToolchain) void refreshIosPanel()
+                }}
+              >
+                {iosToolchain
+                  ? $t('mp.capture.ios.toolchainBtn', { ready: iosToolchain.ready_count ?? 0, total: iosToolchain.total_count ?? 0 })
+                  : $t('mp.capture.ios.toolchainBtnIdle')}
+              </Button>
+              <Button variant="ghost" size="xs" icon="refresh" loading={iosLoading} on:click={refreshIosPanel}>
+                {$t('mp.capture.ios.scanBtn')}
+              </Button>
+            </div>
+          </div>
+
+          {#if iosToolchainOpen}
+            <div class="mp-drawer-inner">
+              <CollapsibleDrawer
+                bind:open={iosToolchainOpen}
+                title={$t('mp.capture.ios.toolchainTitle')}
+                subtitle={$t('mp.capture.ios.toolchainSubtitle')}
+                icon="shield-check"
+                compact
+              >
+                {#if iosToolchain}
+                  <div class="mp-cap-strip">
+                    <Badge variant={iosToolchain.usb_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.usb')}</Badge>
+                    <Badge variant={iosToolchain.sim_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.sim')}</Badge>
+                    <Badge variant={iosToolchain.macho_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.macho')}</Badge>
+                    <Badge variant={iosToolchain.frida_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.frida')}</Badge>
+                  </div>
+                  <div class="mp-tool-list">
+                    {#each iosToolchain.tools || [] as tool (`cap-ios:${tool.name}`)}
+                      <div class="mp-tool-item" class:is-missing={!tool.found}>
+                        <div class="mp-tool-line">
+                          <span class="mp-tool-label mono">{tool.name}</span>
+                          <Badge variant={tool.found ? 'success' : 'warning'} size="xs">
+                            {tool.found ? (tool.version || $t('mp.common.ready')) : $t('mp.common.missing')}
+                          </Badge>
+                        </div>
+                        {#if !tool.found && tool.install_hint}
+                          <div class="mp-hint-inline">
+                            <code class="mono truncate" title={tool.install_hint}>{tool.install_hint}</code>
+                            <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('mp.common.copyCmd')} on:click={() => copyTextWithFeedback(tool.install_hint)} />
+                          </div>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                {:else}
+                  <div class="mp-empty-hint">{$t('mp.common.rpcUnavailable')}</div>
+                {/if}
+              </CollapsibleDrawer>
+            </div>
+          {/if}
+
+          <div class="mp-card-body">
+            {#if iosDevices.length === 0}
+              <EmptyState
+                icon="smartphone"
+                title={$t('mp.capture.ios.noDevicesTitle')}
+                description={$t('mp.capture.ios.noDevicesDesc')}
+                compact
+              >
+                <Button variant="secondary" size="xs" icon="refresh" loading={iosLoading} on:click={refreshIosPanel}>
+                  {$t('mp.capture.ios.scanBtn')}
+                </Button>
+              </EmptyState>
+            {:else}
+              <div class="mp-dev-list">
+                {#each iosDevices as dev (dev.udid)}
+                  <button
+                    type="button"
+                    class="mp-dev-row"
+                    class:active={selectedIosUdid === dev.udid}
+                    on:click={() => selectIosDevice(dev)}
+                  >
+                    <div class="mp-dev-main">
+                      <div class="mp-dev-top">
+                        <span class="mp-dev-name truncate">{dev.name || dev.product_type || dev.udid}</span>
+                        <Badge variant={dev.is_simulator ? 'purple' : 'info'} size="xs">
+                          {dev.is_simulator ? $t('mp.capture.ios.simulatorBadge') : (dev.connection || $t('mp.capture.ios.usbBadge'))}
+                        </Badge>
+                        <Badge variant={iosDeviceStateVariant(dev)} size="xs" dot>
+                          {dev.state || $t('mp.common.unknown')}
+                        </Badge>
+                      </div>
+                      <div class="mp-dev-sub mono truncate">
+                        <span>{dev.ios_version ? `iOS ${dev.ios_version}` : (dev.kind || 'iOS')}</span>
+                        {#if dev.arch}<span>· {dev.arch}</span>{/if}
+                        <span title={dev.udid}>· {dev.udid.length > 16 ? `${dev.udid.slice(0, 12)}…` : dev.udid}</span>
+                      </div>
+                    </div>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+
+            {#if selectedIosDevice?.is_simulator}
+              <div class="prot-block">
+                <div class="prot-row">
+                  <div class="prot-head-left">
+                    <Icon name="shield-check" size={13} />
+                    <span class="prot-name">{$t('mp.capture.ios.trustSimCaBtn')}</span>
+                  </div>
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    icon="shield-check"
+                    disabled={!isSelectedIosBootedSim}
+                    loading={iosTrustingCa}
+                    on:click={installIosSimulatorCa}
+                  >
+                    {$t('mp.capture.ios.trustSimCaBtn')}
+                  </Button>
+                </div>
+                <p class="prot-desc">
+                  {isSelectedIosBootedSim ? $t('mp.capture.ios.trustSimCaHint') : $t('mp.capture.ios.simNotBootedHint')}
+                </p>
+              </div>
+            {/if}
+
+            <!-- Export .mobileconfig Profile -->
+            <div class="prot-block">
+              <div class="prot-row">
+                <div class="prot-head-left">
+                  <Icon name="download" size={13} />
+                  <span class="prot-name">{$t('mp.capture.ios.mobileConfigTitle')}</span>
+                </div>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  icon="download"
+                  loading={iosGeneratingProfile}
+                  on:click={exportIosMobileConfig}
+                >
+                  {$t('mp.capture.ios.exportProfileBtn')}
+                </Button>
+              </div>
+              <p class="prot-desc">{$t('mp.capture.ios.mobileConfigDesc')}</p>
+              <div class="mp-inline-form">
+                <input
+                  type="text"
+                  class="cap-input mono flex-1"
+                  bind:value={iosWifiSSID}
+                  placeholder={$t('mp.capture.ios.wifiSsidPlaceholder')}
+                  aria-label={$t('mp.capture.ios.wifiSsidLabel')}
+                />
+                <ToggleSwitch
+                  size="xs"
+                  bind:checked={iosIncludeProxy}
+                  label={$t('mp.capture.ios.includeWifiProxy')}
+                />
+              </div>
+              {#if iosLastProfile}
+                <div class="prot-meta mono truncate">
+                  {$t('mp.capture.ios.profileMeta', {
+                    subject: iosLastProfile.ca_subject || 'cap CA',
+                    sha: iosLastProfile.sha256 ? `${iosLastProfile.sha256.slice(0, 16)}…` : '—',
+                  })}
+                </div>
+              {/if}
+            </div>
+          </div>
+        </section>
+
+        {#if selectedIosDevice}
+          <!-- iOS Installed Apps -->
+          <section class="cap-card mp-panel-card">
+            <div class="section-head">
+              <div class="mp-head-left">
+                <Icon name="box" size={14} />
+                <span class="section-title-text">
+                  {iosApps.length > 0 ? $t('mp.capture.ios.appsCount', { count: iosApps.length }) : $t('mp.capture.ios.appsTitle')}
+                </span>
+              </div>
+              <Button variant="secondary" size="xs" icon="refresh" loading={iosAppsLoading} on:click={loadIosApps}>
+                {$t('mp.capture.ios.loadAppsBtn')}
+              </Button>
+            </div>
+            <div class="mp-card-body">
+              {#if iosApps.length > 0}
+                <SearchInput size="xs" bind:value={iosAppFilter} placeholder={$t('mp.capture.ios.appFilterPlaceholder')} />
+                <div class="mp-list-scroll">
+                  {#each filteredIosApps.slice(0, 120) as appItem (appItem.bundle_id)}
+                    <div class="mp-app-row">
+                      <div class="mp-app-info">
+                        <div class="mp-app-name-row">
+                          <span class="mp-app-name truncate">{appItem.name || appItem.bundle_id}</span>
+                          {#if appItem.version}
+                            <Badge variant="neutral" size="xs" mono>v{appItem.version}</Badge>
+                          {/if}
+                          <Badge variant={appItem.is_system ? 'neutral' : 'info'} size="xs">
+                            {appItem.is_system ? $t('mp.capture.ios.systemApp') : $t('mp.capture.ios.userApp')}
+                          </Badge>
+                        </div>
+                        <div class="mp-app-bid mono truncate" title={appItem.bundle_id}>{appItem.bundle_id}</div>
+                      </div>
+                      <div class="mp-row-btns">
+                        {#if selectedIosDevice.is_simulator}
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            icon="play"
+                            loading={iosLaunchingBundle === appItem.bundle_id}
+                            title={$t('mp.capture.ios.launchBtn')}
+                            on:click={() => launchIosSimulatorApp(appItem.bundle_id)}
+                          >
+                            {$t('mp.capture.ios.launchBtn')}
+                          </Button>
+                        {/if}
+                        <Button
+                          variant="subtle"
+                          size="xs"
+                          icon="zap"
+                          title={$t('mp.capture.ios.attachFridaTitle')}
+                          on:click={() => attachIosAppInFrida(appItem.bundle_id)}
+                        >
+                          {$t('mp.capture.ios.attachFridaBtn')}
+                        </Button>
+                      </div>
+                    </div>
+                  {/each}
+                </div>
+              {:else}
+                <div class="mp-empty-hint">{$t('mp.capture.ios.appsEmpty')}</div>
+              {/if}
+            </div>
+          </section>
+
+          <!-- iOS Syslog Capture -->
+          <section class="cap-card mp-panel-card">
+            <div class="section-head">
+              <div class="mp-head-left">
+                <Icon name="file-text" size={14} />
+                <span class="section-title-text">{$t('mp.capture.ios.syslogTitle')}</span>
+                {#if iosSyslogSource}
+                  <Badge variant="neutral" size="xs" mono>{iosSyslogSource}</Badge>
+                {/if}
+              </div>
+              <Button variant="primary" size="xs" icon="refresh" loading={iosSyslogLoading} on:click={captureIosSyslog}>
+                {$t('mp.capture.ios.captureSyslogBtn')}
+              </Button>
+            </div>
+            <div class="mp-card-body">
+              <div class="mp-inline-form">
+                <div class="flex-1">
+                  <SearchInput size="xs" bind:value={iosSyslogFilter} placeholder={$t('mp.capture.ios.syslogFilterPlaceholder')} />
+                </div>
+                <select class="cap-input logcat-lines-select mono" bind:value={iosSyslogLines}>
+                  {#each [100, 200, 500] as n}
+                    <option value={n}>{n}</option>
+                  {/each}
+                </select>
+              </div>
+              {#if iosSyslogOutput}
+                <CodePayloadViewer
+                  content={iosSyslogOutput}
+                  language="syslog"
+                  tone="terminal"
+                  searchable
+                  privacyMask
+                  filename="ios-syslog.log"
+                  maxHeight="220px"
+                  compact
+                />
+              {:else}
+                <div class="mp-empty-hint">{$t('mp.capture.ios.syslogEmpty')}</div>
+              {/if}
+            </div>
+          </section>
+        {/if}
+
+      {:else if deviceSubTab === 'desktop'}
+        <!-- Desktop Capture Panel (macOS / Windows) -->
+        <section class="cap-card mp-panel-card">
+          <div class="section-head">
+            <div class="mp-head-left">
+              <Icon name="terminal" size={14} />
+              <span class="section-title-text">{$t('mp.capture.desktop.title')}</span>
+            </div>
+            <div class="section-head-actions">
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="sliders"
+                active={desktopToolchainOpen}
+                on:click={() => {
+                  desktopToolchainOpen = !desktopToolchainOpen
+                  if (desktopToolchainOpen && !desktopToolchain) void probeDesktopToolchain()
+                }}
+              >
+                {desktopToolchain
+                  ? $t('mp.capture.desktop.toolchainBtn', { ready: desktopToolchain.ready_count ?? 0, total: desktopToolchain.total_count ?? 0 })
+                  : $t('mp.capture.desktop.toolchainBtnIdle')}
+              </Button>
+              <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={desktopLoading} title={$t('mp.common.refresh')} on:click={() => loadDesktopSetup(desktopPlatform)} />
+            </div>
+          </div>
+
+          {#if desktopToolchainOpen}
+            <div class="mp-drawer-inner">
+              <CollapsibleDrawer
+                bind:open={desktopToolchainOpen}
+                title={$t('mp.capture.desktop.toolchainTitle')}
+                subtitle={$t('mp.capture.desktop.toolchainSubtitle')}
+                icon="cpu"
+                compact
+              >
+                {#if desktopToolchain}
+                  <div class="mp-tool-list">
+                    {#each desktopToolchain.tools || [] as tool (`cap-desk:${tool.name}`)}
+                      <div class="mp-tool-item" class:is-missing={!tool.found}>
+                        <div class="mp-tool-line">
+                          <span class="mp-tool-label mono">{tool.name}</span>
+                          <Badge variant={tool.found ? 'success' : 'warning'} size="xs">
+                            {tool.found ? (tool.version || $t('mp.common.ready')) : $t('mp.common.missing')}
+                          </Badge>
+                        </div>
+                        {#if !tool.found && tool.install_hint}
+                          <div class="mp-hint-inline">
+                            <code class="mono truncate" title={tool.install_hint}>{tool.install_hint}</code>
+                            <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('mp.common.copyCmd')} on:click={() => copyTextWithFeedback(tool.install_hint)} />
+                          </div>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                {:else}
+                  <div class="mp-empty-hint">{$t('mp.common.rpcUnavailable')}</div>
+                {/if}
+              </CollapsibleDrawer>
+            </div>
+          {/if}
+
+          <div class="mp-card-body">
+            <div class="mp-plat-bar">
+              <SegmentedTabs
+                variant="segmented"
+                size="xs"
+                active={desktopPlatform}
+                items={desktopPlatformTabItems}
+                ariaLabel={$t('mp.capture.desktop.title')}
+                on:change={(e) => handleDesktopPlatformChange(e.detail.id)}
+              />
+              {#if desktopPlatform === 'macos' && isMacHostPlatform}
+                {#key macProxyToggleRev}
+                  <ToggleSwitch
+                    size="xs"
+                    checked={Boolean(desktopSetup?.system_proxy_enabled)}
+                    disabled={macProxyBusy}
+                    label={$t('mp.capture.desktop.toggleMacProxy')}
+                    on:change={(e) => handleToggleMacProxy(e.detail.checked)}
+                  />
+                {/key}
+              {/if}
+            </div>
+
+            <MetricStrip compact dense items={desktopMetricItems} />
+
+            <!-- Ready-to-copy Setup Commands -->
+            <div class="prot-block">
+              <div class="prot-row">
+                <span class="prot-name">{$t('mp.capture.desktop.commandsTitle')}</span>
+                {#if desktopSetup?.proxy_addr}
+                  <Badge variant="neutral" size="xs" mono>{desktopSetup.proxy_addr}</Badge>
+                {/if}
+              </div>
+
+              {#if desktopCommandItems.length > 0 && activeDesktopCmd}
+                {#if desktopCommandItems.length > 1}
+                  <SegmentedTabs
+                    variant="pill"
+                    size="xs"
+                    bind:active={desktopCmdId}
+                    items={desktopCommandItems}
+                    ariaLabel={$t('mp.capture.desktop.commandsTitle')}
+                  />
+                {/if}
+                {#if activeDesktopCmd.description}
+                  <p class="prot-desc">{activeDesktopCmd.description}</p>
+                {/if}
+                <CodePayloadViewer
+                  content={activeDesktopCmd.command || ''}
+                  language={activeDesktopCmd.shell || 'bash'}
+                  tone="terminal"
+                  privacyMask
+                  compact
+                  maxHeight="140px"
+                />
+              {:else}
+                <div class="mp-empty-hint">{$t('mp.capture.desktop.noCommands')}</div>
+              {/if}
+            </div>
+          </div>
+        </section>
+
+        <!-- Local Host Processes -->
+        <section class="cap-card mp-panel-card">
+          <div class="section-head">
+            <div class="mp-head-left">
+              <Icon name="list" size={14} />
+              <span class="section-title-text">{$t('mp.capture.desktop.processesTitle')}</span>
+              <Badge variant="neutral" size="xs" mono>
+                {$t('mp.capture.desktop.processesCount', { shown: filteredLocalProcesses.length, total: localProcesses.length })}
+              </Badge>
+            </div>
+            <Button variant="ghost" size="xs" icon="refresh" loading={localProcsLoading} on:click={refreshLocalProcesses}>
+              {$t('mp.capture.desktop.refreshProcesses')}
+            </Button>
+          </div>
+          <div class="mp-card-body">
+            <SearchInput
+              size="xs"
+              bind:value={localProcFilter}
+              placeholder={$t('mp.capture.desktop.processFilterPlaceholder')}
+            />
+            <div class="proc-list mono">
+              {#if filteredLocalProcesses.length === 0}
+                <span class="inspect-empty">{$t('mp.capture.desktop.processesEmpty')}</span>
+              {:else}
+                {#each filteredLocalProcesses.slice(0, 100) as proc (`local-${proc.pid}-${proc.name}`)}
+                  <div class="proc-row" title={proc.path ? maskTooltipPath(proc.path, $privacyConfig, { isDir: false }) : proc.name}>
+                    <span class="proc-pid tabular-nums">{proc.pid}</span>
+                    <span class="proc-name truncate">{proc.name}</span>
+                    {#if proc.user}
+                      <span class="proc-user truncate">{proc.user}</span>
+                    {/if}
+                    {#if proc.arch}
+                      <Badge variant="neutral" size="xs" mono>{proc.arch}</Badge>
+                    {/if}
+                    <button
+                      type="button"
+                      class="proc-frida-btn"
+                      title={$t('mp.capture.desktop.attachFridaTitle', { pid: proc.pid })}
+                      on:click={() => attachLocalProcessInFrida(proc)}
+                    >
+                      <Icon name="zap" size={11} />
+                    </button>
+                  </div>
+                {/each}
+              {/if}
+            </div>
+          </div>
+        </section>
+
       {:else}
       <!-- 1. Collapsible Guided Setup & Connect Card (Auto-collapses when ready) -->
       <section class="cap-card stepper-card" class:card-ready={setupAllDone && !setupExpanded}>
@@ -3744,6 +4660,222 @@
   .logcat-viewer-wrap :global(.viewer-body) {
     flex: 1;
     min-height: 0;
+  }
+
+  /* Multi-Platform iOS & Desktop Sub-Tabs */
+  .mp-panel-card {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .mp-head-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--accent);
+  }
+
+  .mp-drawer-inner {
+    padding: 8px 10px 0;
+  }
+
+  .mp-card-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+  }
+
+  .mp-cap-strip {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+
+  .mp-tool-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .mp-tool-item {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .mp-tool-item.is-missing {
+    border-color: var(--status-warning-border);
+  }
+
+  .mp-tool-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .mp-tool-label {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .mp-hint-inline {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .mp-hint-inline code {
+    flex: 1;
+    min-width: 0;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .mp-dev-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 170px;
+    overflow-y: auto;
+  }
+
+  .mp-dev-row {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast);
+  }
+
+  .mp-dev-row:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+  }
+
+  .mp-dev-row.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .mp-dev-main {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    width: 100%;
+  }
+
+  .mp-dev-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .mp-dev-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+    flex: 1;
+    min-width: 0;
+  }
+
+  .mp-dev-sub {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .mp-inline-form {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .mp-plat-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .mp-list-scroll {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 200px;
+    overflow-y: auto;
+  }
+
+  .mp-app-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .mp-app-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .mp-app-name-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .mp-app-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .mp-app-bid {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .mp-row-btns {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .mp-empty-hint {
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+    padding: 6px 2px;
   }
 
   /* Responsive polish for 900x650 compact desktop window */

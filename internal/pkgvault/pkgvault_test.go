@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"debug/elf"
 	"debug/macho"
+	"debug/pe"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -1188,5 +1189,189 @@ func TestPkgVaultConcurrentAccess(t *testing.T) {
 	}
 	if resp.Total != 6 {
 		t.Fatalf("expected 6 items after concurrent imports, got %d", resp.Total)
+	}
+}
+
+func buildMinimalTestPE64ForVault(t *testing.T) []byte {
+	t.Helper()
+	const (
+		dosSize   = 0x80
+		fileAlign = 0x200
+		sectAlign = 0x1000
+	)
+	rdata := []byte("https://api.desktopvault.example/v1/auth\x00Authorization\x00Go buildinfo\x00")
+	rawLen := uint32(fileAlign)
+	paddedRdata := make([]byte, rawLen)
+	copy(paddedRdata, rdata)
+
+	headersAligned := uint32(0x200)
+	var out bytes.Buffer
+	dos := make([]byte, dosSize)
+	dos[0] = 'M'
+	dos[1] = 'Z'
+	binary.LittleEndian.PutUint32(dos[0x3c:0x40], dosSize)
+	out.Write(dos)
+	out.Write([]byte{'P', 'E', 0, 0})
+
+	// COFF Header
+	_ = binary.Write(&out, binary.LittleEndian, uint16(pe.IMAGE_FILE_MACHINE_AMD64))
+	_ = binary.Write(&out, binary.LittleEndian, uint16(1)) // 1 section
+	_ = binary.Write(&out, binary.LittleEndian, uint32(1700000000))
+	_ = binary.Write(&out, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&out, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&out, binary.LittleEndian, uint16(240))
+	_ = binary.Write(&out, binary.LittleEndian, uint16(pe.IMAGE_FILE_EXECUTABLE_IMAGE))
+
+	oh := pe.OptionalHeader64{
+		Magic:               0x20b,
+		AddressOfEntryPoint: 0x1000,
+		ImageBase:           0x140000000,
+		SectionAlignment:    sectAlign,
+		FileAlignment:       fileAlign,
+		SizeOfImage:         0x2000,
+		SizeOfHeaders:       headersAligned,
+		Subsystem:           pe.IMAGE_SUBSYSTEM_WINDOWS_GUI,
+		DllCharacteristics:  0x0040 | 0x0100 | 0x4000, // ASLR + DEP/NX + CFG
+		NumberOfRvaAndSizes: 16,
+	}
+	_ = binary.Write(&out, binary.LittleEndian, &oh)
+
+	var name [8]byte
+	copy(name[:], ".rdata")
+	out.Write(name[:])
+	_ = binary.Write(&out, binary.LittleEndian, uint32(len(rdata)))
+	_ = binary.Write(&out, binary.LittleEndian, uint32(0x1000))
+	_ = binary.Write(&out, binary.LittleEndian, rawLen)
+	_ = binary.Write(&out, binary.LittleEndian, headersAligned)
+	_ = binary.Write(&out, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&out, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&out, binary.LittleEndian, uint16(0))
+	_ = binary.Write(&out, binary.LittleEndian, uint16(0))
+	_ = binary.Write(&out, binary.LittleEndian, uint32(0x40000040)) // R--
+
+	for uint32(out.Len()) < headersAligned {
+		out.WriteByte(0)
+	}
+	out.Write(paddedRdata)
+	return out.Bytes()
+}
+
+func buildMinimalTestASARForVault(t *testing.T, pkgJSON, mainJS string) []byte {
+	t.Helper()
+	headerJSON := fmt.Sprintf(
+		`{"files":{"package.json":{"size":%d,"offset":"0"},"main.js":{"size":%d,"offset":"%d"}}}`,
+		len(pkgJSON), len(mainJS), len(pkgJSON),
+	)
+	strLen := uint32(len(headerJSON))
+	pad := (4 - (strLen % 4)) % 4
+	headerObjSize := 4 + strLen + pad
+	headerSize := 4 + headerObjSize
+
+	var out bytes.Buffer
+	_ = binary.Write(&out, binary.LittleEndian, uint32(4))
+	_ = binary.Write(&out, binary.LittleEndian, headerSize)
+	_ = binary.Write(&out, binary.LittleEndian, headerObjSize)
+	_ = binary.Write(&out, binary.LittleEndian, strLen)
+	out.WriteString(headerJSON)
+	for i := uint32(0); i < pad; i++ {
+		out.WriteByte(0)
+	}
+	out.WriteString(pkgJSON)
+	out.WriteString(mainJS)
+	return out.Bytes()
+}
+
+func TestPkgVaultDesktopPEMacOSAndASAR(t *testing.T) {
+	mgr, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	tmp := t.TempDir()
+
+	// 1. Windows PE32+ executable
+	exePath := filepath.Join(tmp, "client_app.exe")
+	if err := os.WriteFile(exePath, buildMinimalTestPE64ForVault(t), 0o644); err != nil {
+		t.Fatalf("write exe: %v", err)
+	}
+	peItem, err := mgr.ImportLocal(ImportRequest{FilePath: exePath, Category: CategoryTool})
+	if err != nil {
+		t.Fatalf("ImportLocal(PE): %v", err)
+	}
+	if peItem.Platform != PlatformDesktop || peItem.Format != "exe" {
+		t.Fatalf("unexpected PE platform/format: %s/%s", peItem.Platform, peItem.Format)
+	}
+	if len(peItem.ABIs) != 1 || peItem.ABIs[0] != "x86_64" {
+		t.Errorf("PE abis = %v, want [x86_64]", peItem.ABIs)
+	}
+	if peItem.ExtraMeta["binary_format"] != "PE" || peItem.ExtraMeta["subsystem"] != "GUI" ||
+		peItem.ExtraMeta["aslr"] != "true" || peItem.ExtraMeta["dep_nx"] != "true" ||
+		peItem.ExtraMeta["cfg"] != "true" || peItem.ExtraMeta["hardening_score"] != "70" {
+		t.Errorf("unexpected PE extra_meta: %+v", peItem.ExtraMeta)
+	}
+	if peItem.ExtraMeta["endpoint_count"] != "1" || !strings.Contains(peItem.ExtraMeta["sample_endpoints"], "desktopvault.example") {
+		t.Errorf("expected PE endpoint metadata, got %+v", peItem.ExtraMeta)
+	}
+	if len(peItem.PackerHints) == 0 || peItem.PackerHints[0] != "Go" {
+		t.Errorf("expected Go runtime hint in PE packer_hints, got %v", peItem.PackerHints)
+	}
+
+	// 2. Electron app.asar import + UnpackPackage support
+	asarBytes := buildMinimalTestASARForVault(t, `{"name":"cap-electron","productName":"CAP Electron","version":"1.9.0","main":"main.js"}`, "console.log('electron');")
+	asarPath := filepath.Join(tmp, "app.asar")
+	if err := os.WriteFile(asarPath, asarBytes, 0o644); err != nil {
+		t.Fatalf("write asar: %v", err)
+	}
+	asarItem, err := mgr.ImportLocal(ImportRequest{FilePath: asarPath, Category: CategoryTool})
+	if err != nil {
+		t.Fatalf("ImportLocal(ASAR): %v", err)
+	}
+	if asarItem.Platform != PlatformDesktop || asarItem.Format != "asar" {
+		t.Fatalf("unexpected ASAR platform/format: %s/%s", asarItem.Platform, asarItem.Format)
+	}
+	if asarItem.PackageName != "cap-electron" || asarItem.AppLabel != "CAP Electron" || asarItem.VersionName != "1.9.0" {
+		t.Errorf("unexpected ASAR identity: pkg=%q label=%q ver=%q", asarItem.PackageName, asarItem.AppLabel, asarItem.VersionName)
+	}
+	if asarItem.EntryCount != 2 || asarItem.ExtraMeta["binary_format"] != "ASAR" || asarItem.ExtraMeta["electron_main"] != "main.js" {
+		t.Errorf("unexpected ASAR extra_meta: count=%d meta=%+v", asarItem.EntryCount, asarItem.ExtraMeta)
+	}
+
+	asarOut := filepath.Join(tmp, "asar_unpacked")
+	unpackRes, err := UnpackPackage(asarPath, asarOut, "")
+	if err != nil {
+		t.Fatalf("UnpackPackage(.asar): %v", err)
+	}
+	if unpackRes.FileCount != 2 || unpackRes.Decrypted {
+		t.Fatalf("unexpected ASAR unpack result: %+v", unpackRes)
+	}
+	mainOnDisk, err := os.ReadFile(filepath.Join(asarOut, "main.js"))
+	if err != nil || string(mainOnDisk) != "console.log('electron');" {
+		t.Fatalf("unpacked main.js mismatch: %q err=%v", string(mainOnDisk), err)
+	}
+
+	// 3. macOS .app bundle inspection via inspectPackageFile
+	appDir := filepath.Join(tmp, "MacClient.app")
+	_ = os.MkdirAll(filepath.Join(appDir, "Contents", "MacOS"), 0o755)
+	_ = os.MkdirAll(filepath.Join(appDir, "Contents", "Resources"), 0o755)
+	_ = os.WriteFile(filepath.Join(appDir, "Contents", "Info.plist"), []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleDisplayName</key><string>MacClient</string>
+  <key>CFBundleIdentifier</key><string>com.desktop.macclient</string>
+  <key>CFBundleExecutable</key><string>MacClient</string>
+  <key>CFBundleShortVersionString</key><string>2.1.0</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+</dict></plist>`), 0o644)
+	_ = os.WriteFile(filepath.Join(appDir, "Contents", "Resources", "app.asar"), asarBytes, 0o644)
+	macBin := buildMinimalMachO64(0, []string{"/System/Library/Frameworks/Cocoa.framework/Cocoa"})
+	_ = os.WriteFile(filepath.Join(appDir, "Contents", "MacOS", "MacClient"), macBin, 0o755)
+
+	macInsp, err := inspectPackageFile(appDir, PlatformDesktop, "", 0)
+	if err != nil {
+		t.Fatalf("inspectPackageFile(.app): %v", err)
+	}
+	if macInsp.Format != "app" || macInsp.PackageName != "com.desktop.macclient" || macInsp.AppLabel != "MacClient" || macInsp.VersionName != "2.1.0" {
+		t.Errorf("unexpected .app inspection result: %+v", macInsp)
+	}
+	if macInsp.ExtraMeta["binary_format"] != "macOS.app" || macInsp.ExtraMeta["is_electron"] != "true" || macInsp.ExtraMeta["pie"] != "true" {
+		t.Errorf("unexpected .app extra_meta: %+v", macInsp.ExtraMeta)
 	}
 }

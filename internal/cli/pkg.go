@@ -42,7 +42,7 @@ func newPkgCmd() *cobra.Command {
 		Short:   "Manage multi-platform target packages (APK, IPA, WXAPKG, HAR, native binaries)",
 		Long: `Manage CAP's Multi-Platform App Package & Target Artifact Vault across Android
 (.apk/.xapk/.apks), iOS (.ipa/Mach-O), MiniApp (.wxapkg), Web (.har/.js/.wasm/.zip),
-and Desktop/Native (.so/.dylib/.dll/.exe) targets:
+and Desktop/Native (.so/.dylib/.dll/.exe/.app/.asar) targets:
 
   list         — List indexed packages with platform/category/search filters
   import       — Import and inspect a local package file
@@ -52,7 +52,7 @@ and Desktop/Native (.so/.dylib/.dll/.exe) targets:
   pull         — Pull an APK (or split .apks bundle) from an Android device
   install      — Install a vaulted Android package onto a connected device
   inspect      — Re-inspect binary metadata for an indexed package
-  unpack       — Unpack a .wxapkg (with optional V1MMWX --wxid), .ipa, or .apk archive
+  unpack       — Unpack a .wxapkg (with optional V1MMWX --wxid), .asar, .ipa, or .apk archive
   tag          — Update name, platform, category, tags, note, or star state
   delete       — Remove a package from the vault index (and optional managed copy)`,
 	}
@@ -484,7 +484,7 @@ func newPkgUnpackCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "unpack <pkg-id-or-path>",
-		Short: "Unpack a .wxapkg (with optional V1MMWX --wxid decryption), .ipa, or .apk archive",
+		Short: "Unpack a .wxapkg (with optional V1MMWX --wxid decryption), Electron .asar, .ipa, or .apk archive",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			out := cmd.OutOrStdout()
@@ -495,21 +495,30 @@ func newPkgUnpackCmd() *cobra.Command {
 
 			filePath := target
 			if st, err := os.Stat(target); err != nil || st.IsDir() {
-				mgr, merr := openPkgVault()
-				if merr != nil {
-					return merr
-				}
-				pkgID, rerr := resolvePkgIDOrName(mgr, target)
-				if rerr != nil {
-					return rerr
-				}
-				item, gerr := mgr.Get(pkgID)
-				if gerr != nil {
-					return gerr
-				}
-				filePath = item.FilePath
-				if wxid == "" && item.Platform == pkgvault.PlatformMiniApp && strings.HasPrefix(strings.ToLower(item.PackageName), "wx") {
-					wxid = item.PackageName
+				if err == nil && st.IsDir() && strings.HasSuffix(strings.ToLower(target), ".app") {
+					asarCandidate := filepath.Join(target, "Contents", "Resources", "app.asar")
+					if ast, aerr := os.Stat(asarCandidate); aerr == nil && ast.Mode().IsRegular() {
+						filePath = asarCandidate
+					} else {
+						return fmt.Errorf("macOS .app bundle %q does not contain Contents/Resources/app.asar", target)
+					}
+				} else {
+					mgr, merr := openPkgVault()
+					if merr != nil {
+						return merr
+					}
+					pkgID, rerr := resolvePkgIDOrName(mgr, target)
+					if rerr != nil {
+						return rerr
+					}
+					item, gerr := mgr.Get(pkgID)
+					if gerr != nil {
+						return gerr
+					}
+					filePath = item.FilePath
+					if wxid == "" && item.Platform == pkgvault.PlatformMiniApp && strings.HasPrefix(strings.ToLower(item.PackageName), "wx") {
+						wxid = item.PackageName
+					}
 				}
 			}
 

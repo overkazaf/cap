@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/overkazaf/cap/internal/deobf"
+	"github.com/overkazaf/cap/internal/desktop"
 	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/repro"
 	"github.com/overkazaf/cap/internal/tlskit"
@@ -83,6 +84,9 @@ func computeFileSHA256(path string) (string, int64, error) {
 	if err != nil {
 		return "", 0, err
 	}
+	if st.IsDir() && strings.HasSuffix(strings.ToLower(path), ".app") {
+		return computeMacAppBundleHash(path)
+	}
 	if !st.Mode().IsRegular() {
 		return "", 0, fmt.Errorf("pkgvault: %q is not a regular file", path)
 	}
@@ -105,6 +109,41 @@ func computeFileSHA256(path string) (string, int64, error) {
 		return "", 0, fmt.Errorf("pkgvault: file size exceeds maximum supported limit")
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+func computeMacAppBundleHash(appDir string) (string, int64, error) {
+	h := sha256.New()
+	var total int64
+
+	addFile := func(p string) {
+		st, err := os.Stat(p)
+		if err != nil || !st.Mode().IsRegular() || st.Size() > maxInspectFileBytes {
+			return
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		n, err := io.Copy(h, io.LimitReader(f, maxInspectFileBytes))
+		if err == nil {
+			total += n
+		}
+	}
+
+	addFile(filepath.Join(appDir, "Contents", "Info.plist"))
+	if rep, err := desktop.AnalyzeMacApp(appDir); err == nil && rep != nil {
+		if rep.MainBinary != "" {
+			addFile(rep.MainBinary)
+		}
+		if rep.ASARPath != "" {
+			addFile(rep.ASARPath)
+		}
+	}
+	if total == 0 {
+		h.Write([]byte(filepath.Base(appDir)))
+	}
+	return hex.EncodeToString(h.Sum(nil)), total, nil
 }
 
 // DetectPlatformAndFormat detects the target platform and artifact format using
@@ -145,6 +184,10 @@ func detectPlatformAndFormatWithHint(filePath, fileNameHint string) (string, str
 		return PlatformDesktop, "dll"
 	case ".exe":
 		return PlatformDesktop, "exe"
+	case ".asar":
+		return PlatformDesktop, "asar"
+	case ".app":
+		return PlatformDesktop, "app"
 	case ".zip":
 		if p, f := sniffZipPlatformAndFormat(filePath); p != "" {
 			return p, f
@@ -173,6 +216,8 @@ func detectPlatformAndFormatWithHint(filePath, fileNameHint string) (string, str
 		return PlatformDesktop, "pe"
 	case len(head) >= 4 && head[0] == 0x00 && head[1] == 'a' && head[2] == 's' && head[3] == 'm':
 		return PlatformWeb, "wasm"
+	case desktop.IsASARFile(filePath):
+		return PlatformDesktop, "asar"
 	}
 
 	// JSON HAR heuristic if file begins with '{' and looks like a HAR log.
@@ -1113,13 +1158,32 @@ func inspectWebArtifact(filePath, format string, res *inspectionResult) {
 	}
 }
 
-// --- Desktop / Native (ELF / Mach-O / PE) -----------------------------------
+// --- Desktop / Native (ELF / Mach-O / .app / PE / Electron ASAR) ------------
 
 func inspectDesktopBinary(filePath, fileNameHint string, res *inspectionResult) {
 	displayBase := filepath.Base(fileNameHint)
 	if displayBase == "" || displayBase == "." {
 		displayBase = filepath.Base(filePath)
 	}
+
+	// macOS .app bundle directory.
+	if st, err := os.Stat(filePath); err == nil && st.IsDir() {
+		if res.Format == "app" || strings.HasSuffix(strings.ToLower(filePath), ".app") {
+			if rep, merr := desktop.AnalyzeMacApp(filePath); merr == nil && rep != nil {
+				applyMacAppToInspection(rep, displayBase, res)
+				return
+			}
+		}
+		res.EntryCount = 1
+		return
+	}
+
+	// Electron .asar archive.
+	if res.Format == "asar" || desktop.IsASARFile(filePath) {
+		inspectDesktopASAR(filePath, displayBase, res)
+		return
+	}
+
 	head := readFileHead(filePath, 4)
 	switch {
 	case len(head) >= 4 && head[0] == 0x7f && head[1] == 'E' && head[2] == 'L' && head[3] == 'F':
@@ -1151,6 +1215,10 @@ func inspectDesktopBinary(filePath, fileNameHint string, res *inspectionResult) 
 		}
 
 	case isMachOMagicHead(head):
+		if rep, err := desktop.AnalyzeMacApp(filePath); err == nil && rep != nil {
+			applyMacAppToInspection(rep, displayBase, res)
+			return
+		}
 		res.ExtraMeta["binary_format"] = "Mach-O"
 		res.PrimarySO = displayBase
 		if fat, err := macho.OpenFat(filePath); err == nil {
@@ -1180,6 +1248,10 @@ func inspectDesktopBinary(filePath, fileNameHint string, res *inspectionResult) 
 		}
 
 	case len(head) >= 2 && head[0] == 'M' && head[1] == 'Z':
+		if rep, err := desktop.AnalyzePE(filePath); err == nil && rep != nil {
+			applyPEAnalysisToInspection(rep, displayBase, res)
+			return
+		}
 		res.ExtraMeta["binary_format"] = "PE"
 		res.PrimarySO = displayBase
 		if pf, err := pe.Open(filePath); err == nil {
@@ -1196,6 +1268,240 @@ func inspectDesktopBinary(filePath, fileNameHint string, res *inspectionResult) 
 		}
 	default:
 		res.EntryCount = 1
+	}
+}
+
+func applyPEAnalysisToInspection(rep *desktop.PEAnalysisReport, displayBase string, res *inspectionResult) {
+	res.ExtraMeta["binary_format"] = "PE"
+	res.PrimarySO = displayBase
+	res.EntryCount = len(rep.Sections)
+
+	abi := rep.Arch
+	if abi == "x64" {
+		abi = "x86_64"
+	}
+	if abi != "" {
+		res.ABIs = append(res.ABIs, abi)
+	}
+	res.ExtraMeta["pe_arch"] = rep.Arch
+	res.ExtraMeta["is_64bit"] = strconv.FormatBool(rep.Is64Bit)
+	if rep.IsDLL {
+		res.ExtraMeta["is_dll"] = "true"
+	}
+	if rep.Subsystem != "" {
+		res.ExtraMeta["subsystem"] = rep.Subsystem
+	}
+	if rep.Timestamp != "" {
+		res.ExtraMeta["timestamp"] = rep.Timestamp
+	}
+	if rep.EntryPoint != "" {
+		res.ExtraMeta["entry_point"] = rep.EntryPoint
+	}
+	if rep.ImageBase != "" {
+		res.ExtraMeta["image_base"] = rep.ImageBase
+	}
+	res.ExtraMeta["section_count"] = strconv.Itoa(len(rep.Sections))
+	res.ExtraMeta["import_dll_count"] = strconv.Itoa(len(rep.Imports))
+	res.ExtraMeta["export_count"] = strconv.Itoa(len(rep.Exports))
+
+	m := rep.Mitigations
+	res.ExtraMeta["aslr"] = strconv.FormatBool(m.ASLR)
+	res.ExtraMeta["high_entropy_va"] = strconv.FormatBool(m.HighEntropyVA)
+	res.ExtraMeta["dep_nx"] = strconv.FormatBool(m.DEPNX)
+	res.ExtraMeta["cfg"] = strconv.FormatBool(m.CFG)
+	res.ExtraMeta["no_seh"] = strconv.FormatBool(m.NoSEH)
+	res.ExtraMeta["authenticode"] = strconv.FormatBool(m.AuthenticodePresent)
+	res.ExtraMeta["is_dotnet"] = strconv.FormatBool(m.IsDotNet)
+	res.ExtraMeta["hardening_score"] = strconv.Itoa(m.HardeningScore)
+
+	var packedSections []string
+	for _, sec := range rep.Sections {
+		if sec.PackedHint {
+			packedSections = append(packedSections, sec.Name)
+		}
+	}
+	if len(packedSections) > 0 {
+		res.ExtraMeta["packed_sections"] = strings.Join(packedSections, ", ")
+	}
+
+	if len(rep.Imports) > 0 {
+		dlls := make([]string, 0, len(rep.Imports))
+		for _, imp := range rep.Imports {
+			if imp.DLL != "" {
+				dlls = append(dlls, imp.DLL)
+			}
+		}
+		if len(dlls) > 64 {
+			dlls = dlls[:64]
+		}
+		res.NativeLibs = normalizeStringSlice(dlls)
+	}
+
+	if len(rep.Packers) > 0 {
+		res.PackerHints = append(res.PackerHints, rep.Packers...)
+	}
+	if len(rep.Endpoints) > 0 {
+		res.ExtraMeta["endpoint_count"] = strconv.Itoa(len(rep.Endpoints))
+		preview := rep.Endpoints
+		if len(preview) > 5 {
+			preview = preview[:5]
+		}
+		res.ExtraMeta["sample_endpoints"] = strings.Join(preview, ", ")
+	}
+	if len(rep.HeaderHints) > 0 {
+		preview := rep.HeaderHints
+		if len(preview) > 8 {
+			preview = preview[:8]
+		}
+		res.ExtraMeta["header_hints"] = strings.Join(preview, ", ")
+	}
+}
+
+func applyMacAppToInspection(rep *desktop.MacAppReport, displayBase string, res *inspectionResult) {
+	if rep.Kind == "app_bundle" {
+		res.ExtraMeta["binary_format"] = "macOS.app"
+	} else {
+		res.ExtraMeta["binary_format"] = "Mach-O"
+	}
+	if rep.MainBinary != "" {
+		res.PrimarySO = filepath.Base(rep.MainBinary)
+	} else {
+		res.PrimarySO = displayBase
+	}
+	if rep.BundleID != "" {
+		res.PackageName = rep.BundleID
+	}
+	if rep.AppName != "" && rep.Kind == "app_bundle" {
+		res.AppLabel = rep.AppName
+	}
+	if rep.ShortVersion != "" {
+		res.VersionName = rep.ShortVersion
+	}
+	if rep.Version != "" {
+		res.VersionCode = rep.Version
+	}
+	if rep.MinMacOS != "" {
+		res.MinSDK = rep.MinMacOS
+	}
+	for _, arch := range rep.Architectures {
+		if arch != "" {
+			res.ABIs = append(res.ABIs, arch)
+		}
+	}
+	res.EntryCount = max(len(rep.Architectures), 1)
+	res.ExtraMeta["is_universal"] = strconv.FormatBool(rep.IsUniversal)
+
+	libs := make([]string, 0, len(rep.Frameworks)+len(rep.Dylibs))
+	libs = append(libs, rep.Frameworks...)
+	libs = append(libs, rep.Dylibs...)
+	libs = normalizeStringSlice(libs)
+	if len(libs) > 64 {
+		libs = libs[:64]
+	}
+	res.NativeLibs = libs
+
+	m := rep.Mitigations
+	res.ExtraMeta["pie"] = strconv.FormatBool(m.PIE)
+	res.ExtraMeta["arc"] = strconv.FormatBool(m.ARC)
+	res.ExtraMeta["stack_canary"] = strconv.FormatBool(m.StackCanary)
+	res.ExtraMeta["restrict_segment"] = strconv.FormatBool(m.RestrictSegment)
+	res.ExtraMeta["hardened_runtime"] = strconv.FormatBool(m.HardenedRuntime)
+	res.ExtraMeta["hardening_score"] = strconv.Itoa(m.HardeningScore)
+
+	if len(rep.URLSchemes) > 0 {
+		res.ExtraMeta["url_schemes"] = strings.Join(rep.URLSchemes, ", ")
+	}
+	if rep.ATSAllowsArbitraryLoads {
+		res.ExtraMeta["ats_allows_arbitrary_loads"] = "true"
+	}
+	if len(rep.ATSExceptionDomains) > 0 {
+		res.ExtraMeta["ats_exception_domains"] = strings.Join(rep.ATSExceptionDomains, ", ")
+	}
+	if rep.IsElectron {
+		res.ExtraMeta["is_electron"] = "true"
+		res.PackerHints = append(res.PackerHints, "Electron")
+		if rep.ASARPath != "" {
+			res.ExtraMeta["asar_path"] = rep.ASARPath
+		}
+	}
+	if rep.CodeSign != nil {
+		res.ExtraMeta["codesign_signed"] = strconv.FormatBool(rep.CodeSign.Signed)
+		res.ExtraMeta["codesign_adhoc"] = strconv.FormatBool(rep.CodeSign.AdHoc)
+		if rep.CodeSign.TeamID != "" {
+			res.ExtraMeta["codesign_team"] = rep.CodeSign.TeamID
+		}
+		if rep.CodeSign.Authority != "" {
+			res.ExtraMeta["codesign_authority"] = rep.CodeSign.Authority
+		}
+	}
+}
+
+type electronPkgJSON struct {
+	Name        string `json:"name"`
+	ProductName string `json:"productName"`
+	Version     string `json:"version"`
+	Main        string `json:"main"`
+}
+
+func inspectDesktopASAR(filePath, displayBase string, res *inspectionResult) {
+	res.ExtraMeta["binary_format"] = "ASAR"
+	res.PrimarySO = displayBase
+
+	entries, err := desktop.ListASARFiles(filePath)
+	if err != nil {
+		res.ExtraMeta["asar_valid"] = "false"
+		res.ExtraMeta["inspect_warning"] = err.Error()
+		res.EntryCount = 0
+		return
+	}
+
+	res.ExtraMeta["asar_valid"] = "true"
+	res.ExtraMeta["is_electron"] = "true"
+	res.EntryCount = len(entries)
+	res.ExtraMeta["asar_file_count"] = strconv.Itoa(len(entries))
+	res.PackerHints = append(res.PackerHints, "Electron")
+
+	unpackedCount := 0
+	samples := make([]string, 0, 8)
+	hasPkgJSON := false
+	for _, e := range entries {
+		if e.Unpacked {
+			unpackedCount++
+		}
+		if len(samples) < 8 {
+			samples = append(samples, e.Path)
+		}
+		if e.Path == "package.json" && !e.Unpacked {
+			hasPkgJSON = true
+		}
+	}
+	if unpackedCount > 0 {
+		res.ExtraMeta["asar_unpacked_count"] = strconv.Itoa(unpackedCount)
+	}
+	if len(samples) > 0 {
+		res.ExtraMeta["sample_entries"] = strings.Join(samples, ", ")
+	}
+
+	if hasPkgJSON {
+		if raw, rerr := desktop.ReadASAREntry(filePath, "package.json", 64*1024); rerr == nil {
+			var pkg electronPkgJSON
+			if json.Unmarshal([]byte(raw), &pkg) == nil {
+				if pkg.Name != "" {
+					res.PackageName = strings.TrimSpace(pkg.Name)
+				}
+				if pkg.ProductName != "" {
+					res.AppLabel = strings.TrimSpace(pkg.ProductName)
+				} else if pkg.Name != "" {
+					res.AppLabel = strings.TrimSpace(pkg.Name)
+				}
+				if pkg.Version != "" {
+					res.VersionName = strings.TrimSpace(pkg.Version)
+				}
+				if pkg.Main != "" {
+					res.ExtraMeta["electron_main"] = strings.TrimSpace(pkg.Main)
+				}
+			}
+		}
 	}
 }
 

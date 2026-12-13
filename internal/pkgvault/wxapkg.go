@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/overkazaf/cap/internal/desktop"
 )
 
 const (
@@ -393,8 +395,8 @@ func UnpackWxapkg(pkgPath string, outDir string, wxid string) (*WxapkgUnpackResu
 }
 
 // UnpackPackage unpacks a `.wxapkg` (with optional `V1MMWX` decryption via wxid),
-// `.ipa`, or `.apk` (ZIP-based archive) safely into `outDir` with strict Zip-slip
-// and decompression size bounds.
+// Electron `.asar`, `.ipa`, or `.apk` (ZIP-based archive) safely into `outDir`
+// with strict Zip-slip and decompression size bounds.
 func UnpackPackage(pkgPath, outDir, wxid string) (*WxapkgUnpackResult, error) {
 	pkgPath = strings.TrimSpace(pkgPath)
 	if pkgPath == "" {
@@ -406,10 +408,22 @@ func UnpackPackage(pkgPath, outDir, wxid string) (*WxapkgUnpackResult, error) {
 	if ext == ".wxapkg" || isWxapkgMagicHead(head) || isWxapkgV1Encrypted(head) {
 		return UnpackWxapkg(pkgPath, outDir, wxid)
 	}
+	if ext == ".asar" || desktop.IsASARFile(pkgPath) {
+		res, err := desktop.UnpackASAR(pkgPath, outDir)
+		if err != nil {
+			return nil, err
+		}
+		return &WxapkgUnpackResult{
+			OutDir:      res.OutDir,
+			FileCount:   res.FileCount,
+			Decrypted:   false,
+			SampleFiles: res.SampleFiles,
+		}, nil
+	}
 	if ext == ".ipa" || ext == ".apk" || ext == ".xapk" || ext == ".apks" || ext == ".zip" || isZipMagicHead(head) {
 		return unpackZipPackage(pkgPath, outDir)
 	}
-	return nil, fmt.Errorf("pkgvault: unsupported archive format for unpack: %s (expected .wxapkg, .ipa, or .apk)", filepath.Base(pkgPath))
+	return nil, fmt.Errorf("pkgvault: unsupported archive format for unpack: %s (expected .wxapkg, .asar, .ipa, or .apk)", filepath.Base(pkgPath))
 }
 
 func unpackZipPackage(zipPath, outDir string) (*WxapkgUnpackResult, error) {

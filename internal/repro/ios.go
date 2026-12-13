@@ -34,6 +34,10 @@ const (
 	maxIPABinaryBytes    = 256 * 1024 * 1024
 	maxIPAEntries        = 50000
 	maxObjCStrings       = 4000
+	maxObjCRawScan       = 32768
+	maxPriorityObjC      = 128
+	maxSwiftSymbols      = 200
+	maxSwiftModules      = 100
 	maxMachOExports      = 1000
 	maxMachOSectionBytes = 32 * 1024 * 1024
 	maxPlistDepth        = 64
@@ -323,19 +327,16 @@ func analyzeMachOReaderAt(ra io.ReaderAt, report *IOSBinaryReport) error {
 		return errors.New("Mach-O contains zero architecture slices")
 	}
 
-	dylibSet := make(map[string]bool)
-	fwSet := make(map[string]bool)
-	classSet := make(map[string]bool)
-	selSet := make(map[string]bool)
-	exportSet := make(map[string]bool)
+	acc := newMachOSliceAccumulator()
 
 	allPIE := true
 	allNX := true
 	anyARC := false
 	anyCanary := false
+	anyRestrict := false
 
 	for _, mf := range slices {
-		archInfo := inspectMachOSlice(mf, dylibSet, fwSet, classSet, selSet, exportSet)
+		archInfo := inspectMachOSlice(mf, acc)
 		report.Architectures = append(report.Architectures, archInfo)
 		if !archInfo.PIE {
 			allPIE = false
@@ -349,8 +350,12 @@ func analyzeMachOReaderAt(ra io.ReaderAt, report *IOSBinaryReport) error {
 		if archInfo.StackCanary {
 			anyCanary = true
 		}
+		if archInfo.RestrictSegment {
+			anyRestrict = true
+		}
 		if archInfo.Encrypted {
 			report.FairPlayEncrypted = true
+			report.FairPlayEncryptedFlag = true
 			if report.CryptID == 0 {
 				report.CryptID = archInfo.CryptID
 			}
@@ -364,19 +369,78 @@ func analyzeMachOReaderAt(ra io.ReaderAt, report *IOSBinaryReport) error {
 	report.NX = allNX
 	report.ARC = anyARC
 	report.StackCanary = anyCanary
+	report.FairPlayEncryptedFlag = report.FairPlayEncrypted
 
-	report.LinkedDylibs = sortedKeys(dylibSet)
-	report.Frameworks = sortedKeys(fwSet)
-	report.ObjCClasses = sortedKeysLimit(classSet, maxObjCStrings)
-	report.ObjCSelectors = sortedKeysLimit(selSet, maxObjCStrings)
-	report.ExportedSymbols = sortedKeysLimit(exportSet, maxMachOExports)
+	report.LinkedDylibs = sortedKeys(acc.dylibSet)
+	report.Frameworks = sortedKeys(acc.fwSet)
+	report.ObjCClasses = prioritizeAndBoundObjC(acc.classSet, maxObjCStrings)
+	report.ObjCSelectors = prioritizeAndBoundObjC(acc.selSet, maxObjCStrings)
+	if len(acc.selRefSet) > 0 {
+		report.ObjCSelRefs = prioritizeAndBoundObjC(acc.selRefSet, maxObjCStrings)
+	}
+	report.PriorityObjCClasses = extractPriorityItems(acc.classSet, maxPriorityObjC)
+	report.PriorityObjCSelectors = extractPriorityItems(acc.selSet, maxPriorityObjC)
+	report.ExportedSymbols = sortedKeysLimit(acc.exportSet, maxMachOExports)
+
+	detectedSDKs := detectKnownIOSFrameworks(acc)
+	swiftMeta := &IOSSwiftMetadata{
+		UsesSwift:          acc.usesSwift || len(acc.swiftRuntimeSet) > 0 || len(acc.swiftModuleSet) > 0 || acc.rawSwiftSymCount > 0,
+		RuntimeLibraries:   sortedKeys(acc.swiftRuntimeSet),
+		Modules:            sortedKeysLimit(acc.swiftModuleSet, maxSwiftModules),
+		DetectedFrameworks: detectedSDKs,
+		Symbols:            prioritizeAndBoundSwiftSymbols(acc.swiftSymbolSet, maxSwiftSymbols),
+		RawSymbolCount:     acc.rawSwiftSymCount,
+	}
+	report.Swift = swiftMeta
+
+	report.Hardening = buildIOSSecurityHardening(
+		report.PIE,
+		report.NX,
+		report.ARC,
+		report.StackCanary,
+		report.FairPlayEncryptedFlag,
+		anyRestrict,
+		report.CryptID,
+	)
 	return nil
 }
 
-func inspectMachOSlice(
-	mf *macho.File,
-	dylibSet, fwSet, classSet, selSet, exportSet map[string]bool,
-) IOSArchInfo {
+type machoSliceAccumulator struct {
+	dylibSet         map[string]bool
+	fwSet            map[string]bool
+	classSet         map[string]bool
+	selSet           map[string]bool
+	selRefSet        map[string]bool
+	exportSet        map[string]bool
+	allSymTokens     map[string]bool
+	swiftRuntimeSet  map[string]bool
+	swiftModuleSet   map[string]bool
+	swiftSymbolSet   map[string]bool
+	usesSwift        bool
+	rawSwiftSymCount int
+}
+
+func newMachOSliceAccumulator() *machoSliceAccumulator {
+	return &machoSliceAccumulator{
+		dylibSet:        make(map[string]bool),
+		fwSet:           make(map[string]bool),
+		classSet:        make(map[string]bool),
+		selSet:          make(map[string]bool),
+		selRefSet:       make(map[string]bool),
+		exportSet:       make(map[string]bool),
+		allSymTokens:    make(map[string]bool),
+		swiftRuntimeSet: make(map[string]bool),
+		swiftModuleSet:  make(map[string]bool),
+		swiftSymbolSet:  make(map[string]bool),
+	}
+}
+
+type vmSectionData struct {
+	addr uint64
+	data []byte
+}
+
+func inspectMachOSlice(mf *macho.File, acc *machoSliceAccumulator) IOSArchInfo {
 	bits := 32
 	if mf.Magic == macho.Magic64 {
 		bits = 64
@@ -391,9 +455,12 @@ func inspectMachOSlice(
 		NX:         (mf.Flags & mhFlagAllowStackExec) == 0,
 	}
 
-	// Inspect raw load commands for FairPlay LC_ENCRYPTION_INFO(_64) and MinOS.
+	// Inspect raw load commands for FairPlay LC_ENCRYPTION_INFO(_64), MinOS, and __RESTRICT.
 	bo := mf.ByteOrder
 	for _, ld := range mf.Loads {
+		if seg, ok := ld.(*macho.Segment); ok && seg.Name == "__RESTRICT" {
+			info.RestrictSegment = true
+		}
 		raw := ld.Raw()
 		if len(raw) < 8 {
 			continue
@@ -440,22 +507,34 @@ func inspectMachOSlice(
 		}
 	}
 
-	// Linked dylibs & frameworks.
+	// Linked dylibs, frameworks, and Swift runtime libraries.
 	if libs, err := mf.ImportedLibraries(); err == nil {
 		for _, lib := range libs {
 			lib = strings.TrimSpace(lib)
 			if lib == "" {
 				continue
 			}
-			dylibSet[lib] = true
+			acc.dylibSet[lib] = true
 			if fw := extractFrameworkName(lib); fw != "" {
-				fwSet[fw] = true
+				acc.fwSet[fw] = true
+			}
+			base := filepath.Base(lib)
+			lowBase := strings.ToLower(base)
+			if strings.HasPrefix(lowBase, "libswift") || strings.Contains(strings.ToLower(lib), "/usr/lib/swift/") {
+				acc.usesSwift = true
+				info.UsesSwift = true
+				acc.swiftRuntimeSet[base] = true
 			}
 		}
 	}
 
-	// Symbols: ARC, stack canary, exports, and _OBJC_CLASS_$_* fallback.
+	// Symbols: ARC, stack canary, exports, ObjC class symbols, Swift symbols, and crypto/network APIs.
 	checkSymIndicators := func(name string) {
+		if name == "" {
+			return
+		}
+		acc.allSymTokens[strings.ToLower(name)] = true
+
 		switch name {
 		case "_objc_release", "objc_release", "_objc_retain", "objc_retain",
 			"_objc_autoreleaseReturnValue", "_objc_storeStrong":
@@ -463,10 +542,34 @@ func inspectMachOSlice(
 		case "___stack_chk_fail", "__stack_chk_fail", "___stack_chk_guard", "__stack_chk_guard":
 			info.StackCanary = true
 		}
+
 		if strings.HasPrefix(name, "_OBJC_CLASS_$_") {
 			cls := strings.TrimPrefix(name, "_OBJC_CLASS_$_")
 			if cls != "" {
-				classSet[cls] = true
+				acc.classSet[cls] = true
+				recordBridgedSwiftClass(cls, acc, &info)
+			}
+		} else if strings.HasPrefix(name, "_OBJC_METACLASS_$_") {
+			cls := strings.TrimPrefix(name, "_OBJC_METACLASS_$_")
+			if cls != "" {
+				acc.classSet[cls] = true
+				recordBridgedSwiftClass(cls, acc, &info)
+			}
+		}
+
+		if isSwiftSymbol(name) {
+			acc.usesSwift = true
+			info.UsesSwift = true
+			acc.rawSwiftSymCount++
+			if mod, readable, ok := demangleSwiftSymbol(name); ok {
+				if mod != "" {
+					acc.swiftModuleSet[mod] = true
+				}
+				if readable != "" {
+					acc.swiftSymbolSet[readable] = true
+				}
+			} else if strings.HasPrefix(name, "_swift_") || strings.HasPrefix(name, "swift_") {
+				acc.swiftSymbolSet[name] = true
 			}
 		}
 	}
@@ -485,59 +588,484 @@ func inspectMachOSlice(
 			checkSymIndicators(sym.Name)
 			// Defined external symbol: non-STAB, N_EXT (0x01), and sect != 0
 			if sym.Name != "" && sym.Sect != 0 && (sym.Type&0x01) != 0 {
-				exportSet[sym.Name] = true
+				acc.exportSet[sym.Name] = true
 			}
 		}
 	}
 
-	// ObjC sections: __TEXT/__objc_classname, __TEXT/__objc_methname, __DATA/__objc_classlist
+	// Pass 1 over Mach-O sections: collect string sections, Swift sections, and __RESTRICT.
+	var stringSections []vmSectionData
+	var selRefsData []byte
+	var classListData []byte
+	var classRefsData []byte
+
 	for _, sec := range mf.Sections {
+		if sec.Seg == "__RESTRICT" {
+			info.RestrictSegment = true
+		}
+		if strings.HasPrefix(sec.Name, "__swift5_") || strings.HasPrefix(sec.Name, "__swift") {
+			acc.usesSwift = true
+			info.UsesSwift = true
+		}
 		if sec.Size == 0 || sec.Size > maxMachOSectionBytes {
 			continue
 		}
-		switch {
-		case sec.Name == "__objc_classname":
+		switch sec.Name {
+		case "__objc_classname":
 			if data, err := sec.Data(); err == nil {
-				for _, s := range extractNullStrings(data, maxObjCStrings) {
-					classSet[s] = true
+				stringSections = append(stringSections, vmSectionData{addr: sec.Addr, data: data})
+				for _, s := range extractNullStrings(data, maxObjCRawScan) {
+					acc.classSet[s] = true
+					recordBridgedSwiftClass(s, acc, &info)
 				}
 			}
-		case sec.Name == "__objc_methname":
+		case "__objc_methname":
 			if data, err := sec.Data(); err == nil {
-				for _, s := range extractNullStrings(data, maxObjCStrings) {
-					selSet[s] = true
+				stringSections = append(stringSections, vmSectionData{addr: sec.Addr, data: data})
+				for _, s := range extractNullStrings(data, maxObjCRawScan) {
+					acc.selSet[s] = true
 				}
 			}
-		case sec.Name == "__objc_classlist":
-			// Static pointer table; if __objc_classname was stripped, try resolving
-			// pointers to defined symbols in Symtab.
-			if data, err := sec.Data(); err == nil && mf.Symtab != nil {
-				ptrSize := 8
-				if bits == 32 {
-					ptrSize = 4
-				}
-				symByAddr := make(map[uint64]string)
-				for _, sym := range mf.Symtab.Syms {
-					if (sym.Type&0xe0) == 0 && sym.Value != 0 && strings.HasPrefix(sym.Name, "_OBJC_CLASS_$_") {
-						symByAddr[sym.Value] = strings.TrimPrefix(sym.Name, "_OBJC_CLASS_$_")
-					}
-				}
-				for off := 0; off+ptrSize <= len(data); off += ptrSize {
-					var ptr uint64
-					if ptrSize == 8 {
-						ptr = bo.Uint64(data[off : off+8])
-					} else {
-						ptr = uint64(bo.Uint32(data[off : off+4]))
-					}
-					if name, ok := symByAddr[ptr]; ok {
-						classSet[name] = true
-					}
-				}
+		case "__cstring":
+			if data, err := sec.Data(); err == nil {
+				stringSections = append(stringSections, vmSectionData{addr: sec.Addr, data: data})
+			}
+		case "__objc_selrefs":
+			if data, err := sec.Data(); err == nil {
+				selRefsData = data
+			}
+		case "__objc_classlist":
+			if data, err := sec.Data(); err == nil {
+				classListData = data
+			}
+		case "__objc_classrefs":
+			if data, err := sec.Data(); err == nil {
+				classRefsData = data
+			}
+		}
+	}
+
+	// Pass 2: resolve __objc_selrefs, __objc_classlist, and __objc_classrefs pointer tables.
+	ptrSize := 8
+	if bits == 32 {
+		ptrSize = 4
+	}
+
+	symByAddr := make(map[uint64]string)
+	classSymByAddr := make(map[uint64]string)
+	if mf.Symtab != nil {
+		for _, sym := range mf.Symtab.Syms {
+			if (sym.Type&0xe0) != 0 || sym.Value == 0 {
+				continue
+			}
+			symByAddr[sym.Value] = sym.Name
+			if strings.HasPrefix(sym.Name, "_OBJC_CLASS_$_") {
+				classSymByAddr[sym.Value] = strings.TrimPrefix(sym.Name, "_OBJC_CLASS_$_")
+			}
+		}
+	}
+
+	readPtr := func(buf []byte, off int) uint64 {
+		if ptrSize == 8 {
+			return bo.Uint64(buf[off : off+8])
+		}
+		return uint64(bo.Uint32(buf[off : off+4]))
+	}
+
+	if len(selRefsData) > 0 {
+		for off := 0; off+ptrSize <= len(selRefsData) && len(acc.selRefSet) < maxObjCRawScan; off += ptrSize {
+			ptr := readPtr(selRefsData, off)
+			if ptr == 0 {
+				continue
+			}
+			if s := resolveSectionCString(stringSections, ptr); s != "" {
+				acc.selRefSet[s] = true
+				acc.selSet[s] = true
+				continue
+			}
+			if name, ok := symByAddr[ptr]; ok && name != "" {
+				acc.selRefSet[name] = true
+				acc.selSet[name] = true
+			}
+		}
+	}
+
+	for _, table := range [][]byte{classListData, classRefsData} {
+		if len(table) == 0 {
+			continue
+		}
+		for off := 0; off+ptrSize <= len(table); off += ptrSize {
+			ptr := readPtr(table, off)
+			if ptr == 0 {
+				continue
+			}
+			if name, ok := classSymByAddr[ptr]; ok && name != "" {
+				acc.classSet[name] = true
+				recordBridgedSwiftClass(name, acc, &info)
+				continue
+			}
+			if s := resolveSectionCString(stringSections, ptr); s != "" {
+				acc.classSet[s] = true
+				recordBridgedSwiftClass(s, acc, &info)
 			}
 		}
 	}
 
 	return info
+}
+
+func resolveSectionCString(sections []vmSectionData, ptr uint64) string {
+	candidates := [2]uint64{ptr, ptr & 0x0000ffffffffffff}
+	for _, addr := range candidates {
+		if addr == 0 {
+			continue
+		}
+		for _, sec := range sections {
+			if addr < sec.addr {
+				continue
+			}
+			rel := addr - sec.addr
+			if rel >= uint64(len(sec.data)) {
+				continue
+			}
+			slice := sec.data[rel:]
+			maxLen := 256
+			if len(slice) < maxLen {
+				maxLen = len(slice)
+			}
+			end := bytes.IndexByte(slice[:maxLen], 0)
+			if end <= 0 {
+				continue
+			}
+			s := string(slice[:end])
+			if isPrintableASCII(s) {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func recordBridgedSwiftClass(cls string, acc *machoSliceAccumulator, info *IOSArchInfo) {
+	if !strings.HasPrefix(cls, "_Tt") {
+		return
+	}
+	if mod, readable, ok := demangleSwiftSymbol(cls); ok {
+		acc.usesSwift = true
+		info.UsesSwift = true
+		if mod != "" {
+			acc.swiftModuleSet[mod] = true
+		}
+		if readable != "" {
+			acc.swiftSymbolSet[readable] = true
+		}
+	}
+}
+
+func isSwiftSymbol(name string) bool {
+	return strings.HasPrefix(name, "_$s") ||
+		strings.HasPrefix(name, "$s") ||
+		strings.HasPrefix(name, "_$S") ||
+		strings.HasPrefix(name, "$S") ||
+		strings.HasPrefix(name, "__T0") ||
+		strings.HasPrefix(name, "_T0") ||
+		strings.HasPrefix(name, "_swift_") ||
+		strings.HasPrefix(name, "swift_")
+}
+
+// demangleSwiftSymbol performs bounded pure-Go extraction of module and
+// readable component path from Swift 5 (`$s`/`_$s`), Swift 4 (`_T0`/`__T0`),
+// and ObjC-bridged Swift (`_TtC`/`_TtP`) mangled names.
+func demangleSwiftSymbol(sym string) (module string, readable string, ok bool) {
+	s := sym
+	switch {
+	case strings.HasPrefix(s, "_$s"):
+		s = s[3:]
+	case strings.HasPrefix(s, "$s"):
+		s = s[2:]
+	case strings.HasPrefix(s, "_$S"):
+		s = s[3:]
+	case strings.HasPrefix(s, "$S"):
+		s = s[2:]
+	case strings.HasPrefix(s, "__T0"):
+		s = s[4:]
+	case strings.HasPrefix(s, "_T0"):
+		s = s[3:]
+	case strings.HasPrefix(s, "_TtCC"):
+		s = s[5:]
+	case strings.HasPrefix(s, "_TtC"), strings.HasPrefix(s, "_TtP"), strings.HasPrefix(s, "_TtG"):
+		s = s[4:]
+	default:
+		return "", "", false
+	}
+
+	var parts []string
+	// Swift 5 shorthand for Swift standard library module: `$ss...`
+	if len(s) >= 2 && s[0] == 's' && s[1] >= '0' && s[1] <= '9' {
+		parts = append(parts, "Swift")
+		s = s[1:]
+	}
+
+	pos := 0
+	for len(parts) < 8 && pos < len(s) {
+		if s[pos] >= '0' && s[pos] <= '9' {
+			numStart := pos
+			n := 0
+			for pos < len(s) && s[pos] >= '0' && s[pos] <= '9' {
+				n = n*10 + int(s[pos]-'0')
+				pos++
+				if n > 256 {
+					break
+				}
+			}
+			if pos == numStart || n <= 0 || n > 256 || pos+n > len(s) {
+				break
+			}
+			ident := s[pos : pos+n]
+			if !isPrintableASCII(ident) {
+				break
+			}
+			parts = append(parts, ident)
+			pos += n
+			continue
+		}
+		// Skip single-character Swift nominal/function kind markers between identifiers.
+		switch s[pos] {
+		case 'C', 'V', 'O', 'P', 'F', 'f', 'c', 'v', 'g', 's', 'M', 'N', 'W', 'T', 'E':
+			pos++
+			continue
+		default:
+			pos = len(s)
+		}
+	}
+
+	if len(parts) == 0 {
+		return "", "", false
+	}
+	module = parts[0]
+	readable = strings.Join(parts, ".")
+	return module, readable, true
+}
+
+func scoreIOSRelevance(name string) int {
+	low := strings.ToLower(name)
+	score := 0
+
+	highTokens := []string{
+		"sign", "signature", "hmac", "crypto", "cipher", "aes", "rsa",
+		"sha256", "sha1", "md5", "ecdsa", "ed25519", "pbkdf", "hkdf",
+		"digest", "encrypt", "decrypt", "token", "oauth", "jwt",
+		"keychain", "ssl", "tls", "pinning", "trust", "certificate",
+		"challenge", "secpolicy", "sectrust", "cryptokit", "commoncrypto",
+	}
+	for _, tok := range highTokens {
+		if strings.Contains(low, tok) {
+			score += 3
+		}
+	}
+
+	mediumTokens := []string{
+		"network", "http", "urlsession", "request", "client", "api",
+		"auth", "session", "cookie", "header", "proxy", "socket",
+		"grpc", "protobuf", "alamofire", "moya", "afnetwork", "trustkit",
+		"nonce", "timestamp", "checksum", "secret", "deviceid",
+		"fingerprint", "jailbreak", "antidebug", "integrity",
+	}
+	for _, tok := range mediumTokens {
+		if strings.Contains(low, tok) {
+			score += 2
+		}
+	}
+	return score
+}
+
+func prioritizeAndBoundObjC(set map[string]bool, limit int) []string {
+	if len(set) == 0 {
+		return []string{}
+	}
+	if limit <= 0 || len(set) <= limit {
+		return sortedKeys(set)
+	}
+	type scored struct {
+		val   string
+		score int
+	}
+	items := make([]scored, 0, len(set))
+	for k := range set {
+		items = append(items, scored{val: k, score: scoreIOSRelevance(k)})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].score != items[j].score {
+			return items[i].score > items[j].score
+		}
+		return items[i].val < items[j].val
+	})
+	items = items[:limit]
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.val
+	}
+	sort.Strings(out)
+	return out
+}
+
+func extractPriorityItems(set map[string]bool, limit int) []string {
+	type scored struct {
+		val   string
+		score int
+	}
+	var items []scored
+	for k := range set {
+		if sc := scoreIOSRelevance(k); sc > 0 {
+			items = append(items, scored{val: k, score: sc})
+		}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].score != items[j].score {
+			return items[i].score > items[j].score
+		}
+		return items[i].val < items[j].val
+	})
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.val
+	}
+	return out
+}
+
+func prioritizeAndBoundSwiftSymbols(set map[string]bool, limit int) []string {
+	if len(set) == 0 {
+		return nil
+	}
+	type scored struct {
+		val   string
+		score int
+	}
+	items := make([]scored, 0, len(set))
+	for k := range set {
+		items = append(items, scored{val: k, score: scoreIOSRelevance(k)})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].score != items[j].score {
+			return items[i].score > items[j].score
+		}
+		return items[i].val < items[j].val
+	})
+	if limit > 0 && len(items) > limit {
+		items = items[:limit]
+	}
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.val
+	}
+	return out
+}
+
+func detectKnownIOSFrameworks(acc *machoSliceAccumulator) []string {
+	// Build one unified lowercase corpus from dylibs, frameworks, Swift modules,
+	// ObjC classes, ObjC selectors, and symbols.
+	var corpus []string
+	appendSet := func(m map[string]bool) {
+		for k := range m {
+			corpus = append(corpus, strings.ToLower(k))
+		}
+	}
+	appendSet(acc.dylibSet)
+	appendSet(acc.fwSet)
+	appendSet(acc.swiftModuleSet)
+	appendSet(acc.swiftSymbolSet)
+	appendSet(acc.classSet)
+	appendSet(acc.allSymTokens)
+
+	type sdkRule struct {
+		name   string
+		tokens []string
+	}
+	rules := []sdkRule{
+		{name: "CryptoKit", tokens: []string{"cryptokit"}},
+		{name: "Alamofire", tokens: []string{"alamofire"}},
+		{name: "Moya", tokens: []string{"moya.framework", "moya.", "/moya", "moyaprovider"}},
+		{name: "TrustKit", tokens: []string{"trustkit", "tskpinning"}},
+		{name: "AFNetworking", tokens: []string{"afnetworking", "afhttpsessionmanager", "afsecuritypolicy", "afurlsessionmanager"}},
+		{name: "CommonCrypto", tokens: []string{"commoncrypto", "_cccrypt", "_cchmac", "_cc_sha256", "_cc_sha512", "_cc_md5", "_cckeyderivationpbkdf"}},
+		{name: "Security", tokens: []string{"security.framework", "_sectrustevaluate", "_seckeycreate", "_secitemcopymatching"}},
+		{name: "SwiftUI", tokens: []string{"swiftui"}},
+		{name: "Combine", tokens: []string{"combine.framework", "combine."}},
+		{name: "Starscream", tokens: []string{"starscream"}},
+		{name: "OpenSSL/BoringSSL", tokens: []string{"libssl", "libcrypto", "boringssl", "_ssl_ctx_set_verify", "_evp_digest"}},
+	}
+
+	found := make(map[string]bool)
+	for _, entry := range corpus {
+		for _, rule := range rules {
+			if found[rule.name] {
+				continue
+			}
+			for _, tok := range rule.tokens {
+				if strings.Contains(entry, tok) || (rule.name == "Moya" && entry == "moya") || (rule.name == "Combine" && entry == "combine") {
+					found[rule.name] = true
+					break
+				}
+			}
+		}
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	return sortedKeys(found)
+}
+
+func buildIOSSecurityHardening(pie, nx, arc, canary, encrypted, restrict bool, cryptID uint32) *IOSSecurityHardening {
+	score := 0
+	if pie {
+		score += 30
+	}
+	if nx {
+		score += 20
+	}
+	if arc {
+		score += 20
+	}
+	if canary {
+		score += 20
+	}
+	if restrict {
+		score += 10
+	}
+
+	onOff := func(v bool) string {
+		if v {
+			return "on"
+		}
+		return "off"
+	}
+	summary := fmt.Sprintf(
+		"PIE=%s NX=%s ARC=%s StackCanary=%s Restrict=%s FairPlayEncrypted=%v (score %d/100)",
+		onOff(pie),
+		onOff(nx),
+		onOff(arc),
+		onOff(canary),
+		onOff(restrict),
+		encrypted,
+		score,
+	)
+	return &IOSSecurityHardening{
+		PIE:                   pie,
+		NX:                    nx,
+		ARC:                   arc,
+		StackCanary:           canary,
+		FairPlayEncryptedFlag: encrypted,
+		CryptID:               cryptID,
+		RestrictSegment:       restrict,
+		HardeningScore:        score,
+		Summary:               summary,
+	}
 }
 
 func extractNullStrings(data []byte, limit int) []string {
@@ -852,8 +1380,12 @@ func finalizeIOSReportSummary(r *IOSBinaryReport) {
 	if r.FairPlayEncrypted {
 		encLabel = fmt.Sprintf("FairPlay-encrypted (cryptid=%d)", r.CryptID)
 	}
+	swiftSuffix := ""
+	if r.Swift != nil && r.Swift.UsesSwift {
+		swiftSuffix = fmt.Sprintf(", Swift=true (%d modules, %d symbols)", len(r.Swift.Modules), len(r.Swift.Symbols))
+	}
 	r.Summary = fmt.Sprintf(
-		"%s (%s, arch=%s, %s, PIE=%v, NX=%v, ARC=%v, Canary=%v, %d dylibs, %d ObjC classes, %d selectors)",
+		"%s (%s, arch=%s, %s, PIE=%v, NX=%v, ARC=%v, Canary=%v, %d dylibs, %d ObjC classes, %d selectors%s)",
 		r.FileName,
 		r.FileKind,
 		strings.Join(archNames, "+"),
@@ -865,6 +1397,7 @@ func finalizeIOSReportSummary(r *IOSBinaryReport) {
 		len(r.LinkedDylibs),
 		len(r.ObjCClasses),
 		len(r.ObjCSelectors),
+		swiftSuffix,
 	)
 }
 

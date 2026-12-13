@@ -4,6 +4,9 @@
 package ai
 
 import (
+	"encoding/base64"
+	"errors"
+	"fmt"
 	"maps"
 	"strings"
 )
@@ -67,7 +70,38 @@ const (
 	CopilotDefaultMaxSteps   = 16
 	CopilotMinFiniteSteps    = 1
 	CopilotMaxFiniteSteps    = 200
+
+	// Multimodal screenshot/image attachment limits.
+	MaxImageAttachments       = 6
+	MaxImageAttachmentBytes   = 4 * 1024 * 1024  // 4 MiB decoded per image
+	MaxImageTotalDecodedBytes = 12 * 1024 * 1024 // 12 MiB decoded total per request
 )
+
+// ImageAttachment carries an inline visual screenshot or reference image
+// attached to a multimodal prompt (One-Shot / Swarm kickoff).
+// DataBase64 stores raw base64 bytes (without data: URI prefix after
+// sanitization) and must be stripped via StripImageBase64 before persisting
+// session JSON or logs to disk.
+type ImageAttachment struct {
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name,omitempty"`
+	MimeType   string `json:"mime_type"`
+	DataBase64 string `json:"data_base64,omitempty"`
+	Path       string `json:"path,omitempty"`
+	Width      int    `json:"width,omitempty"`
+	Height     int    `json:"height,omitempty"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
+	Note       string `json:"note,omitempty"`
+}
+
+// Message represents a single chat turn sent to an AI provider, with optional
+// multimodal image attachments. When Images is empty, providers serialize
+// Content as a plain string for 100% backward compatibility.
+type Message struct {
+	Role    string            `json:"role"`
+	Content string            `json:"content"`
+	Images  []ImageAttachment `json:"images,omitempty"`
+}
 
 // ProviderConfig holds the persisted configuration for one AI model profile.
 // Raw APIKey is only stored locally in <capDir>/ai.json (0600) and is never
@@ -434,4 +468,201 @@ func IsMaskedAPIKey(s string) bool {
 		return true
 	}
 	return trimmed == "[REDACTED]"
+}
+
+func isAllowedImageMime(mimeType string) bool {
+	switch mimeType {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return true
+	default:
+		return false
+	}
+}
+
+func imageExtForMime(mimeType string) string {
+	switch mimeType {
+	case "image/png":
+		return "png"
+	case "image/jpeg":
+		return "jpg"
+	case "image/webp":
+		return "webp"
+	case "image/gif":
+		return "gif"
+	default:
+		return "img"
+	}
+}
+
+func sanitizeImageMetaString(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	count := 0
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			if r == '\n' || r == '\r' || r == '\t' {
+				r = ' '
+			} else {
+				continue
+			}
+		}
+		if maxRunes > 0 && count >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// SanitizeImageAttachments validates and normalizes up to MaxImageAttachments (6)
+// multimodal image attachments. It strips optional `data:<mime>;base64,` prefixes,
+// enforces the allowed MIME allowlist (image/png, image/jpeg, image/webp, image/gif),
+// verifies valid base64 encoding, and enforces per-image (4 MiB) and total (12 MiB)
+// decoded size caps.
+func SanitizeImageAttachments(imgs []ImageAttachment) ([]ImageAttachment, error) {
+	if len(imgs) == 0 {
+		return nil, nil
+	}
+	if len(imgs) > MaxImageAttachments {
+		return nil, fmt.Errorf("too many image attachments: %d (max %d)", len(imgs), MaxImageAttachments)
+	}
+
+	maxEncodedLen := base64.StdEncoding.EncodedLen(MaxImageAttachmentBytes)
+	out := make([]ImageAttachment, 0, len(imgs))
+	var totalDecoded int64
+
+	for i, raw := range imgs {
+		mimeType := strings.ToLower(strings.TrimSpace(raw.MimeType))
+		if semi := strings.IndexByte(mimeType, ';'); semi >= 0 {
+			mimeType = strings.TrimSpace(mimeType[:semi])
+		}
+
+		b64 := strings.TrimSpace(raw.DataBase64)
+		if strings.HasPrefix(strings.ToLower(b64), "data:") {
+			comma := strings.IndexByte(b64, ',')
+			if comma < 0 {
+				return nil, fmt.Errorf("image attachment #%d has malformed data URI", i+1)
+			}
+			header := strings.TrimSpace(b64[len("data:"):comma])
+			if !strings.HasSuffix(strings.ToLower(header), ";base64") {
+				return nil, fmt.Errorf("image attachment #%d data URI must be base64 encoded", i+1)
+			}
+			dataMime := strings.ToLower(strings.TrimSpace(header[:len(header)-len(";base64")]))
+			if semi := strings.IndexByte(dataMime, ';'); semi >= 0 {
+				dataMime = strings.TrimSpace(dataMime[:semi])
+			}
+			if dataMime == "" || !isAllowedImageMime(dataMime) {
+				return nil, fmt.Errorf("image attachment #%d has unsupported MIME type %q (allowed: image/png, image/jpeg, image/webp, image/gif)", i+1, dataMime)
+			}
+			if mimeType == "" {
+				mimeType = dataMime
+			} else if mimeType != dataMime {
+				return nil, fmt.Errorf("image attachment #%d MIME type mismatch: %q vs data URI %q", i+1, mimeType, dataMime)
+			}
+			b64 = b64[comma+1:]
+		}
+
+		if !isAllowedImageMime(mimeType) {
+			return nil, fmt.Errorf("image attachment #%d has unsupported MIME type %q (allowed: image/png, image/jpeg, image/webp, image/gif)", i+1, mimeType)
+		}
+
+		// Strip ASCII whitespace inside base64 payloads cleanly.
+		if strings.ContainsAny(b64, " \t\r\n") {
+			var compact strings.Builder
+			compact.Grow(len(b64))
+			for j := 0; j < len(b64); j++ {
+				switch b64[j] {
+				case ' ', '\t', '\r', '\n':
+					continue
+				default:
+					compact.WriteByte(b64[j])
+				}
+			}
+			b64 = compact.String()
+		}
+		if b64 == "" {
+			return nil, fmt.Errorf("image attachment #%d: %w", i+1, errors.New("data_base64 is required"))
+		}
+		if len(b64) > maxEncodedLen+16 {
+			return nil, fmt.Errorf("image attachment #%d exceeds maximum size of %d bytes (4 MiB)", i+1, MaxImageAttachmentBytes)
+		}
+
+		decoded, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(b64)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("image attachment #%d has invalid base64 data: %w", i+1, err)
+		}
+		if len(decoded) == 0 {
+			return nil, fmt.Errorf("image attachment #%d decoded to empty payload", i+1)
+		}
+		if int64(len(decoded)) > MaxImageAttachmentBytes {
+			return nil, fmt.Errorf("image attachment #%d size %d exceeds maximum %d bytes (4 MiB)", i+1, len(decoded), MaxImageAttachmentBytes)
+		}
+		totalDecoded += int64(len(decoded))
+		if totalDecoded > MaxImageTotalDecodedBytes {
+			return nil, fmt.Errorf("total image attachment size %d exceeds maximum %d bytes (12 MiB)", totalDecoded, MaxImageTotalDecodedBytes)
+		}
+
+		id := sanitizeImageMetaString(raw.ID, 64)
+		if id == "" {
+			id = fmt.Sprintf("img-%d", i+1)
+		}
+		name := sanitizeImageMetaString(raw.Name, 160)
+		if name == "" {
+			name = fmt.Sprintf("screenshot-%d.%s", i+1, imageExtForMime(mimeType))
+		}
+		width := raw.Width
+		if width < 0 {
+			width = 0
+		}
+		height := raw.Height
+		if height < 0 {
+			height = 0
+		}
+
+		out = append(out, ImageAttachment{
+			ID:         id,
+			Name:       name,
+			MimeType:   mimeType,
+			DataBase64: base64.StdEncoding.EncodeToString(decoded),
+			Path:       sanitizeImageMetaString(raw.Path, 512),
+			Width:      width,
+			Height:     height,
+			SizeBytes:  int64(len(decoded)),
+			Note:       sanitizeImageMetaString(raw.Note, 400),
+		})
+	}
+	return out, nil
+}
+
+// StripImageBase64 returns a shallow-cloned slice of ImageAttachment metadata
+// with DataBase64 cleared so persisted session JSON and logs never bloat with
+// megabytes of raw base64 data.
+func StripImageBase64(imgs []ImageAttachment) []ImageAttachment {
+	if len(imgs) == 0 {
+		return nil
+	}
+	out := make([]ImageAttachment, len(imgs))
+	for i, img := range imgs {
+		img.DataBase64 = ""
+		out[i] = img
+	}
+	return out
+}
+
+// CloneImageAttachments returns a copy of imgs.
+func CloneImageAttachments(imgs []ImageAttachment) []ImageAttachment {
+	if len(imgs) == 0 {
+		return nil
+	}
+	out := make([]ImageAttachment, len(imgs))
+	copy(out, imgs)
+	return out
 }

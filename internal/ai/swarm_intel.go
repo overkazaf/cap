@@ -176,6 +176,7 @@ type OneShotReverseRequest struct {
 	IncludeDynamic bool              `json:"include_dynamic"` // false by default = pure static + clean-room verification tests!
 	IntelPolicy    *SwarmIntelPolicy `json:"intel_policy,omitempty"`
 	SelectedIntel  []intel.IntelItem `json:"selected_intel,omitempty"` // optional user-preselected GitHub/arXiv items from Preview!
+	ContextImages  []ImageAttachment `json:"context_images,omitempty"` // optional visual reference screenshots (max 6, <=4 MiB each)
 	RoleModels     map[string]string `json:"role_models,omitempty"`
 	SkillIDs       []string          `json:"skill_ids,omitempty"`
 	Locale         string            `json:"locale,omitempty"`

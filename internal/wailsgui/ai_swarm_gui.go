@@ -275,6 +275,13 @@ func (a *App) PreviewStageArtifact(caseID, artifactPath string) (*ai.SwarmArtifa
 // returns immediately with the initialized running SwarmSession snapshot so
 // frontend UI controls never block.
 func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
+	if len(req.ContextImages) > 0 {
+		sanitizedImages, imgErr := ai.SanitizeImageAttachments(req.ContextImages)
+		if imgErr != nil {
+			return nil, fmt.Errorf("invalid context_images: %w", imgErr)
+		}
+		req.ContextImages = sanitizedImages
+	}
 	mgr, err := a.ensureAIManager()
 	if err != nil {
 		return nil, err

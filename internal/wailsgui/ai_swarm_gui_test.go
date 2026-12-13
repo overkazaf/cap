@@ -424,10 +424,10 @@ func TestWails22ToolsSteeringAndDeployScriptBundling(t *testing.T) {
 		}
 	}()
 
-	// 1. Confirm 31-tool registry wiring & V2 role scoping.
+	// 1. Confirm 36-tool registry wiring & V2 role scoping.
 	allSpecs := allExpertToolSpecs()
-	if len(allSpecs) != 31 {
-		t.Fatalf("allExpertToolSpecs() len = %d, want 31", len(allSpecs))
+	if len(allSpecs) != 36 {
+		t.Fatalf("allExpertToolSpecs() len = %d, want 36", len(allSpecs))
 	}
 	toolCtx := newAgentToolContext(ai.AgentRunRequest{CaseID: "case-deploy-bundle"})
 	provider := app.makeSwarmToolProvider(toolCtx)

@@ -542,6 +542,31 @@ func copilotToolSpecs() []ai.AgentToolSpec {
 			Description: "Query captured WebSocket frames and Server-Sent Events (SSE) for a captured flow_id.",
 			ArgsHint:    `{"flow_id": "flow ID", "kind": "all|ws|sse", "limit": 50}`,
 		},
+		{
+			Name:        "pe_analyze",
+			Description: "Statically inspect a Windows .exe/.dll PE32/PE32+ binary (sections, mitigations, imports, exports, packers, endpoints).",
+			ArgsHint:    `{"file_path": "path to .exe/.dll or Package Vault ID"}`,
+		},
+		{
+			Name:        "macos_app_analyze",
+			Description: "Statically inspect a macOS .app bundle or Mach-O binary (Info.plist, codesign, entitlements, dylibs, Electron ASAR).",
+			ArgsHint:    `{"file_path": "path to .app bundle, Mach-O binary, or Package Vault ID"}`,
+		},
+		{
+			Name:        "asar_read",
+			Description: "List or read JS/JSON entries inside an Electron app.asar archive (read-only, bounded preview).",
+			ArgsHint:    `{"action": "list|read", "target": "pkg ID, .asar path, or .app path", "entry_path": "optional", "filter": "optional"}`,
+		},
+		{
+			Name:        "ios_devices",
+			Description: "List connected iOS USB devices and Xcode Simulators alongside host iOS toolchain readiness summary.",
+			ArgsHint:    `{"include_toolchain": true}`,
+		},
+		{
+			Name:        "ios_apps",
+			Description: "List installed applications on an iOS USB device or Xcode Simulator by UDID.",
+			ArgsHint:    `{"udid": "device/simulator UDID", "is_simulator": false, "filter": "optional", "limit": 80}`,
+		},
 	}
 }
 
@@ -594,6 +619,16 @@ func (a *App) makeCopilotToolHandler(toolCtx *agentToolContext, req ai.CopilotCh
 			out, err = a.toolUnidbgAutoStub(ctx, args)
 		case "flow_streams":
 			out, err = a.toolFlowStreams(ctx, args)
+		case "pe_analyze":
+			out, err = a.toolPEAnalyze(ctx, args)
+		case "macos_app_analyze":
+			out, err = a.toolMacOSAppAnalyze(ctx, args)
+		case "asar_read":
+			out, err = a.toolASARRead(ctx, args)
+		case "ios_devices":
+			out, err = a.toolIOSDevices(ctx, args)
+		case "ios_apps":
+			out, err = a.toolIOSApps(ctx, args)
 		default:
 			return "", fmt.Errorf("unknown copilot tool %q", call.Tool)
 		}

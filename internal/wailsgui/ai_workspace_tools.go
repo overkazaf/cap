@@ -97,8 +97,8 @@ func workspaceToolSpecs() []ai.AgentToolSpec {
 	}
 }
 
-// allExpertToolSpecs returns the full 31-tool CAP AI expert registry
-// (19 existing expert tools + 3 workspace & HTTP probe tools + 9 RE domain tools).
+// allExpertToolSpecs returns the full 36-tool CAP AI expert registry
+// (19 existing expert tools + 3 workspace & HTTP probe tools + 14 RE domain tools).
 func allExpertToolSpecs() []ai.AgentToolSpec {
 	base := expertToolSpecs()
 	ws := workspaceToolSpecs()
@@ -110,7 +110,7 @@ func allExpertToolSpecs() []ai.AgentToolSpec {
 	return out
 }
 
-// AllExpertToolSpecs returns the full 31-tool CAP AI expert registry for
+// AllExpertToolSpecs returns the full 36-tool CAP AI expert registry for
 // single-agent and multi-agent Swarm orchestrators.
 func AllExpertToolSpecs() []ai.AgentToolSpec {
 	return allExpertToolSpecs()
@@ -132,6 +132,9 @@ var expertRoleToolAllowlistV2 = map[string]map[string]struct{}{
 		"deep_trace":         {},
 		"tls_scan_apk":       {},
 		"ios_analyze":        {},
+		"pe_analyze":         {},
+		"macos_app_analyze":  {},
+		"asar_read":          {},
 	},
 	"dynamic-debugger": {
 		"device_status":         {},
@@ -148,6 +151,8 @@ var expertRoleToolAllowlistV2 = map[string]map[string]struct{}{
 		"record_finding":        {},
 		"shell_probe":           {},
 		"workspace_file":        {},
+		"ios_devices":           {},
+		"ios_apps":              {},
 	},
 	"algo-restorer": {
 		"jadx_search_source": {},
@@ -167,6 +172,9 @@ var expertRoleToolAllowlistV2 = map[string]map[string]struct{}{
 		"deep_trace":         {},
 		"exec_trace_query":   {},
 		"ios_analyze":        {},
+		"pe_analyze":         {},
+		"macos_app_analyze":  {},
+		"asar_read":          {},
 		"frida_rpc_call":     {},
 		"unidbg_autostub":    {},
 	},
@@ -186,7 +194,7 @@ var expertRoleToolAllowlistV2 = map[string]map[string]struct{}{
 }
 
 // filterToolsForRoleV2 returns the scoped subset of tools permitted for a
-// specialist Swarm role under the 22-tool registry. Unknown or empty roles
+// specialist Swarm role under the 36-tool registry. Unknown or empty roles
 // receive a copy of all tools.
 func filterToolsForRoleV2(role string, all []ai.AgentToolSpec) []ai.AgentToolSpec {
 	norm := strings.ToLower(strings.TrimSpace(role))

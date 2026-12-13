@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/overkazaf/cap/internal/android"
+	"github.com/overkazaf/cap/internal/desktop"
 	"github.com/overkazaf/cap/internal/frida"
 	"github.com/overkazaf/cap/internal/notify"
 	"github.com/overkazaf/cap/internal/unpin"
@@ -338,14 +339,39 @@ func (a *App) SyncHostFridaVersion(version string) (*frida.HostSyncResult, error
 	return res, syncErr
 }
 
-// ListFridaProcesses enumerates installed apps and running processes on device.
+// ListFridaProcesses enumerates installed apps and running processes on device
+// (or on the local host desktop when serial is "local").
 func (a *App) ListFridaProcesses(serial, remoteHost string) ([]frida.ProcessEntry, error) {
 	mgr, err := a.ensureFridaManager()
 	if err != nil {
 		return nil, err
 	}
+	if strings.EqualFold(strings.TrimSpace(serial), "local") {
+		tc := mgr.GetToolchain(false)
+		if procs, pErr := frida.ListProcesses(a.appBaseContext(), "local", "", tc); pErr == nil {
+			if procs == nil {
+				return []frida.ProcessEntry{}, nil
+			}
+			return procs, nil
+		}
+		localProcs, lErr := desktop.ListLocalProcesses(a.appBaseContext(), "")
+		if lErr != nil {
+			return nil, lErr
+		}
+		out := make([]frida.ProcessEntry, 0, len(localProcs))
+		for _, p := range localProcs {
+			out = append(out, frida.ProcessEntry{
+				PID:        p.PID,
+				Name:       p.Name,
+				Identifier: p.Name,
+				Running:    true,
+				Source:     "local",
+			})
+		}
+		return out, nil
+	}
 	tc := mgr.GetToolchain(false)
-	return frida.ListProcesses(context.Background(), serial, remoteHost, tc)
+	return frida.ListProcesses(a.appBaseContext(), serial, remoteHost, tc)
 }
 
 // ==================== Frida Script Library ====================
@@ -399,6 +425,13 @@ func (a *App) StartFridaSession(cfg frida.SessionConfig) (*frida.SessionState, e
 	mgr, err := a.ensureFridaManager()
 	if err != nil {
 		return nil, err
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Serial), "local") {
+		cfg.Serial = "local"
+		cfg.RemoteHost = ""
+		if strings.EqualFold(strings.TrimSpace(cfg.Mode), frida.ModeLaunchAttach) {
+			cfg.Mode = frida.ModeAttach
+		}
 	}
 	return mgr.StartSession(cfg)
 }

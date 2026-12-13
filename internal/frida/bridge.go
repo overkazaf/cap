@@ -44,6 +44,8 @@ def emit(obj):
 
 
 def get_device(serial, remote_host):
+    if str(serial or "").strip().lower() == "local":
+        return frida.get_local_device()
     if remote_host:
         dm = frida.get_device_manager()
         return dm.add_remote_device(remote_host)

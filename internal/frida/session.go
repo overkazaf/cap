@@ -261,11 +261,19 @@ func (m *Manager) StartSession(cfg SessionConfig) (*SessionState, error) {
 	if mode != ModeSpawn && mode != ModeAttach && mode != ModeLaunchAttach {
 		mode = ModeAttach
 	}
+	isLocal := strings.EqualFold(strings.TrimSpace(cfg.Serial), "local")
+	if isLocal {
+		cfg.Serial = "local"
+		cfg.RemoteHost = ""
+		if mode == ModeLaunchAttach {
+			mode = ModeAttach
+		}
+	}
 	cfg.Mode = mode
 	originalMode := mode
 	originalTarget := cfg.Target
 
-	if cfg.RemoteHost == "" && cfg.Port > 0 && cfg.Port != DefaultPort {
+	if !isLocal && cfg.RemoteHost == "" && cfg.Port > 0 && cfg.Port != DefaultPort {
 		cfg.RemoteHost = fmt.Sprintf("127.0.0.1:%d", cfg.Port)
 	}
 
@@ -1261,6 +1269,8 @@ func buildFridaCLICmd(ctx context.Context, fridaCLIPath string, cfg SessionConfi
 	args := []string{"-q", "-l", scriptFile.Name()}
 	if cfg.RemoteHost != "" {
 		args = append(args, "-H", cfg.RemoteHost)
+	} else if strings.EqualFold(strings.TrimSpace(cfg.Serial), "local") {
+		// Local desktop target: frida CLI attaches to the host OS device by default.
 	} else if cfg.Serial != "" {
 		args = append(args, "-D", cfg.Serial)
 	} else {

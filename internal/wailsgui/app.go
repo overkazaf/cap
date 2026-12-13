@@ -89,16 +89,18 @@ type App struct {
 	pluginCtx    context.Context
 	pluginCancel context.CancelFunc
 
-	fridaMgr     *frida.Manager
-	retoolsMgr   *retools.Manager
-	execTraceMgr *exectrace.Manager
-	gatewayMgr   *gateway.Manager
-	reconMgr     *recon.Manager
-	aiMgr        *ai.Manager
-	intelClient  *intel.Client
-	notesMgr     *notes.Manager
-	pipelineMgr  *pipeline.Manager
-	pkgVault     *pkgvault.Manager
+	fridaMgr                 *frida.Manager
+	retoolsMgr               *retools.Manager
+	execTraceMgr             *exectrace.Manager
+	gatewayMgr               *gateway.Manager
+	reconMgr                 *recon.Manager
+	aiMgr                    *ai.Manager
+	intelClient              *intel.Client
+	notesMgr                 *notes.Manager
+	pipelineMgr              *pipeline.Manager
+	pkgVault                 *pkgvault.Manager
+	downloadMgr              *pkgvault.DownloadManager
+	downloadMgrAllowLoopback bool
 
 	aiHealOpMu   sync.Mutex
 	aiHealMu     sync.Mutex
@@ -248,7 +250,13 @@ func (a *App) Shutdown(ctx context.Context) {
 	gatewayMgr := a.gatewayMgr
 	reconMgr := a.reconMgr
 	pipelineMgr := a.pipelineMgr
+	downloadMgr := a.downloadMgr
+	a.downloadMgr = nil
 	a.mu.Unlock()
+
+	if downloadMgr != nil {
+		downloadMgr.Close()
+	}
 
 	if aiMgr != nil {
 		aiMgr.CancelAllAgents()

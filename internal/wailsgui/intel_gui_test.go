@@ -75,12 +75,12 @@ func newOfflineTestIntelServers(t *testing.T) (*intel.Client, func()) {
 }
 
 func TestIntelToolInjectionPolicyAndAllExpertToolSpecsPreserved(t *testing.T) {
-	// Core registry stays at exact 31 tools (intel_search/intel_fetch are injected per policy).
-	if got := len(allExpertToolSpecs()); got != 31 {
-		t.Fatalf("allExpertToolSpecs() len = %d, want 31", got)
+	// Core registry stays at exact 36 tools (intel_search/intel_fetch are injected per policy).
+	if got := len(allExpertToolSpecs()); got != 36 {
+		t.Fatalf("allExpertToolSpecs() len = %d, want 36", got)
 	}
-	if got := len(AllExpertToolSpecs()); got != 31 {
-		t.Fatalf("AllExpertToolSpecs() len = %d, want 31", got)
+	if got := len(AllExpertToolSpecs()); got != 36 {
+		t.Fatalf("AllExpertToolSpecs() len = %d, want 36", got)
 	}
 
 	app := newTestAIAgentApp(t)

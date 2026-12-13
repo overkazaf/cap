@@ -1,8 +1,14 @@
 package wailsgui
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -53,6 +59,97 @@ func (a *App) FetchExternalIntelDoc(rawURL string) (*intel.FetchDocResponse, err
 	return a.ensureIntelClient().FetchSafeDocument(a.appBaseContext(), rawURL)
 }
 
+func detectAllowedLocalImageMIME(data []byte, filePath string) (string, error) {
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(filePath)))
+	switch ext {
+	case ".svg", ".bmp", ".ico", ".tif", ".tiff", ".heic", ".avif", ".pdf", ".txt", ".html", ".htm", ".xml", ".json":
+		return "", fmt.Errorf("unsupported image extension %q (allowed: png, jpg, jpeg, webp, gif)", ext)
+	}
+
+	detected := strings.ToLower(strings.TrimSpace(http.DetectContentType(data)))
+	if semi := strings.IndexByte(detected, ';'); semi >= 0 {
+		detected = strings.TrimSpace(detected[:semi])
+	}
+	if detected == "application/octet-stream" || detected == "" {
+		switch {
+		case len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}):
+			detected = "image/png"
+		case len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff:
+			detected = "image/jpeg"
+		case len(data) >= 6 && (bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a"))):
+			detected = "image/gif"
+		case len(data) >= 12 && bytes.Equal(data[:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")):
+			detected = "image/webp"
+		}
+	}
+
+	switch detected {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return detected, nil
+	default:
+		return "", fmt.Errorf("unsupported image format %q (allowed: image/png, image/jpeg, image/webp, image/gif)", detected)
+	}
+}
+
+// ReadLocalImageBase64 reads a local PNG/JPEG/WebP/GIF screenshot (<= 4 MiB)
+// and returns its normalized base64 payload and metadata for One-Shot multimodal context.
+func (a *App) ReadLocalImageBase64(path string) (map[string]any, error) {
+	raw := strings.TrimSpace(path)
+	if raw == "" {
+		return nil, errors.New("image file path is required")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return nil, errors.New("image file path contains invalid control characters")
+		}
+	}
+
+	clean := filepath.Clean(expandLeadingTilde(raw))
+	fi, err := os.Stat(clean)
+	if err != nil {
+		return nil, fmt.Errorf("image file not found: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("image path %q must be a regular file", clean)
+	}
+	if fi.Size() <= 0 {
+		return nil, errors.New("image file is empty")
+	}
+	if fi.Size() > ai.MaxImageAttachmentBytes {
+		return nil, fmt.Errorf("image file size %d exceeds maximum %d bytes (4 MiB)", fi.Size(), ai.MaxImageAttachmentBytes)
+	}
+
+	f, err := os.Open(clean)
+	if err != nil {
+		return nil, fmt.Errorf("open image file: %w", err)
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, ai.MaxImageAttachmentBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read image file: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, errors.New("image file is empty")
+	}
+	if int64(len(data)) > ai.MaxImageAttachmentBytes {
+		return nil, fmt.Errorf("image file size exceeds maximum %d bytes (4 MiB)", ai.MaxImageAttachmentBytes)
+	}
+
+	mimeType, err := detectAllowedLocalImageMIME(data, clean)
+	if err != nil {
+		return nil, err
+	}
+
+	return map[string]any{
+		"name":        filepath.Base(clean),
+		"mime_type":   mimeType,
+		"data_base64": base64.StdEncoding.EncodeToString(data),
+		"size_bytes":  int64(len(data)),
+		"path":        clean,
+	}, nil
+}
+
 // StartOneShotReverse launches a One-Shot Pure-Static + Verification Reverse
 // campaign (Community Intel -> Pure Static Analysis -> Clean-Room Verification
 // Tests -> Deployable Packaging, with optional dynamic debugger opt-in).
@@ -60,6 +157,11 @@ func (a *App) StartOneShotReverse(req ai.OneShotReverseRequest) (*ai.SwarmSessio
 	goal := strings.TrimSpace(req.Goal)
 	if goal == "" {
 		return nil, errors.New("goal is required")
+	}
+
+	sanitizedImages, err := ai.SanitizeImageAttachments(req.ContextImages)
+	if err != nil {
+		return nil, fmt.Errorf("invalid context_images: %w", err)
 	}
 
 	caseID := strings.TrimSpace(req.CaseID)
@@ -168,6 +270,7 @@ func (a *App) StartOneShotReverse(req ai.OneShotReverseRequest) (*ai.SwarmSessio
 		ExecutionMode:      ai.SwarmExecOneShot,
 		IntelPolicy:        policy,
 		CuratedContext:     curatedCtx,
+		ContextImages:      sanitizedImages,
 		Roles:              roles,
 		RoleModels:         req.RoleModels,
 		SkillIDs:           req.SkillIDs,

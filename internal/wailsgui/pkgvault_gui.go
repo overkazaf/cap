@@ -632,3 +632,108 @@ func (a *App) UnpackWxapkg(pkgIDOrPath string, wxid string) (*pkgvault.WxapkgUnp
 	outDir := filepath.Join(a.capBaseDir(), "pkgvault", "unpacked", safeID)
 	return pkgvault.UnpackWxapkg(filePath, outDir, effectiveWxid)
 }
+
+// ==================== Managed Package Download Queue RPCs ====================
+
+func (a *App) ensureDownloadManager() (*pkgvault.DownloadManager, error) {
+	a.mu.Lock()
+	mgr := a.downloadMgr
+	events := a.events
+	allowLoopback := a.downloadMgrAllowLoopback
+	a.mu.Unlock()
+	if mgr != nil {
+		return mgr, nil
+	}
+
+	vault, err := a.ensurePkgVault()
+	if err != nil {
+		return nil, err
+	}
+
+	created, err := pkgvault.NewDownloadManager(vault, pkgvault.DownloadManagerConfig{
+		AllowLoopback: allowLoopback,
+		OnProgress: func(task pkgvault.DownloadTask) {
+			if events != nil {
+				events.Emit(EventPkgVaultDownloadProgress, task)
+			}
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	a.mu.Lock()
+	if a.downloadMgr == nil {
+		a.downloadMgr = created
+		mgr = created
+	} else {
+		mgr = a.downloadMgr
+	}
+	a.mu.Unlock()
+
+	if mgr != created {
+		created.Close()
+	}
+	return mgr, nil
+}
+
+// EnqueuePackageDownload validates and queues a resumable package download task,
+// streaming live progress updates on Wails event "pkgvault:download-progress".
+func (a *App) EnqueuePackageDownload(req pkgvault.DownloadEnqueueRequest) (*pkgvault.DownloadTask, error) {
+	mgr, err := a.ensureDownloadManager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.Enqueue(req)
+}
+
+// ListPackageDownloads returns all active, queued, and historical download tasks.
+func (a *App) ListPackageDownloads() ([]pkgvault.DownloadTask, error) {
+	mgr, err := a.ensureDownloadManager()
+	if err != nil {
+		return nil, err
+	}
+	list := mgr.List()
+	if list == nil {
+		return []pkgvault.DownloadTask{}, nil
+	}
+	return list, nil
+}
+
+// CancelPackageDownload cancels a queued or active download task by ID.
+func (a *App) CancelPackageDownload(id string) bool {
+	mgr, err := a.ensureDownloadManager()
+	if err != nil {
+		return false
+	}
+	return mgr.Cancel(strings.TrimSpace(id))
+}
+
+// RetryPackageDownload resumes or restarts a failed or cancelled download task.
+func (a *App) RetryPackageDownload(id string) (*pkgvault.DownloadTask, error) {
+	mgr, err := a.ensureDownloadManager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.Retry(strings.TrimSpace(id))
+}
+
+// RemovePackageDownload deletes a download task record and optionally deletes
+// its downloaded/partial file on disk.
+func (a *App) RemovePackageDownload(id string, deleteFile bool) bool {
+	mgr, err := a.ensureDownloadManager()
+	if err != nil {
+		return false
+	}
+	return mgr.Remove(strings.TrimSpace(id), deleteFile)
+}
+
+// ClearCompletedPackageDownloads removes all terminal (completed/failed/cancelled)
+// tasks from the download queue and returns the number of removed entries.
+func (a *App) ClearCompletedPackageDownloads() int {
+	mgr, err := a.ensureDownloadManager()
+	if err != nil {
+		return 0
+	}
+	return mgr.ClearCompleted()
+}

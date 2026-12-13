@@ -5,6 +5,7 @@ import (
 	"context"
 	"debug/elf"
 	"debug/macho"
+	"debug/pe"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -815,5 +816,824 @@ func TestAnalyzeAndInspectUniversalFatMachO_PicksARM64AndDisassembles(t *testing
 	}
 	if detAddr.Addr != "0x100001000" || !strings.Contains(detAddr.Disasm, "adrp x0, #0x100002000") {
 		t.Errorf("unexpected Fat Mach-O raw addr disasm: %+v", detAddr)
+	}
+}
+
+type synthPEExportSpec struct {
+	name      string
+	rva       uint32
+	forwarder string
+	ordinalNo bool // if true, export by ordinal only (no name entry)
+}
+
+type synthPEImportDLL struct {
+	dll              string
+	funcs            []string // "#42" encodes ordinal 42
+	useFirstThunkOly bool
+}
+
+type synthPEConfig struct {
+	machine            uint16
+	is32               bool
+	imageBase          uint64
+	characteristics    uint16
+	dllCharacteristics uint16
+	signed             bool
+	dotnet             bool
+	entryRVA           uint32
+	textCode           []byte
+	rdataPrefix        []byte // optional raw bytes placed at start of .rdata (e.g. for ARM64 ADRP+ADD)
+	asciiStrings       []string
+	utf16Strings       []string
+	exports            []synthPEExportSpec
+	imports            []synthPEImportDLL
+	dataPayload        []byte
+}
+
+func alignUpPE(n, align int) int {
+	if align <= 1 {
+		return n
+	}
+	return (n + align - 1) &^ (align - 1)
+}
+
+func encodeUTF16LEString(s string) []byte {
+	out := make([]byte, (len(s)+1)*2)
+	for i := 0; i < len(s); i++ {
+		out[i*2] = s[i]
+		out[i*2+1] = 0
+	}
+	return out
+}
+
+// buildSynthPE constructs a valid PE32 or PE32+ binary in memory with .text,
+// .rdata (exports, imports, ASCII & UTF-16LE strings), .data, and optional
+// Authenticode certificate table and .NET CLR header descriptor.
+func buildSynthPE(t *testing.T, cfg synthPEConfig) []byte {
+	t.Helper()
+
+	const (
+		fileAlign  = 0x200
+		sectAlign  = 0x1000
+		textRVA    = uint32(0x1000)
+		rdataRVA   = uint32(0x2000)
+		dataRVA    = uint32(0x3000)
+		peSigOff   = 0x80
+		hdrRawSize = 0x400
+	)
+
+	le := binary.LittleEndian
+
+	// Build .rdata contents starting at rdataRVA.
+	var rdata bytes.Buffer
+	alignRdata := func(a int) {
+		for rdata.Len()%a != 0 {
+			rdata.WriteByte(0)
+		}
+	}
+	writeRdataCString := func(s string) uint32 {
+		rva := rdataRVA + uint32(rdata.Len())
+		rdata.WriteString(s)
+		rdata.WriteByte(0)
+		return rva
+	}
+
+	if len(cfg.rdataPrefix) > 0 {
+		rdata.Write(cfg.rdataPrefix)
+	}
+	alignRdata(4)
+
+	for _, s := range cfg.asciiStrings {
+		writeRdataCString(s)
+	}
+	alignRdata(2)
+	for _, s := range cfg.utf16Strings {
+		rdata.Write(encodeUTF16LEString(s))
+	}
+	alignRdata(8)
+
+	// Build Export Directory inside .rdata.
+	var expDir pe.DataDirectory
+	if len(cfg.exports) > 0 {
+		expStartOff := rdata.Len()
+		expDir.VirtualAddress = rdataRVA + uint32(expStartOff)
+
+		// Reserve 40 bytes for IMAGE_EXPORT_DIRECTORY (patched after tables are laid out).
+		rdata.Write(make([]byte, 40))
+
+		dllNameRVA := writeRdataCString("synth_retools.dll")
+		alignRdata(4)
+
+		eatRVAs := make([]uint32, len(cfg.exports))
+		type namedPair struct {
+			nameRVA uint32
+			ordIdx  uint16
+		}
+		var named []namedPair
+		for idx, ex := range cfg.exports {
+			if ex.forwarder != "" {
+				eatRVAs[idx] = writeRdataCString(ex.forwarder)
+			} else {
+				eatRVAs[idx] = ex.rva
+			}
+			if !ex.ordinalNo && ex.name != "" {
+				named = append(named, namedPair{
+					nameRVA: writeRdataCString(ex.name),
+					ordIdx:  uint16(idx),
+				})
+			}
+		}
+		alignRdata(4)
+
+		addrFuncsRVA := rdataRVA + uint32(rdata.Len())
+		for _, rva := range eatRVAs {
+			_ = binary.Write(&rdata, le, rva)
+		}
+
+		var addrNamesRVA, addrOrdsRVA uint32
+		if len(named) > 0 {
+			addrNamesRVA = rdataRVA + uint32(rdata.Len())
+			for _, np := range named {
+				_ = binary.Write(&rdata, le, np.nameRVA)
+			}
+			addrOrdsRVA = rdataRVA + uint32(rdata.Len())
+			for _, np := range named {
+				_ = binary.Write(&rdata, le, np.ordIdx)
+			}
+		}
+
+		expDir.Size = uint32(rdata.Len() - expStartOff)
+
+		// Patch IMAGE_EXPORT_DIRECTORY header.
+		rb := rdata.Bytes()
+		le.PutUint32(rb[expStartOff+12:expStartOff+16], dllNameRVA)
+		le.PutUint32(rb[expStartOff+16:expStartOff+20], 1) // Base ordinal
+		le.PutUint32(rb[expStartOff+20:expStartOff+24], uint32(len(eatRVAs)))
+		le.PutUint32(rb[expStartOff+24:expStartOff+28], uint32(len(named)))
+		le.PutUint32(rb[expStartOff+28:expStartOff+32], addrFuncsRVA)
+		le.PutUint32(rb[expStartOff+32:expStartOff+36], addrNamesRVA)
+		le.PutUint32(rb[expStartOff+36:expStartOff+40], addrOrdsRVA)
+	}
+
+	alignRdata(8)
+
+	// Build Import Directory inside .rdata.
+	var impDir pe.DataDirectory
+	if len(cfg.imports) > 0 {
+		impStartOff := rdata.Len()
+		impDir.VirtualAddress = rdataRVA + uint32(impStartOff)
+		// Reserve (len(imports)+1) * 20 bytes for IMAGE_IMPORT_DESCRIPTOR array.
+		descCount := len(cfg.imports) + 1
+		rdata.Write(make([]byte, descCount*20))
+
+		type builtImpDesc struct {
+			origFirstThunk uint32
+			nameRVA        uint32
+			firstThunk     uint32
+		}
+		builtDescs := make([]builtImpDesc, len(cfg.imports))
+
+		for i, dllSpec := range cfg.imports {
+			dllNameRVA := writeRdataCString(dllSpec.dll)
+			alignRdata(2)
+
+			var thunkVals []uint64
+			for _, fn := range dllSpec.funcs {
+				if strings.HasPrefix(fn, "#") {
+					var ord uint64
+					for k := 1; k < len(fn); k++ {
+						ord = ord*10 + uint64(fn[k]-'0')
+					}
+					if cfg.is32 {
+						thunkVals = append(thunkVals, (uint64(1)<<31)|(ord&0xffff))
+					} else {
+						thunkVals = append(thunkVals, (uint64(1)<<63)|(ord&0xffff))
+					}
+					continue
+				}
+				alignRdata(2)
+				hintNameRVA := rdataRVA + uint32(rdata.Len())
+				_ = binary.Write(&rdata, le, uint16(0)) // Hint
+				rdata.WriteString(fn)
+				rdata.WriteByte(0)
+				thunkVals = append(thunkVals, uint64(hintNameRVA))
+			}
+
+			alignRdata(8)
+			writeThunks := func() uint32 {
+				rva := rdataRVA + uint32(rdata.Len())
+				for _, v := range thunkVals {
+					if cfg.is32 {
+						_ = binary.Write(&rdata, le, uint32(v))
+					} else {
+						_ = binary.Write(&rdata, le, v)
+					}
+				}
+				// NUL terminator thunk.
+				if cfg.is32 {
+					_ = binary.Write(&rdata, le, uint32(0))
+				} else {
+					_ = binary.Write(&rdata, le, uint64(0))
+				}
+				return rva
+			}
+
+			var iltRVA, iatRVA uint32
+			if dllSpec.useFirstThunkOly {
+				iltRVA = 0
+				iatRVA = writeThunks()
+			} else {
+				iltRVA = writeThunks()
+				iatRVA = writeThunks()
+			}
+
+			builtDescs[i] = builtImpDesc{
+				origFirstThunk: iltRVA,
+				nameRVA:        dllNameRVA,
+				firstThunk:     iatRVA,
+			}
+		}
+
+		impDir.Size = uint32(rdata.Len() - impStartOff)
+		rb := rdata.Bytes()
+		for i, d := range builtDescs {
+			base := impStartOff + i*20
+			le.PutUint32(rb[base:base+4], d.origFirstThunk)
+			le.PutUint32(rb[base+12:base+16], d.nameRVA)
+			le.PutUint32(rb[base+16:base+20], d.firstThunk)
+		}
+	}
+
+	var clrDir pe.DataDirectory
+	if cfg.dotnet {
+		alignRdata(8)
+		clrDir = pe.DataDirectory{
+			VirtualAddress: rdataRVA + uint32(rdata.Len()),
+			Size:           72,
+		}
+		rdata.Write(make([]byte, 72))
+	}
+
+	textRaw := cfg.textCode
+	if len(textRaw) == 0 {
+		textRaw = []byte{0xc3}
+	}
+	rdataRaw := rdata.Bytes()
+	dataRaw := cfg.dataPayload
+	if len(dataRaw) == 0 {
+		dataRaw = []byte("synthetic-pe-data-payload-0123456789abcdef")
+	}
+
+	textRawAligned := alignUpPE(len(textRaw), fileAlign)
+	rdataRawAligned := alignUpPE(len(rdataRaw), fileAlign)
+	dataRawAligned := alignUpPE(len(dataRaw), fileAlign)
+
+	textFileOff := hdrRawSize
+	rdataFileOff := textFileOff + textRawAligned
+	dataFileOff := rdataFileOff + rdataRawAligned
+	certFileOff := dataFileOff + dataRawAligned
+
+	var certBlob []byte
+	var secDir pe.DataDirectory
+	if cfg.signed {
+		certBlob = make([]byte, 64)
+		le.PutUint32(certBlob[0:4], uint32(len(certBlob))) // dwLength
+		le.PutUint16(certBlob[4:6], 0x0200)                // wRevision = WIN_CERT_REVISION_2_0
+		le.PutUint16(certBlob[6:8], 0x0002)                // wCertificateType = WIN_CERT_TYPE_PKCS_SIGNED_DATA
+		secDir = pe.DataDirectory{
+			VirtualAddress: uint32(certFileOff), // Security dir uses file offset
+			Size:           uint32(len(certBlob)),
+		}
+	}
+
+	totalSize := certFileOff + len(certBlob)
+	buf := make([]byte, totalSize)
+
+	// DOS header
+	buf[0] = 'M'
+	buf[1] = 'Z'
+	le.PutUint32(buf[0x3c:0x40], peSigOff)
+
+	// PE signature
+	copy(buf[peSigOff:peSigOff+4], []byte{'P', 'E', 0, 0})
+
+	// Optional header
+	var optHdrBuf bytes.Buffer
+	if cfg.is32 {
+		oh32 := pe.OptionalHeader32{
+			Magic:               0x10b,
+			AddressOfEntryPoint: cfg.entryRVA,
+			BaseOfCode:          textRVA,
+			BaseOfData:          rdataRVA,
+			ImageBase:           uint32(cfg.imageBase),
+			SectionAlignment:    sectAlign,
+			FileAlignment:       fileAlign,
+			SizeOfImage:         0x4000,
+			SizeOfHeaders:       hdrRawSize,
+			Subsystem:           pe.IMAGE_SUBSYSTEM_WINDOWS_CUI,
+			DllCharacteristics:  cfg.dllCharacteristics,
+			NumberOfRvaAndSizes: 16,
+		}
+		oh32.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_EXPORT] = expDir
+		oh32.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_IMPORT] = impDir
+		oh32.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_SECURITY] = secDir
+		oh32.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR] = clrDir
+		_ = binary.Write(&optHdrBuf, le, oh32)
+	} else {
+		oh64 := pe.OptionalHeader64{
+			Magic:               0x20b,
+			AddressOfEntryPoint: cfg.entryRVA,
+			BaseOfCode:          textRVA,
+			ImageBase:           cfg.imageBase,
+			SectionAlignment:    sectAlign,
+			FileAlignment:       fileAlign,
+			SizeOfImage:         0x4000,
+			SizeOfHeaders:       hdrRawSize,
+			Subsystem:           pe.IMAGE_SUBSYSTEM_WINDOWS_CUI,
+			DllCharacteristics:  cfg.dllCharacteristics,
+			NumberOfRvaAndSizes: 16,
+		}
+		oh64.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_EXPORT] = expDir
+		oh64.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_IMPORT] = impDir
+		oh64.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_SECURITY] = secDir
+		oh64.DataDirectory[pe.IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR] = clrDir
+		_ = binary.Write(&optHdrBuf, le, oh64)
+	}
+
+	// COFF FileHeader
+	var fileHdrBuf bytes.Buffer
+	_ = binary.Write(&fileHdrBuf, le, pe.FileHeader{
+		Machine:              cfg.machine,
+		NumberOfSections:     3,
+		TimeDateStamp:        0x67000000,
+		SizeOfOptionalHeader: uint16(optHdrBuf.Len()),
+		Characteristics:      cfg.characteristics,
+	})
+
+	off := peSigOff + 4
+	copy(buf[off:], fileHdrBuf.Bytes())
+	off += fileHdrBuf.Len()
+	copy(buf[off:], optHdrBuf.Bytes())
+	off += optHdrBuf.Len()
+
+	// Section headers
+	makeName8 := func(s string) [8]uint8 {
+		var out [8]uint8
+		copy(out[:], s)
+		return out
+	}
+	secs := []pe.SectionHeader32{
+		{
+			Name:             makeName8(".text"),
+			VirtualSize:      uint32(len(textRaw)),
+			VirtualAddress:   textRVA,
+			SizeOfRawData:    uint32(textRawAligned),
+			PointerToRawData: uint32(textFileOff),
+			Characteristics:  pe.IMAGE_SCN_CNT_CODE | pe.IMAGE_SCN_MEM_EXECUTE | pe.IMAGE_SCN_MEM_READ,
+		},
+		{
+			Name:             makeName8(".rdata"),
+			VirtualSize:      uint32(len(rdataRaw)),
+			VirtualAddress:   rdataRVA,
+			SizeOfRawData:    uint32(rdataRawAligned),
+			PointerToRawData: uint32(rdataFileOff),
+			Characteristics:  pe.IMAGE_SCN_CNT_INITIALIZED_DATA | pe.IMAGE_SCN_MEM_READ,
+		},
+		{
+			Name:             makeName8(".data"),
+			VirtualSize:      uint32(len(dataRaw)),
+			VirtualAddress:   dataRVA,
+			SizeOfRawData:    uint32(dataRawAligned),
+			PointerToRawData: uint32(dataFileOff),
+			Characteristics:  pe.IMAGE_SCN_CNT_INITIALIZED_DATA | pe.IMAGE_SCN_MEM_READ | pe.IMAGE_SCN_MEM_WRITE,
+		},
+	}
+	var secHdrBuf bytes.Buffer
+	for _, sh := range secs {
+		_ = binary.Write(&secHdrBuf, le, sh)
+	}
+	copy(buf[off:], secHdrBuf.Bytes())
+
+	// Copy section payloads & optional Authenticode blob.
+	copy(buf[textFileOff:], textRaw)
+	copy(buf[rdataFileOff:], rdataRaw)
+	copy(buf[dataFileOff:], dataRaw)
+	if len(certBlob) > 0 {
+		copy(buf[certFileOff:], certBlob)
+	}
+
+	return buf
+}
+
+func TestAnalyzeAndInspectPureGoPE64_X64(t *testing.T) {
+	dir := t.TempDir()
+	missingR2 := filepath.Join(dir, "missing-r2")
+	pePath := filepath.Join(dir, "signer_x64.dll")
+
+	// Two synthetic x86_64 functions + one ordinal-only stub in .text (RVA 0x1000):
+	//   0x1000 (20 bytes): ComputeSign
+	//   0x1014 (12 bytes): VerifyToken
+	//   0x1020 (4 bytes):  Ordinal_4
+	textCode := []byte{
+		// ComputeSign @ 0x1000 (20 bytes)
+		0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20,
+		0xb8, 0x2a, 0x00, 0x00, 0x00, 0x48, 0x83, 0xc4,
+		0x20, 0x5d, 0xc3, 0x90,
+		// VerifyToken @ 0x1014 (12 bytes)
+		0x48, 0x31, 0xc0, 0xb0, 0x01, 0x90, 0x90, 0x90,
+		0x90, 0x90, 0x90, 0xc3,
+		// Ordinal_4 @ 0x1020 (4 bytes)
+		0x31, 0xc0, 0xc3, 0x90,
+	}
+
+	rawPE := buildSynthPE(t, synthPEConfig{
+		machine:         pe.IMAGE_FILE_MACHINE_AMD64,
+		imageBase:       0x140000000,
+		characteristics: pe.IMAGE_FILE_EXECUTABLE_IMAGE | pe.IMAGE_FILE_DLL,
+		dllCharacteristics: pe.IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE |
+			pe.IMAGE_DLLCHARACTERISTICS_NX_COMPAT |
+			pe.IMAGE_DLLCHARACTERISTICS_GUARD_CF |
+			pe.IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA,
+		signed:   true,
+		dotnet:   true,
+		entryRVA: 0x1000,
+		textCode: textCode,
+		asciiStrings: []string{
+			"https://api.example.com/v2/auth",
+			"AES-256-GCM-KEY",
+		},
+		utf16Strings: []string{
+			"https://wide.example.com/v1/token",
+			"X-Sign-Header",
+		},
+		exports: []synthPEExportSpec{
+			{name: "ComputeSign", rva: 0x1000},
+			{name: "VerifyToken", rva: 0x1014},
+			{name: "ForwardedAlloc", forwarder: "NTDLL.RtlAllocateHeap"},
+			{rva: 0x1020, ordinalNo: true},
+		},
+		imports: []synthPEImportDLL{
+			{dll: "WINHTTP.dll", funcs: []string{"WinHttpOpen", "WinHttpSendRequest"}},
+			{dll: "KERNEL32.dll", funcs: []string{"CreateFileW", "__security_check_cookie", "#42"}},
+		},
+	})
+
+	if err := os.WriteFile(pePath, rawPE, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. AnalyzeBinary must auto-detect MZ header and dispatch to pure-go-pe.
+	res, err := AnalyzeBinary(context.Background(), pePath, missingR2)
+	if err != nil {
+		t.Fatalf("AnalyzeBinary(x64 PE) failed: %v", err)
+	}
+	if res.Engine != EnginePureGoPE || res.Format != "PE" || res.Arch != "x86_64" || res.Bits != 64 {
+		t.Fatalf("unexpected PE metadata: engine=%q format=%q arch=%q bits=%d", res.Engine, res.Format, res.Arch, res.Bits)
+	}
+	if res.OS != "windows" || res.BinaryType != "DLL" || res.EntryPoint != "0x140001000" {
+		t.Errorf("unexpected OS/type/entry: os=%q type=%q entry=%q", res.OS, res.BinaryType, res.EntryPoint)
+	}
+
+	// Mitigations: ASLR (PIE), DEP (NX), CFG, Signed, .NET, Canary
+	m := res.Mitigations
+	if !m.PIE || !m.NX || !m.CFG || !m.Signed || !m.DotNet || !m.Canary {
+		t.Errorf("expected PIE/NX/CFG/Signed/DotNet/Canary all true, got %+v", m)
+	}
+
+	// Sections
+	if len(res.Sections) != 3 {
+		t.Fatalf("expected 3 PE sections, got %d: %+v", len(res.Sections), res.Sections)
+	}
+	secMap := make(map[string]BinarySection, len(res.Sections))
+	for _, s := range res.Sections {
+		secMap[s.Name] = s
+	}
+	if s, ok := secMap[".text"]; !ok || s.Flags != "R-X" || s.VAddr != 0x140001000 || s.Entropy <= 0 {
+		t.Errorf("unexpected .text section: %+v", s)
+	}
+	if s, ok := secMap[".rdata"]; !ok || s.Flags != "R--" || s.VAddr != 0x140002000 {
+		t.Errorf("unexpected .rdata section: %+v", s)
+	}
+	if s, ok := secMap[".data"]; !ok || s.Flags != "RW-" || s.VAddr != 0x140003000 || s.Entropy <= 0 {
+		t.Errorf("unexpected .data section: %+v", s)
+	}
+
+	// Exports & Functions populated with real addresses
+	expMap := make(map[string]BinarySymbol, len(res.Exports))
+	for _, e := range res.Exports {
+		expMap[e.Name] = e
+	}
+	if e, ok := expMap["ComputeSign"]; !ok || e.Addr != "0x140001000" || e.Offset != 0x140001000 {
+		t.Errorf("missing/bad ComputeSign export: %+v", e)
+	}
+	if e, ok := expMap["VerifyToken"]; !ok || e.Addr != "0x140001014" {
+		t.Errorf("missing/bad VerifyToken export: %+v", e)
+	}
+	if e, ok := expMap["ForwardedAlloc"]; !ok || e.Type != "FORWARDER" || e.Library != "NTDLL.RtlAllocateHeap" {
+		t.Errorf("missing/bad ForwardedAlloc forwarder export: %+v", e)
+	}
+	if e, ok := expMap["Ordinal_4"]; !ok || e.Addr != "0x140001020" {
+		t.Errorf("missing/bad ordinal-only export Ordinal_4: %+v", e)
+	}
+
+	fnMap := make(map[string]BinaryFunction, len(res.Functions))
+	for _, f := range res.Functions {
+		fnMap[f.Name] = f
+	}
+	if f, ok := fnMap["ComputeSign"]; !ok || f.Addr != "0x140001000" {
+		t.Errorf("expected ComputeSign in Functions, got %+v", fnMap)
+	}
+	if f, ok := fnMap["VerifyToken"]; !ok || f.Addr != "0x140001014" {
+		t.Errorf("expected VerifyToken in Functions, got %+v", fnMap)
+	}
+	if _, hasFwd := fnMap["ForwardedAlloc"]; hasFwd {
+		t.Errorf("export forwarder ForwardedAlloc should not be listed as executable Function")
+	}
+
+	// Imports grouped by DLL!Symbol
+	impSet := make(map[string]string, len(res.Imports))
+	for _, imp := range res.Imports {
+		impSet[imp.Name] = imp.Library
+	}
+	for _, want := range []struct {
+		name string
+		lib  string
+	}{
+		{"KERNEL32.dll!CreateFileW", "KERNEL32.dll"},
+		{"KERNEL32.dll!Ordinal_42", "KERNEL32.dll"},
+		{"KERNEL32.dll!__security_check_cookie", "KERNEL32.dll"},
+		{"WINHTTP.dll!WinHttpOpen", "WINHTTP.dll"},
+		{"WINHTTP.dll!WinHttpSendRequest", "WINHTTP.dll"},
+	} {
+		if lib, ok := impSet[want.name]; !ok || lib != want.lib {
+			t.Errorf("expected import %q (lib %q), got imports=%+v", want.name, want.lib, res.Imports)
+		}
+	}
+
+	// Strings: both ASCII and UTF-16LE URL/API/crypto strings
+	strTypeByVal := make(map[string]string, len(res.Strings))
+	for _, st := range res.Strings {
+		strTypeByVal[st.Value] = st.Type
+	}
+	if strTypeByVal["https://api.example.com/v2/auth"] != "ascii" {
+		t.Errorf("expected ASCII URL string; got strings=%+v", res.Strings)
+	}
+	if strTypeByVal["https://wide.example.com/v1/token"] != "utf16le" {
+		t.Errorf("expected UTF-16LE URL string; got strings=%+v", res.Strings)
+	}
+	if strTypeByVal["X-Sign-Header"] != "utf16le" {
+		t.Errorf("expected UTF-16LE header string; got strings=%+v", res.Strings)
+	}
+
+	// 2. InspectFunction by export name, entry alias, VA, and RVA
+	detExp, err := InspectFunction(context.Background(), pePath, "ComputeSign", missingR2)
+	if err != nil {
+		t.Fatalf("InspectFunction(ComputeSign) failed: %v", err)
+	}
+	if detExp.Engine != EnginePureGoPE || detExp.Name != "ComputeSign" || detExp.Addr != "0x140001000" {
+		t.Fatalf("unexpected InspectFunction(ComputeSign) header: %+v", detExp)
+	}
+	for _, wantSub := range []string{"section=.text (R-X)", "symbol=ComputeSign", "0x000140001000", "55 48 89 e5"} {
+		if !strings.Contains(detExp.Disasm, wantSub) {
+			t.Errorf("expected %q in x64 PE hex preview:\n%s", wantSub, detExp.Disasm)
+		}
+	}
+
+	for _, entryAlias := range []string{"entry", "entry0"} {
+		detEntry, err := InspectFunction(context.Background(), pePath, entryAlias, missingR2)
+		if err != nil {
+			t.Fatalf("InspectFunction(%s) failed: %v", entryAlias, err)
+		}
+		if detEntry.Addr != "0x140001000" || !strings.Contains(detEntry.Disasm, "55 48 89 e5") {
+			t.Errorf("InspectFunction(%s) unexpected result: %+v", entryAlias, detEntry)
+		}
+	}
+
+	for _, addrTarget := range []string{"0x140001014", "sub_140001014", "0x1014", "sub_1014"} {
+		detAddr, err := InspectFunction(context.Background(), pePath, addrTarget, missingR2)
+		if err != nil {
+			t.Fatalf("InspectFunction(%s) failed: %v", addrTarget, err)
+		}
+		if detAddr.Addr != "0x140001014" || detAddr.Name != "VerifyToken" || !strings.Contains(detAddr.Disasm, "48 31 c0 b0 01") {
+			t.Errorf("InspectFunction(%s) unexpected result: addr=%s name=%s disasm:\n%s", addrTarget, detAddr.Addr, detAddr.Name, detAddr.Disasm)
+		}
+	}
+
+	detFwd, err := InspectFunction(context.Background(), pePath, "ForwardedAlloc", missingR2)
+	if err != nil {
+		t.Fatalf("InspectFunction(ForwardedAlloc) failed: %v", err)
+	}
+	if !strings.Contains(detFwd.Disasm, "NTDLL.RtlAllocateHeap") {
+		t.Errorf("expected forwarder target in disasm, got:\n%s", detFwd.Disasm)
+	}
+}
+
+func TestAnalyzeAndInspectPureGoPE64_ARM64DisasmAndXRefs(t *testing.T) {
+	dir := t.TempDir()
+	missingR2 := filepath.Join(dir, "missing-r2")
+	pePath := filepath.Join(dir, "signer_arm64.dll")
+
+	// .rdata starts at VA 0x140002000; place 0x10 zero padding then URL at 0x140002010.
+	var rdataPrefix bytes.Buffer
+	rdataPrefix.Write(make([]byte, 0x10))
+	rdataPrefix.WriteString("https://arm64.example.com/v2/sign")
+	rdataPrefix.WriteByte(0)
+
+	// .text starts at VA 0x140001000:
+	//   0x140001000 Arm64Sign (24 bytes):
+	//     stp x29, x30, [sp, #-0x10]!   (0xa9bf7bfd)
+	//     adrp x0, #0x140002000         (page(0x140001004)=0x140001000 -> +1 page -> 0xb0000000)
+	//     add x0, x0, #0x10             (0x91004000 -> 0x140002010)
+	//     bl #0x140001018               (from 0x14000100c -> +0xc = +3*4 -> 0x94000003)
+	//     ldp x29, x30, [sp], #0x10     (0xa8c17bfd)
+	//     ret                           (0xd65f03c0)
+	//   0x140001018 Arm64Helper (8 bytes):
+	//     movz x0, #0x7b                (0xd2800f60)
+	//     ret                           (0xd65f03c0)
+	insns := []uint32{
+		0xa9bf7bfd,
+		0xb0000000,
+		0x91004000,
+		0x94000003,
+		0xa8c17bfd,
+		0xd65f03c0,
+		0xd2800f60,
+		0xd65f03c0,
+	}
+	var textBuf bytes.Buffer
+	for _, w := range insns {
+		_ = binary.Write(&textBuf, binary.LittleEndian, w)
+	}
+
+	rawPE := buildSynthPE(t, synthPEConfig{
+		machine:            pe.IMAGE_FILE_MACHINE_ARM64,
+		imageBase:          0x140000000,
+		characteristics:    pe.IMAGE_FILE_EXECUTABLE_IMAGE | pe.IMAGE_FILE_DLL,
+		dllCharacteristics: pe.IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | pe.IMAGE_DLLCHARACTERISTICS_NX_COMPAT,
+		entryRVA:           0x1000,
+		textCode:           textBuf.Bytes(),
+		rdataPrefix:        rdataPrefix.Bytes(),
+		exports: []synthPEExportSpec{
+			{name: "Arm64Sign", rva: 0x1000},
+			{name: "Arm64Helper", rva: 0x1018},
+		},
+	})
+	if err := os.WriteFile(pePath, rawPE, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. AnalyzeBinary verifies arm64 metadata + ADRP+ADD string XRef.
+	res, err := AnalyzeBinary(context.Background(), pePath, missingR2)
+	if err != nil {
+		t.Fatalf("AnalyzeBinary(ARM64 PE) failed: %v", err)
+	}
+	if res.Engine != EnginePureGoPE || res.Format != "PE" || res.Arch != "arm64" || res.Bits != 64 {
+		t.Fatalf("unexpected ARM64 PE metadata: engine=%q format=%q arch=%q bits=%d", res.Engine, res.Format, res.Arch, res.Bits)
+	}
+	foundXRef := false
+	for _, xr := range res.XRefs {
+		if xr.Type == "STR" && xr.ToName == "https://arm64.example.com/v2/sign" && xr.FromName == "Arm64Sign" {
+			foundXRef = true
+		}
+	}
+	if !foundXRef {
+		t.Errorf("expected ARM64 PE ADRP+ADD string XRef from Arm64Sign; got XRefs=%+v", res.XRefs)
+	}
+
+	// 2. InspectFunction by export name -> real ARM64 disassembly via DisassembleARM64/FormatARM64Disasm.
+	det, err := InspectFunction(context.Background(), pePath, "Arm64Sign", missingR2)
+	if err != nil {
+		t.Fatalf("InspectFunction(Arm64Sign) failed: %v", err)
+	}
+	if det.Engine != EnginePureGoPE || len(det.DisasmLines) != 6 {
+		t.Fatalf("expected 6 ARM64 disasm lines for Arm64Sign, got engine=%s lines=%d:\n%s", det.Engine, len(det.DisasmLines), det.Disasm)
+	}
+	for _, want := range []string{
+		"stp x29, x30, [sp, #-0x10]!",
+		"adrp x0, #0x140002000",
+		"add x0, x0, #0x10",
+		"bl #0x140001018",
+		"ldp x29, x30, [sp], #0x10",
+		"ret",
+		"https://arm64.example.com/v2/sign",
+	} {
+		if !strings.Contains(det.Disasm, want) {
+			t.Errorf("expected %q in ARM64 PE disassembly:\n%s", want, det.Disasm)
+		}
+	}
+	if len(det.XRefsFrom) < 2 {
+		t.Errorf("expected STR and CALL XRefsFrom in ARM64 PE inspect, got %+v", det.XRefsFrom)
+	}
+
+	// 3. InspectFunction by RVA and sub_VA -> disassembles Arm64Helper.
+	for _, target := range []string{"0x1018", "sub_140001018"} {
+		detHelper, err := InspectFunction(context.Background(), pePath, target, missingR2)
+		if err != nil {
+			t.Fatalf("InspectFunction(%s) failed: %v", target, err)
+		}
+		if detHelper.Addr != "0x140001018" || len(detHelper.DisasmLines) != 2 || !strings.Contains(detHelper.Disasm, "movz x0, #0x7b") {
+			t.Errorf("unexpected ARM64 PE helper inspect for %s: addr=%s lines=%d disasm:\n%s", target, detHelper.Addr, len(detHelper.DisasmLines), detHelper.Disasm)
+		}
+	}
+}
+
+func TestAnalyzeAndInspectPureGoPE32_X86(t *testing.T) {
+	dir := t.TempDir()
+	missingR2 := filepath.Join(dir, "missing-r2")
+	pePath := filepath.Join(dir, "client_x86.exe")
+
+	rawPE := buildSynthPE(t, synthPEConfig{
+		machine:            pe.IMAGE_FILE_MACHINE_I386,
+		is32:               true,
+		imageBase:          0x400000,
+		characteristics:    pe.IMAGE_FILE_EXECUTABLE_IMAGE | pe.IMAGE_FILE_32BIT_MACHINE,
+		dllCharacteristics: pe.IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | pe.IMAGE_DLLCHARACTERISTICS_NX_COMPAT,
+		entryRVA:           0x1000,
+		textCode:           []byte{0x55, 0x89, 0xe5, 0x31, 0xc0, 0x5d, 0xc3},
+		asciiStrings:       []string{"https://pe32.example.com/api/login"},
+		imports: []synthPEImportDLL{
+			// Exercise OriginalFirstThunk==0 -> FirstThunk fallback on PE32!
+			{dll: "ADVAPI32.dll", funcs: []string{"CryptAcquireContextW"}, useFirstThunkOly: true},
+		},
+	})
+	if err := os.WriteFile(pePath, rawPE, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := analyzeBinaryPureGoPE(pePath)
+	if err != nil {
+		t.Fatalf("analyzeBinaryPureGoPE(PE32) failed: %v", err)
+	}
+	if res.Engine != EnginePureGoPE || res.Format != "PE" || res.Arch != "x86" || res.Bits != 32 || res.BinaryType != "EXE" {
+		t.Fatalf("unexpected PE32 metadata: engine=%q format=%q arch=%q bits=%d type=%q", res.Engine, res.Format, res.Arch, res.Bits, res.BinaryType)
+	}
+	if res.EntryPoint != "0x401000" {
+		t.Errorf("expected PE32 entry 0x401000, got %q", res.EntryPoint)
+	}
+	if len(res.Functions) != 1 || res.Functions[0].Name != "entry0" || res.Functions[0].Addr != "0x401000" {
+		t.Errorf("expected entry0 in PE32 Functions, got %+v", res.Functions)
+	}
+	if len(res.Imports) != 1 || res.Imports[0].Name != "ADVAPI32.dll!CryptAcquireContextW" {
+		t.Errorf("expected FirstThunk fallback import ADVAPI32.dll!CryptAcquireContextW, got %+v", res.Imports)
+	}
+
+	det, err := InspectFunction(context.Background(), pePath, "entry0", missingR2)
+	if err != nil {
+		t.Fatalf("InspectFunction(PE32 entry0) failed: %v", err)
+	}
+	if det.Engine != EnginePureGoPE || det.Addr != "0x401000" || !strings.Contains(det.Disasm, "55 89 e5 31 c0 5d c3") {
+		t.Errorf("unexpected PE32 entry0 inspect: %+v", det)
+	}
+}
+
+func TestAnalyzeAndInspectPureGoPE_EdgeCasesAndARM32(t *testing.T) {
+	dir := t.TempDir()
+	missingR2 := filepath.Join(dir, "missing-r2")
+
+	// 1. Truncated / corrupt MZ header returns a clean error without panicking.
+	badPEPath := filepath.Join(dir, "corrupt.exe")
+	if err := os.WriteFile(badPEPath, []byte("MZnot-a-real-pe-binary"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := AnalyzeBinary(context.Background(), badPEPath, missingR2); err == nil {
+		t.Errorf("expected error for corrupt MZ file in AnalyzeBinary")
+	}
+	if _, err := InspectFunction(context.Background(), badPEPath, "entry0", missingR2); err == nil {
+		t.Errorf("expected error for corrupt MZ file in InspectFunction")
+	}
+
+	// 2. ARM32 PE with all mitigations disabled verifies false paths & arm/32 detection.
+	armPEPath := filepath.Join(dir, "module_arm32.dll")
+	rawARM := buildSynthPE(t, synthPEConfig{
+		machine:            pe.IMAGE_FILE_MACHINE_ARMNT,
+		is32:               true,
+		imageBase:          0x10000000,
+		characteristics:    pe.IMAGE_FILE_EXECUTABLE_IMAGE | pe.IMAGE_FILE_DLL,
+		dllCharacteristics: 0,
+		entryRVA:           0x1000,
+		textCode:           []byte{0x70, 0x47, 0x00, 0xbf},
+		exports:            []synthPEExportSpec{{name: "ArmThumbEntry", rva: 0x1000}},
+	})
+	if err := os.WriteFile(armPEPath, rawARM, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := AnalyzeBinary(context.Background(), armPEPath, missingR2)
+	if err != nil {
+		t.Fatalf("AnalyzeBinary(ARM32 PE) failed: %v", err)
+	}
+	if res.Arch != "arm" || res.Bits != 32 || res.Format != "PE" || res.Engine != EnginePureGoPE {
+		t.Fatalf("unexpected ARM32 PE metadata: %+v", res)
+	}
+	if res.Mitigations.PIE || res.Mitigations.NX || res.Mitigations.CFG || res.Mitigations.Signed || res.Mitigations.DotNet || res.Mitigations.Canary {
+		t.Errorf("expected all PE mitigations false when unset, got %+v", res.Mitigations)
+	}
+
+	// 3. Unknown symbol and out-of-range hex address fail cleanly without crashing.
+	if _, err := InspectFunction(context.Background(), armPEPath, "NoSuchExport", missingR2); err == nil {
+		t.Errorf("expected error for missing PE symbol")
+	}
+	if _, err := InspectFunction(context.Background(), armPEPath, "0xdeadbeefdeadbeef", missingR2); err == nil {
+		t.Errorf("expected error for out-of-range PE address")
 	}
 }

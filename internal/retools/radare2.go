@@ -46,8 +46,8 @@ var (
 
 // AnalyzeBinary performs static analysis on a native binary using radare2
 // (`r2 -q -e scr.color=0 -c "aaa;ij;aflj;iEj;iij;izzj" <bin>`) when available,
-// and gracefully falls back to pure-Go ELF (`debug/elf`) or Mach-O inspection
-// when radare2 is not installed or fails.
+// and gracefully falls back to pure-Go ELF (`debug/elf`), Mach-O (`debug/macho`),
+// or Windows PE (`debug/pe`) inspection when radare2 is not installed or fails.
 func AnalyzeBinary(ctx context.Context, binaryPath, r2Path string) (*BinaryAnalysis, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -104,8 +104,8 @@ func AnalyzeBinary(ctx context.Context, binaryPath, r2Path string) (*BinaryAnaly
 
 // InspectFunction retrieves disassembly (pdfj with pdj fallback), pseudo-C
 // (pdg with pdc fallback), and cross-references (axtj/axfj) for a single
-// function name or hex address. Falls back gracefully to pure-Go ELF symbol
-// preview when radare2 is unavailable.
+// function name or hex address. Falls back gracefully to pure-Go ELF, Mach-O,
+// or PE symbol inspection when radare2 is unavailable.
 func InspectFunction(ctx context.Context, binaryPath, funcNameOrAddr, r2Path string) (*FunctionDetail, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -998,9 +998,12 @@ func cleanPseudoC(raw string) string {
 	return s
 }
 
-// --- Pure-Go ELF & Mach-O Fallback -----------------------------------------
+// --- Pure-Go ELF, Mach-O & PE Fallback -------------------------------------
 
 func analyzeBinaryPureGo(binaryPath string, fileSize int64) (*BinaryAnalysis, error) {
+	if isPEFileMagic(binaryPath) {
+		return analyzeBinaryPureGoPE(binaryPath)
+	}
 	if res, err := analyzeBinaryPureGoELF(binaryPath, fileSize); err == nil {
 		return res, nil
 	} else if moRes, moErr := analyzeBinaryPureGoMachO(binaryPath, fileSize); moErr == nil {
@@ -2063,6 +2066,9 @@ func analyzeBinaryPureGoMachO(binaryPath string, fileSize int64) (*BinaryAnalysi
 }
 
 func inspectFunctionPureGo(binaryPath, target string) (*FunctionDetail, error) {
+	if isPEFileMagic(binaryPath) {
+		return inspectFunctionPureGoPE(binaryPath, target)
+	}
 	if ef, err := elf.Open(binaryPath); err == nil {
 		_ = ef.Close()
 		return inspectFunctionPureGoELF(binaryPath, target)

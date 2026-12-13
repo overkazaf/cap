@@ -1,5 +1,5 @@
 // Package retools implements cap's Native Reverse Engineering & Algorithm
-// Emulation subsystem covering radare2 (with pure-Go ELF/Mach-O fallback),
+// Emulation subsystem covering radare2 (with pure-Go ELF/Mach-O/PE fallback),
 // Unidbg (Android JNI emulation + optional HTTP signer server), Qiling
 // (multi-arch binary/shared-library emulation), and angr (symbolic execution).
 //
@@ -16,6 +16,7 @@ const (
 	EngineRadare2   = "radare2"
 	EnginePureGoELF = "pure-go-elf"
 	EnginePureGoMO  = "pure-go-macho"
+	EnginePureGoPE  = "pure-go-pe"
 	EngineUnidbg    = "unidbg"
 	EngineQiling    = "qiling"
 	EngineAngr      = "angr"
@@ -104,6 +105,21 @@ type SecurityMitigations struct {
 	Canary   bool   `json:"canary"`
 	RELRO    string `json:"relro"` // "full" | "partial" | "none" | "unknown"
 	Stripped bool   `json:"stripped"`
+	CFG      bool   `json:"cfg,omitempty"`
+	Signed   bool   `json:"signed,omitempty"`
+	DotNet   bool   `json:"dotnet,omitempty"`
+}
+
+// BinarySection represents a section within a native binary (PE/ELF/Mach-O).
+type BinarySection struct {
+	Name        string  `json:"name"`
+	Addr        string  `json:"addr"`
+	VAddr       uint64  `json:"vaddr"`
+	VirtualSize uint64  `json:"virtual_size,omitempty"`
+	Size        uint64  `json:"size"`
+	Offset      uint64  `json:"offset,omitempty"`
+	Flags       string  `json:"flags,omitempty"`
+	Entropy     float64 `json:"entropy,omitempty"`
 }
 
 // BinaryFunction represents one discovered function in a native binary.
@@ -150,7 +166,7 @@ type BinaryXRef struct {
 }
 
 // BinaryAnalysis holds static analysis results produced by radare2 or the
-// pure-Go ELF/Mach-O fallback engine.
+// pure-Go ELF/Mach-O/PE fallback engine.
 type BinaryAnalysis struct {
 	FilePath    string              `json:"file_path"`
 	FileName    string              `json:"file_name"`
@@ -163,12 +179,13 @@ type BinaryAnalysis struct {
 	BinaryType  string              `json:"binary_type,omitempty"`
 	EntryPoint  string              `json:"entry_point,omitempty"`
 	Mitigations SecurityMitigations `json:"mitigations"`
+	Sections    []BinarySection     `json:"sections,omitempty"`
 	Functions   []BinaryFunction    `json:"functions"`
 	Exports     []BinarySymbol      `json:"exports"`
 	Imports     []BinarySymbol      `json:"imports"`
 	Strings     []BinaryString      `json:"strings"`
 	XRefs       []BinaryXRef        `json:"xrefs"`
-	Engine      string              `json:"engine"` // "radare2" | "pure-go-elf" | "pure-go-macho"
+	Engine      string              `json:"engine"` // "radare2" | "pure-go-elf" | "pure-go-macho" | "pure-go-pe"
 	Warnings    []string            `json:"warnings,omitempty"`
 	AnalyzedAt  string              `json:"analyzed_at"`
 	ElapsedMs   int64               `json:"elapsed_ms"`

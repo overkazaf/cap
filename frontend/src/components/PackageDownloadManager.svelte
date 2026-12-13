@@ -1,6 +1,7 @@
 <script>
   import { onMount, onDestroy, createEventDispatcher } from 'svelte'
   import '../lib/locales/pkgDownload.js'
+  import '../lib/locales/pkgVault.js'
   import { t, translate } from '../lib/i18n.js'
   import {
     privacyConfig,
@@ -9,7 +10,11 @@
   } from '../lib/privacyState.js'
   import { revealPathInSystem } from '../lib/exportUtils.js'
   import { dispatchREHandoff } from '../lib/reHandoff.js'
-  import { refreshPackages } from '../lib/pkgVaultState.js'
+  import {
+    PKG_EDITABLE_CATEGORIES,
+    getCategoryLabelKey,
+    refreshPackages,
+  } from '../lib/pkgVaultState.js'
   import { toast } from '../lib/toast.js'
   import {
     DOWNLOAD_PLATFORMS,
@@ -42,6 +47,7 @@
 
   export let compact = false
   export let defaultPlatform = 'auto'
+  export let defaultCategory = 'other'
 
   const dispatch = createEventDispatcher()
 
@@ -53,6 +59,8 @@
   let urlInput = ''
   let selectedPlatform = DOWNLOAD_PLATFORMS.includes(defaultPlatform) ? defaultPlatform : 'auto'
   let platformTouched = false
+  let selectedCategory = PKG_EDITABLE_CATEGORIES.includes(defaultCategory) ? defaultCategory : 'other'
+  let categoryTouched = false
   let optionsOpen = false
   let customFilename = ''
   let expectedSha256 = ''
@@ -62,12 +70,25 @@
   let busyTaskIds = {}
   const notifiedCompletedIds = new Set()
 
+  $: normalizedDefaultCategory = PKG_EDITABLE_CATEGORIES.includes(defaultCategory)
+    ? defaultCategory
+    : 'other'
+
   $: if (!platformTouched && DOWNLOAD_PLATFORMS.includes(defaultPlatform)) {
     selectedPlatform = defaultPlatform
   }
 
+  $: if (!categoryTouched) {
+    selectedCategory = normalizedDefaultCategory
+  }
+
   $: inferredPlatform = inferPlatformFromURL(urlInput)
-  $: hasCustomOptions = Boolean(customFilename.trim() || expectedSha256.trim() || !autoImport)
+  $: hasCustomOptions = Boolean(
+    customFilename.trim() ||
+      expectedSha256.trim() ||
+      selectedCategory !== normalizedDefaultCategory ||
+      !autoImport,
+  )
   $: shaValid = isValidSha256Hex(expectedSha256)
   $: metricItems = [
     {
@@ -148,6 +169,12 @@
     platformTouched = true
   }
 
+  function handleCategoryChange(e) {
+    const val = String(e?.currentTarget?.value || 'other').trim().toLowerCase()
+    selectedCategory = PKG_EDITABLE_CATEGORIES.includes(val) ? val : 'other'
+    categoryTouched = true
+  }
+
   async function handleEnqueue() {
     if (enqueuing) return
     const cleanUrl = String(urlInput || '').trim()
@@ -167,7 +194,7 @@
         url: cleanUrl,
         filename: customFilename.trim(),
         platform: selectedPlatform,
-        category: 'other',
+        category: selectedCategory,
         expected_sha256: cleanSha,
         auto_import: autoImport,
       })
@@ -405,6 +432,20 @@
           placeholder={$t('pkgDownload.form.filenamePlaceholder')}
           aria-label={$t('pkgDownload.form.filenameLabel')}
         />
+      </div>
+
+      <div class="dl-opt-field">
+        <span class="dl-opt-label">{$t('pkgDownload.form.categoryLabel')}</span>
+        <select
+          class="cap-input dl-opt-input"
+          aria-label={$t('pkgDownload.form.categoryLabel')}
+          value={selectedCategory}
+          on:change={handleCategoryChange}
+        >
+          {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
+            <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
+          {/each}
+        </select>
       </div>
 
       <div class="dl-opt-field">

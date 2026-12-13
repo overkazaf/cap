@@ -1,6 +1,7 @@
 <script>
-  import { onMount, onDestroy, tick } from 'svelte'
+  import { onMount, onDestroy } from 'svelte'
   import '../lib/locales/pkgVault.js'
+  import '../lib/locales/pkgDownload.js'
   import { t, translate } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
   import { formatDuration } from '../lib/format.js'
@@ -26,7 +27,6 @@
     pkgVaultLoading,
     pkgVaultCounts,
     pkgVaultDir,
-    pkgDownloadProgress,
     filterPackagesLocal,
     formatBytesCompact,
     getPlatformBadgeMeta,
@@ -34,8 +34,8 @@
     parseTagsInput,
     canInstallOnAndroid,
     refreshPackages,
+    importPackageFile,
     pickAndImportPackage,
-    downloadPackageURL,
     scanPackageDir,
     pickAndScanPackageDir,
     listDeviceApps,
@@ -46,13 +46,18 @@
     deletePkg,
     openPkgFolder,
     bindPkgToCase,
-    subscribePkgDownloadProgress,
     hasWxapkgRpc,
     listWxapkgFiles,
     readWxapkgEntry,
     unpackWxapkg,
     importHarToFlows,
   } from '../lib/pkgVaultState.js'
+  import {
+    activeDownloadCount,
+    hasDownloadManagerRpc,
+    initDownloadListeners,
+    refreshPackageDownloads,
+  } from '../lib/pkgDownloadState.js'
 
   import Icon from './Icon.svelte'
   import Badge from './Badge.svelte'
@@ -66,6 +71,7 @@
   import ToggleSwitch from './ui/ToggleSwitch.svelte'
   import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
   import REHandoffBar from './ui/REHandoffBar.svelte'
+  import PackageDownloadManager from './PackageDownloadManager.svelte'
 
   export let onBindAndIntake = null
   export let onLaunchSwarm = null
@@ -105,16 +111,8 @@
   let pullTagsInput = ''
   let pullingPackageName = ''
 
-  // Download URL drawer state
-  let dlUrl = ''
-  let dlName = ''
-  let dlPlatform = ''
-  let dlCategory = 'other'
-  let dlTagsInput = ''
-  let dlSha256 = ''
-  let dlNotes = ''
-  let downloading = false
-  let dlUrlInputEl = null
+  // Track completed download tasks already synchronized into Package Vault
+  const handledCompletedDownloadIds = new Set()
 
   // Selected package & inspector state
   let selectedId = ''
@@ -206,6 +204,7 @@
     (Number($pkgVaultCounts?.platforms?.desktop) || 0)
 
   $: filteredPullApps = filterPullApps(pullApps, pullSearch)
+  $: downloadDefaultPlatform = mapVaultPlatformToDownload(activePlatform)
 
   const IOS_DEDICATED_META_KEYS = new Set([
     'url_schemes',
@@ -641,14 +640,24 @@
     return minSdk ? `min API ${minSdk}` : `target API ${targetSdk}`
   }
 
-  const KNOWN_DOWNLOAD_STATUSES = new Set([
-    'starting',
-    'downloading',
-    'verifying',
-    'inspecting',
-    'completed',
-    'error',
-  ])
+  function mapVaultPlatformToDownload(platform) {
+    const clean = String(platform || '').trim().toLowerCase()
+    if (clean === 'android' || clean === 'ios' || clean === 'miniapp') return clean
+    return 'auto'
+  }
+
+  function findVaultPackageByTask(items, pkgId, filePath) {
+    const list = Array.isArray(items) ? items : []
+    if (pkgId) {
+      const byId = list.find((item) => item && item.id === pkgId)
+      if (byId) return byId
+    }
+    if (filePath) {
+      const byPath = list.find((item) => item && item.file_path === filePath)
+      if (byPath) return byPath
+    }
+    return null
+  }
 
   function platformCount(platform, counts, items) {
     if (platform === 'all') return Number(counts?.total) || (Array.isArray(items) ? items.length : 0)
@@ -658,15 +667,6 @@
   function categoryCount(category, counts, items) {
     if (category === 'all') return Number(counts?.total) || (Array.isArray(items) ? items.length : 0)
     return Number(counts?.categories?.[category]) || 0
-  }
-
-  function formatDownloadStatus(status, _t) {
-    const clean = String(status || '').trim().toLowerCase()
-    const normalized = clean === 'done' ? 'completed' : clean
-    if (KNOWN_DOWNLOAD_STATUSES.has(normalized)) {
-      return _t(`pkgVault.downloadStatus.${normalized}`)
-    }
-    return normalized || _t('pkgVault.downloadStatus.downloading')
   }
 
   function safeErrorMessage(err) {
@@ -847,10 +847,15 @@
       pullCategory = defaultImportCategory !== 'all' ? defaultImportCategory : 'other'
       await loadAdbDevices()
       await loadPullApps()
-    } else if (mode === 'download') {
-      dlCategory = defaultImportCategory !== 'all' ? defaultImportCategory : 'other'
-      await tick()
-      dlUrlInputEl?.focus?.()
+    } else if (mode === 'download' && hasDownloadManagerRpc()) {
+      void refreshPackageDownloads().catch(() => {})
+    }
+  }
+
+  function openDownloadDrawer() {
+    activeDrawer = 'download'
+    if (hasDownloadManagerRpc()) {
+      void refreshPackageDownloads().catch(() => {})
     }
   }
 
@@ -883,43 +888,115 @@
     }
   }
 
-  async function handleDownloadSubmit() {
-    if (downloading) return
-    const trimmedUrl = String(dlUrl || '').trim()
-    if (!trimmedUrl) {
-      toast.warning(translate('pkgVault.errors.urlRequired'))
-      dlUrlInputEl?.focus?.()
-      return
-    }
-    if (!/^https?:\/\//i.test(trimmedUrl)) {
-      toast.warning(translate('pkgVault.errors.invalidUrl'))
-      dlUrlInputEl?.focus?.()
-      return
-    }
-    downloading = true
+  async function syncCompletedDownloadTask(task) {
+    if (!task || destroyed) return
+    const taskId = String(task.id || '').trim()
+    if (taskId && handledCompletedDownloadIds.has(taskId)) return
+    if (taskId) handledCompletedDownloadIds.add(taskId)
     try {
-      const item = await downloadPackageURL({
-        url: trimmedUrl,
-        name: dlName.trim(),
-        platform: dlPlatform,
-        category: dlCategory,
-        tags: parseTagsInput(dlTagsInput),
-        notes: dlNotes.trim(),
-        expected_sha256: dlSha256.trim(),
-      })
-      if (destroyed || !item) return
-      selectPackage(item)
-      toast.success(translate('pkgVault.toast.downloaded', { name: item.name || item.file_name }))
-      dlUrl = ''
-      dlName = ''
-      dlSha256 = ''
-      dlNotes = ''
+      await refreshPackages()
+    } catch (_) {}
+    if (destroyed) return
+    const found = findVaultPackageByTask(
+      pkgVaultItems.get(),
+      String(task.package_id || '').trim(),
+      String(task.file_path || '').trim(),
+    )
+    if (found) {
+      selectPackage(found)
+    }
+  }
+
+  function handleBackgroundDownloadEvent(task, prevTask) {
+    if (destroyed || !task) return
+    const taskId = String(task.id || '').trim()
+    if (task.status !== 'completed') {
+      if (taskId) handledCompletedDownloadIds.delete(taskId)
+      return
+    }
+    if (prevTask?.status === 'completed') return
+    if (activeDrawer !== 'download') {
+      void syncCompletedDownloadTask(task)
+    }
+  }
+
+  async function handleDownloadManagerCompleted(e) {
+    const task = e?.detail?.task
+    if (!task) return
+    await syncCompletedDownloadTask(task)
+  }
+
+  async function handleDownloadManagerOpen(e) {
+    const task = e?.detail?.task
+    if (!task || destroyed) return
+    const pkgId = String(task.package_id || '').trim()
+    const filePath = String(task.file_path || '').trim()
+    if (!pkgId && !filePath) return
+    let found = findVaultPackageByTask(pkgVaultItems.get(), pkgId, filePath)
+    if (!found) {
+      try {
+        await refreshPackages()
+      } catch (_) {}
+      if (destroyed) return
+      found = findVaultPackageByTask(pkgVaultItems.get(), pkgId, filePath)
+    }
+    if (!found) return
+    if (!filteredPackages.some((item) => item.id === found.id)) {
+      resetFilters()
+    }
+    selectPackage(found)
+  }
+
+  async function handleDownloadManagerUse(e) {
+    const task = e?.detail?.task
+    if (!task || destroyed) return
+    const pkgId = String(task.package_id || '').trim()
+    const filePath = String(task.file_path || '').trim()
+    let found = findVaultPackageByTask(pkgVaultItems.get(), pkgId, filePath)
+    if (!found && (pkgId || filePath)) {
+      try {
+        await refreshPackages()
+      } catch (_) {}
+      if (destroyed) return
+      found = findVaultPackageByTask(pkgVaultItems.get(), pkgId, filePath)
+    }
+    if (!found && filePath) {
+      try {
+        found = await importPackageFile({
+          file_path: filePath,
+          category:
+            task.category || (defaultImportCategory !== 'all' ? defaultImportCategory : 'other'),
+          copy_into_vault: false,
+          source: 'download',
+          source_ref: task.url || '',
+        })
+      } catch (err) {
+        if (!destroyed) {
+          toast.error(translate('pkgVault.errors.importFailed', { error: safeErrorMessage(err) }))
+        }
+        return
+      }
+    }
+    if (!found || destroyed) return
+    if (!filteredPackages.some((item) => item.id === found.id)) {
+      resetFilters()
+    }
+    selectPackage(found)
+    if (bindingAction) return
+    bindingAction = 'download_use'
+    try {
+      const { bound } = await bindAndRefreshCase(found)
+      if (!destroyed) {
+        toast.success(
+          translate('pkgVault.toast.boundToCase', { name: bound.name || bound.file_name }),
+        )
+      }
     } catch (err) {
       if (!destroyed) {
-        toast.error(translate('pkgVault.errors.downloadFailed', { error: safeErrorMessage(err) }))
+        toast.error(translate('pkgVault.errors.bindFailed', { error: safeErrorMessage(err) }))
       }
     } finally {
-      if (!destroyed) downloading = false
+      if (!destroyed) bindingAction = ''
     }
   }
 
@@ -1344,7 +1421,10 @@
   // ==================== Lifecycle ====================
   onMount(() => {
     void handleRefresh()
-    unsubDownload = subscribePkgDownloadProgress()
+    unsubDownload = initDownloadListeners(handleBackgroundDownloadEvent)
+    if (hasDownloadManagerRpc()) {
+      void refreshPackageDownloads().catch(() => {})
+    }
   })
 
   onDestroy(() => {
@@ -1435,7 +1515,7 @@
               class:active={activeDrawer === 'download'}
               on:click={() => {
                 importMenuOpen = false
-                toggleDrawer('download')
+                openDownloadDrawer()
               }}
             >
               <Icon name="download" size={13} />
@@ -1444,6 +1524,21 @@
           </div>
         {/if}
       </div>
+
+      <Button
+        variant="secondary"
+        size="sm"
+        icon="download"
+        active={activeDrawer === 'download' || $activeDownloadCount > 0}
+        title={$t('pkgVault.actions.downloadsTooltip')}
+        aria-expanded={activeDrawer === 'download'}
+        on:click={() => toggleDrawer('download')}
+      >
+        <span>{$t('pkgVault.actions.downloadsBtn')}</span>
+        {#if $activeDownloadCount > 0}
+          <span class="dl-count-badge mono tabular-nums">{$activeDownloadCount}</span>
+        {/if}
+      </Button>
 
       <Button
         variant="secondary"
@@ -1690,157 +1785,30 @@
     </div>
   </CollapsibleDrawer>
 
-  <!-- ==================== Inline Acquisition Drawer: Download URL ==================== -->
+  <!-- ==================== Inline Acquisition Drawer: Package Download Manager ==================== -->
   <CollapsibleDrawer
     open={activeDrawer === 'download'}
-    title={$t('pkgVault.downloadDrawer.title')}
-    subtitle={$t('pkgVault.downloadDrawer.subtitle')}
+    title={$t('pkgDownload.title')}
+    subtitle={$t('pkgDownload.subtitle')}
     icon="download"
     compact={true}
     on:close={() => (activeDrawer = '')}
   >
-      <div class="dl-form">
-        <div class="dl-url-row">
-          <div class="field-group flex-grow">
-            <label class="field-label" for="dl-url-input">{$t('pkgVault.downloadDrawer.urlLabel')}</label>
-            <input
-              id="dl-url-input"
-              bind:this={dlUrlInputEl}
-              type="url"
-              class="cap-input mono"
-              bind:value={dlUrl}
-              disabled={downloading}
-              placeholder={$t('pkgVault.downloadDrawer.urlPlaceholder')}
-              on:keydown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
-                  handleDownloadSubmit()
-                }
-              }}
-            />
-          </div>
-          <div class="dl-submit-col">
-            <Button
-              variant="primary"
-              size="sm"
-              icon="download"
-              loading={downloading}
-              on:click={handleDownloadSubmit}
-            >
-              {downloading ? $t('pkgVault.downloadDrawer.downloadingBtn') : $t('pkgVault.downloadDrawer.startBtn')}
-            </Button>
-          </div>
-        </div>
+    <svelte:fragment slot="headerActions">
+      {#if $activeDownloadCount > 0}
+        <Badge variant="accent" size="xs" dot={true} pulse={true} mono={true}>
+          {$activeDownloadCount}
+        </Badge>
+      {/if}
+    </svelte:fragment>
 
-        <div class="dl-grid">
-          <div class="field-group">
-            <label class="field-label" for="dl-name-input">{$t('pkgVault.downloadDrawer.nameLabel')}</label>
-            <input
-              id="dl-name-input"
-              type="text"
-              class="cap-input"
-              bind:value={dlName}
-              disabled={downloading}
-              placeholder={$t('pkgVault.downloadDrawer.namePlaceholder')}
-            />
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="dl-platform-select">{$t('pkgVault.downloadDrawer.platformLabel')}</label>
-            <select id="dl-platform-select" class="cap-input" bind:value={dlPlatform} disabled={downloading}>
-              <option value="">{$t('pkgVault.downloadDrawer.platformAuto')}</option>
-              {#each PKG_EDITABLE_PLATFORMS as plat (plat)}
-                <option value={plat}>{$t(getPlatformBadgeMeta(plat).labelKey)}</option>
-              {/each}
-            </select>
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="dl-cat-select">{$t('pkgVault.downloadDrawer.categoryLabel')}</label>
-            <select id="dl-cat-select" class="cap-input" bind:value={dlCategory} disabled={downloading}>
-              {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
-                <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
-              {/each}
-            </select>
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="dl-tags-input">{$t('pkgVault.downloadDrawer.tagsLabel')}</label>
-            <input
-              id="dl-tags-input"
-              type="text"
-              class="cap-input"
-              bind:value={dlTagsInput}
-              disabled={downloading}
-              placeholder={$t('pkgVault.downloadDrawer.tagsPlaceholder')}
-            />
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="dl-sha-input">{$t('pkgVault.downloadDrawer.sha256Label')}</label>
-            <input
-              id="dl-sha-input"
-              type="text"
-              class="cap-input mono"
-              bind:value={dlSha256}
-              disabled={downloading}
-              placeholder={$t('pkgVault.downloadDrawer.sha256Placeholder')}
-            />
-          </div>
-
-          <div class="field-group">
-            <label class="field-label" for="dl-notes-input">{$t('pkgVault.downloadDrawer.notesLabel')}</label>
-            <input
-              id="dl-notes-input"
-              type="text"
-              class="cap-input"
-              bind:value={dlNotes}
-              disabled={downloading}
-              placeholder={$t('pkgVault.downloadDrawer.notesPlaceholder')}
-            />
-          </div>
-        </div>
-
-        {#if $pkgDownloadProgress}
-          {@const prog = $pkgDownloadProgress}
-          <div class="dl-progress-card" class:is-error={prog.status === 'error'} class:is-done={prog.status === 'completed'}>
-            <div class="dl-progress-head">
-              <div class="dl-progress-meta">
-                <Badge
-                  variant={prog.status === 'error' ? 'danger' : prog.status === 'completed' ? 'success' : 'accent'}
-                  size="xs"
-                  dot={true}
-                  pulse={prog.status === 'downloading' || prog.status === 'starting' || prog.status === 'verifying' || prog.status === 'inspecting'}
-                >
-                  {formatDownloadStatus(prog.status, $t)}
-                </Badge>
-                <span class="dl-progress-file mono truncate">
-                  {prog.filename || prog.url}
-                </span>
-              </div>
-              <div class="dl-progress-nums mono tabular-nums">
-                {#if prog.total_bytes > 0}
-                  <span>{formatBytesCompact(prog.downloaded_bytes)} / {formatBytesCompact(prog.total_bytes)}</span>
-                {:else if prog.downloaded_bytes > 0}
-                  <span>{formatBytesCompact(prog.downloaded_bytes)}</span>
-                {/if}
-                <span class="dl-progress-pct">{prog.percent}%</span>
-              </div>
-            </div>
-
-            <div class="dl-bar-track">
-              <div class="dl-bar-fill" style="width: {prog.percent}%"></div>
-            </div>
-
-            {#if prog.error}
-              <div class="dl-error-text">
-                <Icon name="alert-circle" size={12} />
-                <span>{maskPathsInText(prog.error, $privacyConfig)}</span>
-              </div>
-            {/if}
-          </div>
-        {/if}
-      </div>
+    <PackageDownloadManager
+      defaultPlatform={downloadDefaultPlatform}
+      defaultCategory={defaultImportCategory !== 'all' ? defaultImportCategory : 'other'}
+      on:completed={handleDownloadManagerCompleted}
+      on:openPackage={handleDownloadManagerOpen}
+      on:useInOneShot={handleDownloadManagerUse}
+    />
   </CollapsibleDrawer>
 
   <!-- ==================== Compact Platform & Category Filter Strip ==================== -->
@@ -1889,6 +1857,9 @@
             </Button>
             <Button variant="secondary" size="sm" icon="usb" on:click={() => toggleDrawer('pull')}>
               {$t('pkgVault.actions.pullDeviceBtn')}
+            </Button>
+            <Button variant="secondary" size="sm" icon="download" on:click={openDownloadDrawer}>
+              {$t('pkgVault.actions.downloadUrlBtn')}
             </Button>
           </EmptyState>
         </div>
@@ -3091,110 +3062,20 @@
     color: var(--text-muted);
   }
 
-  /* Download Form */
-  .dl-form {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .dl-url-row {
-    display: flex;
-    align-items: flex-end;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .dl-submit-col {
-    flex-shrink: 0;
-  }
-
-  .dl-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px 10px;
-  }
-
-  .dl-progress-card {
-    padding: 10px 12px;
-    border-radius: var(--radius-md);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-default);
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
-
-  .dl-progress-card.is-error {
-    border-color: var(--status-danger-border);
-    background: var(--status-danger-bg);
-  }
-
-  .dl-progress-card.is-done {
-    border-color: var(--status-success-border);
-  }
-
-  .dl-progress-head {
-    display: flex;
+  /* Active Download Counter Pill */
+  .dl-count-badge {
+    display: inline-flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-  }
-
-  .dl-progress-meta {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-  }
-
-  .dl-progress-file {
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-  }
-
-  .dl-progress-nums {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .dl-progress-pct {
-    color: var(--text-primary);
-    font-weight: 600;
-  }
-
-  .dl-bar-track {
-    height: 6px;
+    justify-content: center;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
     border-radius: var(--radius-full);
-    background: var(--bg-input);
-    overflow: hidden;
-  }
-
-  .dl-bar-fill {
-    height: 100%;
     background: var(--accent);
-    border-radius: var(--radius-full);
-    transition: width var(--transition-base);
-  }
-
-  .dl-progress-card.is-done .dl-bar-fill {
-    background: var(--status-success);
-  }
-
-  .dl-progress-card.is-error .dl-bar-fill {
-    background: var(--status-danger);
-  }
-
-  .dl-error-text {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    color: var(--status-danger);
+    color: var(--text-inverse);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
   }
 
   /* ==================== Filter Bar ==================== */
@@ -3990,16 +3871,6 @@
     .inspector-pane {
       position: static;
       max-height: none;
-    }
-
-    .dl-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-  }
-
-  @media (max-width: 720px) {
-    .dl-grid {
-      grid-template-columns: minmax(0, 1fr);
     }
   }
 </style>

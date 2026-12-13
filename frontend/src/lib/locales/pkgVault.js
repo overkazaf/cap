@@ -21,6 +21,8 @@ registerMessages('pkgVault', {
       scanFolderBtn: 'Scan Folder',
       pullDeviceBtn: 'Pull from Device',
       downloadUrlBtn: 'Download URL',
+      downloadsBtn: 'Downloads',
+      downloadsTooltip: 'Open multi-platform package download manager',
       refreshBtn: 'Refresh',
     },
     platforms: {
@@ -295,6 +297,8 @@ registerMessages('pkgVault', {
       scanFolderBtn: '扫描文件夹',
       pullDeviceBtn: '从真机拉取',
       downloadUrlBtn: 'URL 下载',
+      downloadsBtn: '下载队列',
+      downloadsTooltip: '打开多平台安装包下载管理器',
       refreshBtn: '刷新',
     },
     platforms: {

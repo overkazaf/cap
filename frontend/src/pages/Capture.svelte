@@ -479,7 +479,7 @@
   $: activeDesktopCmd = resolveActiveDesktopCmd(desktopSetup?.commands, desktopCmdId)
   $: desktopMetricItems = buildDesktopMetricItems(desktopSetup, desktopToolchain, $t)
   $: filteredLocalProcesses = filterLocalProcessList(localProcesses, localProcFilter)
-  $: isMacHostPlatform = String(desktopSetup?.platform || desktopToolchain?.host_os || '').toLowerCase().includes('darwin') || String(desktopSetup?.platform || desktopToolchain?.host_os || '').toLowerCase().includes('mac')
+  $: isMacHostPlatform = String(desktopToolchain?.host_os || '').toLowerCase() === 'darwin'
 
   $: if (deviceSubTab === 'ios' && !mpCaptureCache.iosInitialized && !iosLoading) {
     mpCaptureCache.iosInitialized = true
@@ -1481,7 +1481,7 @@
   function attachIosAppInFrida(bundleId) {
     if (!bundleId) return
     handoffToFrida({
-      serial: selectedIosDevice?.udid || '',
+      serial: selectedIosDevice?.is_simulator ? 'local' : (selectedIosDevice?.udid || ''),
       target: bundleId,
       mode: 'attach',
     })

@@ -839,7 +839,7 @@ func (dm *DownloadManager) runDownload(entry *downloadEntry, taskCtx context.Con
 		return
 	}
 
-	httpClient, closeIdle := dm.buildHTTPClient()
+	httpClient, closeIdle := dm.buildHTTPClient(headers)
 	defer closeIdle()
 
 	resumeOffset := dm.partFileSize(id)
@@ -1156,6 +1156,9 @@ func (dm *DownloadManager) runDownload(entry *downloadEntry, taskCtx context.Con
 			SourceRef:     finalURL,
 		})
 		if importErr != nil {
+			if dm.isSafeDeletePath(finalPath) {
+				_ = os.Remove(finalPath)
+			}
 			failTask(fmt.Sprintf("auto-import into package vault failed: %v", importErr), false)
 			return
 		}
@@ -1247,9 +1250,10 @@ func validateDownloadParsedURL(u *url.URL, allowLoopback bool) error {
 		}
 	}
 
-	if ip := net.ParseIP(host); ip != nil {
-		if !(allowLoopback && ip.IsLoopback()) {
-			if !isAllowedDownloadPublicIP(ip) {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		cleanAddr := addr.WithZone("").Unmap()
+		if !(allowLoopback && cleanAddr.IsLoopback() && addr.Zone() == "") {
+			if !isAllowedDownloadPublicAddr(cleanAddr) {
 				return fmt.Errorf("pkgvault: blocked SSRF target IP %q", host)
 			}
 		}
@@ -1272,7 +1276,11 @@ func isAllowedDownloadPublicIP(ip net.IP) bool {
 	if !ok {
 		return false
 	}
-	addr = addr.Unmap()
+	return isAllowedDownloadPublicAddr(addr)
+}
+
+func isAllowedDownloadPublicAddr(addr netip.Addr) bool {
+	addr = addr.WithZone("").Unmap()
 	if !addr.IsValid() {
 		return false
 	}
@@ -1312,7 +1320,29 @@ func isBlockedDownloadHostname(host string) bool {
 	return false
 }
 
-func (dm *DownloadManager) buildHTTPClient() (*http.Client, func()) {
+func sameDownloadOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	effectivePort := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	return effectivePort(a) == effectivePort(b)
+}
+
+func (dm *DownloadManager) buildHTTPClient(customHeaders map[string]string) (*http.Client, func()) {
 	dialer := &net.Dialer{
 		Timeout:   downloadManagerConnectTimeout,
 		KeepAlive: 30 * time.Second,
@@ -1330,13 +1360,14 @@ func (dm *DownloadManager) buildHTTPClient() (*http.Client, func()) {
 		if err != nil {
 			return nil, fmt.Errorf("pkgvault: invalid dial address %q: %w", addr, err)
 		}
-		if ip := net.ParseIP(host); ip != nil {
-			if !(dm.allowLoopback && ip.IsLoopback()) {
-				if !isAllowedDownloadPublicIP(ip) {
+		if parsedAddr, parseErr := netip.ParseAddr(host); parseErr == nil {
+			cleanAddr := parsedAddr.WithZone("").Unmap()
+			if !(dm.allowLoopback && cleanAddr.IsLoopback() && parsedAddr.Zone() == "") {
+				if !isAllowedDownloadPublicAddr(cleanAddr) {
 					return nil, fmt.Errorf("pkgvault: blocked SSRF dial to non-public IP %q", host)
 				}
 			}
-			return dialTarget(ctx, network, net.JoinHostPort(ip.String(), port))
+			return dialTarget(ctx, network, net.JoinHostPort(cleanAddr.String(), port))
 		}
 
 		if !(dm.allowLoopback && strings.EqualFold(host, "localhost")) {
@@ -1392,6 +1423,14 @@ func (dm *DownloadManager) buildHTTPClient() (*http.Client, func()) {
 			}
 			if err := validateDownloadParsedURL(req.URL, dm.allowLoopback); err != nil {
 				return fmt.Errorf("pkgvault: unsafe redirect target: %w", err)
+			}
+			if len(via) > 0 && !sameDownloadOrigin(via[0].URL, req.URL) {
+				for k := range customHeaders {
+					req.Header.Del(k)
+				}
+				if req.Header.Get("User-Agent") == "" {
+					req.Header.Set("User-Agent", downloadManagerUserAgent)
+				}
 			}
 			return nil
 		},

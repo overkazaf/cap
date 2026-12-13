@@ -826,16 +826,22 @@ with lzma.open(sys.argv[1], "rb") as src, open(sys.argv[2], "wb") as dst:
 	return fmt.Errorf("cannot decompress %s: neither `xz` nor `python3` found in PATH", filepath.Base(srcXZ))
 }
 
-// ListProcesses enumerates applications and running processes on the device.
+// ListProcesses enumerates applications and running processes on the device
+// (or on the local host when serial is "local").
 // It prefers the Python Frida bridge (gives exact running PID + package identifier),
-// falls back to `frida-ps -ai`, and finally falls back to `adb shell pm/ps`.
+// falls back to `frida-ps -ai`, and for non-local targets falls back to `adb shell pm/ps`.
 func ListProcesses(ctx context.Context, serial, remoteHost string, tc ToolchainInfo) ([]ProcessEntry, error) {
-	resolved, err := android.GetDeviceSerial(serial)
-	if err != nil && remoteHost == "" {
-		return nil, err
-	}
-	if resolved != "" {
-		serial = resolved
+	isLocal := strings.EqualFold(strings.TrimSpace(serial), "local")
+	if isLocal {
+		serial = "local"
+	} else {
+		resolved, err := android.GetDeviceSerial(serial)
+		if err != nil && remoteHost == "" {
+			return nil, err
+		}
+		if resolved != "" {
+			serial = resolved
+		}
 	}
 
 	// Strategy 1: Python Frida bridge --ps
@@ -854,7 +860,10 @@ func ListProcesses(ctx context.Context, serial, remoteHost string, tc ToolchainI
 		}
 	}
 
-	// Strategy 3: ADB fallback (always works even when frida-server is stopped)
+	// Strategy 3: ADB fallback (Android devices only — bypass for local desktop target)
+	if isLocal {
+		return nil, fmt.Errorf("frida: local process listing unavailable via python bridge or frida-ps")
+	}
 	entries, err := listProcessesViaADB(serial)
 	if err != nil {
 		return nil, err
@@ -878,17 +887,24 @@ func listProcessesViaPythonBridge(ctx context.Context, pythonPath, serial, remot
 	return entries, nil
 }
 
-func listProcessesViaFridaPS(ctx context.Context, fridaPSPath, serial, remoteHost string) ([]ProcessEntry, error) {
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
+func buildFridaPSArgs(serial, remoteHost string) []string {
 	args := []string{"-ai"}
 	if remoteHost != "" {
 		args = append(args, "-H", remoteHost)
+	} else if strings.EqualFold(strings.TrimSpace(serial), "local") {
+		// Local host target: omit -D/-U so frida-ps enumerates local processes directly.
 	} else if serial != "" {
 		args = append(args, "-D", serial)
 	} else {
 		args = append(args, "-U")
 	}
+	return args
+}
+
+func listProcessesViaFridaPS(ctx context.Context, fridaPSPath, serial, remoteHost string) ([]ProcessEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	args := buildFridaPSArgs(serial, remoteHost)
 	cmd := exec.CommandContext(ctx, fridaPSPath, args...)
 	out, err := cmd.Output()
 	if err != nil {

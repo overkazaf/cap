@@ -14,8 +14,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/overkazaf/cap/internal/ai"
+	"github.com/overkazaf/cap/internal/desktop"
 	"github.com/overkazaf/cap/internal/intel"
 	"github.com/overkazaf/cap/internal/notes"
+	"github.com/overkazaf/cap/internal/pkgvault"
+	"github.com/overkazaf/cap/internal/repro"
 	"github.com/overkazaf/cap/internal/types"
 )
 
@@ -166,9 +169,36 @@ func (a *App) StartOneShotReverse(req ai.OneShotReverseRequest) (*ai.SwarmSessio
 
 	caseID := strings.TrimSpace(req.CaseID)
 	caseName := strings.TrimSpace(req.CaseName)
+	targetPlatform := strings.ToLower(strings.TrimSpace(req.TargetPlatform))
+	packageID := strings.TrimSpace(req.PackageID)
+	targetPath := strings.TrimSpace(req.TargetPath)
 	targetAPK := strings.TrimSpace(req.TargetAPK)
 	packageName := strings.TrimSpace(req.PackageName)
 	targetSO := strings.TrimSpace(req.TargetSO)
+
+	var vaultItem *pkgvault.PackageItem
+	if packageID != "" {
+		if pkgVaultMgr, pvErr := a.ensurePkgVault(); pvErr == nil && pkgVaultMgr != nil {
+			if item, getErr := pkgVaultMgr.Get(packageID); getErr == nil && item != nil {
+				vaultItem = item
+				if targetPath == "" {
+					targetPath = strings.TrimSpace(item.FilePath)
+				}
+				if targetPlatform == "" {
+					targetPlatform = strings.ToLower(strings.TrimSpace(item.Platform))
+				}
+				if packageName == "" {
+					packageName = firstNonEmpty(strings.TrimSpace(item.PackageName), strings.TrimSpace(item.Name))
+				}
+				if targetAPK == "" && isAndroidPackageExt(targetPath) {
+					targetAPK = targetPath
+				}
+			}
+		}
+	}
+	if targetAPK == "" && targetPath != "" && isAndroidPackageExt(targetPath) && (targetPlatform == "" || targetPlatform == "android") {
+		targetAPK = targetPath
+	}
 
 	// Non-fatally enrich package/SO hints when an APK file path is provided.
 	if targetAPK != "" && (packageName == "" || targetSO == "") {
@@ -230,8 +260,11 @@ func (a *App) StartOneShotReverse(req ai.OneShotReverseRequest) (*ai.SwarmSessio
 		caseID = a.resolveAgentCaseID("")
 	}
 
-	// Optional bound HTTP flow context summary (redacted & bounded).
+	// Build structured turn-1 context: bound non-Android target static analysis + optional HTTP flow.
 	var ctxParts []string
+	if targetSummary := formatOneShotTargetContext(targetPlatform, packageID, targetPath, vaultItem); targetSummary != "" {
+		ctxParts = append(ctxParts, targetSummary)
+	}
 	if flowID := strings.TrimSpace(req.FlowID); flowID != "" && a.store != nil {
 		if flow, fErr := a.store.GetFlow(flowID); fErr == nil && flow != nil {
 			if summary := formatOneShotFlowContext(flow); summary != "" {
@@ -349,4 +382,365 @@ func formatOneShotFlowContext(flow *types.Flow) string {
 		fmt.Fprintf(&b, "- Request Body Preview:\n%s\n", bodyPreview)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func isAndroidPackageExt(path string) bool {
+	switch strings.ToLower(strings.TrimSpace(filepath.Ext(path))) {
+	case ".apk", ".xapk", ".apks":
+		return true
+	default:
+		return false
+	}
+}
+
+func boundedStringList(items []string, maxItems int) []string {
+	if len(items) == 0 || maxItems <= 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, min(len(items), maxItems))
+	out := make([]string, 0, min(len(items), maxItems))
+	for _, raw := range items {
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			continue
+		}
+		if _, dup := seen[val]; dup {
+			continue
+		}
+		seen[val] = struct{}{}
+		out = append(out, val)
+		if len(out) >= maxItems {
+			break
+		}
+	}
+	return out
+}
+
+func prioritizeArchivePaths(paths []string, maxItems int) []string {
+	if len(paths) == 0 || maxItems <= 0 {
+		return nil
+	}
+	scorePath := func(p string) int {
+		low := strings.ToLower(p)
+		score := 0
+		for _, kw := range []string{"sign", "crypto", "auth", "api", "client", "market", "news", "quote", "request", "http", "preload", "app-service", "app-config", "package.json", "main"} {
+			if strings.Contains(low, kw) {
+				score += 10
+			}
+		}
+		switch strings.ToLower(filepath.Ext(low)) {
+		case ".js", ".mjs", ".cjs", ".ts", ".json":
+			score += 5
+		}
+		if strings.Contains(low, "node_modules/") {
+			score -= 8
+		}
+		return score
+	}
+	ranked := make([]string, len(paths))
+	copy(ranked, paths)
+	sort.SliceStable(ranked, func(i, j int) bool {
+		si, sj := scorePath(ranked[i]), scorePath(ranked[j])
+		if si != sj {
+			return si > sj
+		}
+		return ranked[i] < ranked[j]
+	})
+	return boundedStringList(ranked, maxItems)
+}
+
+func formatOneShotTargetContext(targetPlatform, packageID, targetPath string, vaultItem *pkgvault.PackageItem) string {
+	plat := strings.ToLower(strings.TrimSpace(targetPlatform))
+	pkgID := strings.TrimSpace(packageID)
+	cleanPath := strings.TrimSpace(targetPath)
+	if cleanPath != "" {
+		cleanPath = filepath.Clean(cleanPath)
+	}
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(cleanPath)))
+
+	// Android APKs already flow through TargetAPK/PackageName/TargetSO unless a non-Android
+	// target path or explicit non-Android platform was bound.
+	if cleanPath != "" && isAndroidPackageExt(cleanPath) && (plat == "" || plat == pkgvault.PlatformAndroid) {
+		return ""
+	}
+	if plat == "" && pkgID == "" && cleanPath == "" && vaultItem == nil {
+		return ""
+	}
+	if plat == pkgvault.PlatformAndroid && cleanPath == "" && vaultItem == nil {
+		return ""
+	}
+
+	if plat == "" && vaultItem != nil {
+		plat = strings.ToLower(strings.TrimSpace(vaultItem.Platform))
+	}
+	if plat == "" {
+		switch ext {
+		case ".exe", ".dll", ".sys", ".ocx", ".app", ".asar", ".dylib":
+			plat = pkgvault.PlatformDesktop
+		case ".ipa":
+			plat = pkgvault.PlatformIOS
+		case ".wxapkg":
+			plat = pkgvault.PlatformMiniApp
+		case ".har", ".js", ".mjs", ".wasm":
+			plat = pkgvault.PlatformWeb
+		}
+	}
+
+	var b strings.Builder
+	b.WriteString("## Bound Multi-Platform Target Context\n")
+	if plat != "" {
+		fmt.Fprintf(&b, "- Target Platform: %s\n", plat)
+	}
+	if pkgID != "" {
+		fmt.Fprintf(&b, "- Package Vault ID: %s\n", pkgID)
+	}
+	if cleanPath != "" {
+		fmt.Fprintf(&b, "- Target Path: %s\n", cleanPath)
+		fmt.Fprintf(&b, "- Artifact File: %s\n", filepath.Base(cleanPath))
+	}
+	if vaultItem != nil {
+		if name := strings.TrimSpace(vaultItem.Name); name != "" {
+			fmt.Fprintf(&b, "- Package Name: %s\n", name)
+		}
+		if format := strings.TrimSpace(vaultItem.Format); format != "" {
+			fmt.Fprintf(&b, "- Artifact Format: %s\n", format)
+		}
+		if ver := strings.TrimSpace(vaultItem.VersionName); ver != "" {
+			fmt.Fprintf(&b, "- Version: %s\n", ver)
+		}
+		if sha := strings.TrimSpace(vaultItem.SHA256); sha != "" {
+			if len(sha) > 16 {
+				sha = sha[:16] + "..."
+			}
+			fmt.Fprintf(&b, "- SHA-256: %s\n", sha)
+		}
+		if len(vaultItem.PackerHints) > 0 {
+			fmt.Fprintf(&b, "- Vault Packer Hints: %s\n", strings.Join(boundedStringList(vaultItem.PackerHints, 8), ", "))
+		}
+	}
+
+	// Automatic pure-Go static inspection for non-Android targets so Turn 1 has immediate facts.
+	if cleanPath != "" {
+		if st, statErr := os.Stat(cleanPath); statErr == nil {
+			switch {
+			case ext == ".exe" || ext == ".dll" || ext == ".sys" || ext == ".ocx":
+				if rep, err := desktop.AnalyzePE(cleanPath); err == nil && rep != nil {
+					writeOneShotPESummary(&b, rep, cleanPath)
+				}
+			case ext == ".app" || (st.IsDir() && strings.HasSuffix(strings.ToLower(cleanPath), ".app")):
+				if rep, err := desktop.AnalyzeMacApp(cleanPath); err == nil && rep != nil {
+					writeOneShotMacAppSummary(&b, rep)
+				}
+			case ext == ".asar":
+				if entries, err := desktop.ListASARFiles(cleanPath); err == nil && len(entries) > 0 {
+					writeOneShotASARSummary(&b, entries)
+				}
+			case ext == ".ipa":
+				if rep, err := repro.AnalyzeIOSBinary(cleanPath); err == nil && rep != nil {
+					writeOneShotIOSSummary(&b, rep)
+				}
+			case ext == ".wxapkg":
+				if entries, err := pkgvault.ListWxapkgFiles(cleanPath); err == nil && len(entries) > 0 {
+					writeOneShotWxapkgSummary(&b, entries)
+				}
+			case (plat == pkgvault.PlatformDesktop || plat == "macos") && st.Mode().IsRegular():
+				if rep, err := desktop.AnalyzeMacApp(cleanPath); err == nil && rep != nil {
+					writeOneShotMacAppSummary(&b, rep)
+				}
+			}
+		}
+	}
+
+	out := strings.TrimSpace(b.String())
+	out, _ = ai.RedactSecrets(out)
+	const maxRunes = 4096
+	if utf8.RuneCountInString(out) > maxRunes {
+		count := 0
+		for idx := range out {
+			if count == maxRunes {
+				out = out[:idx] + "\n... [target context truncated]"
+				break
+			}
+			count++
+		}
+	}
+	return out
+}
+
+func writeOneShotPESummary(b *strings.Builder, rep *desktop.PEAnalysisReport, exePath string) {
+	b.WriteString("### Static PE32/PE32+ Inspection\n")
+	kind := "EXE"
+	if rep.IsDLL {
+		kind = "DLL"
+	}
+	fmt.Fprintf(b, "- Binary: %s (%s, 64bit=%t, Subsystem=%s, EntryPoint=%s)\n",
+		rep.Arch, kind, rep.Is64Bit, firstNonEmpty(rep.Subsystem, "unknown"), firstNonEmpty(rep.EntryPoint, "n/a"))
+	var mitFlags []string
+	if rep.Mitigations.ASLR {
+		mitFlags = append(mitFlags, "ASLR")
+	}
+	if rep.Mitigations.HighEntropyVA {
+		mitFlags = append(mitFlags, "HighEntropyVA")
+	}
+	if rep.Mitigations.DEPNX {
+		mitFlags = append(mitFlags, "DEP/NX")
+	}
+	if rep.Mitigations.CFG {
+		mitFlags = append(mitFlags, "CFG")
+	}
+	if rep.Mitigations.NoSEH {
+		mitFlags = append(mitFlags, "NoSEH")
+	}
+	if rep.Mitigations.AuthenticodePresent {
+		mitFlags = append(mitFlags, "Authenticode")
+	}
+	if rep.Mitigations.IsDotNet {
+		mitFlags = append(mitFlags, ".NET")
+	}
+	fmt.Fprintf(b, "- Mitigations (score=%d/100): %s\n", rep.Mitigations.HardeningScore, firstNonEmpty(strings.Join(mitFlags, ", "), "none"))
+	if packers := boundedStringList(rep.Packers, 8); len(packers) > 0 {
+		fmt.Fprintf(b, "- Packers / Runtime Markers: %s\n", strings.Join(packers, ", "))
+	}
+	if len(rep.Imports) > 0 {
+		b.WriteString("- Key Imported DLLs:\n")
+		limit := min(len(rep.Imports), 10)
+		for _, imp := range rep.Imports[:limit] {
+			funcs := boundedStringList(imp.Functions, 6)
+			cat := strings.TrimSpace(imp.Category)
+			if cat != "" {
+				fmt.Fprintf(b, "  - %s [%s]: %s\n", imp.DLL, cat, strings.Join(funcs, ", "))
+			} else {
+				fmt.Fprintf(b, "  - %s: %s\n", imp.DLL, strings.Join(funcs, ", "))
+			}
+		}
+	}
+	if eps := boundedStringList(rep.Endpoints, 12); len(eps) > 0 {
+		fmt.Fprintf(b, "- Static Endpoints: %s\n", strings.Join(eps, ", "))
+	}
+	if paths := boundedStringList(rep.APIPaths, 12); len(paths) > 0 {
+		fmt.Fprintf(b, "- Static API Paths: %s\n", strings.Join(paths, ", "))
+	}
+	if hdrs := boundedStringList(rep.HeaderHints, 12); len(hdrs) > 0 {
+		fmt.Fprintf(b, "- Suspected Header Hints: %s\n", strings.Join(hdrs, ", "))
+	}
+	// If this Windows PE is an Electron app, also index a sibling resources/app.asar when present.
+	hasElectron := false
+	for _, p := range rep.Packers {
+		if strings.EqualFold(strings.TrimSpace(p), "Electron") {
+			hasElectron = true
+			break
+		}
+	}
+	if hasElectron && exePath != "" {
+		exeDir := filepath.Dir(exePath)
+		for _, candidate := range []string{
+			filepath.Join(exeDir, "resources", "app.asar"),
+			filepath.Join(exeDir, "app.asar"),
+		} {
+			if desktop.IsASARFile(candidate) {
+				if entries, err := desktop.ListASARFiles(candidate); err == nil && len(entries) > 0 {
+					fmt.Fprintf(b, "- Sibling Electron ASAR: %s\n", candidate)
+					writeOneShotASARSummary(b, entries)
+					break
+				}
+			}
+		}
+	}
+}
+
+func writeOneShotMacAppSummary(b *strings.Builder, rep *desktop.MacAppReport) {
+	b.WriteString("### Static macOS Bundle / Mach-O Inspection\n")
+	fmt.Fprintf(b, "- Bundle: %s (bundle_id=%s, version=%s, min_macos=%s, kind=%s)\n",
+		firstNonEmpty(rep.AppName, filepath.Base(rep.BundlePath)),
+		firstNonEmpty(rep.BundleID, "n/a"),
+		firstNonEmpty(rep.ShortVersion, rep.Version, "n/a"),
+		firstNonEmpty(rep.MinMacOS, "n/a"),
+		firstNonEmpty(rep.Kind, "macho"))
+	if len(rep.Architectures) > 0 {
+		fmt.Fprintf(b, "- Architectures: %s (universal=%t)\n", strings.Join(rep.Architectures, ", "), rep.IsUniversal)
+	}
+	fmt.Fprintf(b, "- Hardening (score=%d/100): PIE=%t ARC=%t StackCanary=%t HardenedRuntime=%t\n",
+		rep.Mitigations.HardeningScore, rep.Mitigations.PIE, rep.Mitigations.ARC, rep.Mitigations.StackCanary, rep.Mitigations.HardenedRuntime)
+	if rep.IsElectron {
+		fmt.Fprintf(b, "- Electron App Detected (asar=%s)\n", firstNonEmpty(rep.ASARPath, "present"))
+		if rep.ASARPath != "" {
+			if entries, err := desktop.ListASARFiles(rep.ASARPath); err == nil && len(entries) > 0 {
+				writeOneShotASARSummary(b, entries)
+			}
+		}
+	}
+	if schemes := boundedStringList(rep.URLSchemes, 8); len(schemes) > 0 {
+		fmt.Fprintf(b, "- URL Schemes: %s\n", strings.Join(schemes, ", "))
+	}
+	if fws := boundedStringList(rep.Frameworks, 10); len(fws) > 0 {
+		fmt.Fprintf(b, "- Frameworks: %s\n", strings.Join(fws, ", "))
+	}
+	if eps := boundedStringList(rep.Endpoints, 12); len(eps) > 0 {
+		fmt.Fprintf(b, "- Static Endpoints: %s\n", strings.Join(eps, ", "))
+	}
+}
+
+func writeOneShotASARSummary(b *strings.Builder, entries []desktop.ASARFileEntry) {
+	b.WriteString("### Electron ASAR Archive Index\n")
+	var totalBytes int64
+	paths := make([]string, 0, len(entries))
+	for _, e := range entries {
+		totalBytes += e.Size
+		paths = append(paths, e.Path)
+	}
+	fmt.Fprintf(b, "- Entries: %d files (%d bytes total)\n", len(entries), totalBytes)
+	if top := prioritizeArchivePaths(paths, 20); len(top) > 0 {
+		fmt.Fprintf(b, "- Key Files: %s\n", strings.Join(top, ", "))
+	}
+}
+
+func writeOneShotIOSSummary(b *strings.Builder, rep *repro.IOSBinaryReport) {
+	b.WriteString("### Static iOS IPA / Mach-O Inspection\n")
+	var arches []string
+	for _, a := range rep.Architectures {
+		if arch := strings.TrimSpace(a.Arch); arch != "" {
+			arches = append(arches, arch)
+		}
+	}
+	fmt.Fprintf(b, "- Kind: %s, Main Binary: %s, Archs: %s, MinOS: %s\n",
+		firstNonEmpty(rep.FileKind, "ipa"),
+		firstNonEmpty(rep.MainBinaryName, rep.FileName),
+		firstNonEmpty(strings.Join(arches, ", "), "unknown"),
+		firstNonEmpty(rep.MinOS, "n/a"))
+	if rep.InfoPlist != nil {
+		fmt.Fprintf(b, "- Bundle ID: %s, Display Name: %s, Version: %s\n",
+			firstNonEmpty(rep.InfoPlist.BundleID, "n/a"),
+			firstNonEmpty(rep.InfoPlist.DisplayName, rep.InfoPlist.BundleName, "n/a"),
+			firstNonEmpty(rep.InfoPlist.Version, rep.InfoPlist.BuildVersion, "n/a"))
+	}
+	score := 0
+	if rep.Hardening != nil {
+		score = rep.Hardening.HardeningScore
+	}
+	fmt.Fprintf(b, "- Hardening (score=%d/100): PIE=%t NX=%t ARC=%t StackCanary=%t FairPlayEncryptedFlag=%t\n",
+		score, rep.PIE, rep.NX, rep.ARC, rep.StackCanary, rep.FairPlayEncryptedFlag)
+	if fws := boundedStringList(rep.Frameworks, 10); len(fws) > 0 {
+		fmt.Fprintf(b, "- Frameworks: %s\n", strings.Join(fws, ", "))
+	}
+	if rep.Swift != nil && len(rep.Swift.Modules) > 0 {
+		fmt.Fprintf(b, "- Swift Modules: %s\n", strings.Join(boundedStringList(rep.Swift.Modules, 10), ", "))
+	}
+	if cls := boundedStringList(rep.PriorityObjCClasses, 12); len(cls) > 0 {
+		fmt.Fprintf(b, "- Priority ObjC Classes: %s\n", strings.Join(cls, ", "))
+	}
+	if sels := boundedStringList(rep.PriorityObjCSelectors, 12); len(sels) > 0 {
+		fmt.Fprintf(b, "- Priority ObjC Selectors: %s\n", strings.Join(sels, ", "))
+	}
+}
+
+func writeOneShotWxapkgSummary(b *strings.Builder, entries []pkgvault.WxapkgFileEntry) {
+	b.WriteString("### MiniApp .wxapkg Archive Index\n")
+	paths := make([]string, 0, len(entries))
+	for _, e := range entries {
+		paths = append(paths, e.Path)
+	}
+	fmt.Fprintf(b, "- Entries: %d files\n", len(entries))
+	if top := prioritizeArchivePaths(paths, 20); len(top) > 0 {
+		fmt.Fprintf(b, "- Key Files: %s\n", strings.Join(top, ", "))
+	}
 }

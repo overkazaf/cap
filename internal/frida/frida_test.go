@@ -495,3 +495,30 @@ done
 		t.Errorf("unexpected first/last trace lines: %q ... %q", traces[0], traces[1199])
 	}
 }
+
+func TestListProcessesLocalBypassesADB(t *testing.T) {
+	if args := buildFridaPSArgs("local", ""); len(args) != 1 || args[0] != "-ai" {
+		t.Fatalf("buildFridaPSArgs(local) = %v, want [-ai] (no -D/-U)", args)
+	}
+	if args := buildFridaPSArgs("LOCAL", ""); len(args) != 1 || args[0] != "-ai" {
+		t.Fatalf("buildFridaPSArgs(LOCAL) = %v, want [-ai]", args)
+	}
+	if args := buildFridaPSArgs("ABC123", ""); len(args) != 3 || args[1] != "-D" || args[2] != "ABC123" {
+		t.Fatalf("buildFridaPSArgs(ABC123) = %v, want [-ai -D ABC123]", args)
+	}
+	if args := buildFridaPSArgs("", ""); len(args) != 2 || args[1] != "-U" {
+		t.Fatalf("buildFridaPSArgs(empty) = %v, want [-ai -U]", args)
+	}
+	if args := buildFridaPSArgs("local", "127.0.0.1:27042"); len(args) != 3 || args[1] != "-H" {
+		t.Fatalf("buildFridaPSArgs(remote) = %v, want [-ai -H 127.0.0.1:27042]", args)
+	}
+
+	// With empty toolchain, local mode must NOT invoke ADB GetDeviceSerial; it returns local error directly.
+	_, err := ListProcesses(context.Background(), "local", "", ToolchainInfo{})
+	if err == nil {
+		t.Fatal("expected error with empty toolchain in local mode")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "local process listing") {
+		t.Fatalf("expected direct local error bypassing ADB, got: %v", err)
+	}
+}

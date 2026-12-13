@@ -451,10 +451,14 @@ func probeMacCodeSign(parent context.Context, targetPath string) *MacCodeSignInf
 	if parent == nil {
 		parent = context.Background()
 	}
+	resolvedTarget := strings.TrimSpace(targetPath)
+	if absPath, err := filepath.Abs(resolvedTarget); err == nil && absPath != "" {
+		resolvedTarget = absPath
+	}
 	ctx1, cancel1 := context.WithTimeout(parent, macCodesignTimeout)
 	defer cancel1()
 
-	out, err := macCodesignRunner(ctx1, "-dv", "--verbose=2", targetPath)
+	out, err := macCodesignRunner(ctx1, "-dv", "--verbose=2", "--", resolvedTarget)
 	raw := strings.TrimSpace(string(out))
 	if raw == "" && err != nil {
 		return nil
@@ -470,7 +474,7 @@ func probeMacCodeSign(parent context.Context, targetPath string) *MacCodeSignInf
 
 	ctx2, cancel2 := context.WithTimeout(parent, macCodesignTimeout)
 	defer cancel2()
-	entOut, _ := macCodesignRunner(ctx2, "-d", "--entitlements", ":-", targetPath)
+	entOut, _ := macCodesignRunner(ctx2, "-d", "--entitlements", ":-", "--", resolvedTarget)
 	if entDict := parseCodesignEntitlements(entOut); len(entDict) > 0 {
 		cs.Entitlements = entDict
 	}

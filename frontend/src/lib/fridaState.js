@@ -4,6 +4,7 @@ import { navigate } from './navigation.js'
 // Persistent UI state for Frida Workbench across route switches
 export const fridaState = {
   selectedDevice: '',
+  pinnedHandoffSerial: '',
   target: '',
   mode: 'attach', // 'spawn' | 'launch_attach' | 'attach'
   noPause: true,
@@ -64,7 +65,10 @@ export function openFridaStudio({
   leftTab = '',
   generatedHook = null,
 } = {}) {
-  if (serial) fridaState.selectedDevice = serial
+  if (serial) {
+    fridaState.selectedDevice = serial
+    fridaState.pinnedHandoffSerial = serial === 'local' ? '' : serial
+  }
   if (target) fridaState.target = target
   if (mode === 'spawn' || mode === 'attach' || mode === 'launch_attach') fridaState.mode = mode
   if (leftTab) fridaState.leftTab = leftTab

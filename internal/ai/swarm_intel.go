@@ -168,6 +168,9 @@ type OneShotReverseRequest struct {
 	CaseID         string            `json:"case_id,omitempty"`
 	CaseName       string            `json:"case_name,omitempty"`
 	Goal           string            `json:"goal"`
+	TargetPlatform string            `json:"target_platform,omitempty"`
+	PackageID      string            `json:"package_id,omitempty"`
+	TargetPath     string            `json:"target_path,omitempty"`
 	TargetAPK      string            `json:"target_apk,omitempty"`
 	PackageName    string            `json:"package_name,omitempty"`
 	TargetSO       string            `json:"target_so,omitempty"`

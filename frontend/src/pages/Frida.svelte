@@ -321,6 +321,7 @@
   // Device & Server state (device list shared via workbenchContext)
   let targetSource = S.selectedDevice === 'local' ? 'local' : 'mobile' // 'mobile' | 'local'
   let selectedDevice = S.selectedDevice
+  let pinnedHandoffSerial = S.pinnedHandoffSerial || ''
   let serverStatus = null
   let toolchain = null
   let refreshingEnv = false
@@ -471,6 +472,7 @@
   // Persist lightweight state across route changes
   $: {
     S.selectedDevice = selectedDevice
+    S.pinnedHandoffSerial = pinnedHandoffSerial
     S.target = target
     S.mode = mode
     S.noPause = noPause
@@ -687,7 +689,22 @@
     ...sharedOverflowHandoffs,
   ]
 
-  $: if (mounted && !isLocalTarget && $workbenchDevices.length > 0 && !$workbenchDevices.some((d) => d.serial === selectedDevice)) {
+  function isSerialPinnedByHandoff(pinned, current) {
+    return Boolean(pinned && current && current === pinned && current !== 'local')
+  }
+
+  $: isHandoffPinnedSerial = isSerialPinnedByHandoff(pinnedHandoffSerial, selectedDevice)
+  $: hasPinnedNonAdbSerial = Boolean(
+    isHandoffPinnedSerial && !$workbenchDevices.some((d) => d.serial === selectedDevice)
+  )
+
+  $: if (
+    mounted &&
+    !isLocalTarget &&
+    !isSerialPinnedByHandoff(pinnedHandoffSerial, selectedDevice) &&
+    $workbenchDevices.length > 0 &&
+    !$workbenchDevices.some((d) => d.serial === selectedDevice)
+  ) {
     const preferred = pickPreferredDevice($workbenchDevices, selectedDevice)
     if (preferred?.serial && preferred.serial !== selectedDevice) {
       selectedDevice = preferred.serial
@@ -703,9 +720,13 @@
     showProcPicker = false
     procFilter = ''
     if (nextSource === 'local') {
+      pinnedHandoffSerial = ''
       selectedDevice = 'local'
+      serverStatus = null
+      compatReport = null
       if (mode === 'launch_attach') mode = 'attach'
     } else {
+      pinnedHandoffSerial = ''
       const preferred = pickPreferredDevice($workbenchDevices, '')
       selectedDevice = preferred?.serial || ''
       if (selectedDevice) {
@@ -714,6 +735,22 @@
         serverStatus = null
         compatReport = null
       }
+    }
+  }
+
+  function handleDeviceSelectChange() {
+    if ($workbenchDevices.some((d) => d.serial === selectedDevice)) {
+      pinnedHandoffSerial = ''
+      void refreshServerStatus()
+    } else if (!selectedDevice) {
+      pinnedHandoffSerial = ''
+      serverStatus = null
+      compatReport = null
+    } else if (isHandoffPinnedSerial) {
+      serverStatus = null
+      compatReport = null
+    } else {
+      void refreshServerStatus()
     }
   }
 
@@ -944,20 +981,27 @@
         }
       }
       const list = Array.isArray(devs) ? devs : []
-      if (isLocalTarget) {
+      if (isLocalTarget || selectedDevice === 'local') {
         selectedDevice = 'local'
         serverStatus = null
         compatReport = null
       } else {
-        if (list.length > 0) {
-          const preferred = pickPreferredDevice(list, selectedDevice)
-          if (preferred?.serial) {
-            selectedDevice = preferred.serial
+        const keepPinned = Boolean(
+          pinnedHandoffSerial &&
+            selectedDevice === pinnedHandoffSerial &&
+            !list.some((d) => d.serial === selectedDevice)
+        )
+        if (!keepPinned) {
+          if (list.length > 0) {
+            const preferred = pickPreferredDevice(list, selectedDevice)
+            if (preferred?.serial) {
+              selectedDevice = preferred.serial
+            }
+          } else if (!list.some((d) => d.serial === selectedDevice)) {
+            selectedDevice = ''
           }
-        } else if (!list.some((d) => d.serial === selectedDevice)) {
-          selectedDevice = ''
         }
-        if (selectedDevice) {
+        if (selectedDevice && !keepPinned) {
           await refreshServerStatus()
         } else {
           serverStatus = null
@@ -971,7 +1015,13 @@
 
   async function refreshServerStatus() {
     const app = api()
-    if (!app?.GetFridaServerStatus || !selectedDevice) {
+    if (
+      isLocalTarget ||
+      selectedDevice === 'local' ||
+      !app?.GetFridaServerStatus ||
+      !selectedDevice ||
+      hasPinnedNonAdbSerial
+    ) {
       serverStatus = null
       compatReport = null
       return
@@ -987,7 +1037,13 @@
 
   async function diagnoseCompatibility(targetVer = deployVersion) {
     const app = api()
-    if (!app?.DiagnoseFridaCompatibility || !selectedDevice) {
+    if (
+      isLocalTarget ||
+      selectedDevice === 'local' ||
+      !app?.DiagnoseFridaCompatibility ||
+      !selectedDevice ||
+      hasPinnedNonAdbSerial
+    ) {
       compatReport = null
       return
     }
@@ -1977,10 +2033,18 @@
     if (h.serial === 'local') {
       targetSource = 'local'
       selectedDevice = 'local'
+      pinnedHandoffSerial = ''
+      serverStatus = null
+      compatReport = null
       if (mode === 'launch_attach') mode = 'attach'
     } else if (h.serial) {
       targetSource = 'mobile'
       selectedDevice = h.serial
+      pinnedHandoffSerial = h.serial
+      if (!$workbenchDevices.some((d) => d.serial === h.serial)) {
+        serverStatus = null
+        compatReport = null
+      }
     }
     if (h.target) target = h.target
     if (h.mode === 'spawn' || h.mode === 'attach' || h.mode === 'launch_attach') {
@@ -2148,9 +2212,12 @@
         <select
           class="cap-input device-select mono"
           bind:value={selectedDevice}
-          on:change={refreshServerStatus}
+          on:change={handleDeviceSelectChange}
         >
-          {#if $workbenchDevices.length === 0}
+          {#if hasPinnedNonAdbSerial}
+            <option value={selectedDevice}>{selectedDevice}</option>
+          {/if}
+          {#if $workbenchDevices.length === 0 && !hasPinnedNonAdbSerial}
             <option value="">{$t('frida.topbar.noDevices')}</option>
           {:else}
             {#each $workbenchDevices as d (d.serial)}

@@ -459,4 +459,31 @@ func TestAnalyzeMacStandaloneMachOAndXMLPlist(t *testing.T) {
 	if unsigned == nil || unsigned.Signed {
 		t.Errorf("unexpected unsigned codesign parse: %+v", unsigned)
 	}
+
+	// 4. probeMacCodeSign must resolve filepath.Abs and pass "--" before targetPath
+	// so dash-prefixed filenames cannot be interpreted as flags by codesign.
+	var capturedCalls [][]string
+	macCodesignRunner = func(ctx context.Context, args ...string) ([]byte, error) {
+		capturedCalls = append(capturedCalls, append([]string(nil), args...))
+		if slices.Contains(args, "--entitlements") {
+			return []byte(`<plist version="1.0"><dict></dict></plist>`), nil
+		}
+		return []byte("Identifier=com.cap.dash\nAuthority=Developer ID Application: Test\n"), nil
+	}
+	cs := probeMacCodeSign(context.Background(), "-weird-target.app")
+	if cs == nil || !cs.Signed {
+		t.Fatalf("expected signed codesign result from mock runner, got %+v", cs)
+	}
+	if len(capturedCalls) != 2 {
+		t.Fatalf("expected 2 codesign invocations, got %d: %v", len(capturedCalls), capturedCalls)
+	}
+	for i, callArgs := range capturedCalls {
+		if len(callArgs) < 2 || callArgs[len(callArgs)-2] != "--" {
+			t.Errorf("codesign call %d missing '--' separator before target path: %v", i, callArgs)
+		}
+		targetArg := callArgs[len(callArgs)-1]
+		if !filepath.IsAbs(targetArg) || !strings.HasSuffix(targetArg, "-weird-target.app") {
+			t.Errorf("codesign call %d target arg = %q, want absolute path ending in -weird-target.app", i, targetArg)
+		}
+	}
 }

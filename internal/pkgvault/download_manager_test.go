@@ -715,4 +715,156 @@ func TestDownloadManagerSSRFBlockingWhenLoopbackDisallowed(t *testing.T) {
 	if !strings.Contains(strings.ToLower(failed.Error), "ssrf") && !strings.Contains(strings.ToLower(failed.Error), "redirect") {
 		t.Errorf("expected SSRF redirect block error, got %q", failed.Error)
 	}
+
+	// IPv6 link-local literals with zone IDs must be rejected immediately at enqueue time
+	// (even with AllowLoopback=true).
+	zoneURLs := []string{
+		"http://[fe80::1%25en0]/payload.exe",
+		"http://[fe80::1%25lo0]:8080/payload.exe",
+		"http://[::1%25lo0]:8080/payload.exe",
+	}
+	for _, zu := range zoneURLs {
+		if _, err := dmProd.Enqueue(DownloadEnqueueRequest{URL: zu}); err == nil {
+			t.Errorf("expected prod enqueue SSRF block for IPv6 zone URL %q", zu)
+		}
+		if _, err := dmLocal.Enqueue(DownloadEnqueueRequest{URL: zu}); err == nil {
+			t.Errorf("expected loopback-allowed enqueue SSRF block for IPv6 zone URL %q", zu)
+		}
+	}
+}
+
+func TestDownloadManagerCrossOriginRedirectStripsCustomHeaders(t *testing.T) {
+	vault, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	var gotTargetAuth, gotTargetCustom, gotTargetUA string
+	targetBase, targetDial := startLocalDownloadTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTargetAuth = r.Header.Get("Authorization")
+		gotTargetCustom = r.Header.Get("X-Custom-Token")
+		gotTargetUA = r.Header.Get("User-Agent")
+		w.Header().Set("Content-Disposition", `attachment; filename="redirected.bin"`)
+		_, _ = w.Write([]byte("redirected-payload-bytes"))
+	}))
+
+	var gotOrigCustom string
+	origBase, origDial := startLocalDownloadTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotOrigCustom = r.Header.Get("X-Custom-Token")
+		http.Redirect(w, r, targetBase+"/artifact.bin", http.StatusFound)
+	}))
+
+	// Route each host:port to its corresponding pipe dialer if in sandbox mode.
+	var combinedDial func(context.Context, string, string) (net.Conn, error)
+	if origDial != nil || targetDial != nil {
+		origHost := strings.TrimPrefix(origBase, "http://")
+		targetHost := strings.TrimPrefix(targetBase, "http://")
+		combinedDial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			switch addr {
+			case origHost:
+				if origDial != nil {
+					return origDial(ctx, network, addr)
+				}
+			case targetHost:
+				if targetDial != nil {
+					return targetDial(ctx, network, addr)
+				}
+			}
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		}
+	}
+
+	dm, err := NewDownloadManager(vault, DownloadManagerConfig{
+		AllowLoopback: true,
+		DialContext:   combinedDial,
+	})
+	if err != nil {
+		t.Fatalf("NewDownloadManager: %v", err)
+	}
+	defer dm.Close()
+
+	autoImportFalse := false
+	task, err := dm.Enqueue(DownloadEnqueueRequest{
+		URL: origBase + "/start",
+		Headers: map[string]string{
+			"Authorization":  "Bearer secret-origin-token",
+			"X-Custom-Token": "top-secret-header",
+		},
+		AutoImport: &autoImportFalse,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	done := waitForDownloadStatus(t, dm, task.ID, DownloadTaskCompleted, 5*time.Second)
+	if done.FilePath == "" {
+		t.Fatal("expected completed FilePath")
+	}
+	if gotOrigCustom != "top-secret-header" {
+		t.Errorf("origin request X-Custom-Token = %q, want top-secret-header", gotOrigCustom)
+	}
+	if gotTargetAuth != "" {
+		t.Errorf("cross-origin redirect leaked Authorization = %q", gotTargetAuth)
+	}
+	if gotTargetCustom != "" {
+		t.Errorf("cross-origin redirect leaked X-Custom-Token = %q", gotTargetCustom)
+	}
+	if gotTargetUA == "" {
+		t.Errorf("expected default User-Agent preserved after cross-origin redirect")
+	}
+}
+
+func TestDownloadManagerAutoImportFailureCleansUpFinalFile(t *testing.T) {
+	baseDir := t.TempDir()
+	vault, err := NewManager(baseDir)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Create a regular file where vault's "desktop" platform directory would be created
+	// so vault.ImportLocal fails after DownloadManager renames .part -> finalPath.
+	blockerPath := filepath.Join(baseDir, "packages", PlatformDesktop)
+	if err := os.RemoveAll(blockerPath); err != nil {
+		t.Fatalf("remove blockerPath: %v", err)
+	}
+	if err := os.WriteFile(blockerPath, []byte("blocker"), 0o600); err != nil {
+		t.Fatalf("create blocker file: %v", err)
+	}
+
+	baseURL, dialFn := startLocalDownloadTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Disposition", `attachment; filename="orphan-check.exe"`)
+		_, _ = w.Write([]byte("MZ-dummy-payload-bytes"))
+	}))
+
+	dm, err := NewDownloadManager(vault, DownloadManagerConfig{
+		AllowLoopback: true,
+		DialContext:   dialFn,
+	})
+	if err != nil {
+		t.Fatalf("NewDownloadManager: %v", err)
+	}
+	defer dm.Close()
+
+	autoImport := true
+	task, err := dm.Enqueue(DownloadEnqueueRequest{
+		URL:        baseURL + "/orphan-check.exe",
+		AutoImport: &autoImport,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+	failed := waitForDownloadStatus(t, dm, task.ID, DownloadTaskFailed, 5*time.Second)
+	if !strings.Contains(strings.ToLower(failed.Error), "auto-import") {
+		t.Errorf("expected auto-import failure error, got %q", failed.Error)
+	}
+	// Verify no orphaned finalPath or .part file remains in downloads directory.
+	entries, err := os.ReadDir(dm.downloadsDir)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("ReadDir downloadsDir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), task.ID) {
+			t.Errorf("found orphaned download file after auto-import failure: %s", e.Name())
+		}
+	}
 }

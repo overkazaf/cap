@@ -139,6 +139,19 @@
   let wxError = ''
   let wxReadSeq = 0
 
+  // Desktop Electron (.asar) Archive Browser state
+  let asarBrowserOpen = false
+  let asarUnpacking = false
+  let asarListing = false
+  let asarReadingEntry = false
+  let asarUnpackResult = null
+  let asarFiles = []
+  let asarSearch = ''
+  let asarSelectedPath = ''
+  let asarEntryContent = ''
+  let asarError = ''
+  let asarReadSeq = 0
+
   // Inline metadata editor state
   let lastEditedId = ''
   let editName = ''
@@ -229,6 +242,7 @@
     : []
 
   $: filteredWxFiles = filterWxFiles(wxFiles, wxSearch)
+  $: filteredAsarFiles = filterWxFiles(asarFiles, asarSearch)
 
   $: selectedLibsToRender = selectedPkg
     ? showAllNativeLibs
@@ -290,13 +304,53 @@
     selectedPkg,
     bindingAction,
     wxListing,
+    asarListing,
     importingHar,
     $t,
   )
 
   $: wxFileName = wxSelectedPath ? wxSelectedPath.split('/').pop() || 'wx-entry.js' : ''
+  $: asarFileName = asarSelectedPath ? asarSelectedPath.split('/').pop() || 'asar-entry.js' : ''
 
-  function buildPkgQuickActions(pkg, curBindingAction, curWxListing, curImportingHar, _t) {
+  function inferMultiPlatformStaticMode(pkg) {
+    if (!pkg) return 'elf'
+    const fmt = String(pkg.format || '').trim().toLowerCase()
+    const fp = String(pkg.file_path || pkg.file_name || '').trim().toLowerCase().replace(/[\\/]+$/, '')
+    if (pkg.platform === 'ios' || fmt === 'ipa' || fp.endsWith('.ipa')) return 'ios'
+    if (
+      fmt === 'exe' ||
+      fmt === 'dll' ||
+      fmt === 'sys' ||
+      fmt === 'ocx' ||
+      fmt === 'pe' ||
+      fp.endsWith('.exe') ||
+      fp.endsWith('.dll') ||
+      fp.endsWith('.sys') ||
+      fp.endsWith('.ocx')
+    ) {
+      return 'pe'
+    }
+    if (
+      fmt === 'app' ||
+      fmt === 'dmg' ||
+      fmt === 'asar' ||
+      fp.endsWith('.app') ||
+      fp.endsWith('.dmg') ||
+      fp.endsWith('.asar')
+    ) {
+      return 'macos'
+    }
+    return 'elf'
+  }
+
+  function isAsarPackage(pkg) {
+    if (!pkg) return false
+    const fmt = String(pkg.format || '').trim().toLowerCase()
+    const fp = String(pkg.file_path || pkg.file_name || '').trim().toLowerCase()
+    return fmt === 'asar' || fp.endsWith('.asar')
+  }
+
+  function buildPkgQuickActions(pkg, curBindingAction, curWxListing, curAsarListing, curImportingHar, _t) {
     if (!pkg) return []
     const busy = Boolean(curBindingAction)
     const swarmAction = {
@@ -341,7 +395,7 @@
         },
       ]
     }
-    if (pkg.platform === 'ios') {
+    if (pkg.platform === 'ios' || inferMultiPlatformStaticMode(pkg) === 'ios') {
       return [
         {
           id: 'ios_analyze',
@@ -400,19 +454,42 @@
         swarmAction,
       ]
     }
-    return [
+    const desktopMode = inferMultiPlatformStaticMode(pkg)
+    const staticLabel =
+      desktopMode === 'pe'
+        ? _t('mp.pkgVault.peStaticReBtn')
+        : desktopMode === 'macos'
+          ? _t('mp.pkgVault.macosStaticReBtn')
+          : _t('pkgVault.pipelineActions.nativeStaticReBtn')
+    const staticIcon = desktopMode === 'pe' ? 'box' : desktopMode === 'macos' ? 'layers' : 'file-code'
+    const actions = [
       {
-        id: 'desktop_r2',
-        label: _t('pkgVault.pipelineActions.nativeStaticReBtn'),
-        icon: 'file-code',
+        id: 'desktop_static',
+        label: staticLabel,
+        icon: staticIcon,
         primary: true,
         tone: 'primary',
-        loading: curBindingAction === 'desktop_r2',
-        disabled: busy && curBindingAction !== 'desktop_r2',
-        onClick: () => handlePipelineAction('desktop_r2'),
+        loading: curBindingAction === 'desktop_static',
+        disabled: busy && curBindingAction !== 'desktop_static',
+        onClick: () => handlePipelineAction('desktop_static'),
       },
-      swarmAction,
     ]
+    if (isAsarPackage(pkg)) {
+      actions.push({
+        id: 'asar_browse',
+        label: _t('mp.pkgVault.browseAsarBtn'),
+        icon: 'folder',
+        primary: true,
+        tone: 'secondary',
+        loading: curAsarListing,
+        onClick: () => {
+          asarBrowserOpen = true
+          if (asarFiles.length === 0) void handleListAsarFiles()
+        },
+      })
+    }
+    actions.push(swarmAction)
+    return actions
   }
 
   // ==================== Helpers ====================
@@ -440,6 +517,18 @@
     wxEntryContent = ''
     wxError = ''
     wxReadSeq += 1
+    // Reset Electron ASAR browser state when switching packages
+    asarBrowserOpen = isAsarPackage(item)
+    asarUnpacking = false
+    asarListing = false
+    asarReadingEntry = false
+    asarUnpackResult = null
+    asarFiles = []
+    asarSearch = ''
+    asarSelectedPath = ''
+    asarEntryContent = ''
+    asarError = ''
+    asarReadSeq += 1
   }
 
   function isHarPackage(pkg) {
@@ -990,10 +1079,11 @@
           binaryPath: bound.file_path || selectedPkg.file_path,
           packageName: bound.package_name || selectedPkg.package_name || '',
         })
-      } else if (action === 'desktop_r2') {
+      } else if (action === 'desktop_static' || action === 'desktop_r2') {
+        const targetMode = inferMultiPlatformStaticMode(bound || selectedPkg)
         openRELab({
           subTab: 'native',
-          nativeMode: 'r2',
+          nativeMode: targetMode,
           binaryPath: bound.file_path || selectedPkg.file_path,
           packageName: bound.package_name || selectedPkg.package_name || '',
         })
@@ -1115,6 +1205,89 @@
     const clean = String(outDir || '').trim()
     if (!clean) return
     await revealPathInSystem(clean)
+  }
+
+  async function handleListAsarFiles() {
+    if (!selectedPkg?.file_path || asarListing) return
+    const app = window?.go?.wailsgui?.App
+    if (typeof app?.ListASARFiles !== 'function') {
+      asarError = translate('mp.pkgVault.asarRpcUnavailable')
+      return
+    }
+    asarBrowserOpen = true
+    asarListing = true
+    asarError = ''
+    try {
+      const files = await app.ListASARFiles(selectedPkg.file_path)
+      if (destroyed) return
+      asarFiles = Array.isArray(files) ? files : []
+    } catch (err) {
+      if (!destroyed) {
+        asarError = safeErrorMessage(err)
+        toast.error(translate('mp.pkgVault.asarListFail', { err: asarError }))
+      }
+    } finally {
+      if (!destroyed) asarListing = false
+    }
+  }
+
+  async function handleUnpackAsar() {
+    if (!selectedPkg?.file_path || asarUnpacking) return
+    const app = window?.go?.wailsgui?.App
+    if (typeof app?.UnpackASAR !== 'function') {
+      asarError = translate('mp.pkgVault.asarRpcUnavailable')
+      return
+    }
+    asarBrowserOpen = true
+    asarUnpacking = true
+    asarError = ''
+    try {
+      const res = await app.UnpackASAR(selectedPkg.file_path)
+      if (destroyed) return
+      asarUnpackResult = res || null
+      toast.success(
+        translate('mp.pkgVault.asarUnpackedToast', {
+          count: res?.file_count ?? 0,
+          name: selectedPkg.name || selectedPkg.file_name,
+        }),
+      )
+      if (asarFiles.length === 0 && typeof app?.ListASARFiles === 'function') {
+        await handleListAsarFiles()
+      }
+    } catch (err) {
+      if (!destroyed) {
+        asarError = safeErrorMessage(err)
+        toast.error(translate('mp.pkgVault.asarUnpackFail', { err: asarError }))
+      }
+    } finally {
+      if (!destroyed) asarUnpacking = false
+    }
+  }
+
+  async function handleSelectAsarEntry(entryPath) {
+    if (!selectedPkg?.file_path || !entryPath) return
+    const app = window?.go?.wailsgui?.App
+    if (typeof app?.ReadASAREntry !== 'function') {
+      asarError = translate('mp.pkgVault.asarRpcUnavailable')
+      return
+    }
+    const seq = ++asarReadSeq
+    asarSelectedPath = entryPath
+    asarReadingEntry = true
+    asarEntryContent = ''
+    asarError = ''
+    try {
+      const text = await app.ReadASAREntry(selectedPkg.file_path, entryPath)
+      if (destroyed || seq !== asarReadSeq) return
+      asarEntryContent = String(text ?? '')
+    } catch (err) {
+      if (!destroyed && seq === asarReadSeq) {
+        asarError = safeErrorMessage(err)
+        toast.error(translate('mp.pkgVault.asarReadFail', { err: asarError }))
+      }
+    } finally {
+      if (!destroyed && seq === asarReadSeq) asarReadingEntry = false
+    }
   }
 
   async function handleInstallToAndroid() {
@@ -2336,6 +2509,130 @@
                       filename={wxFileName}
                       searchable={true}
                       lineNumbers={true}
+                      compact={true}
+                      maxHeight="240px"
+                    />
+                  {/if}
+                {/if}
+              </div>
+            {/if}
+
+            {#if isAsarPackage(selectedPkg) && asarBrowserOpen}
+              <div class="wx-browser-box">
+                <div class="wx-browser-head">
+                  <Icon name="layers" size={12} />
+                  <span>{$t('mp.pkgVault.asarTitle')}</span>
+                </div>
+
+                <div class="wx-controls">
+                  <div class="wx-action-row">
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      icon="box"
+                      loading={asarUnpacking}
+                      on:click={handleUnpackAsar}
+                    >
+                      {asarUnpacking
+                        ? $t('mp.pkgVault.asarUnpackingBtn')
+                        : $t('mp.pkgVault.asarUnpackBtn')}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      icon="list"
+                      loading={asarListing}
+                      on:click={handleListAsarFiles}
+                    >
+                      {asarListing
+                        ? $t('mp.pkgVault.asarListingBtn')
+                        : $t('mp.pkgVault.asarBrowseBtn')}
+                    </Button>
+                  </div>
+                </div>
+
+                {#if asarUnpackResult}
+                  <div class="wx-unpack-result">
+                    <div class="wx-unpack-badges">
+                      <Badge variant="success" size="xs" mono={true}>
+                        {$t('mp.pkgVault.asarUnpackedSummary', { count: asarUnpackResult.file_count ?? 0 })}
+                      </Badge>
+                    </div>
+                    {#if asarUnpackResult.out_dir}
+                      <div class="wx-outdir-row">
+                        <code
+                          class="wx-outdir-path truncate"
+                          class:privacy-blur-target={$privacyConfig.enabled}
+                          title={maskTooltipPath(asarUnpackResult.out_dir, $privacyConfig, { isDir: true })}
+                        >
+                          {maskLocalPath(asarUnpackResult.out_dir, $privacyConfig, { isDir: true })}
+                        </code>
+                        <button
+                          type="button"
+                          class="text-action-btn"
+                          on:click={() => handleOpenWxOutDir(asarUnpackResult.out_dir)}
+                        >
+                          <Icon name="folder" size={11} />
+                          <span>{$t('mp.pkgVault.asarOpenOutDirBtn')}</span>
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if asarError}
+                  <div class="wx-error-box">
+                    <Icon name="alert-circle" size={12} />
+                    <span>{asarError}</span>
+                  </div>
+                {/if}
+
+                {#if asarFiles.length > 0}
+                  <div class="wx-filter-row">
+                    <div class="flex-grow">
+                      <SearchInput
+                        bind:value={asarSearch}
+                        size="xs"
+                        placeholder={$t('mp.pkgVault.asarSearchPlaceholder')}
+                      />
+                    </div>
+                    <span class="wx-count mono tabular-nums">
+                      {filteredAsarFiles.length}/{asarFiles.length}
+                    </span>
+                  </div>
+
+                  <div class="wx-file-list">
+                    {#each filteredAsarFiles.slice(0, 300) as entry (entry.path)}
+                      <button
+                        type="button"
+                        class="wx-file-item"
+                        class:active={asarSelectedPath === entry.path}
+                        on:click={() => handleSelectAsarEntry(entry.path)}
+                      >
+                        <Icon name="file-code" size={11} />
+                        <span class="wx-file-path mono truncate" title={entry.path}>{entry.path}</span>
+                        {#if entry.unpacked}
+                          <Badge variant="info" size="xs" mono={true}>{$t('mp.relab.macos.asar.unpackedTag')}</Badge>
+                        {/if}
+                        <span class="wx-file-size mono tabular-nums">{formatBytesCompact(entry.size)}</span>
+                      </button>
+                    {/each}
+                  </div>
+                {:else if !asarListing && !asarError}
+                  <div class="wx-empty-hint">{$t('mp.pkgVault.asarEmptyFiles')}</div>
+                {/if}
+
+                {#if asarSelectedPath}
+                  {#if asarReadingEntry}
+                    <div class="wx-empty-hint">{$t('mp.pkgVault.asarLoadingEntry')}</div>
+                  {:else}
+                    <CodePayloadViewer
+                      content={asarEntryContent}
+                      title={asarSelectedPath}
+                      filename={asarFileName}
+                      searchable={true}
+                      lineNumbers={true}
+                      privacyMask={true}
                       compact={true}
                       maxHeight="240px"
                     />

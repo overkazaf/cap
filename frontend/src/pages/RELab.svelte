@@ -2,7 +2,7 @@
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/reLab.js'
   import { t, translate, locale } from '../lib/i18n.js'
-  import { reLabState as S, reLabHandoff, pageForSubTab } from '../lib/reLabState.js'
+  import { reLabState as S, reLabHandoff, pageForSubTab, normalizeNativeMode } from '../lib/reLabState.js'
   import { navigate } from '../lib/navigation.js'
   import { openAIHealModal, updateAIHealSession } from '../lib/aiState.js'
   import { activeRECase } from '../lib/notebookState.js'
@@ -12,8 +12,8 @@
   import { hasPrimaryMod, MOD_LABEL } from '../lib/shortcuts.js'
   import { registerCommands } from '../lib/commandPalette.js'
   import { privacyConfig, maskLocalPath, maskTooltipPath } from '../lib/privacyState.js'
-  import { saveTextArtifact, copyTextWithFeedback } from '../lib/exportUtils.js'
-  import { handoffToFrida, handoffTo3DBlackboard, handoffToNote } from '../lib/reHandoff.js'
+  import { saveTextArtifact, copyTextWithFeedback, pickNativePath, revealPathInSystem } from '../lib/exportUtils.js'
+  import { handoffToFrida, handoffTo3DBlackboard, handoffToNote, handoffToCopilot } from '../lib/reHandoff.js'
 
   import Icon from '../components/Icon.svelte'
   import Badge from '../components/Badge.svelte'
@@ -55,11 +55,11 @@
     jadx_path: '',
   }
 
-  // ==================== Sub-Tab 1: Native Binary & Radare2 + iOS + Symbol Bridge ====================
+  // ==================== Sub-Tab 1: Native Binary & Radare2 + iOS + Windows PE + macOS/ASAR + Symbol Bridge ====================
   let binaryPath = S.binaryPath || ''
   let binaryAnalysis = S.binaryAnalysis || null
   let analyzingBinary = false
-  let nativeMode = S.nativeMode || 'r2' // 'r2' | 'ios'
+  let nativeMode = normalizeNativeMode(S.nativeMode) || 'elf' // 'elf' | 'ios' | 'pe' | 'macos'
   let nativeLeftTab = S.nativeLeftTab || 'functions'
   let nativeSearch = S.nativeSearch || ''
   let nativeJniOnly = Boolean(S.nativeJniOnly)
@@ -83,6 +83,28 @@
   let iosTargetOffset = S.iosTargetOffset || ''
   let generatingIOSHarness = false
   let generatingIOSStealth = false
+
+  // Windows PE Static Analyzer
+  let peReport = S.peReport || null
+  let analyzingPE = false
+  let peViewTab = S.peViewTab || 'mitigations' // 'mitigations' | 'sections' | 'imports' | 'exports' | 'endpoints'
+  let peSearch = S.peSearch || ''
+
+  // macOS Bundle & Electron ASAR Analyzer
+  let macReport = S.macReport || null
+  let analyzingMac = false
+  let macViewTab = S.macViewTab || 'overview' // 'overview' | 'entitlements' | 'dylibs' | 'asar'
+  let macDylibSearch = S.macDylibSearch || ''
+  let macAsarPath = S.macAsarPath || ''
+  let macAsarFiles = Array.isArray(S.macAsarFiles) ? S.macAsarFiles : []
+  let macAsarSearch = S.macAsarSearch || ''
+  let macAsarSelected = S.macAsarSelected || ''
+  let macAsarContent = S.macAsarContent || ''
+  let macAsarListing = false
+  let macAsarReading = false
+  let macAsarUnpacking = false
+  let macAsarUnpackResult = S.macAsarUnpackResult || null
+  let macAsarReadSeq = 0
 
   // Symbol Bridge (IDA / Ghidra / JSON)
   let showSymbolBridgeDrawer = false
@@ -455,6 +477,18 @@
     S.iosTargetObjCSelector = iosTargetObjCSelector
     S.iosTargetSymbol = iosTargetSymbol
     S.iosTargetOffset = iosTargetOffset
+    S.peReport = peReport
+    S.peViewTab = peViewTab
+    S.peSearch = peSearch
+    S.macReport = macReport
+    S.macViewTab = macViewTab
+    S.macDylibSearch = macDylibSearch
+    S.macAsarPath = macAsarPath
+    S.macAsarFiles = macAsarFiles
+    S.macAsarSearch = macAsarSearch
+    S.macAsarSelected = macAsarSelected
+    S.macAsarContent = macAsarContent
+    S.macAsarUnpackResult = macAsarUnpackResult
     S.symExportFormat = symExportFormat
     S.symImageBase = symImageBase
     S.symExportOutput = symExportOutput
@@ -672,18 +706,38 @@
   ]
 
   $: nativeModeTabs = [
-    { id: 'r2', label: $t('reLab.native.ios.modeR2'), icon: 'cpu' },
-    { id: 'ios', label: $t('reLab.native.ios.modeIOS'), icon: 'smartphone' },
+    { id: 'elf', label: $t('mp.relab.modes.elf'), icon: 'cpu' },
+    { id: 'ios', label: $t('mp.relab.modes.ios'), icon: 'smartphone' },
+    { id: 'pe', label: $t('mp.relab.modes.pe'), icon: 'box' },
+    { id: 'macos', label: $t('mp.relab.modes.macos'), icon: 'layers' },
   ]
+
+  $: nativePickerExts =
+    nativeMode === 'pe'
+      ? ['exe', 'dll', 'sys', 'ocx']
+      : nativeMode === 'macos'
+        ? ['app', 'asar', 'dmg', 'dylib', 'macho']
+        : nativeMode === 'ios'
+          ? ['ipa', 'dylib', 'macho', 'framework']
+          : ['so', 'elf', 'dylib', 'ipa', 'exe', 'dll', 'asar', 'bin', 'macho']
 
   $: symBridgeTabs = [
     { id: 'export', label: $t('reLab.native.symbolBridge.exportTab') },
     { id: 'import', label: $t('reLab.native.symbolBridge.importTab') },
   ]
 
+  $: iosSwiftSymbols = extractIOSSwiftSymbols(iosReport)
+  $: iosHardeningScore = computeIOSHardeningScore(iosReport)
+  $: iosFairPlayEncrypted = Boolean(iosReport?.fairplay_encrypted || iosReport?.fairplay_encrypted_flag)
+  $: iosPieFlag = Boolean(iosReport?.hardening?.pie ?? iosReport?.pie)
+  $: iosNxFlag = Boolean(iosReport?.hardening?.nx ?? iosReport?.nx)
+  $: iosArcFlag = Boolean(iosReport?.hardening?.arc ?? iosReport?.arc)
+  $: iosCanaryFlag = Boolean(iosReport?.hardening?.stack_canary ?? iosReport?.stack_canary)
+
   $: iosLeftTabs = [
     { id: 'objc_classes', label: $t('reLab.native.ios.tabs.objc_classes'), count: iosReport?.objc_classes?.length || 0 },
     { id: 'objc_selectors', label: $t('reLab.native.ios.tabs.objc_selectors'), count: iosReport?.objc_selectors?.length || 0 },
+    { id: 'swift', label: $t('mp.relab.iosEnhanced.swiftTab'), count: iosSwiftSymbols.length },
     { id: 'exports', label: $t('reLab.native.ios.tabs.exports'), count: iosReport?.exported_symbols?.length || 0 },
     {
       id: 'dylibs',
@@ -691,6 +745,59 @@
       count: (iosReport?.linked_dylibs?.length || 0) + (iosReport?.frameworks?.length || 0),
     },
   ]
+
+  $: peTabs = [
+    { id: 'mitigations', label: $t('mp.relab.pe.tabs.mitigations'), icon: 'shield-check' },
+    { id: 'sections', label: $t('mp.relab.pe.tabs.sections'), icon: 'layers', count: peReport?.sections?.length || 0 },
+    { id: 'imports', label: $t('mp.relab.pe.tabs.imports'), icon: 'link', count: peReport?.imports?.length || 0 },
+    { id: 'exports', label: $t('mp.relab.pe.tabs.exports'), icon: 'code', count: peReport?.exports?.length || 0 },
+    {
+      id: 'endpoints',
+      label: $t('mp.relab.pe.tabs.endpoints'),
+      icon: 'globe',
+      count: (peReport?.endpoints?.length || 0) + (peReport?.strings_sample?.length || 0),
+    },
+  ]
+
+  $: peMetricItems = buildPEMetricItems(peReport, $t)
+  $: peHandoffActions = buildPEHandoffActions(peReport, $t)
+  $: filteredPeImports = filterPEImports(peReport?.imports, peSearch)
+  $: filteredPeExports = filterSimpleStringList(peReport?.exports, peSearch)
+  $: peEndpointsText = Array.isArray(peReport?.endpoints) ? peReport.endpoints.join('\n') : ''
+  $: peStringsText = Array.isArray(peReport?.strings_sample) ? peReport.strings_sample.join('\n') : ''
+  $: peFileStem = String(peReport?.file_name || 'pe-binary').replace(/[^a-zA-Z0-9._-]+/g, '_')
+
+  $: macEntitlementEntries = macReport?.entitlements && typeof macReport.entitlements === 'object'
+    ? Object.entries(macReport.entitlements)
+    : []
+  $: macTabs = [
+    { id: 'overview', label: $t('mp.relab.macos.tabs.overview'), icon: 'shield-check' },
+    {
+      id: 'entitlements',
+      label: $t('mp.relab.macos.tabs.entitlements'),
+      icon: 'key',
+      count: macEntitlementEntries.length,
+    },
+    {
+      id: 'dylibs',
+      label: $t('mp.relab.macos.tabs.dylibs'),
+      icon: 'link',
+      count: (macReport?.frameworks?.length || 0) + (macReport?.dylibs?.length || 0),
+    },
+    {
+      id: 'asar',
+      label: $t('mp.relab.macos.tabs.asar'),
+      icon: 'box',
+      count: macAsarFiles.length > 0 ? macAsarFiles.length : undefined,
+    },
+  ]
+  $: macMetricItems = buildMacMetricItems(macReport, macAsarFiles.length, $t)
+  $: macHandoffActions = buildMacHandoffActions(macReport, macAsarPath, macAsarFiles.length, $t)
+  $: filteredMacFrameworks = filterSimpleStringList(macReport?.frameworks, macDylibSearch)
+  $: filteredMacDylibs = filterSimpleStringList(macReport?.dylibs, macDylibSearch)
+  $: filteredMacAsarFiles = filterAsarEntries(macAsarFiles, macAsarSearch)
+  $: macEndpointsText = Array.isArray(macReport?.endpoints) ? macReport.endpoints.join('\n') : ''
+  $: macAsarFileName = macAsarSelected ? macAsarSelected.split('/').pop() || 'entry.js' : ''
 
   $: nativeLeftTabs = [
     { id: 'functions', label: $t('reLab.native.tabs.functions'), count: nativeFunctions.length },
@@ -1044,9 +1151,11 @@
         ? (iosReport?.objc_classes || [])
         : iosLeftTab === 'objc_selectors'
           ? (iosReport?.objc_selectors || [])
-          : iosLeftTab === 'exports'
-            ? (iosReport?.exported_symbols || [])
-            : [...(iosReport?.linked_dylibs || []), ...(iosReport?.frameworks || [])]
+          : iosLeftTab === 'swift'
+            ? iosSwiftSymbols
+            : iosLeftTab === 'exports'
+              ? (iosReport?.exported_symbols || [])
+              : [...(iosReport?.linked_dylibs || []), ...(iosReport?.frameworks || [])]
     if (!q) return list
     return list.filter((item) => String(item || '').toLowerCase().includes(q))
   })()
@@ -1665,27 +1774,36 @@
     toast.success(translate('reLab.toast.fridaHookPrepared', { target: targetLabel }))
   }
 
-  function isLikelyIOSBinaryPath(path) {
-    const lower = String(path || '').trim().toLowerCase()
-    if (!lower) return false
-    return (
+  function detectNativeModeFromPath(path) {
+    const lower = String(path || '').trim().toLowerCase().replace(/[\\/]+$/, '')
+    if (!lower) return ''
+    if (lower.endsWith('.exe') || lower.endsWith('.dll') || lower.endsWith('.sys') || lower.endsWith('.ocx')) {
+      return 'pe'
+    }
+    if (lower.endsWith('.asar') || lower.endsWith('.dmg') || lower.endsWith('.app') || lower.includes('.app/contents/')) {
+      return 'macos'
+    }
+    if (
       lower.endsWith('.ipa') ||
       lower.endsWith('.dylib') ||
       lower.endsWith('.macho') ||
       lower.endsWith('.framework') ||
+      lower.includes('.framework/') ||
       lower.includes('.app/') ||
-      lower.includes('.app\\') ||
-      lower.includes('.framework/')
-    )
+      lower.includes('.app\\')
+    ) {
+      return 'ios'
+    }
+    if (lower.endsWith('.so') || lower.endsWith('.elf')) {
+      return 'elf'
+    }
+    return ''
   }
 
   function handleBinaryPathPicked(pickedPath) {
-    const p = String(pickedPath || '').trim()
-    if (!p) return
-    if (isLikelyIOSBinaryPath(p)) {
-      nativeMode = 'ios'
-    } else if (p.toLowerCase().endsWith('.so') || p.toLowerCase().endsWith('.elf')) {
-      nativeMode = 'r2'
+    const detected = detectNativeModeFromPath(pickedPath)
+    if (detected) {
+      nativeMode = detected
     }
   }
 
@@ -1695,16 +1813,497 @@
       toast.warning(translate('reLab.toast.enterBinaryFirst'))
       return
     }
-    const lower = p.toLowerCase()
-    if (isLikelyIOSBinaryPath(p)) {
-      nativeMode = 'ios'
-      return analyzeIOSBinary()
+    const detected = detectNativeModeFromPath(p)
+    const targetMode = detected || normalizeNativeMode(nativeMode) || 'elf'
+    nativeMode = targetMode
+    if (targetMode === 'pe') return analyzePEBinary()
+    if (targetMode === 'macos') return analyzeMacTarget()
+    if (targetMode === 'ios') return analyzeIOSBinary()
+    return analyzeBinary()
+  }
+
+  async function pickMacAppBundleDir() {
+    const picked = await pickNativePath({
+      mode: 'dir',
+      title: translate('mp.relab.pickAppDirTitle'),
+    })
+    if (!picked) return
+    binaryPath = picked
+    nativeMode = 'macos'
+    await analyzeMacTarget()
+  }
+
+  function extractIOSSwiftSymbols(rep) {
+    if (!rep) return []
+    const seen = new Set()
+    const out = []
+    const pushAll = (arr) => {
+      if (!Array.isArray(arr)) return
+      for (const item of arr) {
+        const clean = String(
+          typeof item === 'string'
+            ? item
+            : (item?.demangled || item?.name || item?.symbol || ''),
+        ).trim()
+        if (!clean || seen.has(clean)) continue
+        seen.add(clean)
+        out.push(clean)
+      }
     }
-    if (lower.endsWith('.so') || lower.endsWith('.elf')) {
-      nativeMode = 'r2'
-      return analyzeBinary()
+    pushAll(rep.swift?.symbols)
+    pushAll(rep.swift_symbols)
+    pushAll(rep.swift_types)
+    for (const sym of rep.exported_symbols || []) {
+      const s = String(sym || '').trim()
+      if (/^(_?\$s|_?\$S|_T0|_T[A-Z])/.test(s) && !seen.has(s)) {
+        seen.add(s)
+        out.push(s)
+      }
     }
-    return nativeMode === 'ios' ? analyzeIOSBinary() : analyzeBinary()
+    return out
+  }
+
+  function computeIOSHardeningScore(rep) {
+    if (!rep) return 0
+    const explicit = rep.hardening?.score ?? rep.hardening?.hardening_score ?? rep.hardening_score
+    if (typeof explicit === 'number' && Number.isFinite(explicit)) {
+      return Math.max(0, Math.min(100, Math.round(explicit)))
+    }
+    const pie = Boolean(rep.hardening?.pie ?? rep.pie)
+    const nx = Boolean(rep.hardening?.nx ?? rep.nx)
+    const arc = Boolean(rep.hardening?.arc ?? rep.arc)
+    const canary = Boolean(rep.hardening?.stack_canary ?? rep.stack_canary)
+    let score = 0
+    if (pie) score += 30
+    if (nx) score += 25
+    if (arc) score += 20
+    if (canary) score += 25
+    return score
+  }
+
+  function filterSimpleStringList(list, query) {
+    if (!Array.isArray(list)) return []
+    const q = String(query || '').trim().toLowerCase()
+    if (!q) return list
+    return list.filter((item) => String(item || '').toLowerCase().includes(q))
+  }
+
+  function filterPEImports(imports, query) {
+    if (!Array.isArray(imports)) return []
+    const q = String(query || '').trim().toLowerCase()
+    if (!q) return imports
+    const out = []
+    for (const grp of imports) {
+      const dllMatch =
+        String(grp?.dll || '').toLowerCase().includes(q) ||
+        String(grp?.category || '').toLowerCase().includes(q)
+      const fns = Array.isArray(grp?.functions) ? grp.functions : []
+      if (dllMatch) {
+        out.push(grp)
+      } else {
+        const matchedFns = fns.filter((fn) => String(fn || '').toLowerCase().includes(q))
+        if (matchedFns.length > 0) {
+          out.push({ ...grp, functions: matchedFns })
+        }
+      }
+    }
+    return out
+  }
+
+  function filterAsarEntries(list, query) {
+    if (!Array.isArray(list)) return []
+    const q = String(query || '').trim().toLowerCase()
+    if (!q) return list
+    return list.filter((e) => String(e?.path || '').toLowerCase().includes(q))
+  }
+
+  function peEntropyVariant(entropy) {
+    const val = Number(entropy) || 0
+    if (val >= 7.2) return 'danger'
+    if (val >= 6.5) return 'warning'
+    return 'neutral'
+  }
+
+  function formatEntitlementValue(val) {
+    if (val === null || val === undefined) return 'null'
+    if (typeof val === 'boolean' || typeof val === 'number') return String(val)
+    if (typeof val === 'string') return val
+    if (Array.isArray(val)) return val.join(', ')
+    try {
+      return JSON.stringify(val)
+    } catch (_) {
+      return String(val)
+    }
+  }
+
+  function buildPEMetricItems(rep, _t) {
+    if (!rep) return []
+    const score = Number(rep?.mitigations?.hardening_score) || 0
+    const packers = Array.isArray(rep.packers) ? rep.packers.length : 0
+    return [
+      {
+        id: 'arch',
+        icon: 'cpu',
+        label: _t('mp.relab.pe.metrics.arch'),
+        value: rep.arch || 'PE',
+        sub: rep.is_64bit ? '64-bit' : '32-bit',
+        tone: 'accent',
+      },
+      {
+        id: 'hardening',
+        icon: 'shield-check',
+        label: _t('mp.relab.pe.metrics.hardening'),
+        value: `${score}/100`,
+        tone: score >= 75 ? 'success' : score >= 45 ? 'warning' : 'danger',
+      },
+      {
+        id: 'sections',
+        icon: 'layers',
+        label: _t('mp.relab.pe.metrics.sections'),
+        value: rep.sections?.length || 0,
+        tone: 'neutral',
+      },
+      {
+        id: 'imports',
+        icon: 'link',
+        label: _t('mp.relab.pe.metrics.imports'),
+        value: rep.imports?.length || 0,
+        tone: 'info',
+      },
+      {
+        id: 'exports',
+        icon: 'code',
+        label: _t('mp.relab.pe.metrics.exports'),
+        value: rep.exports?.length || 0,
+        tone: 'neutral',
+      },
+      {
+        id: 'packers',
+        icon: 'shield',
+        label: _t('mp.relab.pe.metrics.packers'),
+        value: packers,
+        tone: packers > 0 ? 'warning' : 'success',
+      },
+    ]
+  }
+
+  function buildPEHandoffActions(rep, _t) {
+    if (!rep) return []
+    const summaryText = [
+      `PE: ${rep.file_name} (${rep.arch || 'PE'}, ${rep.is_64bit ? '64-bit' : '32-bit'})`,
+      `Hardening: ${rep.mitigations?.hardening_score ?? 0}/100 | Subsystem: ${rep.subsystem || '—'}`,
+      `Sections: ${rep.sections?.length || 0} | Import DLLs: ${rep.imports?.length || 0} | Exports: ${rep.exports?.length || 0}`,
+      rep.packers?.length ? `Packers: ${rep.packers.join(', ')}` : '',
+      rep.endpoints?.length ? `Endpoints (${rep.endpoints.length}): ${rep.endpoints.slice(0, 8).join(', ')}` : '',
+    ].filter(Boolean).join('\n')
+
+    return [
+      {
+        id: 'pe-pin3d',
+        label: _t('mp.relab.pe.handoff.pin3d'),
+        icon: 'pin',
+        primary: true,
+        onClick: () =>
+          pinFindingTo3DBlackboard({
+            phase: 'static_analysis',
+            kind: 'finding',
+            title: rep.file_name || 'Windows PE',
+            value: `${rep.arch || 'PE'} · score=${rep.mitigations?.hardening_score ?? 0}/100`,
+            detail: summaryText,
+            module: 're-static',
+            artifactPath: rep.file_path || binaryPath,
+          }),
+      },
+      {
+        id: 'pe-note',
+        label: _t('mp.relab.pe.handoff.note'),
+        icon: 'bookmark',
+        primary: true,
+        onClick: () =>
+          handoffToNote({
+            module: 're-static',
+            title: `PE: ${rep.file_name || 'Binary'}`,
+            content: summaryText,
+            category: 'static',
+          }),
+      },
+      {
+        id: 'pe-cipher',
+        label: _t('mp.relab.pe.handoff.askCipher'),
+        icon: 'sparkles',
+        primary: true,
+        onClick: () => handoffToCopilot({ module: 're-static' }),
+      },
+    ]
+  }
+
+  function buildMacMetricItems(rep, asarCount, _t) {
+    if (!rep && asarCount === 0) return []
+    const items = []
+    if (rep) {
+      const arches = Array.isArray(rep.architectures) && rep.architectures.length > 0
+        ? rep.architectures.join(', ')
+        : '—'
+      const cs = rep.code_sign || {}
+      const csValue = !cs.signed
+        ? _t('mp.relab.macos.unsigned')
+        : cs.adhoc
+          ? _t('mp.relab.macos.adhoc')
+          : _t('mp.relab.macos.signed')
+      const score = Number(rep?.mitigations?.hardening_score) || 0
+      items.push(
+        {
+          id: 'arch',
+          icon: 'cpu',
+          label: _t('mp.relab.macos.metrics.arch'),
+          value: arches,
+          sub: rep.is_universal ? _t('mp.relab.macos.universal') : '',
+          tone: 'accent',
+        },
+        {
+          id: 'codesign',
+          icon: cs.signed ? 'shield-check' : 'alert-triangle',
+          label: _t('mp.relab.macos.metrics.codesign'),
+          value: csValue,
+          sub: cs.hardened_runtime ? _t('mp.relab.macos.hardenedRuntime') : '',
+          tone: cs.signed && !cs.adhoc ? 'success' : cs.adhoc ? 'warning' : 'danger',
+        },
+        {
+          id: 'hardening',
+          icon: 'shield',
+          label: _t('mp.relab.macos.metrics.hardening'),
+          value: `${score}/100`,
+          tone: score >= 75 ? 'success' : score >= 45 ? 'warning' : 'danger',
+        },
+        {
+          id: 'frameworks',
+          icon: 'layers',
+          label: _t('mp.relab.macos.metrics.frameworks'),
+          value: rep.frameworks?.length || 0,
+          tone: 'neutral',
+        },
+        {
+          id: 'entitlements',
+          icon: 'key',
+          label: _t('mp.relab.macos.metrics.entitlements'),
+          value: rep.entitlements ? Object.keys(rep.entitlements).length : 0,
+          tone: 'info',
+        },
+      )
+    }
+    items.push({
+      id: 'electron-asar',
+      icon: 'box',
+      label: _t('mp.relab.macos.metrics.electronAsar'),
+      value: (rep?.is_electron || asarCount > 0) ? _t('mp.relab.macos.electron') : _t('mp.relab.macos.nativeApp'),
+      sub: asarCount > 0 ? `${asarCount}` : '',
+      tone: (rep?.is_electron || asarCount > 0) ? 'purple' : 'neutral',
+    })
+    return items
+  }
+
+  function buildMacHandoffActions(rep, asarPathVal, asarCount, _t) {
+    if (!rep && asarCount === 0) return []
+    const title = rep?.app_name || (asarPathVal ? asarPathVal.split(/[\\/]/).pop() : 'macOS / ASAR')
+    const summaryText = [
+      `macOS Target: ${title}`,
+      rep?.bundle_id ? `Bundle ID: ${rep.bundle_id}` : '',
+      rep?.architectures?.length ? `Arch: ${rep.architectures.join(', ')}` : '',
+      rep?.code_sign ? `CodeSign: signed=${rep.code_sign.signed}, hardened=${rep.code_sign.hardened_runtime}, team=${rep.code_sign.team_id || '—'}` : '',
+      asarCount > 0 ? `ASAR Files: ${asarCount}` : '',
+      rep?.endpoints?.length ? `Endpoints (${rep.endpoints.length}): ${rep.endpoints.slice(0, 8).join(', ')}` : '',
+    ].filter(Boolean).join('\n')
+
+    return [
+      {
+        id: 'mac-pin3d',
+        label: _t('mp.relab.macos.handoff.pin3d'),
+        icon: 'pin',
+        primary: true,
+        onClick: () =>
+          pinFindingTo3DBlackboard({
+            phase: 'static_analysis',
+            kind: 'finding',
+            title,
+            value: rep?.bundle_id || title,
+            detail: summaryText,
+            module: 're-static',
+            artifactPath: rep?.bundle_path || asarPathVal || binaryPath,
+          }),
+      },
+      {
+        id: 'mac-note',
+        label: _t('mp.relab.macos.handoff.note'),
+        icon: 'bookmark',
+        primary: true,
+        onClick: () =>
+          handoffToNote({
+            module: 're-static',
+            title: `macOS: ${title}`,
+            content: summaryText,
+            category: 'static',
+          }),
+      },
+      {
+        id: 'mac-cipher',
+        label: _t('mp.relab.macos.handoff.askCipher'),
+        icon: 'sparkles',
+        primary: true,
+        onClick: () => handoffToCopilot({ module: 're-static' }),
+      },
+    ]
+  }
+
+  async function analyzePEBinary() {
+    const app = api()
+    const path = binaryPath.trim()
+    if (!path) {
+      toast.warning(translate('reLab.toast.enterBinaryFirst'))
+      return
+    }
+    if (typeof app?.AnalyzePEBinary !== 'function') {
+      toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    if (analyzingPE) return
+    analyzingPE = true
+    try {
+      const res = await app.AnalyzePEBinary(path)
+      peReport = res || null
+      nativeMode = 'pe'
+      peSearch = ''
+      toast.success(
+        translate('mp.relab.pe.analyzeDone', {
+          name: res?.file_name || path.split(/[\\/]/).pop(),
+          arch: res?.arch || 'PE',
+          sections: res?.sections?.length || 0,
+          imports: res?.imports?.length || 0,
+        }),
+      )
+    } catch (e) {
+      toast.error(translate('mp.relab.pe.analyzeFailed', { err: e?.message || String(e) }))
+    } finally {
+      analyzingPE = false
+    }
+  }
+
+  async function analyzeMacTarget() {
+    const app = api()
+    const path = binaryPath.trim()
+    if (!path) {
+      toast.warning(translate('reLab.toast.enterBinaryFirst'))
+      return
+    }
+    const lower = path.toLowerCase().replace(/[\\/]+$/, '')
+    if (lower.endsWith('.asar')) {
+      nativeMode = 'macos'
+      macAsarPath = path
+      macAsarSelected = ''
+      macAsarContent = ''
+      macAsarUnpackResult = null
+      macViewTab = 'asar'
+      await loadMacAsarFiles(path, false)
+      return
+    }
+    if (typeof app?.AnalyzeMacAppBundle !== 'function') {
+      toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    if (analyzingMac) return
+    analyzingMac = true
+    try {
+      const res = await app.AnalyzeMacAppBundle(path)
+      macReport = res || null
+      nativeMode = 'macos'
+      macDylibSearch = ''
+      macAsarSelected = ''
+      macAsarContent = ''
+      macAsarUnpackResult = null
+      if (res?.asar_path) {
+        macAsarPath = res.asar_path
+        await loadMacAsarFiles(res.asar_path, true)
+      } else {
+        macAsarPath = ''
+        macAsarFiles = []
+      }
+      toast.success(
+        translate('mp.relab.macos.analyzeDone', {
+          name: res?.app_name || path.split(/[\\/]/).pop(),
+          arches: (res?.architectures || []).join(', ') || 'Mach-O',
+        }),
+      )
+    } catch (e) {
+      toast.error(translate('mp.relab.macos.analyzeFailed', { err: e?.message || String(e) }))
+    } finally {
+      analyzingMac = false
+    }
+  }
+
+  async function loadMacAsarFiles(targetPath = macAsarPath, silent = false) {
+    const app = api()
+    const clean = String(targetPath || '').trim()
+    if (!clean || macAsarListing) return
+    if (typeof app?.ListASARFiles !== 'function') {
+      if (!silent) toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    macAsarListing = true
+    try {
+      const files = await app.ListASARFiles(clean)
+      macAsarFiles = Array.isArray(files) ? files : []
+      if (!silent) {
+        toast.success(translate('mp.relab.macos.asarLoadedDone', { count: macAsarFiles.length }))
+      }
+    } catch (e) {
+      if (!silent) {
+        toast.error(translate('mp.relab.macos.asar.browseFail', { err: e?.message || String(e) }))
+      }
+    } finally {
+      macAsarListing = false
+    }
+  }
+
+  async function selectMacAsarEntry(entryPath) {
+    const app = api()
+    if (!macAsarPath || !entryPath) return
+    if (typeof app?.ReadASAREntry !== 'function') {
+      toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    const seq = ++macAsarReadSeq
+    macAsarSelected = entryPath
+    macAsarReading = true
+    macAsarContent = ''
+    try {
+      const content = await app.ReadASAREntry(macAsarPath, entryPath)
+      if (seq !== macAsarReadSeq) return
+      macAsarContent = String(content ?? '')
+    } catch (e) {
+      if (seq === macAsarReadSeq) {
+        toast.error(translate('mp.relab.macos.asar.readFail', { err: e?.message || String(e) }))
+      }
+    } finally {
+      if (seq === macAsarReadSeq) macAsarReading = false
+    }
+  }
+
+  async function unpackMacAsar() {
+    const app = api()
+    if (!macAsarPath || macAsarUnpacking) return
+    if (typeof app?.UnpackASAR !== 'function') {
+      toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    macAsarUnpacking = true
+    try {
+      const res = await app.UnpackASAR(macAsarPath)
+      macAsarUnpackResult = res || null
+      toast.success(translate('mp.relab.macos.asar.unpackedToast', { count: res?.file_count ?? 0 }))
+    } catch (e) {
+      toast.error(translate('mp.relab.macos.asar.unpackFail', { err: e?.message || String(e) }))
+    } finally {
+      macAsarUnpacking = false
+    }
   }
 
   function tooltipForTool(pill, privCfg) {
@@ -1962,7 +2561,7 @@
   function selectIOSTarget(item) {
     if (iosLeftTab === 'objc_classes') iosTargetObjCClass = item
     else if (iosLeftTab === 'objc_selectors') iosTargetObjCSelector = item
-    else if (iosLeftTab === 'exports') iosTargetSymbol = item
+    else if (iosLeftTab === 'exports' || iosLeftTab === 'swift') iosTargetSymbol = item
   }
 
   async function generateUnidbgIOSHarness() {
@@ -3028,7 +3627,7 @@
     if (soPath) {
       binaryPath = soPath
     }
-    nativeMode = 'r2'
+    nativeMode = 'elf'
     goSubTab('native')
     if (soPath && binaryAnalysis?.file_path !== soPath) {
       await analyzeBinary()
@@ -4335,10 +4934,12 @@
       tlsMtlsObsOpts = { ...tlsMtlsObsOpts, package_name: h.packageName }
       dfaScriptCfg = { ...dfaScriptCfg, package_name: h.packageName }
     }
-    if (h.nativeMode === 'ios' || h.nativeMode === 'r2') {
-      nativeMode = h.nativeMode
-    } else if (S.nativeMode && (S.nativeMode === 'ios' || S.nativeMode === 'r2') && h.subTab === 'native') {
-      nativeMode = S.nativeMode
+    const normHandoffMode = normalizeNativeMode(h.nativeMode)
+    const normStoredMode = normalizeNativeMode(S.nativeMode)
+    if (normHandoffMode) {
+      nativeMode = normHandoffMode
+    } else if (normStoredMode && h.subTab === 'native') {
+      nativeMode = normStoredMode
     }
     if (h.iosSearch !== undefined && h.iosSearch !== '') {
       iosSearch = h.iosSearch
@@ -4386,6 +4987,10 @@
     })
     if (nextTab === 'native' && nativeMode === 'ios' && h.binaryPath && iosReport?.file_path !== h.binaryPath) {
       tick().then(() => analyzeIOSBinary())
+    } else if (nextTab === 'native' && nativeMode === 'pe' && h.binaryPath && peReport?.file_path !== h.binaryPath) {
+      tick().then(() => analyzePEBinary())
+    } else if (nextTab === 'native' && nativeMode === 'macos' && h.binaryPath && macReport?.bundle_path !== h.binaryPath && macAsarPath !== h.binaryPath) {
+      tick().then(() => analyzeMacTarget())
     } else if (nextTab === 'exectrace' && h.traceId) {
       tick().then(async () => {
         await loadExecTraces()
@@ -4632,26 +5237,41 @@
               mode="file"
               size="sm"
               icon="file-code"
-              title="Select Binary / .so / Mach-O / .ipa"
-              exts={['so', 'elf', 'dylib', 'ipa', 'bin', 'macho']}
-              placeholder={$t('reLab.native.pathPlaceholder')}
+              title={$t('mp.relab.pathPlaceholder')}
+              exts={nativePickerExts}
+              placeholder={$t('mp.relab.pathPlaceholder')}
               {caseApkPath}
               showReveal={true}
               on:pick={(e) => handleBinaryPathPicked(e.detail.value)}
             />
           </div>
+          {#if nativeMode === 'macos'}
+            <Button
+              variant="secondary"
+              size="sm"
+              icon="folder"
+              title={$t('mp.relab.pickAppDirTitle')}
+              on:click={pickMacAppBundleDir}
+            >
+              {$t('mp.relab.pickAppDir')}
+            </Button>
+          {/if}
           <Button
             variant="primary"
             size="sm"
             icon="search"
-            loading={analyzingBinary || analyzingIOS}
+            loading={analyzingBinary || analyzingIOS || analyzingPE || analyzingMac}
             on:click={smartAnalyzeBinary}
           >
             {analyzingBinary
               ? $t('reLab.native.analyzing')
               : analyzingIOS
                 ? $t('reLab.native.ios.analyzing')
-                : $t('reLab.native.analyzeBtn')}
+                : analyzingPE
+                  ? $t('mp.relab.pe.analyzing')
+                  : analyzingMac
+                    ? $t('mp.relab.macos.analyzing')
+                    : $t('reLab.native.analyzeBtn')}
           </Button>
           <SegmentedTabs
             items={nativeModeTabs}
@@ -4671,7 +5291,7 @@
               <Badge variant="accent" size="xs" mono>{appliedSymbolCount}</Badge>
             {/if}
           </Button>
-          {#if binaryAnalysis && nativeMode === 'r2'}
+          {#if binaryAnalysis && nativeMode === 'elf'}
             <span class="v-sep"></span>
             <REHandoffBar
               size="sm"
@@ -4841,7 +5461,7 @@
                             <td class="bold">{fn.name}{fn.comment ? ` — ${fn.comment}` : ''}</td>
                             <td><Badge variant="info" size="xs" mono>{fn.type || 'function'}</Badge></td>
                             <td>
-                              <Button variant="ghost" size="xs" on:click={() => { nativeMode = 'r2'; inspectFunction(fn.address, fn.name) }}>
+                              <Button variant="ghost" size="xs" on:click={() => { nativeMode = 'elf'; inspectFunction(fn.address, fn.name) }}>
                                 Inspect
                               </Button>
                             </td>
@@ -4853,7 +5473,7 @@
                             <td>{cmt.text}</td>
                             <td><Badge variant="neutral" size="xs" mono>comment</Badge></td>
                             <td>
-                              <Button variant="ghost" size="xs" on:click={() => { nativeMode = 'r2'; inspectFunction(cmt.address, cmt.address) }}>
+                              <Button variant="ghost" size="xs" on:click={() => { nativeMode = 'elf'; inspectFunction(cmt.address, cmt.address) }}>
                                 Inspect
                               </Button>
                             </td>
@@ -4891,8 +5511,8 @@
                 {#if iosReport.is_universal}
                   <Badge variant="purple" size="xs">{$t('reLab.native.ios.universal')}</Badge>
                 {/if}
-                <Badge variant={iosReport.fairplay_encrypted ? 'danger' : 'success'} size="xs" solid={iosReport.fairplay_encrypted} mono>
-                  {iosReport.fairplay_encrypted
+                <Badge variant={iosFairPlayEncrypted ? 'danger' : 'success'} size="xs" solid={iosFairPlayEncrypted} mono>
+                  {iosFairPlayEncrypted
                     ? $t('reLab.native.ios.fairplayEncrypted', { id: iosReport.crypt_id })
                     : $t('reLab.native.ios.fairplayClear')}
                 </Badge>
@@ -4905,10 +5525,17 @@
               <div class="strip-spacer"></div>
 
               <div class="mit-group">
-                <Badge variant={iosReport.pie ? 'success' : 'warning'} size="xs" mono>PIE: {iosReport.pie ? 'ON' : 'OFF'}</Badge>
-                <Badge variant={iosReport.nx ? 'success' : 'danger'} size="xs" mono>NX: {iosReport.nx ? 'ON' : 'OFF'}</Badge>
-                <Badge variant={iosReport.arc ? 'success' : 'warning'} size="xs" mono>{$t('reLab.native.ios.arc')}: {iosReport.arc ? 'ON' : 'OFF'}</Badge>
-                <Badge variant={iosReport.stack_canary ? 'success' : 'warning'} size="xs" mono>{$t('reLab.native.mitigations.canary')}: {iosReport.stack_canary ? 'ON' : 'OFF'}</Badge>
+                <Badge variant={iosHardeningScore >= 75 ? 'success' : iosHardeningScore >= 45 ? 'warning' : 'danger'} size="xs" mono>
+                  {$t('mp.relab.iosEnhanced.hardeningScore')}: {iosHardeningScore}/100
+                </Badge>
+                <Badge variant={iosPieFlag ? 'success' : 'warning'} size="xs" mono>PIE: {iosPieFlag ? 'ON' : 'OFF'}</Badge>
+                <Badge variant={iosNxFlag ? 'success' : 'danger'} size="xs" mono>NX: {iosNxFlag ? 'ON' : 'OFF'}</Badge>
+                <Badge variant={iosArcFlag ? 'success' : 'warning'} size="xs" mono>{$t('reLab.native.ios.arc')}: {iosArcFlag ? 'ON' : 'OFF'}</Badge>
+                <Badge variant={iosCanaryFlag ? 'success' : 'warning'} size="xs" mono>{$t('reLab.native.mitigations.canary')}: {iosCanaryFlag ? 'ON' : 'OFF'}</Badge>
+                {#if iosSwiftSymbols.length > 0 || iosReport.swift?.detected_frameworks?.length > 0}
+                  <Badge variant="purple" size="xs" mono>{$t('mp.relab.iosEnhanced.swiftCount')}: {iosSwiftSymbols.length}</Badge>
+                {/if}
+                <Badge variant="info" size="xs" mono>{$t('mp.relab.iosEnhanced.objcCount')}: {iosReport.objc_classes?.length || 0}</Badge>
                 <span class="v-sep"></span>
                 <REHandoffBar
                   size="xs"
@@ -4991,6 +5618,40 @@
                 <div slot="secondary" class="scroll-workspace">
                   {#if iosReport.summary}
                     <div class="summary-banner cap-card">{iosReport.summary}</div>
+                  {/if}
+
+                  {#if iosReport.swift?.detected_frameworks?.length > 0 || iosReport.swift?.modules?.length > 0 || iosReport.priority_objc_classes?.length > 0}
+                    <div class="section-card cap-card">
+                      <div class="card-head">
+                        <Icon name="sparkles" size={13} />
+                        <span>{$t('mp.relab.iosEnhanced.swiftTab')} / ObjC</span>
+                      </div>
+                      {#if iosReport.swift?.detected_frameworks?.length > 0}
+                        <div class="chip-wrap">
+                          {#each iosReport.swift.detected_frameworks as fw (fw)}
+                            <Badge variant="purple" size="xs" mono>{fw}</Badge>
+                          {/each}
+                        </div>
+                      {/if}
+                      {#if iosReport.swift?.modules?.length > 0}
+                        <div class="chip-wrap">
+                          {#each iosReport.swift.modules.slice(0, 24) as mod (mod)}
+                            <span class="mono-chip">{mod}</span>
+                          {/each}
+                        </div>
+                      {/if}
+                      {#if iosReport.priority_objc_classes?.length > 0}
+                        <div class="chip-wrap">
+                          {#each iosReport.priority_objc_classes.slice(0, 16) as cls (cls)}
+                            <button
+                              type="button"
+                              class="mono-chip"
+                              on:click={() => (iosTargetObjCClass = cls)}
+                            >{cls}</button>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
                   {/if}
 
                   <!-- Unidbg iOS Target Quick Config -->
@@ -5117,6 +5778,532 @@
                   {/if}
                 </div>
               </SplitPane>
+            </div>
+          {/if}
+        {:else if nativeMode === 'pe'}
+          <!-- VIEW: Windows PE Static Analyzer -->
+          {#if !peReport}
+            <div class="scroll-workspace">
+              <EmptyState
+                icon="box"
+                title={$t('mp.relab.pe.emptyTitle')}
+                description={$t('mp.relab.pe.emptyDesc')}
+              >
+                <Button variant="primary" size="sm" icon="box" loading={analyzingPE} on:click={analyzePEBinary}>
+                  {$t('mp.relab.pe.analyzeBtn')}
+                </Button>
+              </EmptyState>
+            </div>
+          {:else}
+            <div class="mp-static-pane">
+              <MetricStrip compact items={peMetricItems}>
+                <svelte:fragment slot="right">
+                  <REHandoffBar size="xs" maxVisible={3} actions={peHandoffActions} />
+                </svelte:fragment>
+              </MetricStrip>
+
+              <div class="mp-subtabs-bar">
+                <SegmentedTabs items={peTabs} bind:active={peViewTab} variant="underline" size="sm" />
+              </div>
+
+              <div class="scroll-workspace">
+                {#if peViewTab === 'mitigations'}
+                  <div class="section-card cap-card">
+                    <div class="card-head">
+                      <Icon name="box" size={13} />
+                      <span>{$t('mp.relab.pe.overviewTitle')}</span>
+                      <Badge variant="accent" size="xs" mono>{peReport.file_name}</Badge>
+                      <span class="meta-text mono tabular-nums">{formatBytes(peReport.file_size)}</span>
+                    </div>
+                    <div class="plist-kv-grid mono">
+                      <div><span class="meta-text">{$t('mp.relab.pe.subsystem')}:</span> <span class="bold">{peReport.subsystem || '—'}</span></div>
+                      <div><span class="meta-text">{$t('mp.relab.pe.entryPoint')}:</span> <span class="accent-txt">{peReport.entry_point || '—'}</span></div>
+                      <div><span class="meta-text">{$t('mp.relab.pe.imageBase')}:</span> <span>{peReport.image_base || '—'}</span></div>
+                      <div><span class="meta-text">{$t('mp.relab.pe.timestamp')}:</span> <span>{peReport.timestamp || '—'}</span></div>
+                    </div>
+                  </div>
+
+                  <div class="section-card cap-card">
+                    <div class="card-head">
+                      <Icon name="shield-check" size={13} />
+                      <span>{$t('mp.relab.pe.mitigationsTitle')}</span>
+                    </div>
+                    <div class="chip-wrap">
+                      <Badge variant={peReport.mitigations?.aslr ? 'success' : 'warning'} size="xs" mono>
+                        {$t('mp.relab.pe.aslr')}: {peReport.mitigations?.aslr ? $t('mp.common.on') : $t('mp.common.off')}
+                      </Badge>
+                      <Badge variant={peReport.mitigations?.high_entropy_va ? 'success' : 'neutral'} size="xs" mono>
+                        {$t('mp.relab.pe.highEntropyVa')}: {peReport.mitigations?.high_entropy_va ? $t('mp.common.on') : $t('mp.common.off')}
+                      </Badge>
+                      <Badge variant={peReport.mitigations?.dep_nx ? 'success' : 'danger'} size="xs" mono>
+                        {$t('mp.relab.pe.depNx')}: {peReport.mitigations?.dep_nx ? $t('mp.common.on') : $t('mp.common.off')}
+                      </Badge>
+                      <Badge variant={peReport.mitigations?.cfg ? 'success' : 'neutral'} size="xs" mono>
+                        {$t('mp.relab.pe.cfg')}: {peReport.mitigations?.cfg ? $t('mp.common.on') : $t('mp.common.off')}
+                      </Badge>
+                      <Badge variant={peReport.mitigations?.no_seh ? 'success' : 'neutral'} size="xs" mono>
+                        {$t('mp.relab.pe.noSeh')}: {peReport.mitigations?.no_seh ? $t('mp.common.on') : $t('mp.common.off')}
+                      </Badge>
+                      <Badge variant={peReport.mitigations?.authenticode_present ? 'success' : 'warning'} size="xs" mono>
+                        {$t('mp.relab.pe.authenticode')}: {peReport.mitigations?.authenticode_present ? $t('mp.common.yes') : $t('mp.common.no')}
+                      </Badge>
+                      {#if peReport.mitigations?.is_dotnet}
+                        <Badge variant="purple" size="xs" mono>{$t('mp.relab.pe.dotnet')}</Badge>
+                      {/if}
+                    </div>
+                  </div>
+
+                  <div class="section-card cap-card">
+                    <div class="card-head">
+                      <Icon name="shield" size={13} />
+                      <span>{$t('mp.relab.pe.packersTitle')}</span>
+                    </div>
+                    {#if peReport.packers?.length > 0}
+                      <div class="chip-wrap">
+                        {#each peReport.packers as packer (packer)}
+                          <Badge variant="warning" size="xs" mono>{packer}</Badge>
+                        {/each}
+                      </div>
+                    {:else}
+                      <span class="meta-text">{$t('mp.relab.pe.noPackers')}</span>
+                    {/if}
+                  </div>
+
+                  {#if peReport.warnings?.length > 0}
+                    <div class="issues-box">
+                      {#each peReport.warnings as w, idx (`pew:${idx}`)}
+                        <div class="issue-line"><Icon name="alert-triangle" size={12} /><span>{w}</span></div>
+                      {/each}
+                    </div>
+                  {/if}
+                {:else if peViewTab === 'sections'}
+                  <div class="section-card cap-card">
+                    <div class="table-wrap">
+                      <table class="data-table mono">
+                        <thead>
+                          <tr>
+                            <th>{$t('mp.relab.pe.secColName')}</th>
+                            <th>{$t('mp.relab.pe.secColVaddr')}</th>
+                            <th>{$t('mp.relab.pe.secColVsize')}</th>
+                            <th>{$t('mp.relab.pe.secColRaw')}</th>
+                            <th>{$t('mp.relab.pe.secColFlags')}</th>
+                            <th>{$t('mp.relab.pe.secColEntropy')}</th>
+                            <th>{$t('mp.relab.pe.secColHint')}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {#each peReport.sections || [] as sec, idx (`pesec:${sec.name}:${idx}`)}
+                            <tr>
+                              <td class="bold accent-txt">{sec.name || '—'}</td>
+                              <td>{sec.virtual_addr || '—'}</td>
+                              <td class="tabular-nums">{formatBytes(sec.virtual_size || 0)}</td>
+                              <td class="tabular-nums">{formatBytes(sec.raw_size || 0)}</td>
+                              <td><Badge variant="neutral" size="xs" mono>{sec.flags || '—'}</Badge></td>
+                              <td>
+                                <Badge variant={peEntropyVariant(sec.entropy)} size="xs" mono>
+                                  {typeof sec.entropy === 'number' ? sec.entropy.toFixed(2) : '—'}
+                                </Badge>
+                              </td>
+                              <td>
+                                {#if sec.packed_hint}
+                                  <Badge variant="warning" size="xs">{$t('mp.relab.pe.packedWarn')}</Badge>
+                                {:else}
+                                  <span class="meta-text">{$t('mp.relab.pe.normalHint')}</span>
+                                {/if}
+                              </td>
+                            </tr>
+                          {/each}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                {:else if peViewTab === 'imports'}
+                  <div class="mp-filter-bar">
+                    <SearchInput bind:value={peSearch} size="xs" placeholder={$t('mp.relab.pe.importsFilterPlaceholder')} />
+                  </div>
+                  {#if filteredPeImports.length === 0}
+                    <EmptyState icon="search" title={$t('mp.relab.pe.noImports')} compact />
+                  {:else}
+                    <div class="mp-dll-grid">
+                      {#each filteredPeImports as grp (`dll:${grp.dll}`)}
+                        <div class="section-card cap-card">
+                          <div class="card-head">
+                            <Icon name="link" size={12} />
+                            <span class="mono bold">{grp.dll}</span>
+                            {#if grp.category}
+                              <Badge variant="info" size="xs" mono>{grp.category}</Badge>
+                            {/if}
+                            <Badge variant="neutral" size="xs" mono>{grp.functions?.length || 0}</Badge>
+                          </div>
+                          <div class="chip-wrap">
+                            {#each (grp.functions || []).slice(0, 80) as fn, idx (`imp:${grp.dll}:${fn}:${idx}`)}
+                              <span class="mono-chip">{fn}</span>
+                            {/each}
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                {:else if peViewTab === 'exports'}
+                  <div class="mp-filter-bar">
+                    <SearchInput bind:value={peSearch} size="xs" placeholder={$t('mp.relab.pe.exportsFilterPlaceholder')} />
+                  </div>
+                  {#if filteredPeExports.length === 0}
+                    <EmptyState icon="code" title={$t('mp.relab.pe.noExports')} compact />
+                  {:else}
+                    <div class="section-card cap-card">
+                      <div class="mp-symbol-list">
+                        {#each filteredPeExports.slice(0, 400) as sym, idx (`exp:${sym}:${idx}`)}
+                          <div class="mp-symbol-row">
+                            <span class="mono truncate" title={sym}>{sym}</span>
+                            <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('ui.copy')} on:click={() => copyTextWithFeedback(sym)} />
+                          </div>
+                        {/each}
+                      </div>
+                    </div>
+                  {/if}
+                {:else if peViewTab === 'endpoints'}
+                  <div class="mp-two-col-stack">
+                    <CodePayloadViewer
+                      title={$t('mp.relab.pe.endpointsTitle')}
+                      content={peEndpointsText}
+                      language="text"
+                      filename={`${peFileStem}-endpoints.txt`}
+                      emptyText={$t('mp.relab.pe.noEndpoints')}
+                      searchable
+                      lineNumbers
+                      maxHeight="260px"
+                      compact
+                    />
+                    <CodePayloadViewer
+                      title={$t('mp.relab.pe.stringsTitle')}
+                      content={peStringsText}
+                      language="text"
+                      filename={`${peFileStem}-strings.txt`}
+                      searchable
+                      lineNumbers
+                      maxHeight="280px"
+                      compact
+                    />
+                  </div>
+                {/if}
+              </div>
+            </div>
+          {/if}
+        {:else if nativeMode === 'macos'}
+          <!-- VIEW: macOS App Bundle & Electron ASAR Lab -->
+          {#if !macReport && macAsarFiles.length === 0}
+            <div class="scroll-workspace">
+              <EmptyState
+                icon="layers"
+                title={$t('mp.relab.macos.emptyTitle')}
+                description={$t('mp.relab.macos.emptyDesc')}
+              >
+                <Button variant="primary" size="sm" icon="layers" loading={analyzingMac} on:click={analyzeMacTarget}>
+                  {$t('mp.relab.macos.analyzeBtn')}
+                </Button>
+                <Button variant="secondary" size="sm" icon="folder" on:click={pickMacAppBundleDir}>
+                  {$t('mp.relab.pickAppDir')}
+                </Button>
+              </EmptyState>
+            </div>
+          {:else}
+            <div class="mp-static-pane">
+              <MetricStrip compact items={macMetricItems}>
+                <svelte:fragment slot="right">
+                  <REHandoffBar size="xs" maxVisible={3} actions={macHandoffActions} />
+                </svelte:fragment>
+              </MetricStrip>
+
+              <div class="mp-subtabs-bar">
+                <SegmentedTabs items={macTabs} bind:active={macViewTab} variant="underline" size="sm" />
+              </div>
+
+              {#if macViewTab === 'asar'}
+                <div class="mp-asar-workspace">
+                  <div class="mp-asar-toolbar cap-card">
+                    <div class="mp-asar-path-col">
+                      <Icon name="box" size={13} />
+                      <span class="meta-text">{$t('mp.relab.macos.asar.pathLabel')}:</span>
+                      {#if macAsarPath}
+                        <code
+                          class="mono truncate mp-path-val"
+                          class:privacy-blur-target={$privacyConfig.enabled}
+                          title={maskTooltipPath(macAsarPath, $privacyConfig, { isDir: false })}
+                        >{maskLocalPath(macAsarPath, $privacyConfig, { isDir: false })}</code>
+                      {:else}
+                        <span class="meta-text">{$t('mp.relab.macos.asar.noAsarHint')}</span>
+                      {/if}
+                    </div>
+                    <div class="mp-asar-actions">
+                      <Button variant="secondary" size="xs" icon="list" disabled={!macAsarPath} loading={macAsarListing} on:click={() => loadMacAsarFiles(macAsarPath, false)}>
+                        {$t('mp.relab.macos.asar.loadFilesBtn')}
+                      </Button>
+                      <Button variant="primary" size="xs" icon="box" disabled={!macAsarPath} loading={macAsarUnpacking} on:click={unpackMacAsar}>
+                        {macAsarUnpacking ? $t('mp.relab.macos.asar.unpackingBtn') : $t('mp.relab.macos.asar.unpackBtn')}
+                      </Button>
+                      {#if macAsarUnpackResult?.out_dir}
+                        <Button
+                          variant="success"
+                          size="xs"
+                          icon="external-link"
+                          on:click={() => revealPathInSystem(macAsarUnpackResult.out_dir)}
+                        >
+                          {$t('mp.relab.macos.asar.revealOutDir')}
+                        </Button>
+                      {/if}
+                    </div>
+                  </div>
+
+                  <div class="pane-fill">
+                    <SplitPane direction="horizontal" initialSize={36} minPrimary={24} minSecondary={40} storageKey="cap.relab.asar.hsplit">
+                      <div slot="primary" class="panel-col surface">
+                        <div class="list-toolbar">
+                          <SearchInput bind:value={macAsarSearch} size="xs" placeholder={$t('mp.relab.macos.asar.searchPlaceholder')} />
+                          <span class="meta-text mono tabular-nums">
+                            {$t('mp.relab.macos.asar.filesCount', { shown: filteredMacAsarFiles.length, total: macAsarFiles.length })}
+                          </span>
+                        </div>
+                        <div class="list-scroll">
+                          {#if filteredMacAsarFiles.length === 0}
+                            <EmptyState icon="search" title={$t('mp.relab.macos.asar.emptyFiles')} compact />
+                          {:else}
+                            {#each filteredMacAsarFiles.slice(0, 500) as entry (entry.path)}
+                              <button
+                                type="button"
+                                class="sym-row"
+                                class:active={macAsarSelected === entry.path}
+                                on:click={() => selectMacAsarEntry(entry.path)}
+                              >
+                                <span class="sym-name mono truncate" title={entry.path}>{entry.path}</span>
+                                <span class="mp-asar-meta mono tabular-nums">
+                                  {#if entry.unpacked}
+                                    <Badge variant="info" size="xs" mono>{$t('mp.relab.macos.asar.unpackedTag')}</Badge>
+                                  {/if}
+                                  <span>{formatBytes(entry.size || 0)}</span>
+                                </span>
+                              </button>
+                            {/each}
+                          {/if}
+                        </div>
+                      </div>
+
+                      <div slot="secondary" class="panel-col mp-asar-viewer-col">
+                        {#if macAsarReading}
+                          <EmptyState icon="refresh" title={$t('mp.relab.macos.asar.loadingEntry')} compact />
+                        {:else}
+                          <CodePayloadViewer
+                            title={macAsarSelected || $t('mp.relab.macos.asar.title')}
+                            content={macAsarContent}
+                            filename={macAsarFileName}
+                            searchable
+                            lineNumbers
+                            privacyMask
+                            maxHeight="100%"
+                          />
+                        {/if}
+                      </div>
+                    </SplitPane>
+                  </div>
+                </div>
+              {:else}
+                <div class="scroll-workspace">
+                  {#if macViewTab === 'overview'}
+                    {#if macReport}
+                      <div class="section-card cap-card">
+                        <div class="card-head">
+                          <Icon name="layers" size={13} />
+                          <span>{$t('mp.relab.macos.bundleMeta')}</span>
+                          {#if macReport.is_universal}
+                            <Badge variant="purple" size="xs">{$t('mp.relab.macos.universal')}</Badge>
+                          {/if}
+                          {#if macReport.is_electron}
+                            <Badge variant="info" size="xs">{$t('mp.relab.macos.electron')}</Badge>
+                          {/if}
+                          {#if macReport.bundle_path}
+                            <div class="strip-spacer"></div>
+                            <Button variant="ghost" size="xs" icon="external-link" on:click={() => revealPathInSystem(macReport.bundle_path)}>
+                              {$t('ui.reveal')}
+                            </Button>
+                          {/if}
+                        </div>
+                        <div class="plist-kv-grid mono">
+                          <div><span class="meta-text">{$t('mp.relab.macos.appName')}:</span> <span class="bold">{macReport.app_name || '—'}</span></div>
+                          <div><span class="meta-text">{$t('mp.relab.macos.bundleId')}:</span> <span class="accent-txt">{macReport.bundle_id || '—'}</span></div>
+                          <div><span class="meta-text">{$t('mp.relab.macos.version')}:</span> <span>{macReport.short_version || macReport.version || '—'}</span></div>
+                          <div><span class="meta-text">{$t('mp.relab.macos.minMacos')}:</span> <span>{macReport.min_macos || '—'}</span></div>
+                          <div><span class="meta-text">{$t('mp.relab.macos.mainBinary')}:</span> <span>{macReport.main_binary || '—'}</span></div>
+                        </div>
+                        {#if macReport.url_schemes?.length > 0}
+                          <div class="fi-note">{$t('mp.relab.macos.urlSchemes')}:</div>
+                          <div class="chip-wrap">
+                            {#each macReport.url_schemes as scheme (scheme)}
+                              <span class="mono-chip">{scheme}://</span>
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
+
+                      <div class="section-card cap-card">
+                        <div class="card-head">
+                          <Icon name="shield-check" size={13} />
+                          <span>{$t('mp.relab.macos.codesignTitle')}</span>
+                          <Badge variant={macReport.code_sign?.signed ? (macReport.code_sign?.adhoc ? 'warning' : 'success') : 'danger'} size="xs" mono>
+                            {!macReport.code_sign?.signed
+                              ? $t('mp.relab.macos.unsigned')
+                              : macReport.code_sign?.adhoc
+                                ? $t('mp.relab.macos.adhoc')
+                                : $t('mp.relab.macos.signed')}
+                          </Badge>
+                          <Badge variant={macReport.code_sign?.hardened_runtime ? 'success' : 'warning'} size="xs" mono>
+                            {$t('mp.relab.macos.hardenedRuntime')}: {macReport.code_sign?.hardened_runtime ? $t('mp.common.on') : $t('mp.common.off')}
+                          </Badge>
+                        </div>
+                        <div class="plist-kv-grid mono">
+                          <div><span class="meta-text">{$t('mp.relab.macos.authority')}:</span> <span>{macReport.code_sign?.authority || '—'}</span></div>
+                          <div><span class="meta-text">{$t('mp.relab.macos.teamId')}:</span> <span>{macReport.code_sign?.team_id || '—'}</span></div>
+                          <div><span class="meta-text">{$t('mp.relab.macos.identifier')}:</span> <span>{macReport.code_sign?.identifier || '—'}</span></div>
+                        </div>
+                        {#if macReport.code_sign?.raw_summary}
+                          <CodePayloadViewer
+                            title={$t('mp.relab.macos.rawSummary')}
+                            content={macReport.code_sign.raw_summary}
+                            language="text"
+                            privacyMask
+                            compact
+                            maxHeight="130px"
+                          />
+                        {/if}
+                      </div>
+
+                      <div class="section-card cap-card">
+                        <div class="card-head">
+                          <Icon name="shield" size={13} />
+                          <span>{$t('mp.relab.macos.mitigationsTitle')}</span>
+                        </div>
+                        <div class="chip-wrap">
+                          <Badge variant={macReport.mitigations?.pie ? 'success' : 'warning'} size="xs" mono>
+                            {$t('mp.relab.macos.pie')}: {macReport.mitigations?.pie ? $t('mp.common.on') : $t('mp.common.off')}
+                          </Badge>
+                          <Badge variant={macReport.mitigations?.arc ? 'success' : 'warning'} size="xs" mono>
+                            {$t('mp.relab.macos.arc')}: {macReport.mitigations?.arc ? $t('mp.common.on') : $t('mp.common.off')}
+                          </Badge>
+                          <Badge variant={macReport.mitigations?.stack_canary ? 'success' : 'warning'} size="xs" mono>
+                            {$t('mp.relab.macos.canary')}: {macReport.mitigations?.stack_canary ? $t('mp.common.on') : $t('mp.common.off')}
+                          </Badge>
+                          <Badge variant={macReport.mitigations?.restrict_segment ? 'success' : 'neutral'} size="xs" mono>
+                            {$t('mp.relab.macos.restrictSeg')}: {macReport.mitigations?.restrict_segment ? $t('mp.common.on') : $t('mp.common.off')}
+                          </Badge>
+                        </div>
+                      </div>
+
+                      {#if macEndpointsText}
+                        <CodePayloadViewer
+                          title={$t('mp.relab.macos.endpointsTitle')}
+                          content={macEndpointsText}
+                          language="text"
+                          filename="macos-endpoints.txt"
+                          searchable
+                          lineNumbers
+                          compact
+                          maxHeight="200px"
+                        />
+                      {/if}
+
+                      {#if macReport.warnings?.length > 0}
+                        <div class="issues-box">
+                          {#each macReport.warnings as w, idx (`macw:${idx}`)}
+                            <div class="issue-line"><Icon name="alert-triangle" size={12} /><span>{w}</span></div>
+                          {/each}
+                        </div>
+                      {/if}
+                    {:else}
+                      <EmptyState icon="layers" title={$t('mp.relab.macos.emptyTitle')} compact />
+                    {/if}
+                  {:else if macViewTab === 'entitlements'}
+                    <div class="section-card cap-card">
+                      <div class="card-head">
+                        <Icon name="lock" size={13} />
+                        <span>{$t('mp.relab.macos.atsTitle')}</span>
+                        <Badge variant={macReport?.ats_allows_arbitrary_loads ? 'warning' : 'success'} size="xs" mono>
+                          {$t('mp.relab.macos.atsArbitrary')}: {macReport?.ats_allows_arbitrary_loads ? $t('mp.common.yes') : $t('mp.common.no')}
+                        </Badge>
+                      </div>
+                      {#if macReport?.ats_exception_domains?.length > 0}
+                        <div class="chip-wrap">
+                          {#each macReport.ats_exception_domains as dom (dom)}
+                            <Badge variant="warning" size="xs" mono>{dom}</Badge>
+                          {/each}
+                        </div>
+                      {:else}
+                        <span class="meta-text">{$t('mp.relab.macos.noAtsExceptions')}</span>
+                      {/if}
+                    </div>
+
+                    <div class="section-card cap-card">
+                      <div class="card-head">
+                        <Icon name="key" size={13} />
+                        <span>{$t('mp.relab.macos.entitlementsTitle')}</span>
+                        <Badge variant="neutral" size="xs" mono>{macEntitlementEntries.length}</Badge>
+                      </div>
+                      {#if macEntitlementEntries.length === 0}
+                        <span class="meta-text">{$t('mp.relab.macos.noEntitlements')}</span>
+                      {:else}
+                        <div class="table-wrap">
+                          <table class="data-table mono">
+                            <tbody>
+                              {#each macEntitlementEntries as [ek, ev] (ek)}
+                                <tr>
+                                  <td class="bold accent-txt">{ek}</td>
+                                  <td>{formatEntitlementValue(ev)}</td>
+                                </tr>
+                              {/each}
+                            </tbody>
+                          </table>
+                        </div>
+                      {/if}
+                    </div>
+                  {:else if macViewTab === 'dylibs'}
+                    <div class="mp-filter-bar">
+                      <SearchInput bind:value={macDylibSearch} size="xs" placeholder={$t('mp.relab.macos.dylibFilterPlaceholder')} />
+                    </div>
+                    <div class="section-card cap-card">
+                      <div class="card-head">
+                        <Icon name="layers" size={13} />
+                        <span>{$t('mp.relab.macos.frameworksTitle', { count: filteredMacFrameworks.length })}</span>
+                      </div>
+                      {#if filteredMacFrameworks.length === 0}
+                        <span class="meta-text">{$t('mp.relab.macos.noItems')}</span>
+                      {:else}
+                        <div class="chip-wrap">
+                          {#each filteredMacFrameworks as fw (fw)}
+                            <span class="mono-chip">{fw}</span>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+
+                    <div class="section-card cap-card">
+                      <div class="card-head">
+                        <Icon name="link" size={13} />
+                        <span>{$t('mp.relab.macos.dylibsTitle', { count: filteredMacDylibs.length })}</span>
+                      </div>
+                      {#if filteredMacDylibs.length === 0}
+                        <span class="meta-text">{$t('mp.relab.macos.noItems')}</span>
+                      {:else}
+                        <div class="mp-symbol-list">
+                          {#each filteredMacDylibs as dl, idx (`macdl:${dl}:${idx}`)}
+                            <div class="mp-symbol-row">
+                              <span class="mono truncate" title={dl}>{dl}</span>
+                              <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('ui.copy')} on:click={() => copyTextWithFeedback(dl)} />
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
             </div>
           {/if}
         {:else}
@@ -12151,5 +13338,123 @@
 
   .jt-plain {
     color: var(--text-primary);
+  }
+
+  /* Multi-Platform Static Binary Views (Windows PE / macOS & ASAR) */
+  .mp-static-pane {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 8px 10px;
+    overflow: hidden;
+  }
+
+  .mp-subtabs-bar {
+    flex-shrink: 0;
+  }
+
+  .mp-filter-bar {
+    max-width: 360px;
+  }
+
+  .mp-dll-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .mp-symbol-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    max-height: 460px;
+    overflow-y: auto;
+  }
+
+  .mp-symbol-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 3px 6px;
+    border-radius: var(--radius-xs);
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+  }
+
+  .mp-symbol-row:hover {
+    background: var(--bg-hover);
+  }
+
+  .mp-two-col-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .mp-asar-workspace {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow: hidden;
+  }
+
+  .mp-asar-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .mp-asar-path-col {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    color: var(--accent);
+  }
+
+  .mp-path-val {
+    font-size: var(--text-xs);
+    color: var(--text-primary);
+  }
+
+  .mp-asar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .mp-asar-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .mp-asar-viewer-col {
+    padding: 8px;
+    overflow: hidden;
+  }
+
+  .mp-asar-viewer-col :global(.code-viewer) {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .mp-asar-viewer-col :global(.viewer-body) {
+    flex: 1;
+    min-height: 0;
   }
 </style>

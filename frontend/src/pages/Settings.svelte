@@ -27,6 +27,8 @@
   import Kbd from '../components/Kbd.svelte'
   import PathPickerInput from '../components/ui/PathPickerInput.svelte'
   import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
+  import MetricStrip from '../components/ui/MetricStrip.svelte'
+  import CollapsibleDrawer from '../components/ui/CollapsibleDrawer.svelte'
   import AISettingsPanel from '../components/AISettingsPanel.svelte'
   import NotifySettingsPanel from '../components/NotifySettingsPanel.svelte'
 
@@ -67,6 +69,13 @@
   let probeResults = {}
   let probingKeys = {}
   let probingGroup = ''
+
+  // Multi-Platform Toolkits (Windows / macOS / iOS) probe state
+  let mpDesktopProbe = null
+  let mpIosProbe = null
+  let mpProbing = false
+  let mpDetailsOpen = false
+  let mpAutoProbed = false
 
   $: androidToolRows = [
     {
@@ -550,6 +559,96 @@
     } finally {
       probingGroup = ''
     }
+  }
+
+  async function probeMultiPlatformToolkits(silent = false) {
+    const app = api()
+    const hasDesktop = typeof app?.ProbeDesktopToolchain === 'function'
+    const hasIos = typeof app?.ProbeIOSToolchain === 'function'
+    if (!hasDesktop && !hasIos) {
+      if (!silent) toast.info(translate('mp.common.rpcUnavailable'))
+      return
+    }
+    if (mpProbing) return
+    mpProbing = true
+    try {
+      const [desk, ios] = await Promise.all([
+        hasDesktop ? app.ProbeDesktopToolchain().catch(() => null) : Promise.resolve(null),
+        hasIos ? app.ProbeIOSToolchain().catch(() => null) : Promise.resolve(null),
+      ])
+      if (desk) mpDesktopProbe = desk
+      if (ios) mpIosProbe = ios
+      if (!silent && (desk || ios)) {
+        mpDetailsOpen = true
+        toast.info(
+          translate('mp.settings.probeDone', {
+            deskReady: desk?.ready_count ?? 0,
+            deskTotal: desk?.total_count ?? 0,
+            iosReady: ios?.ready_count ?? 0,
+            iosTotal: ios?.total_count ?? 0,
+          }),
+        )
+      }
+    } finally {
+      mpProbing = false
+    }
+  }
+
+  function buildMpMetricItems(desk, ios, _t) {
+    const items = []
+    const hostOs = desk?.host_os || ios?.host_os || ''
+    if (hostOs) {
+      items.push({
+        id: 'host',
+        icon: 'cpu',
+        label: _t('mp.settings.metricHost'),
+        value: hostOs,
+        sub: desk?.host_arch || '',
+        tone: 'neutral',
+      })
+    }
+    if (desk) {
+      const r = Number(desk.ready_count) || 0
+      const tot = Number(desk.total_count) || (Array.isArray(desk.tools) ? desk.tools.length : 0)
+      items.push({
+        id: 'desktop',
+        icon: 'layers',
+        label: _t('mp.settings.metricDesktop'),
+        value: `${r}/${tot}`,
+        tone: tot > 0 && r >= tot ? 'success' : r > 0 ? 'warning' : 'danger',
+      })
+    }
+    if (ios) {
+      const r = Number(ios.ready_count) || 0
+      const tot = Number(ios.total_count) || (Array.isArray(ios.tools) ? ios.tools.length : 0)
+      items.push({
+        id: 'ios',
+        icon: 'smartphone',
+        label: _t('mp.settings.metricIos'),
+        value: `${r}/${tot}`,
+        tone: tot > 0 && r >= tot ? 'success' : r > 0 ? 'warning' : 'danger',
+      })
+      const capLabels = []
+      if (ios.usb_ready) capLabels.push(_t('mp.capture.ios.caps.usb'))
+      if (ios.sim_ready) capLabels.push(_t('mp.capture.ios.caps.sim'))
+      if (ios.macho_ready) capLabels.push(_t('mp.capture.ios.caps.macho'))
+      if (ios.frida_ready) capLabels.push(_t('mp.capture.ios.caps.frida'))
+      items.push({
+        id: 'ios-caps',
+        icon: 'shield-check',
+        label: _t('mp.settings.metricIosCaps'),
+        value: `${capLabels.length}/4`,
+        sub: capLabels.join(' · '),
+        tone: capLabels.length >= 3 ? 'success' : capLabels.length > 0 ? 'info' : 'neutral',
+      })
+    }
+    return items
+  }
+
+  $: mpMetricItems = buildMpMetricItems(mpDesktopProbe, mpIosProbe, $t)
+  $: if (activeSection === 'relab_gateway' && !mpAutoProbed && !mpProbing) {
+    mpAutoProbed = true
+    void probeMultiPlatformToolkits(true)
   }
 
   async function loadAll() {
@@ -1247,6 +1346,158 @@
               </div>
             </div>
           {/each}
+        </div>
+
+        <!-- Multi-Platform Toolkits Probe (Windows / macOS / iOS) -->
+        <div class="pref-card cap-card">
+          <div class="pref-card-head">
+            <div>
+              <div class="pref-title">{$t('mp.settings.mpTitle')}</div>
+              <div class="pref-desc">{$t('mp.settings.mpDesc')}</div>
+            </div>
+            <div class="card-head-actions">
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="radar"
+                loading={mpProbing}
+                on:click={() => probeMultiPlatformToolkits(false)}
+              >
+                {mpProbing ? $t('mp.settings.probing') : $t('mp.settings.probeBtn')}
+              </Button>
+              {#if mpDesktopProbe || mpIosProbe}
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  icon={mpDetailsOpen ? 'chevron-up' : 'chevron-down'}
+                  on:click={() => (mpDetailsOpen = !mpDetailsOpen)}
+                >
+                  {mpDetailsOpen ? $t('ui.collapse') : $t('ui.expand')}
+                </Button>
+              {/if}
+            </div>
+          </div>
+
+          {#if mpMetricItems.length > 0}
+            <MetricStrip compact items={mpMetricItems} />
+          {:else}
+            <div class="pref-desc">{$t('mp.settings.noProbeYet')}</div>
+          {/if}
+
+          <CollapsibleDrawer
+            bind:open={mpDetailsOpen}
+            title={$t('mp.settings.mpTitle')}
+            icon="layers"
+            compact
+            bordered={false}
+          >
+            <div class="mp-probe-groups">
+              {#if mpDesktopProbe}
+                <div class="mp-probe-group">
+                  <div class="mp-group-head">
+                    <span class="mp-group-title">{$t('mp.settings.desktopGroup')}</span>
+                    <Badge
+                      variant={mpDesktopProbe.ready_count >= mpDesktopProbe.total_count && mpDesktopProbe.total_count > 0 ? 'success' : 'warning'}
+                      size="xs"
+                      mono
+                    >
+                      {mpDesktopProbe.ready_count}/{mpDesktopProbe.total_count}
+                    </Badge>
+                  </div>
+                  <div class="mp-tool-grid">
+                    {#each mpDesktopProbe.tools || [] as tool (`desk:${tool.name}`)}
+                      <div class="mp-tool-row" class:missing={!tool.found}>
+                        <div class="mp-tool-top">
+                          <div class="mp-tool-name-wrap">
+                            <Icon name={tool.found ? 'check-circle' : 'alert-circle'} size={12} />
+                            <span class="mp-tool-name mono">{tool.name}</span>
+                            {#if tool.category}
+                              <Badge variant="neutral" size="xs" mono>{tool.category}</Badge>
+                            {/if}
+                          </div>
+                          <Badge variant={tool.found ? 'success' : 'warning'} size="xs">
+                            {tool.found ? (tool.version || $t('mp.common.ready')) : $t('mp.common.missing')}
+                          </Badge>
+                        </div>
+                        {#if tool.found && tool.path}
+                          <div
+                            class="mp-tool-meta mono truncate"
+                            title={maskTooltipPath(tool.path, $privacyConfig, { isDir: false })}
+                          >
+                            {maskLocalPath(tool.path, $privacyConfig, { isDir: false })}
+                          </div>
+                        {:else if !tool.found && tool.install_hint}
+                          <div class="mp-hint-row">
+                            <code class="mp-hint-code mono truncate" title={tool.install_hint}>{tool.install_hint}</code>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon="copy"
+                              iconOnly
+                              title={$t('mp.settings.copyHint')}
+                              on:click={() => copyTextWithFeedback(tool.install_hint)}
+                            />
+                          </div>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
+              {#if mpIosProbe}
+                <div class="mp-probe-group">
+                  <div class="mp-group-head">
+                    <span class="mp-group-title">{$t('mp.settings.iosGroup')}</span>
+                    <div class="mp-cap-badges">
+                      <Badge variant={mpIosProbe.usb_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.usb')}</Badge>
+                      <Badge variant={mpIosProbe.sim_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.sim')}</Badge>
+                      <Badge variant={mpIosProbe.macho_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.macho')}</Badge>
+                      <Badge variant={mpIosProbe.frida_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.frida')}</Badge>
+                    </div>
+                  </div>
+                  <div class="mp-tool-grid">
+                    {#each mpIosProbe.tools || [] as tool (`ios:${tool.name}`)}
+                      <div class="mp-tool-row" class:missing={!tool.found}>
+                        <div class="mp-tool-top">
+                          <div class="mp-tool-name-wrap">
+                            <Icon name={tool.found ? 'check-circle' : 'alert-circle'} size={12} />
+                            <span class="mp-tool-name mono">{tool.name}</span>
+                            {#if tool.category}
+                              <Badge variant="neutral" size="xs" mono>{tool.category}</Badge>
+                            {/if}
+                          </div>
+                          <Badge variant={tool.found ? 'success' : 'warning'} size="xs">
+                            {tool.found ? (tool.version || $t('mp.common.ready')) : $t('mp.common.missing')}
+                          </Badge>
+                        </div>
+                        {#if tool.found && tool.path}
+                          <div
+                            class="mp-tool-meta mono truncate"
+                            title={maskTooltipPath(tool.path, $privacyConfig, { isDir: false })}
+                          >
+                            {maskLocalPath(tool.path, $privacyConfig, { isDir: false })}
+                          </div>
+                        {:else if !tool.found && tool.install_hint}
+                          <div class="mp-hint-row">
+                            <code class="mp-hint-code mono truncate" title={tool.install_hint}>{tool.install_hint}</code>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon="copy"
+                              iconOnly
+                              title={$t('mp.settings.copyHint')}
+                              on:click={() => copyTextWithFeedback(tool.install_hint)}
+                            />
+                          </div>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+            </div>
+          </CollapsibleDrawer>
         </div>
 
         <div class="pref-card cap-card">
@@ -2403,5 +2654,108 @@
 
   .probe-status-line.err {
     color: var(--status-danger);
+  }
+
+  .mp-probe-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .mp-probe-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .mp-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .mp-group-title {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .mp-cap-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .mp-tool-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .mp-tool-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    min-width: 0;
+  }
+
+  .mp-tool-row.missing {
+    border-color: var(--status-warning-border);
+  }
+
+  .mp-tool-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .mp-tool-name-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    color: var(--status-success);
+  }
+
+  .mp-tool-row.missing .mp-tool-name-wrap {
+    color: var(--status-warning);
+  }
+
+  .mp-tool-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .mp-tool-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .mp-hint-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .mp-hint-code {
+    flex: 1;
+    min-width: 0;
+    font-size: 10.5px;
+    color: var(--text-secondary);
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
   }
 </style>

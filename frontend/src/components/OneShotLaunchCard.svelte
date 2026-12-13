@@ -1,5 +1,5 @@
 <script>
-  import { onDestroy, tick } from 'svelte'
+  import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/oneShotIntel.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { activeRECase } from '../lib/notebookState.js'
@@ -8,7 +8,7 @@
   import { aiDrawerFullscreen } from '../lib/aiSwarmState.js'
   import { breakthroughDossier } from '../lib/breakthroughState.js'
   import { selectedAgentSkillIds } from '../lib/reHarnessState.js'
-  import { pkgVaultItems } from '../lib/pkgVaultState.js'
+  import { pkgVaultItems, refreshPackages } from '../lib/pkgVaultState.js'
   import { pipelineHubTab } from '../lib/pipelineState.js'
   import { activeTargetPlatform } from '../lib/platformWorkflow.js'
   import {
@@ -18,11 +18,13 @@
     maskPathsInText,
   } from '../lib/privacyState.js'
   import { formatBytes } from '../lib/format.js'
-  import { copyTextWithFeedback } from '../lib/exportUtils.js'
+  import { copyTextWithFeedback, pickNativePath } from '../lib/exportUtils.js'
   import { toast } from '../lib/toast.js'
   import {
     INTEL_SOURCES,
     DEFAULT_ONESHOT_INTEL_POLICY,
+    MAX_ONESHOT_IMAGES,
+    MAX_ONESHOT_IMAGE_BYTES,
     createDefaultIntelPolicy,
     normalizeIntelPolicy,
     toggleIntelSource,
@@ -33,13 +35,19 @@
     searchExternalIntel,
     fetchExternalIntelDoc,
     startOneShotReverse,
+    validateImageAttachment,
+    formatBytesCompact,
+    hasReadLocalImageRpc,
+    readLocalImageBase64,
   } from '../lib/intelState.js'
+  import { activeDownloadCount, initDownloadListeners } from '../lib/pkgDownloadState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
   import SegmentedTabs from './ui/SegmentedTabs.svelte'
   import CollapsibleDrawer from './ui/CollapsibleDrawer.svelte'
   import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
   import ToggleSwitch from './ui/ToggleSwitch.svelte'
+  import PackageDownloadManager from './PackageDownloadManager.svelte'
 
   export let embedded = false
 
@@ -47,6 +55,7 @@
   let goalInputEl = null
   let cardEl = null
   let intelMenuEl = null
+  let fileInputEl = null
   let intelPopoverOpen = false
 
   let goal = ''
@@ -54,8 +63,17 @@
   let intelPolicy = createDefaultIntelPolicy()
 
   // Optional target binding: '' = follow active case (if any), 'none' = explicit goal-only,
-  // or 'pkg:<id>' = bound Package Vault item
+  // 'pkg:<id>' = bound Package Vault item, or 'dl:<id>' = bound direct downloaded package
   let bindingChoice = ''
+  let downloadedTarget = null
+  let downloadDrawerOpen = false
+
+  // Multimodal visual screenshot context state
+  let contextImages = []
+  let dragDepth = 0
+  let dragActive = false
+  let lightboxImage = null
+  let imageSeq = 0
 
   // Inline Preview Intel drawer state
   let previewOpen = false
@@ -66,9 +84,18 @@
   let selectedIntelMap = {} // key -> normalized IntelItem
   let activeDocUrl = ''
   let docCache = {} // url -> { loading, data, error }
+  let unsubDownloadListener = null
+
+  onMount(() => {
+    unsubDownloadListener = initDownloadListeners()
+  })
 
   onDestroy(() => {
     destroyed = true
+    if (typeof unsubDownloadListener === 'function') {
+      unsubDownloadListener()
+      unsubDownloadListener = null
+    }
   })
 
   export async function focusGoal() {
@@ -87,10 +114,19 @@
     bindingChoice = ''
   }
 
-  $: boundTarget = resolveBoundTarget(bindingChoice, $activeRECase, vaultList, $activeTargetPlatform)
+  $: boundTarget = resolveBoundTarget(
+    bindingChoice,
+    $activeRECase,
+    vaultList,
+    $activeTargetPlatform,
+    downloadedTarget,
+  )
   $: hasAnyTargetBinding = Boolean(
     boundTarget.targetApk || boundTarget.targetPath || boundTarget.packageName || boundTarget.targetSo,
   )
+  $: canAddMoreImages = contextImages.length < MAX_ONESHOT_IMAGES
+  $: nativeImagePickerAvailable = hasReadLocalImageRpc()
+  $: defaultDownloadPlatform = mapToDownloadPlatform($activeTargetPlatform)
 
   $: selectedIntelList = Object.values(selectedIntelMap)
   $: selectedIntelCount = selectedIntelList.length
@@ -111,6 +147,12 @@
     },
   ]
 
+  function mapToDownloadPlatform(activePlatform) {
+    const clean = String(activePlatform || '').trim().toLowerCase()
+    if (clean === 'android' || clean === 'ios' || clean === 'miniapp') return clean
+    return 'auto'
+  }
+
   function handleWindowClick(e) {
     if (intelPopoverOpen && intelMenuEl && !intelMenuEl.contains(e.target)) {
       intelPopoverOpen = false
@@ -118,8 +160,14 @@
   }
 
   function handleWindowKeydown(e) {
-    if (intelPopoverOpen && e.key === 'Escape') {
-      intelPopoverOpen = false
+    if (e.key === 'Escape') {
+      if (lightboxImage) {
+        lightboxImage = null
+        return
+      }
+      if (intelPopoverOpen) {
+        intelPopoverOpen = false
+      }
     }
   }
 
@@ -138,7 +186,7 @@
     return false
   }
 
-  function resolveBoundTarget(choice, activeCase, vaultItems, activePlatform = 'android') {
+  function resolveBoundTarget(choice, activeCase, vaultItems, activePlatform = 'android', dlTarget = null) {
     const defaultPlatform = String(activePlatform || 'android').trim().toLowerCase() || 'android'
     if (choice === 'none') {
       return {
@@ -150,6 +198,21 @@
         targetSo: '',
         platform: defaultPlatform,
         source: 'none',
+      }
+    }
+    if (choice && choice.startsWith('dl:') && dlTarget && dlTarget.id === choice.slice(3)) {
+      const dlPlatform = String(dlTarget.platform || '').trim().toLowerCase() || defaultPlatform
+      const rawPath = String(dlTarget.targetPath || '').trim()
+      const isAndroid = isAndroidPackageTarget(rawPath, dlPlatform)
+      return {
+        label: String(dlTarget.label || baseFileName(rawPath)).trim(),
+        targetApk: isAndroid ? rawPath : '',
+        targetPath: rawPath,
+        packageId: '',
+        packageName: '',
+        targetSo: '',
+        platform: dlPlatform,
+        source: 'download',
       }
     }
     if (choice && choice.startsWith('pkg:')) {
@@ -272,6 +335,7 @@
   }
 
   function clearBinding() {
+    downloadedTarget = null
     bindingChoice = hasActiveCaseTarget ? 'none' : ''
   }
 
@@ -414,6 +478,7 @@
         include_dynamic: includeDynamic,
         intel_policy: effectivePolicy,
         selected_intel: selectedIntelList,
+        context_images: contextImages,
         role_models: {},
         skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
         locale: $locale,
@@ -432,6 +497,284 @@
     } finally {
       if (!destroyed) launching = false
     }
+  }
+
+  function readFileAsDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      if (typeof FileReader === 'undefined') {
+        reject(new Error('FileReader unavailable'))
+        return
+      }
+      const reader = new FileReader()
+      reader.onload = () => resolve(String(reader.result || ''))
+      reader.onerror = () => reject(reader.error || new Error('File read failed'))
+      reader.readAsDataURL(file)
+    })
+  }
+
+  function readImageDimensions(dataUrl) {
+    return new Promise((resolve) => {
+      if (typeof Image === 'undefined' || !dataUrl) {
+        resolve({ width: 0, height: 0 })
+        return
+      }
+      const img = new Image()
+      img.onload = () => resolve({ width: img.naturalWidth || 0, height: img.naturalHeight || 0 })
+      img.onerror = () => resolve({ width: 0, height: 0 })
+      img.src = dataUrl
+    })
+  }
+
+  function showImageValidationToast(code, name) {
+    const label = name || 'image'
+    if (code === 'max_count') {
+      toast.warning(translate('oneShotIntel.card.imageMaxToast', { max: MAX_ONESHOT_IMAGES }))
+    } else if (code === 'too_large') {
+      toast.warning(
+        translate('oneShotIntel.card.imageTooLargeToast', {
+          name: label,
+          limit: formatBytesCompact(MAX_ONESHOT_IMAGE_BYTES),
+        }),
+      )
+    } else if (code === 'unsupported_mime') {
+      toast.warning(translate('oneShotIntel.card.imageUnsupportedToast', { name: label }))
+    } else {
+      toast.error(translate('oneShotIntel.card.imageReadFailedToast', { error: label }))
+    }
+  }
+
+  async function addImageFiles(rawFiles) {
+    const files = Array.from(rawFiles || []).filter(Boolean)
+    if (files.length === 0) return
+
+    let addedCount = 0
+    for (const file of files) {
+      if (destroyed) return
+      if (contextImages.length >= MAX_ONESHOT_IMAGES) {
+        showImageValidationToast('max_count', file.name)
+        break
+      }
+      try {
+        const dataUrl = await readFileAsDataUrl(file)
+        if (destroyed) return
+        const dims = await readImageDimensions(dataUrl)
+        if (destroyed) return
+        const candidateName =
+          String(file.name || '').trim() || `clipboard-${contextImages.length + 1}.png`
+        const res = validateImageAttachment(
+          {
+            id: `img-${Date.now()}-${++imageSeq}`,
+            name: candidateName,
+            mime_type: file.type || '',
+            data_base64: dataUrl,
+            path: '',
+            width: dims.width,
+            height: dims.height,
+            size_bytes: file.size || 0,
+            note: '',
+          },
+          contextImages.length,
+        )
+        if (!res.ok) {
+          showImageValidationToast(res.code, candidateName)
+          continue
+        }
+        contextImages = [...contextImages, res.item]
+        addedCount += 1
+      } catch (err) {
+        if (!destroyed) {
+          toast.error(
+            translate('oneShotIntel.card.imageReadFailedToast', {
+              error: err?.message || String(err || 'unknown'),
+            }),
+          )
+        }
+      }
+    }
+
+    if (addedCount > 0 && !destroyed) {
+      toast.success(translate('oneShotIntel.card.imageAddedToast', { count: addedCount }))
+    }
+  }
+
+  function handlePaste(e) {
+    const dt = e?.clipboardData
+    if (!dt) return
+    const imageFiles = []
+    if (dt.items && dt.items.length > 0) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === 'file' && String(item.type || '').startsWith('image/')) {
+          const f = item.getAsFile()
+          if (f) imageFiles.push(f)
+        }
+      }
+    } else if (dt.files && dt.files.length > 0) {
+      for (const f of Array.from(dt.files)) {
+        if (String(f.type || '').startsWith('image/')) {
+          imageFiles.push(f)
+        }
+      }
+    }
+    if (imageFiles.length > 0) {
+      e.preventDefault()
+      void addImageFiles(imageFiles)
+    }
+  }
+
+  function isFileDragEvent(e) {
+    const types = e?.dataTransfer?.types
+    if (!types) return false
+    return Array.from(types).includes('Files')
+  }
+
+  function handleDragEnter(e) {
+    if (!isFileDragEvent(e)) return
+    e.preventDefault()
+    dragDepth += 1
+    dragActive = true
+  }
+
+  function handleDragOver(e) {
+    if (!isFileDragEvent(e)) return
+    e.preventDefault()
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy'
+    }
+    dragActive = true
+  }
+
+  function handleDragLeave(e) {
+    if (!dragActive) return
+    if (e) e.preventDefault()
+    dragDepth = Math.max(0, dragDepth - 1)
+    if (dragDepth === 0) {
+      dragActive = false
+    }
+  }
+
+  function handleDrop(e) {
+    dragDepth = 0
+    dragActive = false
+    if (!e?.dataTransfer?.files || e.dataTransfer.files.length === 0) return
+    e.preventDefault()
+    void addImageFiles(e.dataTransfer.files)
+  }
+
+  function handleAddScreenshotClick() {
+    if (!canAddMoreImages) {
+      showImageValidationToast('max_count', '')
+      return
+    }
+    if (fileInputEl && typeof fileInputEl.click === 'function') {
+      try {
+        fileInputEl.click()
+        return
+      } catch (_) {}
+    }
+    void handlePickLocalImage()
+  }
+
+  function handleFileInputChange(e) {
+    const input = e?.currentTarget
+    const files = input?.files
+    if (files && files.length > 0) {
+      void addImageFiles(files)
+    }
+    if (input) {
+      input.value = ''
+    }
+  }
+
+  async function handlePickLocalImage() {
+    if (!canAddMoreImages) {
+      showImageValidationToast('max_count', '')
+      return
+    }
+    const selectedPath = await pickNativePath({
+      mode: 'file',
+      title: translate('oneShotIntel.card.addScreenshotBtn'),
+      exts: ['png', 'jpg', 'jpeg', 'webp', 'gif'],
+    })
+    if (!selectedPath || destroyed) return
+    try {
+      const item = await readLocalImageBase64(selectedPath, contextImages.length)
+      if (destroyed) return
+      let enriched = { ...item, id: `img-${Date.now()}-${++imageSeq}` }
+      if (!enriched.width || !enriched.height) {
+        const dims = await readImageDimensions(
+          `data:${enriched.mime_type};base64,${enriched.data_base64}`,
+        )
+        if (destroyed) return
+        enriched = { ...enriched, width: dims.width, height: dims.height }
+      }
+      contextImages = [...contextImages, enriched]
+      toast.success(translate('oneShotIntel.card.imageAddedToast', { count: 1 }))
+    } catch (err) {
+      if (!destroyed) {
+        if (err?.code) {
+          showImageValidationToast(err.code, baseFileName(selectedPath))
+        } else {
+          toast.error(
+            translate('oneShotIntel.card.imageReadFailedToast', {
+              error: err?.message || String(err || 'unknown'),
+            }),
+          )
+        }
+      }
+    }
+  }
+
+  function handleImageNoteChange(id, rawValue) {
+    const nextNote = String(rawValue ?? '').slice(0, 240)
+    contextImages = contextImages.map((img) => (img.id === id ? { ...img, note: nextNote } : img))
+    if (lightboxImage && lightboxImage.id === id) {
+      lightboxImage = { ...lightboxImage, note: nextNote }
+    }
+  }
+
+  function removeContextImage(id) {
+    contextImages = contextImages.filter((img) => img.id !== id)
+    if (lightboxImage && lightboxImage.id === id) {
+      lightboxImage = null
+    }
+  }
+
+  function clearContextImages() {
+    contextImages = []
+    lightboxImage = null
+  }
+
+  function openLightbox(img) {
+    lightboxImage = img
+  }
+
+  function closeLightbox() {
+    lightboxImage = null
+  }
+
+  async function handleDownloadedPkg(e) {
+    const task = e?.detail?.task
+    if (!task) return
+    const displayName = task.filename || baseFileName(task.file_path) || task.id
+    if (task.package_id) {
+      try {
+        await refreshPackages()
+      } catch (_) {}
+      if (destroyed) return
+      downloadedTarget = null
+      bindingChoice = `pkg:${task.package_id}`
+    } else if (task.file_path) {
+      downloadedTarget = {
+        id: task.id,
+        label: displayName,
+        targetPath: task.file_path,
+        platform: task.platform || '',
+      }
+      bindingChoice = `dl:${task.id}`
+    } else {
+      return
+    }
+    toast.success(translate('oneShotIntel.card.downloadedBoundToast', { name: displayName }))
   }
 
   function handleGoalKeydown(e) {
@@ -456,8 +799,25 @@
   bind:this={cardEl}
   class:os-card={!embedded}
   class:os-embedded={embedded}
+  class:is-drag-over={dragActive}
   aria-label={$t('oneShotIntel.card.title')}
+  on:paste={handlePaste}
+  on:dragenter={handleDragEnter}
+  on:dragover={handleDragOver}
+  on:dragleave={handleDragLeave}
+  on:drop={handleDrop}
 >
+  <input
+    bind:this={fileInputEl}
+    type="file"
+    accept="image/png,image/jpeg,image/webp,image/gif"
+    multiple
+    class="os-hidden-file"
+    tabindex="-1"
+    aria-hidden="true"
+    on:change={handleFileInputChange}
+  />
+
   {#if embedded}
     <!-- Embedded Mode: Single-Row Command Input + Inline CTAs -->
     <div class="os-emb-primary">
@@ -474,6 +834,12 @@
           aria-label={$t('oneShotIntel.card.goalLabel')}
           on:keydown={handleGoalKeydown}
         />
+        {#if contextImages.length > 0}
+          <span class="os-selected-pill mono tabular-nums">
+            <Icon name="upload" size={10} />
+            <span>{$t('oneShotIntel.card.imageCountBadge', { count: contextImages.length, max: MAX_ONESHOT_IMAGES })}</span>
+          </span>
+        {/if}
         {#if selectedIntelCount > 0}
           <span class="os-selected-pill mono tabular-nums">
             <Icon name="globe" size={10} />
@@ -565,6 +931,23 @@
             </div>
           {/if}
         </div>
+
+        <button
+          type="button"
+          class="os-intel-chip-btn"
+          class:active={contextImages.length > 0}
+          disabled={!canAddMoreImages}
+          title={$t('oneShotIntel.card.addScreenshotTitle')}
+          on:click={handleAddScreenshotClick}
+        >
+          <Icon name="upload" size={11} />
+          <span>{$t('oneShotIntel.card.addScreenshotShort')}</span>
+          {#if contextImages.length > 0}
+            <span class="os-intel-count mono tabular-nums">
+              {$t('oneShotIntel.card.imageCountBadge', { count: contextImages.length, max: MAX_ONESHOT_IMAGES })}
+            </span>
+          {/if}
+        </button>
       </div>
 
       <div class="os-emb-bar-right">
@@ -587,6 +970,11 @@
             {:else}
               <option value="">{$t('oneShotIntel.card.noPkgBound')}</option>
             {/if}
+            {#if downloadedTarget}
+              <option value={`dl:${downloadedTarget.id}`}>
+                {$t('oneShotIntel.card.downloadedTargetPrefix')}: {downloadedTarget.label}
+              </option>
+            {/if}
             {#each vaultList as pkg (pkg.id)}
               <option value={`pkg:${pkg.id}`}>
                 {pkg.name || pkg.file_name}{pkg.package_name ? ` (${pkg.package_name})` : ''}
@@ -594,6 +982,21 @@
             {/each}
           </select>
         </div>
+
+        <button
+          type="button"
+          class="os-intel-chip-btn"
+          class:active={downloadDrawerOpen || $activeDownloadCount > 0}
+          aria-expanded={downloadDrawerOpen}
+          title={$t('oneShotIntel.card.downloadPkgTitle')}
+          on:click={() => (downloadDrawerOpen = !downloadDrawerOpen)}
+        >
+          <Icon name="download" size={11} />
+          <span>{$t('oneShotIntel.card.downloadPkgShort')}</span>
+          {#if $activeDownloadCount > 0}
+            <span class="os-intel-count mono tabular-nums">{$activeDownloadCount}</span>
+          {/if}
+        </button>
 
         {#if hasAnyTargetBinding && boundTarget.targetSo}
           <span
@@ -643,6 +1046,12 @@
       </div>
 
       <div class="os-head-right">
+        {#if contextImages.length > 0}
+          <span class="os-selected-pill mono tabular-nums">
+            <Icon name="upload" size={11} />
+            <span>{$t('oneShotIntel.card.imageCountBadge', { count: contextImages.length, max: MAX_ONESHOT_IMAGES })}</span>
+          </span>
+        {/if}
         {#if selectedIntelCount > 0}
           <span class="os-selected-pill mono tabular-nums">
             <Icon name="globe" size={11} />
@@ -684,12 +1093,49 @@
           {:else}
             <option value="">{$t('oneShotIntel.card.noPkgBound')}</option>
           {/if}
+          {#if downloadedTarget}
+            <option value={`dl:${downloadedTarget.id}`}>
+              {$t('oneShotIntel.card.downloadedTargetPrefix')}: {downloadedTarget.label}
+            </option>
+          {/if}
           {#each vaultList as pkg (pkg.id)}
             <option value={`pkg:${pkg.id}`}>
               {pkg.name || pkg.file_name}{pkg.package_name ? ` (${pkg.package_name})` : ''}
             </option>
           {/each}
         </select>
+
+        <button
+          type="button"
+          class="os-link-chip"
+          class:active={downloadDrawerOpen || $activeDownloadCount > 0}
+          aria-expanded={downloadDrawerOpen}
+          title={$t('oneShotIntel.card.downloadPkgTitle')}
+          on:click={() => (downloadDrawerOpen = !downloadDrawerOpen)}
+        >
+          <Icon name="download" size={11} />
+          <span>{$t('oneShotIntel.card.downloadPkgBtn')}</span>
+          {#if $activeDownloadCount > 0}
+            <span class="os-intel-count mono tabular-nums">{$activeDownloadCount}</span>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          class="os-link-chip"
+          class:active={contextImages.length > 0}
+          disabled={!canAddMoreImages}
+          title={$t('oneShotIntel.card.addScreenshotTitle')}
+          on:click={handleAddScreenshotClick}
+        >
+          <Icon name="upload" size={11} />
+          <span>{$t('oneShotIntel.card.addScreenshotBtn')}</span>
+          {#if contextImages.length > 0}
+            <span class="os-intel-count mono tabular-nums">
+              {$t('oneShotIntel.card.imageCountBadge', { count: contextImages.length, max: MAX_ONESHOT_IMAGES })}
+            </span>
+          {/if}
+        </button>
 
         <button
           type="button"
@@ -814,6 +1260,119 @@
       </div>
     </div>
   {/if}
+
+  {#if dragActive}
+    <div class="os-drop-banner" aria-live="polite">
+      <Icon name="upload" size={13} />
+      <span>{$t('oneShotIntel.card.imageDropHint')}</span>
+    </div>
+  {/if}
+
+  <!-- Compact Visual Reference Screenshot Strip (Multimodal Context) -->
+  {#if contextImages.length > 0}
+    <div class="os-img-strip">
+      <div class="os-img-strip-head">
+        <span class="os-img-count-badge mono tabular-nums">
+          <Icon name="upload" size={10} />
+          <span>{$t('oneShotIntel.card.imageCountBadge', { count: contextImages.length, max: MAX_ONESHOT_IMAGES })}</span>
+        </span>
+        <span class="os-img-hint">{$t('oneShotIntel.card.imageStripHint')}</span>
+
+        <div class="os-img-strip-actions">
+          {#if canAddMoreImages}
+            <button
+              type="button"
+              class="os-mini-link"
+              on:click={handleAddScreenshotClick}
+            >
+              + {$t('oneShotIntel.card.addScreenshotShort')}
+            </button>
+            {#if nativeImagePickerAvailable}
+              <span class="os-dot" aria-hidden="true">·</span>
+              <button
+                type="button"
+                class="os-mini-link"
+                title={$t('oneShotIntel.card.pickLocalImageTitle')}
+                on:click={handlePickLocalImage}
+              >
+                {$t('oneShotIntel.card.pickLocalImageBtn')}
+              </button>
+            {/if}
+          {/if}
+          {#if contextImages.length > 1}
+            <span class="os-dot" aria-hidden="true">·</span>
+            <button type="button" class="os-mini-link" on:click={clearContextImages}>
+              {$t('oneShotIntel.card.imageClearAll')}
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      <div class="os-img-cards">
+        {#each contextImages as img (img.id)}
+          {@const imgSrc = `data:${img.mime_type};base64,${img.data_base64}`}
+          <div class="os-img-card">
+            <button
+              type="button"
+              class="os-img-thumb-btn"
+              title={$t('oneShotIntel.card.imagePreviewTitle')}
+              aria-label={$t('oneShotIntel.card.imagePreviewTitle')}
+              on:click={() => openLightbox(img)}
+            >
+              <img
+                src={imgSrc}
+                alt={img.name}
+                class="os-img-thumb"
+                width="48"
+                height="36"
+              />
+            </button>
+
+            <div class="os-img-meta">
+              <div class="os-img-meta-top">
+                <span class="os-img-name mono truncate" title={img.name}>{img.name}</span>
+                <span class="os-img-size mono tabular-nums">{formatBytesCompact(img.size_bytes)}</span>
+              </div>
+              <input
+                type="text"
+                class="os-img-note-input"
+                value={img.note}
+                placeholder={$t('oneShotIntel.card.imageNotePlaceholder')}
+                aria-label={$t('oneShotIntel.card.imageNoteAria', { name: img.name })}
+                on:input={(e) => handleImageNoteChange(img.id, e.currentTarget.value)}
+              />
+            </div>
+
+            <button
+              type="button"
+              class="os-img-remove"
+              title={$t('oneShotIntel.card.imageRemoveAria', { name: img.name })}
+              aria-label={$t('oneShotIntel.card.imageRemoveAria', { name: img.name })}
+              on:click={() => removeContextImage(img.id)}
+            >
+              <Icon name="x" size={11} />
+            </button>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
+  <!-- Quick Inline Package Download Manager Drawer -->
+  <CollapsibleDrawer
+    bind:open={downloadDrawerOpen}
+    title={$t('oneShotIntel.card.downloadDrawerTitle')}
+    icon="download"
+    compact={true}
+  >
+    <PackageDownloadManager
+      compact={true}
+      defaultPlatform={defaultDownloadPlatform}
+      on:completed={handleDownloadedPkg}
+      on:useInOneShot={handleDownloadedPkg}
+      on:openPackage={openPackagesVault}
+    />
+  </CollapsibleDrawer>
 
   <!-- Expandable Inline Ranked Intel Preview Drawer -->
   <CollapsibleDrawer
@@ -988,6 +1547,74 @@
         </div>
       {/if}
   </CollapsibleDrawer>
+
+  {#if lightboxImage}
+    {@const lbSrc = `data:${lightboxImage.mime_type};base64,${lightboxImage.data_base64}`}
+    <div
+      class="os-lightbox"
+      role="dialog"
+      aria-modal="true"
+      aria-label={lightboxImage.name}
+    >
+      <button
+        type="button"
+        class="os-lightbox-scrim"
+        aria-label={$t('oneShotIntel.card.imageLightboxClose')}
+        on:click={closeLightbox}
+      ></button>
+
+      <div class="os-lightbox-dialog">
+        <header class="os-lightbox-head">
+          <div class="os-lightbox-title-wrap">
+            <span class="os-lightbox-name mono truncate">{lightboxImage.name}</span>
+            {#if lightboxImage.width > 0 && lightboxImage.height > 0}
+              <span class="os-meta-pill mono tabular-nums">
+                {lightboxImage.width}x{lightboxImage.height}
+              </span>
+            {/if}
+            <span class="os-meta-pill mono tabular-nums">
+              {formatBytesCompact(lightboxImage.size_bytes)}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="os-lightbox-close"
+            title={$t('oneShotIntel.card.imageLightboxClose')}
+            aria-label={$t('oneShotIntel.card.imageLightboxClose')}
+            on:click={closeLightbox}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        </header>
+
+        <div class="os-lightbox-body">
+          <img src={lbSrc} alt={lightboxImage.name} class="os-lightbox-img" />
+        </div>
+
+        <footer class="os-lightbox-foot">
+          <input
+            type="text"
+            class="cap-input os-lightbox-note"
+            value={lightboxImage.note}
+            placeholder={$t('oneShotIntel.card.imageNotePlaceholder')}
+            aria-label={$t('oneShotIntel.card.imageNoteAria', { name: lightboxImage.name })}
+            on:input={(e) => handleImageNoteChange(lightboxImage.id, e.currentTarget.value)}
+          />
+          <Button
+            variant="danger"
+            size="xs"
+            icon="trash"
+            on:click={() => removeContextImage(lightboxImage.id)}
+          >
+            {$t('ui.clear')}
+          </Button>
+          <Button variant="secondary" size="xs" on:click={closeLightbox}>
+            {$t('ui.close')}
+          </Button>
+        </footer>
+      </div>
+    </div>
+  {/if}
 </section>
 
 <style>
@@ -1823,5 +2450,308 @@
   .os-doc-error {
     font-size: var(--text-xs);
     color: var(--status-danger);
+  }
+
+  /* ==================== Multimodal Screenshot Context & Lightbox ==================== */
+  .os-hidden-file {
+    display: none;
+  }
+
+  .os-card.is-drag-over,
+  .os-embedded.is-drag-over {
+    border-color: var(--accent);
+    box-shadow: var(--focus-ring);
+    border-radius: var(--radius-lg);
+  }
+
+  .os-link-chip.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .os-link-chip:disabled,
+  .os-intel-chip-btn:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+
+  .os-drop-banner {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--accent-soft);
+    border: 1px dashed var(--accent);
+    color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 600;
+  }
+
+  .os-img-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .os-img-strip-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .os-img-count-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--radius-full);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 650;
+  }
+
+  .os-img-hint {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .os-img-strip-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: auto;
+  }
+
+  .os-img-cards {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .os-img-card {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 6px 4px 4px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    min-width: 220px;
+    max-width: 300px;
+    flex: 1 1 220px;
+  }
+
+  .os-img-thumb-btn {
+    padding: 0;
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    overflow: hidden;
+    width: 48px;
+    height: 36px;
+    flex-shrink: 0;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .os-img-thumb-btn:hover {
+    border-color: var(--accent);
+  }
+
+  .os-img-thumb {
+    width: 48px;
+    height: 36px;
+    object-fit: cover;
+    display: block;
+  }
+
+  .os-img-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .os-img-meta-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .os-img-name {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .os-img-size {
+    font-size: 10px;
+    color: var(--text-faint);
+    flex-shrink: 0;
+  }
+
+  .os-img-note-input {
+    width: 100%;
+    height: 20px;
+    padding: 0 5px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    color: var(--text-primary);
+    font-size: 10.5px;
+    outline: none;
+    transition: border-color var(--transition-fast);
+  }
+
+  .os-img-note-input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .os-img-note-input:focus {
+    border-color: var(--accent);
+  }
+
+  .os-img-remove {
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-xs);
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .os-img-remove:hover {
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+  }
+
+  .os-lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .os-lightbox-scrim {
+    position: absolute;
+    inset: 0;
+    border: none;
+    background: rgba(7, 9, 14, 0.84);
+    cursor: pointer;
+  }
+
+  .os-lightbox-dialog {
+    position: relative;
+    z-index: 1;
+    width: min(860px, 92vw);
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-lg);
+    overflow: hidden;
+  }
+
+  .os-lightbox-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 12px;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .os-lightbox-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .os-lightbox-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .os-lightbox-close {
+    width: 24px;
+    height: 24px;
+    border: none;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  .os-lightbox-close:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .os-lightbox-body {
+    flex: 1;
+    min-height: 180px;
+    overflow: auto;
+    padding: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-app);
+  }
+
+  .os-lightbox-img {
+    max-width: 100%;
+    max-height: 64vh;
+    object-fit: contain;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+  }
+
+  .os-lightbox-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    background: var(--bg-header);
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .os-lightbox-note {
+    flex: 1;
+    min-width: 0;
+    height: 26px;
+    font-size: var(--text-xs);
   }
 </style>

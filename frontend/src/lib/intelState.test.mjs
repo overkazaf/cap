@@ -8,6 +8,9 @@ import {
   INTEL_SOURCE_IDS,
   DEFAULT_ONESHOT_INTEL_POLICY,
   ONESHOT_DEFAULT_STATIC_ROLES,
+  MAX_ONESHOT_IMAGES,
+  MAX_ONESHOT_IMAGE_BYTES,
+  ALLOWED_IMAGE_MIMES,
   getIntelSourceMeta,
   isSafeExternalUrl,
   formatIntelRelevancePct,
@@ -23,6 +26,12 @@ import {
   fetchExternalIntelDoc,
   startOneShotReverse,
   registerOneShotSwarmBridge,
+  stripDataUriPrefix,
+  formatBytesCompact,
+  validateImageAttachment,
+  normalizeContextImages,
+  readLocalImageBase64,
+  buildOneShotRequest,
 } from './intelState.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -598,4 +607,176 @@ test('One-Shot & External Intel components and locales satisfy 0 emojis, 0 backd
       `${localeFile} must maintain 100% EN <-> zh-CN key parity`,
     )
   }
+})
+
+test('One-Shot multimodal image helpers validate MIME, size, count, strip data URI prefixes, and format bytes', () => {
+  assert.equal(MAX_ONESHOT_IMAGES, 6)
+  assert.equal(MAX_ONESHOT_IMAGE_BYTES, 4 * 1024 * 1024)
+  assert.deepEqual(ALLOWED_IMAGE_MIMES, ['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+
+  // stripDataUriPrefix
+  assert.equal(stripDataUriPrefix(''), '')
+  assert.equal(stripDataUriPrefix(null), '')
+  assert.equal(stripDataUriPrefix('data:image/png;base64, iVBORw0KGgo= \n'), 'iVBORw0KGgo=')
+  assert.equal(stripDataUriPrefix('data:image/jpeg;charset=utf-8;base64,/9j/4AAQ'), '/9j/4AAQ')
+  assert.equal(stripDataUriPrefix('  YWJjZA==  '), 'YWJjZA==')
+
+  // formatBytesCompact
+  assert.equal(formatBytesCompact(0), '0 B')
+  assert.equal(formatBytesCompact(-12), '0 B')
+  assert.equal(formatBytesCompact(NaN), '0 B')
+  assert.equal(formatBytesCompact(512), '512 B')
+  assert.equal(formatBytesCompact(1536), '1.5 KB')
+  assert.equal(formatBytesCompact(2.5 * 1024 * 1024), '2.5 MB')
+  assert.equal(formatBytesCompact(1.25 * 1024 * 1024 * 1024), '1.25 GB')
+
+  // Valid PNG with data URI prefix & note
+  const validPng = validateImageAttachment(
+    {
+      id: 'img-1',
+      name: 'flash-news.png',
+      mime_type: 'image/png',
+      data_base64: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      width: 1280,
+      height: 720,
+      size_bytes: 2048,
+      note: ' 7x24 flash news API ',
+    },
+    0,
+  )
+  assert.equal(validPng.ok, true)
+  assert.equal(validPng.item.id, 'img-1')
+  assert.equal(validPng.item.name, 'flash-news.png')
+  assert.equal(validPng.item.mime_type, 'image/png')
+  assert.equal(validPng.item.data_base64.startsWith('data:'), false)
+  assert.equal(validPng.item.width, 1280)
+  assert.equal(validPng.item.height, 720)
+  assert.equal(validPng.item.size_bytes, 2048)
+  assert.equal(validPng.item.note, '7x24 flash news API')
+
+  // image/jpg normalized to image/jpeg, MIME inferred from data URI
+  const jpgFromUri = validateImageAttachment(
+    {
+      data_base64: 'data:image/jpg;base64,/9j/4AAQSkZJRg==',
+      path: '/Users/dev/shots/screen.jpg',
+    },
+    1,
+  )
+  assert.equal(jpgFromUri.ok, true)
+  assert.equal(jpgFromUri.item.mime_type, 'image/jpeg')
+  assert.equal(jpgFromUri.item.name, 'screen.jpg')
+  assert.equal(jpgFromUri.item.data_base64, '/9j/4AAQSkZJRg==')
+
+  // Reject unsupported MIME
+  const badMime = validateImageAttachment(
+    {
+      name: 'vector.svg',
+      mime_type: 'image/svg+xml',
+      data_base64: 'PHN2Zz48L3N2Zz4=',
+    },
+    0,
+  )
+  assert.equal(badMime.ok, false)
+  assert.equal(badMime.code, 'unsupported_mime')
+
+  // Reject oversized image
+  const tooBig = validateImageAttachment(
+    {
+      name: 'huge.png',
+      mime_type: 'image/png',
+      data_base64: 'iVBORw0KGgo=',
+      size_bytes: MAX_ONESHOT_IMAGE_BYTES + 1,
+    },
+    0,
+  )
+  assert.equal(tooBig.ok, false)
+  assert.equal(tooBig.code, 'too_large')
+
+  // Reject when existingCount >= MAX_ONESHOT_IMAGES
+  const overLimit = validateImageAttachment(
+    {
+      name: 'extra.png',
+      mime_type: 'image/png',
+      data_base64: 'iVBORw0KGgo=',
+    },
+    MAX_ONESHOT_IMAGES,
+  )
+  assert.equal(overLimit.ok, false)
+  assert.equal(overLimit.code, 'max_count')
+
+  // normalizeContextImages caps at MAX_ONESHOT_IMAGES and drops invalid entries
+  const mixed = Array.from({ length: 8 }, (_, idx) => ({
+    id: `shot-${idx}`,
+    name: `shot-${idx}.webp`,
+    mime_type: 'image/webp',
+    data_base64: 'UklGRh4AAABXRUJQVlA4',
+  }))
+  mixed.splice(1, 0, { mime_type: 'application/pdf', data_base64: 'JVBERi0=' })
+  const normalized = normalizeContextImages(mixed)
+  assert.equal(normalized.length, MAX_ONESHOT_IMAGES)
+  assert.equal(normalized[0].mime_type, 'image/webp')
+})
+
+test('buildOneShotRequest and readLocalImageBase64 forward context_images cleanly via StartOneShotReverse', async () => {
+  const sampleB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='
+  const req = buildOneShotRequest(
+    {
+      goal: 'Restore desktop client flash news API',
+      target_platform: 'windows',
+      target_path: 'C:\\downloads\\client-setup.exe',
+      context_images: [
+        {
+          id: 'ctx-1',
+          name: 'ui-home.png',
+          mime_type: 'image/png',
+          data_base64: `data:image/png;base64,${sampleB64}`,
+          width: 1440,
+          height: 900,
+          size_bytes: 51200,
+          note: '7x24 news feed',
+        },
+      ],
+    },
+    { locale: 'zh-CN' },
+  )
+
+  assert.equal(req.target_platform, 'desktop')
+  assert.equal(req.target_path, 'C:\\downloads\\client-setup.exe')
+  assert.equal(req.locale, 'zh-CN')
+  assert.equal(req.context_images.length, 1)
+  assert.equal(req.context_images[0].data_base64, sampleB64)
+  assert.equal(req.context_images[0].note, '7x24 news feed')
+
+  let capturedPayload = null
+  const mockApi = {
+    async ReadLocalImageBase64(p) {
+      return {
+        name: 'native-shot.png',
+        mime_type: 'image/png',
+        data_base64: `data:image/png;base64,${sampleB64}`,
+        size_bytes: 1234,
+        path: p,
+      }
+    },
+    async StartOneShotReverse(payload) {
+      capturedPayload = payload
+      return { id: 'sess-img-1', status: 'running' }
+    },
+  }
+
+  const localImg = await readLocalImageBase64('/tmp/native-shot.png', 0, mockApi)
+  assert.equal(localImg.name, 'native-shot.png')
+  assert.equal(localImg.path, '/tmp/native-shot.png')
+  assert.equal(localImg.data_base64, sampleB64)
+
+  await startOneShotReverse(
+    {
+      goal: 'Analyze attached screenshot',
+      context_images: [localImg],
+    },
+    { apiOverride: mockApi },
+  )
+  assert.equal(capturedPayload.context_images.length, 1)
+  assert.equal(capturedPayload.context_images[0].name, 'native-shot.png')
+  assert.equal(capturedPayload.context_images[0].data_base64, sampleB64)
 })

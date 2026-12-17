@@ -165,24 +165,27 @@ func normalizeIntelRoleKey(raw string) string {
 // OneShotReverseRequest launches a One-Shot Pure-Static + Verification Reverse
 // campaign with optional pre-flight community intel scouting and pre-selected leads.
 type OneShotReverseRequest struct {
-	CaseID         string            `json:"case_id,omitempty"`
-	CaseName       string            `json:"case_name,omitempty"`
-	Goal           string            `json:"goal"`
-	TargetPlatform string            `json:"target_platform,omitempty"`
-	PackageID      string            `json:"package_id,omitempty"`
-	TargetPath     string            `json:"target_path,omitempty"`
-	TargetAPK      string            `json:"target_apk,omitempty"`
-	PackageName    string            `json:"package_name,omitempty"`
-	TargetSO       string            `json:"target_so,omitempty"`
-	FlowID         string            `json:"flow_id,omitempty"`
-	DeviceSerial   string            `json:"device_serial,omitempty"`
-	IncludeDynamic bool              `json:"include_dynamic"` // false by default = pure static + clean-room verification tests!
-	IntelPolicy    *SwarmIntelPolicy `json:"intel_policy,omitempty"`
-	SelectedIntel  []intel.IntelItem `json:"selected_intel,omitempty"` // optional user-preselected GitHub/arXiv items from Preview!
-	ContextImages  []ImageAttachment `json:"context_images,omitempty"` // optional visual reference screenshots (max 6, <=4 MiB each)
-	RoleModels     map[string]string `json:"role_models,omitempty"`
-	SkillIDs       []string          `json:"skill_ids,omitempty"`
-	Locale         string            `json:"locale,omitempty"`
+	CaseID            string            `json:"case_id,omitempty"`
+	CaseName          string            `json:"case_name,omitempty"`
+	Goal              string            `json:"goal"`
+	TargetPlatform    string            `json:"target_platform,omitempty"`
+	PackageID         string            `json:"package_id,omitempty"`
+	TargetPath        string            `json:"target_path,omitempty"`
+	TargetAPK         string            `json:"target_apk,omitempty"`
+	PackageName       string            `json:"package_name,omitempty"`
+	TargetSO          string            `json:"target_so,omitempty"`
+	FlowID            string            `json:"flow_id,omitempty"`
+	DeviceSerial      string            `json:"device_serial,omitempty"`
+	IncludeDynamic    bool              `json:"include_dynamic"` // false by default = pure static + clean-room verification tests!
+	IntelPolicy       *SwarmIntelPolicy `json:"intel_policy,omitempty"`
+	SelectedIntel     []intel.IntelItem `json:"selected_intel,omitempty"` // optional user-preselected GitHub/arXiv items from Preview!
+	ContextImages     []ImageAttachment `json:"context_images,omitempty"` // optional visual reference screenshots (max 6, <=4 MiB each)
+	RoleModels        map[string]string `json:"role_models,omitempty"`
+	SkillIDs          []string          `json:"skill_ids,omitempty"`
+	Locale            string            `json:"locale,omitempty"`
+	UnbindStaleTarget bool              `json:"unbind_stale_target,omitempty"`
+	CreateFreshCase   bool              `json:"create_fresh_case,omitempty"`
+	FreshCaseName     string            `json:"fresh_case_name,omitempty"`
 }
 
 // SwarmIntelSearcher abstracts external intel search so SwarmRunner supports

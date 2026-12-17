@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/overkazaf/cap/internal/ai"
+	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/notify"
+	"github.com/overkazaf/cap/internal/pkgvault"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -101,7 +103,7 @@ func (a *App) hydrateSwarmRequest(req ai.SwarmRunRequest, existing *ai.SwarmSess
 	req.TargetSO = strings.TrimSpace(req.TargetSO)
 	req.DeviceSerial = strings.TrimSpace(req.DeviceSerial)
 
-	if existing != nil && (req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0 || req.CuratedContext != nil) {
+	if !req.UnbindStaleTarget && existing != nil && (req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0 || req.CuratedContext != nil) {
 		if strings.TrimSpace(req.CaseName) == "" {
 			req.CaseName = strings.TrimSpace(existing.CaseName)
 		}
@@ -120,7 +122,7 @@ func (a *App) hydrateSwarmRequest(req ai.SwarmRunRequest, existing *ai.SwarmSess
 	}
 
 	c := a.lookupCaseForHarness(req.CaseID)
-	if c != nil {
+	if c != nil && !req.UnbindStaleTarget {
 		if strings.TrimSpace(req.CaseName) == "" {
 			req.CaseName = c.Name
 		}
@@ -145,7 +147,7 @@ func (a *App) hydrateSwarmRequest(req ai.SwarmRunRequest, existing *ai.SwarmSess
 		a.deviceMu.Unlock()
 	}
 
-	if strings.TrimSpace(req.CaseContextSummary) == "" && c != nil {
+	if strings.TrimSpace(req.CaseContextSummary) == "" && c != nil && !req.UnbindStaleTarget {
 		req.CaseContextSummary = buildHarnessCaseContextSummary(c, nil, nil)
 	}
 	return req
@@ -286,11 +288,125 @@ func (a *App) StartAISwarm(req ai.SwarmRunRequest) (*ai.SwarmSession, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	var staleCaseName, staleTargetAPK, stalePackageName, staleTargetSO string
+	if req.UnbindStaleTarget || req.CreateFreshCase {
+		if oldCase := a.lookupCurrentBoundCase(req.CaseID); oldCase != nil {
+			staleCaseName = strings.TrimSpace(oldCase.Name)
+			staleTargetAPK = strings.TrimSpace(oldCase.TargetAPK)
+			stalePackageName = strings.TrimSpace(oldCase.PackageName)
+			staleTargetSO = strings.TrimSpace(oldCase.TargetSO)
+		}
+	}
+
+	req.TargetPlatform = strings.ToLower(strings.TrimSpace(req.TargetPlatform))
+	req.PackageID = strings.TrimSpace(req.PackageID)
+	req.TargetPath = strings.TrimSpace(req.TargetPath)
+	req.TargetAPK = strings.TrimSpace(req.TargetAPK)
+	req.PackageName = strings.TrimSpace(req.PackageName)
+	req.TargetSO = strings.TrimSpace(req.TargetSO)
+
+	var vaultItem *pkgvault.PackageItem
+	if req.PackageID != "" {
+		if pkgVaultMgr, pvErr := a.ensurePkgVault(); pvErr == nil && pkgVaultMgr != nil {
+			if item, getErr := pkgVaultMgr.Get(req.PackageID); getErr == nil && item != nil {
+				vaultItem = item
+				if req.TargetPath == "" {
+					req.TargetPath = strings.TrimSpace(item.FilePath)
+				}
+				if req.TargetPlatform == "" {
+					req.TargetPlatform = strings.ToLower(strings.TrimSpace(item.Platform))
+				}
+				if req.PackageName == "" {
+					req.PackageName = firstNonEmpty(strings.TrimSpace(item.PackageName), strings.TrimSpace(item.Name))
+				}
+				if req.TargetAPK == "" && isAndroidPackageExt(req.TargetPath) {
+					req.TargetAPK = req.TargetPath
+				}
+			}
+		}
+	}
+
+	if req.UnbindStaleTarget {
+		if vaultItem != nil {
+			if !isVerifiedReplacementPath(vaultItem.FilePath, staleTargetAPK) {
+				vaultItem = nil
+				req.PackageID = ""
+				req.TargetPath = ""
+				req.TargetAPK = ""
+			}
+		} else {
+			req.PackageID = ""
+			if req.TargetPath != "" && !isVerifiedReplacementPath(req.TargetPath, staleTargetAPK) {
+				req.TargetPath = ""
+			}
+			if req.TargetAPK != "" && !isVerifiedReplacementPath(req.TargetAPK, staleTargetAPK) {
+				req.TargetAPK = ""
+			}
+		}
+		if req.TargetPath == "" && req.TargetAPK == "" && vaultItem == nil {
+			if strings.EqualFold(strings.TrimSpace(req.CaseName), staleCaseName) {
+				req.CaseName = ""
+			}
+			if strings.EqualFold(req.PackageName, stalePackageName) {
+				req.PackageName = ""
+			}
+			if strings.EqualFold(req.TargetSO, staleTargetSO) {
+				req.TargetSO = ""
+			}
+		}
+	}
+
+	if req.TargetAPK == "" && req.TargetPath != "" && isAndroidPackageExt(req.TargetPath) && (req.TargetPlatform == "" || req.TargetPlatform == "android") {
+		req.TargetAPK = req.TargetPath
+	}
+
+	if req.TargetAPK != "" && (req.PackageName == "" || req.TargetSO == "") {
+		if info, inspErr := notes.InspectAPKQuick(req.TargetAPK); inspErr == nil && info != nil {
+			if req.PackageName == "" {
+				req.PackageName = strings.TrimSpace(info.PackageName)
+			}
+			if req.TargetSO == "" {
+				req.TargetSO = strings.TrimSpace(info.SuggestedSO)
+			}
+		}
+	}
+
+	if req.CreateFreshCase {
+		created, cErr := a.createFreshCaseForLaunch(
+			req.FreshCaseName,
+			req.CaseName,
+			req.Goal,
+			req.TargetAPK,
+			req.PackageName,
+			req.TargetSO,
+			"AI Swarm Reverse Engineering campaign",
+		)
+		if cErr != nil {
+			return nil, fmt.Errorf("create fresh case: %w", cErr)
+		}
+		req.CaseID = strings.TrimSpace(created.ID)
+		req.CaseName = strings.TrimSpace(created.Name)
+		req.Resume = false
+		// The fresh case already holds only clean/verified target bindings.
+		req.CreateFreshCase = false
+		req.UnbindStaleTarget = false
+	}
+
+	if targetSummary := formatOneShotTargetContext(req.TargetPlatform, req.PackageID, req.TargetPath, vaultItem); targetSummary != "" {
+		existingSummary := strings.TrimSpace(req.CaseContextSummary)
+		if existingSummary == "" {
+			req.CaseContextSummary = targetSummary
+		} else if !strings.Contains(existingSummary, targetSummary) {
+			req.CaseContextSummary = targetSummary + "\n\n" + existingSummary
+		}
+	}
+
 	var existing *ai.SwarmSession
 	isPreFlightIntelCurated := req.CuratedContext != nil &&
 		strings.EqualFold(strings.TrimSpace(req.CuratedContext.SourceRole), "external_intel") &&
 		!req.Resume && strings.TrimSpace(req.FollowUp) == ""
-	if req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0 || (req.CuratedContext != nil && !isPreFlightIntelCurated) {
+	if !req.UnbindStaleTarget && (req.Resume || strings.TrimSpace(req.FollowUp) != "" || len(req.TargetRoles) > 0 || (req.CuratedContext != nil && !isPreFlightIntelCurated)) {
 		if prev, pErr := mgr.GetSwarmSession(a.resolveAgentCaseID(req.CaseID)); pErr == nil && prev != nil {
 			existing = prev
 		}

@@ -393,6 +393,9 @@ type SwarmRunRequest struct {
 	ReporterIntervalSec int                  `json:"reporter_interval_sec,omitempty"`
 	ReporterProfileID   string               `json:"reporter_profile_id,omitempty"`
 	SkillIDs            []string             `json:"skill_ids,omitempty"`
+	TargetPlatform      string               `json:"target_platform,omitempty"`
+	PackageID           string               `json:"package_id,omitempty"`
+	TargetPath          string               `json:"target_path,omitempty"`
 	TargetAPK           string               `json:"target_apk,omitempty"`
 	PackageName         string               `json:"package_name,omitempty"`
 	TargetSO            string               `json:"target_so,omitempty"`
@@ -401,6 +404,9 @@ type SwarmRunRequest struct {
 	ContextImages       []ImageAttachment    `json:"context_images,omitempty"`
 	Locale              string               `json:"locale,omitempty"`
 	Resume              bool                 `json:"resume,omitempty"`
+	UnbindStaleTarget   bool                 `json:"unbind_stale_target,omitempty"`
+	CreateFreshCase     bool                 `json:"create_fresh_case,omitempty"`
+	FreshCaseName       string               `json:"fresh_case_name,omitempty"`
 }
 
 // SwarmEvent reports live progress transitions during RunSwarm.

@@ -4,7 +4,7 @@
   import '../lib/locales/pkgVault.js'
   import '../lib/locales/breakthrough.js'
   import '../lib/locales/platform.js'
-  import { t, translate, locale } from '../lib/i18n.js'
+  import { t, translate } from '../lib/i18n.js'
   import {
     TARGET_PLATFORMS,
     activeTargetPlatform,
@@ -16,8 +16,6 @@
     pipelineIntakeRunning,
     pipelineProgressEvents,
     pipelineProgressPercent,
-    promotePrefill,
-    parityPrefill,
     pipelineHubTab,
     refreshPipelineSnapshot,
     jumpToPipelineStage,
@@ -31,7 +29,12 @@
   import { isAIConfigured } from '../lib/aiState.js'
   import { promptGoalAfterAPKImport, openAISwarmDrawer } from '../lib/aiAgentState.js'
   import { reHarnessRunning } from '../lib/reHarnessState.js'
-  import { navigate } from '../lib/navigation.js'
+  import {
+    navigate,
+    activeDeepView,
+    pillarDeepViews,
+    setDeepView,
+  } from '../lib/navigation.js'
   import {
     workspacesList,
     activeWorkspace,
@@ -40,16 +43,15 @@
     workspaceTerminalUseCwd,
   } from '../lib/workspaceState.js'
   import { pkgVaultItems, refreshPackages } from '../lib/pkgVaultState.js'
-  import { privacyConfig, maskLocalPath, maskTooltipPath, maskPathsInText } from '../lib/privacyState.js'
   import {
-    BREAKTHROUGH_SCENARIOS,
+    privacyConfig,
+    maskLocalPath,
+    maskTooltipPath,
+    maskPathsInText,
+  } from '../lib/privacyState.js'
+  import {
     breakthroughDossier,
-    openBreakthroughDiscover,
     openBreakthroughForFlow,
-    advanceToStaticWorkspace,
-    advanceToDynamicDebug,
-    advanceTo3DBlackboard,
-    advanceToSwarmAutomation,
   } from '../lib/breakthroughState.js'
   import { toast } from '../lib/toast.js'
   import { formatBytes, formatDuration, formatTime } from '../lib/format.js'
@@ -60,98 +62,18 @@
   import Badge from '../components/Badge.svelte'
   import Button from '../components/Button.svelte'
   import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
+  import DrilldownHeader from '../components/ui/DrilldownHeader.svelte'
   import PathPickerInput from '../components/ui/PathPickerInput.svelte'
-  import REHandoffBar from '../components/ui/REHandoffBar.svelte'
   import REHarnessPanel from '../components/REHarnessPanel.svelte'
   import WorkspaceHubPanel from '../components/WorkspaceHubPanel.svelte'
   import PackageVaultPanel from '../components/PackageVaultPanel.svelte'
-  import PlatformPipelineCard from '../components/PlatformPipelineCard.svelte'
   import OneShotLaunchCard from '../components/OneShotLaunchCard.svelte'
-  import MarketplacePanel from '../components/MarketplacePanel.svelte'
   import Notebook from './Notebook.svelte'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
 
-  let oneShotCardRef = null
-
-  // Overview 3-Zone UI state
-  let missionMode = 'oneshot' // 'oneshot' | 'breakthrough'
-  let showPlatformGuide = false
-  let intakeExpanded = false
-  let prevIntakeRunning = false
-  let lastSyncedPlatformWorkspaceId = null
-
-  const QUICK_BT_SCENARIOS = BREAKTHROUGH_SCENARIOS.slice(0, 3)
-  let btHubGoal = ''
-
-  $: lockedBreakthroughDossier =
-    $breakthroughDossier?.flow_id &&
-    (!$activeRECase?.id ||
-      !$breakthroughDossier.case_id ||
-      $breakthroughDossier.case_id === $activeRECase.id ||
-      $breakthroughDossier.case_id === 'default')
-      ? $breakthroughDossier
-      : null
-
-  $: lockedBreakthroughSignCount = Array.isArray(lockedBreakthroughDossier?.params)
-    ? lockedBreakthroughDossier.params.filter((p) => p?.category === 'signature').length
-    : 0
-
-  $: lockedBreakthroughUrl = lockedBreakthroughDossier
-    ? maskPathsInText(
-        lockedBreakthroughDossier.url ||
-          `${lockedBreakthroughDossier.host || ''}${lockedBreakthroughDossier.path || ''}`,
-        $privacyConfig
-      )
-    : ''
-
-  $: lockedBreakthroughPillText = lockedBreakthroughDossier
-    ? `${String(lockedBreakthroughDossier.method || 'GET').toUpperCase()} ${maskPathsInText(
-        lockedBreakthroughDossier.path ||
-          lockedBreakthroughDossier.url ||
-          lockedBreakthroughDossier.host ||
-          '',
-        $privacyConfig
-      )}`
-    : ''
-
-  $: lockedBreakthroughOracle = lockedBreakthroughDossier?.response_analysis?.success_oracle
-    ? maskPathsInText(lockedBreakthroughDossier.response_analysis.success_oracle, $privacyConfig)
-    : ''
-
-  $: effectivePlatformWorkspaceId = String($activeWorkspace?.id || '').trim()
-  $: if (effectivePlatformWorkspaceId !== lastSyncedPlatformWorkspaceId) {
-    lastSyncedPlatformWorkspaceId = effectivePlatformWorkspaceId
-    syncPlatformForWorkspace(effectivePlatformWorkspaceId)
-  }
-
-  $: if ($pipelineIntakeRunning && !prevIntakeRunning) {
-    intakeExpanded = true
-  }
-  $: prevIntakeRunning = $pipelineIntakeRunning
-
-  function handleSelectOverviewPlatform(platformId) {
-    setActiveTargetPlatform(platformId, effectivePlatformWorkspaceId)
-  }
-
-  function handleBtHubDiscover() {
-    openBreakthroughDiscover(btHubGoal, { autoRun: true })
-  }
-
-  function handleBtHubScenario(sc) {
-    const prompt = translate(sc.promptKey)
-    btHubGoal = prompt
-    openBreakthroughDiscover(prompt, { autoRun: true })
-  }
-
-  function handleBtHubKeydown(e) {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault()
-      handleBtHubDiscover()
-    }
-  }
-
+  const CASES_DEEP_VIEWS = ['workspaces', 'notebook', 'harness']
   const INTAKE_STEP_ORDER = [
     'inspect_apk',
     'tls_scan',
@@ -160,72 +82,32 @@
     'r2_analyze',
     'record_case',
   ]
+  const CASE_TARGET_EXTS = ['apk', 'xapk', 'apks', 'ipa', 'wxapkg', 'har', 'so', 'dylib', 'dll', 'exe']
+  const CASE_BINARY_EXTS = ['so', 'dylib', 'dll', 'dex', 'bin']
 
-  const FALLBACK_STAGES = [
-    { id: 'stage-1-intake', order: 1, target_page: 'capture-hub', target_sub_tab: 'capture', status: 'ready', artifact_count: 0, note_count: 0 },
-    { id: 'stage-2-traffic', order: 2, target_page: 'capture-hub', target_sub_tab: 'flows', status: 'pending', artifact_count: 0, note_count: 0 },
-    { id: 'stage-3-reverse', order: 3, target_page: 'reverse-hub', target_sub_tab: 're-static', status: 'pending', artifact_count: 0, note_count: 0 },
-    { id: 'stage-4-emulate', order: 4, target_page: 'reverse-hub', target_sub_tab: 're-emulate', status: 'pending', artifact_count: 0, note_count: 0 },
-    { id: 'stage-5-gateway', order: 5, target_page: 'publish-hub', target_sub_tab: 'gateway', status: 'pending', artifact_count: 0, note_count: 0 },
-  ]
-
-  const PROMOTE_ENGINES = ['python', 'node', 'shell', 'unidbg', 'qiling', 'http']
-
-  const STARTER_CODE = {
-    python: `import hashlib, json, sys
-
-req = json.load(sys.stdin)
-q = req.get("query") or {}
-canonical = "&".join(f"{k}={q[k]}" for k in sorted(q.keys()))
-ts = str(req.get("timestamp") or "")
-sig = hashlib.sha256(f"{canonical}|{ts}".encode()).hexdigest()
-
-json.dump({
-    "sign": sig,
-    "headers": {"X-Cap-Sig": sig}
-}, sys.stdout)
-`,
-    node: `const crypto = require('crypto');
-const fs = require('fs');
-
-const req = JSON.parse(fs.readFileSync(0, 'utf8') || '{}');
-const q = req.query || {};
-const canonical = Object.keys(q).sort().map((k) => \`\${k}=\${q[k]}\`).join('&');
-const sig = crypto.createHash('sha256').update(\`\${canonical}|\${req.timestamp || ''}\`).digest('hex');
-
-process.stdout.write(JSON.stringify({
-  sign: sig,
-  headers: { 'X-Cap-Sig': sig }
-}));
-`,
-    shell: `#!/bin/sh
-INPUT=$(cat)
-SIG=$(printf "%s" "$INPUT" | shasum -a 256 | awk '{print $1}')
-printf '{"sign":"%s"}\n' "$SIG"
-`,
-    unidbg: `// Unidbg Signer Harness (stdin JSON -> stdout {"sign":"..."})
-// Place your reproduced native call here.
-`,
-    qiling: `# Qiling Signer Harness (stdin JSON -> stdout {"sign":"..."})
-import json, sys
-
-req = json.load(sys.stdin)
-json.dump({"sign": "qiling-sig"}, sys.stdout)
-`,
-  }
+  let oneShotCardRef = null
 
   // Lifecycle guards
   let destroyed = false
   let unsubs = []
   let unregisterCmds = null
 
-  // Topbar / global controls
+  // UI & sync state
   let switchingCase = false
-  let switchingMode = false
   let refreshing = false
   let healthInfo = null
+  let intakeExpanded = false
+  let prevIntakeRunning = false
+  let lastSyncedPlatformWorkspaceId = null
+  let lastSyncedCaseId = ''
+  let lastCasesDeepView = ''
 
-  // Intake Runner state
+  // Bound package missing-on-disk verification state
+  let boundFileMissing = false
+  let boundCheckGen = 0
+  let lastBoundCheckKey = ''
+
+  // Intake Runner state (collapsed progressive disclosure in Launch)
   let intakeApkPath = ''
   let intakeTargetSo = ''
   let skipJadx = false
@@ -233,53 +115,13 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   let autoRecordFindings = true
   let cancellingIntake = false
   let localIntakeResult = null
-  let lastSyncedCaseId = ''
 
-  // Parity Verifier state
-  let flows = []
-  let loadingFlows = false
-  let signers = []
-  let parityFlowId = ''
-  let flowQuickFields = []
-  let parityField = 'X-Sign'
-  let parityExpected = ''
-  let paritySource = 'direct' // 'direct' | 'signer'
-  let parityCandidate = ''
-  let paritySignerId = ''
-  let parityPayloadJson = '{\n  "query": {},\n  "headers": {}\n}'
-  let parityCaseInsensitive = false
-  let verifyingParity = false
-  let localParityResult = null
-
-  // Promote to Gateway Signer state
-  let promoteName = ''
-  let promoteEngine = 'python'
-  let promoteCode = STARTER_CODE.python
-  let promoteCommand = ''
-  let promoteEndpointUrl = ''
-  let promoteTimeoutSec = 15
-  let promotePoolSize = 2
-  let promoteBindFlowId = ''
-  let promoteRouteSlug = ''
-  let promoteRouteName = ''
-  let promoteTargetHeader = 'X-Cap-Sig'
-  let promoteRequireProxy = false
-  let promoteRequireDevice = false
-  let promoting = false
-  let promoteResult = null
-  let consumedPrefillSeq = 0
-  let consumedParityPrefillSeq = 0
-  let showPrefillBanner = false
-
-  // New / Import APK modal state
+  // New / Import Case modal state
   let showNewCaseModal = false
   let newCaseForm = emptyCaseForm()
   let scanningNewApk = false
   let newApkScanInfo = null
   let savingNewCase = false
-
-  const CASE_TARGET_EXTS = ['apk', 'xapk', 'apks', 'ipa', 'wxapkg', 'har', 'so', 'dylib', 'dll', 'exe']
-  const CASE_BINARY_EXTS = ['so', 'dylib', 'dll', 'dex', 'bin']
 
   function emptyCaseForm() {
     return {
@@ -294,160 +136,115 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     }
   }
 
+  // ==================== Legacy Tab Redirection & Deep View Sync ====================
+  $: if ($pipelineHubTab === 'parity') {
+    pipelineHubTab.set('overview')
+    navigate('parity')
+  } else if ($pipelineHubTab === 'marketplace') {
+    pipelineHubTab.set('overview')
+    navigate('marketplace')
+  } else if (
+    $pipelineHubTab === 'workspaces' ||
+    $pipelineHubTab === 'notebook' ||
+    $pipelineHubTab === 'harness'
+  ) {
+    const targetDeep = $pipelineHubTab
+    lastCasesDeepView = targetDeep
+    pipelineHubTab.set('cases')
+    setDeepView(targetDeep)
+  } else if ($pipelineHubTab === 'notes' || $pipelineHubTab === 'general') {
+    lastCasesDeepView = 'notebook'
+    pipelineHubTab.set('cases')
+    setDeepView('notebook')
+  }
+
+  $: if (CASES_DEEP_VIEWS.includes($activeDeepView)) {
+    lastCasesDeepView = $activeDeepView
+  }
+
+  $: activePillar =
+    $pipelineHubTab === 'packages'
+      ? 'packages'
+      : $pipelineHubTab === 'cases'
+        ? 'cases'
+        : 'overview'
+
+  $: resolvedCasesDeepView = CASES_DEEP_VIEWS.includes($activeDeepView)
+    ? $activeDeepView
+    : CASES_DEEP_VIEWS.includes($pillarDeepViews?.cases)
+      ? $pillarDeepViews.cases
+      : lastCasesDeepView || 'notebook'
+
   // ==================== Reactive Derivations ====================
-  $: activeTab = $pipelineHubTab || 'overview'
   $: snap = $pipelineSnapshot
   $: entryMode = snap?.entry_mode === 'live-device' ? 'live-device' : 'apk-only'
-  $: displayStages = buildDisplayStages(snap, entryMode)
   $: activeIntake = localIntakeResult || snap?.last_intake || null
-  $: effectiveIntakeApkPath = String(
-    intakeApkPath ||
-      $activeRECase?.target_apk ||
-      snap?.target_apk ||
-      activeIntake?.apk_info?.apk_path ||
-      activeIntake?.apk_info?.file_name ||
-      ''
-  ).trim()
-  $: effectiveIntakeSoName = basename(
-    intakeTargetSo ||
-      $activeRECase?.target_so ||
-      snap?.target_so ||
-      activeIntake?.r2_summary?.binary_name ||
-      activeIntake?.extracted_so_path ||
-      ''
-  )
-  $: activeParity = localParityResult || snap?.last_parity || null
-  $: recommendations = (Array.isArray(snap?.recommendations) && snap.recommendations.length > 0)
-    ? snap.recommendations
-    : (Array.isArray(activeIntake?.recommendations) ? activeIntake.recommendations : [])
   $: healthSummary = summarizeHealth(healthInfo)
   $: stepStateMap = buildStepStateMap($pipelineProgressEvents, activeIntake?.stages)
-  $: latestProgress = $pipelineProgressEvents.length > 0
-    ? $pipelineProgressEvents[$pipelineProgressEvents.length - 1]
-    : null
-  $: hasParityIndicator = Boolean(activeParity?.matched || snap?.promoted_route_slug || snap?.promoted_signer_id)
-  $: firstDiffOffset = activeParity && !activeParity.matched
-    ? findFirstDiffIndex(activeParity.expected_value, activeParity.actual_value)
-    : -1
+  $: latestProgress =
+    $pipelineProgressEvents.length > 0
+      ? $pipelineProgressEvents[$pipelineProgressEvents.length - 1]
+      : null
 
-  $: hubTabItems = [
-    {
-      id: 'overview',
-      label: $t('pipeline.tabs.overview'),
-      icon: 'layers',
-      dot: $pipelineIntakeRunning,
-      dotTone: 'accent',
-      pulse: $pipelineIntakeRunning,
-    },
-    {
-      id: 'workspaces',
-      label: $t('workspace.pipelineTab.label'),
-      icon: 'folder',
-      count: $workspacesList?.length > 0 ? $workspacesList.length : undefined,
-    },
-    {
-      id: 'packages',
-      label: $t('pipeline.tabs.packages'),
-      icon: 'box',
-      count: $pkgVaultItems?.length > 0 ? $pkgVaultItems.length : undefined,
-    },
-    {
-      id: 'harness',
-      label: $t('pipeline.tabs.harness'),
-      icon: 'columns',
-      dot: $reHarnessRunning,
-      dotTone: 'accent',
-      pulse: $reHarnessRunning,
-    },
-    {
-      id: 'notebook',
-      label: $t('pipeline.tabs.notebook'),
-      icon: 'bookmark',
-      count: $reCases?.length > 0 ? $reCases.length : undefined,
-    },
-    {
-      id: 'parity',
-      label: $t('pipeline.tabs.parity'),
-      icon: 'shield-check',
-      dot: hasParityIndicator,
-      dotTone: 'success',
-    },
-    {
-      id: 'marketplace',
-      label: $t('pipeline.tabs.marketplace'),
-      icon: 'box',
-      count: $t('pipeline.tabs.previewPill'),
-    },
-  ]
+  $: activePlatformMeta =
+    TARGET_PLATFORMS.find((p) => p.id === $activeTargetPlatform) || TARGET_PLATFORMS[0]
 
-  $: entryModeItems = [
-    { id: 'apk-only', label: $t('pipeline.topbar.modeApkOnly'), icon: 'box', disabled: switchingMode },
-    { id: 'live-device', label: $t('pipeline.topbar.modeLiveDevice'), icon: 'smartphone', disabled: switchingMode },
-  ]
+  $: effectivePlatformWorkspaceId = String($activeWorkspace?.id || '').trim()
+  $: if (effectivePlatformWorkspaceId !== lastSyncedPlatformWorkspaceId) {
+    lastSyncedPlatformWorkspaceId = effectivePlatformWorkspaceId
+    syncPlatformForWorkspace(effectivePlatformWorkspaceId)
+  }
 
-  $: missionTabItems = [
-    { id: 'oneshot', label: $t('pipeline.overview.tabOneShot'), icon: 'zap' },
-    {
-      id: 'breakthrough',
-      label: $t('pipeline.overview.tabBreakthrough'),
-      icon: 'target',
-      dot: Boolean(lockedBreakthroughDossier),
-      dotTone: 'success',
-    },
-  ]
+  $: if ($pipelineIntakeRunning && !prevIntakeRunning) {
+    intakeExpanded = true
+  }
+  $: prevIntakeRunning = $pipelineIntakeRunning
 
-  $: platformTabItems = TARGET_PLATFORMS.map((plat) => ({
-    id: plat.id,
-    label: $t(plat.shortLabelKey),
-    icon: plat.icon,
-    title: $t(plat.taglineKey),
-  }))
+  // Active bound target resolution for Zone 1 status pill
+  $: effectiveBoundPath = String($activeRECase?.target_apk || snap?.target_apk || '').trim()
+  $: effectiveBoundPkgName = String($activeRECase?.package_name || snap?.package_name || '').trim()
+  $: matchedVaultPkg = ($pkgVaultItems || []).find(
+    (p) =>
+      p &&
+      ((effectiveBoundPath && p.file_path === effectiveBoundPath) ||
+        ($activeRECase?.id && p.case_id === $activeRECase.id)),
+  )
+  $: boundDisplayLabel = effectiveBoundPath
+    ? maskLocalPath(basename(effectiveBoundPath), $privacyConfig, { isDir: false })
+    : matchedVaultPkg?.name || matchedVaultPkg?.file_name || effectiveBoundPkgName || ''
+  $: boundDisplayTooltip = effectiveBoundPath
+    ? maskTooltipPath(effectiveBoundPath, $privacyConfig, { isDir: false })
+    : matchedVaultPkg?.file_path
+      ? maskTooltipPath(matchedVaultPkg.file_path, $privacyConfig, { isDir: false })
+      : effectiveBoundPkgName || $t('pipeline.launch.boundPackageTooltip')
 
-  $: paritySourceItems = [
-    { id: 'direct', label: $t('pipeline.parity.sourceDirect') },
-    { id: 'signer', label: $t('pipeline.parity.sourceSigner') },
-  ]
+  $: boundCheckKey = `${$activeRECase?.id || ''}|${effectiveBoundPath}|${$activeTargetPlatform || ''}`
+  $: if (boundCheckKey !== lastBoundCheckKey) {
+    lastBoundCheckKey = boundCheckKey
+    void checkBoundFileExistence($activeRECase, effectiveBoundPath, $activeTargetPlatform)
+  }
+  $: isBoundPackageMissing = Boolean(
+    effectiveBoundPath && (boundFileMissing || matchedVaultPkg?.exists_on_disk === false),
+  )
 
-  $: lockedBreakthroughActions = lockedBreakthroughDossier
-    ? [
-        {
-          id: 'dossier',
-          label: $t('breakthrough.hubCard.viewDossierBtn'),
-          icon: 'layers',
-          primary: true,
-          tone: 'primary',
-          onClick: () =>
-            openBreakthroughForFlow(lockedBreakthroughDossier.flow_id, { autoAnalyze: false }),
-        },
-        {
-          id: 'static',
-          label: $t('breakthrough.hubCard.staticBtn'),
-          icon: 'code',
-          primary: true,
-          onClick: () => advanceToStaticWorkspace(lockedBreakthroughDossier),
-        },
-        {
-          id: 'dynamic',
-          label: $t('breakthrough.hubCard.dynamicBtn'),
-          icon: 'zap',
-          primary: true,
-          onClick: () => advanceToDynamicDebug(lockedBreakthroughDossier),
-        },
-        {
-          id: 'blackboard',
-          label: $t('breakthrough.hubCard.blackboardBtn'),
-          icon: 'pin',
-          onClick: () =>
-            advanceTo3DBlackboard(lockedBreakthroughDossier, $activeRECase?.id || ''),
-        },
-        {
-          id: 'swarm',
-          label: $t('breakthrough.hubCard.swarmBtn'),
-          icon: 'cpu',
-          onClick: () => advanceToSwarmAutomation(lockedBreakthroughDossier),
-        },
-      ]
-    : []
+  $: lockedBreakthroughDossier =
+    $breakthroughDossier?.flow_id &&
+    (!$activeRECase?.id ||
+      !$breakthroughDossier.case_id ||
+      $breakthroughDossier.case_id === $activeRECase.id ||
+      $breakthroughDossier.case_id === 'default')
+      ? $breakthroughDossier
+      : null
+
+  $: lockedBreakthroughPillText = lockedBreakthroughDossier
+    ? `${String(lockedBreakthroughDossier.method || 'GET').toUpperCase()} ${maskPathsInText(
+        lockedBreakthroughDossier.path ||
+          lockedBreakthroughDossier.url ||
+          lockedBreakthroughDossier.host ||
+          '',
+        $privacyConfig,
+      )}`
+    : ''
 
   // Sync intake inputs when active case changes
   $: {
@@ -457,8 +254,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
       intakeApkPath = $activeRECase?.target_apk || ''
       intakeTargetSo = $activeRECase?.target_so || ''
       localIntakeResult = null
-      localParityResult = null
-      promoteResult = null
       if (cid) {
         refreshPipelineSnapshot(cid)
       }
@@ -467,43 +262,99 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     }
   }
 
-  // Consume promote prefill from RELab Emulate or other workspaces
-  $: if ($promotePrefill && $promotePrefill.seq > consumedPrefillSeq) {
-    consumedPrefillSeq = $promotePrefill.seq
-    const p = $promotePrefill
-    if (p.signer_name) promoteName = p.signer_name
-    if (PROMOTE_ENGINES.includes(p.engine)) promoteEngine = p.engine
-    if (p.script_code) promoteCode = p.script_code
-    if (p.command) promoteCommand = p.command
-    if (p.endpoint_url) promoteEndpointUrl = p.endpoint_url
-    if (p.timeout_sec) promoteTimeoutSec = p.timeout_sec
-    if (p.pool_size) promotePoolSize = p.pool_size
-    if (p.bind_flow_id) promoteBindFlowId = p.bind_flow_id
-    if (p.route_slug) promoteRouteSlug = p.route_slug
-    if (p.route_name) promoteRouteName = p.route_name
-    if (p.target_header) promoteTargetHeader = p.target_header
-    promoteRequireProxy = Boolean(p.require_proxy)
-    promoteRequireDevice = Boolean(p.require_device)
-    showPrefillBanner = true
-  }
+  // 3 Crisp Top Pillars: Launch | Packages | Cases
+  $: hubTabItems = [
+    {
+      id: 'overview',
+      label: $t('ia.pillars.launch.label'),
+      icon: 'zap',
+      dot: $pipelineIntakeRunning,
+      dotTone: 'accent',
+      pulse: $pipelineIntakeRunning,
+    },
+    {
+      id: 'packages',
+      label: $t('ia.pillars.packages.label'),
+      icon: 'box',
+      count: $pkgVaultItems?.length > 0 ? $pkgVaultItems.length : undefined,
+    },
+    {
+      id: 'cases',
+      label: $t('ia.pillars.cases.label'),
+      icon: 'folder',
+      count:
+        $reCases?.length > 0
+          ? $reCases.length
+          : $workspacesList?.length > 0
+            ? $workspacesList.length
+            : undefined,
+      dot: $reHarnessRunning,
+      dotTone: 'accent',
+      pulse: $reHarnessRunning,
+    },
+  ]
 
-  // Consume parity flow prefill from Flows Inspector 1-click Parity Check or Demo Sandbox
-  $: if ($parityPrefill && $parityPrefill.seq > consumedParityPrefillSeq) {
-    consumedParityPrefillSeq = $parityPrefill.seq
-    const pf = $parityPrefill
-    const field = pf.expected_field || pf.field_name
-    const expected = pf.expected_value || pf.expected_sig
-    const candidate = pf.candidate_value || pf.candidate_sig
-    if (field) parityField = field
-    if (expected) parityExpected = expected
-    if (candidate) {
-      paritySource = 'direct'
-      parityCandidate = candidate
-    }
-    if (pf.flow_id) {
-      loadParityFlowDetail(pf.flow_id)
-    }
-  }
+  // Level-2 Cases Deep View Tabs inside DrilldownHeader
+  $: casesDeepTabs = [
+    {
+      id: 'workspaces',
+      label: $t('ia.deep.workspaces.label'),
+      icon: 'folder',
+      count: $workspacesList?.length > 0 ? $workspacesList.length : undefined,
+    },
+    {
+      id: 'notebook',
+      label: $t('ia.deep.notebook.label'),
+      icon: 'bookmark',
+      count: $reCases?.length > 0 ? $reCases.length : undefined,
+    },
+    {
+      id: 'harness',
+      label: $t('ia.deep.harness.label'),
+      icon: 'columns',
+      dot: $reHarnessRunning,
+      dotTone: 'accent',
+      pulse: $reHarnessRunning,
+    },
+  ]
+
+  // Top 4 Recent Cases enriched with workspace progress when available
+  $: workspaceById = new Map(($workspacesList || []).filter(Boolean).map((w) => [w.id, w]))
+  $: recentCases = buildRecentCases($reCases, $activeRECase?.id || '', workspaceById)
+
+  // Quick Entry Path Cards (Zone 3)
+  $: quickEntryPaths = [
+    {
+      id: 'capture',
+      stageNum: '02',
+      stageLabel: $t('ia.stages.capture.full'),
+      title: $t('pipeline.launch.pathCaptureTitle'),
+      desc: $t('pipeline.launch.pathCaptureDesc'),
+      icon: 'activity',
+      badge: '',
+      onClick: () => jumpToPipelineStage('capture-hub', 'capture', $activeRECase),
+    },
+    {
+      id: 'analyze',
+      stageNum: '03',
+      stageLabel: $t('ia.stages.analyze.full'),
+      title: $t('pipeline.launch.pathAnalyzeTitle'),
+      desc: $t('pipeline.launch.pathAnalyzeDesc'),
+      icon: 'git-branch',
+      badge: '',
+      onClick: () => jumpToPipelineStage('reverse-hub', 're-static', $activeRECase),
+    },
+    {
+      id: 'publish',
+      stageNum: '04',
+      stageLabel: $t('ia.stages.publish.full'),
+      title: $t('pipeline.launch.pathPublishTitle'),
+      desc: $t('pipeline.launch.pathPublishDesc'),
+      icon: 'globe',
+      badge: snap?.promoted_route_slug ? `/gw/${snap.promoted_route_slug}` : '',
+      onClick: () => jumpToPipelineStage('publish-hub', 'gateway', $activeRECase),
+    },
+  ]
 
   // Register Command Palette shortcuts reactively
   $: {
@@ -522,8 +373,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           keywords: 'oneshot one-shot pure static reverse intel github arxiv 一键 静态 逆向 情报',
           run: () => {
             navigate('pipeline')
-            pipelineHubTab.set('overview')
-            missionMode = 'oneshot'
+            handleSelectHubPillar('overview')
             void tick().then(() => oneShotCardRef?.focusGoal?.())
           },
         },
@@ -531,9 +381,9 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           id: 'pipeline.tab-overview',
           label: _t('pipeline.commands.tabOverview'),
           category: _t('pipeline.commands.category'),
-          icon: 'layers',
-          keywords: 'pipeline dag overview stages',
-          run: () => pipelineHubTab.set('overview'),
+          icon: 'zap',
+          keywords: 'start launch overview mission',
+          run: () => handleSelectHubPillar('overview'),
         },
         {
           id: 'pipeline.tab-packages',
@@ -543,7 +393,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           keywords: 'apk ipa package vault download pull manage 应用包 包管理 下载 分类',
           run: () => {
             navigate('pipeline')
-            pipelineHubTab.set('packages')
+            handleSelectHubPillar('packages')
           },
         },
         {
@@ -552,7 +402,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           category: _t('pipeline.commands.category'),
           icon: 'shield-check',
           keywords: 'parity verify signature promote gateway signer',
-          run: () => pipelineHubTab.set('parity'),
+          run: () => navigate('parity'),
         },
         {
           id: 'pipeline.tab-notebook',
@@ -560,7 +410,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           category: _t('pipeline.commands.category'),
           icon: 'bookmark',
           keywords: 'notebook cases artifacts notes',
-          run: () => pipelineHubTab.set('notebook'),
+          run: () => navigate('notebook'),
         },
         {
           id: 'pipeline.tab-harness',
@@ -568,7 +418,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           category: _t('pipeline.commands.category'),
           icon: 'columns',
           keywords: 'harness multi model compare writeup arxiv consensus',
-          run: () => pipelineHubTab.set('harness'),
+          run: () => navigate('harness'),
         },
         {
           id: 'pipeline.tab-marketplace',
@@ -576,7 +426,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           category: _t('pipeline.commands.category'),
           icon: 'box',
           keywords: 'marketplace cases showcase deliverables preview 案例 市场 预览',
-          run: () => pipelineHubTab.set('marketplace'),
+          run: () => navigate('marketplace'),
         },
         {
           id: 'pipeline.run-intake',
@@ -585,7 +435,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           icon: 'zap',
           keywords: 'apk intake scan auto',
           run: () => {
-            pipelineHubTab.set('overview')
+            handleSelectHubPillar('overview')
             intakeExpanded = true
             handleRunIntake()
           },
@@ -603,14 +453,31 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   }
 
   // ==================== Pure Helpers ====================
-  function buildDisplayStages(snapshot, mode) {
-    const raw = Array.isArray(snapshot?.stages) && snapshot.stages.length > 0
-      ? [...snapshot.stages].sort((a, b) => (Number(a?.order) || 0) - (Number(b?.order) || 0))
-      : FALLBACK_STAGES.map((s) => ({
-          ...s,
-          status: mode === 'apk-only' && s.id === 'stage-2-traffic' ? 'skipped' : s.status,
-        }))
-    return raw
+  function buildRecentCases(casesList, activeId, wsMap) {
+    if (!Array.isArray(casesList) || casesList.length === 0) return []
+    const items = casesList
+      .filter((c) => c && c.id)
+      .map((c) => {
+        const ws = wsMap.get(c.id) || null
+        const ts = Date.parse(c.updated_at || ws?.updated_at || c.created_at || '') || 0
+        return {
+          id: c.id,
+          name: c.name || c.package_name || c.id,
+          package_name: c.package_name || ws?.package_name || '',
+          target_apk: c.target_apk || ws?.target_apk || '',
+          target_domain: c.target_domain || '',
+          progress_pct: ws ? Number(ws.progress_pct) || 0 : null,
+          isActive: c.id === activeId,
+          ts,
+        }
+      })
+
+    items.sort((a, b) => {
+      if (a.isActive !== b.isActive) return a.isActive ? -1 : 1
+      return b.ts - a.ts
+    })
+
+    return items.slice(0, 4)
   }
 
   function buildStepStateMap(liveEvents, resultStages) {
@@ -618,9 +485,12 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     for (const step of INTAKE_STEP_ORDER) {
       map[step] = { status: 'pending', message: '', elapsed_ms: 0 }
     }
-    const source = Array.isArray(liveEvents) && liveEvents.length > 0
-      ? liveEvents
-      : (Array.isArray(resultStages) ? resultStages : [])
+    const source =
+      Array.isArray(liveEvents) && liveEvents.length > 0
+        ? liveEvents
+        : Array.isArray(resultStages)
+          ? resultStages
+          : []
     for (const ev of source) {
       if (ev?.step && map[ev.step]) {
         map[ev.step] = {
@@ -638,33 +508,22 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     const tools = info.tools
     let readyCount = 0
     let totalCount = 0
-    const list = []
     if (Array.isArray(tools) && tools.length > 0) {
       for (const item of tools) {
         totalCount += 1
-        const ok = Boolean(item?.ready || item?.available || item?.ok)
-        if (ok) readyCount += 1
-        list.push({ name: item?.name || 'tool', ready: ok })
+        if (Boolean(item?.ready || item?.available || item?.ok)) readyCount += 1
       }
     } else if (tools && typeof tools === 'object' && Object.keys(tools).length > 0) {
-      for (const [k, v] of Object.entries(tools)) {
+      for (const v of Object.values(tools)) {
         totalCount += 1
-        const ok = typeof v === 'boolean' ? v : Boolean(v?.ready || v?.available || v?.ok)
-        if (ok) readyCount += 1
-        list.push({ name: k, ready: ok })
+        if (typeof v === 'boolean' ? v : Boolean(v?.ready || v?.available || v?.ok)) readyCount += 1
       }
     } else {
-      const readinessFields = [
-        ['notes', 'notes_ready'],
-        ['gateway', 'gateway_ready'],
-        ['retools', 'retools_ready'],
-        ['flow_lookup', 'flow_lookup_ready'],
-      ]
-      for (const [label, key] of readinessFields) {
+      const readinessFields = ['notes_ready', 'gateway_ready', 'retools_ready', 'flow_lookup_ready']
+      for (const key of readinessFields) {
         if (typeof info[key] === 'boolean') {
           totalCount += 1
           if (info[key]) readyCount += 1
-          list.push({ name: label, ready: info[key] })
         }
       }
     }
@@ -672,67 +531,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
       ready: Boolean(info.ready),
       readyCount,
       totalCount,
-      list,
     }
-  }
-
-  function stageIcon(stage) {
-    switch (stage?.id || stage?.target_page) {
-      case 'stage-1-intake':
-      case 'stage-intake':
-        return 'radar'
-      case 'stage-2-traffic':
-      case 'stage-traffic':
-      case 'capture-hub':
-        return 'activity'
-      case 'stage-3-reverse':
-      case 'stage-reverse':
-      case 'reverse-hub':
-        return 'file-code'
-      case 'stage-4-emulate':
-      case 'stage-emulate':
-        return 'cpu'
-      case 'stage-5-gateway':
-      case 'stage-gateway':
-      case 'publish-hub':
-        return 'globe'
-      default:
-        return 'layers'
-    }
-  }
-
-  function stageStatusLabel(status, _t) {
-    const key = `pipeline.status.${status || 'pending'}`
-    const val = _t(key)
-    return val === key ? String(status || 'pending') : val
-  }
-
-  function stageTitle(stage, curLocale, _t) {
-    const isZh = curLocale === 'zh-CN'
-    const fromSnap = isZh ? stage?.title_zh : stage?.title_en
-    if (fromSnap && String(fromSnap).trim()) return fromSnap
-    return _t(`pipeline.dag.stages.${stage?.id}.title`)
-  }
-
-  function stageSummary(stage, curLocale, _t) {
-    const isZh = curLocale === 'zh-CN'
-    const fromSnap = isZh ? stage?.summary_zh : stage?.summary_en
-    if (fromSnap && String(fromSnap).trim()) return fromSnap
-    return _t(`pipeline.dag.stages.${stage?.id}.summary`)
-  }
-
-  function recTitle(rec, curLocale) {
-    return (curLocale === 'zh-CN' ? rec?.title_zh : rec?.title_en) || rec?.title_en || rec?.title_zh || ''
-  }
-
-  function recDetail(rec, curLocale) {
-    return (curLocale === 'zh-CN' ? rec?.detail_zh : rec?.detail_en) || rec?.detail_en || rec?.detail_zh || ''
-  }
-
-  function severityLabel(sev, _t) {
-    const k = `pipeline.recommendations.severity.${sev || 'info'}`
-    const val = _t(k)
-    return val === k ? String(sev || 'info') : val
   }
 
   function stepLabel(step, _t) {
@@ -748,16 +547,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     return 'success'
   }
 
-  function findFirstDiffIndex(a, b) {
-    const sa = String(a ?? '')
-    const sb = String(b ?? '')
-    const minLen = Math.min(sa.length, sb.length)
-    for (let i = 0; i < minLen; i++) {
-      if (sa[i] !== sb[i]) return i
-    }
-    return sa.length !== sb.length ? minLen : -1
-  }
-
   function basename(p) {
     const s = String(p || '').trim()
     if (!s) return ''
@@ -765,46 +554,88 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     return parts[parts.length - 1] || s
   }
 
-  function deriveSlugFromFlow(flow) {
-    if (!flow) return ''
-    let raw = String(flow.path || '').trim()
-    if (!raw && flow.url) {
-      try {
-        raw = new URL(flow.url).pathname || ''
-      } catch (_) {
-        raw = ''
-      }
-    }
-    const clean = raw
-      .replace(/^\/+|\/+$/g, '')
-      .replace(/\//g, '-')
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, '-')
-      .replace(/^[-._]+|[-._]+$/g, '')
-    return clean || 'api-route'
+  function recentCaseSubtitle(c, cfg) {
+    if (c.package_name) return c.package_name
+    if (c.target_apk) return maskLocalPath(basename(c.target_apk), cfg, { isDir: false })
+    if (c.target_domain) return c.target_domain
+    return ''
   }
 
-  function flowLabel(f) {
-    const method = String(f?.method || 'GET').toUpperCase()
-    const code = f?.status ?? f?.status_code
-    const status = code ? ` [${code}]` : ''
-    let target = String(f?.url || `${f?.host || ''}${f?.path || ''}`)
-    if (target.length > 72) target = `${target.slice(0, 71)}…`
-    return `${method}${status} ${target}`
+  // ==================== Navigation & Pillar Handlers ====================
+  function handleSelectHubPillar(id) {
+    if (!id) return
+    if (id === 'cases') {
+      pipelineHubTab.set('cases')
+      const nextDeep = CASES_DEEP_VIEWS.includes($activeDeepView)
+        ? $activeDeepView
+        : CASES_DEEP_VIEWS.includes($pillarDeepViews?.cases)
+          ? $pillarDeepViews.cases
+          : lastCasesDeepView || 'notebook'
+      lastCasesDeepView = nextDeep
+      setDeepView(nextDeep)
+      return
+    }
+    pipelineHubTab.set(id)
+    if (CASES_DEEP_VIEWS.includes($activeDeepView)) {
+      setDeepView('')
+    }
+  }
+
+  function handleSelectCasesDeepView(viewId) {
+    if (!viewId || !CASES_DEEP_VIEWS.includes(viewId)) return
+    lastCasesDeepView = viewId
+    setDeepView(viewId)
+  }
+
+  function handleSelectOverviewPlatform(platformId) {
+    setActiveTargetPlatform(platformId, effectivePlatformWorkspaceId)
   }
 
   // ==================== Backend Actions ====================
+  async function checkBoundFileExistence(caseObj, targetPath, platform) {
+    const cleanPath = String(targetPath || '').trim()
+    if (!cleanPath) {
+      boundFileMissing = false
+      return
+    }
+    const gen = ++boundCheckGen
+    const a = api()
+    if (typeof a?.PreflightSwarmLaunch === 'function') {
+      try {
+        const res = await a.PreflightSwarmLaunch({
+          goal: '',
+          case_id: String(caseObj?.id || '').trim(),
+          case_name: String(caseObj?.name || '').trim(),
+          case_package_name: String(caseObj?.package_name || '').trim(),
+          target_apk: cleanPath,
+          target_path: cleanPath,
+          target_platform: String(platform || 'android').trim(),
+        })
+        if (destroyed || gen !== boundCheckGen) return
+        const missingByBound = res?.bound_target?.exists_on_disk === false
+        const missingByIssue =
+          Array.isArray(res?.issues) &&
+          res.issues.some((issue) => issue?.code === 'target_missing_on_disk')
+        boundFileMissing = Boolean(missingByBound || missingByIssue)
+        return
+      } catch (_) {}
+    }
+    if (!destroyed && gen === boundCheckGen) {
+      boundFileMissing = false
+    }
+  }
+
   async function loadAllData() {
     refreshing = true
     try {
       const { activeCase } = await refreshRECases()
       const cid = activeCase?.id || ''
+      lastBoundCheckKey = ''
       await Promise.all([
         refreshPipelineSnapshot(cid),
         refreshWorkspaces().catch(() => {}),
         refreshPackages().catch(() => {}),
         loadHealth(),
-        loadFlowsAndSigners(),
       ])
     } finally {
       if (!destroyed) refreshing = false
@@ -820,30 +651,17 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     } catch (_) {}
   }
 
-  async function loadFlowsAndSigners() {
-    const a = api()
-    if (!a) return
-    loadingFlows = true
-    try {
-      const [flowRes, signerRes] = await Promise.all([
-        a.GetFlows ? a.GetFlows('', '', '', 50).catch(() => []) : Promise.resolve([]),
-        a.ListGatewaySigners ? a.ListGatewaySigners().catch(() => []) : Promise.resolve([]),
-      ])
-      if (destroyed) return
-      flows = Array.isArray(flowRes) ? flowRes : []
-      signers = Array.isArray(signerRes) ? signerRes : []
-    } finally {
-      if (!destroyed) loadingFlows = false
-    }
-  }
-
-  async function handleCaseChange(event) {
-    const id = event?.currentTarget?.value || ''
-    if (!id || switchingCase) return
+  async function handleSwitchCaseById(id) {
+    const cleanId = String(id || '').trim()
+    if (!cleanId || switchingCase || cleanId === $activeRECase?.id) return
     switchingCase = true
     try {
-      await selectRECase(id)
-      await refreshPipelineSnapshot(id)
+      if (api()?.SwitchWorkspace) {
+        await switchWorkspace(cleanId)
+      } else {
+        await selectRECase(cleanId)
+        await refreshPipelineSnapshot(cleanId)
+      }
     } catch (e) {
       if (!destroyed) {
         toast.error(String(e?.message || e))
@@ -853,31 +671,9 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     }
   }
 
-  async function handleSetEntryMode(mode) {
-    if (switchingMode || mode === entryMode) return
-    const a = api()
-    if (!a?.SetPipelineEntryMode) {
-      toast.error(translate('pipeline.errors.backendUnavailable'))
-      return
-    }
-    switchingMode = true
-    try {
-      const cid = $activeRECase?.id || snap?.case_id || ''
-      const updated = await a.SetPipelineEntryMode(cid, mode)
-      if (!destroyed && updated && typeof updated === 'object') {
-        pipelineSnapshot.set(updated)
-        const modeLabel = mode === 'apk-only'
-          ? translate('pipeline.topbar.modeApkOnly')
-          : translate('pipeline.topbar.modeLiveDevice')
-        toast.info(translate('pipeline.toast.modeSwitched', { mode: modeLabel }))
-      }
-    } catch (e) {
-      if (!destroyed) {
-        toast.error(translate('pipeline.errors.modeSwitchFailed', { error: e?.message || e }))
-      }
-    } finally {
-      if (!destroyed) switchingMode = false
-    }
+  async function handleCaseChange(event) {
+    const id = event?.currentTarget?.value || ''
+    await handleSwitchCaseById(id)
   }
 
   async function handleRunIntake() {
@@ -918,7 +714,9 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
       if (res?.error) {
         toast.warning(translate('pipeline.errors.intakeFailed', { error: res.error }))
       } else {
-        toast.success(translate('pipeline.toast.intakeCompleted', { artifacts: Number(res?.artifacts_added) || 0 }))
+        toast.success(
+          translate('pipeline.toast.intakeCompleted', { artifacts: Number(res?.artifacts_added) || 0 }),
+        )
       }
     } catch (e) {
       if (!destroyed) {
@@ -950,222 +748,8 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     }
   }
 
-  async function handleSelectParityFlow(event) {
-    const selectedId = event?.currentTarget?.value || ''
-    await loadParityFlowDetail(selectedId)
-  }
-
-  async function loadParityFlowDetail(selectedId) {
-    parityFlowId = String(selectedId || '').trim()
-    flowQuickFields = []
-    if (!parityFlowId) return
-    const a = api()
-    if (!a?.GetFlowDetail) return
-    try {
-      const detail = await a.GetFlowDetail(parityFlowId)
-      if (destroyed || !detail) return
-      if (!flows.some((fl) => fl?.id === parityFlowId)) {
-        flows = [
-          {
-            id: parityFlowId,
-            method: detail.method || 'HTTP',
-            host: detail.host || '',
-            path: detail.path || detail.url || '',
-            status: detail.status || 0,
-          },
-          ...flows,
-        ]
-      }
-      const candidates = []
-      const reqHeaders = detail.request_headers || detail.req_headers || detail.request?.headers || {}
-      if (reqHeaders && typeof reqHeaders === 'object') {
-        for (const [k, rawVal] of Object.entries(reqHeaders)) {
-          const val = Array.isArray(rawVal) ? rawVal[0] : String(rawVal ?? '')
-          if (!val) continue
-          const lower = k.toLowerCase()
-          const isSigLike = lower.includes('sign') || lower.includes('sig') || lower.includes('token') || lower.includes('gorgon') || lower.includes('argus') || lower.includes('ladon') || lower.includes('auth') || lower.includes('hash')
-          candidates.push({ field: k, value: val, priority: isSigLike ? 0 : 1 })
-        }
-      }
-      if (detail.url) {
-        try {
-          const u = new URL(detail.url)
-          u.searchParams.forEach((v, k) => {
-            if (!v) return
-            const lower = k.toLowerCase()
-            const isSigLike = lower.includes('sign') || lower.includes('sig') || lower.includes('token') || lower.includes('hash')
-            candidates.push({ field: k, value: v, priority: isSigLike ? 0 : 2 })
-          })
-        } catch (_) {}
-      }
-      candidates.sort((aItem, bItem) => aItem.priority - bItem.priority)
-      flowQuickFields = candidates.slice(0, 10)
-      if (candidates.length > 0 && candidates[0].priority === 0) {
-        parityField = candidates[0].field
-        parityExpected = candidates[0].value
-      }
-    } catch (err) {
-      if (!destroyed) {
-        toast.error(
-          translate('pipeline.errors.flowDetailFailed', {
-            error: err?.message || String(err || 'unknown'),
-          }),
-        )
-      }
-    }
-  }
-
-  function applyQuickField(item) {
-    parityField = item.field
-    parityExpected = item.value
-  }
-
-  async function handleVerifyParity() {
-    if (verifyingParity) return
-    const expected = String(parityExpected || '').trim()
-    const candidate = String(parityCandidate || '').trim()
-    const signerId = paritySource === 'signer' ? String(paritySignerId || '').trim() : ''
-
-    if (!expected || (!candidate && !signerId)) {
-      toast.warning(translate('pipeline.errors.parityInputsRequired'))
-      return
-    }
-
-    let testPayload = {}
-    if (paritySource === 'signer' && parityPayloadJson.trim()) {
-      try {
-        const parsed = JSON.parse(parityPayloadJson)
-        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          toast.warning(translate('pipeline.errors.invalidPayloadJson'))
-          return
-        }
-        testPayload = parsed
-      } catch (_) {
-        toast.warning(translate('pipeline.errors.invalidPayloadJson'))
-        return
-      }
-    }
-
-    const a = api()
-    if (!a?.VerifySignatureParity) {
-      toast.error(translate('pipeline.errors.backendUnavailable'))
-      return
-    }
-
-    verifyingParity = true
-    try {
-      const req = {
-        case_id: $activeRECase?.id || snap?.case_id || '',
-        flow_id: parityFlowId,
-        expected_field: String(parityField || '').trim(),
-        expected_value: expected,
-        candidate_value: paritySource === 'direct' ? candidate : '',
-        signer_id: signerId,
-        test_payload: testPayload,
-        case_insensitive: Boolean(parityCaseInsensitive),
-      }
-      const res = await a.VerifySignatureParity(req)
-      if (destroyed) return
-      localParityResult = res
-      await refreshPipelineSnapshot($activeRECase?.id || snap?.case_id || '')
-      if (res?.matched) {
-        toast.success(translate('pipeline.toast.parityMatched'))
-      } else {
-        toast.warning(translate('pipeline.toast.parityMismatch'))
-      }
-    } catch (e) {
-      if (!destroyed) {
-        toast.error(translate('pipeline.errors.parityFailed', { error: e?.message || e }))
-      }
-    } finally {
-      if (!destroyed) verifyingParity = false
-    }
-  }
-
-  function handleBindFlowChange(event) {
-    promoteBindFlowId = event?.currentTarget?.value || ''
-    if (!promoteBindFlowId) return
-    const flow = flows.find((f) => f.id === promoteBindFlowId)
-    if (flow) {
-      if (!promoteRouteSlug.trim()) {
-        promoteRouteSlug = deriveSlugFromFlow(flow)
-      }
-      if (!promoteRouteName.trim()) {
-        promoteRouteName = `${String(flow.method || 'GET').toUpperCase()} ${flow.path || '/'}`
-      }
-    }
-  }
-
-  function handleInsertStarter() {
-    if (STARTER_CODE[promoteEngine]) {
-      promoteCode = STARTER_CODE[promoteEngine]
-    }
-  }
-
-  async function handlePromoteSigner() {
-    if (promoting) return
-    const signerName = String(promoteName || '').trim()
-    if (!signerName) {
-      toast.warning(translate('pipeline.errors.promoteNameRequired'))
-      return
-    }
-    const hasCode = Boolean(String(promoteCode || '').trim())
-    const hasCmd = Boolean(String(promoteCommand || '').trim())
-    const hasUrl = Boolean(String(promoteEndpointUrl || '').trim())
-    if (!hasCode && !hasCmd && !hasUrl) {
-      toast.warning(translate('pipeline.errors.promoteCodeRequired'))
-      return
-    }
-
-    const a = api()
-    if (!a?.PromoteToGatewaySigner) {
-      toast.error(translate('pipeline.errors.backendUnavailable'))
-      return
-    }
-
-    promoting = true
-    try {
-      const req = {
-        case_id: $activeRECase?.id || snap?.case_id || $promotePrefill?.case_id || '',
-        signer_name: signerName,
-        engine: promoteEngine,
-        script_code: promoteEngine === 'http' ? '' : promoteCode,
-        command: String(promoteCommand || '').trim(),
-        endpoint_url: promoteEngine === 'http' ? String(promoteEndpointUrl || '').trim() : '',
-        timeout_sec: Math.max(1, Number(promoteTimeoutSec) || 15),
-        pool_size: Math.max(1, Number(promotePoolSize) || 2),
-        bind_flow_id: String(promoteBindFlowId || '').trim(),
-        route_slug: String(promoteRouteSlug || '').trim(),
-        route_name: String(promoteRouteName || '').trim(),
-        target_header: String(promoteTargetHeader || 'X-Cap-Sig').trim(),
-        require_proxy: Boolean(promoteRequireProxy),
-        require_device: Boolean(promoteRequireDevice),
-      }
-      const res = await a.PromoteToGatewaySigner(req)
-      if (destroyed) return
-      promoteResult = res
-      showPrefillBanner = false
-      await Promise.all([
-        refreshRECases(),
-        refreshPipelineSnapshot($activeRECase?.id || snap?.case_id || ''),
-        loadFlowsAndSigners(),
-      ])
-      if (res?.bound && res?.endpoint_path) {
-        toast.success(translate('pipeline.toast.promotedRoute', { name: res.signer_name || signerName, endpoint: res.endpoint_path }))
-      } else {
-        toast.success(translate('pipeline.toast.promotedSigner', { name: res?.signer_name || signerName }))
-      }
-    } catch (e) {
-      if (!destroyed) {
-        toast.error(translate('pipeline.errors.promoteFailed', { error: e?.message || e }))
-      }
-    } finally {
-      if (!destroyed) promoting = false
-    }
-  }
-
-  // ==================== New / Import APK Case Modal ====================
-  async function openNewCaseModal() {
+  // ==================== New / Import Case Modal ====================
+  function openNewCaseModal() {
     newCaseForm = emptyCaseForm()
     newApkScanInfo = null
     showNewCaseModal = true
@@ -1207,7 +791,9 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         apk_size_bytes: Number(info?.file_size) || newCaseForm.apk_size_bytes,
         native_libs: libs,
       }
-      toast.success(translate('pipeline.toast.apkScanned', { libs: libs.length, dex: Number(info?.dex_count) || 0 }))
+      toast.success(
+        translate('pipeline.toast.apkScanned', { libs: libs.length, dex: Number(info?.dex_count) || 0 }),
+      )
     } catch (e) {
       if (!destroyed) {
         toast.error(translate('pipeline.errors.apkScanFailed', { error: e?.message || e }))
@@ -1246,11 +832,15 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
       if (saved?.id && a.SetActiveRECase) {
         await a.SetActiveRECase(saved.id)
       }
-      await refreshRECases()
-      await refreshPipelineSnapshot(saved?.id || '')
+      await Promise.all([
+        refreshRECases(),
+        refreshWorkspaces().catch(() => {}),
+        refreshPipelineSnapshot(saved?.id || ''),
+      ])
       if (!destroyed) {
         intakeApkPath = saved?.target_apk || newCaseForm.target_apk || ''
         intakeTargetSo = saved?.target_so || newCaseForm.target_so || ''
+        lastBoundCheckKey = ''
         showNewCaseModal = false
         toast.success(translate('pipeline.toast.caseCreated', { name: saved?.name || name }))
         if ($isAIConfigured && saved?.target_apk) {
@@ -1305,8 +895,9 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     const targetSo = String(pkg?.primary_so || boundCase?.target_so || $activeRECase?.target_so || '').trim()
     if (apkPath) intakeApkPath = apkPath
     if (targetSo) intakeTargetSo = targetSo
+    lastBoundCheckKey = ''
     intakeExpanded = true
-    pipelineHubTab.set('overview')
+    handleSelectHubPillar('overview')
   }
 
   function handlePackageLaunchSwarm(pkg, boundCase = null) {
@@ -1373,28 +964,35 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
 <svelte:window on:keydown={handleWindowKeydown} />
 
 <div class="pipeline-hub">
-  <!-- ==================== Single-Row 36px Hub Tab Bar ==================== -->
+  <!-- ==================== 3-Pillar Stage 01 Header Bar ==================== -->
   <header class="hub-bar" data-tour="pipeline-tabs">
     <div class="hub-bar-tabs">
       <SegmentedTabs
         items={hubTabItems}
-        active={activeTab}
+        active={activePillar}
         variant="pill"
         size="sm"
-        ariaLabel={$t('pipeline.tabs.overview')}
-        on:change={(e) => pipelineHubTab.set(e.detail.id)}
+        ariaLabel={$t('ia.stages.start.full')}
+        on:change={(e) => handleSelectHubPillar(e.detail.id)}
       />
     </div>
 
     <div class="hub-bar-actions">
-      <Button
-        variant="primary"
-        size="xs"
-        icon="plus"
-        on:click={openNewCaseModal}
-      >
-        {$t('pipeline.topbar.newImportApk')}
-      </Button>
+      {#if healthSummary}
+        <Badge
+          variant={healthSummary.ready ? 'success' : 'warning'}
+          size="xs"
+          dot={true}
+          mono={true}
+        >
+          {healthSummary.ready
+            ? $t('pipeline.topbar.healthReady')
+            : $t('pipeline.topbar.healthPartial', {
+                ready: healthSummary.readyCount,
+                total: healthSummary.totalCount,
+              })}
+        </Badge>
+      {/if}
 
       <Button
         variant="ghost"
@@ -1403,538 +1001,163 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         iconOnly={true}
         loading={refreshing}
         title={$t('pipeline.topbar.refreshTooltip')}
+        aria-label={$t('pipeline.topbar.refreshTooltip')}
         on:click={loadAllData}
       />
     </div>
   </header>
 
-  <!-- ==================== Tab 1: Pipeline Overview (3-Zone Command Deck) ==================== -->
-  {#if activeTab === 'overview'}
-    <div class="hub-scroll overview-scroll">
-      <div class="overview-deck">
-        <!-- ==================== ZONE 1: Unified Mission Command Deck ==================== -->
-        <section
-          class="cap-card mission-deck"
-          class:is-locked={missionMode === 'breakthrough' && Boolean(lockedBreakthroughDossier)}
-          aria-label={$t('pipeline.overview.missionDeckAria')}
-        >
-          <div class="mission-deck-head">
-            <div class="mission-head-left">
-              <SegmentedTabs
-                items={missionTabItems}
-                active={missionMode}
-                variant="segmented"
-                size="xs"
-                ariaLabel={$t('pipeline.overview.missionDeckAria')}
-                on:change={(e) => (missionMode = e.detail.id)}
-              />
-
-              <span class="zone-sep" aria-hidden="true"></span>
-
-              <!-- Case Picker (Overview Zone 1 only) -->
-              <div class="case-picker-wrap">
-                <Icon name="box" size={12} />
-                <select
-                  class="cap-input case-select"
-                  aria-label={$t('pipeline.topbar.caseSelectAria')}
-                  value={$activeRECase?.id || ''}
-                  disabled={switchingCase}
-                  on:change={handleCaseChange}
-                >
-                  {#if !$reCases || $reCases.length === 0}
+  <!-- ==================== Pillar 1: Launch (Calm 3-Zone Front Door) ==================== -->
+  {#if activePillar === 'overview'}
+    <div class="hub-scroll launch-scroll">
+      <div class="launch-canvas">
+        <!-- ZONE 1: Ultra-Clean Active Case & Target Context Strip -->
+        <section class="launch-context-strip" aria-label={$t('pipeline.launch.contextAria')}>
+          <div class="context-left">
+            <!-- Active Case Pill + Selector -->
+            <div class="case-pill">
+              <span class="pill-icon" aria-hidden="true">
+                <Icon name="folder" size={12} />
+              </span>
+              <span class="pill-k">{$t('pipeline.launch.activeCaseLabel')}</span>
+              <select
+                class="case-inline-select"
+                aria-label={$t('pipeline.topbar.caseSelectAria')}
+                value={$activeRECase?.id || ''}
+                disabled={switchingCase}
+                on:change={handleCaseChange}
+              >
+                {#if !$reCases || $reCases.length === 0}
+                  <option value="">{$t('pipeline.topbar.noCaseOption')}</option>
+                {:else}
+                  {#if !$activeRECase?.id}
                     <option value="">{$t('pipeline.topbar.noCaseOption')}</option>
-                  {:else}
-                    {#if !$activeRECase?.id}
-                      <option value="">{$t('pipeline.topbar.noCaseOption')}</option>
-                    {/if}
-                    {#each $reCases as c (c.id)}
-                      <option value={c.id}>
-                        {c.name}{c.package_name ? ` (${c.package_name})` : ''}
-                      </option>
-                    {/each}
                   {/if}
-                </select>
-              </div>
-
-              <!-- Entry Mode Toggle (APK Only / Live Device) -->
-              <div data-tour="pipeline-mode">
-                <SegmentedTabs
-                  items={entryModeItems}
-                  active={entryMode}
-                  variant="segmented"
-                  size="xs"
-                  ariaLabel={$t('pipeline.topbar.modeLabel')}
-                  on:change={(e) => handleSetEntryMode(e.detail.id)}
-                />
-              </div>
-            </div>
-
-            <div class="mission-head-right">
-              {#if healthSummary}
-                <Badge
-                  variant={healthSummary.ready ? 'success' : 'warning'}
-                  size="xs"
-                  dot={true}
-                  mono={true}
-                >
-                  {healthSummary.ready
-                    ? $t('pipeline.topbar.healthReady')
-                    : $t('pipeline.topbar.healthPartial', {
-                        ready: healthSummary.readyCount,
-                        total: healthSummary.totalCount,
-                      })}
-                </Badge>
-              {/if}
-
-              {#if missionMode === 'oneshot'}
-                {#if lockedBreakthroughDossier}
-                  <button
-                    type="button"
-                    class="locked-inline-pill"
-                    title={$t('pipeline.overview.lockedPillTooltip')}
-                    on:click={() => (missionMode = 'breakthrough')}
-                  >
-                    <span class="locked-pill-dot" aria-hidden="true"></span>
-                    <span class="locked-pill-k">{$t('pipeline.overview.lockedPillPrefix')}:</span>
-                    <span class="locked-pill-v mono truncate">{lockedBreakthroughPillText}</span>
-                    <Icon name="chevron-right" size={11} />
-                  </button>
-                {/if}
-              {:else if lockedBreakthroughDossier}
-                <span class="locked-status-tag">
-                  <span class="locked-pill-dot" aria-hidden="true"></span>
-                  <span>{$t('breakthrough.hubCard.lockedBadge')}</span>
-                </span>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  icon="search"
-                  on:click={() => openBreakthroughDiscover()}
-                >
-                  {$t('breakthrough.hubCard.rediscoverBtn')}
-                </Button>
-              {/if}
-            </div>
-          </div>
-
-          <div class="mission-deck-body">
-            {#if missionMode === 'oneshot'}
-              <OneShotLaunchCard bind:this={oneShotCardRef} embedded={true} />
-            {:else if lockedBreakthroughDossier}
-              <div class="bt-locked-strip">
-                <div class="bt-locked-meta">
-                  <div class="bt-locked-endpoint">
-                    <Badge variant="accent" size="xs" mono={true}>
-                      {lockedBreakthroughDossier.method || 'GET'}
-                    </Badge>
-                    <span class="bt-locked-url mono truncate" title={lockedBreakthroughUrl}>
-                      {lockedBreakthroughUrl}
-                    </span>
-                    <Badge variant={lockedBreakthroughSignCount > 0 ? 'warning' : 'neutral'} size="xs">
-                      <Icon name="key" size={10} />
-                      <span>
-                        {lockedBreakthroughSignCount > 0
-                          ? $t('breakthrough.hubCard.signCount', { count: lockedBreakthroughSignCount })
-                          : $t('breakthrough.hubCard.noSignParams')}
-                      </span>
-                    </Badge>
-                  </div>
-
-                  {#if lockedBreakthroughOracle}
-                    <div class="bt-locked-oracle truncate" title={lockedBreakthroughOracle}>
-                      <Icon name="check-circle" size={12} />
-                      <span class="bt-oracle-label">{$t('breakthrough.hubCard.oraclePrefix')}:</span>
-                      <span class="bt-oracle-val mono truncate">{lockedBreakthroughOracle}</span>
-                    </div>
-                  {/if}
-                </div>
-
-                <div class="bt-locked-actions">
-                  <REHandoffBar actions={lockedBreakthroughActions} maxVisible={3} size="xs" />
-                </div>
-              </div>
-            {:else}
-              <div class="bt-hub-composer">
-                <div class="bt-hub-input-row">
-                  <div class="bt-hub-input-wrap">
-                    <span class="bt-input-icon" aria-hidden="true">
-                      <Icon name="search" size={14} />
-                    </span>
-                    <input
-                      type="text"
-                      class="bt-hub-input"
-                      placeholder={$t('breakthrough.hubCard.goalPlaceholder')}
-                      bind:value={btHubGoal}
-                      on:keydown={handleBtHubKeydown}
-                    />
-                  </div>
-                  <Button variant="primary" size="md" icon="target" on:click={handleBtHubDiscover}>
-                    {$t('breakthrough.hubCard.discoverCta')}
-                  </Button>
-                </div>
-
-                <div class="bt-hub-chips">
-                  {#each QUICK_BT_SCENARIOS as sc (sc.id)}
-                    <button
-                      type="button"
-                      class="bt-hub-chip"
-                      on:click={() => handleBtHubScenario(sc)}
-                    >
-                      <Icon name={sc.icon} size={11} />
-                      <span>{$t(sc.labelKey)}</span>
-                    </button>
+                  {#each $reCases as c (c.id)}
+                    <option value={c.id}>
+                      {c.name}{c.package_name ? ` (${c.package_name})` : ''}
+                    </option>
                   {/each}
-                </div>
-              </div>
-            {/if}
-          </div>
-        </section>
-
-        <!-- ==================== ZONE 2: Unified 5-Stage Pipeline Strip ==================== -->
-        <section class="panel-section pipeline-zone" data-tour="pipeline-dag">
-          <div class="zone-head">
-            <div class="zone-head-left">
-              <h2 class="zone-title">{$t('pipeline.dag.title')}</h2>
-              <span class="zone-sep" aria-hidden="true"></span>
-
-              <SegmentedTabs
-                items={platformTabItems}
-                active={$activeTargetPlatform}
-                variant="segmented"
-                size="xs"
-                ariaLabel={$t('platform.header.selectorLabel')}
-                on:change={(e) => handleSelectOverviewPlatform(e.detail.id)}
-              />
+                {/if}
+              </select>
             </div>
 
-            <div class="zone-head-right">
-              {#if $activeRECase?.package_name || snap?.package_name}
-                <span
-                  class="context-chip mono truncate"
-                  title={$activeRECase?.package_name || snap?.package_name}
-                >
-                  {$activeRECase?.package_name || snap?.package_name}
-                </span>
-              {/if}
-              {#if snap?.promoted_route_slug}
-                <span class="context-chip tone-success mono">
-                  <span class="chip-dot" aria-hidden="true"></span>
-                  <span>/gw/{snap.promoted_route_slug}</span>
-                </span>
-              {/if}
+            <Button variant="secondary" size="xs" icon="plus" on:click={openNewCaseModal}>
+              {$t('pipeline.launch.newCaseBtn')}
+            </Button>
 
+            <span class="ctx-divider" aria-hidden="true"></span>
+
+            <!-- Bound Package Status Pill -->
+            <button
+              type="button"
+              class="bound-pkg-pill"
+              class:is-empty={!boundDisplayLabel}
+              class:is-missing={isBoundPackageMissing}
+              title={boundDisplayTooltip}
+              on:click={() => handleSelectHubPillar('packages')}
+            >
+              <Icon name="box" size={12} />
+              <span class="bound-pkg-label mono truncate privacy-blur-target">
+                {boundDisplayLabel || $t('pipeline.launch.noBoundPackage')}
+              </span>
+            </button>
+
+            {#if isBoundPackageMissing}
               <button
                 type="button"
-                class="quiet-toggle-btn"
-                class:active={showPlatformGuide}
-                aria-expanded={showPlatformGuide}
-                title={$t('pipeline.overview.platformGuideTooltip')}
-                on:click={() => (showPlatformGuide = !showPlatformGuide)}
+                class="bound-missing-pill"
+                title={$t('pipeline.launch.boundMissingTooltip')}
+                on:click={() => handleSelectHubPillar('packages')}
               >
-                <Icon name="layers" size={12} />
-                <span>
-                  {showPlatformGuide
-                    ? $t('pipeline.overview.platformGuideHide')
-                    : $t('pipeline.overview.platformGuideShow')}
-                </span>
-                <Icon name={showPlatformGuide ? 'chevron-up' : 'chevron-down'} size={11} />
+                <Icon name="alert-triangle" size={11} />
+                <span>{$t('pipeline.launch.boundMissingBadge')}</span>
               </button>
-            </div>
+            {/if}
           </div>
 
-          <!-- Collapsible On-Demand 5-Platform Template Card -->
-          {#if showPlatformGuide}
-            <div class="platform-guide-drawer">
-              <PlatformPipelineCard
-                workspaceId={$activeWorkspace?.id || ''}
-                caseId={$activeRECase?.id || ''}
-                compact={true}
-              />
-            </div>
-          {/if}
-
-          <!-- Centerpiece 5-Stage Visual Pipeline DAG -->
-          <div class="dag-grid">
-            {#each displayStages as stage, idx (stage.id)}
-              {@const isSkipped = stage.status === 'skipped' || (entryMode === 'apk-only' && stage.id === 'stage-2-traffic')}
-              {@const effectiveStatus = isSkipped ? 'skipped' : (stage.status || 'pending')}
-              <div
-                class="dag-node"
-                class:is-skipped={isSkipped}
-                class:is-done={effectiveStatus === 'done'}
-                class:is-active={effectiveStatus === 'active'}
-                class:is-ready={effectiveStatus === 'ready'}
-                class:is-error={effectiveStatus === 'error'}
+          <div class="context-right">
+            {#if lockedBreakthroughDossier}
+              <button
+                type="button"
+                class="locked-target-pill"
+                title={$t('pipeline.overview.lockedPillTooltip')}
+                on:click={() =>
+                  openBreakthroughForFlow(lockedBreakthroughDossier.flow_id, {
+                    autoAnalyze: false,
+                  })}
               >
-                <div class="dag-node-top">
-                  <div class="dag-step-id">
-                    <span class="dag-order mono tabular-nums">0{stage.order || idx + 1}</span>
-                    <span class="dag-icon">
-                      <Icon name={stageIcon(stage)} size={13} />
-                    </span>
-                  </div>
-                  <span class="dag-status st-{effectiveStatus}">
-                    <span
-                      class="dag-status-dot"
-                      class:pulse={effectiveStatus === 'active'}
-                      aria-hidden="true"
-                    ></span>
-                    <span>{stageStatusLabel(effectiveStatus, $t)}</span>
-                  </span>
-                </div>
+                <span class="locked-dot" aria-hidden="true"></span>
+                <span class="locked-text mono truncate">{lockedBreakthroughPillText}</span>
+              </button>
+            {/if}
 
-                <div class="dag-node-body">
-                  <div class="dag-title">{stageTitle(stage, $locale, $t)}</div>
-                  <p class="dag-summary" title={stageSummary(stage, $locale, $t)}>
-                    {stageSummary(stage, $locale, $t)}
-                  </p>
-                </div>
-
-                <div class="dag-node-footer">
-                  <div class="dag-counts mono tabular-nums">
-                    {#if isSkipped}
-                      <span class="skipped-hint">{$t('pipeline.dag.optionalSkippedHint')}</span>
-                    {:else}
-                      <span>{$t('pipeline.dag.artifactsBadge', { count: Number(stage.artifact_count) || 0 })}</span>
-                      {#if Number(stage.note_count) > 0}
-                        <span class="count-dot">·</span>
-                        <span>{$t('pipeline.dag.notesBadge', { count: Number(stage.note_count) || 0 })}</span>
-                      {/if}
-                    {/if}
-                  </div>
-                  <button
-                    type="button"
-                    class="dag-enter-btn"
-                    class:primary={effectiveStatus === 'active'}
-                    on:click={() => jumpToPipelineStage(stage.target_page || stage.id, stage.target_sub_tab || '', $activeRECase)}
-                  >
-                    <span>{$t('pipeline.overview.stageEnterShort')}</span>
-                    <Icon name="arrow-right" size={11} />
-                  </button>
-                </div>
-              </div>
-
-              {#if idx < displayStages.length - 1}
-                <div class="dag-connector" class:dimmed={isSkipped} aria-hidden="true">
-                  <span class="connector-line"></span>
-                  <Icon name="chevron-right" size={12} />
-                </div>
-              {/if}
-            {/each}
+            <!-- Compact Platform Badge / Quick Switcher -->
+            <div
+              class="platform-badge-wrap"
+              title={$t(activePlatformMeta.taglineKey)}
+              data-tour="pipeline-mode"
+            >
+              <Icon name={activePlatformMeta.icon} size={12} />
+              <select
+                class="platform-inline-select"
+                aria-label={$t('platform.header.selectorLabel')}
+                value={$activeTargetPlatform}
+                on:change={(e) => handleSelectOverviewPlatform(e.currentTarget.value)}
+              >
+                {#each TARGET_PLATFORMS as plat (plat.id)}
+                  <option value={plat.id}>{$t(plat.shortLabelKey)}</option>
+                {/each}
+              </select>
+            </div>
           </div>
         </section>
 
-        <!-- ==================== ZONE 3: 2-Column Operational Deck ==================== -->
-        <div class="ops-deck" class:is-compact={!intakeExpanded && !$pipelineIntakeRunning}>
-          <!-- Left Column (~58%): Progressive-Disclosure APK Auto-Intake -->
-          <section class="cap-card ops-card intake-card" data-tour="pipeline-intake">
-            <div class="ops-card-head">
-              <div class="ops-head-left">
-                <span class="ops-head-icon" aria-hidden="true">
-                  <Icon name="zap" size={13} />
+        <!-- ZONE 2: Calm Centered Mission Entry -->
+        <section class="cap-card mission-card" data-tour="pipeline-intake">
+          <div class="mission-card-body">
+            <OneShotLaunchCard bind:this={oneShotCardRef} embedded={true} />
+          </div>
+
+          <!-- Quiet Progressive-Disclosure APK Auto-Intake -->
+          <details class="intake-disclosure" bind:open={intakeExpanded}>
+            <summary class="intake-disclosure-summary">
+              <div class="intake-summary-left">
+                <span class="intake-summary-icon" aria-hidden="true">
+                  <Icon name="zap" size={12} />
                 </span>
-                <h2 class="ops-card-title">{$t('pipeline.overview.intakeCompactTitle')}</h2>
+                <span class="intake-summary-title">{$t('pipeline.overview.intakeCompactTitle')}</span>
                 {#if $pipelineIntakeRunning}
                   <Badge variant="accent" size="xs" dot={true} pulse={true} mono={true}>
                     {$t('pipeline.intake.runningBadge', { pct: $pipelineProgressPercent })}
                   </Badge>
-                {:else if activeIntake?.completed_at}
-                  <span class="ops-meta-text mono tabular-nums">
-                    {$t('pipeline.intake.completedAt', { time: formatTime(activeIntake.completed_at) })}
+                {:else if activeIntake}
+                  <span class="intake-mini-pills mono tabular-nums">
+                    <span class="mini-stat">
+                      {$t('pipeline.overview.intakeStatTls')}: {activeIntake.tls_summary?.has_pinning
+                        ? $t('pipeline.intake.metrics.tlsPinningYes')
+                        : $t('pipeline.intake.metrics.tlsPinningNo')}
+                    </span>
+                    <span class="mini-stat">
+                      {$t('pipeline.overview.intakeStatDeobf')}: {Number(activeIntake.deobf_summary?.risk_score) || 0}/100
+                    </span>
+                    <span class="mini-stat is-ok">
+                      +{Number(activeIntake.artifacts_added) || 0} {$t('pipeline.overview.intakeStatArtifacts')}
+                    </span>
+                  </span>
+                {:else}
+                  <span class="intake-summary-hint truncate">
+                    {$t('pipeline.launch.intakeCollapsedHint')}
                   </span>
                 {/if}
               </div>
 
-              <div class="ops-head-right">
-                <button
-                  type="button"
-                  class="quiet-toggle-btn"
-                  class:active={intakeExpanded}
-                  aria-expanded={intakeExpanded || $pipelineIntakeRunning}
-                  disabled={$pipelineIntakeRunning}
-                  on:click={() => (intakeExpanded = !intakeExpanded)}
-                >
-                  <Icon name="sliders" size={11} />
-                  <span>
-                    {intakeExpanded
-                      ? $t('pipeline.overview.intakeCollapse')
-                      : $t('pipeline.overview.intakeConfigure')}
-                  </span>
-                  <Icon name={intakeExpanded ? 'chevron-up' : 'chevron-down'} size={11} />
-                </button>
+              <span class="intake-summary-chevron" aria-hidden="true">
+                <Icon name="chevron-down" size={12} />
+              </span>
+            </summary>
 
-                {#if $pipelineIntakeRunning}
-                  <Button
-                    variant="danger"
-                    size="xs"
-                    icon="square"
-                    loading={cancellingIntake}
-                    on:click={handleCancelIntake}
-                  >
-                    {cancellingIntake ? $t('pipeline.intake.cancellingBtn') : $t('pipeline.intake.cancelBtn')}
-                  </Button>
-                {:else if activeIntake || intakeExpanded}
-                  <Button
-                    variant={activeIntake ? 'secondary' : 'primary'}
-                    size="xs"
-                    icon="play"
-                    on:click={handleRunIntake}
-                  >
-                    {activeIntake
-                      ? $t('pipeline.overview.intakeRerunShort')
-                      : $t('pipeline.overview.intakeRunShort')}
-                  </Button>
-                {/if}
-              </div>
-            </div>
-
-            {#if !intakeExpanded && !$pipelineIntakeRunning}
-              {#if activeIntake}
-                <!-- Compact Completed Summary Card -->
-                <div class="intake-compact-body">
-                  <div class="intake-target-line">
-                    <span
-                      class="intake-target-apk mono truncate privacy-blur-target"
-                      title={maskTooltipPath(effectiveIntakeApkPath, $privacyConfig)}
-                    >
-                      <Icon name="box" size={12} />
-                      <span class="truncate">
-                        {effectiveIntakeApkPath
-                          ? maskLocalPath(effectiveIntakeApkPath, $privacyConfig)
-                          : $t('pipeline.overview.intakeNoTarget')}
-                      </span>
-                    </span>
-                    {#if effectiveIntakeSoName}
-                      <span
-                        class="intake-so-pill mono truncate privacy-blur-target"
-                        title={maskTooltipPath(
-                          intakeTargetSo || activeIntake.extracted_so_path || effectiveIntakeSoName,
-                          $privacyConfig
-                        )}
-                      >
-                        <Icon name="cpu" size={10} />
-                        <span>{effectiveIntakeSoName}</span>
-                      </span>
-                    {/if}
-                  </div>
-
-                  <div class="intake-stat-pills">
-                    <div
-                      class="stat-pill"
-                      class:tone-warn={Boolean(activeIntake.tls_summary?.has_pinning)}
-                      class:tone-ok={!activeIntake.tls_summary?.has_pinning}
-                    >
-                      <span class="stat-k">{$t('pipeline.overview.intakeStatTls')}</span>
-                      <span class="stat-v mono tabular-nums">
-                        {activeIntake.tls_summary?.has_pinning
-                          ? $t('pipeline.intake.metrics.tlsPinningYes')
-                          : $t('pipeline.intake.metrics.tlsPinningNo')}
-                      </span>
-                    </div>
-
-                    <div
-                      class="stat-pill"
-                      class:tone-danger={(Number(activeIntake.deobf_summary?.risk_score) || 0) >= 70}
-                      class:tone-warn={(Number(activeIntake.deobf_summary?.risk_score) || 0) >= 35 &&
-                        (Number(activeIntake.deobf_summary?.risk_score) || 0) < 70}
-                    >
-                      <span class="stat-k">{$t('pipeline.overview.intakeStatDeobf')}</span>
-                      <span class="stat-v mono tabular-nums">
-                        {Number(activeIntake.deobf_summary?.risk_score) || 0}/100
-                      </span>
-                    </div>
-
-                    <div class="stat-pill">
-                      <span class="stat-k">{$t('pipeline.overview.intakeStatJadx')}</span>
-                      <span class="stat-v mono tabular-nums">
-                        {Number(activeIntake.jadx_jni_summary?.class_count) || 0}c / {Number(activeIntake.jadx_jni_summary?.total_native_methods) || 0} JNI
-                      </span>
-                    </div>
-
-                    <div class="stat-pill">
-                      <span class="stat-k">{$t('pipeline.overview.intakeStatR2')}</span>
-                      <span class="stat-v mono tabular-nums">
-                        {activeIntake.r2_summary?.binary_name
-                          ? `${Number(activeIntake.r2_summary.export_count) || 0} exp`
-                          : '—'}
-                      </span>
-                    </div>
-
-                    <div class="stat-pill tone-ok">
-                      <span class="stat-k">{$t('pipeline.overview.intakeStatArtifacts')}</span>
-                      <span class="stat-v mono tabular-nums">
-                        +{Number(activeIntake.artifacts_added) || 0}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div class="intake-compact-foot">
-                    <span class="ops-meta-text mono tabular-nums truncate">
-                      {#if activeIntake.elapsed_ms}
-                        {$t('pipeline.intake.elapsedLabel', { time: formatDuration(activeIntake.elapsed_ms) })}
-                      {/if}
-                      {#if activeIntake.extracted_so_path}
-                        {#if activeIntake.elapsed_ms} · {/if}
-                        <span
-                          class="privacy-blur-target"
-                          title={maskTooltipPath(activeIntake.extracted_so_path, $privacyConfig)}
-                        >
-                          {basename(activeIntake.extracted_so_path)}
-                        </span>
-                      {/if}
-                    </span>
-                    <button
-                      type="button"
-                      class="inline-text-btn"
-                      on:click={() => (intakeExpanded = true)}
-                    >
-                      <span>{$t('pipeline.overview.intakeDetailsLink')}</span>
-                      <Icon name="chevron-down" size={11} />
-                    </button>
-                  </div>
-                </div>
-              {:else}
-                <!-- Compact Idle Single-Row Input + Run CTA -->
-                <div class="intake-idle-body">
-                  <div class="intake-quick-row">
-                    <div class="flex-1">
-                      <PathPickerInput
-                        bind:value={intakeApkPath}
-                        mode="apk"
-                        icon="box"
-                        size="sm"
-                        inputId="intake-apk-path-compact"
-                        placeholder={$t('pipeline.intake.apkPathPlaceholder')}
-                        ariaLabel={$t('pipeline.intake.apkPathLabel')}
-                        disabled={$pipelineIntakeRunning}
-                      />
-                    </div>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      icon="play"
-                      on:click={handleRunIntake}
-                    >
-                      {$t('pipeline.overview.intakeRunShort')}
-                    </Button>
-                  </div>
-
-                  <div class="intake-idle-meta">
-                    <p class="ops-hint-line">{$t('pipeline.intake.subtitle')}</p>
-                    {#if intakeTargetSo}
-                      <span
-                        class="intake-so-pill mono truncate privacy-blur-target"
-                        title={maskTooltipPath(intakeTargetSo, $privacyConfig)}
-                      >
-                        <Icon name="cpu" size={10} />
-                        <span>{basename(intakeTargetSo)}</span>
-                      </span>
-                    {/if}
-                  </div>
-                </div>
-              {/if}
-            {:else}
-              <!-- Expanded Full Configuration Form + Progress + Full 5-Metric Grid -->
+            <div class="intake-disclosure-body">
               <div class="intake-form-grid">
                 <div class="field-group field-wide">
                   <label class="field-label" for="intake-apk-path">{$t('pipeline.intake.apkPathLabel')}</label>
@@ -1962,22 +1185,47 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                 </div>
               </div>
 
-              <div class="intake-options-row">
-                <label class="check-pill">
-                  <input type="checkbox" bind:checked={skipJadx} disabled={$pipelineIntakeRunning} />
-                  <span>{$t('pipeline.intake.skipJadx')}</span>
-                </label>
-                <label class="check-pill">
-                  <input type="checkbox" bind:checked={skipR2} disabled={$pipelineIntakeRunning} />
-                  <span>{$t('pipeline.intake.skipR2')}</span>
-                </label>
-                <label class="check-pill">
-                  <input type="checkbox" bind:checked={autoRecordFindings} disabled={$pipelineIntakeRunning} />
-                  <span>{$t('pipeline.intake.autoRecord')}</span>
-                </label>
+              <div class="intake-action-bar">
+                <div class="intake-options-row">
+                  <label class="check-pill">
+                    <input type="checkbox" bind:checked={skipJadx} disabled={$pipelineIntakeRunning} />
+                    <span>{$t('pipeline.intake.skipJadx')}</span>
+                  </label>
+                  <label class="check-pill">
+                    <input type="checkbox" bind:checked={skipR2} disabled={$pipelineIntakeRunning} />
+                    <span>{$t('pipeline.intake.skipR2')}</span>
+                  </label>
+                  <label class="check-pill">
+                    <input
+                      type="checkbox"
+                      bind:checked={autoRecordFindings}
+                      disabled={$pipelineIntakeRunning}
+                    />
+                    <span>{$t('pipeline.intake.autoRecord')}</span>
+                  </label>
+                </div>
+
+                <div class="intake-cta-group">
+                  {#if $pipelineIntakeRunning}
+                    <Button
+                      variant="danger"
+                      size="xs"
+                      icon="square"
+                      loading={cancellingIntake}
+                      on:click={handleCancelIntake}
+                    >
+                      {cancellingIntake ? $t('pipeline.intake.cancellingBtn') : $t('pipeline.intake.cancelBtn')}
+                    </Button>
+                  {:else}
+                    <Button variant="secondary" size="xs" icon="play" on:click={handleRunIntake}>
+                      {activeIntake
+                        ? $t('pipeline.overview.intakeRerunShort')
+                        : $t('pipeline.overview.intakeRunShort')}
+                    </Button>
+                  {/if}
+                </div>
               </div>
 
-              <!-- Live Progress Bar & Step Strip -->
               {#if $pipelineIntakeRunning || $pipelineProgressEvents.length > 0 || activeIntake}
                 <div class="progress-panel">
                   <div class="progress-meta">
@@ -1990,6 +1238,9 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                     <span class="progress-stats mono tabular-nums">
                       {#if activeIntake?.elapsed_ms}
                         {$t('pipeline.intake.elapsedLabel', { time: formatDuration(activeIntake.elapsed_ms) })} ·
+                      {/if}
+                      {#if activeIntake?.completed_at && !$pipelineIntakeRunning}
+                        {$t('pipeline.intake.completedAt', { time: formatTime(activeIntake.completed_at) })} ·
                       {/if}
                       {$pipelineIntakeRunning ? $pipelineProgressPercent : 100}%
                     </span>
@@ -2022,7 +1273,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                               : st.status === 'running'
                                 ? 'zap'
                                 : 'circle'}
-                          size={12}
+                          size={11}
                         />
                         <span>{stepLabel(stepKey, $t)}</span>
                         {#if st.elapsed_ms > 0}
@@ -2034,19 +1285,17 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                 </div>
               {/if}
 
-              <!-- Full Summary Metrics Grid -->
               {#if activeIntake}
                 <div class="metrics-grid">
-                  <!-- Metric 1: TLS / Pinning -->
                   <div class="metric-card">
                     <div class="metric-head">
-                      <Icon name="lock" size={13} />
+                      <Icon name="lock" size={12} />
                       <span>{$t('pipeline.intake.metrics.tlsTitle')}</span>
                     </div>
                     <div class="metric-value-row">
                       <Badge
                         variant={activeIntake.tls_summary?.has_pinning ? 'warning' : 'success'}
-                        size="sm"
+                        size="xs"
                       >
                         {activeIntake.tls_summary?.has_pinning
                           ? $t('pipeline.intake.metrics.tlsPinningYes')
@@ -2057,21 +1306,24 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                       {/if}
                     </div>
                     <div class="metric-sub mono tabular-nums">
-                      {$t('pipeline.intake.metrics.tlsCerts', { count: Number(activeIntake.tls_summary?.cert_count) || 0 })}
-                      ·
-                      {$t('pipeline.intake.metrics.tlsPins', { count: Number(activeIntake.tls_summary?.pin_count) || 0 })}
+                      {$t('pipeline.intake.metrics.tlsCerts', {
+                        count: Number(activeIntake.tls_summary?.cert_count) || 0,
+                      })} · {$t('pipeline.intake.metrics.tlsPins', {
+                        count: Number(activeIntake.tls_summary?.pin_count) || 0,
+                      })}
                     </div>
                   </div>
 
-                  <!-- Metric 2: Deobf Risk Score -->
                   <div class="metric-card">
                     <div class="metric-head">
-                      <Icon name="shield" size={13} />
+                      <Icon name="shield" size={12} />
                       <span>{$t('pipeline.intake.metrics.deobfTitle')}</span>
                     </div>
                     <div class="metric-value-row">
                       <span class="metric-big mono tabular-nums">
-                        {$t('pipeline.intake.metrics.deobfScore', { score: Number(activeIntake.deobf_summary?.risk_score) || 0 })}
+                        {$t('pipeline.intake.metrics.deobfScore', {
+                          score: Number(activeIntake.deobf_summary?.risk_score) || 0,
+                        })}
                       </span>
                       {#if activeIntake.deobf_summary?.hardening_level}
                         <Badge variant={riskVariant(activeIntake.deobf_summary?.risk_score)} size="xs">
@@ -2080,31 +1332,29 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                       {/if}
                     </div>
                     <div class="metric-sub mono tabular-nums">
-                      {$t('pipeline.intake.metrics.deobfAntiDebug', { count: Number(activeIntake.deobf_summary?.anti_debug_count) || 0 })}
-                      ·
-                      {$t('pipeline.intake.metrics.deobfVmp', { count: Number(activeIntake.deobf_summary?.vmp_count) || 0 })}
-                      ·
-                      {$t('pipeline.intake.metrics.deobfSo', { count: Number(activeIntake.deobf_summary?.so_count) || 0 })}
+                      {$t('pipeline.intake.metrics.deobfAntiDebug', {
+                        count: Number(activeIntake.deobf_summary?.anti_debug_count) || 0,
+                      })} · {$t('pipeline.intake.metrics.deobfSo', {
+                        count: Number(activeIntake.deobf_summary?.so_count) || 0,
+                      })}
                     </div>
-                    {#if activeIntake.deobf_summary?.packers?.length > 0}
-                      <div class="metric-extra truncate">
-                        {$t('pipeline.intake.metrics.deobfPackers', { list: activeIntake.deobf_summary.packers.join(', ') })}
-                      </div>
-                    {/if}
                   </div>
 
-                  <!-- Metric 3: JADX & JNI Bindings -->
                   <div class="metric-card">
                     <div class="metric-head">
-                      <Icon name="code" size={13} />
+                      <Icon name="code" size={12} />
                       <span>{$t('pipeline.intake.metrics.jadxTitle')}</span>
                     </div>
                     <div class="metric-value-row">
                       <span class="metric-big mono tabular-nums">
-                        {$t('pipeline.intake.metrics.jadxClasses', { count: Number(activeIntake.jadx_jni_summary?.class_count) || 0 })}
+                        {$t('pipeline.intake.metrics.jadxClasses', {
+                          count: Number(activeIntake.jadx_jni_summary?.class_count) || 0,
+                        })}
                       </span>
                       <Badge variant="info" size="xs" mono={true}>
-                        {$t('pipeline.intake.metrics.jadxNative', { count: Number(activeIntake.jadx_jni_summary?.total_native_methods) || 0 })}
+                        {$t('pipeline.intake.metrics.jadxNative', {
+                          count: Number(activeIntake.jadx_jni_summary?.total_native_methods) || 0,
+                        })}
                       </Badge>
                     </div>
                     <div class="metric-sub mono tabular-nums">
@@ -2113,50 +1363,49 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                         dynamicCount: Number(activeIntake.jadx_jni_summary?.dynamic_count) || 0,
                       })}
                     </div>
-                    {#if activeIntake.jadx_jni_summary?.top_bindings?.length > 0}
-                      <div class="metric-extra mono truncate">
-                        {activeIntake.jadx_jni_summary.top_bindings[0].native_symbol || activeIntake.jadx_jni_summary.top_bindings[0].java_method}
-                      </div>
-                    {/if}
                   </div>
 
-                  <!-- Metric 4: r2 Binary Exports -->
                   <div class="metric-card">
                     <div class="metric-head">
-                      <Icon name="cpu" size={13} />
+                      <Icon name="cpu" size={12} />
                       <span>{$t('pipeline.intake.metrics.r2Title')}</span>
                     </div>
                     {#if activeIntake.r2_summary?.binary_name}
                       <div class="metric-value-row">
                         <span class="metric-big mono truncate">{activeIntake.r2_summary.binary_name}</span>
                         {#if activeIntake.r2_summary.arch}
-                          <Badge variant="purple" size="xs" mono={true}>{activeIntake.r2_summary.arch}</Badge>
+                          <Badge variant="purple" size="xs" mono={true}>
+                            {activeIntake.r2_summary.arch}
+                          </Badge>
                         {/if}
                       </div>
                       <div class="metric-sub mono tabular-nums">
-                        {$t('pipeline.intake.metrics.r2Exports', { count: Number(activeIntake.r2_summary.export_count) || 0 })}
-                        ·
-                        {$t('pipeline.intake.metrics.r2Funcs', { count: Number(activeIntake.r2_summary.function_count) || 0 })}
-                        ·
-                        {$t('pipeline.intake.metrics.r2Imports', { count: Number(activeIntake.r2_summary.import_count) || 0 })}
+                        {$t('pipeline.intake.metrics.r2Exports', {
+                          count: Number(activeIntake.r2_summary.export_count) || 0,
+                        })} · {$t('pipeline.intake.metrics.r2Funcs', {
+                          count: Number(activeIntake.r2_summary.function_count) || 0,
+                        })}
                       </div>
                     {:else}
                       <div class="metric-sub">{$t('pipeline.intake.metrics.r2NoBinary')}</div>
                     {/if}
                   </div>
 
-                  <!-- Metric 5: Recorded Evidence -->
                   <div class="metric-card">
                     <div class="metric-head">
-                      <Icon name="pin" size={13} />
+                      <Icon name="pin" size={12} />
                       <span>{$t('pipeline.intake.metrics.recordedTitle')}</span>
                     </div>
                     <div class="metric-value-row">
-                      <Badge variant="success" size="sm" mono={true}>
-                        {$t('pipeline.intake.metrics.recordedArtifacts', { count: Number(activeIntake.artifacts_added) || 0 })}
+                      <Badge variant="success" size="xs" mono={true}>
+                        {$t('pipeline.intake.metrics.recordedArtifacts', {
+                          count: Number(activeIntake.artifacts_added) || 0,
+                        })}
                       </Badge>
                       <Badge variant="neutral" size="xs" mono={true}>
-                        {$t('pipeline.intake.metrics.recordedNotes', { count: Number(activeIntake.notes_added) || 0 })}
+                        {$t('pipeline.intake.metrics.recordedNotes', {
+                          count: Number(activeIntake.notes_added) || 0,
+                        })}
                       </Badge>
                     </div>
                     {#if activeIntake.extracted_so_path}
@@ -2165,595 +1414,177 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                           class="metric-sub mono truncate privacy-blur-target"
                           title={maskTooltipPath(activeIntake.extracted_so_path, $privacyConfig)}
                         >
-                          {$t('pipeline.intake.extractedSoLabel')}: {basename(activeIntake.extracted_so_path)}
+                          {basename(activeIntake.extracted_so_path)}
                         </span>
                         <button
                           type="button"
                           class="mini-icon-btn"
                           title={$t('pipeline.intake.copyPathTooltip')}
-                          on:click={() => copyTextWithFeedback(activeIntake.extracted_so_path, { maskPrivacy: true })}
+                          on:click={() =>
+                            copyTextWithFeedback(activeIntake.extracted_so_path, { maskPrivacy: true })}
                         >
                           <Icon name="copy" size={11} />
                         </button>
                       </div>
-                    {:else}
-                      <div class="metric-sub">{$t('pipeline.intake.metrics.recordedNone')}</div>
                     {/if}
                   </div>
                 </div>
               {/if}
-            {/if}
-          </section>
-
-          <!-- Right Column (~42%): Crisp Compact Next Steps List -->
-          <section class="cap-card ops-card next-steps-card">
-            <div class="ops-card-head">
-              <div class="ops-head-left">
-                <span class="ops-head-icon" aria-hidden="true">
-                  <Icon name="sparkles" size={13} />
-                </span>
-                <h2 class="ops-card-title">{$t('pipeline.overview.nextStepsTitle')}</h2>
-                {#if recommendations.length > 0}
-                  <span class="ops-count-pill mono tabular-nums">{recommendations.length}</span>
-                {/if}
-              </div>
             </div>
-
-            {#if recommendations.length === 0}
-              <div class="next-empty">
-                <Icon name="info" size={14} />
-                <span>{$t('pipeline.overview.nextStepsEmpty')}</span>
-              </div>
-            {:else}
-              <ul class="next-list">
-                {#each recommendations as rec (rec.id || `${rec.action_stage}-${rec.title_en}`)}
-                  <li class="next-row">
-                    <span
-                      class="next-dot sev-{rec.severity || 'info'}"
-                      title={severityLabel(rec.severity, $t)}
-                      aria-hidden="true"
-                    ></span>
-
-                    <div class="next-row-main">
-                      <div class="next-row-top">
-                        <span class="next-row-title truncate">{recTitle(rec, $locale)}</span>
-                        {#if rec.action_stage}
-                          <span class="next-row-stage mono">
-                            {rec.action_stage}{rec.action_sub_tab ? `/${rec.action_sub_tab}` : ''}
-                          </span>
-                        {/if}
-                      </div>
-                      <p class="next-row-detail truncate" title={recDetail(rec, $locale)}>
-                        {recDetail(rec, $locale)}
-                      </p>
-                    </div>
-
-                    <button
-                      type="button"
-                      class="next-row-btn"
-                      class:high={rec.severity === 'high'}
-                      title={$t('pipeline.recommendations.executeBtn')}
-                      aria-label={`${recTitle(rec, $locale)} - ${$t('pipeline.overview.nextStepsRunAria')}`}
-                      on:click={() => jumpToPipelineStage(rec.action_stage || 'reverse-hub', rec.action_sub_tab || '', $activeRECase)}
-                    >
-                      <Icon name="arrow-right" size={13} />
-                    </button>
-                  </li>
-                {/each}
-              </ul>
-            {/if}
-          </section>
-        </div>
-      </div>
-    </div>
-
-  <!-- ==================== Tab 2: Signature Parity & Promote ==================== -->
-  {:else if activeTab === 'parity'}
-    <div class="hub-scroll">
-      <div class="parity-grid">
-        <!-- Left Card: Signature Parity Verifier -->
-        <section class="cap-card parity-card" data-tour="pipeline-parity">
-          <div class="card-head">
-            <div class="card-head-title">
-              <Icon name="shield-check" size={15} />
-              <h2>{$t('pipeline.parity.verifierTitle')}</h2>
-            </div>
-            <p class="section-desc">{$t('pipeline.parity.verifierSubtitle')}</p>
-          </div>
-
-          <div class="form-stack">
-            <div class="field-group">
-              <div class="field-label-row">
-                <label class="field-label" for="parity-flow">{$t('pipeline.parity.flowLabel')}</label>
-                <button
-                  type="button"
-                  class="mini-icon-btn"
-                  title={$t('pipeline.parity.refreshFlowsTooltip')}
-                  disabled={loadingFlows}
-                  on:click={loadFlowsAndSigners}
-                >
-                  <Icon name="refresh" size={12} />
-                </button>
-              </div>
-              <select
-                id="parity-flow"
-                class="cap-input mono"
-                value={parityFlowId}
-                on:change={handleSelectParityFlow}
-              >
-                <option value="">{$t('pipeline.parity.flowNone')}</option>
-                {#each flows as f (f.id)}
-                  <option value={f.id}>{flowLabel(f)}</option>
-                {/each}
-              </select>
-            </div>
-
-            {#if flowQuickFields.length > 0}
-              <div class="quick-fields">
-                <span class="quick-fields-label">{$t('pipeline.parity.quickExtractLabel')}</span>
-                <div class="quick-chips">
-                  {#each flowQuickFields as item (`${item.field}-${item.value}`)}
-                    <button
-                      type="button"
-                      class="quick-chip mono"
-                      class:active={parityField === item.field && parityExpected === item.value}
-                      on:click={() => applyQuickField(item)}
-                    >
-                      {item.field}
-                    </button>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <div class="two-col">
-              <div class="field-group">
-                <label class="field-label" for="parity-field">{$t('pipeline.parity.expectedFieldLabel')}</label>
-                <input
-                  id="parity-field"
-                  type="text"
-                  class="cap-input mono"
-                  bind:value={parityField}
-                  placeholder={$t('pipeline.parity.expectedFieldPlaceholder')}
-                />
-              </div>
-
-              <div class="field-group">
-                <span class="field-label">{$t('pipeline.parity.candidateSourceLabel')}</span>
-                <SegmentedTabs
-                  items={paritySourceItems}
-                  bind:active={paritySource}
-                  variant="segmented"
-                  size="sm"
-                  ariaLabel={$t('pipeline.parity.candidateSourceLabel')}
-                />
-              </div>
-            </div>
-
-            <div class="field-group">
-              <label class="field-label" for="parity-expected">{$t('pipeline.parity.expectedValueLabel')}</label>
-              <textarea
-                id="parity-expected"
-                rows="2"
-                class="cap-textarea mono"
-                bind:value={parityExpected}
-                placeholder={$t('pipeline.parity.expectedValuePlaceholder')}
-              ></textarea>
-            </div>
-
-            {#if paritySource === 'direct'}
-              <div class="field-group">
-                <label class="field-label" for="parity-candidate">{$t('pipeline.parity.candidateValueLabel')}</label>
-                <textarea
-                  id="parity-candidate"
-                  rows="2"
-                  class="cap-textarea mono"
-                  bind:value={parityCandidate}
-                  placeholder={$t('pipeline.parity.candidateValuePlaceholder')}
-                ></textarea>
-              </div>
-            {:else}
-              <div class="field-group">
-                <label class="field-label" for="parity-signer">{$t('pipeline.parity.signerLabel')}</label>
-                <select id="parity-signer" class="cap-input mono" bind:value={paritySignerId}>
-                  <option value="">{$t('pipeline.parity.signerNone')}</option>
-                  {#each signers as s (s.id)}
-                    <option value={s.id}>{s.name} ({s.kind || 'script'})</option>
-                  {/each}
-                </select>
-              </div>
-
-              <div class="field-group">
-                <label class="field-label" for="parity-payload">{$t('pipeline.parity.testPayloadLabel')}</label>
-                <textarea
-                  id="parity-payload"
-                  rows="3"
-                  class="cap-textarea mono"
-                  bind:value={parityPayloadJson}
-                  placeholder={$t('pipeline.parity.testPayloadPlaceholder')}
-                ></textarea>
-              </div>
-            {/if}
-
-            <div class="parity-footer-row">
-              <label class="check-pill">
-                <input type="checkbox" bind:checked={parityCaseInsensitive} />
-                <span>{$t('pipeline.parity.caseInsensitive')}</span>
-              </label>
-
-              <Button
-                variant="primary"
-                size="md"
-                icon="diff"
-                loading={verifyingParity}
-                on:click={handleVerifyParity}
-              >
-                {$t('pipeline.parity.verifyBtn')}
-              </Button>
-            </div>
-          </div>
-
-          <!-- Verification Result Banner -->
-          {#if activeParity}
-            <div
-              class="parity-banner"
-              class:is-match={activeParity.matched}
-              class:is-mismatch={!activeParity.matched}
-            >
-              <div class="parity-banner-head">
-                <div class="parity-banner-title">
-                  <Icon name={activeParity.matched ? 'check-circle' : 'x-circle'} size={18} />
-                  <span>
-                    {#if activeParity.matched && activeParity.match_mode === 'case_insensitive'}
-                      {$t('pipeline.parity.ciMatchBanner')}
-                    {:else if activeParity.matched}
-                      {$t('pipeline.parity.exactMatchBanner')}
-                    {:else}
-                      {$t('pipeline.parity.mismatchBanner')}
-                    {/if}
-                  </span>
-                </div>
-                <div class="parity-banner-meta mono tabular-nums">
-                  {#if activeParity.latency_ms !== undefined}
-                    <span>{$t('pipeline.parity.latencyLabel', { time: formatDuration(activeParity.latency_ms) })}</span>
-                  {/if}
-                  {#if activeParity.verified_at}
-                    <span>· {$t('pipeline.parity.verifiedAtLabel', { time: formatTime(activeParity.verified_at) })}</span>
-                  {/if}
-                </div>
-              </div>
-
-              {#if activeParity.diff_summary}
-                <div class="parity-diff-summary mono">{activeParity.diff_summary}</div>
-              {/if}
-
-              {#if activeParity.error}
-                <div class="parity-diff-summary mono">{activeParity.error}</div>
-              {/if}
-
-              <div class="diff-compare">
-                <div class="diff-row">
-                  <span class="diff-k mono">
-                    {$t('pipeline.parity.expectedShort', { len: String(activeParity.expected_value || '').length })}
-                  </span>
-                  <code class="diff-v">{activeParity.expected_value || '—'}</code>
-                </div>
-                <div class="diff-row">
-                  <span class="diff-k mono">
-                    {$t('pipeline.parity.actualShort', { len: String(activeParity.actual_value || '').length })}
-                    {#if firstDiffOffset >= 0}
-                      · @idx {firstDiffOffset}
-                    {/if}
-                  </span>
-                  <code class="diff-v">{activeParity.actual_value || '—'}</code>
-                </div>
-              </div>
-            </div>
-          {/if}
+          </details>
         </section>
 
-        <!-- Right Card: Promote to Gateway Signer -->
-        <section class="cap-card parity-card" data-tour="pipeline-promote">
-          <div class="card-head">
-            <div class="card-head-title">
-              <Icon name="globe" size={15} />
-              <h2>{$t('pipeline.parity.promoteTitle')}</h2>
-            </div>
-            <p class="section-desc">{$t('pipeline.parity.promoteSubtitle')}</p>
+        <!-- ZONE 3: 3 Focused Quick Entry Path Cards + Compact Recent Cases Strip -->
+        <section class="launch-bottom-zone" data-tour="pipeline-dag">
+          <div class="section-head-row">
+            <h2 class="section-heading">{$t('pipeline.launch.quickPathsTitle')}</h2>
           </div>
 
-          {#if showPrefillBanner}
-            <div class="prefill-notice">
-              <Icon name="sparkles" size={14} />
-              <span>{$t('pipeline.parity.prefillNotice')}</span>
-            </div>
-          {/if}
-
-          <div class="form-stack">
-            <div class="two-col">
-              <div class="field-group">
-                <label class="field-label" for="promote-name">{$t('pipeline.parity.signerNameLabel')}</label>
-                <input
-                  id="promote-name"
-                  type="text"
-                  class="cap-input"
-                  bind:value={promoteName}
-                  placeholder={$t('pipeline.parity.signerNamePlaceholder')}
-                />
-              </div>
-
-              <div class="field-group">
-                <label class="field-label" for="promote-engine">{$t('pipeline.parity.engineLabel')}</label>
-                <select id="promote-engine" class="cap-input mono" bind:value={promoteEngine}>
-                  {#each PROMOTE_ENGINES as eng (eng)}
-                    <option value={eng}>{eng}</option>
-                  {/each}
-                </select>
-              </div>
-            </div>
-
-            {#if promoteEngine === 'http'}
-              <div class="field-group">
-                <label class="field-label" for="promote-endpoint">{$t('pipeline.parity.endpointUrlLabel')}</label>
-                <input
-                  id="promote-endpoint"
-                  type="text"
-                  class="cap-input mono"
-                  bind:value={promoteEndpointUrl}
-                  placeholder={$t('pipeline.parity.endpointUrlPlaceholder')}
-                />
-              </div>
-            {:else}
-              <div class="field-group">
-                <div class="field-label-row">
-                  <label class="field-label" for="promote-code">{$t('pipeline.parity.scriptCodeLabel')}</label>
-                  {#if STARTER_CODE[promoteEngine]}
-                    <button type="button" class="text-link-btn" on:click={handleInsertStarter}>
-                      <Icon name="code" size={11} />
-                      <span>{$t('pipeline.parity.loadStarterBtn')}</span>
-                    </button>
-                  {/if}
+          <div class="quick-paths-grid">
+            {#each quickEntryPaths as path (path.id)}
+              <button type="button" class="quick-path-card" on:click={path.onClick}>
+                <div class="qp-top">
+                  <span class="qp-stage mono tabular-nums">
+                    <Icon name={path.icon} size={13} />
+                    <span>{path.stageLabel}</span>
+                  </span>
+                  <span class="qp-arrow" aria-hidden="true">
+                    <Icon name="arrow-right" size={13} />
+                  </span>
                 </div>
-                <textarea
-                  id="promote-code"
-                  rows="7"
-                  class="cap-textarea code-area mono"
-                  bind:value={promoteCode}
-                  placeholder={$t('pipeline.parity.scriptCodePlaceholder')}
-                ></textarea>
-              </div>
 
-              <div class="field-group">
-                <label class="field-label" for="promote-cmd">{$t('pipeline.parity.commandLabel')}</label>
-                <input
-                  id="promote-cmd"
-                  type="text"
-                  class="cap-input mono"
-                  bind:value={promoteCommand}
-                  placeholder={$t('pipeline.parity.commandPlaceholder')}
-                />
-              </div>
-            {/if}
+                <div class="qp-body">
+                  <div class="qp-title">{path.title}</div>
+                  <p class="qp-desc">{path.desc}</p>
+                </div>
 
-            <div class="two-col">
-              <div class="field-group">
-                <label class="field-label" for="promote-timeout">{$t('pipeline.parity.timeoutLabel')}</label>
-                <input
-                  id="promote-timeout"
-                  type="number"
-                  min="1"
-                  max="300"
-                  class="cap-input mono tabular-nums"
-                  bind:value={promoteTimeoutSec}
-                />
-              </div>
-              <div class="field-group">
-                <label class="field-label" for="promote-pool">{$t('pipeline.parity.poolSizeLabel')}</label>
-                <input
-                  id="promote-pool"
-                  type="number"
-                  min="1"
-                  max="64"
-                  class="cap-input mono tabular-nums"
-                  bind:value={promotePoolSize}
-                />
-              </div>
-            </div>
-
-            <!-- Optional Flow & Route Binding -->
-            <div class="bind-box">
-              <div class="bind-box-title">
-                <Icon name="link" size={13} />
-                <span>{$t('pipeline.parity.bindSectionTitle')}</span>
-              </div>
-
-              <div class="field-group">
-                <label class="field-label" for="promote-bind-flow">{$t('pipeline.parity.bindFlowLabel')}</label>
-                <select
-                  id="promote-bind-flow"
-                  class="cap-input mono"
-                  value={promoteBindFlowId}
-                  on:change={handleBindFlowChange}
-                >
-                  <option value="">{$t('pipeline.parity.bindFlowNone')}</option>
-                  {#each flows as f (f.id)}
-                    <option value={f.id}>{flowLabel(f)}</option>
-                  {/each}
-                </select>
-              </div>
-
-              <div class="two-col">
-                <div class="field-group">
-                  <label class="field-label" for="promote-slug">{$t('pipeline.parity.routeSlugLabel')}</label>
-                  <div class="slug-input-wrap">
-                    <span class="slug-prefix mono">/gw/</span>
-                    <input
-                      id="promote-slug"
-                      type="text"
-                      class="cap-input slug-input mono"
-                      bind:value={promoteRouteSlug}
-                      placeholder={$t('pipeline.parity.routeSlugPlaceholder')}
-                    />
+                {#if path.badge}
+                  <div class="qp-foot">
+                    <span class="qp-live-badge mono truncate">{path.badge}</span>
                   </div>
-                </div>
-
-                <div class="field-group">
-                  <label class="field-label" for="promote-header">{$t('pipeline.parity.targetHeaderLabel')}</label>
-                  <input
-                    id="promote-header"
-                    type="text"
-                    class="cap-input mono"
-                    bind:value={promoteTargetHeader}
-                    placeholder={$t('pipeline.parity.targetHeaderPlaceholder')}
-                  />
-                </div>
-              </div>
-
-              <div class="field-group">
-                <label class="field-label" for="promote-route-name">{$t('pipeline.parity.routeNameLabel')}</label>
-                <input
-                  id="promote-route-name"
-                  type="text"
-                  class="cap-input"
-                  bind:value={promoteRouteName}
-                  placeholder={$t('pipeline.parity.routeNamePlaceholder')}
-                />
-              </div>
-
-              <div class="intake-options-row">
-                <label class="check-pill">
-                  <input type="checkbox" bind:checked={promoteRequireProxy} />
-                  <span>{$t('pipeline.parity.requireProxy')}</span>
-                </label>
-                <label class="check-pill">
-                  <input type="checkbox" bind:checked={promoteRequireDevice} />
-                  <span>{$t('pipeline.parity.requireDevice')}</span>
-                </label>
-              </div>
-            </div>
-
-            <div class="promote-cta-row">
-              <Button
-                variant="primary"
-                size="md"
-                icon="send"
-                fullWidth={true}
-                loading={promoting}
-                on:click={handlePromoteSigner}
-              >
-                {$t('pipeline.parity.promoteBtn')}
-              </Button>
-            </div>
+                {/if}
+              </button>
+            {/each}
           </div>
 
-          <!-- Promote Success Banner -->
-          {#if promoteResult || snap?.promoted_signer_id}
-            {@const showSignerId = promoteResult?.signer_id || snap?.promoted_signer_id}
-            {@const showEndpoint = promoteResult?.endpoint_path || (snap?.promoted_route_slug ? `/gw/${snap.promoted_route_slug}` : '')}
-            <div class="promote-success">
-              <div class="promote-success-head">
-                <div class="promote-success-title">
-                  <Icon name="check-circle" size={16} />
-                  <span>{$t('pipeline.parity.promoteSuccessTitle')}</span>
-                </div>
-                <Button
-                  variant="success"
-                  size="xs"
-                  iconRight="arrow-right"
-                  on:click={() => jumpToPipelineStage('publish-hub', 'gateway', $activeRECase)}
-                >
-                  {$t('pipeline.parity.goToGatewayBtn')}
+          <!-- Compact Recent Cases Strip (Top 4 Cases with 1-Click Switch) -->
+          <div class="recent-cases-section">
+            <div class="section-head-row">
+              <h2 class="section-heading">{$t('pipeline.launch.recentCasesTitle')}</h2>
+              <button
+                type="button"
+                class="quiet-link-btn"
+                on:click={() => handleSelectHubPillar('cases')}
+              >
+                <span>{$t('pipeline.launch.viewAllCases')}</span>
+                <Icon name="chevron-right" size={12} />
+              </button>
+            </div>
+
+            {#if recentCases.length === 0}
+              <div class="recent-empty-strip">
+                <span class="recent-empty-text">{$t('pipeline.launch.recentCasesEmpty')}</span>
+                <Button variant="secondary" size="xs" icon="plus" on:click={openNewCaseModal}>
+                  {$t('pipeline.launch.newCaseBtn')}
                 </Button>
               </div>
-
-              <div class="promote-kv">
-                {#if showSignerId}
-                  <div class="kv-row">
-                    <span class="kv-k">{$t('pipeline.parity.promotedSignerId')}</span>
-                    <code class="kv-v">{showSignerId}</code>
-                    <button type="button" class="mini-icon-btn" on:click={() => copyTextWithFeedback(showSignerId)}>
-                      <Icon name="copy" size={11} />
-                    </button>
-                  </div>
-                {/if}
-                {#if showEndpoint}
-                  <div class="kv-row">
-                    <span class="kv-k">{$t('pipeline.parity.promotedEndpoint')}</span>
-                    <code class="kv-v accent">{showEndpoint}</code>
-                    <button type="button" class="mini-icon-btn" on:click={() => copyTextWithFeedback(showEndpoint)}>
-                      <Icon name="copy" size={11} />
-                    </button>
-                  </div>
-                {/if}
-                {#if promoteResult?.script_path}
-                  <div class="kv-row">
-                    <span class="kv-k">{$t('pipeline.parity.promotedScriptPath')}</span>
-                    <code
-                      class="kv-v truncate"
-                      class:privacy-blur-target={$privacyConfig.enabled}
-                      title={maskTooltipPath(promoteResult.script_path, $privacyConfig, { isDir: false })}
-                    >{maskLocalPath(promoteResult.script_path, $privacyConfig, { isDir: false })}</code>
-                    <button type="button" class="mini-icon-btn" on:click={() => copyTextWithFeedback(promoteResult.script_path, { maskPrivacy: true })}>
-                      <Icon name="copy" size={11} />
-                    </button>
-                  </div>
-                {/if}
+            {:else}
+              <div class="recent-cases-grid">
+                {#each recentCases as rc (rc.id)}
+                  {@const rcSub = recentCaseSubtitle(rc, $privacyConfig)}
+                  <button
+                    type="button"
+                    class="recent-case-card"
+                    class:is-active={rc.isActive}
+                    disabled={switchingCase}
+                    on:click={() => handleSwitchCaseById(rc.id)}
+                  >
+                    <div class="rc-head">
+                      <span class="rc-dot" class:is-active={rc.isActive} aria-hidden="true"></span>
+                      <span class="rc-name truncate" title={rc.name}>{rc.name}</span>
+                      {#if rc.isActive}
+                        <span class="rc-active-tag">{$t('pipeline.launch.activeCaseTag')}</span>
+                      {:else if rc.progress_pct !== null}
+                        <span class="rc-pct mono tabular-nums">{rc.progress_pct}%</span>
+                      {/if}
+                    </div>
+                    {#if rcSub}
+                      <div class="rc-sub mono truncate privacy-blur-target" title={rcSub}>
+                        {rcSub}
+                      </div>
+                    {/if}
+                  </button>
+                {/each}
               </div>
-            </div>
-          {/if}
+            {/if}
+          </div>
         </section>
       </div>
     </div>
 
-  <!-- ==================== Tab 3: Embedded RE Notebook ==================== -->
-  {:else if activeTab === 'notebook'}
-    <div class="notebook-embed">
-      <Notebook />
-    </div>
-
-  <!-- ==================== Tab 4: Multi-Model RE Harness & Writeup Studio ==================== -->
-  {:else if activeTab === 'harness'}
-    <div class="hub-scroll">
-      <REHarnessPanel />
-    </div>
-
-  <!-- ==================== Tab 5: Unified Workspaces & Local Files ==================== -->
-  {:else if activeTab === 'workspaces'}
-    <div class="hub-scroll">
-      <WorkspaceHubPanel
-        onOpenSwarm={(ws) => openAISwarmDrawer({ caseId: ws?.id || $activeRECase?.id || '' })}
-        onOpenTerminal={handleWorkspaceOpenTerminal}
-        onSelectOverview={() => pipelineHubTab.set('overview')}
-      />
-    </div>
-
-  <!-- ==================== Tab 6: Multi-Platform Package Vault ==================== -->
-  {:else if activeTab === 'packages'}
-    <div class="hub-scroll">
+  <!-- ==================== Pillar 2: Packages (Direct Mount, Zero Extra Chrome) ==================== -->
+  {:else if activePillar === 'packages'}
+    <div class="pillar-scroll-flush">
       <PackageVaultPanel
         onBindAndIntake={handlePackageBindAndIntake}
         onLaunchSwarm={handlePackageLaunchSwarm}
       />
     </div>
 
-  <!-- ==================== Tab 6: Case Marketplace Preview ==================== -->
-  {:else if activeTab === 'marketplace'}
-    <div class="hub-scroll">
-      <MarketplacePanel />
+  <!-- ==================== Pillar 3: Cases (Unified Case & Evidence Hub) ==================== -->
+  {:else if activePillar === 'cases'}
+    <div class="cases-stage">
+      <DrilldownHeader
+        trail={[$t('ia.stages.start.label'), $t('ia.pillars.cases.label')]}
+        items={casesDeepTabs}
+        active={resolvedCasesDeepView}
+        ariaLabel={$t('ia.pillars.cases.label')}
+        on:change={(e) => handleSelectCasesDeepView(e.detail.id)}
+      />
+
+      <div class="cases-body">
+        {#if resolvedCasesDeepView === 'workspaces'}
+          <WorkspaceHubPanel
+            embedded={true}
+            onOpenSwarm={(ws) => openAISwarmDrawer({ caseId: ws?.id || $activeRECase?.id || '' })}
+            onOpenTerminal={handleWorkspaceOpenTerminal}
+            onSelectOverview={() => handleSelectHubPillar('overview')}
+          />
+        {:else if resolvedCasesDeepView === 'harness'}
+          <div class="cases-scroll">
+            <REHarnessPanel embedded={true} />
+          </div>
+        {:else}
+          <div class="notebook-embed">
+            <Notebook embedded={true} />
+          </div>
+        {/if}
+      </div>
     </div>
   {/if}
 </div>
 
-<!-- ==================== New / Import APK Case Modal ==================== -->
+<!-- ==================== New / Import Case Modal ==================== -->
 {#if showNewCaseModal}
+  <!-- svelte-ignore a11y-click-events-have-key-events a11y-no-static-element-interactions -->
   <div class="modal-backdrop" role="presentation" on:click|self={closeNewCaseModal}>
-    <div class="cap-card modal-panel" role="dialog" aria-modal="true" aria-labelledby="new-apk-modal-title">
+    <div
+      class="cap-card modal-panel"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="new-apk-modal-title"
+    >
       <div class="modal-head">
         <div>
           <h2 id="new-apk-modal-title" class="modal-title">{$t('pipeline.modal.title')}</h2>
           <p class="section-desc">{$t('pipeline.modal.subtitle')}</p>
         </div>
-        <button type="button" class="mini-icon-btn" on:click={closeNewCaseModal} aria-label={$t('pipeline.modal.cancelBtn')}>
+        <button
+          type="button"
+          class="mini-icon-btn"
+          on:click={closeNewCaseModal}
+          aria-label={$t('pipeline.modal.cancelBtn')}
+        >
           <Icon name="x" size={14} />
         </button>
       </div>
@@ -2791,7 +1622,9 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
               <span>
                 {$t('pipeline.modal.scanMeta', {
                   dex: Number(newApkScanInfo.dex_count) || 0,
-                  libs: Array.isArray(newApkScanInfo.native_libs) ? newApkScanInfo.native_libs.length : 0,
+                  libs: Array.isArray(newApkScanInfo.native_libs)
+                    ? newApkScanInfo.native_libs.length
+                    : 0,
                   size: formatBytes(newApkScanInfo.file_size || 0),
                 })}
               </span>
@@ -2853,7 +1686,13 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         <Button variant="ghost" size="sm" on:click={closeNewCaseModal}>
           {$t('pipeline.modal.cancelBtn')}
         </Button>
-        <Button variant="primary" size="sm" icon="check" loading={savingNewCase} on:click={handleCreateNewCase}>
+        <Button
+          variant="primary"
+          size="sm"
+          icon="check"
+          loading={savingNewCase}
+          on:click={handleCreateNewCase}
+        >
           {$t('pipeline.modal.saveBtn')}
         </Button>
       </div>
@@ -2872,7 +1711,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     background: var(--bg-app);
   }
 
-  /* ==================== Single-Row 36px Hub Tab Bar ==================== */
+  /* ==================== 3-Pillar Stage 01 Bar ==================== */
   .hub-bar {
     height: 36px;
     flex-shrink: 0;
@@ -2902,52 +1741,60 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   .hub-bar-actions {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     flex-shrink: 0;
   }
 
-  .case-picker-wrap {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    color: var(--text-muted);
-  }
-
-  .case-select {
-    min-width: 150px;
-    max-width: 230px;
-    height: 24px;
-    padding: 0 20px 0 7px;
-    font-size: var(--text-xs);
-    border-color: var(--border-subtle);
-  }
-
-  .case-select:hover:not(:disabled) {
-    border-color: var(--border-default);
-  }
-
-  /* ==================== Scroll Area & 3-Zone Overview Layout ==================== */
+  /* ==================== Scroll & Flush Pillar Containers ==================== */
   .hub-scroll {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 16px 20px;
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
   }
 
-  .overview-scroll {
-    padding: 16px 20px 20px;
+  .launch-scroll {
+    padding: 16px 20px 28px;
   }
 
-  .overview-deck {
+  .launch-canvas {
     width: 100%;
-    max-width: 1440px;
+    max-width: 1080px;
     margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+
+  .pillar-scroll-flush {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ==================== Pillar 3: Cases Unified Stage ==================== */
+  .cases-stage {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .cases-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .cases-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 12px 16px 24px;
   }
 
   .notebook-embed {
@@ -2963,78 +1810,162 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     min-height: 0;
   }
 
-  .panel-section {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .section-desc {
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-  }
-
-  /* ==================== ZONE 1: Unified Mission Command Deck ==================== */
-  .mission-deck {
-    background: var(--bg-surface);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-lg);
-    overflow: hidden;
-    transition: border-color var(--transition-fast);
-  }
-
-  .mission-deck.is-locked {
-    border-color: var(--status-success-border);
-  }
-
-  .mission-deck-head {
-    min-height: 38px;
-    padding: 6px 12px;
+  /* ==================== ZONE 1: Calm Active Context Strip ==================== */
+  .launch-context-strip {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
-    background: var(--bg-header);
-    border-bottom: 1px solid var(--border-subtle);
+    padding: 7px 11px;
+    border-radius: var(--radius-lg);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
   }
 
-  .mission-head-left {
+  .context-left,
+  .context-right {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     flex-wrap: wrap;
     min-width: 0;
   }
 
-  .mission-head-right {
-    display: flex;
+  .context-right {
+    margin-left: auto;
+  }
+
+  .case-pill {
+    display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 5px;
+    height: 26px;
+    padding: 0 6px 0 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
     min-width: 0;
   }
 
-  .locked-inline-pill {
+  .pill-icon {
+    color: var(--accent);
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    max-width: 420px;
+    flex-shrink: 0;
+  }
+
+  .pill-k {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-faint);
+    white-space: nowrap;
+  }
+
+  .case-inline-select {
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    max-width: 210px;
+    min-width: 110px;
+    height: 22px;
+    padding-right: 4px;
+    outline: none;
+    cursor: pointer;
+  }
+
+  .case-inline-select option {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
+  }
+
+  .ctx-divider {
+    width: 1px;
+    height: 15px;
+    background: var(--border-default);
+    flex-shrink: 0;
+  }
+
+  .bound-pkg-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    max-width: 240px;
+    padding: 0 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    cursor: pointer;
+    transition:
+      border-color var(--transition-fast),
+      background var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .bound-pkg-pill:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .bound-pkg-pill.is-empty {
+    color: var(--text-faint);
+    border-style: dashed;
+    background: transparent;
+  }
+
+  .bound-pkg-pill.is-missing {
+    border-color: var(--status-warning-border);
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+  }
+
+  .bound-pkg-label {
+    min-width: 0;
+  }
+
+  .bound-missing-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     height: 24px;
     padding: 0 8px;
     border-radius: var(--radius-full);
-    background: var(--status-success-bg);
-    border: 1px solid var(--status-success-border);
-    color: var(--status-success);
-    font-size: var(--text-xs);
+    border: 1px solid var(--status-danger-border);
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
     cursor: pointer;
-    transition: background var(--transition-fast), border-color var(--transition-fast);
+    transition: opacity var(--transition-fast);
   }
 
-  .locked-inline-pill:hover {
-    background: color-mix(in srgb, var(--status-success) 20%, transparent);
+  .bound-missing-pill:hover {
+    opacity: 0.88;
   }
 
-  .locked-pill-dot {
+  .locked-target-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    max-width: 220px;
+    padding: 0 8px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--status-success-border);
+    background: var(--status-success-bg);
+    color: var(--status-success);
+    font-size: 11px;
+    cursor: pointer;
+  }
+
+  .locked-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
@@ -3042,593 +1973,140 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     flex-shrink: 0;
   }
 
-  .locked-pill-k {
-    font-weight: 600;
-    flex-shrink: 0;
-  }
-
-  .locked-pill-v {
+  .locked-text {
     color: var(--text-primary);
     min-width: 0;
   }
 
-  .locked-status-tag {
+  .platform-badge-wrap {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--status-success);
-  }
-
-  .mission-deck-body {
-    padding: 12px 14px;
-  }
-
-  /* ==================== ZONE 2: Unified 5-Stage Pipeline Strip ==================== */
-  .pipeline-zone {
-    gap: 10px;
-  }
-
-  .zone-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    min-height: 28px;
-  }
-
-  .zone-head-left {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    min-width: 0;
-  }
-
-  .zone-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-    letter-spacing: -0.01em;
-    white-space: nowrap;
-  }
-
-  .zone-sep {
-    width: 1px;
-    height: 14px;
-    background: var(--border-default);
-    flex-shrink: 0;
-  }
-
-  .zone-head-right {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    margin-left: auto;
-  }
-
-  .context-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    max-width: 220px;
-    height: 24px;
-    padding: 0 8px;
-    border-radius: var(--radius-xs);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
-  }
-
-  .context-chip.tone-success {
-    background: var(--status-success-bg);
-    border-color: var(--status-success-border);
-    color: var(--status-success);
-  }
-
-  .chip-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: currentColor;
-    flex-shrink: 0;
-  }
-
-  .quiet-toggle-btn {
-    height: 24px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
-  }
-
-  .quiet-toggle-btn:hover:not(:disabled) {
-    background: var(--bg-elevated);
-    border-color: var(--border-default);
-    color: var(--text-primary);
-  }
-
-  .quiet-toggle-btn.active {
-    background: var(--bg-elevated);
-    border-color: var(--border-default);
-    color: var(--text-primary);
-  }
-
-  .quiet-toggle-btn:disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-  }
-
-  .platform-guide-drawer {
-    margin-bottom: 2px;
-  }
-
-  /* ==================== 5-Stage Visual Pipeline DAG ==================== */
-  .dag-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 16px minmax(0, 1fr) 16px minmax(0, 1fr) 16px minmax(0, 1fr) 16px minmax(0, 1fr);
-    align-items: stretch;
-    gap: 0;
-  }
-
-  .dag-node {
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    padding: 12px 13px;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: 9px;
-    min-height: 126px;
-    min-width: 0;
-    transition:
-      border-color var(--transition-fast),
-      background var(--transition-fast);
-  }
-
-  .dag-node:hover {
-    border-color: var(--border-strong);
-    background: var(--bg-elevated);
-  }
-
-  .dag-node.is-active {
-    border-color: var(--accent-border);
-    background: color-mix(in srgb, var(--accent-soft) 45%, var(--bg-surface));
-  }
-
-  .dag-node.is-ready {
-    border-color: var(--border-default);
-  }
-
-  .dag-node.is-done {
-    border-color: var(--status-success-border);
-  }
-
-  .dag-node.is-error {
-    border-color: var(--status-danger-border);
-  }
-
-  .dag-node.is-skipped {
-    opacity: 0.56;
-    border-style: dashed;
-    background: var(--bg-input);
-  }
-
-  .dag-node-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-  }
-
-  .dag-step-id {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .dag-order {
-    font-size: var(--text-xs);
-    font-weight: 600;
-    color: var(--text-faint);
-    letter-spacing: 0.02em;
-  }
-
-  .dag-node.is-active .dag-order {
-    color: var(--accent);
-  }
-
-  .dag-node.is-done .dag-order {
-    color: var(--status-success);
-  }
-
-  .dag-icon {
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-  }
-
-  .dag-node.is-active .dag-icon {
-    color: var(--accent);
-  }
-
-  .dag-node.is-done .dag-icon {
-    color: var(--status-success);
-  }
-
-  .dag-status {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 10.5px;
-    font-weight: 500;
-    color: var(--text-faint);
-    white-space: nowrap;
-  }
-
-  .dag-status-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: currentColor;
-    flex-shrink: 0;
-  }
-
-  .dag-status-dot.pulse {
-    animation: cap-pulse 1.6s ease-in-out infinite;
-  }
-
-  .dag-status.st-active,
-  .dag-status.st-running {
-    color: var(--accent);
-    font-weight: 600;
-  }
-
-  .dag-status.st-done {
-    color: var(--status-success);
-    font-weight: 600;
-  }
-
-  .dag-status.st-ready {
-    color: var(--status-info);
-  }
-
-  .dag-status.st-error {
-    color: var(--status-danger);
-    font-weight: 600;
-  }
-
-  .dag-node-body {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .dag-title {
-    font-size: var(--text-base);
-    font-weight: 600;
-    color: var(--text-primary);
-    line-height: var(--leading-tight);
-  }
-
-  .dag-summary {
-    font-size: 11.5px;
-    color: var(--text-muted);
-    line-height: 1.42;
-    display: -webkit-box;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-
-  .dag-node-footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .dag-counts {
-    font-size: 10.5px;
-    color: var(--text-faint);
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    min-width: 0;
-    overflow: hidden;
-  }
-
-  .skipped-hint {
-    color: var(--text-faint);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .count-dot {
-    color: var(--text-faint);
-  }
-
-  .dag-enter-btn {
-    height: 22px;
-    padding: 0 7px;
-    border-radius: var(--radius-xs);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
-  }
-
-  .dag-enter-btn:hover,
-  .dag-node:hover .dag-enter-btn {
-    background: var(--bg-subtle);
-    color: var(--text-primary);
-  }
-
-  .dag-enter-btn.primary {
-    color: var(--accent);
-    background: var(--accent-soft);
-  }
-
-  .dag-enter-btn.primary:hover {
-    background: var(--accent);
-    color: var(--text-inverse);
-  }
-
-  .dag-connector {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-faint);
-    position: relative;
-  }
-
-  .dag-connector.dimmed {
-    opacity: 0.4;
-  }
-
-  .connector-line {
-    position: absolute;
-    left: 0;
-    right: 5px;
-    height: 1px;
-    background: var(--border-subtle);
-  }
-
-  /* ==================== ZONE 3: 2-Column Operational Deck ==================== */
-  .ops-deck {
-    display: grid;
-    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
-    gap: 14px;
-    align-items: start;
-  }
-
-  .ops-deck.is-compact {
-    align-items: stretch;
-  }
-
-  .ops-card {
-    padding: 13px 15px;
-    display: flex;
-    flex-direction: column;
-    gap: 11px;
-    border-color: var(--border-subtle);
-    min-width: 0;
-  }
-
-  .ops-card-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-    min-height: 24px;
-  }
-
-  .ops-head-left {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    min-width: 0;
-  }
-
-  .ops-head-icon {
-    color: var(--text-muted);
-    display: inline-flex;
-    align-items: center;
-    flex-shrink: 0;
-  }
-
-  .ops-card-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
-    white-space: nowrap;
-  }
-
-  .ops-meta-text {
-    font-size: 11px;
-    color: var(--text-faint);
-  }
-
-  .ops-head-right {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin-left: auto;
-  }
-
-  .ops-count-pill {
-    height: 16px;
-    min-width: 18px;
-    padding: 0 5px;
+    height: 26px;
+    padding: 0 7px 0 8px;
     border-radius: var(--radius-full);
-    background: var(--bg-subtle);
-    color: var(--text-muted);
-    font-size: 10px;
-    font-weight: 600;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-  }
-
-  /* Compact Progressive-Disclosure Intake Body */
-  .intake-compact-body,
-  .intake-idle-body {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .intake-compact-foot {
-    margin-top: auto;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .intake-target-line {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 7px 10px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
-    min-width: 0;
-  }
-
-  .intake-target-apk {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-size: var(--text-xs);
-    color: var(--text-secondary);
-    min-width: 0;
-    flex: 1;
-  }
-
-  .intake-so-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    max-width: 160px;
-    height: 20px;
-    padding: 0 6px;
-    border-radius: var(--radius-xs);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-muted);
-    font-size: 10.5px;
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
     flex-shrink: 0;
   }
 
-  .intake-stat-pills {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-
-  .stat-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    height: 24px;
-    padding: 0 8px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    font-size: 11px;
-  }
-
-  .stat-k {
-    color: var(--text-faint);
-    font-weight: 500;
-  }
-
-  .stat-v {
-    color: var(--text-primary);
-    font-weight: 600;
-  }
-
-  .stat-pill.tone-ok .stat-v {
-    color: var(--status-success);
-  }
-
-  .stat-pill.tone-warn .stat-v {
-    color: var(--status-warning);
-  }
-
-  .stat-pill.tone-danger .stat-v {
-    color: var(--status-danger);
-  }
-
-  .inline-text-btn {
+  .platform-inline-select {
     border: none;
     background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: color var(--transition-fast);
-  }
-
-  .inline-text-btn:hover {
     color: var(--accent);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    outline: none;
+    cursor: pointer;
+    padding-right: 2px;
   }
 
-  .intake-quick-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
+  .platform-inline-select option {
+    background: var(--bg-elevated);
+    color: var(--text-primary);
   }
 
-  .intake-idle-meta {
+  /* ==================== ZONE 2: Centered Mission Card ==================== */
+  .mission-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-default);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+  }
+
+  .mission-card-body {
+    padding: 14px 16px;
+  }
+
+  /* Quiet Collapsible APK Auto-Intake Disclosure */
+  .intake-disclosure {
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+  }
+
+  .intake-disclosure-summary {
+    list-style: none;
+    min-height: 34px;
+    padding: 6px 14px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 10px;
+    cursor: pointer;
+    user-select: none;
+    transition: background var(--transition-fast);
   }
 
-  .ops-hint-line {
-    font-size: 11.5px;
+  .intake-disclosure-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .intake-disclosure-summary:hover {
+    background: var(--bg-hover);
+  }
+
+  .intake-summary-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .intake-summary-icon {
     color: var(--text-muted);
-    line-height: 1.45;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .intake-summary-title {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .intake-summary-hint {
+    font-size: 11px;
+    color: var(--text-faint);
+    min-width: 0;
+  }
+
+  .intake-mini-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-wrap: wrap;
+  }
+
+  .mini-stat.is-ok {
+    color: var(--status-success);
+    font-weight: 600;
+  }
+
+  .intake-summary-chevron {
+    color: var(--text-faint);
+    display: inline-flex;
+    align-items: center;
+    transition: transform var(--transition-fast);
+    flex-shrink: 0;
+  }
+
+  .intake-disclosure[open] .intake-summary-chevron {
+    transform: rotate(180deg);
+  }
+
+  .intake-disclosure-body {
+    padding: 12px 14px 14px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
 
   .intake-form-grid {
@@ -3648,17 +2126,18 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     min-width: 0;
   }
 
-  .field-label-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
   .field-label {
     font-size: var(--text-xs);
     font-weight: 600;
     color: var(--text-secondary);
+  }
+
+  .intake-action-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
   }
 
   .intake-options-row {
@@ -3666,6 +2145,13 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     align-items: center;
     gap: 14px;
     flex-wrap: wrap;
+  }
+
+  .intake-cta-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
   }
 
   .check-pill {
@@ -3685,15 +2171,14 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     cursor: pointer;
   }
 
-  /* Progress Panel */
   .progress-panel {
     background: var(--bg-input);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
-    padding: 10px 12px;
+    padding: 9px 11px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 7px;
   }
 
   .progress-meta {
@@ -3725,7 +2210,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   }
 
   .progress-track {
-    height: 5px;
+    height: 4px;
     border-radius: var(--radius-full);
     background: var(--bg-subtle);
     overflow: hidden;
@@ -3739,7 +2224,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   }
 
   .progress-fill.running {
-    background: linear-gradient(90deg, var(--accent) 0%, var(--status-purple) 100%);
+    background: var(--accent);
   }
 
   .steps-strip {
@@ -3750,7 +2235,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   }
 
   .step-chip {
-    height: 21px;
+    height: 20px;
     padding: 0 7px;
     border-radius: var(--radius-full);
     border: 1px solid var(--border-subtle);
@@ -3791,7 +2276,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     opacity: 0.85;
   }
 
-  /* Summary Metrics Grid (Expanded Intake) */
   .metrics-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
@@ -3802,10 +2286,10 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     background: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
     border-radius: var(--radius-md);
-    padding: 9px 10px;
+    padding: 8px 10px;
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 4px;
     min-width: 0;
   }
 
@@ -3836,11 +2320,6 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     color: var(--text-secondary);
   }
 
-  .metric-extra {
-    font-size: 10.5px;
-    color: var(--accent);
-  }
-
   .extracted-row {
     display: flex;
     align-items: center;
@@ -3848,498 +2327,263 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     gap: 6px;
   }
 
-  /* ==================== Crisp Compact Next Steps List ==================== */
-  .next-empty {
+  /* ==================== ZONE 3: Quick Entry Paths + Recent Cases ==================== */
+  .launch-bottom-zone {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .section-head-row {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 8px;
-    padding: 10px 11px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-input);
+  }
+
+  .section-heading {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-faint);
+  }
+
+  .quick-paths-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+  }
+
+  .quick-path-card {
+    text-align: left;
+    background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    padding: 14px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    cursor: pointer;
+    transition:
+      border-color var(--transition-fast),
+      background var(--transition-fast);
+  }
+
+  .quick-path-card:hover {
+    border-color: var(--accent-border);
+    background: var(--bg-elevated);
+  }
+
+  .qp-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .qp-stage {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .qp-arrow {
+    color: var(--text-faint);
+    display: inline-flex;
+    align-items: center;
+    transition: transform var(--transition-fast), color var(--transition-fast);
+  }
+
+  .quick-path-card:hover .qp-arrow {
+    color: var(--accent);
+    transform: translateX(2px);
+  }
+
+  .qp-body {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .qp-title {
+    font-size: var(--text-base);
+    font-weight: 600;
+    color: var(--text-primary);
+    line-height: var(--leading-tight);
+  }
+
+  .qp-desc {
     font-size: var(--text-xs);
     color: var(--text-muted);
-    line-height: 1.45;
+    line-height: 1.48;
   }
 
-  .next-list {
-    list-style: none;
+  .qp-foot {
+    margin-top: auto;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .qp-live-badge {
+    display: inline-flex;
+    align-items: center;
+    height: 19px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    background: var(--status-success-bg);
+    border: 1px solid var(--status-success-border);
+    color: var(--status-success);
+    font-size: 10.5px;
+    max-width: 100%;
+  }
+
+  /* Compact Recent Cases Strip */
+  .recent-cases-section {
     display: flex;
     flex-direction: column;
-    margin: 0;
-    padding: 0;
+    gap: 8px;
+    padding-top: 4px;
   }
 
-  .next-row {
+  .quiet-link-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    cursor: pointer;
+    padding: 0;
+    transition: color var(--transition-fast);
+  }
+
+  .quiet-link-btn:hover {
+    color: var(--accent);
+  }
+
+  .recent-empty-strip {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: 10px;
-    padding: 8px 4px;
-    border-top: 1px solid var(--border-subtle);
-    min-width: 0;
-    transition: background var(--transition-fast);
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    border: 1px dashed var(--border-default);
+    background: var(--bg-surface);
   }
 
-  .next-row:first-child {
-    border-top: none;
-    padding-top: 2px;
+  .recent-empty-text {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
   }
 
-  .next-row:last-child {
-    padding-bottom: 2px;
+  .recent-cases-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
   }
 
-  .next-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    background: var(--accent);
-  }
-
-  .next-dot.sev-high {
-    background: var(--status-danger);
-  }
-
-  .next-dot.sev-medium {
-    background: var(--status-warning);
-  }
-
-  .next-dot.sev-info {
-    background: var(--status-info);
-  }
-
-  .next-row-main {
-    flex: 1;
-    min-width: 0;
+  .recent-case-card {
+    text-align: left;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    padding: 9px 11px;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 4px;
+    min-width: 0;
+    cursor: pointer;
+    transition:
+      border-color var(--transition-fast),
+      background var(--transition-fast);
   }
 
-  .next-row-top {
+  .recent-case-card:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    background: var(--bg-elevated);
+  }
+
+  .recent-case-card.is-active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .recent-case-card:disabled {
+    opacity: 0.6;
+    cursor: wait;
+  }
+
+  .rc-head {
     display: flex;
     align-items: center;
     gap: 6px;
     min-width: 0;
   }
 
-  .next-row-title {
-    font-size: var(--text-sm);
+  .rc-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--border-strong);
+    flex-shrink: 0;
+  }
+
+  .rc-dot.is-active {
+    background: var(--accent);
+  }
+
+  .rc-name {
+    font-size: var(--text-xs);
     font-weight: 600;
     color: var(--text-primary);
+    flex: 1;
     min-width: 0;
   }
 
-  .next-row-stage {
+  .rc-active-tag {
     font-size: 10px;
+    font-weight: 600;
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .rc-pct {
+    font-size: 10.5px;
     color: var(--text-faint);
     flex-shrink: 0;
   }
 
-  .next-row-detail {
-    font-size: 11.5px;
+  .rc-sub {
+    font-size: 10.5px;
     color: var(--text-muted);
-    line-height: 1.35;
+    padding-left: 12px;
   }
 
-  .next-row-btn {
-    width: 26px;
-    height: 26px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-elevated);
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
-  }
-
-  .next-row-btn:hover {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
-
-  .next-row-btn.high {
-    border-color: var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-
-  .next-row-btn.high:hover {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--text-inverse);
-  }
-
-  /* ==================== Tab 2: Parity & Promote ==================== */
-  .parity-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-    gap: 14px;
-    align-items: start;
-  }
-
-  .parity-card {
-    padding: 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .card-head {
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
-
-  .card-head-title {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    color: var(--accent);
-  }
-
-  .card-head-title h2 {
-    font-size: var(--text-md);
-    font-weight: 700;
-    color: var(--text-primary);
+  /* ==================== Shared Modal & Utility Styles ==================== */
+  .section-desc {
+    font-size: var(--text-xs);
+    color: var(--text-muted);
   }
 
   .form-stack {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 11px;
   }
 
   .two-col {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 10px;
-  }
-
-  .code-area {
-    background: var(--terminal-bg);
-    color: var(--text-primary);
-    font-size: 11.5px;
-    tab-size: 2;
-  }
-
-  .quick-fields {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-
-  .quick-fields-label {
-    font-size: 10.5px;
-    color: var(--text-muted);
-  }
-
-  .quick-chips {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    flex-wrap: wrap;
-  }
-
-  .quick-chip {
-    height: 22px;
-    padding: 0 7px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-default);
-    background: var(--bg-elevated);
-    color: var(--text-secondary);
-    font-size: 10.5px;
-    cursor: pointer;
-    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
-  }
-
-  .quick-chip:hover,
-  .quick-chip.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
-  }
-
-  .parity-footer-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding-top: 4px;
-  }
-
-  .parity-banner {
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border-default);
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .parity-banner.is-match {
-    background: var(--status-success-bg);
-    border-color: var(--status-success-border);
-  }
-
-  .parity-banner.is-mismatch {
-    background: var(--status-danger-bg);
-    border-color: var(--status-danger-border);
-  }
-
-  .parity-banner-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .parity-banner-title {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-size: var(--text-base);
-    font-weight: 700;
-  }
-
-  .parity-banner.is-match .parity-banner-title {
-    color: var(--status-success);
-  }
-
-  .parity-banner.is-mismatch .parity-banner-title {
-    color: var(--status-danger);
-  }
-
-  .parity-banner-meta {
-    font-size: 11px;
-    color: var(--text-secondary);
-  }
-
-  .parity-diff-summary {
-    font-size: 11.5px;
-    color: var(--text-primary);
-  }
-
-  .diff-compare {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    background: var(--bg-input);
-    border-radius: var(--radius-sm);
-    padding: 8px 10px;
-    border: 1px solid var(--border-subtle);
-  }
-
-  .diff-row {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .diff-k {
-    font-size: 10px;
-    color: var(--text-muted);
-  }
-
-  .diff-v {
-    font-size: 11.5px;
-    color: var(--text-primary);
-    word-break: break-all;
-  }
-
-  .prefill-notice {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
-    color: var(--accent);
-    font-size: var(--text-xs);
-    font-weight: 500;
-  }
-
-  .text-link-btn {
-    border: none;
-    background: transparent;
-    color: var(--accent);
-    font-size: 11px;
-    font-weight: 600;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    cursor: pointer;
-  }
-
-  .text-link-btn:hover {
-    color: var(--accent-hover);
-  }
-
-  .bind-box {
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-  }
-
-  .bind-box-title {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: var(--text-xs);
-    font-weight: 700;
-    color: var(--text-primary);
-  }
-
-  .slug-input-wrap {
-    display: flex;
-    align-items: center;
-  }
-
-  .slug-prefix {
-    height: 30px;
-    padding: 0 8px;
-    display: inline-flex;
-    align-items: center;
-    background: var(--bg-subtle);
-    border: 1px solid var(--border-default);
-    border-right: none;
-    border-radius: var(--radius-sm) 0 0 var(--radius-sm);
-    font-size: var(--text-xs);
-    color: var(--text-muted);
-  }
-
-  .slug-input {
-    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .promote-cta-row {
-    padding-top: 2px;
-  }
-
-  .promote-success {
-    border-radius: var(--radius-md);
-    background: var(--status-success-bg);
-    border: 1px solid var(--status-success-border);
-    padding: 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .promote-success-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .promote-success-title {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--status-success);
-    font-size: var(--text-sm);
-    font-weight: 700;
-  }
-
-  .promote-kv {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .kv-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: var(--text-xs);
-  }
-
-  .kv-k {
-    color: var(--text-muted);
-    min-width: 84px;
-    flex-shrink: 0;
-  }
-
-  .kv-v {
-    color: var(--text-primary);
-    flex: 1;
-    min-width: 0;
-  }
-
-  .kv-v.accent {
-    color: var(--accent);
-    font-weight: 700;
-  }
-
-  .mini-icon-btn {
-    width: 22px;
-    height: 22px;
-    border-radius: var(--radius-xs);
-    border: 1px solid var(--border-default);
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-  }
-
-  .mini-icon-btn:hover {
-    background: var(--bg-hover);
-    color: var(--text-primary);
-  }
-
-  /* ==================== New Case Modal ==================== */
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: var(--z-modal);
-    background: rgba(0, 0, 0, 0.58);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-  }
-
-  .modal-panel {
-    width: 100%;
-    max-width: 560px;
-    padding: 18px;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-    box-shadow: var(--shadow-lg);
-  }
-
-  .modal-head {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 12px;
-  }
-
-  .modal-title {
-    font-size: var(--text-lg);
-    font-weight: 700;
-    color: var(--text-primary);
   }
 
   .inline-action-row {
@@ -4353,13 +2597,61 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     min-width: 0;
   }
 
-  .scan-chip {
+  .mini-icon-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    color: var(--status-success);
-    margin-top: 2px;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .mini-icon-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    background: rgba(0, 0, 0, 0.56);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .modal-panel {
+    width: 100%;
+    max-width: 560px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+  }
+
+  .modal-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .modal-title {
+    font-size: var(--text-md);
+    font-weight: 600;
+    color: var(--text-primary);
+    margin-bottom: 2px;
   }
 
   .modal-foot {
@@ -4367,179 +2659,32 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     align-items: center;
     justify-content: flex-end;
     gap: 8px;
-    padding-top: 6px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  /* ==================== Target Breakthrough Embedded View (Zone 1) ==================== */
-  .bt-hub-composer {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .bt-hub-input-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .bt-hub-input-wrap {
-    flex: 1 1 360px;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    height: 34px;
-    padding: 0 11px;
-    border-radius: var(--radius-md);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
-  }
-
-  .bt-hub-input-wrap:hover {
-    border-color: var(--border-strong);
-  }
-
-  .bt-hub-input-wrap:focus-within {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
-  .bt-input-icon {
-    color: var(--accent);
-    display: inline-flex;
-    align-items: center;
-    flex-shrink: 0;
-    opacity: 0.85;
-  }
-
-  .bt-hub-input {
-    flex: 1;
-    min-width: 0;
-    height: 100%;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-base);
-    outline: none;
-  }
-
-  .bt-hub-input::placeholder {
-    color: var(--text-faint);
-  }
-
-  .bt-hub-chips {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
     padding-top: 8px;
     border-top: 1px solid var(--border-subtle);
   }
 
-  .bt-hub-chip {
+  .scan-chip {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 23px;
-    padding: 0 8px;
+    gap: 6px;
+    padding: 4px 8px;
     border-radius: var(--radius-xs);
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    cursor: pointer;
-    transition: border-color var(--transition-fast), color var(--transition-fast), background var(--transition-fast);
-  }
-
-  .bt-hub-chip:hover {
-    border-color: var(--border-default);
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-  }
-
-  .bt-locked-strip {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-
-  .bt-locked-meta {
-    flex: 1 1 320px;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .bt-locked-endpoint {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-width: 0;
-    flex-wrap: wrap;
-  }
-
-  .bt-locked-url {
-    flex: 1 1 180px;
-    min-width: 0;
-    font-size: var(--text-xs);
-    color: var(--text-primary);
-  }
-
-  .bt-locked-oracle {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    font-size: var(--text-xs);
+    background: var(--status-success-bg);
+    border: 1px solid var(--status-success-border);
     color: var(--status-success);
+    font-size: 11px;
+    width: fit-content;
   }
 
-  .bt-oracle-label {
-    font-weight: 600;
-    flex-shrink: 0;
-  }
-
-  .bt-oracle-val {
-    color: var(--text-secondary);
-    min-width: 0;
-  }
-
-  .bt-locked-actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  /* ==================== Responsive Breakpoints ==================== */
-  @media (max-width: 1180px) {
-    .dag-grid {
-      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-      gap: 10px;
-    }
-
-    .dag-connector {
-      display: none;
-    }
-
-    .parity-grid {
+  @media (max-width: 920px) {
+    .quick-paths-grid {
       grid-template-columns: 1fr;
     }
-  }
 
-  @media (max-width: 1024px) {
-    .ops-deck {
-      grid-template-columns: 1fr;
+    .recent-cases-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
-  }
 
-  @media (max-width: 780px) {
     .intake-form-grid,
     .two-col {
       grid-template-columns: 1fr;

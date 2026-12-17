@@ -2039,181 +2039,83 @@
         </div>
 
         <div class="inspector-scroll">
-          <!-- 1. Binary Fingerprint & Metadata Card -->
-          <section class="insp-section">
-            <div class="insp-section-head">
-              <Icon name="shield-check" size={13} />
-              <span>{$t('pkgVault.inspector.fingerprintTitle')}</span>
+          <!-- 1. Core Summary (Above the Fold) -->
+          <section class="insp-section insp-core-section">
+            <div class="core-meta-strip mono tabular-nums">
+              {#if selectedPkg.version_name || selectedPkg.version_code}
+                <span>
+                  v{selectedPkg.version_name || '—'}{#if selectedPkg.version_code} ({selectedPkg.version_code}){/if}
+                </span>
+                <span class="meta-dot">·</span>
+              {/if}
+              <span>{formatBytesCompact(selectedPkg.size_bytes)}</span>
+              {#if selSdk}
+                <span class="meta-dot">·</span>
+                <span>{selSdk}</span>
+              {/if}
+              <span class="meta-dot">·</span>
+              <span>{$t(`pkgVault.sources.${selectedPkg.source}`)}</span>
             </div>
 
-            <div class="kv-list">
-              <div class="kv-item">
-                <span class="kv-key">
-                  {selectedPkg.platform === 'ios'
-                    ? $t('pkgVault.inspector.bundleId')
-                    : $t('pkgVault.inspector.packageName')}
-                </span>
-                <div class="kv-val-wrap">
-                  <code class="kv-val truncate" title={selectedPkg.package_name || ''}>
-                    {selectedPkg.package_name || $t('pkgVault.inspector.noneValue')}
-                  </code>
-                  {#if selectedPkg.package_name}
-                    <button
-                      type="button"
-                      class="mini-icon-btn"
-                      aria-label={$t('pkgVault.inspector.copyValue')}
-                      on:click={() => copyTextWithFeedback(selectedPkg.package_name)}
-                    >
-                      <Icon name="copy" size={11} />
-                    </button>
-                  {/if}
-                </div>
+            {#if selectedPkg.primary_so || selectedPkg.case_id}
+              <div class="kv-list">
+                {#if selectedPkg.primary_so}
+                  <div class="kv-item">
+                    <span class="kv-key">
+                      {selectedPkg.platform === 'ios'
+                        ? $t('pkgVault.inspector.iosPrimaryBinary')
+                        : $t('pkgVault.inspector.primarySo')}
+                    </span>
+                    <div class="kv-val-wrap">
+                      <code class="kv-val accent truncate" title={selectedPkg.primary_so}>
+                        {selectedPkg.primary_so}
+                      </code>
+                      <button
+                        type="button"
+                        class="mini-icon-btn"
+                        aria-label={$t('pkgVault.inspector.copyValue')}
+                        on:click={() => copyTextWithFeedback(selectedPkg.primary_so)}
+                      >
+                        <Icon name="copy" size={11} />
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+
+                {#if selectedPkg.case_id}
+                  <div class="kv-item">
+                    <span class="kv-key">{$t('pkgVault.inspector.boundCaseLabel')}</span>
+                    <code class="kv-val accent truncate">{selectedPkg.case_id}</code>
+                  </div>
+                {/if}
               </div>
+            {/if}
 
-              {#if selectedPkg.app_label && selectedPkg.app_label !== selectedPkg.name}
-                <div class="kv-item">
-                  <span class="kv-key">{$t('pkgVault.inspector.appLabel')}</span>
-                  <span class="kv-val truncate">{selectedPkg.app_label}</span>
-                </div>
-              {/if}
-
-              <div class="kv-item">
-                <span class="kv-key">{$t('pkgVault.inspector.version')}</span>
-                <span class="kv-val mono tabular-nums">
-                  {#if selectedPkg.version_name || selectedPkg.version_code}
-                    {selectedPkg.version_name || '—'}{#if selectedPkg.version_code} ({selectedPkg.version_code}){/if}
-                  {:else}
-                    {$t('pkgVault.inspector.noneValue')}
-                  {/if}
-                </span>
-              </div>
-
-              {#if selSdk}
-                <div class="kv-item">
-                  <span class="kv-key">{$t('pkgVault.inspector.sdkRange')}</span>
-                  <span class="kv-val mono tabular-nums">{selSdk}</span>
-                </div>
-              {/if}
-
-              <div class="kv-item">
-                <span class="kv-key">
-                  {#if selectedPkg.platform === 'android'}
-                    {$t('pkgVault.inspector.dexCount')} / {$t('pkgVault.inspector.entryCount')}
-                  {:else if selectedPkg.platform === 'ios'}
-                    {$t('pkgVault.inspector.machoEntries')}
-                  {:else if isHarPackage(selectedPkg)}
-                    {$t('pkgVault.inspector.harEntries')}
-                  {:else}
-                    {$t('pkgVault.inspector.entriesFiles')}
-                  {/if}
-                </span>
-                <span class="kv-val mono tabular-nums">
-                  {selectedPkg.platform === 'android' && selectedPkg.dex_count > 0
-                    ? `${selectedPkg.dex_count} DEX · `
-                    : ''}{selectedPkg.entry_count} · {formatBytesCompact(selectedPkg.size_bytes)}
-                </span>
-              </div>
-
-              {#if selectedPkg.platform === 'ios'}
-                <div class="kv-item">
-                  <span class="kv-key">{$t('pkgVault.inspector.fairplayStatus')}</span>
+            {#if selectedPkg.packer_hints.length > 0 || selectedPkg.tls_pin_count > 0 || selectedPkg.platform === 'ios'}
+              <div class="chip-wrap">
+                {#if selectedPkg.platform === 'ios'}
                   <Badge variant={selectedPkg.fairplay_encrypted ? 'danger' : 'success'} size="xs">
                     <Icon name={selectedPkg.fairplay_encrypted ? 'lock' : 'unlock'} size={10} />
                     <span>
                       {selectedPkg.fairplay_encrypted
-                        ? $t('pkgVault.inspector.fairplayEncryptedVal')
-                        : $t('pkgVault.inspector.fairplayDecryptedVal')}
+                        ? $t('pkgVault.card.fairplayEncrypted')
+                        : $t('pkgVault.card.fairplayDecrypted')}
                     </span>
                   </Badge>
-                </div>
-
-                {#if selectedIosMeta?.ats}
-                  <div class="kv-item">
-                    <span class="kv-key">{$t('pkgVault.inspector.iosAts')}</span>
-                    <span class="kv-val mono truncate" title={selectedIosMeta.ats}>
-                      {selectedIosMeta.ats}
-                    </span>
-                  </div>
                 {/if}
-
-                {#if selectedIosMeta?.entitlements}
-                  <div class="kv-item">
-                    <span class="kv-key">{$t('pkgVault.inspector.iosEntitlements')}</span>
-                    <span class="kv-val mono truncate" title={selectedIosMeta.entitlements}>
-                      {selectedIosMeta.entitlements}
-                    </span>
-                  </div>
-                {/if}
-              {/if}
-
-              {#if selectedPkg.platform === 'android' || selectedPkg.tls_pin_count > 0}
-                <div class="kv-item">
-                  <span class="kv-key">{$t('pkgVault.inspector.tlsPins')}</span>
-                  <Badge variant={selectedPkg.tls_pin_count > 0 ? 'warning' : 'neutral'} size="xs" mono={true}>
-                    {selectedPkg.tls_pin_count > 0
-                      ? $t('pkgVault.inspector.tlsPinsDetected', { count: selectedPkg.tls_pin_count })
-                      : $t('pkgVault.inspector.tlsPinsNone')}
+                {#if selectedPkg.tls_pin_count > 0}
+                  <Badge variant="warning" size="xs" mono={true}>
+                    {$t('pkgVault.inspector.tlsPinsDetected', { count: selectedPkg.tls_pin_count })}
                   </Badge>
-                </div>
-              {/if}
-
-              {#if selectedPkg.primary_so}
-                <div class="kv-item">
-                  <span class="kv-key">
-                    {selectedPkg.platform === 'ios'
-                      ? $t('pkgVault.inspector.iosPrimaryBinary')
-                      : $t('pkgVault.inspector.primarySo')}
-                  </span>
-                  <div class="kv-val-wrap">
-                    <code class="kv-val accent truncate" title={selectedPkg.primary_so}>
-                      {selectedPkg.primary_so}
-                    </code>
-                    <button
-                      type="button"
-                      class="mini-icon-btn"
-                      aria-label={$t('pkgVault.inspector.copyValue')}
-                      on:click={() => copyTextWithFeedback(selectedPkg.primary_so)}
-                    >
-                      <Icon name="copy" size={11} />
-                    </button>
-                  </div>
-                </div>
-              {/if}
-
-              <div class="kv-item">
-                <span class="kv-key">{$t('pkgVault.inspector.sha256')}</span>
-                <div class="kv-val-wrap">
-                  <code class="kv-val mono" title={selectedPkg.sha256}>
-                    {shortSha(selectedPkg.sha256)}
-                  </code>
-                  {#if selectedPkg.sha256}
-                    <button
-                      type="button"
-                      class="mini-icon-btn"
-                      title={$t('pkgVault.inspector.copySha256')}
-                      aria-label={$t('pkgVault.inspector.copySha256')}
-                      on:click={() => copyTextWithFeedback(selectedPkg.sha256, { label: $t('pkgVault.toast.copiedSha') })}
-                    >
-                      <Icon name="copy" size={11} />
-                    </button>
-                  {/if}
-                </div>
+                {/if}
+                {#each selectedPkg.packer_hints as hint (hint)}
+                  <Badge variant="warning" size="xs">
+                    <Icon name="alert-triangle" size={10} />
+                    <span>{hint}</span>
+                  </Badge>
+                {/each}
               </div>
-
-              <div class="kv-item">
-                <span class="kv-key">{$t('pkgVault.inspector.source')}</span>
-                <span class="kv-val truncate" title={maskPathsInText(selectedPkg.source_ref || '', $privacyConfig)}>
-                  {$t(`pkgVault.sources.${selectedPkg.source}`)}{selectedPkg.source_ref ? ` · ${maskPathsInText(selectedPkg.source_ref, $privacyConfig)}` : ''}
-                </span>
-              </div>
-
-              {#if selectedPkg.case_id}
-                <div class="kv-item">
-                  <span class="kv-key">{$t('pkgVault.inspector.boundCaseLabel')}</span>
-                  <code class="kv-val accent truncate">{selectedPkg.case_id}</code>
-                </div>
-              {/if}
-            </div>
+            {/if}
 
             <!-- File Path + Open Folder -->
             <div class="filepath-box">
@@ -2246,103 +2148,9 @@
                 title={selPathTooltip}
               >{selPathDisplay || $t('pkgVault.inspector.noneValue')}</code>
             </div>
-
-            <!-- iOS URL Schemes & Binary Mitigations -->
-            {#if selectedPkg.platform === 'ios' && selectedIosMeta?.urlSchemes?.length > 0}
-              <div class="chip-group">
-                <div class="chip-group-label">{$t('pkgVault.inspector.iosUrlSchemes')}</div>
-                <div class="chip-wrap">
-                  {#each selectedIosMeta.urlSchemes as scheme (scheme)}
-                    <Badge variant="purple" size="xs" mono={true}>{scheme}://</Badge>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            {#if selectedPkg.platform === 'ios' && selectedIosMeta?.mitigations?.length > 0}
-              <div class="chip-group">
-                <div class="chip-group-label">{$t('pkgVault.inspector.iosMitigations')}</div>
-                <div class="chip-wrap">
-                  {#each selectedIosMeta.mitigations as mit (mit.label)}
-                    <Badge variant={mit.enabled ? 'success' : 'neutral'} size="xs" mono={true}>
-                      {mit.label}: {mit.enabled ? 'ON' : 'OFF'}
-                    </Badge>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <!-- ABIs -->
-            {#if selectedPkg.abis.length > 0}
-              <div class="chip-group">
-                <div class="chip-group-label">{$t('pkgVault.inspector.abis')}</div>
-                <div class="chip-wrap">
-                  {#each selectedPkg.abis as abi (abi)}
-                    <Badge variant="neutral" size="xs" mono={true}>{abi}</Badge>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <!-- Packer Hints -->
-            {#if selectedPkg.packer_hints.length > 0}
-              <div class="chip-group">
-                <div class="chip-group-label">{$t('pkgVault.inspector.packerHints')}</div>
-                <div class="chip-wrap">
-                  {#each selectedPkg.packer_hints as hint (hint)}
-                    <Badge variant="warning" size="xs">
-                      <Icon name="alert-triangle" size={10} />
-                      <span>{hint}</span>
-                    </Badge>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <!-- Native Libs -->
-            {#if selectedPkg.native_libs.length > 0}
-              <div class="chip-group">
-                <div class="chip-group-head">
-                  <span class="chip-group-label">
-                    {$t('pkgVault.inspector.nativeLibs', { count: selectedPkg.native_libs.length })}
-                  </span>
-                  {#if selectedPkg.native_libs.length > 8}
-                    <button
-                      type="button"
-                      class="text-action-btn"
-                      on:click={() => (showAllNativeLibs = !showAllNativeLibs)}
-                    >
-                      {showAllNativeLibs
-                        ? $t('pkgVault.inspector.showLessLibs')
-                        : $t('pkgVault.inspector.showAllLibs', { count: selectedPkg.native_libs.length })}
-                    </button>
-                  {/if}
-                </div>
-                <div class="chip-wrap">
-                  {#each selectedLibsToRender as lib (lib)}
-                    <span class="tech-chip mono">{lib}</span>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <!-- Extra Meta (MiniApp / HAR / Web) -->
-            {#if selectedExtraEntries.length > 0}
-              <div class="chip-group">
-                <div class="chip-group-label">{$t('pkgVault.inspector.extraMeta')}</div>
-                <div class="extra-meta-grid">
-                  {#each selectedExtraEntries as [ek, ev] (ek)}
-                    <div class="extra-meta-pill">
-                      <span class="extra-k mono">{ek}</span>
-                      <span class="extra-v mono truncate" title={ev}>{ev}</span>
-                    </div>
-                  {/each}
-                </div>
-              </div>
-            {/if}
           </section>
 
-          <!-- 2. 1-Click Reverse Pipeline Actions (Platform-Branched via REHandoffBar) -->
+          <!-- 2. Primary Actions (Above the Fold, Platform-Branched via REHandoffBar) -->
           <section class="insp-section">
             <div class="insp-section-head">
               <Icon name="zap" size={13} />
@@ -2671,139 +2479,384 @@
             {/if}
           </section>
 
-          <!-- 3. Inline Classification & Metadata Editor -->
-          <section class="insp-section">
-            <div class="insp-section-head">
-              <Icon name="sliders" size={13} />
-              <span>{$t('pkgVault.editor.title')}</span>
-            </div>
+          <!-- 3. Collapsible Raw Binary Fingerprint & Extra Metadata -->
+          <details class="insp-details">
+            <summary class="insp-details-summary">
+              <span class="insp-details-title">
+                <Icon name="shield-check" size={13} />
+                <span>{$t('pkgVault.inspector.fingerprintTitle')}</span>
+                {#if selectedPkg.native_libs.length > 0 || selectedExtraEntries.length > 0}
+                  <span class="insp-details-count mono tabular-nums">
+                    {selectedPkg.native_libs.length + selectedExtraEntries.length}
+                  </span>
+                {/if}
+              </span>
+              <span class="insp-details-chevron" aria-hidden="true">
+                <Icon name="chevron-down" size={12} />
+              </span>
+            </summary>
 
-            <div class="editor-stack">
-              <div class="field-group">
-                <label class="field-label" for="edit-pkg-name">{$t('pkgVault.editor.nameLabel')}</label>
-                <input
-                  id="edit-pkg-name"
-                  type="text"
-                  class="cap-input"
-                  bind:value={editName}
-                  placeholder={$t('pkgVault.editor.namePlaceholder')}
-                />
-              </div>
-
-              <div class="two-col">
-                <div class="field-group">
-                  <label class="field-label" for="edit-pkg-platform">{$t('pkgVault.editor.platformLabel')}</label>
-                  <select id="edit-pkg-platform" class="cap-input" bind:value={editPlatform}>
-                    {#each PKG_EDITABLE_PLATFORMS as plat (plat)}
-                      <option value={plat}>{$t(getPlatformBadgeMeta(plat).labelKey)}</option>
-                    {/each}
-                  </select>
+            <div class="insp-details-body">
+              <div class="kv-list">
+                <div class="kv-item">
+                  <span class="kv-key">
+                    {selectedPkg.platform === 'ios'
+                      ? $t('pkgVault.inspector.bundleId')
+                      : $t('pkgVault.inspector.packageName')}
+                  </span>
+                  <div class="kv-val-wrap">
+                    <code class="kv-val truncate" title={selectedPkg.package_name || ''}>
+                      {selectedPkg.package_name || $t('pkgVault.inspector.noneValue')}
+                    </code>
+                    {#if selectedPkg.package_name}
+                      <button
+                        type="button"
+                        class="mini-icon-btn"
+                        aria-label={$t('pkgVault.inspector.copyValue')}
+                        on:click={() => copyTextWithFeedback(selectedPkg.package_name)}
+                      >
+                        <Icon name="copy" size={11} />
+                      </button>
+                    {/if}
+                  </div>
                 </div>
 
-                <div class="field-group">
-                  <label class="field-label" for="edit-pkg-category">{$t('pkgVault.editor.categoryLabel')}</label>
-                  <select id="edit-pkg-category" class="cap-input" bind:value={editCategory}>
-                    {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
-                      <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
-                    {/each}
-                  </select>
+                {#if selectedPkg.app_label && selectedPkg.app_label !== selectedPkg.name}
+                  <div class="kv-item">
+                    <span class="kv-key">{$t('pkgVault.inspector.appLabel')}</span>
+                    <span class="kv-val truncate">{selectedPkg.app_label}</span>
+                  </div>
+                {/if}
+
+                <div class="kv-item">
+                  <span class="kv-key">{$t('pkgVault.inspector.version')}</span>
+                  <span class="kv-val mono tabular-nums">
+                    {#if selectedPkg.version_name || selectedPkg.version_code}
+                      {selectedPkg.version_name || '—'}{#if selectedPkg.version_code} ({selectedPkg.version_code}){/if}
+                    {:else}
+                      {$t('pkgVault.inspector.noneValue')}
+                    {/if}
+                  </span>
                 </div>
-              </div>
 
-              <div class="field-group">
-                <label class="field-label" for="edit-pkg-tags">{$t('pkgVault.editor.tagsLabel')}</label>
-                <input
-                  id="edit-pkg-tags"
-                  type="text"
-                  class="cap-input"
-                  bind:value={editTagsText}
-                  placeholder={$t('pkgVault.editor.tagsPlaceholder')}
-                />
-              </div>
+                {#if selSdk}
+                  <div class="kv-item">
+                    <span class="kv-key">{$t('pkgVault.inspector.sdkRange')}</span>
+                    <span class="kv-val mono tabular-nums">{selSdk}</span>
+                  </div>
+                {/if}
 
-              <div class="field-group">
-                <label class="field-label" for="edit-pkg-notes">{$t('pkgVault.editor.notesLabel')}</label>
-                <textarea
-                  id="edit-pkg-notes"
-                  rows="3"
-                  class="cap-textarea"
-                  bind:value={editNotes}
-                  placeholder={$t('pkgVault.editor.notesPlaceholder')}
-                ></textarea>
-              </div>
+                <div class="kv-item">
+                  <span class="kv-key">
+                    {#if selectedPkg.platform === 'android'}
+                      {$t('pkgVault.inspector.dexCount')} / {$t('pkgVault.inspector.entryCount')}
+                    {:else if selectedPkg.platform === 'ios'}
+                      {$t('pkgVault.inspector.machoEntries')}
+                    {:else if isHarPackage(selectedPkg)}
+                      {$t('pkgVault.inspector.harEntries')}
+                    {:else}
+                      {$t('pkgVault.inspector.entriesFiles')}
+                    {/if}
+                  </span>
+                  <span class="kv-val mono tabular-nums">
+                    {selectedPkg.platform === 'android' && selectedPkg.dex_count > 0
+                      ? `${selectedPkg.dex_count} DEX · `
+                      : ''}{selectedPkg.entry_count} · {formatBytesCompact(selectedPkg.size_bytes)}
+                  </span>
+                </div>
 
-              <div class="editor-btn-row">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon="save"
-                  loading={savingMeta}
-                  on:click={handleSaveMeta}
-                >
-                  {$t('pkgVault.editor.saveBtn')}
-                </Button>
-
-                <Button
-                  variant="secondary"
-                  size="sm"
-                  icon="refresh"
-                  loading={reinspecting}
-                  on:click={handleReinspect}
-                >
-                  {$t('pkgVault.editor.reinspectBtn')}
-                </Button>
-
-                <Button
-                  variant="danger"
-                  size="sm"
-                  icon="trash"
-                  on:click={() => {
-                    confirmDeleteOpen = !confirmDeleteOpen
-                    deleteManagedCopy = false
-                  }}
-                >
-                  {$t('pkgVault.editor.deleteBtn')}
-                </Button>
-              </div>
-
-              <!-- 2-Step Safe Delete Confirmation -->
-              {#if confirmDeleteOpen}
-                <div class="delete-confirm-box">
-                  <div class="delete-confirm-msg">
-                    <Icon name="alert-triangle" size={14} />
-                    <span>{$t('pkgVault.editor.confirmDeletePrompt', { name: selectedPkg.name })}</span>
+                {#if selectedPkg.platform === 'ios'}
+                  <div class="kv-item">
+                    <span class="kv-key">{$t('pkgVault.inspector.fairplayStatus')}</span>
+                    <Badge variant={selectedPkg.fairplay_encrypted ? 'danger' : 'success'} size="xs">
+                      <Icon name={selectedPkg.fairplay_encrypted ? 'lock' : 'unlock'} size={10} />
+                      <span>
+                        {selectedPkg.fairplay_encrypted
+                          ? $t('pkgVault.inspector.fairplayEncryptedVal')
+                          : $t('pkgVault.inspector.fairplayDecryptedVal')}
+                      </span>
+                    </Badge>
                   </div>
 
-                  {#if selectedPkg.managed}
-                    <label class="delete-managed-check">
-                      <input type="checkbox" bind:checked={deleteManagedCopy} />
-                      <span>{$t('pkgVault.editor.deleteManagedCheckbox')}</span>
-                    </label>
+                  {#if selectedIosMeta?.ats}
+                    <div class="kv-item">
+                      <span class="kv-key">{$t('pkgVault.inspector.iosAts')}</span>
+                      <span class="kv-val mono truncate" title={selectedIosMeta.ats}>
+                        {selectedIosMeta.ats}
+                      </span>
+                    </div>
                   {/if}
 
-                  <div class="delete-confirm-btns">
-                    <Button
-                      variant="danger"
-                      size="xs"
-                      icon="trash"
-                      loading={deleting}
-                      on:click={handleConfirmDelete}
-                    >
-                      {$t('pkgVault.editor.confirmDeleteBtn')}
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      disabled={deleting}
-                      on:click={() => (confirmDeleteOpen = false)}
-                    >
-                      {$t('pkgVault.editor.cancelBtn')}
-                    </Button>
+                  {#if selectedIosMeta?.entitlements}
+                    <div class="kv-item">
+                      <span class="kv-key">{$t('pkgVault.inspector.iosEntitlements')}</span>
+                      <span class="kv-val mono truncate" title={selectedIosMeta.entitlements}>
+                        {selectedIosMeta.entitlements}
+                      </span>
+                    </div>
+                  {/if}
+                {/if}
+
+                {#if selectedPkg.platform === 'android' || selectedPkg.tls_pin_count > 0}
+                  <div class="kv-item">
+                    <span class="kv-key">{$t('pkgVault.inspector.tlsPins')}</span>
+                    <Badge variant={selectedPkg.tls_pin_count > 0 ? 'warning' : 'neutral'} size="xs" mono={true}>
+                      {selectedPkg.tls_pin_count > 0
+                        ? $t('pkgVault.inspector.tlsPinsDetected', { count: selectedPkg.tls_pin_count })
+                        : $t('pkgVault.inspector.tlsPinsNone')}
+                    </Badge>
+                  </div>
+                {/if}
+
+                <div class="kv-item">
+                  <span class="kv-key">{$t('pkgVault.inspector.sha256')}</span>
+                  <div class="kv-val-wrap">
+                    <code class="kv-val mono" title={selectedPkg.sha256}>
+                      {shortSha(selectedPkg.sha256)}
+                    </code>
+                    {#if selectedPkg.sha256}
+                      <button
+                        type="button"
+                        class="mini-icon-btn"
+                        title={$t('pkgVault.inspector.copySha256')}
+                        aria-label={$t('pkgVault.inspector.copySha256')}
+                        on:click={() => copyTextWithFeedback(selectedPkg.sha256, { label: $t('pkgVault.toast.copiedSha') })}
+                      >
+                        <Icon name="copy" size={11} />
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+
+                <div class="kv-item">
+                  <span class="kv-key">{$t('pkgVault.inspector.source')}</span>
+                  <span class="kv-val truncate" title={maskPathsInText(selectedPkg.source_ref || '', $privacyConfig)}>
+                    {$t(`pkgVault.sources.${selectedPkg.source}`)}{selectedPkg.source_ref ? ` · ${maskPathsInText(selectedPkg.source_ref, $privacyConfig)}` : ''}
+                  </span>
+                </div>
+              </div>
+
+              <!-- iOS URL Schemes & Binary Mitigations -->
+              {#if selectedPkg.platform === 'ios' && selectedIosMeta?.urlSchemes?.length > 0}
+                <div class="chip-group">
+                  <div class="chip-group-label">{$t('pkgVault.inspector.iosUrlSchemes')}</div>
+                  <div class="chip-wrap">
+                    {#each selectedIosMeta.urlSchemes as scheme (scheme)}
+                      <Badge variant="purple" size="xs" mono={true}>{scheme}://</Badge>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
+              {#if selectedPkg.platform === 'ios' && selectedIosMeta?.mitigations?.length > 0}
+                <div class="chip-group">
+                  <div class="chip-group-label">{$t('pkgVault.inspector.iosMitigations')}</div>
+                  <div class="chip-wrap">
+                    {#each selectedIosMeta.mitigations as mit (mit.label)}
+                      <Badge variant={mit.enabled ? 'success' : 'neutral'} size="xs" mono={true}>
+                        {mit.label}: {mit.enabled ? 'ON' : 'OFF'}
+                      </Badge>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
+              <!-- ABIs -->
+              {#if selectedPkg.abis.length > 0}
+                <div class="chip-group">
+                  <div class="chip-group-label">{$t('pkgVault.inspector.abis')}</div>
+                  <div class="chip-wrap">
+                    {#each selectedPkg.abis as abi (abi)}
+                      <Badge variant="neutral" size="xs" mono={true}>{abi}</Badge>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
+              <!-- Native Libs -->
+              {#if selectedPkg.native_libs.length > 0}
+                <div class="chip-group">
+                  <div class="chip-group-head">
+                    <span class="chip-group-label">
+                      {$t('pkgVault.inspector.nativeLibs', { count: selectedPkg.native_libs.length })}
+                    </span>
+                    {#if selectedPkg.native_libs.length > 8}
+                      <button
+                        type="button"
+                        class="text-action-btn"
+                        on:click={() => (showAllNativeLibs = !showAllNativeLibs)}
+                      >
+                        {showAllNativeLibs
+                          ? $t('pkgVault.inspector.showLessLibs')
+                          : $t('pkgVault.inspector.showAllLibs', { count: selectedPkg.native_libs.length })}
+                      </button>
+                    {/if}
+                  </div>
+                  <div class="chip-wrap">
+                    {#each selectedLibsToRender as lib (lib)}
+                      <span class="tech-chip mono">{lib}</span>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+
+              <!-- Extra Meta (MiniApp / HAR / Web) -->
+              {#if selectedExtraEntries.length > 0}
+                <div class="chip-group">
+                  <div class="chip-group-label">{$t('pkgVault.inspector.extraMeta')}</div>
+                  <div class="extra-meta-grid">
+                    {#each selectedExtraEntries as [ek, ev] (ek)}
+                      <div class="extra-meta-pill">
+                        <span class="extra-k mono">{ek}</span>
+                        <span class="extra-v mono truncate" title={ev}>{ev}</span>
+                      </div>
+                    {/each}
                   </div>
                 </div>
               {/if}
             </div>
-          </section>
+          </details>
+
+          <!-- 4. Collapsible Inline Classification & Metadata Editor -->
+          <details class="insp-details">
+            <summary class="insp-details-summary">
+              <span class="insp-details-title">
+                <Icon name="sliders" size={13} />
+                <span>{$t('pkgVault.editor.title')}</span>
+              </span>
+              <span class="insp-details-chevron" aria-hidden="true">
+                <Icon name="chevron-down" size={12} />
+              </span>
+            </summary>
+
+            <div class="insp-details-body">
+              <div class="editor-stack">
+                <div class="field-group">
+                  <label class="field-label" for="edit-pkg-name">{$t('pkgVault.editor.nameLabel')}</label>
+                  <input
+                    id="edit-pkg-name"
+                    type="text"
+                    class="cap-input"
+                    bind:value={editName}
+                    placeholder={$t('pkgVault.editor.namePlaceholder')}
+                  />
+                </div>
+
+                <div class="two-col">
+                  <div class="field-group">
+                    <label class="field-label" for="edit-pkg-platform">{$t('pkgVault.editor.platformLabel')}</label>
+                    <select id="edit-pkg-platform" class="cap-input" bind:value={editPlatform}>
+                      {#each PKG_EDITABLE_PLATFORMS as plat (plat)}
+                        <option value={plat}>{$t(getPlatformBadgeMeta(plat).labelKey)}</option>
+                      {/each}
+                    </select>
+                  </div>
+
+                  <div class="field-group">
+                    <label class="field-label" for="edit-pkg-category">{$t('pkgVault.editor.categoryLabel')}</label>
+                    <select id="edit-pkg-category" class="cap-input" bind:value={editCategory}>
+                      {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
+                        <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
+                      {/each}
+                    </select>
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label class="field-label" for="edit-pkg-tags">{$t('pkgVault.editor.tagsLabel')}</label>
+                  <input
+                    id="edit-pkg-tags"
+                    type="text"
+                    class="cap-input"
+                    bind:value={editTagsText}
+                    placeholder={$t('pkgVault.editor.tagsPlaceholder')}
+                  />
+                </div>
+
+                <div class="field-group">
+                  <label class="field-label" for="edit-pkg-notes">{$t('pkgVault.editor.notesLabel')}</label>
+                  <textarea
+                    id="edit-pkg-notes"
+                    rows="3"
+                    class="cap-textarea"
+                    bind:value={editNotes}
+                    placeholder={$t('pkgVault.editor.notesPlaceholder')}
+                  ></textarea>
+                </div>
+
+                <div class="editor-btn-row">
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon="save"
+                    loading={savingMeta}
+                    on:click={handleSaveMeta}
+                  >
+                    {$t('pkgVault.editor.saveBtn')}
+                  </Button>
+
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon="refresh"
+                    loading={reinspecting}
+                    on:click={handleReinspect}
+                  >
+                    {$t('pkgVault.editor.reinspectBtn')}
+                  </Button>
+
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    icon="trash"
+                    on:click={() => {
+                      confirmDeleteOpen = !confirmDeleteOpen
+                      deleteManagedCopy = false
+                    }}
+                  >
+                    {$t('pkgVault.editor.deleteBtn')}
+                  </Button>
+                </div>
+
+                <!-- 2-Step Safe Delete Confirmation -->
+                {#if confirmDeleteOpen}
+                  <div class="delete-confirm-box">
+                    <div class="delete-confirm-msg">
+                      <Icon name="alert-triangle" size={14} />
+                      <span>{$t('pkgVault.editor.confirmDeletePrompt', { name: selectedPkg.name })}</span>
+                    </div>
+
+                    {#if selectedPkg.managed}
+                      <label class="delete-managed-check">
+                        <input type="checkbox" bind:checked={deleteManagedCopy} />
+                        <span>{$t('pkgVault.editor.deleteManagedCheckbox')}</span>
+                      </label>
+                    {/if}
+
+                    <div class="delete-confirm-btns">
+                      <Button
+                        variant="danger"
+                        size="xs"
+                        icon="trash"
+                        loading={deleting}
+                        on:click={handleConfirmDelete}
+                      >
+                        {$t('pkgVault.editor.confirmDeleteBtn')}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        disabled={deleting}
+                        on:click={() => (confirmDeleteOpen = false)}
+                      >
+                        {$t('pkgVault.editor.cancelBtn')}
+                      </Button>
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            </div>
+          </details>
         </div>
       </aside>
     {/if}
@@ -2814,8 +2867,8 @@
   .vault-root {
     display: flex;
     flex-direction: column;
-    gap: 12px;
-    padding: 14px 16px 24px;
+    gap: 11px;
+    padding: 12px 16px 24px;
     max-width: 1520px;
     margin: 0 auto;
     width: 100%;
@@ -3420,6 +3473,86 @@
   .insp-section:last-child {
     border-bottom: none;
     padding-bottom: 0;
+  }
+
+  .insp-core-section {
+    gap: 8px;
+  }
+
+  .core-meta-strip {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    font-size: var(--text-xs);
+    color: var(--text-secondary);
+  }
+
+  .insp-details {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-subtle);
+    overflow: hidden;
+  }
+
+  .insp-details-summary {
+    list-style: none;
+    min-height: 34px;
+    padding: 6px 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    user-select: none;
+    transition: background var(--transition-fast);
+  }
+
+  .insp-details-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .insp-details-summary:hover {
+    background: var(--bg-hover);
+  }
+
+  .insp-details-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .insp-details-count {
+    padding: 1px 6px;
+    border-radius: var(--radius-full);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .insp-details-chevron {
+    color: var(--text-faint);
+    display: inline-flex;
+    align-items: center;
+    transition: transform var(--transition-fast);
+    flex-shrink: 0;
+  }
+
+  .insp-details[open] .insp-details-chevron {
+    transform: rotate(180deg);
+  }
+
+  .insp-details-body {
+    padding: 10px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
   }
 
   .insp-section-head {

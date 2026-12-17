@@ -69,6 +69,8 @@
   import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
   import ToggleSwitch from './ui/ToggleSwitch.svelte'
 
+  export let embedded = false
+
   const MAX_SELECTED_MODELS = 6
 
   const api = () => window?.go?.wailsgui?.App
@@ -747,19 +749,21 @@
 
 <svelte:window on:keydown={handleWindowKeydown} />
 
-<div class="re-harness-panel">
+<div class="re-harness-panel" class:embedded>
   <!-- Active Case Header & Controls -->
-  <div class="cap-card case-banner">
+  <div class="case-banner" class:cap-card={!embedded} class:is-embedded={embedded}>
     <div class="case-banner-left">
-      <div class="title-row">
-        <span class="hero-icon">
-          <Icon name="sparkles" size={16} />
-        </span>
-        <div>
-          <h2>{$t('reHarness.harness.title')}</h2>
-          <p class="subtitle">{$t('reHarness.harness.subtitle')}</p>
+      {#if !embedded}
+        <div class="title-row">
+          <span class="hero-icon">
+            <Icon name="sparkles" size={16} />
+          </span>
+          <div>
+            <h2>{$t('reHarness.harness.title')}</h2>
+            <p class="subtitle">{$t('reHarness.harness.subtitle')}</p>
+          </div>
         </div>
-      </div>
+      {/if}
 
       <div class="case-pills">
         <Badge variant={currentCase ? 'accent' : 'neutral'} size="sm" dot={Boolean(currentCase)}>
@@ -2262,6 +2266,10 @@
     gap: 16px;
   }
 
+  .re-harness-panel.embedded {
+    gap: 12px;
+  }
+
   .sr-only {
     position: absolute;
     width: 1px;
@@ -2282,6 +2290,12 @@
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
+  }
+
+  .case-banner.is-embedded {
+    padding: 2px 0 8px;
+    align-items: center;
+    border-bottom: 1px solid var(--border-subtle);
   }
 
   .case-banner-left {

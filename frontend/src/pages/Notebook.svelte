@@ -47,6 +47,8 @@
   import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
   import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
 
+  export let embedded = false
+
   const api = () => window?.go?.wailsgui?.App
 
   const FALLBACK_STEPS = [
@@ -1231,7 +1233,7 @@
 
 <svelte:window on:keydown={handleKeydown} />
 
-<div class="notebook-page">
+<div class="notebook-page" class:embedded>
   <!-- COLLAPSIBLE LEFT CASE RAIL (260px) -->
   {#if railOpen}
     <aside class="case-rail">
@@ -2642,6 +2644,26 @@
     min-height: 0;
     background: var(--bg-app);
     overflow: hidden;
+  }
+
+  .notebook-page.embedded .ws-header {
+    padding: 7px 14px 5px;
+    background: var(--bg-app);
+    border-bottom: none;
+  }
+
+  .notebook-page.embedded .subnav {
+    padding: 0 14px;
+    background: var(--bg-app);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .notebook-page.embedded .tab-scroll {
+    padding: 12px 14px 20px;
+  }
+
+  .notebook-page.embedded .blackboard3d-tab-wrap {
+    padding: 10px 14px 14px;
   }
 
   /* ==================== Left Case Rail (260px) ==================== */

@@ -51,6 +51,7 @@
   const WS_TARGET_EXTS = ['apk', 'xapk', 'apks', 'ipa', 'wxapkg', 'har', 'so', 'dylib', 'dll', 'exe']
   const WS_BINARY_EXTS = ['so', 'dylib', 'dll', 'dex', 'bin']
 
+  export let embedded = false
   export let onOpenSwarm = null
   export let onOpenTerminal = null
   export let onSelectOverview = null
@@ -679,7 +680,7 @@
 
 <svelte:window on:keydown={handleWindowKeydown} />
 
-<section class="ws-hub">
+<section class="ws-hub" class:embedded>
   <!-- Single Unified 38px Workspace Toolbar -->
   <header class="ws-toolbar">
     <div class="toolbar-left">
@@ -1620,6 +1621,20 @@
     justify-content: space-between;
     gap: 10px;
     flex-wrap: wrap;
+  }
+
+  .ws-hub.embedded .ws-toolbar {
+    min-height: 36px;
+    padding: 5px 14px;
+    background: var(--bg-app);
+  }
+
+  .ws-hub.embedded .board-scroll {
+    padding: 12px 14px 20px;
+  }
+
+  .ws-hub.embedded .files-toolbar {
+    background: var(--bg-app);
   }
 
   .toolbar-left,

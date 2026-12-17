@@ -437,7 +437,7 @@ export function openRELab({
     protoInput,
     traceId,
   })
-  navigate(pageForSubTab(targetSubTab))
+  navigate(targetSubTab === 'jadx' ? 'static-jadx' : pageForSubTab(targetSubTab))
 }
 
 /**

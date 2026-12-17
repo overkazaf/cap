@@ -171,9 +171,9 @@
 
   $: resolvedCasesDeepView = CASES_DEEP_VIEWS.includes($activeDeepView)
     ? $activeDeepView
-    : CASES_DEEP_VIEWS.includes($pillarDeepViews?.cases)
-      ? $pillarDeepViews.cases
-      : lastCasesDeepView || 'notebook'
+    : CASES_DEEP_VIEWS.includes($pillarDeepViews?.['pipeline:cases'])
+      ? $pillarDeepViews['pipeline:cases']
+      : lastCasesDeepView || 'workspaces'
 
   // ==================== Reactive Derivations ====================
   $: snap = $pipelineSnapshot
@@ -568,9 +568,9 @@
       pipelineHubTab.set('cases')
       const nextDeep = CASES_DEEP_VIEWS.includes($activeDeepView)
         ? $activeDeepView
-        : CASES_DEEP_VIEWS.includes($pillarDeepViews?.cases)
-          ? $pillarDeepViews.cases
-          : lastCasesDeepView || 'notebook'
+        : CASES_DEEP_VIEWS.includes($pillarDeepViews?.['pipeline:cases'])
+          ? $pillarDeepViews['pipeline:cases']
+          : lastCasesDeepView || 'workspaces'
       lastCasesDeepView = nextDeep
       setDeepView(nextDeep)
       return

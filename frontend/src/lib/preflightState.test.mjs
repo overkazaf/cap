@@ -3,12 +3,16 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { get } from 'svelte/store'
 
 import { translate } from './i18n.js'
 import { preflight } from './locales/preflight.js'
 import { buildOneShotRequest } from './intelState.js'
 import { activeRECase } from './notebookState.js'
 import { startAISwarm } from './aiSwarmState.js'
+import { currentPage, stageSubTabs, activeDeepView } from './navigation.js'
+import { openRELab } from './reLabState.js'
+import { openParityCheck, openPromoteModal, parityPrefill, promotePrefill } from './pipelineState.js'
 import {
   PREFLIGHT_STATUS_READY,
   PREFLIGHT_STATUS_NEEDS_CLARIFICATION,
@@ -33,6 +37,9 @@ const ONESHOT_CARD_PATH = resolve(__dirname, '../components/OneShotLaunchCard.sv
 const SWARM_PANEL_PATH = resolve(__dirname, '../components/AISwarmPanel.svelte')
 const MASTER_CONSOLE_PATH = resolve(__dirname, '../components/AISwarmMasterConsole.svelte')
 const AGENT_DRAWER_PATH = resolve(__dirname, '../components/AIAgentDrawer.svelte')
+const PIPELINE_HUB_PATH = resolve(__dirname, '../pages/PipelineHub.svelte')
+const RELAB_PATH = resolve(__dirname, '../pages/RELab.svelte')
+const PARITY_PANE_PATH = resolve(__dirname, '../components/gateway/ParityVerifierPane.svelte')
 const PREFLIGHT_LOCALE_PATH = resolve(__dirname, './locales/preflight.js')
 
 const STRICT_EMOJI_RE = /(?:\p{Emoji_Presentation}|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}])/u
@@ -510,4 +517,146 @@ test('LaunchPreflightModal & edited Swarm/OneShot components pass zero-emoji, ze
 
   const oneShotSrc = readFileSync(ONESHOT_CARD_PATH, 'utf8')
   assert.ok(oneShotSrc.includes('<LaunchPreflightModal'), 'OneShotLaunchCard must mount LaunchPreflightModal')
+})
+
+test('runLaunchPreflight forwards unbind_stale_target to RPC & fallback ignores stale case metadata when unbound', async () => {
+  let capturedPayload = null
+  const mockApi = {
+    PreflightSwarmLaunch: async (payload) => {
+      capturedPayload = payload
+      return {
+        status: 'ready',
+        blocking: false,
+        summary: 'Ready',
+        intent: { kind: 'research_only', wants_download: false, wants_new_case: false, requested_platform: '', extracted_targets: [], download_urls: [] },
+        bound_target: { case_id: '', case_name: '', case_package_name: '', package_id: '', file_path: '', file_name: '', platform: '', exists_on_disk: false, file_size: 0 },
+        issues: [],
+        vault_matches: [],
+        suggested_actions: [],
+        suggested_case_name: '',
+      }
+    },
+  }
+
+  const rpcRes = await runLaunchPreflight(
+    {
+      goal: '调研常见音频加密方案',
+      target_apk: '',
+      target_path: '',
+      package_id: '',
+      case_id: '',
+      unbind_stale_target: true,
+    },
+    { apiOverride: mockApi },
+  )
+  assert.equal(rpcRes.status, PREFLIGHT_STATUS_READY)
+  assert.equal(capturedPayload.unbind_stale_target, true)
+
+  const fbRes = evaluatePreflightFallback({
+    goal: '分析网易云音乐音频下载接口',
+    case_id: 'old-case',
+    case_name: 'owasp.mstg.uncrackable2',
+    case_package_name: 'owasp.mstg.uncrackable2',
+    target_apk: '',
+    target_path: '',
+    package_id: '',
+    target_platform: 'android',
+    unbind_stale_target: true,
+  })
+  assert.equal(fbRes.bound_target.case_id, '')
+  assert.equal(fbRes.bound_target.case_name, '')
+  assert.equal(fbRes.bound_target.case_package_name, '')
+  assert.equal(
+    fbRes.issues.some((it) => it.code === 'target_missing_on_disk' || it.code === 'target_mismatch' || it.code === 'platform_mismatch'),
+    false,
+    'fallback must not raise stale target or platform errors when unbind_stale_target is true',
+  )
+})
+
+test('Audit P0/P1/P2 integration regressions: unbind wiring, flow_id isolation, PipelineHub composite key, RELab JADX jump, and direct Parity navigation', async () => {
+  // 1. P0/P1/P2 component wiring checks
+  const oneShotSrc = readFileSync(ONESHOT_CARD_PATH, 'utf8')
+  assert.ok(
+    oneShotSrc.includes("unbind_stale_target: bindingChoice === 'none'"),
+    'OneShotLaunchCard must forward unbind_stale_target: bindingChoice === \'none\'',
+  )
+  assert.ok(
+    oneShotSrc.includes("const flowId = (useFreshCase || unbindStale) ? '' :"),
+    'OneShotLaunchCard must clear stale breakthrough flow_id on fresh case or unbind',
+  )
+
+  const swarmSrc = readFileSync(SWARM_PANEL_PATH, 'utf8')
+  assert.ok(
+    swarmSrc.includes('unbind_stale_target: unbindTargetForNextRun'),
+    'AISwarmPanel must forward unbind_stale_target: unbindTargetForNextRun',
+  )
+  assert.ok(
+    swarmSrc.includes("case_id: unbindTargetForNextRun ? '' : currentCaseId"),
+    'AISwarmPanel must clear case_id when unbindTargetForNextRun is true',
+  )
+  assert.ok(
+    swarmSrc.includes('!$aiSwarmRunning && !unbindTargetForNextRun'),
+    'AISwarmPanel passive probeSig must be guarded by !unbindTargetForNextRun',
+  )
+
+  // 2. P1 #2: PipelineHub composite pillarDeepViews key & workspaces default
+  const pipelineHubSrc = readFileSync(PIPELINE_HUB_PATH, 'utf8')
+  assert.equal(
+    pipelineHubSrc.includes('$pillarDeepViews?.cases'),
+    false,
+    'PipelineHub must not read legacy $pillarDeepViews?.cases',
+  )
+  assert.ok(
+    pipelineHubSrc.includes("$pillarDeepViews?.['pipeline:cases']"),
+    'PipelineHub must read composite $pillarDeepViews?.[\'pipeline:cases\']',
+  )
+  assert.ok(
+    pipelineHubSrc.includes("lastCasesDeepView || 'workspaces'"),
+    'PipelineHub Cases deep view fallback must be workspaces',
+  )
+
+  // 3. P1 #3: openRELab JADX jump routes directly to static-jadx & RELab defers handoff clear
+  openRELab({ subTab: 'jadx', apkPath: '/tmp/netease.apk', jadxSearchQuery: 'audioDownload' })
+  assert.equal(get(currentPage), 'reverse-hub')
+  assert.equal(get(stageSubTabs)['reverse-hub'], 're-static')
+  assert.equal(get(activeDeepView), 'static-jadx')
+
+  const relabSrc = readFileSync(RELAB_PATH, 'utf8')
+  assert.ok(
+    relabSrc.includes("navigate(nextTab === 'jadx' ? 'static-jadx' : targetPage)"),
+    'RELab goSubTab must route jadx directly to static-jadx',
+  )
+  assert.ok(
+    relabSrc.includes('queueMicrotask(() => {'),
+    'RELab applyHandoff must defer reLabHandoff clear via queueMicrotask',
+  )
+
+  // 4. P2 #2: openParityCheck & openPromoteModal jump directly to Stage 04 Gateway parity (no PipelineHub bounce)
+  openParityCheck({ id: 'flow-legacy-999', expected_field: 'X-Sign', expected_value: 'abc123' })
+  assert.equal(get(currentPage), 'publish-hub')
+  assert.equal(get(stageSubTabs)['publish-hub'], 'gateway')
+  assert.equal(get(activeDeepView), 'parity')
+  assert.equal(get(parityPrefill)?.flow_id, 'flow-legacy-999')
+
+  openPromoteModal({ signer_name: 'DemoSigner', bind_flow_id: 'flow-legacy-999' })
+  assert.equal(get(currentPage), 'publish-hub')
+  assert.equal(get(stageSubTabs)['publish-hub'], 'gateway')
+  assert.equal(get(activeDeepView), 'parity')
+  assert.equal(get(promotePrefill)?.signer_name, 'DemoSigner')
+
+  // 5. Edited Svelte pages compile with 0 warnings
+  const compiler = await import(pathToFileURL(SVELTE_COMPILER_PATH).href)
+  for (const [name, filePath] of [
+    ['PipelineHub.svelte', PIPELINE_HUB_PATH],
+    ['RELab.svelte', RELAB_PATH],
+    ['ParityVerifierPane.svelte', PARITY_PANE_PATH],
+  ]) {
+    const src = readFileSync(filePath, 'utf8')
+    const compiled = compiler.compile(src, { filename: name, dev: false })
+    assert.equal(
+      compiled.warnings.length,
+      0,
+      `${name} produced Svelte warnings: ${compiled.warnings.map((w) => `${w.code}: ${w.message}`).join('; ')}`,
+    )
+  }
 })

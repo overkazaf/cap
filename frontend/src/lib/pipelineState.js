@@ -141,12 +141,11 @@ export function openPromoteModal(prefill = {}) {
     require_device: Boolean(src.require_device ?? src.requireDevice ?? false),
   })
 
-  pipelineHubTab.set('parity')
-  navigate('pipeline')
+  navigate('parity')
 }
 
 /**
- * Open Pipeline Hub on the Signature Parity tab with a captured flow pre-selected
+ * Open Stage 04 Gateway Parity Verifier with a captured flow pre-selected
  * (e.g., from Flows Traffic Inspector 1-click "Parity Check").
  */
 export function openParityCheck(flowOrOpts = {}) {
@@ -160,8 +159,7 @@ export function openParityCheck(flowOrOpts = {}) {
     expected_value: String(src.expected_value || src.expectedValue || src.expected_sig || src.expectedSig || '').trim(),
     candidate_value: String(src.candidate_value || src.candidateValue || src.candidate_sig || src.candidateSig || '').trim(),
   })
-  pipelineHubTab.set('parity')
-  navigate('pipeline')
+  navigate('parity')
 }
 
 function applyRELabCaseContext({ apkPath, binaryPath, packageName, subTab, deobfView, cryptoMode }) {

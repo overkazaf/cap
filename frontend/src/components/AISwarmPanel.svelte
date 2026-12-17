@@ -358,9 +358,10 @@
     warroomLayout = 'grid-2x2'
   }
   $: {
-    const probeSig = !$aiSwarmRunning
-      ? `${currentCaseId}|${effectiveTargetAPK}|${overridePackageId}|${String(goal || '').trim()}`
-      : ''
+    const probeSig =
+      !$aiSwarmRunning && !unbindTargetForNextRun
+        ? `${currentCaseId}|${effectiveTargetAPK}|${overridePackageId}|${String(goal || '').trim()}`
+        : ''
     if (probeSig) {
       schedulePassiveTargetProbe(
         currentCaseId,
@@ -372,7 +373,7 @@
         String(goal || '').trim(),
         $pkgVaultItems || [],
       )
-    } else if ($aiSwarmRunning) {
+    } else {
       clearPassiveProbeTimer()
     }
   }
@@ -2839,13 +2840,14 @@
       const res = await runLaunchPreflight(
         {
           goal: String(goal || '').trim(),
-          target_apk: effectiveTargetAPK,
-          target_path: effectiveTargetAPK,
-          package_id: overridePackageId,
-          target_platform: overrideTargetPlatform || $activeTargetPlatform || 'android',
-          case_id: currentCaseId,
-          case_name: currentCaseName,
+          target_apk: unbindTargetForNextRun ? '' : effectiveTargetAPK,
+          target_path: unbindTargetForNextRun ? '' : effectiveTargetAPK,
+          package_id: unbindTargetForNextRun ? '' : overridePackageId,
+          target_platform: unbindTargetForNextRun ? '' : overrideTargetPlatform || $activeTargetPlatform || 'android',
+          case_id: unbindTargetForNextRun ? '' : currentCaseId,
+          case_name: unbindTargetForNextRun ? '' : currentCaseName,
           case_package_name: unbindTargetForNextRun ? '' : currentCase?.package_name || '',
+          unbind_stale_target: unbindTargetForNextRun,
           execution_mode: executionMode,
           context_image_count: 0,
         },
@@ -2889,10 +2891,11 @@
           target_apk: unbindTargetForNextRun ? '' : effectiveTargetAPK,
           target_path: unbindTargetForNextRun ? '' : effectiveTargetAPK,
           package_id: unbindTargetForNextRun ? '' : overridePackageId,
-          target_platform: overrideTargetPlatform || $activeTargetPlatform || 'android',
-          case_id: currentCaseId,
-          case_name: currentCaseName,
+          target_platform: unbindTargetForNextRun ? '' : overrideTargetPlatform || $activeTargetPlatform || 'android',
+          case_id: unbindTargetForNextRun ? '' : currentCaseId,
+          case_name: unbindTargetForNextRun ? '' : currentCaseName,
           case_package_name: unbindTargetForNextRun ? '' : currentCase?.package_name || '',
+          unbind_stale_target: unbindTargetForNextRun,
           execution_mode: executionMode,
           context_image_count: 0,
         },

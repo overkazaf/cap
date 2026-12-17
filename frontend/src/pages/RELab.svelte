@@ -459,7 +459,7 @@
     }
     const targetPage = pageForSubTab(nextTab)
     if (section !== targetPage) {
-      navigate(targetPage)
+      navigate(nextTab === 'jadx' ? 'static-jadx' : targetPage)
     }
   }
 
@@ -5182,7 +5182,9 @@
         tick().then(() => identifyCryptoPayload())
       }
     }
-    reLabHandoff.set(null)
+    queueMicrotask(() => {
+      reLabHandoff.update((cur) => (cur === h ? null : cur))
+    })
   }
 
   function subscribeEvents() {

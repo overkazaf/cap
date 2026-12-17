@@ -614,21 +614,26 @@ export function hasBlockingPreflight(res) {
  */
 export function evaluatePreflightFallback(req = {}, vaultItems = []) {
   const goal = String(req.goal || '').trim()
+  const unbindStale = Boolean(req.unbind_stale_target)
   const rawPath = String(req.target_path || req.target_apk || '').trim()
-  const fileName = baseFileName(rawPath)
-  const caseId = String(req.case_id || '').trim()
-  const caseName = String(req.case_name || '').trim()
-  const casePackageName = String(req.case_package_name || '').trim()
   const packageId = String(req.package_id || '').trim()
-  const boundPlatform =
-    inferPlatformFromFilePath(rawPath) || normalizePlatformCode(req.target_platform || '')
+  const effectiveUnbind = unbindStale && !rawPath && !packageId
+  const fileName = effectiveUnbind ? '' : baseFileName(rawPath)
+  const caseId = effectiveUnbind ? '' : String(req.case_id || '').trim()
+  const caseName = effectiveUnbind ? '' : String(req.case_name || '').trim()
+  const casePackageName = effectiveUnbind ? '' : String(req.case_package_name || '').trim()
+  const boundPlatform = effectiveUnbind
+    ? ''
+    : inferPlatformFromFilePath(rawPath) || normalizePlatformCode(req.target_platform || '')
 
-  const hasBoundFile = Boolean(rawPath)
-  const hasBoundIdentity = Boolean(rawPath || caseName || casePackageName || packageId)
+  const hasBoundFile = Boolean(!effectiveUnbind && rawPath)
+  const hasBoundIdentity = Boolean(!effectiveUnbind && (rawPath || caseName || casePackageName || packageId))
   const existsOnDisk =
-    req.bound_exists_on_disk !== undefined
-      ? Boolean(req.bound_exists_on_disk)
-      : hasBoundFile
+    effectiveUnbind
+      ? false
+      : req.bound_exists_on_disk !== undefined
+        ? Boolean(req.bound_exists_on_disk)
+        : hasBoundFile
 
   const quick = extractQuickTargetsFallback(goal)
   const targetTokens = expandTargetTokens(quick.extracted_targets)
@@ -841,6 +846,7 @@ export async function runLaunchPreflight(req = {}, opts = {}) {
     case_package_name: String(req.case_package_name || '').trim(),
     execution_mode: String(req.execution_mode || '').trim(),
     context_image_count: nonNegInt(req.context_image_count),
+    unbind_stale_target: Boolean(req.unbind_stale_target),
   }
 
   if (typeof api?.PreflightSwarmLaunch === 'function') {

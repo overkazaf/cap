@@ -326,10 +326,12 @@ func (a *App) StartOneShotReverse(req ai.OneShotReverseRequest) (*ai.SwarmSessio
 	if targetSummary := formatOneShotTargetContext(targetPlatform, packageID, targetPath, vaultItem); targetSummary != "" {
 		ctxParts = append(ctxParts, targetSummary)
 	}
-	if flowID := strings.TrimSpace(req.FlowID); flowID != "" && a.store != nil {
-		if flow, fErr := a.store.GetFlow(flowID); fErr == nil && flow != nil {
-			if summary := formatOneShotFlowContext(flow); summary != "" {
-				ctxParts = append(ctxParts, summary)
+	if !req.UnbindStaleTarget && !req.CreateFreshCase {
+		if flowID := strings.TrimSpace(req.FlowID); flowID != "" && a.store != nil {
+			if flow, fErr := a.store.GetFlow(flowID); fErr == nil && flow != nil {
+				if summary := formatOneShotFlowContext(flow); summary != "" {
+					ctxParts = append(ctxParts, summary)
+				}
 			}
 		}
 	}

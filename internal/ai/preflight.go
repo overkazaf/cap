@@ -67,6 +67,7 @@ type PreflightLaunchRequest struct {
 	CasePackageName   string `json:"case_package_name,omitempty"`
 	ExecutionMode     string `json:"execution_mode,omitempty"`
 	ContextImageCount int    `json:"context_image_count,omitempty"`
+	UnbindStaleTarget bool   `json:"unbind_stale_target,omitempty"`
 }
 
 // PreflightVaultItem is a lightweight projection of a Package Vault entry
@@ -519,7 +520,7 @@ func EvaluateSwarmPreflight(req PreflightLaunchRequest, vaultItems []PreflightVa
 	}
 
 	hasPlatformMismatch := false
-	if bound.Platform != "" && len(mentionedPlatforms) > 0 && !preflightContainsString(mentionedPlatforms, bound.Platform) {
+	if (hasFilePath || hasBoundIdentity) && bound.Platform != "" && len(mentionedPlatforms) > 0 && !preflightContainsString(mentionedPlatforms, bound.Platform) {
 		hasPlatformMismatch = true
 		intent.WantsNewCase = true
 		issues = append(issues, PreflightIssue{
@@ -1679,7 +1680,7 @@ func buildPreflightSuggestedActions(
 			return []PreflightAction{
 				{
 					ID:          PreflightActionContinueBound,
-					LabelKey:    "preflight.action.continue_bound",
+					LabelKey:    "preflight.actions.continueBoundBtn",
 					Recommended: true,
 					PackageID:   bound.PackageID,
 					Platform:    bound.Platform,
@@ -1689,7 +1690,7 @@ func buildPreflightSuggestedActions(
 		return []PreflightAction{
 			{
 				ID:          PreflightActionFreshCaseResearch,
-				LabelKey:    "preflight.action.fresh_case_research",
+				LabelKey:    "preflight.actions.researchBtn",
 				Recommended: true,
 				Platform:    effectivePlatform,
 			},
@@ -1714,7 +1715,7 @@ func buildPreflightSuggestedActions(
 		}
 		actions = append(actions, PreflightAction{
 			ID:          PreflightActionSelectVaultMatch,
-			LabelKey:    "preflight.action.select_vault_match",
+			LabelKey:    "preflight.actions.vaultUseBtn",
 			Recommended: claimRecommended(),
 			PackageID:   top.ID,
 			Platform:    plat,
@@ -1725,7 +1726,7 @@ func buildPreflightSuggestedActions(
 		dlURL := firstPreferredDownloadURL(intent.DownloadURLs)
 		actions = append(actions, PreflightAction{
 			ID:          PreflightActionDownloadPackage,
-			LabelKey:    "preflight.action.download_package",
+			LabelKey:    "preflight.actions.downloadEnqueueBtn",
 			Recommended: claimRecommended(),
 			DownloadURL: dlURL,
 			Platform:    effectivePlatform,
@@ -1735,7 +1736,7 @@ func buildPreflightSuggestedActions(
 	if effectivePlatform == "" || effectivePlatform == "android" || effectivePlatform == "ios" {
 		actions = append(actions, PreflightAction{
 			ID:          PreflightActionPullDevice,
-			LabelKey:    "preflight.action.pull_device",
+			LabelKey:    "preflight.actions.pullDeviceBtn",
 			Recommended: false,
 			Platform:    effectivePlatform,
 		})
@@ -1743,7 +1744,7 @@ func buildPreflightSuggestedActions(
 
 	actions = append(actions, PreflightAction{
 		ID:          PreflightActionPickLocalFile,
-		LabelKey:    "preflight.action.pick_local_file",
+		LabelKey:    "preflight.actions.pickLocalBtn",
 		Recommended: claimRecommended(),
 		Platform:    effectivePlatform,
 	})
@@ -1751,7 +1752,7 @@ func buildPreflightSuggestedActions(
 	if intent.WantsNewCase || hasTargetMismatch || hasPlatformMismatch || noTargetBound {
 		actions = append(actions, PreflightAction{
 			ID:          PreflightActionFreshCaseResearch,
-			LabelKey:    "preflight.action.fresh_case_research",
+			LabelKey:    "preflight.actions.researchBtn",
 			Recommended: claimRecommended(),
 			Platform:    effectivePlatform,
 		})
@@ -1760,7 +1761,7 @@ func buildPreflightSuggestedActions(
 	if hasMissingOnDisk || hasTargetMismatch || hasPlatformMismatch {
 		actions = append(actions, PreflightAction{
 			ID:          PreflightActionUnbindAndContinue,
-			LabelKey:    "preflight.action.unbind_and_continue",
+			LabelKey:    "preflight.actions.researchBtn",
 			Recommended: false,
 			Platform:    effectivePlatform,
 		})
@@ -1769,7 +1770,7 @@ func buildPreflightSuggestedActions(
 	if hasBoundIdentity && !hasMissingOnDisk {
 		actions = append(actions, PreflightAction{
 			ID:          PreflightActionContinueBound,
-			LabelKey:    "preflight.action.continue_bound",
+			LabelKey:    "preflight.actions.continueBoundBtn",
 			Recommended: claimRecommended(),
 			PackageID:   bound.PackageID,
 			Platform:    bound.Platform,

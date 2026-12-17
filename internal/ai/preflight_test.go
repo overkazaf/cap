@@ -511,3 +511,56 @@ func TestPreflightJSONSchemaAndSub5msLatency(t *testing.T) {
 		t.Errorf("average EvaluateSwarmPreflight latency = %v, want < 5ms", avg)
 	}
 }
+
+func TestPreflightSuggestedActionLabelKeysMatchFrontendLocales(t *testing.T) {
+	wantByID := map[string]string{
+		PreflightActionSelectVaultMatch:  "preflight.actions.vaultUseBtn",
+		PreflightActionDownloadPackage:   "preflight.actions.downloadEnqueueBtn",
+		PreflightActionPullDevice:        "preflight.actions.pullDeviceBtn",
+		PreflightActionPickLocalFile:     "preflight.actions.pickLocalBtn",
+		PreflightActionFreshCaseResearch: "preflight.actions.researchBtn",
+		PreflightActionUnbindAndContinue: "preflight.actions.researchBtn",
+		PreflightActionContinueBound:     "preflight.actions.continueBoundBtn",
+	}
+
+	tmpDir := t.TempDir()
+	existingAPK := filepath.Join(tmpDir, "UnCrackable-Level2.apk")
+	if err := os.WriteFile(existingAPK, []byte("PK\x03\x04apk"), 0o600); err != nil {
+		t.Fatalf("write apk: %v", err)
+	}
+
+	res := EvaluateSwarmPreflight(PreflightLaunchRequest{
+		Goal:            "下载网易云音乐最新的apk包并分析它的音频下载接口",
+		TargetAPK:       existingAPK,
+		CasePackageName: "owasp.mstg.uncrackable2",
+	}, []PreflightVaultItem{
+		{
+			ID:           "pkg-netease",
+			Name:         "NetEase CloudMusic",
+			FileName:     "cloudmusic.apk",
+			FilePath:     filepath.Join(tmpDir, "cloudmusic.apk"),
+			PackageName:  "com.netease.cloudmusic",
+			Platform:     "android",
+			FileSize:     2048,
+			ExistsOnDisk: true,
+		},
+	})
+
+	seen := map[string]bool{}
+	for _, act := range res.SuggestedActions {
+		want, ok := wantByID[act.ID]
+		if !ok {
+			t.Errorf("unexpected action ID %q", act.ID)
+			continue
+		}
+		if act.LabelKey != want {
+			t.Errorf("action %q LabelKey = %q, want %q", act.ID, act.LabelKey, want)
+		}
+		seen[act.ID] = true
+	}
+	for id := range wantByID {
+		if !seen[id] {
+			t.Errorf("expected action %q to be exercised in SuggestedActions: %+v", id, res.SuggestedActions)
+		}
+	}
+}

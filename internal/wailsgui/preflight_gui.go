@@ -23,21 +23,32 @@ func (a *App) PreflightSwarmLaunch(req ai.PreflightLaunchRequest) (*ai.Preflight
 	explicitTargetAPK := strings.TrimSpace(req.TargetAPK)
 	explicitPackageID := strings.TrimSpace(req.PackageID)
 
-	// 1. Hydrate active Case metadata when CaseID is provided or an active case exists.
-	if c := a.lookupCurrentBoundCase(req.CaseID); c != nil {
-		if strings.TrimSpace(req.CaseID) == "" {
-			req.CaseID = strings.TrimSpace(c.ID)
+	// 1. Hydrate active Case metadata when CaseID is provided or an active case exists,
+	//    unless the operator explicitly requested unbinding the stale/active target.
+	if !req.UnbindStaleTarget {
+		if c := a.lookupCurrentBoundCase(req.CaseID); c != nil {
+			if strings.TrimSpace(req.CaseID) == "" {
+				req.CaseID = strings.TrimSpace(c.ID)
+			}
+			if strings.TrimSpace(req.CaseName) == "" {
+				req.CaseName = strings.TrimSpace(c.Name)
+			}
+			if strings.TrimSpace(req.CasePackageName) == "" {
+				req.CasePackageName = strings.TrimSpace(c.PackageName)
+			}
+			// Only inherit the Case's TargetAPK when the caller did not specify a target path, APK, or PackageID.
+			if explicitTargetPath == "" && explicitTargetAPK == "" && explicitPackageID == "" {
+				req.TargetAPK = strings.TrimSpace(c.TargetAPK)
+			}
 		}
-		if strings.TrimSpace(req.CaseName) == "" {
-			req.CaseName = strings.TrimSpace(c.Name)
-		}
-		if strings.TrimSpace(req.CasePackageName) == "" {
-			req.CasePackageName = strings.TrimSpace(c.PackageName)
-		}
-		// Only inherit the Case's TargetAPK when the caller did not specify a target path, APK, or PackageID.
-		if explicitTargetPath == "" && explicitTargetAPK == "" && explicitPackageID == "" {
-			req.TargetAPK = strings.TrimSpace(c.TargetAPK)
-		}
+	} else if explicitTargetPath == "" && explicitTargetAPK == "" && explicitPackageID == "" {
+		// Explicit unbind without a replacement target: never re-inject or carry stale Case identity.
+		req.CaseID = ""
+		req.CaseName = ""
+		req.CasePackageName = ""
+		req.TargetAPK = ""
+		req.TargetPath = ""
+		req.PackageID = ""
 	}
 
 	// 2. Resolve PackageID -> Vault file path and collect on-disk Vault inventory.

@@ -14,6 +14,7 @@ import (
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/pkgvault"
+	"github.com/overkazaf/cap/internal/types"
 )
 
 func TestPreflightSwarmLaunchHydratesActiveCaseAndMatchesVault(t *testing.T) {
@@ -126,6 +127,105 @@ func TestPreflightSwarmLaunchHydratesActiveCaseAndMatchesVault(t *testing.T) {
 	}
 	if !readyRes.BoundTarget.ExistsOnDisk || readyRes.BoundTarget.PackageID != neteaseVault.ID {
 		t.Fatalf("expected verified bound target for %q, got %+v", neteaseVault.ID, readyRes.BoundTarget)
+	}
+}
+
+func TestPreflightSwarmLaunch_UnbindStaleTargetDoesNotRehydrate(t *testing.T) {
+	app := newTestAIAgentApp(t)
+
+	// 1. Create an active stale Case pointing at a missing APK on disk.
+	missingAPK := filepath.Join(t.TempDir(), "cap-weekend-demo", "UnCrackable-Level2.apk")
+	staleCase, err := app.UpsertRECase(notes.UpsertCaseRequest{
+		Name:        "owasp.mstg.uncrackable2",
+		PackageName: "owasp.mstg.uncrackable2",
+		TargetAPK:   missingAPK,
+		TargetSO:    "libfoo.so",
+	})
+	if err != nil {
+		t.Fatalf("UpsertRECase(stale): %v", err)
+	}
+	if err := app.SetActiveRECase(staleCase.ID); err != nil {
+		t.Fatalf("SetActiveRECase: %v", err)
+	}
+
+	// Seed an on-disk NetEase APK in Package Vault.
+	neteaseSrc := filepath.Join(t.TempDir(), "NetEaseCloudMusic_9.1.apk")
+	writePkgVaultTestAPK(t, neteaseSrc, "com.netease.cloudmusic", "NetEase CloudMusic")
+	neteaseVault, err := app.ImportPackage(pkgvault.ImportRequest{
+		FilePath:      neteaseSrc,
+		Name:          "NetEase CloudMusic",
+		Platform:      pkgvault.PlatformAndroid,
+		CopyIntoVault: true,
+	})
+	if err != nil {
+		t.Fatalf("ImportPackage(netease): %v", err)
+	}
+
+	// 2. Explicit UnbindStaleTarget=true with pure research goal: must NOT re-hydrate stale APK/case
+	//    and must pass as ready/non-blocking with zero issues.
+	researchRes, err := app.PreflightSwarmLaunch(ai.PreflightLaunchRequest{
+		Goal:              "调研常见音频加密和反调试方案",
+		UnbindStaleTarget: true,
+	})
+	if err != nil {
+		t.Fatalf("PreflightSwarmLaunch(unbind research): %v", err)
+	}
+	if researchRes.Status != ai.PreflightStatusReady || researchRes.Blocking || len(researchRes.Issues) != 0 {
+		t.Fatalf("expected ready/non-blocking/0 issues after explicit unbind, got status=%q blocking=%v issues=%+v",
+			researchRes.Status, researchRes.Blocking, researchRes.Issues)
+	}
+	if researchRes.BoundTarget.FilePath != "" || researchRes.BoundTarget.CaseID != "" ||
+		researchRes.BoundTarget.CaseName != "" || researchRes.BoundTarget.CasePackageName != "" {
+		t.Fatalf("expected empty BoundTarget after explicit unbind, got %+v", researchRes.BoundTarget)
+	}
+
+	// 3. Explicit UnbindStaleTarget=true even if caller leaves stale CaseID/Name/PackageName
+	//    on the request while asking to analyze another app: must NOT trigger target_missing_on_disk
+	//    or target_mismatch, and should still surface on-disk VaultMatches cleanly.
+	unboundAnalyzeRes, err := app.PreflightSwarmLaunch(ai.PreflightLaunchRequest{
+		Goal:              "分析网易云音乐的音频下载接口",
+		CaseID:            staleCase.ID,
+		CaseName:          staleCase.Name,
+		CasePackageName:   staleCase.PackageName,
+		TargetPlatform:    "android",
+		UnbindStaleTarget: true,
+	})
+	if err != nil {
+		t.Fatalf("PreflightSwarmLaunch(unbind analyze): %v", err)
+	}
+	if unboundAnalyzeRes.Blocking {
+		t.Fatalf("explicitly unbound analysis should NOT block on stale case issues; got issues=%+v", unboundAnalyzeRes.Issues)
+	}
+	if unboundAnalyzeRes.BoundTarget.FilePath != "" || unboundAnalyzeRes.BoundTarget.CaseID != "" ||
+		unboundAnalyzeRes.BoundTarget.CaseName != "" || unboundAnalyzeRes.BoundTarget.CasePackageName != "" {
+		t.Fatalf("stale case fields leaked back into BoundTarget: %+v", unboundAnalyzeRes.BoundTarget)
+	}
+	for _, iss := range unboundAnalyzeRes.Issues {
+		if iss.Code == ai.PreflightIssueTargetMissingOnDisk || iss.Code == ai.PreflightIssueTargetMismatch || iss.Code == ai.PreflightIssuePlatformMismatch {
+			t.Fatalf("unexpected stale issue %q after explicit unbind: %+v", iss.Code, unboundAnalyzeRes.Issues)
+		}
+	}
+	if len(unboundAnalyzeRes.VaultMatches) != 1 || unboundAnalyzeRes.VaultMatches[0].ID != neteaseVault.ID {
+		t.Fatalf("expected NetEase VaultMatch %q after unbind, got %+v", neteaseVault.ID, unboundAnalyzeRes.VaultMatches)
+	}
+
+	// 4. Unbound cross-platform research goal with default toolbar TargetPlatform="android"
+	//    must NOT emit a phantom platform_mismatch error.
+	crossPlatRes, err := app.PreflightSwarmLaunch(ai.PreflightLaunchRequest{
+		Goal:              "调研 iOS ipa 常见签名与反调试方案",
+		TargetPlatform:    "android",
+		UnbindStaleTarget: true,
+	})
+	if err != nil {
+		t.Fatalf("PreflightSwarmLaunch(unbind cross-platform): %v", err)
+	}
+	if crossPlatRes.Blocking {
+		t.Fatalf("unbound cross-platform research should not block; issues=%+v", crossPlatRes.Issues)
+	}
+	for _, iss := range crossPlatRes.Issues {
+		if iss.Code == ai.PreflightIssuePlatformMismatch {
+			t.Fatalf("phantom platform_mismatch emitted when no target is bound: %+v", crossPlatRes.Issues)
+		}
 	}
 }
 
@@ -251,14 +351,28 @@ func TestStartOneShotReverse_UnbindStaleTargetAndCreateFreshCase(t *testing.T) {
 	if err := app.SetActiveRECase(staleCase.ID); err != nil {
 		t.Fatalf("SetActiveRECase: %v", err)
 	}
+	// Seed a stale captured HTTP flow belonging to the old case to verify defense-in-depth FlowID isolation.
+	if app.store != nil {
+		if err := app.store.SaveFlow(&types.Flow{
+			ID:     "stale-flow-uncrackable",
+			Method: "POST",
+			Host:   "stale-uncrackable.example",
+			Path:   "/v1/old-secret",
+			URL:    "https://stale-uncrackable.example/v1/old-secret",
+			Status: 200,
+		}); err != nil {
+			t.Fatalf("SaveFlow(stale): %v", err)
+		}
+	}
 
-	// A. CreateFreshCase + UnbindStaleTarget while stale fields are still passed on request.
+	// A. CreateFreshCase + UnbindStaleTarget while stale fields (including stale FlowID) are still passed on request.
 	started, err := app.StartOneShotReverse(ai.OneShotReverseRequest{
 		CaseID:            staleCase.ID,
 		Goal:              "分析网易云音乐的音频下载接口",
 		TargetAPK:         staleAPK,
 		PackageName:       "owasp.mstg.uncrackable2",
 		TargetSO:          "libfoo.so",
+		FlowID:            "stale-flow-uncrackable",
 		UnbindStaleTarget: true,
 		CreateFreshCase:   true,
 		FreshCaseName:     "netease-cloudmusic",
@@ -301,7 +415,7 @@ func TestStartOneShotReverse_UnbindStaleTargetAndCreateFreshCase(t *testing.T) {
 		t.Fatal("expected mock LLM server to receive prompts for fresh One-Shot run")
 	}
 	for _, p := range freshPrompts {
-		for _, forbidden := range []string{"UnCrackable-Level2.apk", "owasp.mstg.uncrackable2", "UNCRACKABLE_OLD_SECRET_MARKER"} {
+		for _, forbidden := range []string{"UnCrackable-Level2.apk", "owasp.mstg.uncrackable2", "UNCRACKABLE_OLD_SECRET_MARKER", "stale-uncrackable.example", "stale-flow-uncrackable"} {
 			if strings.Contains(p, forbidden) {
 				t.Fatalf("stale marker %q leaked into LLM prompt!", forbidden)
 			}
@@ -348,12 +462,13 @@ func TestStartOneShotReverse_UnbindStaleTargetAndCreateFreshCase(t *testing.T) {
 		t.Fatalf("expected PackageName com.netease.cloudmusic, got %q", startedWithNewPkg.PackageName)
 	}
 
-	// C. UnbindStaleTarget WITHOUT CreateFreshCase on the stale Case: must NOT re-hydrate stale target/context!
+	// C. UnbindStaleTarget WITHOUT CreateFreshCase on the stale Case: must NOT re-hydrate stale target/context/flow!
 	beforePrompts := len(getPrompts())
 	startedUnbindOnly, err := app.StartOneShotReverse(ai.OneShotReverseRequest{
 		CaseID:            staleCase.ID,
 		Goal:              "调研音频加密常见方案",
 		TargetAPK:         staleAPK,
+		FlowID:            "stale-flow-uncrackable",
 		UnbindStaleTarget: true,
 		CreateFreshCase:   false,
 		IntelPolicy:       &ai.SwarmIntelPolicy{Enabled: false},
@@ -373,7 +488,7 @@ func TestStartOneShotReverse_UnbindStaleTargetAndCreateFreshCase(t *testing.T) {
 		t.Fatal("expected mock LLM server to receive prompts for unbind-only One-Shot run")
 	}
 	for _, p := range unbindPrompts {
-		for _, forbidden := range []string{"UnCrackable-Level2.apk", "owasp.mstg.uncrackable2", "UNCRACKABLE_OLD_SECRET_MARKER"} {
+		for _, forbidden := range []string{"UnCrackable-Level2.apk", "owasp.mstg.uncrackable2", "UNCRACKABLE_OLD_SECRET_MARKER", "stale-uncrackable.example", "stale-flow-uncrackable"} {
 			if strings.Contains(p, forbidden) {
 				t.Fatalf("stale marker %q leaked into unbind-only LLM prompt!", forbidden)
 			}

@@ -459,11 +459,14 @@
 
     const activeCase = $activeRECase
     const followActiveCase = bindingChoice === ''
+    const unbindStaleChoice = bindingChoice === 'none'
     const caseId = followActiveCase ? String(activeCase?.id || '').trim() : ''
     const caseName = followActiveCase
       ? String(activeCase?.name || boundTarget.label || '').trim()
-      : String(boundTarget.label || '').trim()
-    const targetPlatform = boundTarget.platform || $activeTargetPlatform || 'android'
+      : unbindStaleChoice
+        ? ''
+        : String(boundTarget.label || '').trim()
+    const targetPlatform = unbindStaleChoice ? '' : boundTarget.platform || $activeTargetPlatform || 'android'
 
     preflightChecking = true
     try {
@@ -477,6 +480,7 @@
           case_id: caseId,
           case_name: caseName,
           case_package_name: boundTarget.packageName,
+          unbind_stale_target: bindingChoice === 'none',
           execution_mode: includeDynamic ? 'adaptive' : 'oneshot',
           context_image_count: contextImages.length,
         },
@@ -511,7 +515,7 @@
     const caseName = useFreshCase
       ? freshCaseName
       : String(activeCase?.name || boundTarget.label || '').trim()
-    const flowId = String($breakthroughDossier?.flow_id || '').trim()
+    const flowId = (useFreshCase || unbindStale) ? '' : String($breakthroughDossier?.flow_id || '').trim()
 
     const effectiveTargetPlatform =
       String(patch?.target_platform || '').trim() ||

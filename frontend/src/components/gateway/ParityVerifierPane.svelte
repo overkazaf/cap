@@ -365,7 +365,30 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
         a.ListGatewaySigners ? a.ListGatewaySigners().catch(() => []) : Promise.resolve([]),
       ])
       if (destroyed) return
-      flows = Array.isArray(flowRes) ? flowRes : []
+      const nextFlows = Array.isArray(flowRes) ? flowRes : []
+      const currentSelectedId = String(parityFlowId || '').trim()
+      if (currentSelectedId && !nextFlows.some((fl) => fl?.id === currentSelectedId)) {
+        const existingSynthetic = flows.find((fl) => fl?.id === currentSelectedId)
+        if (existingSynthetic) {
+          flows = [existingSynthetic, ...nextFlows]
+        } else if (selectedFlowDetail && (!selectedFlowDetail.id || selectedFlowDetail.id === currentSelectedId)) {
+          flows = [
+            {
+              id: currentSelectedId,
+              method: selectedFlowDetail.method || 'HTTP',
+              host: selectedFlowDetail.host || '',
+              path: selectedFlowDetail.path || selectedFlowDetail.url || '',
+              status: selectedFlowDetail.status || 0,
+              url: selectedFlowDetail.url || '',
+            },
+            ...nextFlows,
+          ]
+        } else {
+          flows = nextFlows
+        }
+      } else {
+        flows = nextFlows
+      }
       localSigners = Array.isArray(signerRes) ? signerRes : []
     } finally {
       if (!destroyed) loadingFlows = false

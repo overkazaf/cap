@@ -964,10 +964,14 @@
     <!-- Left Extension Directory -->
     <div slot="primary" class="sidebar-pane">
       <div class="list-toolbar">
-        <div class="list-title-group">
-          <span class="pane-title">{$t('tools.plugins.title')}</span>
-          <Badge variant="neutral" size="xs" mono>{enabledCount}/{plugins.length}</Badge>
+        <div class="list-search-wrap">
+          <SearchInput
+            size="xs"
+            bind:value={searchQuery}
+            placeholder={$t('tools.plugins.searchPlaceholder')}
+          />
         </div>
+        <Badge variant="neutral" size="xs" mono>{enabledCount}/{plugins.length}</Badge>
         <div class="toolbar-btns">
           <Button
             variant="ghost"
@@ -1019,19 +1023,14 @@
         </div>
       </div>
 
-      <!-- Search & Filter -->
+      <!-- Type Filter -->
       <div class="list-filters">
-        <SearchInput
-          size="xs"
-          bind:value={searchQuery}
-          placeholder={$t('tools.plugins.searchPlaceholder')}
-        />
         <SegmentedTabs
           variant="pill"
           size="xs"
           bind:active={typeFilter}
           items={pluginFilterTabItems}
-          ariaLabel={$t('tools.plugins.title')}
+          ariaLabel={$t('ia.deep.plugins.label')}
         />
       </div>
 
@@ -1645,22 +1644,15 @@
   .list-toolbar {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    padding: 10px 12px;
+    gap: 6px;
+    padding: 7px 10px;
     border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
   }
 
-  .list-title-group {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .pane-title {
-    font-size: var(--text-sm);
-    font-weight: 600;
-    color: var(--text-primary);
+  .list-search-wrap {
+    flex: 1;
+    min-width: 0;
   }
 
   .toolbar-btns {
@@ -1726,11 +1718,10 @@
   }
 
   .list-filters {
-    padding: 8px 12px;
+    padding: 6px 10px;
     border-bottom: 1px solid var(--border-subtle);
     display: flex;
-    flex-direction: column;
-    gap: 7px;
+    align-items: center;
     flex-shrink: 0;
   }
 

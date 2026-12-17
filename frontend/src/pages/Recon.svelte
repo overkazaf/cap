@@ -1765,14 +1765,14 @@
 <svelte:window on:keydown={handleKeydown} on:click={handleWindowClick} />
 
 <div class="recon-page">
-  <!-- 1. Single-Tier Top Strip: 5 SegmentedTabs + Compact Toolchain Pill -->
-  <header class="top-strip">
+  <!-- 1. Compact Module Sub-Strip (integrates seamlessly beneath Intercept DrilldownHeader) -->
+  <div class="top-strip">
     <SegmentedTabs
       variant="underline"
-      size="sm"
+      size="xs"
       active={activeTab}
       items={reconTabItems}
-      ariaLabel="Recon tabs"
+      ariaLabel={$t('ia.deep.recon.label')}
       on:change={(e) => {
         activeTab = e.detail.id
         if (activeTab === 'history') loadHistory()
@@ -1807,7 +1807,7 @@
         on:click={() => loadToolchain(true)}
       />
     </div>
-  </header>
+  </div>
 
   <!-- Collapsible Toolchain Paths Config Drawer -->
   <div class="toolchain-drawer-wrap">
@@ -4018,15 +4018,15 @@
     overflow: hidden;
   }
 
-  /* ==================== Top Single-Tier Strip ==================== */
+  /* ==================== Compact Module Sub-Strip ==================== */
   .top-strip {
     display: flex;
     align-items: center;
     gap: 10px;
     padding: 0 12px;
-    min-height: 36px;
-    background: var(--bg-surface);
-    border-bottom: 1px solid var(--border-default);
+    min-height: 32px;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--border-subtle);
     flex-shrink: 0;
     flex-wrap: wrap;
   }
@@ -4153,8 +4153,8 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 9px 14px;
-    background: var(--bg-header);
+    padding: 7px 12px;
+    background: var(--bg-surface);
     border-bottom: 1px solid var(--border-default);
     flex-shrink: 0;
     flex-wrap: wrap;

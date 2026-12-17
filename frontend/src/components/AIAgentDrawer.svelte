@@ -2468,7 +2468,8 @@
 
   .drawer-header.swarm-mode {
     align-items: center;
-    padding: 10px 16px;
+    padding: 7px 14px;
+    min-height: 40px;
   }
 
   .header-left {

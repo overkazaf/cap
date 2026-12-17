@@ -3,6 +3,7 @@
   import '../lib/locales/swarmMaster.js'
   import '../lib/locales/oneShotIntel.js'
   import '../lib/locales/aiSwarm.js'
+  import '../lib/locales/preflight.js'
   import { t } from '../lib/i18n.js'
   import { formatTime } from '../lib/format.js'
   import { privacyConfig, maskPathsInText } from '../lib/privacyState.js'
@@ -48,6 +49,7 @@
   export let activeBreakthrough = null
   export let targetAPKName = ''
   export let deviceSerial = ''
+  export let targetHealth = null
 
   export let onLaunchAll = null
   export let onLaunchFresh = null
@@ -61,6 +63,8 @@
   export let onApplyGoalPreset = null
   export let onPickAPK = null
   export let onToggleDevicePicker = null
+  export let onOpenTargetPreflight = null
+  export let onUnbindTarget = null
 
   const MASTER_ROLES = [
     {
@@ -1073,27 +1077,79 @@
         {/if}
 
         {#if maskedAPKName || typeof onPickAPK === 'function'}
-          {#if typeof onPickAPK === 'function'}
-            <button
-              type="button"
-              class="mc-ctx-chip interactive"
-              class:has-val={Boolean(maskedAPKName)}
-              title={maskedAPKName || $t('swarmMaster.mission.pickApk')}
-              on:click={() => onPickAPK()}
-            >
-              <Icon name="box" size={12} />
-              <span class="mc-ctx-key">{$t('swarmMaster.mission.apkLabel')}</span>
-              <span class="mc-ctx-val truncate" class:privacy-blur-target={Boolean(maskedAPKName)}>
-                {maskedAPKName || $t('swarmMaster.mission.pickApk')}
+          {@const hasTargetIssue = Boolean(targetHealth && targetHealth.status && targetHealth.status !== 'ok')}
+          {@const isTargetMissing = targetHealth?.status === 'missing'}
+          <span class="mc-target-chip-group">
+            {#if typeof onPickAPK === 'function'}
+              <button
+                type="button"
+                class="mc-ctx-chip interactive"
+                class:has-val={Boolean(maskedAPKName)}
+                class:tone-danger={isTargetMissing}
+                class:tone-warning={hasTargetIssue && !isTargetMissing}
+                title={hasTargetIssue
+                  ? (targetHealth.detail || $t('preflight.targetChip.staleTitle'))
+                  : (maskedAPKName || $t('swarmMaster.mission.pickApk'))}
+                on:click={() => (hasTargetIssue && typeof onOpenTargetPreflight === 'function' ? onOpenTargetPreflight() : onPickAPK())}
+              >
+                <Icon name={hasTargetIssue ? (isTargetMissing ? 'x-circle' : 'alert-triangle') : 'box'} size={12} />
+                <span class="mc-ctx-key">{$t('swarmMaster.mission.apkLabel')}</span>
+                <span class="mc-ctx-val truncate" class:privacy-blur-target={Boolean(maskedAPKName)}>
+                  {maskedAPKName || $t('swarmMaster.mission.pickApk')}
+                </span>
+                {#if hasTargetIssue}
+                  <span class="mc-ctx-issue-badge" class:is-missing={isTargetMissing}>
+                    {isTargetMissing
+                      ? $t('preflight.targetChip.missingBadge')
+                      : $t('preflight.targetChip.mismatchBadge')}
+                  </span>
+                {/if}
+              </button>
+            {:else}
+              <span
+                class="mc-ctx-chip has-val"
+                class:tone-danger={isTargetMissing}
+                class:tone-warning={hasTargetIssue && !isTargetMissing}
+                title={hasTargetIssue
+                  ? (targetHealth.detail || $t('preflight.targetChip.staleTitle'))
+                  : maskedAPKName}
+              >
+                <Icon name={hasTargetIssue ? (isTargetMissing ? 'x-circle' : 'alert-triangle') : 'box'} size={12} />
+                <span class="mc-ctx-key">{$t('swarmMaster.mission.apkLabel')}</span>
+                <span class="mc-ctx-val truncate privacy-blur-target">{maskedAPKName}</span>
+                {#if hasTargetIssue}
+                  <span class="mc-ctx-issue-badge" class:is-missing={isTargetMissing}>
+                    {isTargetMissing
+                      ? $t('preflight.targetChip.missingBadge')
+                      : $t('preflight.targetChip.mismatchBadge')}
+                  </span>
+                {/if}
               </span>
-            </button>
-          {:else}
-            <span class="mc-ctx-chip has-val" title={maskedAPKName}>
-              <Icon name="box" size={12} />
-              <span class="mc-ctx-key">{$t('swarmMaster.mission.apkLabel')}</span>
-              <span class="mc-ctx-val truncate privacy-blur-target">{maskedAPKName}</span>
-            </span>
-          {/if}
+            {/if}
+
+            {#if hasTargetIssue && (typeof onOpenTargetPreflight === 'function' || typeof onUnbindTarget === 'function') && !running}
+              <button
+                type="button"
+                class="mc-ctx-fix-btn"
+                class:is-missing={isTargetMissing}
+                title={$t('preflight.targetChip.staleTitle')}
+                on:click={() => (typeof onOpenTargetPreflight === 'function' ? onOpenTargetPreflight() : onUnbindTarget())}
+              >
+                <Icon name="unlock" size={10} />
+                <span>{$t('preflight.targetChip.switchOrUnbind')}</span>
+              </button>
+            {:else if maskedAPKName && typeof onUnbindTarget === 'function' && !running}
+              <button
+                type="button"
+                class="mc-ctx-unbind-btn"
+                title={$t('preflight.targetChip.unbindBtn')}
+                aria-label={$t('preflight.targetChip.unbindBtn')}
+                on:click={() => onUnbindTarget()}
+              >
+                <Icon name="x" size={10} />
+              </button>
+            {/if}
+          </span>
         {/if}
 
         {#if maskedDeviceSerial || typeof onToggleDevicePicker === 'function'}
@@ -2256,6 +2312,90 @@
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--accent);
+  }
+
+  .mc-ctx-chip.tone-danger {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
+  }
+
+  .mc-ctx-chip.tone-warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .mc-target-chip-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .mc-ctx-issue-badge {
+    padding: 1px 5px;
+    border-radius: var(--radius-full);
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 1.2;
+    flex-shrink: 0;
+    background: color-mix(in srgb, var(--status-warning) 20%, var(--bg-surface));
+    color: var(--status-warning);
+  }
+
+  .mc-ctx-issue-badge.is-missing {
+    background: color-mix(in srgb, var(--status-danger) 20%, var(--bg-surface));
+    color: var(--status-danger);
+  }
+
+  .mc-ctx-fix-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--status-warning-border);
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+    font-size: 10px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .mc-ctx-fix-btn.is-missing {
+    border-color: var(--status-danger-border);
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+  }
+
+  .mc-ctx-fix-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .mc-ctx-unbind-btn {
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .mc-ctx-unbind-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
   }
 
   .mc-ctx-key {

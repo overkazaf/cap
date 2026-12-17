@@ -1,0 +1,513 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { resolve, dirname } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { translate } from './i18n.js'
+import { preflight } from './locales/preflight.js'
+import { buildOneShotRequest } from './intelState.js'
+import { activeRECase } from './notebookState.js'
+import { startAISwarm } from './aiSwarmState.js'
+import {
+  PREFLIGHT_STATUS_READY,
+  PREFLIGHT_STATUS_NEEDS_CLARIFICATION,
+  hasPreflightRpc,
+  normalizePreflightResult,
+  hasBlockingPreflight,
+  extractQuickTargetsFallback,
+  evaluatePreflightFallback,
+  runLaunchPreflight,
+  buildPreflightResolutionPatch,
+  deriveTargetChipHealth,
+  inferPlatformFromFilePath,
+} from './preflightState.js'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const FRONTEND_ROOT = resolve(__dirname, '../..')
+const ICON_SVELTE_PATH = resolve(__dirname, '../components/Icon.svelte')
+const SVELTE_COMPILER_PATH = resolve(FRONTEND_ROOT, 'node_modules/svelte/src/compiler/index.js')
+
+const MODAL_PATH = resolve(__dirname, '../components/LaunchPreflightModal.svelte')
+const ONESHOT_CARD_PATH = resolve(__dirname, '../components/OneShotLaunchCard.svelte')
+const SWARM_PANEL_PATH = resolve(__dirname, '../components/AISwarmPanel.svelte')
+const MASTER_CONSOLE_PATH = resolve(__dirname, '../components/AISwarmMasterConsole.svelte')
+const AGENT_DRAWER_PATH = resolve(__dirname, '../components/AIAgentDrawer.svelte')
+const PREFLIGHT_LOCALE_PATH = resolve(__dirname, './locales/preflight.js')
+
+const STRICT_EMOJI_RE = /(?:\p{Emoji_Presentation}|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}])/u
+
+function loadVerifiedIcons() {
+  const src = readFileSync(ICON_SVELTE_PATH, 'utf8')
+  const icons = new Set()
+  for (const m of src.matchAll(/^\s*'([a-z0-9-]+)'\s*:/gm)) {
+    icons.add(m[1])
+  }
+  return icons
+}
+
+function flattenKeys(obj, prefix = '', out = {}) {
+  for (const [k, v] of Object.entries(obj || {})) {
+    const next = prefix ? `${prefix}.${k}` : k
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      flattenKeys(v, next, out)
+    } else {
+      out[next] = String(v ?? '')
+    }
+  }
+  return out
+}
+
+test('exact real-world bug: missing UnCrackable-Level2.apk + NetEase CloudMusic download goal blocks before wasting tokens', () => {
+  const res = evaluatePreflightFallback({
+    goal: '下载网易云音乐最新的apk包并分析它的音频下载接口',
+    target_apk: '/tmp/cap-weekend-demo/UnCrackable-Level2.apk',
+    target_path: '/tmp/cap-weekend-demo/UnCrackable-Level2.apk',
+    case_id: 'case-uncrackable',
+    case_name: 'owasp.mstg.uncrackable2',
+    case_package_name: 'owasp.mstg.uncrackable2',
+    target_platform: 'android',
+    bound_exists_on_disk: false,
+  })
+
+  assert.equal(res.status, PREFLIGHT_STATUS_NEEDS_CLARIFICATION)
+  assert.equal(res.blocking, true)
+  assert.equal(hasBlockingPreflight(res), true)
+  assert.equal(res.intent.kind, 'acquire_and_analyze')
+  assert.equal(res.intent.wants_download, true)
+  assert.equal(res.intent.wants_new_case, true)
+  assert.equal(res.intent.requested_platform, 'android')
+  assert.ok(res.intent.extracted_targets.includes('网易云音乐'))
+  assert.equal(res.suggested_case_name, 'netease-cloudmusic')
+  assert.equal(res.bound_target.exists_on_disk, false)
+
+  const codes = res.issues.map((i) => i.code)
+  assert.ok(codes.includes('target_missing_on_disk'))
+  assert.ok(codes.includes('target_mismatch'))
+  assert.ok(codes.includes('acquire_new_package'))
+
+  // Continue bound must NOT be suggested when file is missing on disk
+  assert.equal(
+    res.suggested_actions.some((a) => a.id === 'continue_bound'),
+    false,
+  )
+
+  const chipHealth = deriveTargetChipHealth(res)
+  assert.equal(chipHealth?.status, 'missing')
+  assert.equal(chipHealth?.tone, 'danger')
+  assert.equal(chipHealth?.icon, 'x-circle')
+})
+
+test('existing bound APK still blocks on mismatched brand goal and allows Vault fuzzy match promotion', () => {
+  const vaultItems = [
+    {
+      id: 'pkg-netease-live',
+      name: '网易云音乐',
+      file_name: 'NetEaseCloudMusic_9.1.apk',
+      file_path: '/vault/NetEaseCloudMusic_9.1.apk',
+      package_name: 'com.netease.cloudmusic',
+      platform: 'android',
+      version: '9.1.0',
+      file_size: 145000000,
+      exists_on_disk: true,
+    },
+    {
+      id: 'pkg-netease-dead',
+      name: '网易云音乐 Old',
+      file_name: 'NetEaseOld.apk',
+      file_path: '/vault/NetEaseOld.apk',
+      package_name: 'com.netease.cloudmusic',
+      platform: 'android',
+      exists_on_disk: false,
+    },
+  ]
+
+  const res = evaluatePreflightFallback(
+    {
+      goal: '下载网易云音乐最新的apk包并分析它的音频下载接口',
+      target_apk: '/tmp/UnCrackable-Level2.apk',
+      target_path: '/tmp/UnCrackable-Level2.apk',
+      case_id: 'case-uncrackable',
+      case_name: 'owasp.mstg.uncrackable2',
+      target_platform: 'android',
+      bound_exists_on_disk: true,
+    },
+    vaultItems,
+  )
+
+  assert.equal(res.status, PREFLIGHT_STATUS_NEEDS_CLARIFICATION)
+  assert.equal(res.blocking, true)
+  assert.equal(res.vault_matches.length, 1)
+  assert.equal(res.vault_matches[0].id, 'pkg-netease-live')
+  const vaultAction = res.suggested_actions.find((a) => a.id === 'select_vault_match')
+  assert.ok(vaultAction)
+  assert.equal(vaultAction.recommended, true)
+  assert.equal(vaultAction.package_id, 'pkg-netease-live')
+
+  const chipHealth = deriveTargetChipHealth(res)
+  assert.equal(chipHealth?.status, 'mismatch')
+  assert.equal(chipHealth?.tone, 'warning')
+})
+
+test('no-false-positive guarantee on generic goals and matching bound targets', () => {
+  const genericZh = evaluatePreflightFallback({
+    goal: '分析当前包的签名算法并还原 X-Sign',
+    target_apk: '/vault/CapSignLabDemo.apk',
+    target_path: '/vault/CapSignLabDemo.apk',
+    case_name: 'CapSignLabDemo',
+    case_package_name: 'com.cap.signlab',
+    target_platform: 'android',
+    bound_exists_on_disk: true,
+  })
+  assert.equal(genericZh.status, PREFLIGHT_STATUS_READY)
+  assert.equal(genericZh.blocking, false)
+  assert.equal(hasBlockingPreflight(genericZh), false)
+  assert.equal(deriveTargetChipHealth(genericZh), null)
+
+  const genericEn = evaluatePreflightFallback({
+    goal: 'Analyze X-Sign signature algorithm in the login API',
+    target_apk: '/vault/CapSignLabDemo.apk',
+    target_path: '/vault/CapSignLabDemo.apk',
+    case_name: 'CapSignLabDemo',
+    target_platform: 'android',
+    bound_exists_on_disk: true,
+  })
+  assert.equal(genericEn.status, PREFLIGHT_STATUS_READY)
+  assert.equal(genericEn.blocking, false)
+
+  const matchingNamed = evaluatePreflightFallback({
+    goal: '分析 CapSignLabDemo 的签名算法',
+    target_apk: '/vault/CapSignLabDemo.apk',
+    target_path: '/vault/CapSignLabDemo.apk',
+    case_name: 'CapSignLabDemo',
+    target_platform: 'android',
+    bound_exists_on_disk: true,
+  })
+  assert.equal(matchingNamed.status, PREFLIGHT_STATUS_READY)
+  assert.equal(matchingNamed.blocking, false)
+})
+
+test('extractQuickTargetsFallback extracts direct download URLs and detects platform mismatches', () => {
+  const extracted = extractQuickTargetsFallback(
+    '下载 https://cdn.example.com/releases/netease-9.2.apk 并分析音频下载接口',
+  )
+  assert.deepEqual(extracted.download_urls, ['https://cdn.example.com/releases/netease-9.2.apk'])
+  assert.equal(extracted.wants_download, true)
+  assert.equal(extracted.requested_platform, 'android')
+  assert.ok(extracted.extracted_targets.includes('netease-9.2.apk'))
+
+  const platMismatch = evaluatePreflightFallback({
+    goal: '分析 windows exe 客户端登录签名接口',
+    target_apk: '/vault/UnCrackable-Level2.apk',
+    target_path: '/vault/UnCrackable-Level2.apk',
+    case_name: 'UnCrackable',
+    target_platform: 'android',
+    bound_exists_on_disk: true,
+  })
+  assert.equal(platMismatch.status, PREFLIGHT_STATUS_NEEDS_CLARIFICATION)
+  assert.ok(platMismatch.issues.some((i) => i.code === 'platform_mismatch'))
+  assert.equal(deriveTargetChipHealth(platMismatch)?.status, 'platform_mismatch')
+})
+
+test('runLaunchPreflight calls Wails PreflightSwarmLaunch RPC when present and falls back cleanly when absent or failing', async () => {
+  let receivedPayload = null
+  const mockApi = {
+    PreflightSwarmLaunch: async (payload) => {
+      receivedPayload = payload
+      return {
+        status: 'needs_clarification',
+        blocking: true,
+        summary: 'RPC detected missing APK',
+        intent: {
+          kind: 'acquire_and_analyze',
+          wants_download: true,
+          wants_new_case: true,
+          requested_platform: 'android',
+          extracted_targets: ['网易云音乐'],
+          download_urls: [],
+        },
+        bound_target: {
+          case_id: 'c1',
+          case_name: 'owasp.mstg.uncrackable2',
+          file_path: '/tmp/UnCrackable-Level2.apk',
+          file_name: 'UnCrackable-Level2.apk',
+          platform: 'android',
+          exists_on_disk: false,
+        },
+        issues: [{ code: 'target_missing_on_disk', severity: 'error', title: 'Missing', detail: 'Not found' }],
+        vault_matches: [],
+        suggested_actions: [{ id: 'download_package', recommended: true }],
+        suggested_case_name: 'netease-cloudmusic',
+      }
+    },
+  }
+
+  assert.equal(hasPreflightRpc(mockApi), true)
+  assert.equal(hasPreflightRpc({}), false)
+
+  const rpcRes = await runLaunchPreflight(
+    {
+      goal: '下载网易云音乐apk',
+      target_apk: '/tmp/UnCrackable-Level2.apk',
+      case_id: 'c1',
+      context_image_count: 2,
+    },
+    { apiOverride: mockApi },
+  )
+  assert.equal(rpcRes.source, 'rpc')
+  assert.equal(rpcRes.status, PREFLIGHT_STATUS_NEEDS_CLARIFICATION)
+  assert.equal(receivedPayload.context_image_count, 2)
+  assert.equal(receivedPayload.goal, '下载网易云音乐apk')
+
+  // Fallback when RPC throws
+  const failingApi = {
+    PreflightSwarmLaunch: async () => {
+      throw new Error('RPC unavailable')
+    },
+  }
+  const fallbackRes = await runLaunchPreflight(
+    {
+      goal: '下载网易云音乐最新的apk包',
+      target_apk: '/tmp/UnCrackable-Level2.apk',
+      case_name: 'owasp.mstg.uncrackable2',
+      bound_exists_on_disk: false,
+    },
+    { apiOverride: failingApi },
+  )
+  assert.equal(fallbackRes.source, 'fallback')
+  assert.equal(fallbackRes.status, PREFLIGHT_STATUS_NEEDS_CLARIFICATION)
+})
+
+test('buildPreflightResolutionPatch produces exact patches for vault, download, local file, ADB pull, unbind research, and guarded continue_bound', () => {
+  const baseRes = normalizePreflightResult({
+    status: 'needs_clarification',
+    blocking: true,
+    intent: {
+      kind: 'acquire_and_analyze',
+      wants_download: true,
+      wants_new_case: true,
+      requested_platform: 'android',
+      extracted_targets: ['网易云音乐'],
+      download_urls: ['https://cdn.example.com/cloudmusic.apk'],
+    },
+    bound_target: {
+      case_id: 'c-old',
+      case_name: 'owasp.mstg.uncrackable2',
+      file_path: '/tmp/UnCrackable-Level2.apk',
+      file_name: 'UnCrackable-Level2.apk',
+      platform: 'android',
+      exists_on_disk: false,
+    },
+    vault_matches: [
+      {
+        id: 'pkg-1',
+        name: '网易云音乐',
+        file_name: 'cloudmusic.apk',
+        file_path: '/vault/cloudmusic.apk',
+        package_name: 'com.netease.cloudmusic',
+        platform: 'android',
+        exists_on_disk: true,
+      },
+    ],
+    suggested_case_name: 'netease-cloudmusic',
+  })
+
+  // 1. Vault match selection
+  const vaultPatch = buildPreflightResolutionPatch('select_vault_match', baseRes, {
+    packageId: 'pkg-1',
+    createFreshCase: true,
+    freshCaseName: 'netease-cloudmusic',
+  })
+  assert.equal(vaultPatch.should_launch, true)
+  assert.equal(vaultPatch.package_id, 'pkg-1')
+  assert.equal(vaultPatch.target_apk, '/vault/cloudmusic.apk')
+  assert.equal(vaultPatch.target_path, '/vault/cloudmusic.apk')
+  assert.equal(vaultPatch.unbind_stale_target, true)
+  assert.equal(vaultPatch.create_fresh_case, true)
+  assert.equal(vaultPatch.fresh_case_name, 'netease-cloudmusic')
+
+  // 2. Download package
+  const dlPatch = buildPreflightResolutionPatch('download_package', baseRes)
+  assert.equal(dlPatch.should_launch, false)
+  assert.equal(dlPatch.open_download_manager, true)
+  assert.equal(dlPatch.download_url, 'https://cdn.example.com/cloudmusic.apk')
+  assert.equal(dlPatch.download_platform, 'android')
+  assert.equal(dlPatch.create_fresh_case, true)
+  assert.equal(dlPatch.fresh_case_name, 'netease-cloudmusic')
+
+  // 3. Pick local desktop .exe file
+  const localDesktopPatch = buildPreflightResolutionPatch('pick_local_file', baseRes, {
+    filePath: '/Users/demo/Downloads/ClientSetup.exe',
+    createFreshCase: true,
+    freshCaseName: 'desktop-client',
+  })
+  assert.equal(inferPlatformFromFilePath('/Users/demo/Downloads/ClientSetup.exe'), 'desktop')
+  assert.equal(localDesktopPatch.should_launch, true)
+  assert.equal(localDesktopPatch.target_path, '/Users/demo/Downloads/ClientSetup.exe')
+  assert.equal(localDesktopPatch.target_apk, '')
+  assert.equal(localDesktopPatch.target_platform, 'desktop')
+  assert.equal(localDesktopPatch.unbind_stale_target, true)
+  assert.equal(localDesktopPatch.create_fresh_case, true)
+
+  // 4. Pull device
+  const pullPatch = buildPreflightResolutionPatch('pull_device', baseRes)
+  assert.equal(pullPatch.should_launch, false)
+  assert.equal(pullPatch.navigate_to, 'packages')
+
+  // 5. Unbind & pure research
+  const researchPatch = buildPreflightResolutionPatch('fresh_case_research', baseRes)
+  assert.equal(researchPatch.should_launch, true)
+  assert.equal(researchPatch.unbind_stale_target, true)
+  assert.equal(researchPatch.create_fresh_case, true)
+  assert.equal(researchPatch.fresh_case_name, 'netease-cloudmusic')
+  assert.equal(researchPatch.target_apk, '')
+  assert.equal(researchPatch.target_path, '')
+
+  // 6. Continue bound blocked when missing on disk, allowed when on disk
+  const blockedContinue = buildPreflightResolutionPatch('continue_bound', baseRes)
+  assert.equal(blockedContinue.should_launch, false)
+  assert.equal(blockedContinue.blocked_missing_disk, true)
+
+  const onDiskRes = normalizePreflightResult({
+    ...baseRes,
+    bound_target: { ...baseRes.bound_target, exists_on_disk: true },
+  })
+  const allowedContinue = buildPreflightResolutionPatch('continue_bound', onDiskRes)
+  assert.equal(allowedContinue.should_launch, true)
+  assert.equal(allowedContinue.target_apk, '/tmp/UnCrackable-Level2.apk')
+  assert.equal(allowedContinue.unbind_stale_target, false)
+})
+
+test('buildOneShotRequest & startAISwarm honor unbind_stale_target / create_fresh_case / fresh_case_name without leaking stale case APK', async () => {
+  const oneShotPayload = buildOneShotRequest(
+    {
+      goal: '调研网易云音乐音频下载接口',
+      unbind_stale_target: true,
+      create_fresh_case: true,
+      fresh_case_name: 'netease-cloudmusic',
+      target_apk: '',
+      target_path: '',
+    },
+    {
+      activeCase: {
+        id: 'old-case-id',
+        name: 'owasp.mstg.uncrackable2',
+        target_apk: '/tmp/UnCrackable-Level2.apk',
+      },
+    },
+  )
+  assert.equal(oneShotPayload.case_id, '')
+  assert.equal(oneShotPayload.case_name, 'netease-cloudmusic')
+  assert.equal(oneShotPayload.unbind_stale_target, true)
+  assert.equal(oneShotPayload.create_fresh_case, true)
+  assert.equal(oneShotPayload.fresh_case_name, 'netease-cloudmusic')
+  assert.equal(oneShotPayload.target_apk, '')
+
+  // Verify startAISwarm does NOT fall back to activeRECase.target_apk when unbind_stale_target is true
+  activeRECase.set({
+    id: 'old-case-id',
+    name: 'owasp.mstg.uncrackable2',
+    target_apk: '/tmp/UnCrackable-Level2.apk',
+    package_name: 'owasp.mstg.uncrackable2',
+    target_so: 'libfoo.so',
+  })
+
+  let capturedSwarmPayload = null
+  const prevWindow = globalThis.window
+  globalThis.window = {
+    go: {
+      wailsgui: {
+        App: {
+          StartAISwarm: async (payload) => {
+            capturedSwarmPayload = payload
+            return { id: 'sess-1', case_id: 'new-case-id', status: 'running', lanes: [] }
+          },
+        },
+      },
+    },
+  }
+  try {
+    await startAISwarm({
+      goal: '调研网易云音乐音频下载接口',
+      unbind_stale_target: true,
+      create_fresh_case: true,
+      fresh_case_name: 'netease-cloudmusic',
+      target_platform: 'android',
+      target_apk: '',
+    })
+  } finally {
+    globalThis.window = prevWindow
+    activeRECase.set(null)
+  }
+
+  assert.ok(capturedSwarmPayload)
+  assert.equal(capturedSwarmPayload.case_id, '')
+  assert.equal(capturedSwarmPayload.case_name, 'netease-cloudmusic')
+  assert.equal(capturedSwarmPayload.target_apk, '')
+  assert.equal(capturedSwarmPayload.package_name, '')
+  assert.equal(capturedSwarmPayload.target_so, '')
+  assert.equal(capturedSwarmPayload.unbind_stale_target, true)
+  assert.equal(capturedSwarmPayload.create_fresh_case, true)
+  assert.equal(capturedSwarmPayload.fresh_case_name, 'netease-cloudmusic')
+  assert.equal(capturedSwarmPayload.target_platform, 'android')
+})
+
+test('preflight locale has 100% EN <-> zh-CN key parity, zero emojis, and dynamic i18n registration', () => {
+  const enFlat = flattenKeys(preflight.en)
+  const zhFlat = flattenKeys(preflight['zh-CN'])
+
+  const enKeys = Object.keys(enFlat).sort()
+  const zhKeys = Object.keys(zhFlat).sort()
+  assert.deepEqual(enKeys, zhKeys, 'EN and zh-CN keys in locales/preflight.js must match 100%')
+  assert.ok(enKeys.length >= 40, 'preflight locale should define complete bilingual strings')
+
+  const localeSrc = readFileSync(PREFLIGHT_LOCALE_PATH, 'utf8')
+  assert.equal(STRICT_EMOJI_RE.test(localeSrc), false, 'locales/preflight.js must contain 0 emojis')
+
+  assert.equal(translate('preflight.modal.title', undefined, 'en'), 'Pre-Flight Target Check')
+  assert.equal(translate('preflight.modal.title', undefined, 'zh-CN'), '启动前目标对齐检查')
+})
+
+test('LaunchPreflightModal & edited Swarm/OneShot components pass zero-emoji, zero-backdrop-filter, zero-@html, verified icons, header declutter, and 0-warning Svelte compile checks', async () => {
+  const verifiedIcons = loadVerifiedIcons()
+  const compiler = await import(pathToFileURL(SVELTE_COMPILER_PATH).href)
+
+  const filesToAudit = [
+    { name: 'LaunchPreflightModal.svelte', path: MODAL_PATH },
+    { name: 'OneShotLaunchCard.svelte', path: ONESHOT_CARD_PATH },
+    { name: 'AISwarmPanel.svelte', path: SWARM_PANEL_PATH },
+    { name: 'AISwarmMasterConsole.svelte', path: MASTER_CONSOLE_PATH },
+    { name: 'AIAgentDrawer.svelte', path: AGENT_DRAWER_PATH },
+  ]
+
+  for (const file of filesToAudit) {
+    const src = readFileSync(file.path, 'utf8')
+    assert.equal(STRICT_EMOJI_RE.test(src), false, `${file.name} must contain 0 graphical emojis`)
+    assert.equal(src.includes('{@html'), false, `${file.name} must contain 0 {@html} injections`)
+    assert.equal(/backdrop-filter/i.test(src), false, `${file.name} must contain 0 backdrop-filter rules`)
+
+    for (const m of src.matchAll(/<Icon\s+[^>]*name="([a-z0-9-]+)"/g)) {
+      assert.ok(verifiedIcons.has(m[1]), `${file.name} references unknown Icon.svelte name "${m[1]}"`)
+    }
+
+    const compiled = compiler.compile(src, {
+      filename: file.name,
+      dev: false,
+    })
+    assert.equal(
+      compiled.warnings.length,
+      0,
+      `${file.name} produced Svelte warnings: ${compiled.warnings.map((w) => `${w.code}: ${w.message}`).join('; ')}`,
+    )
+  }
+
+  // Declutter regressions in AISwarmPanel.svelte: no duplicate masterDeckOpen button & milestone strip hidden behind !masterConsoleVisible
+  const swarmSrc = readFileSync(SWARM_PANEL_PATH, 'utf8')
+  assert.equal(swarmSrc.includes('masterDeckOpen'), false, 'Duplicate masterDeckOpen toggle must be removed')
+  assert.ok(swarmSrc.includes('{#if !masterConsoleVisible}'), 'Ribbon milestones must hide when Master Console is visible')
+  assert.ok(swarmSrc.includes('<SegmentedTabs'), 'War-room layout switcher must use SegmentedTabs')
+  assert.ok(swarmSrc.includes('<LaunchPreflightModal'), 'AISwarmPanel must mount LaunchPreflightModal')
+
+  const oneShotSrc = readFileSync(ONESHOT_CARD_PATH, 'utf8')
+  assert.ok(oneShotSrc.includes('<LaunchPreflightModal'), 'OneShotLaunchCard must mount LaunchPreflightModal')
+})

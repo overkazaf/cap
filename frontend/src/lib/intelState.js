@@ -984,8 +984,15 @@ export async function readLocalImageBase64(filePath, existingCount = 0, apiOverr
  */
 export function buildOneShotRequest(req = {}, opts = {}) {
   const activeCase = opts?.activeCase || null
-  const caseId = String(req.case_id ?? activeCase?.id ?? '').trim()
-  const caseName = String(req.case_name ?? activeCase?.name ?? '').trim()
+  const unbindStaleTarget = Boolean(req.unbind_stale_target)
+  const createFreshCase = Boolean(req.create_fresh_case)
+  const freshCaseName = String(req.fresh_case_name ?? '').trim()
+  const caseId = createFreshCase
+    ? String(req.case_id ?? '').trim()
+    : String(req.case_id ?? activeCase?.id ?? '').trim()
+  const caseName = createFreshCase
+    ? String(req.case_name ?? freshCaseName).trim()
+    : String(req.case_name ?? activeCase?.name ?? '').trim()
   const includeDynamic = Boolean(req.include_dynamic)
 
   const roleModels = {}
@@ -1029,6 +1036,9 @@ export function buildOneShotRequest(req = {}, opts = {}) {
   }
   if (packageId) payload.package_id = packageId
   if (targetPath) payload.target_path = targetPath
+  if (unbindStaleTarget) payload.unbind_stale_target = true
+  if (createFreshCase) payload.create_fresh_case = true
+  if (freshCaseName) payload.fresh_case_name = freshCaseName
   return payload
 }
 

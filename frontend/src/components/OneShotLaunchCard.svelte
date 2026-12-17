@@ -1,8 +1,9 @@
 <script>
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/oneShotIntel.js'
+  import '../lib/locales/preflight.js'
   import { t, translate, locale } from '../lib/i18n.js'
-  import { activeRECase } from '../lib/notebookState.js'
+  import { activeRECase, refreshRECases } from '../lib/notebookState.js'
   import { isAIConfigured } from '../lib/aiState.js'
   import { openAISwarmDrawer, aiDrawerMode } from '../lib/aiAgentState.js'
   import { aiDrawerFullscreen } from '../lib/aiSwarmState.js'
@@ -10,6 +11,7 @@
   import { selectedAgentSkillIds } from '../lib/reHarnessState.js'
   import { pkgVaultItems, refreshPackages } from '../lib/pkgVaultState.js'
   import { pipelineHubTab } from '../lib/pipelineState.js'
+  import { navigate } from '../lib/navigation.js'
   import { activeTargetPlatform } from '../lib/platformWorkflow.js'
   import {
     privacyConfig,
@@ -40,7 +42,13 @@
     hasReadLocalImageRpc,
     readLocalImageBase64,
   } from '../lib/intelState.js'
-  import { activeDownloadCount, initDownloadListeners } from '../lib/pkgDownloadState.js'
+  import {
+    activeDownloadCount,
+    initDownloadListeners,
+    enqueueDownload,
+    isValidDownloadURL,
+  } from '../lib/pkgDownloadState.js'
+  import { runLaunchPreflight, hasBlockingPreflight } from '../lib/preflightState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
   import SegmentedTabs from './ui/SegmentedTabs.svelte'
@@ -48,6 +56,7 @@
   import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
   import ToggleSwitch from './ui/ToggleSwitch.svelte'
   import PackageDownloadManager from './PackageDownloadManager.svelte'
+  import LaunchPreflightModal from './LaunchPreflightModal.svelte'
 
   export let embedded = false
 
@@ -79,6 +88,10 @@
   let previewOpen = false
   let searchingIntel = false
   let launching = false
+  let preflightChecking = false
+  let preflightModalOpen = false
+  let preflightResult = null
+  let pendingFreshCaseHint = null
   let previewResult = null
   let previewError = ''
   let selectedIntelMap = {} // key -> normalized IntelItem
@@ -432,7 +445,7 @@
   }
 
   async function handleLaunchOneShot() {
-    if (launching) return
+    if (launching || preflightChecking) return
     const cleanGoal = String(goal || '').trim()
     if (!cleanGoal) {
       toast.warning(translate('oneShotIntel.card.goalRequiredToast'))
@@ -445,10 +458,87 @@
     }
 
     const activeCase = $activeRECase
-    const caseId = String(activeCase?.id || '').trim()
-    const caseName = String(activeCase?.name || boundTarget.label || '').trim()
-    const flowId = String($breakthroughDossier?.flow_id || '').trim()
+    const followActiveCase = bindingChoice === ''
+    const caseId = followActiveCase ? String(activeCase?.id || '').trim() : ''
+    const caseName = followActiveCase
+      ? String(activeCase?.name || boundTarget.label || '').trim()
+      : String(boundTarget.label || '').trim()
     const targetPlatform = boundTarget.platform || $activeTargetPlatform || 'android'
+
+    preflightChecking = true
+    try {
+      const preflightRes = await runLaunchPreflight(
+        {
+          goal: cleanGoal,
+          target_apk: boundTarget.targetApk,
+          target_path: boundTarget.targetPath,
+          package_id: boundTarget.packageId,
+          target_platform: targetPlatform,
+          case_id: caseId,
+          case_name: caseName,
+          case_package_name: boundTarget.packageName,
+          execution_mode: includeDynamic ? 'adaptive' : 'oneshot',
+          context_image_count: contextImages.length,
+        },
+        { vaultItems: vaultList },
+      )
+      if (destroyed) return
+      if (hasBlockingPreflight(preflightRes)) {
+        preflightResult = preflightRes
+        preflightModalOpen = true
+        return
+      }
+    } finally {
+      if (!destroyed) preflightChecking = false
+    }
+
+    const carriedHint = pendingFreshCaseHint
+    pendingFreshCaseHint = null
+    await executeOneShotLaunch(carriedHint)
+  }
+
+  async function executeOneShotLaunch(patch = null) {
+    if (launching) return
+    const cleanGoal = String(goal || '').trim()
+    if (!cleanGoal) return
+
+    const activeCase = $activeRECase
+    const useFreshCase = Boolean(patch?.create_fresh_case)
+    const freshCaseName = String(patch?.fresh_case_name || '').trim()
+    const unbindStale = Boolean(patch?.unbind_stale_target || bindingChoice === 'none')
+
+    const caseId = useFreshCase ? '' : String(activeCase?.id || '').trim()
+    const caseName = useFreshCase
+      ? freshCaseName
+      : String(activeCase?.name || boundTarget.label || '').trim()
+    const flowId = String($breakthroughDossier?.flow_id || '').trim()
+
+    const effectiveTargetPlatform =
+      String(patch?.target_platform || '').trim() ||
+      boundTarget.platform ||
+      $activeTargetPlatform ||
+      'android'
+    const effectiveTargetApk =
+      patch && patch.action_id && patch.action_id !== 'continue_bound'
+        ? String(patch.target_apk || '').trim()
+        : boundTarget.targetApk
+    const effectiveTargetPath =
+      patch && patch.action_id && patch.action_id !== 'continue_bound'
+        ? String(patch.target_path || '').trim()
+        : boundTarget.targetPath
+    const effectivePackageId =
+      patch && patch.action_id && patch.action_id !== 'continue_bound'
+        ? String(patch.package_id || '').trim()
+        : boundTarget.packageId
+    const effectivePackageName =
+      patch && patch.action_id && patch.action_id !== 'continue_bound'
+        ? String(patch.package_name || '').trim()
+        : boundTarget.packageName
+    const effectiveTargetSo =
+      patch && patch.action_id && patch.action_id !== 'continue_bound'
+        ? String(patch.target_so || '').trim()
+        : boundTarget.targetSo
+
     const hasActiveSources = Array.isArray(intelPolicy.sources) && intelPolicy.sources.length > 0
     const effectivePolicy = normalizeIntelPolicy({
       ...intelPolicy,
@@ -467,12 +557,15 @@
         case_id: caseId,
         case_name: caseName,
         goal: cleanGoal,
-        target_platform: targetPlatform,
-        target_apk: boundTarget.targetApk,
-        package_id: boundTarget.packageId,
-        target_path: boundTarget.targetPath,
-        package_name: boundTarget.packageName,
-        target_so: boundTarget.targetSo,
+        target_platform: effectiveTargetPlatform,
+        target_apk: effectiveTargetApk,
+        package_id: effectivePackageId,
+        target_path: effectiveTargetPath,
+        package_name: effectivePackageName,
+        target_so: effectiveTargetSo,
+        unbind_stale_target: unbindStale,
+        create_fresh_case: useFreshCase,
+        fresh_case_name: freshCaseName,
         flow_id: flowId,
         device_serial: '',
         include_dynamic: includeDynamic,
@@ -483,6 +576,9 @@
         skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
         locale: $locale,
       })
+      if (useFreshCase) {
+        void refreshRECases().catch(() => {})
+      }
       if (!destroyed) {
         toast.success(translate('oneShotIntel.card.launchedToast'))
       }
@@ -496,6 +592,87 @@
       }
     } finally {
       if (!destroyed) launching = false
+    }
+  }
+
+  async function handlePreflightResolve(e) {
+    const patch = e?.detail?.patch
+    const actionId = e?.detail?.actionId || patch?.action_id || ''
+    preflightModalOpen = false
+    if (!patch) return
+
+    if (patch.open_download_manager) {
+      pendingFreshCaseHint = patch.create_fresh_case
+        ? {
+            create_fresh_case: true,
+            fresh_case_name: patch.fresh_case_name || '',
+            unbind_stale_target: true,
+          }
+        : null
+      downloadDrawerOpen = true
+      if (patch.download_url && isValidDownloadURL(patch.download_url)) {
+        try {
+          const task = await enqueueDownload({
+            url: patch.download_url,
+            platform: patch.download_platform || defaultDownloadPlatform,
+            auto_import: true,
+          })
+          if (!destroyed) {
+            toast.success(
+              translate('preflight.toast.downloadStarted', {
+                name: task?.filename || patch.download_url,
+              }),
+            )
+          }
+        } catch (err) {
+          if (!destroyed) {
+            toast.error(
+              translate('preflight.toast.downloadFailed', {
+                error: err?.message || String(err || 'unknown'),
+              }),
+            )
+          }
+        }
+      } else {
+        toast.info(translate('preflight.toast.downloadOpened'))
+      }
+      return
+    }
+
+    if (patch.navigate_to === 'packages') {
+      pipelineHubTab.set('packages')
+      navigate('pipeline')
+      toast.info(translate('preflight.toast.pullDeviceNav'))
+      return
+    }
+
+    if (actionId === 'select_vault_match' && patch.package_id) {
+      downloadedTarget = null
+      bindingChoice = `pkg:${patch.package_id}`
+      const label =
+        patch.selected_vault_item?.name ||
+        patch.selected_vault_item?.file_name ||
+        patch.package_id
+      toast.success(translate('preflight.toast.vaultBound', { name: label }))
+    } else if (actionId === 'pick_local_file' && patch.target_path) {
+      const dlId = `local-${Date.now()}`
+      const name = baseFileName(patch.target_path)
+      downloadedTarget = {
+        id: dlId,
+        label: name,
+        targetPath: patch.target_path,
+        platform: patch.target_platform || '',
+      }
+      bindingChoice = `dl:${dlId}`
+      toast.success(translate('preflight.toast.localPicked', { name }))
+    } else if (actionId === 'fresh_case_research' || actionId === 'unbind_and_continue') {
+      downloadedTarget = null
+      bindingChoice = hasActiveCaseTarget ? 'none' : ''
+      toast.info(translate('preflight.toast.unboundResearch'))
+    }
+
+    if (patch.should_launch) {
+      await executeOneShotLaunch(patch)
     }
   }
 
@@ -864,7 +1041,7 @@
           variant="primary"
           size="md"
           icon="zap"
-          loading={launching}
+          loading={launching || preflightChecking}
           title={$t('oneShotIntel.card.launchBtn')}
           on:click={handleLaunchOneShot}
         >
@@ -1252,7 +1429,7 @@
           variant="primary"
           size="sm"
           icon="zap"
-          loading={launching}
+          loading={launching || preflightChecking}
           on:click={handleLaunchOneShot}
         >
           {launching ? $t('oneShotIntel.card.launchingBtn') : $t('oneShotIntel.card.launchBtn')}
@@ -1615,6 +1792,15 @@
       </div>
     </div>
   {/if}
+
+  <LaunchPreflightModal
+    open={preflightModalOpen}
+    result={preflightResult}
+    {goal}
+    busy={launching}
+    on:close={() => (preflightModalOpen = false)}
+    on:resolve={handlePreflightResolve}
+  />
 </section>
 
 <style>

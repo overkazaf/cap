@@ -3,6 +3,7 @@
   import '../lib/locales/aiSwarm.js'
   import '../lib/locales/swarmMaster.js'
   import '../lib/locales/oneShotIntel.js'
+  import '../lib/locales/preflight.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import {
     resolveModulePhaseState,
@@ -27,6 +28,13 @@
     requestOpenAISettings,
   } from '../lib/aiState.js'
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
+  import { pkgVaultItems } from '../lib/pkgVaultState.js'
+  import { enqueueDownload, isValidDownloadURL } from '../lib/pkgDownloadState.js'
+  import {
+    runLaunchPreflight,
+    hasBlockingPreflight,
+    deriveTargetChipHealth,
+  } from '../lib/preflightState.js'
   import { openAICopilot, closeAIAgentDrawer } from '../lib/aiAgentState.js'
   import { pendingPlatformCopilotPrompt, activeTargetPlatform } from '../lib/platformWorkflow.js'
   import { breakthroughDossier } from '../lib/breakthroughState.js'
@@ -93,6 +101,7 @@
   import Button from './Button.svelte'
   import EmptyState from './EmptyState.svelte'
   import CollapsibleDrawer from './ui/CollapsibleDrawer.svelte'
+  import SegmentedTabs from './ui/SegmentedTabs.svelte'
   import ToggleSwitch from './ui/ToggleSwitch.svelte'
   import { saveTextArtifact } from '../lib/exportUtils.js'
   import AISwarmSynthesisCard from './AISwarmSynthesisCard.svelte'
@@ -102,6 +111,7 @@
   import AISwarmDigestCard from './AISwarmDigestCard.svelte'
   import CaseBlackboard3D from './CaseBlackboard3D.svelte'
   import StageEvidenceHandoffDrawer from './StageEvidenceHandoffDrawer.svelte'
+  import LaunchPreflightModal from './LaunchPreflightModal.svelte'
 
   export let compact = false
   export let fullscreen = false
@@ -117,8 +127,8 @@
   let lastLoadedCaseId = '__init__'
 
   // War-room fullscreen layout state
-  let warroomLayout = 'grid-2x2' // 'master' | 'grid-2x2' | 'grid-4col' | 'focus' | 'graph'
-  let masterDeckOpen = true
+  let warroomLayout = 'master' // 'master' | 'grid-2x2' | 'focus' | 'graph'
+  let layoutUserSelected = false
   let drawerMasterExpanded = true
   let masterConsoleRef = null
   let masterCommandText = ''
@@ -128,11 +138,21 @@
   let sidebarAuditExpanded = false
   let sidebarAuditUserToggled = false
 
-  // Conversational unblock & mid-session material swap state
+  // Conversational unblock, pre-flight target alignment & mid-session material swap state
   let replyTargetScope = 'all'
   let overrideAPK = ''
+  let overridePackageId = ''
+  let overrideTargetPlatform = ''
+  let unbindTargetForNextRun = false
   let overrideDevice = ''
   let pickingAPK = false
+  let preflightChecking = false
+  let preflightModalOpen = false
+  let preflightResult = null
+  let pendingLaunchForceFresh = false
+  let passivePreflightResult = null
+  let passivePreflightTimer = null
+  let passivePreflightGen = 0
   let devicePickerOpen = false
   let loadingDevices = false
   let availableDevices = []
@@ -299,16 +319,63 @@
   $: showStickyFollowUp = Boolean(!$aiSwarmRunning && session)
   $: masterConsoleVisible = Boolean(
     (!fullscreen && drawerMasterExpanded) ||
-      (fullscreen && (warroomLayout === 'master' || masterDeckOpen)),
+      (fullscreen && warroomLayout === 'master'),
   )
+  $: warroomLayoutTabs = [
+    {
+      id: 'master',
+      label: $t('aiSwarm.warroom.layoutMaster'),
+      icon: 'command',
+      title: $t('aiSwarm.warroom.layoutMasterTitle'),
+    },
+    {
+      id: 'grid-2x2',
+      label: $t('aiSwarm.warroom.layoutGrid2x2'),
+      icon: 'layers',
+    },
+    {
+      id: 'focus',
+      label: $t('aiSwarm.warroom.layoutFocus'),
+      icon: 'maximize',
+    },
+    {
+      id: 'graph',
+      label: $t('aiSwarm.warroom.layoutGraph'),
+      icon: 'git-branch',
+      title: $t('aiSwarm.warroom.layoutGraphTitle'),
+    },
+  ]
 
   // Conversational thread, pending blockers & active materials
-  $: effectiveTargetAPK = String(
-    overrideAPK || session?.target_apk || currentCase?.target_apk || '',
-  ).trim()
+  $: effectiveTargetAPK = unbindTargetForNextRun
+    ? ''
+    : String(overrideAPK || session?.target_apk || currentCase?.target_apk || '').trim()
   $: effectiveTargetAPKName = baseNamePath(effectiveTargetAPK)
   $: overrideAPKName = baseNamePath(overrideAPK)
   $: effectiveDeviceSerial = String(overrideDevice || session?.device_serial || '').trim()
+  $: targetHealth = unbindTargetForNextRun ? null : deriveTargetChipHealth(passivePreflightResult)
+  $: if (!layoutUserSelected && ($aiSwarmRunning || lanes.length > 0) && warroomLayout === 'master') {
+    warroomLayout = 'grid-2x2'
+  }
+  $: {
+    const probeSig = !$aiSwarmRunning
+      ? `${currentCaseId}|${effectiveTargetAPK}|${overridePackageId}|${String(goal || '').trim()}`
+      : ''
+    if (probeSig) {
+      schedulePassiveTargetProbe(
+        currentCaseId,
+        currentCaseName,
+        currentCase?.package_name || '',
+        effectiveTargetAPK,
+        overridePackageId,
+        overrideTargetPlatform || $activeTargetPlatform || 'android',
+        String(goal || '').trim(),
+        $pkgVaultItems || [],
+      )
+    } else if ($aiSwarmRunning) {
+      clearPassiveProbeTimer()
+    }
+  }
   $: conversation = Array.isArray(session?.conversation) ? session.conversation : []
   $: blockerItems = buildBlockerItems(session, lanes, $aiSwarmRunning)
   $: showBlockerBanner = Boolean(!$aiSwarmRunning && blockerItems.length > 0)
@@ -492,6 +559,10 @@
       }
       replyTargetScope = 'all'
       overrideAPK = ''
+      overridePackageId = ''
+      overrideTargetPlatform = ''
+      unbindTargetForNextRun = false
+      passivePreflightResult = null
       overrideDevice = ''
       devicePickerOpen = false
       conversationOpen = false
@@ -577,7 +648,7 @@
     goal = $aiSwarmPrefillGoal
     hasExternalPrefillGoal = true
     if (fullscreen) {
-      masterDeckOpen = true
+      warroomLayout = 'master'
     } else {
       drawerMasterExpanded = true
     }
@@ -894,7 +965,10 @@
     }
   }
 
-  function setWarroomLayout(nextLayout) {
+  function setWarroomLayout(nextLayout, isUser = true) {
+    if (isUser) {
+      layoutUserSelected = true
+    }
     warroomLayout = nextLayout
     if (nextLayout === 'focus' && activeFilter === 'all' && lanes.length > 0) {
       const runningLane = lanes.find((l) => l.status === 'running')
@@ -2028,6 +2102,9 @@
       if (destroyed) return
       if (picked) {
         overrideAPK = picked
+        overridePackageId = ''
+        overrideTargetPlatform = ''
+        unbindTargetForNextRun = false
         toast.success(
           translate('aiSwarm.conversation.apkPickedToast', { name: baseNamePath(picked) }),
         )
@@ -2680,8 +2757,8 @@
     const clean = String(actionText || '').trim()
     if (!clean) return
     if (fullscreen) {
-      if (!masterDeckOpen && warroomLayout !== 'master') {
-        masterDeckOpen = true
+      if (warroomLayout !== 'master') {
+        warroomLayout = 'master'
       }
     } else if (!drawerMasterExpanded) {
       drawerMasterExpanded = true
@@ -2696,8 +2773,98 @@
     await handleFillRecommendedAction(clean)
   }
 
+  function clearPassiveProbeTimer() {
+    if (passivePreflightTimer) {
+      clearTimeout(passivePreflightTimer)
+      passivePreflightTimer = null
+    }
+  }
+
+  function schedulePassiveTargetProbe(
+    caseIdVal,
+    caseNameVal,
+    casePkgVal,
+    targetApkVal,
+    pkgIdVal,
+    platformVal,
+    goalVal,
+    vaultItemsVal,
+  ) {
+    clearPassiveProbeTimer()
+    if (!targetApkVal && !casePkgVal) {
+      passivePreflightResult = null
+      return
+    }
+    const gen = ++passivePreflightGen
+    passivePreflightTimer = setTimeout(async () => {
+      passivePreflightTimer = null
+      if (destroyed || gen !== passivePreflightGen) return
+      try {
+        const res = await runLaunchPreflight(
+          {
+            goal: goalVal,
+            target_apk: targetApkVal,
+            target_path: targetApkVal,
+            package_id: pkgIdVal,
+            target_platform: platformVal,
+            case_id: caseIdVal,
+            case_name: caseNameVal,
+            case_package_name: casePkgVal,
+            execution_mode: executionMode,
+            context_image_count: 0,
+          },
+          { vaultItems: Array.isArray(vaultItemsVal) ? vaultItemsVal : [] },
+        )
+        if (!destroyed && gen === passivePreflightGen) {
+          passivePreflightResult = res
+        }
+      } catch (_) {}
+    }, 220)
+  }
+
+  function handleUnbindTarget() {
+    if ($aiSwarmRunning) return
+    overrideAPK = ''
+    overridePackageId = ''
+    overrideTargetPlatform = ''
+    unbindTargetForNextRun = true
+    passivePreflightResult = null
+    toast.info(translate('preflight.targetChip.unboundToast'))
+  }
+
+  async function handleOpenTargetPreflight() {
+    if (preflightChecking || $aiSwarmRunning) return
+    preflightChecking = true
+    try {
+      const res = await runLaunchPreflight(
+        {
+          goal: String(goal || '').trim(),
+          target_apk: effectiveTargetAPK,
+          target_path: effectiveTargetAPK,
+          package_id: overridePackageId,
+          target_platform: overrideTargetPlatform || $activeTargetPlatform || 'android',
+          case_id: currentCaseId,
+          case_name: currentCaseName,
+          case_package_name: unbindTargetForNextRun ? '' : currentCase?.package_name || '',
+          execution_mode: executionMode,
+          context_image_count: 0,
+        },
+        { vaultItems: Array.isArray($pkgVaultItems) ? $pkgVaultItems : [] },
+      )
+      if (destroyed) return
+      pendingLaunchForceFresh = false
+      preflightResult = {
+        ...res,
+        status: 'needs_clarification',
+      }
+      preflightModalOpen = true
+    } finally {
+      if (!destroyed) preflightChecking = false
+    }
+  }
+
   async function handleLaunchSwarm(forceFresh = false) {
-    if (launching || $aiSwarmRunning) return
+    if (launching || preflightChecking || $aiSwarmRunning) return
     if (enabledProfiles.length === 0) {
       toast.error(translate('aiSwarm.validation.noEnabledProfile'))
       return
@@ -2713,7 +2880,85 @@
     }
 
     const isForceFresh = forceFresh === true
+
+    preflightChecking = true
+    try {
+      const preflightRes = await runLaunchPreflight(
+        {
+          goal: cleanGoal,
+          target_apk: unbindTargetForNextRun ? '' : effectiveTargetAPK,
+          target_path: unbindTargetForNextRun ? '' : effectiveTargetAPK,
+          package_id: unbindTargetForNextRun ? '' : overridePackageId,
+          target_platform: overrideTargetPlatform || $activeTargetPlatform || 'android',
+          case_id: currentCaseId,
+          case_name: currentCaseName,
+          case_package_name: unbindTargetForNextRun ? '' : currentCase?.package_name || '',
+          execution_mode: executionMode,
+          context_image_count: 0,
+        },
+        { vaultItems: Array.isArray($pkgVaultItems) ? $pkgVaultItems : [] },
+      )
+      if (destroyed) return
+      passivePreflightResult = preflightRes
+      if (hasBlockingPreflight(preflightRes)) {
+        pendingLaunchForceFresh = isForceFresh
+        preflightResult = preflightRes
+        preflightModalOpen = true
+        return
+      }
+    } finally {
+      if (!destroyed) preflightChecking = false
+    }
+
+    await executeSwarmLaunch(isForceFresh, null)
+  }
+
+  async function executeSwarmLaunch(forceFresh = false, patch = null) {
+    if (launching || $aiSwarmRunning) return
+    const cleanGoal = String(goal || '').trim()
+    if (!cleanGoal) return
+
+    const useFreshCase = Boolean(patch?.create_fresh_case)
+    const freshCaseName = String(patch?.fresh_case_name || '').trim()
+    const unbindStale = Boolean(patch?.unbind_stale_target || unbindTargetForNextRun)
+    const isForceFresh = forceFresh === true || useFreshCase || unbindStale
     const shouldResume = !isForceFresh && hasResumableSwarmProgress(session)
+
+    const effectiveApkPayload =
+      patch && patch.action_id && patch.action_id !== 'continue_bound'
+        ? String(patch.target_apk || '').trim()
+        : unbindStale
+          ? ''
+          : overrideAPK || currentCase?.target_apk || ''
+    const effectivePathPayload =
+      patch && patch.action_id && patch.action_id !== 'continue_bound'
+        ? String(patch.target_path || '').trim()
+        : unbindStale
+          ? ''
+          : overrideAPK || currentCase?.target_apk || ''
+    const effectivePkgIdPayload =
+      patch && patch.action_id && patch.action_id !== 'continue_bound'
+        ? String(patch.package_id || '').trim()
+        : unbindStale
+          ? ''
+          : overridePackageId
+    const effectivePkgNamePayload =
+      patch && patch.action_id && patch.action_id !== 'continue_bound'
+        ? String(patch.package_name || '').trim()
+        : unbindStale
+          ? ''
+          : currentCase?.package_name || ''
+    const effectiveTargetSoPayload =
+      patch && patch.action_id && patch.action_id !== 'continue_bound'
+        ? String(patch.target_so || '').trim()
+        : unbindStale
+          ? ''
+          : currentCase?.target_so || ''
+    const effectivePlatformPayload =
+      String(patch?.target_platform || '').trim() ||
+      overrideTargetPlatform ||
+      $activeTargetPlatform ||
+      'android'
 
     launching = true
     confirmClear = false
@@ -2722,11 +2967,14 @@
     lastReportCount = 0
     briefingUserToggled = false
     briefingExpanded = true
+    if (fullscreen && warroomLayout === 'master') {
+      warroomLayout = 'grid-2x2'
+    }
     try {
       const res = await launchAISwarmAsync(
         {
-          case_id: currentCaseId,
-          case_name: currentCaseName,
+          case_id: useFreshCase ? '' : currentCaseId,
+          case_name: useFreshCase ? freshCaseName : currentCaseName,
           goal: cleanGoal,
           follow_up: '',
           execution_mode: executionMode,
@@ -2743,9 +2991,15 @@
           reporter_interval_sec: reporterIntervalSec,
           reporter_profile_id: reporterProfileId,
           skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
-          target_apk: overrideAPK || currentCase?.target_apk || '',
-          package_name: currentCase?.package_name || '',
-          target_so: currentCase?.target_so || '',
+          target_platform: effectivePlatformPayload,
+          package_id: effectivePkgIdPayload,
+          target_path: effectivePathPayload,
+          target_apk: effectiveApkPayload,
+          package_name: effectivePkgNamePayload,
+          target_so: effectiveTargetSoPayload,
+          unbind_stale_target: unbindStale,
+          create_fresh_case: useFreshCase,
+          fresh_case_name: freshCaseName,
           device_serial: overrideDevice || '',
           locale: $locale,
           resume: shouldResume,
@@ -2759,6 +3013,9 @@
         },
       )
       if (destroyed) return
+      if (useFreshCase) {
+        void refreshRECases().catch(() => {})
+      }
       const laneCount = Array.isArray(res?.session?.lanes)
         ? res.session.lanes.length
         : selectedRoles.length
@@ -2773,6 +3030,85 @@
       }
     } finally {
       if (!destroyed) launching = false
+    }
+  }
+
+  async function handlePreflightResolve(e) {
+    const patch = e?.detail?.patch
+    const actionId = e?.detail?.actionId || patch?.action_id || ''
+    preflightModalOpen = false
+    if (!patch) return
+
+    if (patch.open_download_manager) {
+      if (patch.download_url && isValidDownloadURL(patch.download_url)) {
+        try {
+          const task = await enqueueDownload({
+            url: patch.download_url,
+            platform: patch.download_platform || 'auto',
+            auto_import: true,
+          })
+          if (!destroyed) {
+            toast.success(
+              translate('preflight.toast.downloadStarted', {
+                name: task?.filename || patch.download_url,
+              }),
+            )
+          }
+        } catch (err) {
+          if (!destroyed) {
+            toast.error(
+              translate('preflight.toast.downloadFailed', {
+                error: err?.message || String(err || 'unknown'),
+              }),
+            )
+          }
+        }
+      } else {
+        toast.info(translate('preflight.toast.downloadOpened'))
+      }
+      closeAIAgentDrawer()
+      pipelineHubTab.set('packages')
+      navigate('pipeline')
+      return
+    }
+
+    if (patch.navigate_to === 'packages') {
+      closeAIAgentDrawer()
+      pipelineHubTab.set('packages')
+      navigate('pipeline')
+      toast.info(translate('preflight.toast.pullDeviceNav'))
+      return
+    }
+
+    if (actionId === 'select_vault_match' && patch.package_id) {
+      overrideAPK = patch.target_path || patch.target_apk || ''
+      overridePackageId = patch.package_id
+      overrideTargetPlatform = patch.target_platform || ''
+      unbindTargetForNextRun = false
+      passivePreflightResult = null
+      const label =
+        patch.selected_vault_item?.name ||
+        patch.selected_vault_item?.file_name ||
+        patch.package_id
+      toast.success(translate('preflight.toast.vaultBound', { name: label }))
+    } else if (actionId === 'pick_local_file' && patch.target_path) {
+      overrideAPK = patch.target_path
+      overridePackageId = ''
+      overrideTargetPlatform = patch.target_platform || ''
+      unbindTargetForNextRun = false
+      passivePreflightResult = null
+      toast.success(translate('preflight.toast.localPicked', { name: baseNamePath(patch.target_path) }))
+    } else if (actionId === 'fresh_case_research' || actionId === 'unbind_and_continue') {
+      overrideAPK = ''
+      overridePackageId = ''
+      overrideTargetPlatform = patch.target_platform || ''
+      unbindTargetForNextRun = true
+      passivePreflightResult = null
+      toast.info(translate('preflight.toast.unboundResearch'))
+    }
+
+    if (patch.should_launch && String(goal || '').trim()) {
+      await executeSwarmLaunch(pendingLaunchForceFresh, patch)
     }
   }
 
@@ -2836,6 +3172,10 @@
       if (destroyed) return
       followUpInput = ''
       overrideAPK = ''
+      overridePackageId = ''
+      overrideTargetPlatform = ''
+      unbindTargetForNextRun = false
+      passivePreflightResult = null
       overrideDevice = ''
       toast.success(translate('aiSwarm.toast.resumed'))
     } catch (err) {
@@ -2878,6 +3218,10 @@
       followUpInput = ''
       steerInput = ''
       overrideAPK = ''
+      overridePackageId = ''
+      overrideTargetPlatform = ''
+      unbindTargetForNextRun = false
+      passivePreflightResult = null
       overrideDevice = ''
       replyTargetScope = 'all'
       devicePickerOpen = false
@@ -3071,6 +3415,7 @@
   onDestroy(() => {
     destroyed = true
     stopElapsedTimer()
+    clearPassiveProbeTimer()
     closeSwarmExpandedPane()
     if (typeof unsubSwarmEvent === 'function') {
       unsubSwarmEvent()
@@ -3101,14 +3446,33 @@
         </span>
 
         {#if effectiveTargetAPKName}
-          <span
-            class="material-chip mono truncate"
-            class:swapped={Boolean(overrideAPK)}
-            title={effectiveTargetAPK}
-          >
-            <Icon name="file-code" size={11} />
-            <span class="truncate">{effectiveTargetAPKName}</span>
-          </span>
+          {#if targetHealth}
+            <button
+              type="button"
+              class="material-chip interactive mono truncate"
+              class:is-danger={targetHealth.status === 'missing'}
+              class:is-warning={targetHealth.status !== 'missing'}
+              title={targetHealth.detail || $t('preflight.targetChip.staleTitle')}
+              on:click={handleOpenTargetPreflight}
+            >
+              <Icon name={targetHealth.status === 'missing' ? 'x-circle' : 'alert-triangle'} size={11} />
+              <span class="truncate">{effectiveTargetAPKName}</span>
+              <span class="material-issue-tag">
+                {targetHealth.status === 'missing'
+                  ? $t('preflight.targetChip.missingBadge')
+                  : $t('preflight.targetChip.mismatchBadge')}
+              </span>
+            </button>
+          {:else}
+            <span
+              class="material-chip mono truncate"
+              class:swapped={Boolean(overrideAPK)}
+              title={effectiveTargetAPK}
+            >
+              <Icon name="file-code" size={11} />
+              <span class="truncate">{effectiveTargetAPKName}</span>
+            </span>
+          {/if}
         {/if}
 
         {#if effectiveDeviceSerial}
@@ -3123,31 +3487,33 @@
         {/if}
 
         {#if session}
-          <span class="ribbon-sep" aria-hidden="true"></span>
-          <div class="milestone-chips ribbon-milestones" aria-label={$t('aiSwarm.milestones.ariaLabel')}>
-            {#each milestoneItems as item, mIdx (item.key)}
-              <span
-                class="milestone-chip s-{item.status}"
-                title={`${item.label} · ${$t(`aiSwarm.milestoneStatus.${item.status}`)}`}
-              >
-                {#if item.status === 'verified'}
-                  <Icon name="check" size={10} />
-                {:else if item.status === 'running'}
-                  <span class="pill-dot pulse"></span>
-                {:else if item.status === 'gap'}
-                  <Icon name="alert-triangle" size={10} />
-                {:else}
-                  <span class="pill-dot pending-dot"></span>
-                {/if}
-                <span>{item.label}</span>
-              </span>
-              {#if mIdx < milestoneItems.length - 1}
-                <span class="milestone-arrow" aria-hidden="true">
-                  <Icon name="chevron-right" size={10} />
+          {#if !masterConsoleVisible}
+            <span class="ribbon-sep" aria-hidden="true"></span>
+            <div class="milestone-chips ribbon-milestones" aria-label={$t('aiSwarm.milestones.ariaLabel')}>
+              {#each milestoneItems as item, mIdx (item.key)}
+                <span
+                  class="milestone-chip s-{item.status}"
+                  title={`${item.label} · ${$t(`aiSwarm.milestoneStatus.${item.status}`)}`}
+                >
+                  {#if item.status === 'verified'}
+                    <Icon name="check" size={10} />
+                  {:else if item.status === 'running'}
+                    <span class="pill-dot pulse"></span>
+                  {:else if item.status === 'gap'}
+                    <Icon name="alert-triangle" size={10} />
+                  {:else}
+                    <span class="pill-dot pending-dot"></span>
+                  {/if}
+                  <span>{item.label}</span>
                 </span>
-              {/if}
-            {/each}
-          </div>
+                {#if mIdx < milestoneItems.length - 1}
+                  <span class="milestone-arrow" aria-hidden="true">
+                    <Icon name="chevron-right" size={10} />
+                  </span>
+                {/if}
+              {/each}
+            </div>
+          {/if}
 
           <span class="tonal-pill v-neutral mono tabular-nums">
             {$t('aiSwarm.milestones.roundBadge', { round: currentRound })}
@@ -3177,59 +3543,14 @@
       </div>
 
       <div class="warroom-ribbon-right">
-        <div
-          class="warroom-layout-switch"
-          role="group"
-          aria-label={$t('aiSwarm.warroom.layoutAria')}
-        >
-          <button
-            type="button"
-            class="layout-switch-btn"
-            class:active={warroomLayout === 'master'}
-            title={$t('aiSwarm.warroom.layoutMasterTitle')}
-            on:click={() => setWarroomLayout('master')}
-          >
-            <Icon name="command" size={11} />
-            <span>{$t('aiSwarm.warroom.layoutMaster')}</span>
-          </button>
-          <button
-            type="button"
-            class="layout-switch-btn"
-            class:active={warroomLayout === 'grid-2x2'}
-            on:click={() => setWarroomLayout('grid-2x2')}
-          >
-            <Icon name="layers" size={11} />
-            <span>{$t('aiSwarm.warroom.layoutGrid2x2')}</span>
-          </button>
-          <button
-            type="button"
-            class="layout-switch-btn"
-            class:active={warroomLayout === 'grid-4col'}
-            on:click={() => setWarroomLayout('grid-4col')}
-          >
-            <Icon name="columns" size={11} />
-            <span>{$t('aiSwarm.warroom.layoutGrid4Col')}</span>
-          </button>
-          <button
-            type="button"
-            class="layout-switch-btn"
-            class:active={warroomLayout === 'focus'}
-            on:click={() => setWarroomLayout('focus')}
-          >
-            <Icon name="maximize" size={11} />
-            <span>{$t('aiSwarm.warroom.layoutFocus')}</span>
-          </button>
-          <button
-            type="button"
-            class="layout-switch-btn"
-            class:active={warroomLayout === 'graph'}
-            title={$t('aiSwarm.warroom.layoutGraphTitle')}
-            on:click={() => setWarroomLayout('graph')}
-          >
-            <Icon name="git-branch" size={11} />
-            <span>{$t('aiSwarm.warroom.layoutGraph')}</span>
-          </button>
-        </div>
+        <SegmentedTabs
+          items={warroomLayoutTabs}
+          active={warroomLayout}
+          variant="segmented"
+          size="xs"
+          ariaLabel={$t('aiSwarm.warroom.layoutAria')}
+          on:change={(e) => setWarroomLayout(e.detail.id, true)}
+        />
 
         {#if latestAudit}
           {@const auditTone = auditRibbonTone(latestAudit)}
@@ -3277,19 +3598,6 @@
             {:else}
               <span class="mini-spinner" aria-hidden="true"></span>
             {/if}
-          </button>
-        {/if}
-
-        {#if warroomLayout !== 'master'}
-          <button
-            type="button"
-            class="strip-btn"
-            class:active={masterDeckOpen}
-            title={$t('aiSwarm.warroom.masterDeckTitle')}
-            on:click={() => (masterDeckOpen = !masterDeckOpen)}
-          >
-            <Icon name="command" size={12} />
-            <span>{$t('aiSwarm.warroom.masterDeckBtn')}</span>
           </button>
         {/if}
 
@@ -3721,7 +4029,7 @@
             {session}
             {lanes}
             running={$aiSwarmRunning}
-            {launching}
+            launching={launching || preflightChecking}
             {stopping}
             bind:goal
             bind:executionMode
@@ -3736,6 +4044,7 @@
             activeBreakthrough={$breakthroughDossier}
             targetAPKName={effectiveTargetAPKName}
             deviceSerial={effectiveDeviceSerial}
+            {targetHealth}
             onLaunchAll={handleLaunchSwarm}
             onLaunchFresh={() => handleLaunchSwarm(true)}
             onCancelAll={handleStopAll}
@@ -3748,6 +4057,8 @@
             onApplyGoalPreset={applyGoalPreset}
             onPickAPK={handlePickAPK}
             onToggleDevicePicker={handleToggleDevicePicker}
+            onOpenTargetPreflight={handleOpenTargetPreflight}
+            onUnbindTarget={handleUnbindTarget}
           />
         </div>
       {:else}
@@ -4129,57 +4440,12 @@
       </section>
     {/if}
 
-    <!-- Unified Workspace Split: vertical stack in sidebar mode, War-Room Left Master Rail + Multi-Agent Grid + 4-Tab Right Intel Rail in fullscreen -->
+    <!-- Unified Workspace Split: vertical stack in sidebar mode, Multi-Agent Stage + 4-Tab Right Intel Rail in fullscreen -->
     <div
       class="workspace-split"
       class:warroom-split={fullscreen}
       class:intel-closed={fullscreen && !showIntelColumn}
     >
-      {#if fullscreen && masterDeckOpen && warroomLayout !== 'master'}
-        <aside
-          class="workspace-master-rail"
-          aria-label={$t('swarmMaster.header.title')}
-        >
-          <AISwarmMasterConsole
-            bind:this={masterConsoleRef}
-            compact={true}
-            fullscreen={true}
-            caseId={currentCaseId}
-            caseName={currentCaseName}
-            {session}
-            {lanes}
-            running={$aiSwarmRunning}
-            {launching}
-            {stopping}
-            bind:goal
-            bind:executionMode
-            bind:infiniteMode
-            bind:maxConcurrency
-            bind:selectedRoles
-            bind:roleModels
-            bind:roleTasks
-            bind:intelPolicy
-            bind:commandText={masterCommandText}
-            {enabledProfiles}
-            activeBreakthrough={$breakthroughDossier}
-            targetAPKName={effectiveTargetAPKName}
-            deviceSerial={effectiveDeviceSerial}
-            onLaunchAll={handleLaunchSwarm}
-            onLaunchFresh={() => handleLaunchSwarm(true)}
-            onCancelAll={handleStopAll}
-            onPlanTasks={handlePlanSwarmTasks}
-            onDispatchRole={handleDispatchRole}
-            onCancelRole={handleCancelRole}
-            onBroadcastCommand={handleBroadcastCommand}
-            onFocusRole={handleFocusRole}
-            onInspectStage={openStageDossier}
-            onApplyGoalPreset={applyGoalPreset}
-            onPickAPK={handlePickAPK}
-            onToggleDevicePicker={handleToggleDevicePicker}
-          />
-        </aside>
-      {/if}
-
       <aside
         class="workspace-intel"
         class:warroom-intel-rail={fullscreen}
@@ -5311,7 +5577,7 @@
             {session}
             {lanes}
             running={$aiSwarmRunning}
-            {launching}
+            launching={launching || preflightChecking}
             {stopping}
             bind:goal
             bind:executionMode
@@ -5326,6 +5592,7 @@
             activeBreakthrough={$breakthroughDossier}
             targetAPKName={effectiveTargetAPKName}
             deviceSerial={effectiveDeviceSerial}
+            {targetHealth}
             onLaunchAll={handleLaunchSwarm}
             onLaunchFresh={() => handleLaunchSwarm(true)}
             onCancelAll={handleStopAll}
@@ -5338,6 +5605,8 @@
             onApplyGoalPreset={applyGoalPreset}
             onPickAPK={handlePickAPK}
             onToggleDevicePicker={handleToggleDevicePicker}
+            onOpenTargetPreflight={handleOpenTargetPreflight}
+            onUnbindTarget={handleUnbindTarget}
           />
         </div>
       {:else if fullscreen && warroomLayout === 'graph'}
@@ -5357,14 +5626,24 @@
             icon="sparkles"
             title={$t('aiSwarm.lanes.emptyTitle')}
             description={$t('aiSwarm.lanes.emptyDesc')}
-          />
+          >
+            {#if fullscreen}
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="command"
+                on:click={() => setWarroomLayout('master', true)}
+              >
+                {$t('aiSwarm.warroom.layoutMaster')}
+              </Button>
+            {/if}
+          </EmptyState>
         </div>
       {:else}
         <div
           class="lanes-grid"
           class:single-col={(!fullscreen && (compact || activeFilter !== 'all' || renderedLanes.length === 1)) || (fullscreen && warroomLayout === 'focus')}
           class:warroom-2x2={fullscreen && warroomLayout === 'grid-2x2'}
-          class:warroom-4col={fullscreen && warroomLayout === 'grid-4col'}
           class:warroom-focus={fullscreen && warroomLayout === 'focus'}
           class:multi-focus={fullscreen && warroomLayout === 'focus' && renderedLanes.length > 1}
         >
@@ -8187,6 +8466,15 @@
   onClose={closeStageDossier}
   onDispatchCuratedContext={handleDispatchCuratedContext}
   onQuickSendModule={handleQuickSendFromDossier}
+/>
+
+<LaunchPreflightModal
+  open={preflightModalOpen}
+  result={preflightResult}
+  {goal}
+  busy={launching}
+  on:close={() => (preflightModalOpen = false)}
+  on:resolve={handlePreflightResolve}
 />
 
 <style>
@@ -11569,42 +11857,35 @@
     color: var(--status-success);
   }
 
-  .warroom-layout-switch {
-    display: inline-flex;
-    align-items: center;
-    gap: 2px;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    background: color-mix(in srgb, var(--text-primary) 5%, transparent);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .layout-switch-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    height: 22px;
-    padding: 0 8px;
-    border-radius: calc(var(--radius-sm) - 2px);
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: var(--text-xs);
-    font-weight: 500;
+  .material-chip.interactive {
+    max-width: 240px;
     cursor: pointer;
-    white-space: nowrap;
-    transition: background var(--transition-fast), color var(--transition-fast), border-color var(--transition-fast);
+    transition: background var(--transition-fast), border-color var(--transition-fast);
   }
 
-  .layout-switch-btn:hover {
-    color: var(--text-primary);
+  .material-chip.is-danger {
+    background: var(--status-danger-bg);
+    border-color: var(--status-danger-border);
+    color: var(--status-danger);
   }
 
-  .layout-switch-btn.active {
-    background: var(--bg-elevated);
-    border-color: var(--border-subtle);
-    color: var(--text-primary);
-    font-weight: 600;
+  .material-chip.is-warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .material-chip.interactive:hover {
+    background: var(--bg-hover);
+  }
+
+  .material-issue-tag {
+    padding: 0 5px;
+    border-radius: var(--radius-full);
+    font-size: 9px;
+    font-weight: 700;
+    background: color-mix(in srgb, currentColor 18%, var(--bg-surface));
+    flex-shrink: 0;
   }
 
   .synthesis-ribbon-pill {
@@ -11980,21 +12261,7 @@
     overflow: hidden;
   }
 
-  .lanes-grid.warroom-4col {
-    display: grid;
-    flex: 1 1 0;
-    min-height: 0;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    grid-template-rows: minmax(0, 1fr);
-    gap: 10px;
-    overflow: hidden;
-  }
-
   @media (max-width: 1280px) {
-    .lanes-grid.warroom-4col {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      grid-template-rows: repeat(2, minmax(0, 1fr));
-    }
     .workspace-split.warroom-split .workspace-intel.warroom-intel-rail {
       width: 340px;
       min-width: 320px;
@@ -13028,19 +13295,6 @@
   }
 
   /* Master Orchestrator Console & Distilled Sidecar Briefing Integration */
-  .workspace-split.warroom-split .workspace-master-rail {
-    order: 0;
-    width: 396px;
-    min-width: 356px;
-    max-width: 432px;
-    flex-shrink: 0;
-    min-height: 0;
-    overflow-y: auto;
-    border-right: 1px solid var(--border-subtle);
-    background: color-mix(in srgb, var(--bg-surface) 44%, var(--bg-app));
-    padding: 10px;
-  }
-
   .warroom-master-stage {
     flex: 1 1 0;
     min-height: 0;

@@ -1749,7 +1749,13 @@ export async function startAISwarm(req = {}) {
 
   const gen = ++loadSessionGen
   const activeCase = get(activeRECase)
-  const caseId = resolveCaseId(req.case_id)
+  const unbindStaleTarget = Boolean(req.unbind_stale_target)
+  const createFreshCase = Boolean(req.create_fresh_case)
+  const freshCaseName = String(req.fresh_case_name || '').trim()
+  const skipActiveCaseFallback = Boolean(req.resume || unbindStaleTarget || createFreshCase)
+  const caseId = createFreshCase
+    ? String(req.case_id || '').trim()
+    : resolveCaseId(req.case_id)
   aiSwarmActiveCaseId.set(caseId)
 
   const roles =
@@ -1784,15 +1790,20 @@ export async function startAISwarm(req = {}) {
   const explicitTargetAPK = String(req.target_apk || '').trim()
   const resolvedTargetAPK = explicitTargetAPK
     ? explicitTargetAPK
-    : req.resume
+    : skipActiveCaseFallback
       ? ''
       : String(activeCase?.target_apk || '').trim()
 
   const roleTasks = normalizeRoleTasksMap(req.role_tasks)
+  const packageId = String(req.package_id || '').trim()
+  const targetPath = String(req.target_path || '').trim()
+  const targetPlatform = String(req.target_platform || '').trim()
 
   const payload = {
     case_id: caseId,
-    case_name: String(req.case_name ?? activeCase?.name ?? '').trim(),
+    case_name: createFreshCase
+      ? String(req.case_name ?? freshCaseName).trim()
+      : String(req.case_name ?? activeCase?.name ?? '').trim(),
     goal: String(req.goal || '').trim(),
     follow_up: String(req.follow_up || '').trim(),
     target_roles: targetRoles,
@@ -1815,12 +1826,22 @@ export async function startAISwarm(req = {}) {
       ? req.skill_ids.map((id) => String(id || '').trim()).filter(Boolean)
       : [],
     target_apk: resolvedTargetAPK,
-    package_name: String(req.package_name ?? (req.resume ? '' : activeCase?.package_name ?? '')).trim(),
-    target_so: String(req.target_so ?? (req.resume ? '' : activeCase?.target_so ?? '')).trim(),
+    package_name: String(
+      req.package_name ?? (skipActiveCaseFallback ? '' : activeCase?.package_name ?? ''),
+    ).trim(),
+    target_so: String(
+      req.target_so ?? (skipActiveCaseFallback ? '' : activeCase?.target_so ?? ''),
+    ).trim(),
     device_serial: String(req.device_serial || '').trim(),
     locale: String(req.locale || get(locale) || 'en').trim(),
     resume: Boolean(req.resume),
   }
+  if (packageId) payload.package_id = packageId
+  if (targetPath) payload.target_path = targetPath
+  if (targetPlatform) payload.target_platform = targetPlatform
+  if (unbindStaleTarget) payload.unbind_stale_target = true
+  if (createFreshCase) payload.create_fresh_case = true
+  if (freshCaseName) payload.fresh_case_name = freshCaseName
   if (req.intel_policy && typeof req.intel_policy === 'object') {
     payload.intel_policy = normalizeIntelPolicy(req.intel_policy)
   }

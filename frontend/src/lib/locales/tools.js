@@ -724,6 +724,10 @@ registerMessages('tools', {
         whoisDesc: 'Path to system `whois` client for domain registration metadata lookups.',
         digTitle: 'dig Path',
         digDesc: 'Optional `dig` binary path for supplementary DNS diagnostics.',
+        advancedOverridesTitle: 'Advanced Toolchain Path Overrides',
+        advancedOverridesDesc: 'Leave empty to auto-detect from PATH, Homebrew, or venv. Expand only when pinning custom binary paths.',
+        customOverrideCount: '{count} custom',
+        autoDetectedBadge: 'Auto-detected',
       },
       storage: {
         title: 'Export & Storage',
@@ -1532,6 +1536,10 @@ registerMessages('tools', {
         whoisDesc: '用于查询域名注册信息的系统 `whois` 客户端路径。',
         digTitle: 'dig 路径',
         digDesc: '可选的 `dig` 二进制路径，用于辅助 DNS 诊断。',
+        advancedOverridesTitle: '高级工具链路径覆盖',
+        advancedOverridesDesc: '默认自动从 PATH、Homebrew 或虚拟环境探测；仅在需要指定自定义二进制路径时展开。',
+        customOverrideCount: '{count} 项自定义',
+        autoDetectedBadge: '自动探测',
       },
       storage: {
         title: '导出与本地存储',

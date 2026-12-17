@@ -646,6 +646,9 @@
   }
 
   $: mpMetricItems = buildMpMetricItems(mpDesktopProbe, mpIosProbe, $t)
+  $: androidOverrideCount = androidToolRows.filter((r) => Boolean(String(settings[r.key] || '').trim())).length
+  $: reOverrideCount = reToolRows.filter((r) => Boolean(String(settings[r.key] || '').trim())).length
+  $: reconOverrideCount = reconToolRows.filter((r) => Boolean(String(settings[r.key] || '').trim())).length
   $: if (activeSection === 'relab_gateway' && !mpAutoProbed && !mpProbing) {
     mpAutoProbed = true
     void probeMultiPlatformToolkits(true)
@@ -1181,78 +1184,6 @@
                 )}
             />
           </div>
-        </div>
-
-        <div class="pref-card cap-card">
-          <div class="pref-card-head">
-            <div>
-              <div class="pref-title">{$t('tools.settings.android.fridaTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.android.fridaDesc')}</div>
-            </div>
-            <div class="card-head-actions">
-              <Button
-                variant="secondary"
-                size="xs"
-                icon="radar"
-                loading={probingGroup === 'android'}
-                on:click={() => probeToolchainGroup('android', androidToolRows.filter((r) => r.bin).map((r) => [r.key, r.bin]))}
-              >
-                {isZh ? '检测工具链' : 'Probe All'}
-              </Button>
-              <Badge variant="accent" size="xs" mono>ADB · Frida</Badge>
-            </div>
-          </div>
-
-          {#each androidToolRows as row, idx (row.key)}
-            {@const probe = probeResults[row.key]}
-            {#if idx > 0}<div class="pref-divider"></div>{/if}
-            <div class="pref-row toolchain-row">
-              <div class="pref-info">
-                <div class="pref-title">{row.title}</div>
-                <div class="pref-desc">{row.desc}</div>
-                {#if probe}
-                  <div class="probe-status-line" class:ok={probe.ok} class:err={!probe.ok}>
-                    <Icon name={probe.ok ? 'check-circle' : 'alert-circle'} size={11} />
-                    <span class="mono truncate">
-                      {#if probe.ok}
-                        {probe.version || (isZh ? '已检测到可执行文件' : 'Binary ready')}
-                        {#if probe.resolved_path}
-                          · {maskLocalPath(probe.resolved_path, $privacyConfig, { isDir: false })}
-                        {/if}
-                      {:else}
-                        {probe.error || (isZh ? '未找到可执行文件' : 'Binary not found')}
-                      {/if}
-                    </span>
-                  </div>
-                {/if}
-              </div>
-              <div class="path-control-row" on:focusout={() => commitToolchainSetting(row.key)}>
-                <PathPickerInput
-                  value={settings[row.key] || ''}
-                  mode={row.isDir ? 'dir' : 'file'}
-                  title={row.title}
-                  placeholder={row.placeholder}
-                  icon={row.isDir ? 'folder' : 'terminal'}
-                  size="sm"
-                  showClear={true}
-                  on:change={(e) => handleToolchainDraftChange(row.key, e.detail.value)}
-                  on:pick={(e) => setSetting(row.key, e.detail.value)}
-                />
-                {#if row.bin}
-                  <button
-                    type="button"
-                    class="path-icon-btn"
-                    title={isZh ? '探测可执行文件与版本' : 'Probe binary & version'}
-                    disabled={Boolean(probingKeys[row.key])}
-                    on:click={() => probeToolchainBinary(row.key, row.bin)}
-                  >
-                    <Icon name={probingKeys[row.key] ? 'refresh' : 'radar'} size={13} />
-                  </button>
-                {/if}
-              </div>
-            </div>
-          {/each}
-
           <div class="pref-divider"></div>
 
           <div class="pref-row">
@@ -1271,84 +1202,98 @@
           </div>
         </div>
 
+        <details class="pref-card cap-card adv-details">
+          <summary class="adv-details-summary">
+            <div class="adv-details-left">
+              <span class="adv-details-chev" aria-hidden="true"><Icon name="chevron-right" size={14} /></span>
+              <div>
+                <div class="pref-title">{$t('tools.settings.android.fridaTitle')}</div>
+                <div class="pref-desc">{$t('tools.settings.android.fridaDesc')}</div>
+              </div>
+            </div>
+            <div class="card-head-actions">
+              <Badge variant={androidOverrideCount > 0 ? 'accent' : 'neutral'} size="xs">
+                {androidOverrideCount > 0
+                  ? $t('tools.settings.relabGateway.customOverrideCount', { count: androidOverrideCount })
+                  : $t('tools.settings.relabGateway.autoDetectedBadge')}
+              </Badge>
+              <Badge variant="neutral" size="xs" mono>ADB · Frida</Badge>
+            </div>
+          </summary>
+
+          <div class="adv-details-body">
+            <div class="adv-details-toolbar">
+              <span class="pref-desc">{$t('tools.settings.relabGateway.advancedOverridesDesc')}</span>
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="radar"
+                loading={probingGroup === 'android'}
+                on:click={() => probeToolchainGroup('android', androidToolRows.filter((r) => r.bin).map((r) => [r.key, r.bin]))}
+              >
+                {isZh ? '检测工具链' : 'Probe All'}
+              </Button>
+            </div>
+
+            {#each androidToolRows as row, idx (row.key)}
+              {@const probe = probeResults[row.key]}
+              {#if idx > 0}<div class="pref-divider"></div>{/if}
+              <div class="pref-row toolchain-row">
+                <div class="pref-info">
+                  <div class="pref-title">{row.title}</div>
+                  <div class="pref-desc">{row.desc}</div>
+                  {#if probe}
+                    <div class="probe-status-line" class:ok={probe.ok} class:err={!probe.ok}>
+                      <Icon name={probe.ok ? 'check-circle' : 'alert-circle'} size={11} />
+                      <span class="mono truncate">
+                        {#if probe.ok}
+                          {probe.version || (isZh ? '已检测到可执行文件' : 'Binary ready')}
+                          {#if probe.resolved_path}
+                            · {maskLocalPath(probe.resolved_path, $privacyConfig, { isDir: false })}
+                          {/if}
+                        {:else}
+                          {probe.error || (isZh ? '未找到可执行文件' : 'Binary not found')}
+                        {/if}
+                      </span>
+                    </div>
+                  {/if}
+                </div>
+                <div class="path-control-row" on:focusout={() => commitToolchainSetting(row.key)}>
+                  <PathPickerInput
+                    value={settings[row.key] || ''}
+                    mode={row.isDir ? 'dir' : 'file'}
+                    title={row.title}
+                    placeholder={row.placeholder}
+                    icon={row.isDir ? 'folder' : 'terminal'}
+                    size="sm"
+                    showClear={true}
+                    on:change={(e) => handleToolchainDraftChange(row.key, e.detail.value)}
+                    on:pick={(e) => setSetting(row.key, e.detail.value)}
+                  />
+                  {#if row.bin}
+                    <button
+                      type="button"
+                      class="path-icon-btn"
+                      title={isZh ? '探测可执行文件与版本' : 'Probe binary & version'}
+                      disabled={Boolean(probingKeys[row.key])}
+                      on:click={() => probeToolchainBinary(row.key, row.bin)}
+                    >
+                      <Icon name={probingKeys[row.key] ? 'refresh' : 'radar'} size={13} />
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        </details>
+
       {:else if activeSection === 'relab_gateway'}
         <header class="panel-head">
           <h2>{$t('tools.settings.relabGateway.title')}</h2>
           <p>{$t('tools.settings.relabGateway.subtitle')}</p>
         </header>
 
-        <div class="pref-card cap-card">
-          <div class="pref-card-head">
-            <div>
-              <div class="pref-title">{$t('tools.settings.relabGateway.reTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.reDesc')}</div>
-            </div>
-            <div class="card-head-actions">
-              <Button
-                variant="secondary"
-                size="xs"
-                icon="radar"
-                loading={probingGroup === 'relab'}
-                on:click={() => probeToolchainGroup('relab', reToolRows.filter((r) => r.bin).map((r) => [r.key, r.bin]))}
-              >
-                {isZh ? '全部探测' : 'Probe All'}
-              </Button>
-              <Badge variant="accent" size="xs" mono>RE Lab</Badge>
-            </div>
-          </div>
-
-          {#each reToolRows as row, idx (row.key)}
-            {@const probe = probeResults[row.key]}
-            {#if idx > 0}<div class="pref-divider"></div>{/if}
-            <div class="pref-row toolchain-row">
-              <div class="pref-info">
-                <div class="pref-title">{row.title}</div>
-                <div class="pref-desc">{row.desc}</div>
-                {#if probe}
-                  <div class="probe-status-line" class:ok={probe.ok} class:err={!probe.ok}>
-                    <Icon name={probe.ok ? 'check-circle' : 'alert-circle'} size={11} />
-                    <span class="mono truncate">
-                      {#if probe.ok}
-                        {probe.version || (isZh ? '已检测到可执行文件' : 'Binary ready')}
-                        {#if probe.resolved_path}
-                          · {maskLocalPath(probe.resolved_path, $privacyConfig, { isDir: false })}
-                        {/if}
-                      {:else}
-                        {probe.error || (isZh ? '未找到可执行文件' : 'Binary not found')}
-                      {/if}
-                    </span>
-                  </div>
-                {/if}
-              </div>
-              <div class="path-control-row" on:focusout={() => commitToolchainSetting(row.key)}>
-                <PathPickerInput
-                  value={settings[row.key] || ''}
-                  mode={row.isDir ? 'dir' : 'file'}
-                  title={row.title}
-                  placeholder={row.placeholder}
-                  icon={row.isDir ? 'folder' : 'terminal'}
-                  size="sm"
-                  showClear={true}
-                  on:change={(e) => handleToolchainDraftChange(row.key, e.detail.value)}
-                  on:pick={(e) => setSetting(row.key, e.detail.value)}
-                />
-                {#if row.bin}
-                  <button
-                    type="button"
-                    class="path-icon-btn"
-                    title={isZh ? '探测可执行文件与版本' : 'Probe binary & version'}
-                    disabled={Boolean(probingKeys[row.key])}
-                    on:click={() => probeToolchainBinary(row.key, row.bin)}
-                  >
-                    <Icon name={probingKeys[row.key] ? 'refresh' : 'radar'} size={13} />
-                  </button>
-                {/if}
-              </div>
-            </div>
-          {/each}
-        </div>
-
-        <!-- Multi-Platform Toolkits Probe (Windows / macOS / iOS) -->
+        <!-- 1. Live Multi-Platform Toolkits Probe Summary (Windows / macOS / iOS) -->
         <div class="pref-card cap-card">
           <div class="pref-card-head">
             <div>
@@ -1500,6 +1445,7 @@
           </CollapsibleDrawer>
         </div>
 
+        <!-- 2. Core Gateway Default Address -->
         <div class="pref-card cap-card">
           <div class="pref-card-head">
             <div>
@@ -1524,13 +1470,115 @@
           </div>
         </div>
 
-        <div class="pref-card cap-card">
-          <div class="pref-card-head">
-            <div>
-              <div class="pref-title">{$t('tools.settings.relabGateway.reconTitle')}</div>
-              <div class="pref-desc">{$t('tools.settings.relabGateway.reconDesc')}</div>
+        <!-- 3. Advanced RE Lab Toolchain Path Overrides (collapsed by default) -->
+        <details class="pref-card cap-card adv-details">
+          <summary class="adv-details-summary">
+            <div class="adv-details-left">
+              <span class="adv-details-chev" aria-hidden="true"><Icon name="chevron-right" size={14} /></span>
+              <div>
+                <div class="pref-title">{$t('tools.settings.relabGateway.reTitle')}</div>
+                <div class="pref-desc">{$t('tools.settings.relabGateway.reDesc')}</div>
+              </div>
             </div>
             <div class="card-head-actions">
+              <Badge variant={reOverrideCount > 0 ? 'accent' : 'neutral'} size="xs">
+                {reOverrideCount > 0
+                  ? $t('tools.settings.relabGateway.customOverrideCount', { count: reOverrideCount })
+                  : $t('tools.settings.relabGateway.autoDetectedBadge')}
+              </Badge>
+              <Badge variant="neutral" size="xs" mono>RE Lab</Badge>
+            </div>
+          </summary>
+
+          <div class="adv-details-body">
+            <div class="adv-details-toolbar">
+              <span class="pref-desc">{$t('tools.settings.relabGateway.advancedOverridesDesc')}</span>
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="radar"
+                loading={probingGroup === 'relab'}
+                on:click={() => probeToolchainGroup('relab', reToolRows.filter((r) => r.bin).map((r) => [r.key, r.bin]))}
+              >
+                {isZh ? '全部探测' : 'Probe All'}
+              </Button>
+            </div>
+
+            {#each reToolRows as row, idx (row.key)}
+              {@const probe = probeResults[row.key]}
+              {#if idx > 0}<div class="pref-divider"></div>{/if}
+              <div class="pref-row toolchain-row">
+                <div class="pref-info">
+                  <div class="pref-title">{row.title}</div>
+                  <div class="pref-desc">{row.desc}</div>
+                  {#if probe}
+                    <div class="probe-status-line" class:ok={probe.ok} class:err={!probe.ok}>
+                      <Icon name={probe.ok ? 'check-circle' : 'alert-circle'} size={11} />
+                      <span class="mono truncate">
+                        {#if probe.ok}
+                          {probe.version || (isZh ? '已检测到可执行文件' : 'Binary ready')}
+                          {#if probe.resolved_path}
+                            · {maskLocalPath(probe.resolved_path, $privacyConfig, { isDir: false })}
+                          {/if}
+                        {:else}
+                          {probe.error || (isZh ? '未找到可执行文件' : 'Binary not found')}
+                        {/if}
+                      </span>
+                    </div>
+                  {/if}
+                </div>
+                <div class="path-control-row" on:focusout={() => commitToolchainSetting(row.key)}>
+                  <PathPickerInput
+                    value={settings[row.key] || ''}
+                    mode={row.isDir ? 'dir' : 'file'}
+                    title={row.title}
+                    placeholder={row.placeholder}
+                    icon={row.isDir ? 'folder' : 'terminal'}
+                    size="sm"
+                    showClear={true}
+                    on:change={(e) => handleToolchainDraftChange(row.key, e.detail.value)}
+                    on:pick={(e) => setSetting(row.key, e.detail.value)}
+                  />
+                  {#if row.bin}
+                    <button
+                      type="button"
+                      class="path-icon-btn"
+                      title={isZh ? '探测可执行文件与版本' : 'Probe binary & version'}
+                      disabled={Boolean(probingKeys[row.key])}
+                      on:click={() => probeToolchainBinary(row.key, row.bin)}
+                    >
+                      <Icon name={probingKeys[row.key] ? 'refresh' : 'radar'} size={13} />
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        </details>
+
+        <!-- 4. Advanced Site Recon Toolchain Path Overrides (collapsed by default) -->
+        <details class="pref-card cap-card adv-details">
+          <summary class="adv-details-summary">
+            <div class="adv-details-left">
+              <span class="adv-details-chev" aria-hidden="true"><Icon name="chevron-right" size={14} /></span>
+              <div>
+                <div class="pref-title">{$t('tools.settings.relabGateway.reconTitle')}</div>
+                <div class="pref-desc">{$t('tools.settings.relabGateway.reconDesc')}</div>
+              </div>
+            </div>
+            <div class="card-head-actions">
+              <Badge variant={reconOverrideCount > 0 ? 'accent' : 'neutral'} size="xs">
+                {reconOverrideCount > 0
+                  ? $t('tools.settings.relabGateway.customOverrideCount', { count: reconOverrideCount })
+                  : $t('tools.settings.relabGateway.autoDetectedBadge')}
+              </Badge>
+              <Badge variant="neutral" size="xs" mono>Site Recon</Badge>
+            </div>
+          </summary>
+
+          <div class="adv-details-body">
+            <div class="adv-details-toolbar">
+              <span class="pref-desc">{$t('tools.settings.relabGateway.advancedOverridesDesc')}</span>
               <Button
                 variant="secondary"
                 size="xs"
@@ -1540,60 +1588,59 @@
               >
                 {isZh ? '全部探测' : 'Probe All'}
               </Button>
-              <Badge variant="accent" size="xs" mono>Site Recon</Badge>
             </div>
-          </div>
 
-          {#each reconToolRows as row, idx (row.key)}
-            {@const probe = probeResults[row.key]}
-            {#if idx > 0}<div class="pref-divider"></div>{/if}
-            <div class="pref-row toolchain-row">
-              <div class="pref-info">
-                <div class="pref-title">{row.title}</div>
-                <div class="pref-desc">{row.desc}</div>
-                {#if probe}
-                  <div class="probe-status-line" class:ok={probe.ok} class:err={!probe.ok}>
-                    <Icon name={probe.ok ? 'check-circle' : 'alert-circle'} size={11} />
-                    <span class="mono truncate">
-                      {#if probe.ok}
-                        {probe.version || (isZh ? '已检测到可执行文件' : 'Binary ready')}
-                        {#if probe.resolved_path}
-                          · {maskLocalPath(probe.resolved_path, $privacyConfig, { isDir: false })}
+            {#each reconToolRows as row, idx (row.key)}
+              {@const probe = probeResults[row.key]}
+              {#if idx > 0}<div class="pref-divider"></div>{/if}
+              <div class="pref-row toolchain-row">
+                <div class="pref-info">
+                  <div class="pref-title">{row.title}</div>
+                  <div class="pref-desc">{row.desc}</div>
+                  {#if probe}
+                    <div class="probe-status-line" class:ok={probe.ok} class:err={!probe.ok}>
+                      <Icon name={probe.ok ? 'check-circle' : 'alert-circle'} size={11} />
+                      <span class="mono truncate">
+                        {#if probe.ok}
+                          {probe.version || (isZh ? '已检测到可执行文件' : 'Binary ready')}
+                          {#if probe.resolved_path}
+                            · {maskLocalPath(probe.resolved_path, $privacyConfig, { isDir: false })}
+                          {/if}
+                        {:else}
+                          {probe.error || (isZh ? '未找到可执行文件' : 'Binary not found')}
                         {/if}
-                      {:else}
-                        {probe.error || (isZh ? '未找到可执行文件' : 'Binary not found')}
-                      {/if}
-                    </span>
-                  </div>
-                {/if}
+                      </span>
+                    </div>
+                  {/if}
+                </div>
+                <div class="path-control-row" on:focusout={() => commitToolchainSetting(row.key)}>
+                  <PathPickerInput
+                    value={settings[row.key] || ''}
+                    mode={row.isDir ? 'dir' : 'file'}
+                    title={row.title}
+                    placeholder={row.placeholder}
+                    icon={row.isDir ? 'folder' : 'terminal'}
+                    size="sm"
+                    showClear={true}
+                    on:change={(e) => handleToolchainDraftChange(row.key, e.detail.value)}
+                    on:pick={(e) => setSetting(row.key, e.detail.value)}
+                  />
+                  {#if row.bin}
+                    <button
+                      type="button"
+                      class="path-icon-btn"
+                      title={isZh ? '探测可执行文件与版本' : 'Probe binary & version'}
+                      disabled={Boolean(probingKeys[row.key])}
+                      on:click={() => probeToolchainBinary(row.key, row.bin)}
+                    >
+                      <Icon name={probingKeys[row.key] ? 'refresh' : 'radar'} size={13} />
+                    </button>
+                  {/if}
+                </div>
               </div>
-              <div class="path-control-row" on:focusout={() => commitToolchainSetting(row.key)}>
-                <PathPickerInput
-                  value={settings[row.key] || ''}
-                  mode={row.isDir ? 'dir' : 'file'}
-                  title={row.title}
-                  placeholder={row.placeholder}
-                  icon={row.isDir ? 'folder' : 'terminal'}
-                  size="sm"
-                  showClear={true}
-                  on:change={(e) => handleToolchainDraftChange(row.key, e.detail.value)}
-                  on:pick={(e) => setSetting(row.key, e.detail.value)}
-                />
-                {#if row.bin}
-                  <button
-                    type="button"
-                    class="path-icon-btn"
-                    title={isZh ? '探测可执行文件与版本' : 'Probe binary & version'}
-                    disabled={Boolean(probingKeys[row.key])}
-                    on:click={() => probeToolchainBinary(row.key, row.bin)}
-                  >
-                    <Icon name={probingKeys[row.key] ? 'refresh' : 'radar'} size={13} />
-                  </button>
-                {/if}
-              </div>
-            </div>
-          {/each}
-        </div>
+            {/each}
+          </div>
+        </details>
 
       {:else if activeSection === 'ai'}
         <AISettingsPanel />
@@ -2757,5 +2804,69 @@
     border-radius: var(--radius-xs);
     background: var(--bg-elevated);
     border: 1px solid var(--border-subtle);
+  }
+
+  .adv-details {
+    padding: 0;
+    gap: 0;
+    overflow: hidden;
+  }
+
+  .adv-details-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 16px;
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+    transition: background var(--transition-fast);
+  }
+
+  .adv-details-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .adv-details-summary:hover {
+    background: var(--bg-hover);
+  }
+
+  .adv-details-left {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .adv-details-chev {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 2px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    transition: transform var(--transition-fast);
+  }
+
+  .adv-details[open] .adv-details-chev {
+    transform: rotate(90deg);
+  }
+
+  .adv-details-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px 16px 16px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .adv-details-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
   }
 </style>

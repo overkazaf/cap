@@ -3,6 +3,8 @@
   import '../lib/locales/gateway.js'
   import { t, translate } from '../lib/i18n.js'
   import { gatewayState as S, gatewayHandoff } from '../lib/gatewayState.js'
+  import { activeDeepView, setDeepView } from '../lib/navigation.js'
+  import { pipelineSnapshot } from '../lib/pipelineState.js'
   import { executeCopilotUIAction } from '../lib/copilotState.js'
   import { openAIHealModal } from '../lib/aiState.js'
   import { openAISwarmDrawer } from '../lib/aiAgentState.js'
@@ -28,6 +30,8 @@
   import PathPickerInput from '../components/ui/PathPickerInput.svelte'
   import SearchInput from '../components/ui/SearchInput.svelte'
   import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
+  import DrilldownHeader from '../components/ui/DrilldownHeader.svelte'
+  import ParityVerifierPane from '../components/gateway/ParityVerifierPane.svelte'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
@@ -138,7 +142,28 @@ rpc.exports = {
   }
 
   // ==================== Global Gateway State ====================
+  const OPS_TABS = ['logs', 'workers', 'proxies', 'devices', 'accounts']
+
+  function resolveLayerForTab(tab) {
+    if (tab === 'signers' || tab === 'parity') return 'signers'
+    if (OPS_TABS.includes(tab)) return 'operations'
+    return 'routes'
+  }
+
+  function deepViewForTab(tab) {
+    if (tab === 'parity') return 'parity'
+    if (tab === 'signers') return 'signers'
+    if (OPS_TABS.includes(tab)) return 'operations'
+    return 'routes'
+  }
+
   let activeTab = S.activeTab || 'routes'
+  let activeLayer = resolveLayerForTab(activeTab)
+  let signersSubTab = activeTab === 'parity' ? 'parity' : 'signers'
+  let opsSubTab = OPS_TABS.includes(activeTab) ? activeTab : 'logs'
+  let lastSyncedDeepView = ''
+  let pendingParityFlowId = ''
+  let pendingParitySignerId = ''
   let stats = {
     running: false,
     listen_addr: S.listenAddr || '127.0.0.1:9090',
@@ -678,10 +703,7 @@ rpc.exports = {
       value: (stats.total_requests || 0).toLocaleString(),
       sub: `${stats.success_requests || 0}/${stats.error_requests || 0}`,
       title: $t('gateway.kpi.rateLimitedMeta', { rl: stats.rate_limited || 0, auth: stats.auth_failures || 0 }),
-      onClick: () => {
-        activeTab = 'logs'
-        loadGatewayLogs()
-      },
+      onClick: () => activateGatewayView('logs'),
     },
     {
       id: 'success',
@@ -690,10 +712,7 @@ rpc.exports = {
       value: successRateText,
       tone: successRateTone,
       title: $t('gateway.kpi.okErrMeta', { ok: stats.success_requests || 0, err: stats.error_requests || 0 }),
-      onClick: () => {
-        activeTab = 'logs'
-        loadGatewayLogs()
-      },
+      onClick: () => activateGatewayView('logs'),
     },
     {
       id: 'latency',
@@ -709,7 +728,7 @@ rpc.exports = {
       value: `${displayHealthyProxies}/${displayActiveProxies}`,
       tone: displayHealthyProxies > 0 ? 'success' : 'neutral',
       title: $t('gateway.kpi.activeNodesMeta', { enabled: displayActiveProxies, total: stats.proxy_total || proxies.length }),
-      onClick: () => (activeTab = 'proxies'),
+      onClick: () => activateGatewayView('proxies'),
     },
     {
       id: 'routes',
@@ -721,7 +740,7 @@ rpc.exports = {
         routes: stats.route_total || routes.length,
         signers: stats.signer_total || signers.length,
       }),
-      onClick: () => (activeTab = 'routes'),
+      onClick: () => activateGatewayView('routes'),
     },
     {
       id: 'accounts',
@@ -729,7 +748,7 @@ rpc.exports = {
       label: $t('gateway.kpi.activeAccounts'),
       value: `${displayActiveAccounts}/${displayTotalAccounts}`,
       tone: displayActiveAccounts > 0 ? 'success' : 'neutral',
-      onClick: () => (activeTab = 'accounts'),
+      onClick: () => activateGatewayView('accounts'),
     },
     {
       id: 'workers',
@@ -737,10 +756,7 @@ rpc.exports = {
       label: $t('gateway.kpi.healthyWorkers'),
       value: `${displayHealthyWorkers}/${displayTotalWorkers}`,
       tone: displayHealthyWorkers > 0 ? 'success' : (displayTotalWorkers > 0 ? 'warning' : 'neutral'),
-      onClick: () => {
-        activeTab = 'workers'
-        loadWorkersAndStatuses()
-      },
+      onClick: () => activateGatewayView('workers'),
     },
     {
       id: 'cache',
@@ -759,13 +775,48 @@ rpc.exports = {
     },
   ]
 
-  $: gatewayTabs = [
-    { id: 'routes', label: $t('gateway.tabs.routes'), icon: 'link', count: routes.length },
-    { id: 'signers', label: $t('gateway.tabs.signers'), icon: 'key', count: signers.length, separatorBefore: true },
-    { id: 'workers', label: $t('gateway.tabs.workers'), icon: 'cpu', count: `${displayHealthyWorkers}/${displayTotalWorkers}` },
-    { id: 'proxies', label: $t('gateway.tabs.proxies'), icon: 'globe', count: `${displayHealthyProxies}/${proxies.length}`, separatorBefore: true },
-    { id: 'devices', label: $t('gateway.tabs.devices'), icon: 'smartphone', count: devices.length },
-    { id: 'accounts', label: $t('gateway.tabs.accounts'), icon: 'shield', count: `${displayActiveAccounts}/${accounts.length}` },
+  $: parityVerified = Boolean($pipelineSnapshot?.last_parity?.matched)
+
+  // 3 Clean Progressive Layers: Routes | Signers & Parity | Operations
+  $: gatewayLayerTabs = [
+    {
+      id: 'routes',
+      label: $t('ia.deep.routes.label'),
+      icon: 'link',
+      count: routes.length,
+    },
+    {
+      id: 'signers',
+      label: $t('ia.deep.signers.label'),
+      icon: 'key',
+      count: signers.length,
+      dot: parityVerified,
+      dotTone: 'success',
+    },
+    {
+      id: 'operations',
+      label: $t('ia.deep.operations.label'),
+      icon: 'sliders',
+      count: logs.length > 0 ? logs.length : undefined,
+      dot: logErrorCount > 0 || displayOpenCircuits > 0,
+      dotTone: 'danger',
+    },
+  ]
+
+  // Layer 2 Drilldown: Signers | Parity Verifier
+  $: signersSubTabs = [
+    { id: 'signers', label: $t('gateway.tabs.signers'), icon: 'key', count: signers.length },
+    {
+      id: 'parity',
+      label: $t('ia.deep.parity.label'),
+      icon: 'shield-check',
+      dot: parityVerified,
+      dotTone: 'success',
+    },
+  ]
+
+  // Layer 3 Drilldown: Live Logs | Workers | Proxies | Devices | Accounts
+  $: operationsSubTabs = [
     {
       id: 'logs',
       label: $t('gateway.tabs.logs'),
@@ -773,8 +824,11 @@ rpc.exports = {
       count: logs.length,
       dot: logErrorCount > 0,
       dotTone: 'danger',
-      separatorBefore: true,
     },
+    { id: 'workers', label: $t('gateway.tabs.workers'), icon: 'cpu', count: `${displayHealthyWorkers}/${displayTotalWorkers}` },
+    { id: 'proxies', label: $t('gateway.tabs.proxies'), icon: 'globe', count: `${displayHealthyProxies}/${proxies.length}` },
+    { id: 'devices', label: $t('gateway.tabs.devices'), icon: 'smartphone', count: devices.length },
+    { id: 'accounts', label: $t('gateway.tabs.accounts'), icon: 'shield', count: `${displayActiveAccounts}/${accounts.length}` },
   ]
 
   $: currentSdkSnippet = (() => {
@@ -788,14 +842,90 @@ rpc.exports = {
     return buildClientFallbackSnippet(sdkLang)
   })()
 
-  function handleGatewayTabChange(nextId) {
-    activeTab = nextId
-    if (nextId === 'logs') {
+  function activateGatewayView(nextTab, { syncDeep = true } = {}) {
+    let resolved = String(nextTab || 'routes').trim().toLowerCase()
+    if (resolved === 'operations') {
+      resolved = opsSubTab || 'logs'
+    }
+    if (resolved !== 'routes' && resolved !== 'signers' && resolved !== 'parity' && !OPS_TABS.includes(resolved)) {
+      resolved = 'routes'
+    }
+
+    activeTab = resolved
+    activeLayer = resolveLayerForTab(resolved)
+    if (resolved === 'signers' || resolved === 'parity') {
+      signersSubTab = resolved
+    } else if (OPS_TABS.includes(resolved)) {
+      opsSubTab = resolved
+    }
+
+    if (resolved === 'logs') {
       loadGatewayLogs()
-    } else if (nextId === 'workers') {
+    } else if (resolved === 'workers') {
       loadWorkersAndStatuses()
-    } else if (nextId === 'devices' || nextId === 'signers') {
+    } else if (resolved === 'devices' || resolved === 'signers') {
       void refreshDevicesShared()
+    }
+
+    if (syncDeep) {
+      const nextDeep = deepViewForTab(resolved)
+      lastSyncedDeepView = nextDeep
+      setDeepView(nextDeep)
+    }
+  }
+
+  function handleGatewayLayerChange(layerId) {
+    if (layerId === 'signers') {
+      activateGatewayView(signersSubTab || 'signers')
+    } else if (layerId === 'operations') {
+      activateGatewayView(opsSubTab || 'logs')
+    } else {
+      activateGatewayView('routes')
+    }
+  }
+
+  function openParityForRoute(flowId = '', signerId = '') {
+    pendingParityFlowId = String(flowId || '').trim()
+    pendingParitySignerId = String(signerId || '').trim()
+    activateGatewayView('parity')
+  }
+
+  async function handleParityPromoted() {
+    await loadAllData()
+  }
+
+  function handleParityOpenSigner(e) {
+    const targetId = String(e?.detail?.signerId || '').trim()
+    if (targetId) {
+      const found = signers.find((s) => s.id === targetId)
+      if (found) selectSigner(found)
+    }
+    activateGatewayView('signers')
+  }
+
+  function handleParityOpenRoute(e) {
+    const slug = String(e?.detail?.routeSlug || '').trim()
+    if (slug) {
+      const found = routes.find((r) => r.slug === slug)
+      if (found) selectRoute(found)
+    }
+    activateGatewayView('routes')
+  }
+
+  // Sync external navigation ($activeDeepView: 'routes' | 'signers' | 'parity' | 'operations')
+  $: if ($activeDeepView && $activeDeepView !== lastSyncedDeepView) {
+    const dv = $activeDeepView
+    if (dv === 'routes' || dv === 'signers' || dv === 'parity' || dv === 'operations') {
+      lastSyncedDeepView = dv
+      if (dv === 'routes' && activeTab !== 'routes') {
+        activateGatewayView('routes', { syncDeep: false })
+      } else if (dv === 'signers' && activeTab !== 'signers') {
+        activateGatewayView('signers', { syncDeep: false })
+      } else if (dv === 'parity' && activeTab !== 'parity') {
+        activateGatewayView('parity', { syncDeep: false })
+      } else if (dv === 'operations' && activeLayer !== 'operations') {
+        activateGatewayView(opsSubTab || 'logs', { syncDeep: false })
+      }
     }
   }
 
@@ -1007,7 +1137,7 @@ rpc.exports = {
           icon: 'shield-check',
           keywords: 'gateway proxy health check ip pool',
           run: () => {
-            activeTab = 'proxies'
+            activateGatewayView('proxies')
             handleCheckAllProxies()
           },
         },
@@ -2420,8 +2550,7 @@ rpc.exports = {
     if (slug) {
       logRouteFilter = slug
     }
-    activeTab = 'logs'
-    loadGatewayLogs()
+    activateGatewayView('logs')
   }
 
   // Live Route Tester
@@ -3369,7 +3498,7 @@ rpc.exports = {
     if (target) {
       selectRoute(target)
     }
-    activeTab = 'routes'
+    activateGatewayView('routes')
   }
 
   function getCachedPreviewForLog(rec) {
@@ -3747,7 +3876,7 @@ rpc.exports = {
     S.pendingPublishFlow = null
     gatewayHandoff.set(null)
     if (h.type === 'publish_flow' || h.flowId) {
-      activeTab = 'routes'
+      activateGatewayView('routes')
       openFlowPicker(h)
     }
   }
@@ -4160,20 +4289,38 @@ rpc.exports = {
     </MetricStrip>
   </div>
 
-  <!-- 3. Grouped 7-Tab Switcher Bar -->
+  <!-- 3. 3-Layer Progressive Navigation: Routes | Signers & Parity | Operations -->
   <div class="subtab-bar">
     <SegmentedTabs
-      items={gatewayTabs}
-      active={activeTab}
+      items={gatewayLayerTabs}
+      active={activeLayer}
       variant="underline"
       size="sm"
-      on:change={(e) => handleGatewayTabChange(e.detail.id)}
+      ariaLabel={$t('ia.pillars.gateway.label')}
+      on:change={(e) => handleGatewayLayerChange(e.detail.id)}
     />
   </div>
 
-  <!-- 4. Active Sub-tab Workspace -->
+  <!-- 4. Active Layer Workspace -->
   <div class="gw-body">
-    <!-- ==================== SUB-TAB 1: SERVICE ROUTES & LIVE TESTER ==================== -->
+    {#if activeLayer === 'signers'}
+      <DrilldownHeader
+        trail={[$t('ia.pillars.gateway.label'), $t('ia.deep.signers.label')]}
+        items={signersSubTabs}
+        active={signersSubTab}
+        on:change={(e) => activateGatewayView(e.detail.id)}
+      />
+    {:else if activeLayer === 'operations'}
+      <DrilldownHeader
+        trail={[$t('ia.pillars.gateway.label'), $t('ia.deep.operations.label')]}
+        items={operationsSubTabs}
+        active={opsSubTab}
+        on:change={(e) => activateGatewayView(e.detail.id)}
+      />
+    {/if}
+
+    <div class="gw-layer-pane">
+    <!-- ==================== LAYER 1: SERVICE ROUTES & LIVE TESTER ==================== -->
     {#if activeTab === 'routes'}
       <SplitPane direction="horizontal" initialSize={30} minPrimary={22} minSecondary={52} storageKey="cap.gateway.routes.hsplit">
         <!-- Left: Published Routes + Flow Picker -->
@@ -4186,20 +4333,20 @@ rpc.exports = {
                 placeholder={$t('gateway.routes.searchPlaceholder')}
               />
             </div>
-            <Button variant="primary" size="xs" icon="plus" on:click={createNewRoute}>
-              {$t('gateway.routes.newRoute')}
-            </Button>
             <Button
-              variant="secondary"
+              variant="primary"
               size="xs"
-              icon="activity"
+              icon="plus"
               active={showFlowPicker}
               on:click={() => {
                 if (showFlowPicker) showFlowPicker = false
                 else openFlowPicker()
               }}
             >
-              {$t('gateway.routes.fromFlow')}
+              {$t('gateway.routes.publishCapturedFlow')}
+            </Button>
+            <Button variant="secondary" size="xs" icon="plus" on:click={createNewRoute}>
+              {$t('gateway.routes.newRoute')}
             </Button>
             {#if $activeWorkspace}
               <button
@@ -4271,11 +4418,11 @@ rpc.exports = {
                 description={$t('gateway.routes.emptyDesc')}
                 compact
               >
-                <Button variant="primary" size="xs" icon="plus" on:click={createNewRoute}>
-                  {$t('gateway.routes.newRoute')}
+                <Button variant="primary" size="xs" icon="plus" on:click={() => openFlowPicker()}>
+                  {$t('gateway.routes.publishCapturedFlow')}
                 </Button>
-                <Button variant="secondary" size="xs" icon="activity" on:click={() => openFlowPicker()}>
-                  {$t('gateway.routes.fromFlow')}
+                <Button variant="secondary" size="xs" icon="plus" on:click={createNewRoute}>
+                  {$t('gateway.routes.newRoute')}
                 </Button>
               </EmptyState>
             {:else}
@@ -4981,6 +5128,16 @@ rpc.exports = {
                         <span>{$t('gateway.routes.editor.sourceFlow')}: {rSourceFlowId.slice(0, 8)}</span>
                         <Icon name="external-link" size={9} />
                       </button>
+                    {/if}
+                    {#if rSourceFlowId || rSignerId}
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        icon="shield-check"
+                        on:click={() => openParityForRoute(rSourceFlowId, rSignerId)}
+                      >
+                        {$t('gateway.routes.verifyParity')}
+                      </Button>
                     {/if}
                   </div>
                   <div class="editor-head-actions">
@@ -5826,11 +5983,11 @@ rpc.exports = {
               title={$t('gateway.routes.noSelectionTitle')}
               description={$t('gateway.routes.noSelectionDesc')}
             >
-              <Button variant="primary" size="sm" icon="plus" on:click={createNewRoute}>
-                {$t('gateway.routes.newRoute')}
+              <Button variant="primary" size="sm" icon="plus" on:click={() => openFlowPicker()}>
+                {$t('gateway.routes.publishCapturedFlow')}
               </Button>
-              <Button variant="secondary" size="sm" icon="activity" on:click={() => openFlowPicker()}>
-                {$t('gateway.routes.fromFlow')}
+              <Button variant="secondary" size="sm" icon="plus" on:click={createNewRoute}>
+                {$t('gateway.routes.newRoute')}
               </Button>
             </EmptyState>
           {/if}
@@ -6487,7 +6644,19 @@ rpc.exports = {
         </div>
       </div>
 
-    <!-- ==================== SUB-TAB 4: SIGNER PROVIDERS ==================== -->
+    <!-- ==================== LAYER 2B: SIGNATURE PARITY VERIFIER ==================== -->
+    {:else if activeTab === 'parity'}
+      <ParityVerifierPane
+        {pendingParityFlowId}
+        pendingSignerId={pendingParitySignerId}
+        {signers}
+        {activeBaseUrl}
+        on:promoted={handleParityPromoted}
+        on:openSigner={handleParityOpenSigner}
+        on:openRoute={handleParityOpenRoute}
+      />
+
+    <!-- ==================== LAYER 2A: SIGNER PROVIDERS ==================== -->
     {:else if activeTab === 'signers'}
       <SplitPane direction="horizontal" initialSize={28} minPrimary={22} minSecondary={54} storageKey="cap.gateway.signers.hsplit">
         <!-- Left: Signers List -->
@@ -6669,7 +6838,7 @@ rpc.exports = {
                     <div class="pool-bind-box">
                       <div class="label-row">
                         <span class="f-label">{$t('gateway.signers.editor.workerPool')}</span>
-                        <button type="button" class="mini-link" on:click={() => { activeTab = 'workers'; loadWorkersAndStatuses() }}>
+                        <button type="button" class="mini-link" on:click={() => activateGatewayView('workers')}>
                           {$t('gateway.signers.editor.manageWorkers')} →
                         </button>
                       </div>
@@ -8096,6 +8265,7 @@ rpc.exports = {
         </div>
       </div>
     {/if}
+    </div>
   </div>
 </div>
 
@@ -8320,6 +8490,14 @@ rpc.exports = {
 
   /* ==================== Main Workspace Body ==================== */
   .gw-body {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .gw-layer-pane {
     flex: 1;
     min-height: 0;
     overflow: hidden;

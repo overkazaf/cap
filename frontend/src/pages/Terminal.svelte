@@ -45,13 +45,24 @@
     typeof navigator !== 'undefined' &&
     /Win/i.test(navigator.platform || navigator.userAgent || '')
 
+  const PRESETS_PREF_KEY = 'cap.ui.terminal.presetsExpanded'
+
+  function readInitialPresetsOpen() {
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem(PRESETS_PREF_KEY) === '1'
+    } catch (_) {
+      return false
+    }
+  }
+
   let promptEl
   let viewportEl
   let mounted = false
   let lastAutoScrollKey = ''
   let lastRunningTabKey = ''
   let proxyPort = '8080'
-  let userToggledPresets = false
+  let showPresets = readInitialPresetsOpen()
+  let userToggledPresets = showPresets
   let savingTranscript = false
 
   function parsePortFromSettings(s) {
@@ -107,7 +118,6 @@
   $: isZh = $locale === 'zh-CN'
   $: tabs = $terminalState.tabs
   $: activeTabId = $terminalState.activeTabId
-  $: showPresets = $terminalState.showPresets
   $: wordWrap = $terminalState.wordWrap
   $: activeTab = $activeTerminalTab
   $: tabItems = tabs.map((tab) => ({
@@ -185,6 +195,7 @@
   function executeCommand(rawCmd, targetTabId = activeTabId) {
     const clean = String(rawCmd || '').trim()
     if (clean && showPresets && !userToggledPresets) {
+      showPresets = false
       toggleTerminalPresets(false)
     }
     return executeTerminalCommand(rawCmd, targetTabId).then((res) => {
@@ -197,7 +208,11 @@
 
   function handleTogglePresets() {
     userToggledPresets = true
-    toggleTerminalPresets()
+    showPresets = !showPresets
+    try {
+      localStorage.setItem(PRESETS_PREF_KEY, showPresets ? '1' : '0')
+    } catch (_) {}
+    toggleTerminalPresets(showPresets)
   }
 
   async function stopActiveCommand(targetTabId = activeTabId) {
@@ -365,9 +380,7 @@
   onMount(() => {
     mounted = true
     ensureDefaultTerminalTab()
-    if (activeTab?.blocks?.length > 0 && showPresets && !userToggledPresets) {
-      toggleTerminalPresets(false)
-    }
+    toggleTerminalPresets(showPresets)
     loadTerminalSettings()
     window.addEventListener('keydown', handleGlobalKey)
     scrollToBottom()

@@ -24,6 +24,8 @@
   /** @type {Array<{ id: string, label: string, icon?: string, badge?: number|string|boolean }>} */
   export let tabs = []
   export let activeTab = ''
+  export let depthHint = ''
+  export let copilotModule = ''
   export let nextStageId = ''
   export let nextStageLabel = ''
   export let onSelectTab = null
@@ -37,6 +39,7 @@
       case 'recon':
         return '01'
       case 'flows':
+      case 'intercept':
       case 'rules':
       case 'plugins':
         return '02'
@@ -45,6 +48,7 @@
       case 'trace':
       case 're-defense':
         return '03'
+      case 're-restore':
       case 're-emulate':
       case 're-crypto':
         return '04'
@@ -94,7 +98,8 @@
     }
   })
 
-  $: guideKey = resolveGuideKey(activeTab, stageNumber)
+  $: effectiveCopilotModule = String(copilotModule || activeTab || '').trim()
+  $: guideKey = resolveGuideKey(effectiveCopilotModule || activeTab, stageNumber)
   $: stageGuide = STAGE_GUIDES[guideKey] || null
   $: guideOpen = Boolean(stageGuide && $onboardingState?.stageGuideOpen?.[guideKey])
   $: resolvedNextLabel = nextStageLabel || $t('ui.nextStage') || $t('pipeline.shell.nextStageFallback')
@@ -113,6 +118,13 @@
           on:change={(e) => handleSelectTab(e.detail.id)}
         />
       {/if}
+
+      {#if depthHint}
+        <span class="stage-depth-crumb" title={depthHint}>
+          <Icon name="chevron-right" size={11} />
+          <span class="stage-depth-label">{depthHint}</span>
+        </span>
+      {/if}
     </div>
 
     <div class="stage-bar-right">
@@ -121,10 +133,10 @@
         class="copilot-ghost-btn"
         class:running={$copilotRunning}
         title={$t('copilot.summon.tooltip', {
-          module: $t(`copilot.modules.${normalizeCopilotModule(activeTab)}`),
+          module: $t(`copilot.modules.${normalizeCopilotModule(effectiveCopilotModule)}`),
           mod: MOD_LABEL,
         })}
-        on:click={() => openAICopilot({ caseId: $activeRECase?.id || '', module: activeTab })}
+        on:click={() => openAICopilot({ caseId: $activeRECase?.id || '', module: effectiveCopilotModule })}
       >
         <Icon name="sparkles" size={12} />
         <span>{$t('copilot.summon.label')}</span>
@@ -247,6 +259,7 @@
   .stage-bar-left {
     display: flex;
     align-items: center;
+    gap: 6px;
     min-width: 0;
     flex: 1;
     overflow-x: auto;
@@ -255,6 +268,22 @@
 
   .stage-bar-left::-webkit-scrollbar {
     display: none;
+  }
+
+  .stage-depth-crumb {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+    padding-left: 2px;
+  }
+
+  .stage-depth-label {
+    color: var(--text-secondary);
   }
 
   .stage-bar-right {

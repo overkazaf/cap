@@ -10,8 +10,11 @@
     getPageMeta,
     stageSubTabs,
     setStageSubTab,
-    pipelineHubTab,
+    activeDeepView,
+    setDeepView,
+    getDeepViewMeta,
   } from './lib/navigation.js'
+  import { reLabState, reLabHandoff } from './lib/reLabState.js'
   import { pipelineIntakeRunning } from './lib/pipelineState.js'
   import { openPalette, togglePalette } from './lib/commandPalette.js'
   import { hasPrimaryMod, isEditableTarget, MOD_LABEL } from './lib/shortcuts.js'
@@ -38,6 +41,8 @@
   import TargetBreakthroughDrawer from './components/TargetBreakthroughDrawer.svelte'
   import WorkspaceSwitcher from './components/WorkspaceSwitcher.svelte'
   import StageShell from './components/StageShell.svelte'
+  import DrilldownHeader from './components/ui/DrilldownHeader.svelte'
+  import MarketplacePanel from './components/MarketplacePanel.svelte'
   import PremiumPlaceholderPanel from './components/PremiumPlaceholderPanel.svelte'
   import OnboardingWelcomeModal from './components/OnboardingWelcomeModal.svelte'
   import OnboardingTour from './components/OnboardingTour.svelte'
@@ -323,23 +328,49 @@
     }
   }
 
+  function resolveActiveSpecialistModule(pageId, subTabs, deepView) {
+    const deep = String(deepView || '').trim()
+    if (pageId === 'capture-hub') {
+      const tab = subTabs?.['capture-hub'] || 'flows'
+      if (tab === 'intercept') {
+        return ['rules', 'recon', 'plugins'].includes(deep) ? deep : 'rules'
+      }
+      return tab
+    }
+    if (pageId === 'reverse-hub') {
+      const tab = subTabs?.['reverse-hub'] || 're-static'
+      if (tab === 're-static') {
+        return deep === 'trace' || deep === 're-defense' ? deep : 're-static'
+      }
+      if (tab === 're-restore') {
+        return deep === 're-crypto' ? 're-crypto' : 're-emulate'
+      }
+      return tab
+    }
+    if (pageId === 'publish-hub') {
+      return subTabs?.['publish-hub'] || 'gateway'
+    }
+    return pageId
+  }
+
   function resolveNoteModule(pageId) {
-    let mod = pageId
-    if (pageId === 'capture-hub') mod = $stageSubTabs?.['capture-hub'] || 'flows'
-    else if (pageId === 'reverse-hub') mod = $stageSubTabs?.['reverse-hub'] || 're-static'
-    else if (pageId === 'publish-hub') mod = $stageSubTabs?.['publish-hub'] || 'gateway'
+    const mod = resolveActiveSpecialistModule(pageId, $stageSubTabs, $activeDeepView)
     return RE_MODULES.includes(mod) ? mod : 'general'
   }
 
   function resolveCopilotModule(pageId) {
-    if (pageId === 'capture-hub') return $stageSubTabs?.['capture-hub'] || 'flows'
-    if (pageId === 'reverse-hub') return $stageSubTabs?.['reverse-hub'] || 're-static'
-    if (pageId === 'publish-hub') return $stageSubTabs?.['publish-hub'] || 'gateway'
-    if (pageId === 'pipeline' || pageId === 'terminal' || pageId === 'rules' || pageId === 'plugins' || pageId === 'settings') {
-      return pageId
+    const mod = resolveActiveSpecialistModule(pageId, $stageSubTabs, $activeDeepView)
+    if (
+      mod === 'pipeline' ||
+      mod === 'terminal' ||
+      mod === 'rules' ||
+      mod === 'plugins' ||
+      mod === 'settings' ||
+      RE_MODULES.includes(mod)
+    ) {
+      return mod
     }
-    const noteMod = resolveNoteModule(pageId)
-    return noteMod === 'general' ? 'pipeline' : noteMod
+    return 'pipeline'
   }
 
   function openCurrentModuleCopilot() {
@@ -560,34 +591,137 @@
   $: activeReverseTab = $stageSubTabs?.['reverse-hub'] || 're-static'
   $: activePublishTab = $stageSubTabs?.['publish-hub'] || 'gateway'
 
+  $: activeInterceptDeepView = ['rules', 'recon', 'plugins'].includes($activeDeepView)
+    ? $activeDeepView
+    : 'rules'
+  $: activeStaticDeepView = ['static-binary', 'static-jadx', 'trace', 're-defense'].includes($activeDeepView)
+    ? $activeDeepView
+    : 'static-binary'
+  $: activeRestoreDeepView = ['re-emulate', 're-crypto'].includes($activeDeepView)
+    ? $activeDeepView
+    : 're-emulate'
+
+  // Keep Stage 03 Static DrilldownHeader in sync with external RELab handoffs (e.g. JADX jump)
+  $: if ($currentPage === 'reverse-hub' && activeReverseTab === 're-static' && $reLabHandoff) {
+    if ($reLabHandoff.subTab === 'jadx' && $activeDeepView !== 'static-jadx') {
+      setDeepView('static-jadx')
+    } else if ($reLabHandoff.subTab === 'native' && $activeDeepView !== 'static-binary') {
+      setDeepView('static-binary')
+    }
+  }
+
+  // Sync direct deep-view navigation ('static-jadx' / 'static-binary') into RELab without clobbering active handoffs
+  $: if ($currentPage === 'reverse-hub' && activeReverseTab === 're-static' && !$reLabHandoff) {
+    if (activeStaticDeepView === 'static-jadx' && reLabState.subTab !== 'jadx') {
+      reLabState.subTab = 'jadx'
+      reLabState.lastStaticTab = 'jadx'
+      reLabHandoff.set({ ts: Date.now(), subTab: 'jadx' })
+    } else if (activeStaticDeepView === 'static-binary' && reLabState.subTab !== 'native') {
+      reLabState.subTab = 'native'
+      reLabState.lastStaticTab = 'native'
+      reLabHandoff.set({ ts: Date.now(), subTab: 'native' })
+    }
+  }
+
+  function handleSelectStaticDeepView(viewId) {
+    setDeepView(viewId)
+    if (viewId === 'static-jadx') {
+      reLabState.subTab = 'jadx'
+      reLabState.lastStaticTab = 'jadx'
+      reLabHandoff.set({ ts: Date.now(), subTab: 'jadx' })
+    } else if (viewId === 'static-binary') {
+      reLabState.subTab = 'native'
+      reLabState.lastStaticTab = 'native'
+      reLabHandoff.set({ ts: Date.now(), subTab: 'native' })
+    }
+  }
+
   $: captureHubTabs = [
-    { id: 'flows', label: $t('common.nav.pages.flows.label'), icon: 'activity', badge: flowCount > 0 ? formatCount(flowCount) : '' },
-    { id: 'capture', label: $t('common.nav.pages.capture.label'), icon: 'radio', badge: proxyRunning },
-    { id: 'rules', label: $t('common.nav.pages.rules.label'), icon: 'sliders', badge: pendingBreakpoints > 0 ? pendingBreakpoints : (activeRuleCount > 0 ? activeRuleCount : '') },
-    { id: 'recon', label: $t('common.nav.pages.recon.label'), icon: 'radar', badge: reconRunning },
-    { id: 'plugins', label: $t('common.nav.pages.plugins.label'), icon: 'puzzle' },
-  ]
-  $: reverseHubTabs = [
-    { id: 're-static', label: $t('common.nav.pages.re-static.label'), icon: 'file-code' },
-    { id: 'frida', label: $t('common.nav.pages.frida.label'), icon: 'zap', badge: fridaRunning },
-    { id: 'trace', label: $t('common.nav.pages.trace.label'), icon: 'git-branch' },
-    { id: 're-emulate', label: $t('common.nav.pages.re-emulate.label'), icon: 'cpu', badge: reJobRunning },
-    { id: 're-crypto', label: $t('common.nav.pages.re-crypto.label'), icon: 'key' },
-    { id: 're-defense', label: $t('common.nav.pages.re-defense.label'), icon: 'shield' },
-    { id: 'pro-deobf', label: $t('common.nav.pages.pro-deobf.label'), icon: 'cpu', badge: 'PRO' },
-  ]
-  $: publishHubTabs = [
-    { id: 'gateway', label: $t('common.nav.pages.gateway.label'), icon: 'globe', badge: gatewayRunning },
-    { id: 'terminal', label: $t('common.nav.pages.terminal.label'), icon: 'terminal' },
-    { id: 'pro-cluster', label: $t('common.nav.pages.pro-cluster.label'), icon: 'globe', badge: 'PRO' },
+    { id: 'capture', label: $t('ia.pillars.connect.label'), icon: 'radio', badge: proxyRunning },
+    { id: 'flows', label: $t('ia.pillars.traffic.label'), icon: 'activity', badge: flowCount > 0 ? formatCount(flowCount) : '' },
+    {
+      id: 'intercept',
+      label: $t('ia.pillars.intercept.label'),
+      icon: 'sliders',
+      badge: pendingBreakpoints > 0
+        ? pendingBreakpoints
+        : (reconRunning ? true : (activeRuleCount > 0 ? activeRuleCount : '')),
+    },
   ]
 
+  $: interceptDeepTabs = [
+    {
+      id: 'rules',
+      label: $t('ia.deep.rules.label'),
+      icon: 'sliders',
+      count: pendingBreakpoints > 0 ? pendingBreakpoints : (activeRuleCount > 0 ? activeRuleCount : undefined),
+    },
+    {
+      id: 'recon',
+      label: $t('ia.deep.recon.label'),
+      icon: 'radar',
+      dot: reconRunning,
+      dotTone: 'success',
+      pulse: reconRunning,
+    },
+    { id: 'plugins', label: $t('ia.deep.plugins.label'), icon: 'puzzle' },
+  ]
+
+  $: reverseHubTabs = [
+    { id: 're-static', label: $t('ia.pillars.static.label'), icon: 'file-code' },
+    { id: 'frida', label: $t('ia.pillars.dynamic.label'), icon: 'zap', badge: fridaRunning },
+    { id: 're-restore', label: $t('ia.pillars.restore.label'), icon: 'cpu', badge: reJobRunning },
+  ]
+
+  $: staticDeepTabs = [
+    { id: 'static-binary', label: $t('ia.deep.staticBinary.label'), icon: 'cpu' },
+    { id: 'static-jadx', label: $t('ia.deep.staticJadx.label'), icon: 'file-code' },
+    { id: 'trace', label: $t('ia.deep.trace.label'), icon: 'git-branch' },
+    { id: 're-defense', label: $t('ia.deep.reDefense.label'), icon: 'shield' },
+  ]
+
+  $: restoreDeepTabs = [
+    {
+      id: 're-emulate',
+      label: $t('ia.deep.reEmulate.label'),
+      icon: 'cpu',
+      dot: reJobRunning,
+      dotTone: 'success',
+      pulse: reJobRunning,
+    },
+    { id: 're-crypto', label: $t('ia.deep.reCrypto.label'), icon: 'key' },
+  ]
+
+  $: publishHubTabs = [
+    { id: 'gateway', label: $t('ia.pillars.gateway.label'), icon: 'globe', badge: gatewayRunning },
+    { id: 'terminal', label: $t('ia.pillars.terminal.label'), icon: 'terminal' },
+  ]
+
+  $: captureDepthHint = activeCaptureTab === 'intercept'
+    ? $t(getDeepViewMeta(activeInterceptDeepView)?.labelKey || 'ia.deep.rules.label')
+    : ''
+  $: captureCopilotModule = activeCaptureTab === 'intercept' ? activeInterceptDeepView : activeCaptureTab
+
+  $: reverseDepthHint = activeReverseTab === 're-static'
+    ? $t(getDeepViewMeta(activeStaticDeepView)?.labelKey || 'ia.deep.staticBinary.label')
+    : (activeReverseTab === 're-restore'
+      ? $t(getDeepViewMeta(activeRestoreDeepView)?.labelKey || 'ia.deep.reEmulate.label')
+      : '')
+  $: reverseCopilotModule = activeReverseTab === 're-static'
+    ? (activeStaticDeepView === 'trace' || activeStaticDeepView === 're-defense' ? activeStaticDeepView : 're-static')
+    : (activeReverseTab === 're-restore' ? activeRestoreDeepView : 'frida')
+
+  $: publishDepthHint = activePublishTab === 'gateway' && $activeDeepView === 'parity'
+    ? $t('ia.deep.parity.label')
+    : ''
+
   $: paletteCommands = [
-    ...PAGES.map((p) => {
+    ...PAGES.filter((p) => p.group === 'primary' || p.group === 'footer').map((p) => {
       const label = $t(p.labelKey)
       return {
         id: `nav:${p.id}`,
         label: $t('common.palette.commands.goTo', { label }),
+        subtitle: $t(p.subtitleKey),
         category: $t('common.palette.categories.workspaces'),
         icon: p.icon,
         shortcut: p.shortcut ? ['Mod', p.shortcut] : undefined,
@@ -598,13 +732,19 @@
     }),
     ...SUB_TOOLS.map((tool) => {
       const label = $t(tool.labelKey)
+      const crumb = Array.isArray(tool.breadcrumbKeys) && tool.breadcrumbKeys.length > 0
+        ? tool.breadcrumbKeys.map((k) => $t(k)).join(' / ')
+        : ''
       return {
         id: `tool:${tool.id}`,
         label: $t('common.palette.commands.goTo', { label }),
-        category: $t('common.palette.categories.subtools'),
+        subtitle: crumb,
+        category: tool.group === 'explore'
+          ? $t('ia.progressive.paletteExploreCategory')
+          : $t('ia.progressive.paletteDeepCategory'),
         icon: tool.icon,
         shortcut: tool.shortcut ? ['Mod', tool.shortcut] : undefined,
-        keywords: `${tool.id} ${tool.stageId} ${label} ${$t(tool.titleKey)} ${$t(tool.subtitleKey)}`,
+        keywords: `${tool.id} ${tool.stageId} ${tool.deepView || ''} ${tool.keywords || ''} ${label} ${crumb} ${$t(tool.titleKey)} ${$t(tool.subtitleKey)}`,
         badge: tool.stageNum,
         run: () => navigate(tool.id),
       }
@@ -704,10 +844,7 @@
       icon: 'columns',
       keywords: 'harness multi model compare consensus writeup arxiv paper 多模型 对比 共识 报告 论文',
       badge: $reHarnessRunning ? $t('reHarness.status.running') : '',
-      run: () => {
-        pipelineHubTab.set('harness')
-        navigate('pipeline')
-      },
+      run: () => navigate('harness'),
     },
     {
       id: 're-skills:manage',
@@ -1230,6 +1367,51 @@
               <div class="util-divider" aria-hidden="true"></div>
 
               <div class="util-section">
+                <div class="util-section-label">{$t('ia.progressive.exploreMore')}</div>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="util-menu-item"
+                  on:click={() => {
+                    utilityMenuOpen = false
+                    navigate('marketplace')
+                  }}
+                >
+                  <Icon name="box" size={13} />
+                  <span class="util-item-label">{$t('ia.deep.marketplace.label')}</span>
+                  <span class="util-item-badge">{$t('ia.progressive.previewBadge')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="util-menu-item"
+                  on:click={() => {
+                    utilityMenuOpen = false
+                    navigate('pro-deobf')
+                  }}
+                >
+                  <Icon name="cpu" size={13} />
+                  <span class="util-item-label">{$t('ia.deep.proDeobf.label')}</span>
+                  <span class="util-item-badge is-pro">{$t('ia.progressive.proPreviewBadge')}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="util-menu-item"
+                  on:click={() => {
+                    utilityMenuOpen = false
+                    navigate('pro-cluster')
+                  }}
+                >
+                  <Icon name="globe" size={13} />
+                  <span class="util-item-label">{$t('ia.deep.proCluster.label')}</span>
+                  <span class="util-item-badge is-pro">{$t('ia.progressive.proPreviewBadge')}</span>
+                </button>
+              </div>
+
+              <div class="util-divider" aria-hidden="true"></div>
+
+              <div class="util-section">
                 <div class="util-section-label">{$t('common.palette.categories.links')}</div>
                 <button
                   type="button"
@@ -1269,21 +1451,35 @@
       {:else if $currentPage === 'capture-hub'}
         <StageShell
           stageNumber="02"
-          stageTitle={$t('common.nav.pages.capture-hub.title')}
+          stageTitle={$t('ia.stages.capture.full')}
           tabs={captureHubTabs}
           activeTab={activeCaptureTab}
+          depthHint={captureDepthHint}
+          copilotModule={captureCopilotModule}
           nextStageId="reverse-hub"
-          nextStageLabel={$t('common.nav.stages.nextToReverseHub')}
+          nextStageLabel={$t('ia.stages.analyze.full')}
           onSelectTab={(id) => setStageSubTab('capture-hub', id)}
         >
           {#if activeCaptureTab === 'capture'}
             <Capture />
-          {:else if activeCaptureTab === 'rules'}
-            <Rules />
-          {:else if activeCaptureTab === 'recon'}
-            <Recon />
-          {:else if activeCaptureTab === 'plugins'}
-            <Plugins />
+          {:else if activeCaptureTab === 'intercept'}
+            <div class="pillar-stage">
+              <DrilldownHeader
+                trail={[$t('ia.stages.capture.full'), $t('ia.pillars.intercept.label')]}
+                items={interceptDeepTabs}
+                active={activeInterceptDeepView}
+                on:change={(e) => setDeepView(e.detail.id)}
+              />
+              <div class="pillar-body">
+                {#if activeInterceptDeepView === 'recon'}
+                  <Recon />
+                {:else if activeInterceptDeepView === 'plugins'}
+                  <Plugins />
+                {:else}
+                  <Rules />
+                {/if}
+              </div>
+            </div>
           {:else}
             <Flows />
           {/if}
@@ -1291,47 +1487,104 @@
       {:else if $currentPage === 'reverse-hub'}
         <StageShell
           stageNumber="03"
-          stageTitle={$t('common.nav.pages.reverse-hub.title')}
+          stageTitle={$t('ia.stages.analyze.full')}
           tabs={reverseHubTabs}
           activeTab={activeReverseTab}
+          depthHint={reverseDepthHint}
+          copilotModule={reverseCopilotModule}
           nextStageId="publish-hub"
-          nextStageLabel={$t('common.nav.stages.nextToPublishHub')}
+          nextStageLabel={$t('ia.stages.publish.full')}
           onSelectTab={(id) => setStageSubTab('reverse-hub', id)}
         >
           {#if activeReverseTab === 'frida'}
             <Frida />
-          {:else if activeReverseTab === 'trace'}
-            <DeepTrace />
-          {:else if activeReverseTab === 're-emulate'}
-            <RELab section="re-emulate" />
-          {:else if activeReverseTab === 're-crypto'}
-            <RELab section="re-crypto" />
-          {:else if activeReverseTab === 're-defense'}
-            <RELab section="re-defense" />
-          {:else if activeReverseTab === 'pro-deobf'}
-            <PremiumPlaceholderPanel moduleId="pro-deobf" />
+          {:else if activeReverseTab === 're-restore'}
+            <div class="pillar-stage">
+              <DrilldownHeader
+                trail={[$t('ia.stages.analyze.full'), $t('ia.pillars.restore.label')]}
+                items={restoreDeepTabs}
+                active={activeRestoreDeepView}
+                on:change={(e) => setDeepView(e.detail.id)}
+              />
+              <div class="pillar-body">
+                {#if activeRestoreDeepView === 're-crypto'}
+                  <RELab section="re-crypto" />
+                {:else}
+                  <RELab section="re-emulate" />
+                {/if}
+              </div>
+            </div>
           {:else}
-            <RELab section="re-static" />
+            <div class="pillar-stage">
+              <DrilldownHeader
+                trail={[$t('ia.stages.analyze.full'), $t('ia.pillars.static.label')]}
+                items={staticDeepTabs}
+                active={activeStaticDeepView}
+                on:change={(e) => handleSelectStaticDeepView(e.detail.id)}
+              />
+              <div class="pillar-body">
+                {#if activeStaticDeepView === 'trace'}
+                  <DeepTrace />
+                {:else if activeStaticDeepView === 're-defense'}
+                  <RELab section="re-defense" />
+                {:else}
+                  <RELab section="re-static" />
+                {/if}
+              </div>
+            </div>
           {/if}
         </StageShell>
       {:else if $currentPage === 'publish-hub'}
         <StageShell
           stageNumber="04"
-          stageTitle={$t('common.nav.pages.publish-hub.title')}
+          stageTitle={$t('ia.stages.publish.full')}
           tabs={publishHubTabs}
           activeTab={activePublishTab}
+          depthHint={publishDepthHint}
+          copilotModule={activePublishTab}
           nextStageId="pipeline"
-          nextStageLabel={$t('common.nav.stages.backToOverview')}
+          nextStageLabel={$t('ia.stages.start.full')}
           onSelectTab={(id) => setStageSubTab('publish-hub', id)}
         >
           {#if activePublishTab === 'terminal'}
             <Terminal />
-          {:else if activePublishTab === 'pro-cluster'}
-            <PremiumPlaceholderPanel moduleId="pro-cluster" />
           {:else}
             <Gateway />
           {/if}
         </StageShell>
+      {:else if $currentPage === 'marketplace'}
+        <div class="pillar-stage">
+          <DrilldownHeader
+            trail={[$t('ia.stages.explore.full'), $t('ia.deep.marketplace.label')]}
+            backLabel={$t('ia.progressive.backToStart')}
+            on:back={() => navigate('pipeline')}
+          />
+          <div class="pillar-body">
+            <MarketplacePanel />
+          </div>
+        </div>
+      {:else if $currentPage === 'pro-deobf'}
+        <div class="pillar-stage">
+          <DrilldownHeader
+            trail={[$t('ia.stages.explore.full'), $t('ia.deep.proDeobf.label')]}
+            backLabel={$t('ia.progressive.backToStart')}
+            on:back={() => navigate('pipeline')}
+          />
+          <div class="pillar-body">
+            <PremiumPlaceholderPanel moduleId="pro-deobf" />
+          </div>
+        </div>
+      {:else if $currentPage === 'pro-cluster'}
+        <div class="pillar-stage">
+          <DrilldownHeader
+            trail={[$t('ia.stages.explore.full'), $t('ia.deep.proCluster.label')]}
+            backLabel={$t('ia.progressive.backToStart')}
+            on:back={() => navigate('pipeline')}
+          />
+          <div class="pillar-body">
+            <PremiumPlaceholderPanel moduleId="pro-cluster" />
+          </div>
+        </div>
       {:else if $currentPage === 'settings'}
         <Settings />
       {/if}
@@ -2218,6 +2471,31 @@
     color: var(--text-primary);
   }
 
+  .util-item-label {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .util-item-badge {
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .util-item-badge.is-pro {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
   /* ==================== Workspace Viewport ==================== */
   .workspace {
     flex: 1;
@@ -2227,6 +2505,30 @@
     display: flex;
     flex-direction: column;
     background: var(--bg-app);
+  }
+
+  .pillar-stage {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .pillar-body {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .pillar-body > :global(*) {
+    flex: 1;
+    min-height: 0;
   }
 
   /* ==================== Bottom Status Bar ==================== */

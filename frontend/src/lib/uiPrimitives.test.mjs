@@ -52,7 +52,7 @@ import {
   setWorkbenchDevices,
   resetWorkbenchDeviceCache,
 } from './workbenchContext.js'
-import { currentPage, stageSubTabs, pipelineHubTab } from './navigation.js'
+import { currentPage, stageSubTabs, pipelineHubTab, activeDeepView } from './navigation.js'
 import { fridaState, fridaHandoff } from './fridaState.js'
 import { reLabState, reLabHandoff } from './reLabState.js'
 import { gatewayState, gatewayHandoff } from './gatewayState.js'
@@ -89,6 +89,7 @@ const EXPECTED_UI_COMPONENTS = [
   'SearchInput.svelte',
   'MetricStrip.svelte',
   'ToggleSwitch.svelte',
+  'DrilldownHeader.svelte',
 ]
 
 const GRAPHICAL_EMOJI_OR_DINGBAT_RE = /(?:\p{Emoji_Presentation}|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}])/u
@@ -555,7 +556,8 @@ test('reHandoff wrappers update exact stores and auto-collapse fullscreen AI ove
     assert.deepEqual(get(aiSwarmExpandedPane), { type: 'graph' })
     assert.equal(reLabState.cryptoInput, 'deadbeef')
     assert.equal(reLabState.cryptoInputEncoding, 'hex')
-    assert.equal(get(stageSubTabs)['reverse-hub'], 're-crypto')
+    assert.equal(get(stageSubTabs)['reverse-hub'], 're-restore')
+    assert.equal(get(activeDeepView), 're-crypto')
 
     // 3. DeepTrace
     handoffToDeepTrace({
@@ -570,7 +572,8 @@ test('reHandoff wrappers update exact stores and auto-collapse fullscreen AI ove
     assert.equal(dt?.method, 'POST')
     assert.deepEqual(dt?.signParams, ['x-sign'])
     assert.deepEqual(dt?.searchKeywords, ['/v1/sign', 'api.demo.test'])
-    assert.equal(get(stageSubTabs)['reverse-hub'], 'trace')
+    assert.equal(get(stageSubTabs)['reverse-hub'], 're-static')
+    assert.equal(get(activeDeepView), 'trace')
 
     // 4. Static RE
     handoffToStaticRE({ subTab: 'jadx', apkPath: '/tmp/target.apk', jadxSearchQuery: 'signRequest' })
@@ -591,14 +594,16 @@ test('reHandoff wrappers update exact stores and auto-collapse fullscreen AI ove
     assert.equal(reconState.target, 'https://api.demo.test')
     assert.equal(get(reconHandoff)?.tab, 'site')
     assert.equal(get(currentPage), 'capture-hub')
-    assert.equal(get(stageSubTabs)['capture-hub'], 'recon')
+    assert.equal(get(stageSubTabs)['capture-hub'], 'intercept')
+    assert.equal(get(activeDeepView), 'recon')
 
     // 7. 3D Blackboard
     handoffTo3DBlackboard({ caseId: '' })
     assert.equal(get(notebookTab), 'blackboard3d')
     assert.equal(get(notebookPreferredTab), 'blackboard3d')
     assert.equal(get(currentPage), 'pipeline')
-    assert.equal(get(pipelineHubTab), 'notebook')
+    assert.equal(get(pipelineHubTab), 'cases')
+    assert.equal(get(activeDeepView), 'notebook')
 
     // 8. Note Drawer
     handoffToNote({ tab: 'artifact', label: 'Sign Key', value: '0x1234', module: 're-crypto' })
@@ -627,7 +632,8 @@ test('reHandoff wrappers update exact stores and auto-collapse fullscreen AI ove
 
     const emuRes = dispatchREHandoff('emulate', { binaryPath: '/tmp/libsign.so' })
     assert.equal(emuRes.ok, true)
-    assert.equal(get(stageSubTabs)['reverse-hub'], 're-emulate')
+    assert.equal(get(stageSubTabs)['reverse-hub'], 're-restore')
+    assert.equal(get(activeDeepView), 're-emulate')
 
     // Flush any background promise microtasks from store refresh helpers
     await new Promise((r) => setTimeout(r, 10))
@@ -713,7 +719,7 @@ test('workbenchContext normalizes devices, picks online-first, and deduplicates/
 
 // ==================== Static Hygiene & Svelte 4 Compiler Checks ====================
 
-test('all 8 ui primitives exist, pass static hygiene/icon/i18n audits, and compile with 0 Svelte warnings', async () => {
+test('all 9 ui primitives exist, pass static hygiene/icon/i18n audits, and compile with 0 Svelte warnings', async () => {
   const actualFiles = readdirSync(UI_COMPONENTS_DIR).filter((f) => f.endsWith('.svelte')).sort()
   assert.deepEqual(actualFiles, [...EXPECTED_UI_COMPONENTS].sort())
 

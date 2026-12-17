@@ -6,12 +6,13 @@
   import Icon from './Icon.svelte'
   import Kbd from './Kbd.svelte'
 
-  /** @type {Array<{id:string, label:string, category:string, icon?:string, shortcut?:string|string[], keywords?:string, badge?:string, run:()=>void}>} */
+  /** @type {Array<{id:string, label:string, subtitle?:string, category:string, icon?:string, shortcut?:string|string[], keywords?:string, badge?:string, run:()=>void}>} */
   export let commands = []
 
   let query = ''
   let activeIndex = 0
   let inputEl
+  let listEl
 
   $: allCommands = [...$customCommands, ...commands]
 
@@ -32,7 +33,7 @@
     if (!term) return list
     const parts = term.split(/\s+/)
     return list.filter((cmd) => {
-      const hay = `${cmd.label} ${cmd.category || ''} ${cmd.keywords || ''}`.toLowerCase()
+      const hay = `${cmd.label} ${cmd.subtitle || ''} ${cmd.category || ''} ${cmd.keywords || ''}`.toLowerCase()
       return parts.every((p) => hay.includes(p))
     })
   }
@@ -60,6 +61,15 @@
     cmd.run?.()
   }
 
+  function scrollActiveIntoView() {
+    tick().then(() => {
+      const activeRow = listEl?.querySelector('.cmd-row.active')
+      if (activeRow && typeof activeRow.scrollIntoView === 'function') {
+        activeRow.scrollIntoView({ block: 'nearest' })
+      }
+    })
+  }
+
   function onKeydown(e) {
     if (!$paletteOpen) return
     if (e.key === 'Escape') {
@@ -67,10 +77,16 @@
       closePalette()
     } else if (e.key === 'ArrowDown') {
       e.preventDefault()
-      if (filtered.length) activeIndex = (activeIndex + 1) % filtered.length
+      if (filtered.length) {
+        activeIndex = (activeIndex + 1) % filtered.length
+        scrollActiveIntoView()
+      }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault()
-      if (filtered.length) activeIndex = (activeIndex - 1 + filtered.length) % filtered.length
+      if (filtered.length) {
+        activeIndex = (activeIndex - 1 + filtered.length) % filtered.length
+        scrollActiveIntoView()
+      }
     } else if (e.key === 'Enter') {
       e.preventDefault()
       execute(filtered[activeIndex])
@@ -113,7 +129,7 @@
         <Kbd keys="Esc" size="xs" />
       </div>
 
-      <div class="palette-list">
+      <div class="palette-list" bind:this={listEl}>
         {#if filtered.length === 0}
           <div class="palette-empty">
             {$t('common.palette.noResults', { query })}
@@ -131,7 +147,12 @@
                 <span class="cmd-icon">
                   <Icon name={cmd.icon || 'command'} size={15} />
                 </span>
-                <span class="cmd-label">{cmd.label}</span>
+                <span class="cmd-main">
+                  <span class="cmd-label">{cmd.label}</span>
+                  {#if cmd.subtitle}
+                    <span class="cmd-subtitle">{cmd.subtitle}</span>
+                  {/if}
+                </span>
                 {#if cmd.badge}
                   <span class="cmd-badge">{cmd.badge}</span>
                 {/if}
@@ -160,8 +181,7 @@
     position: fixed;
     inset: 0;
     z-index: var(--z-palette);
-    background: rgba(0, 0, 0, 0.52);
-    backdrop-filter: blur(4px);
+    background: rgba(0, 0, 0, 0.56);
     display: flex;
     align-items: flex-start;
     justify-content: center;
@@ -275,11 +295,27 @@
     color: var(--accent);
   }
 
-  .cmd-label {
+  .cmd-main {
     flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .cmd-label {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .cmd-subtitle {
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex-shrink: 1;
   }
 
   .cmd-badge {

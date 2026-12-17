@@ -116,12 +116,34 @@
   let moreMenuOpen = false
   let moreMenuEl = null
 
+  function normalizeInitialFlowTab(raw) {
+    const id = String(raw || '').trim()
+    if (id === 'request' || id === 'req-headers') return { tab: 'request', reqSub: 'headers', deep: false }
+    if (id === 'req-body') return { tab: 'request', reqSub: 'body', deep: false }
+    if (id === 'response' || id === 'resp-headers') return { tab: 'response', respSub: 'headers', deep: false }
+    if (id === 'resp-body') return { tab: 'response', respSub: 'body', deep: false }
+    if (id === 'streams' || id === 'ws') return { tab: 'streams', streamSub: 'ws', deep: true }
+    if (id === 'sse') return { tab: 'streams', streamSub: 'sse', deep: true }
+    if (id === 'sign') return { tab: 'sign', deep: true }
+    if (id === 'replay') return { tab: 'replay', deep: true }
+    if (id === 'diff') return { tab: 'diff', deep: true }
+    if (id === 'raw-export' || id === 'raw') return { tab: 'raw-export', rawSub: 'raw', deep: true }
+    if (id === 'export') return { tab: 'raw-export', rawSub: 'export', deep: true }
+    return { tab: 'overview', deep: false }
+  }
+
   // Workspace layout & modes
+  const initTabCfg = normalizeInitialFlowTab(FS.activeTab)
   let viewMode = FS.viewMode || 'list' // 'list' | 'grouped'
   let splitDirection = FS.splitDirection || 'horizontal' // 'horizontal' | 'vertical'
   let liveFollow = FS.liveFollow ?? true
   let rightPanel = FS.rightPanel || 'detail' // 'detail' | 'device'
-  let activeTab = FS.activeTab || 'params'
+  let activeTab = initTabCfg.tab
+  let deepInspectOpen = initTabCfg.deep
+  let reqSubTab = initTabCfg.reqSub || 'body' // 'body' | 'headers' | 'params'
+  let respSubTab = initTabCfg.respSub || 'body' // 'body' | 'headers'
+  let streamSubTab = initTabCfg.streamSub || 'ws' // 'ws' | 'sse'
+  let rawExportSubTab = initTabCfg.rawSub || 'raw' // 'raw' | 'export'
   let wordWrap = FS.wordWrap ?? true
 
   // Inspector sub-states
@@ -173,7 +195,7 @@
   let signLoading = false
 
   // Replay
-  let showReplayEditor = false
+  let replayDraftFlowId = ''
   let replayURL = ''
   let replayMethod = ''
   let replayBody = ''
@@ -581,7 +603,7 @@
       headerSearch = ''
       signResults = []
       replayResult = null
-      showReplayEditor = false
+      replayDraftFlowId = ''
       compareResult = null
       reqHex = ''
       respHex = ''
@@ -590,8 +612,12 @@
       wsFrames = []
       sseEvents = []
       selectedWsFrameId = ''
-      if (activeTab === 'export') {
+      reqSubTab = selectedFlow?.req_body ? 'body' : 'headers'
+      respSubTab = selectedFlow?.resp_body ? 'body' : 'headers'
+      if (activeTab === 'raw-export' && rawExportSubTab === 'export') {
         generateExport()
+      } else if (activeTab === 'replay') {
+        populateReplayDraft(selectedFlow)
       }
       void loadFlowStreams(selectedFlow?.id)
     } catch (e) {
@@ -815,6 +841,9 @@
     if (!selectedFlow) return
     const api = appApi()
     if (!api?.AnalyzeSign) return
+    rightPanel = 'detail'
+    deepInspectOpen = true
+    activeTab = 'sign'
     signLoading = true
     try {
       signResults = (await api.AnalyzeSign(selectedFlow.id)) || []
@@ -832,6 +861,12 @@
     if (!id) return
     const api = appApi()
     if (!api?.ReplayFlow) return
+    rightPanel = 'detail'
+    deepInspectOpen = true
+    activeTab = 'replay'
+    if (selectedFlow && replayDraftFlowId !== selectedFlow.id) {
+      populateReplayDraft(selectedFlow)
+    }
     replaying = true
     try {
       replayResult = await api.ReplayFlow(id)
@@ -886,16 +921,25 @@
     replaying = false
   }
 
-  function openReplayEditor() {
-    if (!selectedFlow) return
-    replayURL = selectedFlow.url
-    replayMethod = selectedFlow.method
-    replayBody = selectedFlow.req_body || ''
-    replayHeaders = Object.entries(selectedFlow.req_headers || {})
+  function populateReplayDraft(flow) {
+    if (!flow) return
+    replayDraftFlowId = flow.id
+    replayURL = flow.url || ''
+    replayMethod = flow.method || 'GET'
+    replayBody = flow.req_body || ''
+    replayHeaders = Object.entries(flow.req_headers || {})
       .map(([k, v]) => `${k}: ${v}`)
       .join('\n')
-    replayResult = null
-    showReplayEditor = !showReplayEditor
+  }
+
+  function openReplayEditor() {
+    if (!selectedFlow) return
+    if (replayDraftFlowId !== selectedFlow.id) {
+      populateReplayDraft(selectedFlow)
+    }
+    rightPanel = 'detail'
+    deepInspectOpen = true
+    activeTab = 'replay'
   }
 
   // ==================== Flow Compare / Diff ====================
@@ -921,6 +965,8 @@
     try {
       compareResult = await api.CompareFlows(compareBaseId, targetFlow.id)
       rightPanel = 'detail'
+      deepInspectOpen = true
+      activeTab = 'diff'
     } catch (e) {
       toast.error(translate('core.flows.toast.compareFailed', { err: e }))
     }
@@ -1497,6 +1543,9 @@
         const list = await api.GetFlowSSEEvents(flowId)
         if (selectedFlow?.id === flowId) {
           sseEvents = Array.isArray(list) ? list : []
+          if (sseEvents.length > 0 && wsFrames.length === 0) {
+            streamSubTab = 'sse'
+          }
         }
       } catch (_) {
         if (selectedFlow?.id === flowId) sseEvents = []
@@ -1794,17 +1843,122 @@
     },
   ]
 
-  $: inspectorTabItems = [
+  function isProtobufContent(ct) {
+    const lower = String(ct || '').toLowerCase()
+    return lower.includes('protobuf') || lower.includes('grpc') || lower.includes('x-proto')
+  }
+
+  function buildDeepSignalLabels(wsCount, sseCount, protoFlag, signCount, diffFlag, tr) {
+    const list = []
+    if (wsCount > 0) list.push(`${tr('core.flows.tabs.wsFrames')} (${wsCount})`)
+    if (sseCount > 0) list.push(`${tr('core.flows.tabs.sseEvents')} (${sseCount})`)
+    if (protoFlag) list.push(tr('core.flows.deepInspect.protoDetected'))
+    if (signCount > 0) list.push(`${tr('core.flows.tabs.signAnalysis')} (${signCount})`)
+    if (diffFlag) list.push(tr('core.flows.tabs.diff'))
+    return list
+  }
+
+  $: reqIsProto = Boolean(selectedFlow && isProtobufContent(reqContentType))
+  $: respIsProto = Boolean(selectedFlow && (isProtobufContent(respContentType) || isProtobufContent(selectedFlow.body_type)))
+  $: hasProtoSignal = reqIsProto || respIsProto
+  $: hasStreamSignals = wsFrames.length > 0 || sseEvents.length > 0
+  $: signBadgeCount = signResults.length > 0 ? signResults.length : (selectedFlow?.sign_params?.length || 0)
+  $: hasSignSignals = signBadgeCount > 0
+  $: hasReplaySignals = Boolean(replayResult)
+  $: hasDiffSignals = Boolean(compareResult || (compareBaseId && selectedFlow && compareBaseId !== selectedFlow.id))
+  $: deepSignalLabels = buildDeepSignalLabels(
+    wsFrames.length,
+    sseEvents.length,
+    hasProtoSignal,
+    signBadgeCount,
+    hasDiffSignals,
+    $t
+  )
+  $: deepSignalCount = deepSignalLabels.length
+  $: isDeepTabActive = ['streams', 'sign', 'replay', 'diff', 'raw-export'].includes(activeTab)
+  $: showDeepTabs = deepInspectOpen || isDeepTabActive
+
+  $: coreInspectorTabItems = [
+    {
+      id: 'overview',
+      label: $t('ia.progressive.overview'),
+      count: selectedParams.length > 0 ? selectedParams.length : undefined,
+    },
+    {
+      id: 'request',
+      label: $t('ia.progressive.request'),
+      count: reqBodySize > 0 ? formatBytes(reqBodySize) : (reqHeaderCount > 0 ? reqHeaderCount : undefined),
+      dot: reqIsProto,
+      dotTone: 'purple',
+    },
+    {
+      id: 'response',
+      label: $t('ia.progressive.response'),
+      count: respBodySize > 0 ? formatBytes(respBodySize) : (respHeaderCount > 0 ? respHeaderCount : undefined),
+      dot: respIsProto,
+      dotTone: 'purple',
+    },
+  ]
+
+  $: deepInspectorTabItems = [
+    {
+      id: 'streams',
+      separatorBefore: true,
+      label: $t('core.flows.tabs.streams'),
+      count: wsFrames.length + sseEvents.length > 0 ? wsFrames.length + sseEvents.length : undefined,
+      dot: hasStreamSignals,
+      dotTone: 'accent',
+    },
+    {
+      id: 'sign',
+      label: $t('core.flows.tabs.signAnalysis'),
+      count: signBadgeCount > 0 ? signBadgeCount : undefined,
+      dot: hasSignSignals,
+      dotTone: 'warning',
+    },
+    {
+      id: 'replay',
+      label: $t('core.flows.tabs.modifyReplay'),
+      dot: hasReplaySignals,
+      dotTone: replayResult?.error ? 'danger' : 'success',
+    },
+    {
+      id: 'diff',
+      label: $t('core.flows.tabs.diff'),
+      dot: hasDiffSignals,
+      dotTone: 'info',
+    },
+    {
+      id: 'raw-export',
+      label: $t('core.flows.tabs.rawExport'),
+      dot: hasProtoSignal,
+      dotTone: 'purple',
+    },
+  ]
+
+  $: inspectorTabItems = showDeepTabs
+    ? [...coreInspectorTabItems, ...deepInspectorTabItems]
+    : coreInspectorTabItems
+
+  $: reqSubTabItems = [
+    { id: 'body', label: $t('core.flows.tabs.body'), count: reqBodySize > 0 ? formatBytes(reqBodySize) : undefined, dot: reqIsProto, dotTone: 'purple' },
+    { id: 'headers', label: $t('core.flows.tabs.headers'), count: reqHeaderCount > 0 ? reqHeaderCount : undefined },
     { id: 'params', label: $t('core.flows.tabs.params'), count: selectedParams.length > 0 ? selectedParams.length : undefined },
-    { id: 'req-headers', label: $t('core.flows.tabs.reqHeaders'), count: reqHeaderCount > 0 ? reqHeaderCount : undefined },
-    { id: 'req-body', label: $t('core.flows.tabs.reqBody'), count: reqBodySize > 0 ? formatBytes(reqBodySize) : undefined },
-    { id: 'resp-headers', label: $t('core.flows.tabs.respHeaders'), count: respHeaderCount > 0 ? respHeaderCount : undefined },
-    { id: 'resp-body', label: $t('core.flows.tabs.respBody'), count: respBodySize > 0 ? formatBytes(respBodySize) : undefined },
-    { id: 'ws', label: $t('core.flows.tabs.wsFrames'), count: wsFrames.length > 0 ? wsFrames.length : undefined },
-    { id: 'sse', label: $t('core.flows.tabs.sseEvents'), count: sseEvents.length > 0 ? sseEvents.length : undefined },
-    { id: 'raw', label: $t('core.flows.tabs.raw') },
-    { id: 'timing', label: $t('core.flows.tabs.timing') },
-    { id: 'export', label: $t('core.flows.tabs.export') },
+  ]
+
+  $: respSubTabItems = [
+    { id: 'body', label: $t('core.flows.tabs.body'), count: respBodySize > 0 ? formatBytes(respBodySize) : undefined, dot: respIsProto, dotTone: 'purple' },
+    { id: 'headers', label: $t('core.flows.tabs.headers'), count: respHeaderCount > 0 ? respHeaderCount : undefined },
+  ]
+
+  $: streamSubTabItems = [
+    { id: 'ws', label: $t('core.flows.tabs.wsFrames'), count: wsFrames.length > 0 ? wsFrames.length : undefined, dot: wsFrames.length > 0, dotTone: 'accent' },
+    { id: 'sse', label: $t('core.flows.tabs.sseEvents'), count: sseEvents.length > 0 ? sseEvents.length : undefined, dot: sseEvents.length > 0, dotTone: 'info' },
+  ]
+
+  $: rawExportSubTabItems = [
+    { id: 'raw', label: $t('core.flows.tabs.rawHttp') },
+    { id: 'export', label: $t('core.flows.tabs.codeExport') },
   ]
 
   const BODY_FORMAT_TAB_ITEMS = ['auto', 'json', 'xml', 'jwt', 'b64', 'proto', 'hex', 'raw'].map((fmt) => ({
@@ -1848,10 +2002,17 @@
     return getFormattedBodyText(rawBody, isReq ? rCT : rsCT, fmt)
   }
 
+  $: activeBodySide =
+    activeTab === 'request' && reqSubTab === 'body'
+      ? 'req'
+      : activeTab === 'response' && respSubTab === 'body'
+        ? 'resp'
+        : ''
+
   $: activeBodyText =
-    (activeTab === 'req-body' || activeTab === 'resp-body') && bodyFormat !== 'jwt' && bodyFormat !== 'b64'
+    activeBodySide && bodyFormat !== 'jwt' && bodyFormat !== 'b64'
       ? buildActiveBodyText(
-          activeTab === 'req-body',
+          activeBodySide === 'req',
           selectedFlow,
           bodyFormat,
           reqHex,
@@ -1863,7 +2024,7 @@
         )
       : ''
 
-  function buildFlowSummaryActions(flow, tr, { isReplaying, editorOpen, isSignLoading, tab }) {
+  function buildFlowSummaryActions(flow, tr, { isReplaying, isSignLoading, tab }) {
     if (!flow) return []
     const cryptoInput = flow.resp_body || flow.req_body || flow.url || ''
     return [
@@ -1881,7 +2042,7 @@
         label: tr('core.flows.modifyBtn'),
         icon: 'edit',
         primary: true,
-        tone: editorOpen ? 'accent' : 'secondary',
+        tone: tab === 'replay' ? 'accent' : 'secondary',
         onClick: openReplayEditor,
       },
       {
@@ -1957,23 +2118,23 @@
         id: 'export',
         label: tr('core.flows.codeBtn'),
         icon: 'code',
-        tone: tab === 'export' ? 'accent' : 'default',
+        tone: tab === 'raw-export' ? 'accent' : 'default',
         onClick: () => switchTab('export'),
       },
     ]
   }
 
   $: activeBodyJwtItems =
-    (activeTab === 'req-body' || activeTab === 'resp-body') && bodyFormat === 'jwt' && selectedFlow
+    activeBodySide && bodyFormat === 'jwt' && selectedFlow
       ? extractJwtDecodes(
-          activeTab === 'req-body' ? selectedFlow.req_body : selectedFlow.resp_body,
-          activeTab === 'req-body' ? selectedFlow.req_headers : selectedFlow.resp_headers
+          activeBodySide === 'req' ? selectedFlow.req_body : selectedFlow.resp_body,
+          activeBodySide === 'req' ? selectedFlow.req_headers : selectedFlow.resp_headers
         )
       : []
 
   $: activeBodyB64Items =
-    (activeTab === 'req-body' || activeTab === 'resp-body') && bodyFormat === 'b64' && selectedFlow
-      ? decodeBase64Items(activeTab === 'req-body' ? selectedFlow.req_body : selectedFlow.resp_body)
+    activeBodySide && bodyFormat === 'b64' && selectedFlow
+      ? decodeBase64Items(activeBodySide === 'req' ? selectedFlow.req_body : selectedFlow.resp_body)
       : []
 
   $: replayRespHeaderEntries = Object.entries(replayResult?.headers || {}).sort(([a], [b]) => a.localeCompare(b))
@@ -2012,12 +2173,58 @@
   $: filteredReqHeaders = filterHeaderEntries(selectedFlow?.req_headers, headerSearch)
   $: filteredRespHeaders = filterHeaderEntries(selectedFlow?.resp_headers, headerSearch)
 
+  function toggleDeepInspect() {
+    if (showDeepTabs) {
+      deepInspectOpen = false
+      if (isDeepTabActive) {
+        activeTab = 'overview'
+      }
+    } else {
+      deepInspectOpen = true
+    }
+  }
+
+  function openProtobufBody() {
+    if (!selectedFlow) return
+    if (respIsProto || !reqIsProto) {
+      activeTab = 'response'
+      respSubTab = 'body'
+    } else {
+      activeTab = 'request'
+      reqSubTab = 'body'
+    }
+    void switchBodyFormat('proto')
+  }
+
   function switchTab(tabId) {
-    activeTab = tabId
-    if (tabId === 'export' && selectedFlow) {
+    let target = tabId
+    if (tabId === 'export') {
+      target = 'raw-export'
+      rawExportSubTab = 'export'
+    } else if (tabId === 'raw') {
+      target = 'raw-export'
+      rawExportSubTab = 'raw'
+    } else if (tabId === 'ws') {
+      target = 'streams'
+      streamSubTab = 'ws'
+    } else if (tabId === 'sse') {
+      target = 'streams'
+      streamSubTab = 'sse'
+    }
+
+    activeTab = target
+    if (['streams', 'sign', 'replay', 'diff', 'raw-export'].includes(target)) {
+      deepInspectOpen = true
+    }
+
+    if (target === 'raw-export' && rawExportSubTab === 'export' && selectedFlow) {
       generateExport()
-    } else if ((tabId === 'ws' || tabId === 'sse') && selectedFlow) {
+    } else if (target === 'streams' && selectedFlow) {
       void loadFlowStreams(selectedFlow.id)
+    } else if (target === 'replay' && selectedFlow && replayDraftFlowId !== selectedFlow.id) {
+      populateReplayDraft(selectedFlow)
+    } else if (target === 'sign' && selectedFlow && signResults.length === 0 && !signLoading && selectedFlow.sign_params?.length > 0) {
+      void analyzeSign()
     }
   }
 
@@ -3468,9 +3675,16 @@
                   <span class="meta-item">{$t('core.flows.reqLabel', { size: formatBytes(reqBodySize) })}</span>
                   <span class="meta-item">{$t('core.flows.respLabel', { size: formatBytes(respBodySize) })}</span>
                   {#if selectedFlow.sign_params?.length > 0}
-                    <Badge variant="warning" size="xs">
-                      <Icon name="key" size={10} /> {$t('core.flows.signCount', { count: selectedFlow.sign_params.length })}
-                    </Badge>
+                    <button type="button" class="meta-signal-btn warn" on:click={analyzeSign}>
+                      <Icon name="key" size={10} />
+                      <span>{$t('core.flows.signCount', { count: selectedFlow.sign_params.length })}</span>
+                    </button>
+                  {/if}
+                  {#if hasProtoSignal}
+                    <button type="button" class="meta-signal-btn proto" on:click={openProtobufBody}>
+                      <Icon name="code" size={10} />
+                      <span>{$t('core.flows.deepInspect.protoDetected')}</span>
+                    </button>
                   {/if}
                 </div>
 
@@ -3481,7 +3695,6 @@
                     menuLabel={$t('ui.analyzeAndSend')}
                     actions={buildFlowSummaryActions(selectedFlow, $t, {
                       isReplaying: replaying,
-                      editorOpen: showReplayEditor,
                       isSignLoading: signLoading,
                       tab: activeTab,
                     })}
@@ -3490,641 +3703,48 @@
               </div>
             </div>
 
-            <!-- Collapsible Modify & Replay Drawer -->
-            {#if showReplayEditor}
-              <div class="drawer-panel replay-drawer">
-                <div class="drawer-head">
-                  <span class="drawer-title"><Icon name="edit" size={12} /> {$t('core.flows.replayDrawerTitle')}</span>
-                  <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.closeEditorTitle')} on:click={() => (showReplayEditor = false)} />
-                </div>
-                <div class="replay-form">
-                  <div class="rf-row">
-                    <select class="cap-input mono rf-method" bind:value={replayMethod}>
-                      {#each ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as m}
-                        <option value={m}>{m}</option>
-                      {/each}
-                    </select>
-                    <input type="text" class="cap-input mono flex-1" bind:value={replayURL} placeholder={$t('core.flows.replayUrlPlaceholder')} />
-                  </div>
-                  <div class="rf-grid">
-                    <div class="rf-col">
-                      <label class="rf-label" for="replay-hdrs">{$t('core.flows.replayHeadersLabel')}</label>
-                      <textarea id="replay-hdrs" class="cap-textarea mono" bind:value={replayHeaders} placeholder="Authorization: Bearer ..."></textarea>
-                    </div>
-                    <div class="rf-col">
-                      <label class="rf-label" for="replay-body">{$t('core.flows.replayBodyLabel')}</label>
-                      <textarea id="replay-body" class="cap-textarea mono" bind:value={replayBody}></textarea>
-                    </div>
-                  </div>
-                  <div class="rf-actions">
-                    <Button variant="primary" size="xs" icon="send" loading={replaying} on:click={replayModified}>
-                      {$t('core.flows.sendModifiedBtn')}
-                    </Button>
-                  </div>
-                </div>
-              </div>
-            {/if}
-
-            <!-- Replay Result Card -->
-            {#if replayResult}
-              <div class="drawer-panel replay-result">
-                <div class="drawer-head">
-                  <div class="rr-left">
-                    <span class="drawer-title"><Icon name="repeat" size={12} /> {$t('core.flows.replayRespTitle')}</span>
-                    {#if replayResult.error}
-                      <Badge variant="danger" size="xs">{replayResult.error}</Badge>
-                    {:else}
-                      <Badge status={replayResult.status} size="xs" />
-                      <span class="mono tabular-nums rr-lat">{formatDuration(replayResult.latency_ms)}</span>
-                      {#if replayResult.status_diff}
-                        <Badge variant="warning" size="xs">{replayResult.status_diff}</Badge>
-                      {/if}
-                    {/if}
-                  </div>
-                  <div class="rr-right">
-                    {#if replayRespHeaderEntries.length > 0}
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        icon={showReplayHeaders ? 'chevron-up' : 'chevron-down'}
-                        on:click={() => (showReplayHeaders = !showReplayHeaders)}
-                      >
-                        {$t('core.flows.replayHeadersCount', { count: replayRespHeaderEntries.length })}
-                      </Button>
-                    {/if}
-                    {#if replayResult.body}
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        icon="key"
-                        title={$t('core.flows.sendCryptoLabTitle')}
-                        on:click={() => handoffToCryptoLab({ input: replayResult.body, mode: 'pipeline' })}
-                      >
-                        {$t('core.flows.cryptoLabShort')}
-                      </Button>
-                    {/if}
-                    <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.dismissReplayTitle')} on:click={() => (replayResult = null)} />
-                  </div>
-                </div>
-                {#if showReplayHeaders && replayRespHeaderEntries.length > 0}
-                  <div class="rr-headers mono">
-                    {#each replayRespHeaderEntries as [hk, hv] (hk)}
-                      <div class="rr-hdr-row">
-                        <span class="rr-hdr-k">{hk}:</span>
-                        <span class="rr-hdr-v">{hv}</span>
-                      </div>
-                    {/each}
-                  </div>
-                {/if}
-                {#if replayResult.body}
-                  <div class="drawer-viewer-pad">
-                    <CodePayloadViewer
-                      content={getFormattedBodyText(replayResult.body, replayRespContentType, 'auto')}
-                      language={shortContentType(replayRespContentType) || 'text'}
-                      searchable
-                      compact
-                      maxHeight="220px"
-                      filename={`replay-${selectedFlow?.id || 'flow'}.txt`}
-                    />
-                  </div>
-                {/if}
-              </div>
-            {/if}
-
-            <!-- Compare / Diff Drawer -->
-            {#if compareResult}
-              <div class="drawer-panel compare-drawer">
-                <div class="drawer-head">
-                  <div class="rr-left">
-                    <span class="drawer-title"><Icon name="diff" size={12} /> {$t('core.flows.diffTitle', { a: compareResult.flow_a, b: compareResult.flow_b })}</span>
-                    <Badge variant="info" size="xs">{compareResult.summary || $t('core.flows.diffCompared')}</Badge>
-                  </div>
-                  <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.closeDiffTitle')} on:click={() => (compareResult = null)} />
-                </div>
-                <div class="compare-body mono">
-                  <div class="cmp-meta">
-                    <span>{$t('core.flows.diffStatus')}: <b>{compareResult.status?.a}</b> -> <b>{compareResult.status?.b}</b></span>
-                    <span>{$t('core.flows.diffLatency')}: <b>{compareResult.latency?.a}ms</b> -> <b>{compareResult.latency?.b}ms</b> ({compareResult.latency?.percent})</span>
-                    <span>{$t('core.flows.diffHeaders')}: +{compareResult.headers?.added?.length || 0} / -{compareResult.headers?.removed?.length || 0} / ~{compareResult.headers?.changed?.length || 0}</span>
-                  </div>
-                  {#if compareResult.headers?.changed?.length > 0 || compareResult.headers?.added?.length > 0 || compareResult.headers?.removed?.length > 0}
-                    <div class="cmp-section">
-                      <div class="cmp-sec-title">{$t('core.flows.diffHeaderChanges')}</div>
-                      {#each compareResult.headers.added || [] as h}
-                        <div class="cmp-line add">+ {h.key}: {h.value}</div>
-                      {/each}
-                      {#each compareResult.headers.removed || [] as h}
-                        <div class="cmp-line rem">- {h.key}: {h.value}</div>
-                      {/each}
-                      {#each compareResult.headers.changed || [] as h}
-                        <div class="cmp-line chg">~ {h.key}: {h.value_a} -> {h.value_b}</div>
-                      {/each}
-                    </div>
-                  {/if}
-                  {#if compareResult.resp_body && compareResult.resp_body.type !== 'identical'}
-                    <div class="cmp-section">
-                      <div class="cmp-sec-title">{$t('core.flows.diffRespBody', { type: compareResult.resp_body.type, sizeA: formatBytes(compareResult.resp_body.size_a), sizeB: formatBytes(compareResult.resp_body.size_b) })}</div>
-                      {#if compareResult.resp_body.json_diff}
-                        {#each compareResult.resp_body.json_diff.added || [] as p}
-                          <div class="cmp-line add">+ {p}</div>
-                        {/each}
-                        {#each compareResult.resp_body.json_diff.removed || [] as p}
-                          <div class="cmp-line rem">- {p}</div>
-                        {/each}
-                        {#each compareResult.resp_body.json_diff.changed || [] as c}
-                          <div class="cmp-line chg">~ {c.path}: {c.value_a} -> {c.value_b}</div>
-                        {/each}
-                      {:else if compareResult.resp_body.text_diff}
-                        <CodePayloadViewer
-                          content={compareResult.resp_body.text_diff}
-                          language="diff"
-                          searchable
-                          compact
-                          maxHeight="220px"
-                          filename={`diff-${compareResult.flow_a}-${compareResult.flow_b}.diff`}
-                        />
-                      {/if}
-                    </div>
-                  {/if}
-                </div>
-              </div>
-            {/if}
-
-            <!-- Sign Analysis Drawer -->
-            {#if signResults.length > 0}
-              <div class="drawer-panel sign-drawer">
-                <div class="drawer-head">
-                  <span class="drawer-title"><Icon name="key" size={12} /> {$t('core.flows.signDrawerTitle', { count: signResults.length })}</span>
-                  <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.closeSignTitle')} on:click={() => (signResults = [])} />
-                </div>
-                <div class="sign-list">
-                  {#each signResults as sr}
-                    <div class="sign-row mono">
-                      <span class="sr-param">{sr.param_name}</span>
-                      {#if sr.encoding}<Badge variant="neutral" size="xs">{sr.encoding}</Badge>{/if}
-                      <span class="sr-algs">{(sr.possible_algs || []).join(', ') || $t('core.flows.signUnknown')}</span>
-                      <Badge variant={sr.confidence >= 0.7 ? 'success' : 'warning'} size="xs" mono>{Math.round((sr.confidence || 0) * 100)}%</Badge>
-                      {#if sr.input_guess}<span class="sr-guess truncate" title={sr.input_guess}>{sr.input_guess}</span>{/if}
-                      {#if sr.value || sr.input_guess}
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          icon="key"
-                          title={$t('core.flows.sendCryptoLabTitle')}
-                          on:click={() => handoffToCryptoLab({ input: sr.value || sr.input_guess || '', mode: 'pipeline' })}
-                        >
-                          {$t('core.flows.cryptoLabShort')}
-                        </Button>
-                      {/if}
-                    </div>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-
-            <!-- Inspector Tab Bar -->
+            <!-- Inspector Tab Bar: 3 Crisp Core Tabs (Overview | Request | Response) + Progressive Deep Inspect Toggle -->
             <div class="inspector-tabs">
-              <SegmentedTabs
-                variant="underline"
-                size="xs"
-                active={activeTab}
-                items={inspectorTabItems}
-                ariaLabel={$t('core.flows.modeInspector')}
-                on:change={(e) => switchTab(e.detail.id)}
-              />
+              <div class="inspector-tabs-scroll">
+                <SegmentedTabs
+                  variant="underline"
+                  size="xs"
+                  active={activeTab}
+                  items={inspectorTabItems}
+                  ariaLabel={$t('core.flows.modeInspector')}
+                  on:change={(e) => switchTab(e.detail.id)}
+                />
+              </div>
+
+              <button
+                type="button"
+                class="deep-inspect-toggle"
+                class:active={showDeepTabs}
+                class:has-signals={!showDeepTabs && deepSignalCount > 0}
+                aria-expanded={showDeepTabs}
+                title={deepSignalCount > 0
+                  ? $t('core.flows.deepInspect.detected', { signals: deepSignalLabels.join(', ') })
+                  : $t('core.flows.deepInspect.tooltip')}
+                on:click={toggleDeepInspect}
+              >
+                {#if !showDeepTabs && deepSignalCount > 0}
+                  <span class="deep-signal-dot" aria-hidden="true"></span>
+                {/if}
+                <span>{$t('ia.progressive.deepInspect')}</span>
+                {#if !showDeepTabs && deepSignalCount > 0}
+                  <span class="deep-signal-cnt mono tabular-nums">{deepSignalCount}</span>
+                {/if}
+                <Icon name={showDeepTabs ? 'chevron-up' : 'chevron-down'} size={11} />
+              </button>
             </div>
 
             <!-- Inspector Tab Content -->
             <div class="inspector-content">
-              {#if activeTab === 'params'}
-                {#if selectedParams.length > 0}
-                  <div class="sub-toolbar">
-                    <span class="sub-tb-info">{$t('core.flows.paramsSummary', { count: selectedParams.length })}</span>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      icon="copy"
-                      on:click={() => copyToClipboard(selectedParams.map((p) => `${p.key}=${p.value}`).join('\n'), translate('core.flows.copiedAllParams'))}
-                    >
-                      {$t('core.flows.copyAll')}
-                    </Button>
-                  </div>
-                  <div class="kv-table">
-                    <div class="kv-head params-grid mono">
-                      <span>{$t('core.flows.colSource')}</span>
-                      <span>{$t('core.flows.colKey')}</span>
-                      <span>{$t('core.flows.colValue')}</span>
-                      <span></span>
-                    </div>
-                    {#each selectedParams as p}
-                      {@const signed = isSignParam(p.key, selectedFlow)}
-                      <div class="kv-row params-grid" class:row-signed={signed}>
-                        <span>
-                          <Badge
-                            variant={p.source === 'query' ? 'info' : p.source === 'form' ? 'purple' : 'success'}
-                            size="xs"
-                          >
-                            {p.source}
-                          </Badge>
-                        </span>
-                        <span class="kv-key mono" class:is-sign={signed}>
-                          {p.key}
-                          {#if signed}<Badge variant="warning" size="xs">{$t('core.flows.signTag')}</Badge>{/if}
-                        </span>
-                        <span class="kv-val mono">{p.value}</span>
-                        <div class="kv-row-acts">
-                          <button
-                            class="kv-copy"
-                            type="button"
-                            title={$t('core.flows.sendCryptoLabTitle')}
-                            on:click={() => handoffToCryptoLab({ input: p.value, mode: 'pipeline' })}
-                          >
-                            <Icon name="key" size={12} />
-                          </button>
-                          <button class="kv-copy" type="button" title={$t('core.flows.copyValTitle')} on:click={() => copyToClipboard(p.value, translate('core.flows.copiedKey', { key: p.key }))}>
-                            <Icon name="copy" size={12} />
-                          </button>
-                        </div>
-                      </div>
-                    {/each}
-                  </div>
-                {:else}
-                  <EmptyState icon="sliders" title={$t('core.flows.noParamsTitle')} description={$t('core.flows.noParamsDesc')} compact />
-                {/if}
-
-              {:else if activeTab === 'req-headers' || activeTab === 'resp-headers'}
-                {@const isReq = activeTab === 'req-headers'}
-                {@const hdrList = isReq ? filteredReqHeaders : filteredRespHeaders}
-                <div class="sub-toolbar">
-                  <div class="inline-search-wrap">
-                    <SearchInput
-                      size="xs"
-                      bind:value={headerSearch}
-                      placeholder={$t('core.flows.filterHeadersPlaceholder')}
-                    />
-                  </div>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    icon="copy"
-                    on:click={() =>
-                      copyToClipboard(
-                        hdrList.map(([k, v]) => `${k}: ${v}`).join('\n'),
-                        translate(isReq ? 'core.flows.copiedReqHeaders' : 'core.flows.copiedRespHeaders')
-                      )}
-                  >
-                    {$t('core.flows.copyAll')}
-                  </Button>
-                </div>
-                {#if hdrList.length === 0}
-                  <EmptyState icon="file-text" title={$t('core.flows.noHeadersTitle')} description={$t('core.flows.noHeadersDesc')} compact />
-                {:else}
-                  <div class="kv-table">
-                    {#each hdrList as [k, v]}
-                      <div class="kv-row hdr-grid">
-                        <span class="kv-key mono">{k}</span>
-                        <span class="kv-val mono">{v}</span>
-                        <button class="kv-copy" type="button" title={$t('core.flows.copyHeaderValTitle')} on:click={() => copyToClipboard(v, translate('core.flows.copiedKey', { key: k }))}>
-                          <Icon name="copy" size={12} />
-                        </button>
-                      </div>
-                    {/each}
-                  </div>
-                {/if}
-
-              {:else if activeTab === 'req-body' || activeTab === 'resp-body'}
-                {@const isReq = activeTab === 'req-body'}
-                {@const rawBody = isReq ? selectedFlow.req_body : selectedFlow.resp_body}
-                {@const ct = isReq ? reqContentType : respContentType}
-                <div class="sub-toolbar body-tb">
-                  <SegmentedTabs
-                    variant="pill"
-                    size="xs"
-                    active={bodyFormat}
-                    items={BODY_FORMAT_TAB_ITEMS}
-                    on:change={(e) => switchBodyFormat(e.detail.id)}
-                  />
-
-                  <div class="tb-right">
-                    <Button
-                      variant="subtle"
-                      size="xs"
-                      icon="key"
-                      disabled={!rawBody}
-                      title={$t('core.flows.sendCryptoLabTitle')}
-                      on:click={() => sendBodyToCryptoLab(rawBody, bodyFormat, isReq)}
-                    >
-                      {$t('core.flows.cryptoLabShort')}
-                    </Button>
-                  </div>
-                </div>
-
-                {#if bodyFormat === 'jwt'}
-                  {#if activeBodyJwtItems.length === 0}
-                    <EmptyState icon="key" title={$t('core.flows.jwtEmptyTitle')} description={$t('core.flows.jwtEmptyDesc')} compact />
-                  {:else}
-                    <div class="decode-scroll">
-                      {#each activeBodyJwtItems as jwt, idx (idx)}
-                        <div class="decode-card">
-                          <div class="decode-head">
-                            <div class="decode-head-left">
-                              <Badge variant="accent" size="xs" mono>JWT #{idx + 1}</Badge>
-                              <Badge variant="neutral" size="xs" mono>{jwt.source}</Badge>
-                              {#if jwt.alg}<Badge variant="info" size="xs" mono>{jwt.alg}</Badge>{/if}
-                              {#if jwt.expText}
-                                <Badge variant={jwt.expired ? 'danger' : 'success'} size="xs" mono>
-                                  {jwt.expired ? $t('core.flows.jwtExpired') : $t('core.flows.jwtValid')}
-                                </Badge>
-                              {/if}
-                            </div>
-                            <div class="decode-head-right">
-                              <Button
-                                variant="subtle"
-                                size="xs"
-                                icon="key"
-                                on:click={() => handoffToCryptoLab({ input: jwt.raw, mode: 'pipeline' })}
-                              >
-                                {$t('core.flows.cryptoLabShort')}
-                              </Button>
-                            </div>
-                          </div>
-                          <div class="decode-grid">
-                            <div class="decode-block">
-                              <CodePayloadViewer
-                                title={$t('core.flows.jwtHeaderLabel')}
-                                content={jwt.headerJson}
-                                language="json"
-                                compact
-                                maxHeight="180px"
-                              />
-                            </div>
-                            <div class="decode-block">
-                              <CodePayloadViewer
-                                title={jwt.expText ? `${$t('core.flows.jwtPayloadLabel')} · exp: ${jwt.expText}` : $t('core.flows.jwtPayloadLabel')}
-                                content={jwt.payloadJson}
-                                language="json"
-                                compact
-                                maxHeight="180px"
-                                filename={`jwt-${idx + 1}-payload.json`}
-                              />
-                            </div>
-                          </div>
-                          {#if jwt.signatureHex}
-                            <div class="decode-sig mono">
-                              <span class="decode-label">{$t('core.flows.jwtSigHexLabel')}:</span>
-                              <span class="decode-sig-val">{jwt.signatureHex}</span>
-                            </div>
-                          {/if}
-                        </div>
-                      {/each}
-                    </div>
-                  {/if}
-                {:else if bodyFormat === 'b64'}
-                  {#if !rawBody}
-                    <EmptyState icon="file-code" title={$t('core.flows.emptyBodyTitle')} description={isReq ? $t('core.flows.emptyReqBodyDesc') : $t('core.flows.emptyRespBodyDesc')} compact />
-                  {:else if activeBodyB64Items.length === 0}
-                    <EmptyState icon="code" title={$t('core.flows.b64EmptyTitle')} description={$t('core.flows.b64EmptyDesc')} compact />
-                  {:else}
-                    <div class="decode-scroll">
-                      {#each activeBodyB64Items as item, idx (idx)}
-                        <div class="decode-card">
-                          <div class="decode-head">
-                            <div class="decode-head-left">
-                              <Badge variant="info" size="xs" mono>{item.label}</Badge>
-                              <Badge variant="neutral" size="xs" mono>{formatBytes(item.byteLen)}</Badge>
-                              {#if item.isJson}<Badge variant="success" size="xs" mono>JSON</Badge>{/if}
-                            </div>
-                            <div class="decode-head-right">
-                              <Button
-                                variant="subtle"
-                                size="xs"
-                                icon="key"
-                                on:click={() => handoffToCryptoLab({ input: item.text, mode: 'pipeline' })}
-                              >
-                                {$t('core.flows.cryptoLabShort')}
-                              </Button>
-                            </div>
-                          </div>
-                          <div class="decode-block">
-                            <CodePayloadViewer
-                              title={$t('core.flows.b64Utf8Label')}
-                              content={item.text}
-                              language={item.isJson ? 'json' : 'text'}
-                              compact
-                              maxHeight="180px"
-                              filename={`b64-${idx + 1}.txt`}
-                            />
-                          </div>
-                          <div class="decode-block">
-                            <CodePayloadViewer
-                              title={$t('core.flows.b64HexLabel')}
-                              content={item.hexDump}
-                              language="hex"
-                              compact
-                              maxHeight="160px"
-                            />
-                          </div>
-                        </div>
-                      {/each}
-                    </div>
-                  {/if}
-                {:else if !rawBody}
-                  <EmptyState icon="file-code" title={$t('core.flows.emptyBodyTitle')} description={isReq ? $t('core.flows.emptyReqBodyDesc') : $t('core.flows.emptyRespBodyDesc')} compact />
-                {:else}
-                  <div class="body-viewer-wrap">
-                    <CodePayloadViewer
-                      content={activeBodyText}
-                      bind:wrap={wordWrap}
-                      searchable
-                      language={bodyFormat === 'auto' ? (shortContentType(ct) || 'text') : bodyFormat}
-                      filename={`${isReq ? 'req' : 'resp'}-${selectedFlow.id}.${bodyFormat === 'json' ? 'json' : bodyFormat === 'xml' ? 'xml' : 'txt'}`}
-                      maxHeight=""
-                    />
-                  </div>
-                {/if}
-
-              {:else if activeTab === 'ws'}
-                <div class="sub-toolbar">
-                  <SegmentedTabs
-                    variant="pill"
-                    size="xs"
-                    bind:active={wsDirFilter}
-                    items={wsDirTabItems}
-                  />
-                  <div class="inline-search-wrap">
-                    <SearchInput
-                      size="xs"
-                      bind:value={wsSearch}
-                      placeholder={$t('core.flows.ws.searchPlaceholder')}
-                    />
-                  </div>
-                  <div class="tb-right">
-                    <Button variant="ghost" size="xs" icon="refresh" loading={wsLoading} on:click={() => loadFlowStreams(selectedFlow.id)}>
-                      {$t('core.flows.ws.refresh')}
-                    </Button>
-                  </div>
-                </div>
-
-                {#if !wsApiSupported && wsFrames.length === 0}
-                  <EmptyState icon="radio" title={$t('core.flows.ws.unavailableTitle')} description={$t('core.flows.ws.unavailableDesc')} compact />
-                {:else if filteredWsFrames.length === 0}
-                  <EmptyState icon="radio" title={$t('core.flows.ws.emptyTitle')} description={$t('core.flows.ws.emptyDesc')} compact />
-                {:else}
-                  <div class="stream-split">
-                    <div class="ws-list">
-                      {#each filteredWsFrames as fr, idx (`${fr.id || idx}`)}
-                        {@const dir = normalizeWsDirection(fr.direction)}
-                        {@const activeKey = String(fr.id || idx)}
-                        <button
-                          type="button"
-                          class="ws-row"
-                          class:selected={selectedWsFrame && String(selectedWsFrame.id || '') === String(fr.id || '')}
-                          on:click={() => (selectedWsFrameId = activeKey)}
-                        >
-                          <span class="ws-dir dir-{dir}">
-                            <Icon name={dir === 'client' ? 'arrow-up' : 'arrow-down'} size={11} />
-                            <span>{dir}</span>
-                          </span>
-                          <Badge variant={fr.opcode === 'binary' ? 'purple' : fr.opcode === 'close' ? 'danger' : 'neutral'} size="xs" mono>
-                            {fr.opcode || 'text'}
-                          </Badge>
-                          <span class="ws-preview mono truncate">{wsFrameTextPreview(fr).replace(/\s+/g, ' ').slice(0, 96) || '(binary)'}</span>
-                          <span class="ws-size mono tabular-nums">{formatBytes(fr.size || wsFrameBytes(fr).length)}</span>
-                          <span class="ws-time mono tabular-nums">{fr.timestamp ? formatTime(fr.timestamp) : ''}</span>
-                        </button>
-                      {/each}
-                    </div>
-
-                    {#if selectedWsFrame}
-                      <div class="ws-detail">
-                        <div class="sub-toolbar">
-                          <SegmentedTabs
-                            variant="pill"
-                            size="xs"
-                            active={wsPreviewMode}
-                            items={wsModeTabItems}
-                            on:change={(e) => (wsPreviewMode = e.detail.id)}
-                          />
-                          <div class="tb-right">
-                            <Button
-                              variant="subtle"
-                              size="xs"
-                              icon="key"
-                              on:click={() => sendWsFrameToCryptoLab(selectedWsFrame, wsPreviewMode)}
-                            >
-                              {$t('core.flows.sendCryptoLabBtn')}
-                            </Button>
-                          </div>
-                        </div>
-                        <div class="body-viewer-wrap">
-                          <CodePayloadViewer
-                            content={wsFramePreviewText(selectedWsFrame, wsPreviewMode)}
-                            language={wsPreviewMode}
-                            searchable
-                            compact
-                            maxHeight=""
-                            filename={`ws-frame-${selectedWsFrame.id || '0'}.txt`}
-                          />
-                        </div>
-                      </div>
-                    {/if}
-                  </div>
-                {/if}
-
-              {:else if activeTab === 'sse'}
-                <div class="sub-toolbar">
-                  <div class="inline-search-wrap">
-                    <SearchInput
-                      size="xs"
-                      bind:value={sseSearch}
-                      placeholder={$t('core.flows.sse.searchPlaceholder')}
-                    />
-                  </div>
-                  <div class="tb-right">
-                    <Button variant="ghost" size="xs" active={ssePrettyJson} on:click={() => (ssePrettyJson = !ssePrettyJson)}>
-                      {$t('core.flows.sse.prettyJson')}
-                    </Button>
-                    <Button variant="ghost" size="xs" icon="refresh" loading={sseLoading} on:click={() => loadFlowStreams(selectedFlow.id)}>
-                      {$t('core.flows.ws.refresh')}
-                    </Button>
-                  </div>
-                </div>
-
-                {#if !sseApiSupported && sseEvents.length === 0}
-                  <EmptyState icon="activity" title={$t('core.flows.sse.unavailableTitle')} description={$t('core.flows.sse.unavailableDesc')} compact />
-                {:else if filteredSseEvents.length === 0}
-                  <EmptyState icon="activity" title={$t('core.flows.sse.emptyTitle')} description={$t('core.flows.sse.emptyDesc')} compact />
-                {:else}
-                  <div class="decode-scroll">
-                    {#each filteredSseEvents as ev, idx (`${ev.id || idx}`)}
-                      <div class="decode-card">
-                        <div class="decode-head">
-                          <div class="decode-head-left">
-                            <Badge variant="accent" size="xs" mono>{ev.event || 'message'}</Badge>
-                            {#if ev.event_id}
-                              <Badge variant="neutral" size="xs" mono>id: {ev.event_id}</Badge>
-                            {/if}
-                            {#if ev.retry}
-                              <Badge variant="info" size="xs" mono>retry: {ev.retry}ms</Badge>
-                            {/if}
-                            {#if ev.timestamp}
-                              <span class="sse-ts mono tabular-nums">{formatTime(ev.timestamp)}</span>
-                            {/if}
-                          </div>
-                          <div class="decode-head-right">
-                            <Button
-                              variant="subtle"
-                              size="xs"
-                              icon="key"
-                              on:click={() => handoffToCryptoLab({ input: String(ev.data || ''), mode: 'pipeline' })}
-                            >
-                              {$t('core.flows.cryptoLabShort')}
-                            </Button>
-                          </div>
-                        </div>
-                        <CodePayloadViewer
-                          content={formatSseEventData(ev.data, ssePrettyJson)}
-                          language={ssePrettyJson ? 'json' : 'text'}
-                          compact
-                          maxHeight="220px"
-                          filename={`sse-${ev.event_id || idx}.txt`}
-                        />
-                      </div>
-                    {/each}
-                  </div>
-                {/if}
-
-              {:else if activeTab === 'raw'}
-                <div class="raw-split">
-                  <div class="raw-block">
-                    <CodePayloadViewer
-                      title={$t('core.flows.rawRequestTitle')}
-                      content={buildRawRequest(selectedFlow)}
-                      language="http"
-                      searchable
-                      compact
-                      maxHeight=""
-                      filename={`raw-req-${selectedFlow.id}.http`}
-                    />
-                  </div>
-                  <div class="raw-block">
-                    <CodePayloadViewer
-                      title={$t('core.flows.rawResponseTitle')}
-                      content={buildRawResponse(selectedFlow)}
-                      language="http"
-                      searchable
-                      compact
-                      maxHeight=""
-                      filename={`raw-resp-${selectedFlow.id}.http`}
-                    />
-                  </div>
-                </div>
-
-              {:else if activeTab === 'timing'}
+              {#if activeTab === 'overview'}
                 {@const reqHdrSz = headersByteLength(selectedFlow.req_headers)}
                 {@const respHdrSz = headersByteLength(selectedFlow.resp_headers)}
                 {@const totalSz = Math.max(1, reqHdrSz + reqBodySize + respHdrSz + respBodySize)}
-                <div class="timing-view">
+                <div class="overview-scroll">
                   <div class="timing-card">
                     <div class="timing-head">
                       <span>{$t('core.flows.timingTotalLatency')}</span>
@@ -4184,27 +3804,822 @@
                       {/if}
                     </div>
                   {/if}
+
+                  <!-- Extracted Request Parameters -->
+                  <div class="overview-params-card">
+                    <div class="overview-params-head">
+                      <div class="rr-left">
+                        <span class="timing-subhead">{$t('core.flows.tabs.params')}</span>
+                        <Badge variant="neutral" size="xs" mono>{selectedParams.length}</Badge>
+                      </div>
+                      <div class="rr-right">
+                        {#if selectedFlow.sign_params?.length > 0}
+                          <Button variant="subtle" size="xs" icon="key" loading={signLoading} on:click={analyzeSign}>
+                            {$t('core.flows.deepInspect.runSignBtn')}
+                          </Button>
+                        {/if}
+                        {#if hasProtoSignal}
+                          <Button variant="subtle" size="xs" icon="code" on:click={openProtobufBody}>
+                            {$t('core.flows.deepInspect.viewProtoBody')}
+                          </Button>
+                        {/if}
+                        {#if selectedParams.length > 0}
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            icon="copy"
+                            on:click={() => copyToClipboard(selectedParams.map((p) => `${p.key}=${p.value}`).join('\n'), translate('core.flows.copiedAllParams'))}
+                          >
+                            {$t('core.flows.copyAll')}
+                          </Button>
+                        {/if}
+                      </div>
+                    </div>
+
+                    {#if selectedParams.length > 0}
+                      <div class="kv-table overview-kv">
+                        <div class="kv-head params-grid mono">
+                          <span>{$t('core.flows.colSource')}</span>
+                          <span>{$t('core.flows.colKey')}</span>
+                          <span>{$t('core.flows.colValue')}</span>
+                          <span></span>
+                        </div>
+                        {#each selectedParams as p}
+                          {@const signed = isSignParam(p.key, selectedFlow)}
+                          <div class="kv-row params-grid" class:row-signed={signed}>
+                            <span>
+                              <Badge
+                                variant={p.source === 'query' ? 'info' : p.source === 'form' ? 'purple' : 'success'}
+                                size="xs"
+                              >
+                                {p.source}
+                              </Badge>
+                            </span>
+                            <span class="kv-key mono" class:is-sign={signed}>
+                              {p.key}
+                              {#if signed}<Badge variant="warning" size="xs">{$t('core.flows.signTag')}</Badge>{/if}
+                            </span>
+                            <span class="kv-val mono">{p.value}</span>
+                            <div class="kv-row-acts">
+                              <button
+                                class="kv-copy"
+                                type="button"
+                                title={$t('core.flows.sendCryptoLabTitle')}
+                                on:click={() => handoffToCryptoLab({ input: p.value, mode: 'pipeline' })}
+                              >
+                                <Icon name="key" size={12} />
+                              </button>
+                              <button class="kv-copy" type="button" title={$t('core.flows.copyValTitle')} on:click={() => copyToClipboard(p.value, translate('core.flows.copiedKey', { key: p.key }))}>
+                                <Icon name="copy" size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    {:else}
+                      <div class="overview-empty-hint">{$t('core.flows.noParamsDesc')}</div>
+                    {/if}
+                  </div>
                 </div>
 
-              {:else if activeTab === 'export'}
-                <div class="sub-toolbar">
+              {:else if activeTab === 'request' || activeTab === 'response'}
+                {@const isReq = activeTab === 'request'}
+                {@const curSubTab = isReq ? reqSubTab : respSubTab}
+                <div class="sub-toolbar sub-nav-bar">
                   <SegmentedTabs
                     variant="pill"
                     size="xs"
-                    active={exportLang}
-                    items={exportLangTabItems}
-                    on:change={(e) => { exportLang = e.detail.id; generateExport() }}
+                    active={curSubTab}
+                    items={isReq ? reqSubTabItems : respSubTabItems}
+                    ariaLabel={isReq ? $t('ia.progressive.request') : $t('ia.progressive.response')}
+                    on:change={(e) => {
+                      if (isReq) reqSubTab = e.detail.id
+                      else respSubTab = e.detail.id
+                    }}
                   />
+
+                  {#if curSubTab === 'headers'}
+                    {@const hdrList = isReq ? filteredReqHeaders : filteredRespHeaders}
+                    <div class="tb-right">
+                      <div class="inline-search-wrap">
+                        <SearchInput
+                          size="xs"
+                          bind:value={headerSearch}
+                          placeholder={$t('core.flows.filterHeadersPlaceholder')}
+                        />
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        icon="copy"
+                        on:click={() =>
+                          copyToClipboard(
+                            hdrList.map(([k, v]) => `${k}: ${v}`).join('\n'),
+                            translate(isReq ? 'core.flows.copiedReqHeaders' : 'core.flows.copiedRespHeaders')
+                          )}
+                      >
+                        {$t('core.flows.copyAll')}
+                      </Button>
+                    </div>
+                  {:else if curSubTab === 'params'}
+                    <div class="tb-right">
+                      <span class="sub-tb-info">{$t('core.flows.paramsSummary', { count: selectedParams.length })}</span>
+                      {#if selectedParams.length > 0}
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon="copy"
+                          on:click={() => copyToClipboard(selectedParams.map((p) => `${p.key}=${p.value}`).join('\n'), translate('core.flows.copiedAllParams'))}
+                        >
+                          {$t('core.flows.copyAll')}
+                        </Button>
+                      {/if}
+                    </div>
+                  {:else}
+                    {@const rawBody = isReq ? selectedFlow.req_body : selectedFlow.resp_body}
+                    <div class="tb-right">
+                      <SegmentedTabs
+                        variant="pill"
+                        size="xs"
+                        active={bodyFormat}
+                        items={BODY_FORMAT_TAB_ITEMS}
+                        on:change={(e) => switchBodyFormat(e.detail.id)}
+                      />
+                      <Button
+                        variant="subtle"
+                        size="xs"
+                        icon="key"
+                        disabled={!rawBody}
+                        title={$t('core.flows.sendCryptoLabTitle')}
+                        on:click={() => sendBodyToCryptoLab(rawBody, bodyFormat, isReq)}
+                      >
+                        {$t('core.flows.cryptoLabShort')}
+                      </Button>
+                    </div>
+                  {/if}
                 </div>
-                <div class="body-viewer-wrap">
-                  <CodePayloadViewer
-                    content={exportLoading ? $t('core.flows.generatingSnippet') : exportCode}
-                    language={exportLang}
-                    searchable
-                    maxHeight=""
-                    filename={`flow-${selectedFlow?.id || 'all'}.${exportFileExt(exportLang)}`}
+
+                {#if curSubTab === 'params' && isReq}
+                  {#if selectedParams.length > 0}
+                    <div class="kv-table">
+                      <div class="kv-head params-grid mono">
+                        <span>{$t('core.flows.colSource')}</span>
+                        <span>{$t('core.flows.colKey')}</span>
+                        <span>{$t('core.flows.colValue')}</span>
+                        <span></span>
+                      </div>
+                      {#each selectedParams as p}
+                        {@const signed = isSignParam(p.key, selectedFlow)}
+                        <div class="kv-row params-grid" class:row-signed={signed}>
+                          <span>
+                            <Badge
+                              variant={p.source === 'query' ? 'info' : p.source === 'form' ? 'purple' : 'success'}
+                              size="xs"
+                            >
+                              {p.source}
+                            </Badge>
+                          </span>
+                          <span class="kv-key mono" class:is-sign={signed}>
+                            {p.key}
+                            {#if signed}<Badge variant="warning" size="xs">{$t('core.flows.signTag')}</Badge>{/if}
+                          </span>
+                          <span class="kv-val mono">{p.value}</span>
+                          <div class="kv-row-acts">
+                            <button
+                              class="kv-copy"
+                              type="button"
+                              title={$t('core.flows.sendCryptoLabTitle')}
+                              on:click={() => handoffToCryptoLab({ input: p.value, mode: 'pipeline' })}
+                            >
+                              <Icon name="key" size={12} />
+                            </button>
+                            <button class="kv-copy" type="button" title={$t('core.flows.copyValTitle')} on:click={() => copyToClipboard(p.value, translate('core.flows.copiedKey', { key: p.key }))}>
+                              <Icon name="copy" size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  {:else}
+                    <EmptyState icon="sliders" title={$t('core.flows.noParamsTitle')} description={$t('core.flows.noParamsDesc')} compact />
+                  {/if}
+                {:else if curSubTab === 'headers'}
+                  {@const hdrList = isReq ? filteredReqHeaders : filteredRespHeaders}
+                  {#if hdrList.length === 0}
+                    <EmptyState icon="file-text" title={$t('core.flows.noHeadersTitle')} description={$t('core.flows.noHeadersDesc')} compact />
+                  {:else}
+                    <div class="kv-table">
+                      {#each hdrList as [k, v]}
+                        <div class="kv-row hdr-grid">
+                          <span class="kv-key mono">{k}</span>
+                          <span class="kv-val mono">{v}</span>
+                          <button class="kv-copy" type="button" title={$t('core.flows.copyHeaderValTitle')} on:click={() => copyToClipboard(v, translate('core.flows.copiedKey', { key: k }))}>
+                            <Icon name="copy" size={12} />
+                          </button>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                {:else}
+                  {@const rawBody = isReq ? selectedFlow.req_body : selectedFlow.resp_body}
+                  {@const ct = isReq ? reqContentType : respContentType}
+                  {#if bodyFormat === 'jwt'}
+                    {#if activeBodyJwtItems.length === 0}
+                      <EmptyState icon="key" title={$t('core.flows.jwtEmptyTitle')} description={$t('core.flows.jwtEmptyDesc')} compact />
+                    {:else}
+                      <div class="decode-scroll">
+                        {#each activeBodyJwtItems as jwt, idx (idx)}
+                          <div class="decode-card">
+                            <div class="decode-head">
+                              <div class="decode-head-left">
+                                <Badge variant="accent" size="xs" mono>JWT #{idx + 1}</Badge>
+                                <Badge variant="neutral" size="xs" mono>{jwt.source}</Badge>
+                                {#if jwt.alg}<Badge variant="info" size="xs" mono>{jwt.alg}</Badge>{/if}
+                                {#if jwt.expText}
+                                  <Badge variant={jwt.expired ? 'danger' : 'success'} size="xs" mono>
+                                    {jwt.expired ? $t('core.flows.jwtExpired') : $t('core.flows.jwtValid')}
+                                  </Badge>
+                                {/if}
+                              </div>
+                              <div class="decode-head-right">
+                                <Button
+                                  variant="subtle"
+                                  size="xs"
+                                  icon="key"
+                                  on:click={() => handoffToCryptoLab({ input: jwt.raw, mode: 'pipeline' })}
+                                >
+                                  {$t('core.flows.cryptoLabShort')}
+                                </Button>
+                              </div>
+                            </div>
+                            <div class="decode-grid">
+                              <div class="decode-block">
+                                <CodePayloadViewer
+                                  title={$t('core.flows.jwtHeaderLabel')}
+                                  content={jwt.headerJson}
+                                  language="json"
+                                  compact
+                                  maxHeight="180px"
+                                />
+                              </div>
+                              <div class="decode-block">
+                                <CodePayloadViewer
+                                  title={jwt.expText ? `${$t('core.flows.jwtPayloadLabel')} · exp: ${jwt.expText}` : $t('core.flows.jwtPayloadLabel')}
+                                  content={jwt.payloadJson}
+                                  language="json"
+                                  compact
+                                  maxHeight="180px"
+                                  filename={`jwt-${idx + 1}-payload.json`}
+                                />
+                              </div>
+                            </div>
+                            {#if jwt.signatureHex}
+                              <div class="decode-sig mono">
+                                <span class="decode-label">{$t('core.flows.jwtSigHexLabel')}:</span>
+                                <span class="decode-sig-val">{jwt.signatureHex}</span>
+                              </div>
+                            {/if}
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+                  {:else if bodyFormat === 'b64'}
+                    {#if !rawBody}
+                      <EmptyState icon="file-code" title={$t('core.flows.emptyBodyTitle')} description={isReq ? $t('core.flows.emptyReqBodyDesc') : $t('core.flows.emptyRespBodyDesc')} compact />
+                    {:else if activeBodyB64Items.length === 0}
+                      <EmptyState icon="code" title={$t('core.flows.b64EmptyTitle')} description={$t('core.flows.b64EmptyDesc')} compact />
+                    {:else}
+                      <div class="decode-scroll">
+                        {#each activeBodyB64Items as item, idx (idx)}
+                          <div class="decode-card">
+                            <div class="decode-head">
+                              <div class="decode-head-left">
+                                <Badge variant="info" size="xs" mono>{item.label}</Badge>
+                                <Badge variant="neutral" size="xs" mono>{formatBytes(item.byteLen)}</Badge>
+                                {#if item.isJson}<Badge variant="success" size="xs" mono>JSON</Badge>{/if}
+                              </div>
+                              <div class="decode-head-right">
+                                <Button
+                                  variant="subtle"
+                                  size="xs"
+                                  icon="key"
+                                  on:click={() => handoffToCryptoLab({ input: item.text, mode: 'pipeline' })}
+                                >
+                                  {$t('core.flows.cryptoLabShort')}
+                                </Button>
+                              </div>
+                            </div>
+                            <div class="decode-block">
+                              <CodePayloadViewer
+                                title={$t('core.flows.b64Utf8Label')}
+                                content={item.text}
+                                language={item.isJson ? 'json' : 'text'}
+                                compact
+                                maxHeight="180px"
+                                filename={`b64-${idx + 1}.txt`}
+                              />
+                            </div>
+                            <div class="decode-block">
+                              <CodePayloadViewer
+                                title={$t('core.flows.b64HexLabel')}
+                                content={item.hexDump}
+                                language="hex"
+                                compact
+                                maxHeight="160px"
+                              />
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+                  {:else if !rawBody}
+                    <EmptyState icon="file-code" title={$t('core.flows.emptyBodyTitle')} description={isReq ? $t('core.flows.emptyReqBodyDesc') : $t('core.flows.emptyRespBodyDesc')} compact />
+                  {:else}
+                    <div class="body-viewer-wrap">
+                      <CodePayloadViewer
+                        content={activeBodyText}
+                        bind:wrap={wordWrap}
+                        searchable
+                        language={bodyFormat === 'auto' ? (shortContentType(ct) || 'text') : bodyFormat}
+                        filename={`${isReq ? 'req' : 'resp'}-${selectedFlow.id}.${bodyFormat === 'json' ? 'json' : bodyFormat === 'xml' ? 'xml' : 'txt'}`}
+                        maxHeight=""
+                      />
+                    </div>
+                  {/if}
+                {/if}
+
+              {:else if activeTab === 'streams'}
+                <div class="sub-toolbar sub-nav-bar">
+                  <SegmentedTabs
+                    variant="pill"
+                    size="xs"
+                    bind:active={streamSubTab}
+                    items={streamSubTabItems}
+                    ariaLabel={$t('core.flows.tabs.streams')}
                   />
+
+                  {#if streamSubTab === 'ws'}
+                    <div class="tb-right">
+                      <SegmentedTabs
+                        variant="pill"
+                        size="xs"
+                        bind:active={wsDirFilter}
+                        items={wsDirTabItems}
+                      />
+                      <div class="inline-search-wrap">
+                        <SearchInput
+                          size="xs"
+                          bind:value={wsSearch}
+                          placeholder={$t('core.flows.ws.searchPlaceholder')}
+                        />
+                      </div>
+                      <Button variant="ghost" size="xs" icon="refresh" loading={wsLoading} on:click={() => loadFlowStreams(selectedFlow.id)}>
+                        {$t('core.flows.ws.refresh')}
+                      </Button>
+                    </div>
+                  {:else}
+                    <div class="tb-right">
+                      <div class="inline-search-wrap">
+                        <SearchInput
+                          size="xs"
+                          bind:value={sseSearch}
+                          placeholder={$t('core.flows.sse.searchPlaceholder')}
+                        />
+                      </div>
+                      <Button variant="ghost" size="xs" active={ssePrettyJson} on:click={() => (ssePrettyJson = !ssePrettyJson)}>
+                        {$t('core.flows.sse.prettyJson')}
+                      </Button>
+                      <Button variant="ghost" size="xs" icon="refresh" loading={sseLoading} on:click={() => loadFlowStreams(selectedFlow.id)}>
+                        {$t('core.flows.ws.refresh')}
+                      </Button>
+                    </div>
+                  {/if}
                 </div>
+
+                {#if streamSubTab === 'ws'}
+                  {#if !wsApiSupported && wsFrames.length === 0}
+                    <EmptyState icon="radio" title={$t('core.flows.ws.unavailableTitle')} description={$t('core.flows.ws.unavailableDesc')} compact />
+                  {:else if filteredWsFrames.length === 0}
+                    <EmptyState icon="radio" title={$t('core.flows.ws.emptyTitle')} description={$t('core.flows.ws.emptyDesc')} compact />
+                  {:else}
+                    <div class="stream-split">
+                      <div class="ws-list">
+                        {#each filteredWsFrames as fr, idx (`${fr.id || idx}`)}
+                          {@const dir = normalizeWsDirection(fr.direction)}
+                          {@const activeKey = String(fr.id || idx)}
+                          <button
+                            type="button"
+                            class="ws-row"
+                            class:selected={selectedWsFrame && String(selectedWsFrame.id || '') === String(fr.id || '')}
+                            on:click={() => (selectedWsFrameId = activeKey)}
+                          >
+                            <span class="ws-dir dir-{dir}">
+                              <Icon name={dir === 'client' ? 'arrow-up' : 'arrow-down'} size={11} />
+                              <span>{dir}</span>
+                            </span>
+                            <Badge variant={fr.opcode === 'binary' ? 'purple' : fr.opcode === 'close' ? 'danger' : 'neutral'} size="xs" mono>
+                              {fr.opcode || 'text'}
+                            </Badge>
+                            <span class="ws-preview mono truncate">{wsFrameTextPreview(fr).replace(/\s+/g, ' ').slice(0, 96) || '(binary)'}</span>
+                            <span class="ws-size mono tabular-nums">{formatBytes(fr.size || wsFrameBytes(fr).length)}</span>
+                            <span class="ws-time mono tabular-nums">{fr.timestamp ? formatTime(fr.timestamp) : ''}</span>
+                          </button>
+                        {/each}
+                      </div>
+
+                      {#if selectedWsFrame}
+                        <div class="ws-detail">
+                          <div class="sub-toolbar">
+                            <SegmentedTabs
+                              variant="pill"
+                              size="xs"
+                              active={wsPreviewMode}
+                              items={wsModeTabItems}
+                              on:change={(e) => (wsPreviewMode = e.detail.id)}
+                            />
+                            <div class="tb-right">
+                              <Button
+                                variant="subtle"
+                                size="xs"
+                                icon="key"
+                                on:click={() => sendWsFrameToCryptoLab(selectedWsFrame, wsPreviewMode)}
+                              >
+                                {$t('core.flows.sendCryptoLabBtn')}
+                              </Button>
+                            </div>
+                          </div>
+                          <div class="body-viewer-wrap">
+                            <CodePayloadViewer
+                              content={wsFramePreviewText(selectedWsFrame, wsPreviewMode)}
+                              language={wsPreviewMode}
+                              searchable
+                              compact
+                              maxHeight=""
+                              filename={`ws-frame-${selectedWsFrame.id || '0'}.txt`}
+                            />
+                          </div>
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+                {:else}
+                  {#if !sseApiSupported && sseEvents.length === 0}
+                    <EmptyState icon="activity" title={$t('core.flows.sse.unavailableTitle')} description={$t('core.flows.sse.unavailableDesc')} compact />
+                  {:else if filteredSseEvents.length === 0}
+                    <EmptyState icon="activity" title={$t('core.flows.sse.emptyTitle')} description={$t('core.flows.sse.emptyDesc')} compact />
+                  {:else}
+                    <div class="decode-scroll">
+                      {#each filteredSseEvents as ev, idx (`${ev.id || idx}`)}
+                        <div class="decode-card">
+                          <div class="decode-head">
+                            <div class="decode-head-left">
+                              <Badge variant="accent" size="xs" mono>{ev.event || 'message'}</Badge>
+                              {#if ev.event_id}
+                                <Badge variant="neutral" size="xs" mono>id: {ev.event_id}</Badge>
+                              {/if}
+                              {#if ev.retry}
+                                <Badge variant="info" size="xs" mono>retry: {ev.retry}ms</Badge>
+                              {/if}
+                              {#if ev.timestamp}
+                                <span class="sse-ts mono tabular-nums">{formatTime(ev.timestamp)}</span>
+                              {/if}
+                            </div>
+                            <div class="decode-head-right">
+                              <Button
+                                variant="subtle"
+                                size="xs"
+                                icon="key"
+                                on:click={() => handoffToCryptoLab({ input: String(ev.data || ''), mode: 'pipeline' })}
+                              >
+                                {$t('core.flows.cryptoLabShort')}
+                              </Button>
+                            </div>
+                          </div>
+                          <CodePayloadViewer
+                            content={formatSseEventData(ev.data, ssePrettyJson)}
+                            language={ssePrettyJson ? 'json' : 'text'}
+                            compact
+                            maxHeight="220px"
+                            filename={`sse-${ev.event_id || idx}.txt`}
+                          />
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                {/if}
+
+              {:else if activeTab === 'sign'}
+                <div class="sub-toolbar">
+                  <div class="rr-left">
+                    <span class="sub-tb-info">{$t('core.flows.signDrawerTitle', { count: signResults.length })}</span>
+                    {#if selectedFlow.sign_params?.length > 0}
+                      <Badge variant="warning" size="xs" mono>{selectedFlow.sign_params.join(', ')}</Badge>
+                    {/if}
+                  </div>
+                  <div class="tb-right">
+                    <Button variant="secondary" size="xs" icon="shield-check" on:click={() => openParityCheck(selectedFlow)}>
+                      {$t('core.flows.parityBtn')}
+                    </Button>
+                    <Button variant="primary" size="xs" icon="key" loading={signLoading} on:click={analyzeSign}>
+                      {$t('core.flows.deepInspect.runSignBtn')}
+                    </Button>
+                  </div>
+                </div>
+
+                {#if signResults.length > 0}
+                  <div class="sign-list sign-tab-list">
+                    {#each signResults as sr}
+                      <div class="sign-row mono">
+                        <span class="sr-param">{sr.param_name}</span>
+                        {#if sr.encoding}<Badge variant="neutral" size="xs">{sr.encoding}</Badge>{/if}
+                        <span class="sr-algs">{(sr.possible_algs || []).join(', ') || $t('core.flows.signUnknown')}</span>
+                        <Badge variant={sr.confidence >= 0.7 ? 'success' : 'warning'} size="xs" mono>{Math.round((sr.confidence || 0) * 100)}%</Badge>
+                        {#if sr.input_guess}<span class="sr-guess truncate" title={sr.input_guess}>{sr.input_guess}</span>{/if}
+                        {#if sr.value || sr.input_guess}
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            icon="key"
+                            title={$t('core.flows.sendCryptoLabTitle')}
+                            on:click={() => handoffToCryptoLab({ input: sr.value || sr.input_guess || '', mode: 'pipeline' })}
+                          >
+                            {$t('core.flows.cryptoLabShort')}
+                          </Button>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                {:else}
+                  <EmptyState
+                    icon="key"
+                    title={$t('core.flows.deepInspect.signEmptyTitle')}
+                    description={$t('core.flows.deepInspect.signEmptyDesc')}
+                    compact
+                  >
+                    <Button variant="primary" size="xs" icon="key" loading={signLoading} on:click={analyzeSign}>
+                      {$t('core.flows.deepInspect.runSignBtn')}
+                    </Button>
+                  </EmptyState>
+                {/if}
+
+              {:else if activeTab === 'replay'}
+                <div class="deep-pane-scroll">
+                  <div class="deep-section-card">
+                    <div class="deep-section-head">
+                      <span class="drawer-title"><Icon name="edit" size={12} /> {$t('core.flows.replayDrawerTitle')}</span>
+                      <div class="rr-right">
+                        <Button variant="secondary" size="xs" icon="play" loading={replaying} on:click={() => replayFlow()}>
+                          {$t('core.flows.deepInspect.replayOrigBtn')}
+                        </Button>
+                        <Button variant="primary" size="xs" icon="send" loading={replaying} on:click={replayModified}>
+                          {$t('core.flows.sendModifiedBtn')}
+                        </Button>
+                      </div>
+                    </div>
+                    <div class="replay-form">
+                      <div class="rf-row">
+                        <select class="cap-input mono rf-method" bind:value={replayMethod}>
+                          {#each ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as m}
+                            <option value={m}>{m}</option>
+                          {/each}
+                        </select>
+                        <input type="text" class="cap-input mono flex-1" bind:value={replayURL} placeholder={$t('core.flows.replayUrlPlaceholder')} />
+                      </div>
+                      <div class="rf-grid">
+                        <div class="rf-col">
+                          <label class="rf-label" for="replay-hdrs">{$t('core.flows.replayHeadersLabel')}</label>
+                          <textarea id="replay-hdrs" class="cap-textarea mono" bind:value={replayHeaders} placeholder="Authorization: Bearer ..."></textarea>
+                        </div>
+                        <div class="rf-col">
+                          <label class="rf-label" for="replay-body">{$t('core.flows.replayBodyLabel')}</label>
+                          <textarea id="replay-body" class="cap-textarea mono" bind:value={replayBody}></textarea>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {#if replayResult}
+                    <div class="deep-section-card">
+                      <div class="deep-section-head">
+                        <div class="rr-left">
+                          <span class="drawer-title"><Icon name="repeat" size={12} /> {$t('core.flows.replayRespTitle')}</span>
+                          {#if replayResult.error}
+                            <Badge variant="danger" size="xs">{replayResult.error}</Badge>
+                          {:else}
+                            <Badge status={replayResult.status} size="xs" />
+                            <span class="mono tabular-nums rr-lat">{formatDuration(replayResult.latency_ms)}</span>
+                            {#if replayResult.status_diff}
+                              <Badge variant="warning" size="xs">{replayResult.status_diff}</Badge>
+                            {/if}
+                          {/if}
+                        </div>
+                        <div class="rr-right">
+                          {#if replayRespHeaderEntries.length > 0}
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon={showReplayHeaders ? 'chevron-up' : 'chevron-down'}
+                              on:click={() => (showReplayHeaders = !showReplayHeaders)}
+                            >
+                              {$t('core.flows.replayHeadersCount', { count: replayRespHeaderEntries.length })}
+                            </Button>
+                          {/if}
+                          {#if replayResult.body}
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon="key"
+                              title={$t('core.flows.sendCryptoLabTitle')}
+                              on:click={() => handoffToCryptoLab({ input: replayResult.body, mode: 'pipeline' })}
+                            >
+                              {$t('core.flows.cryptoLabShort')}
+                            </Button>
+                          {/if}
+                          <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.dismissReplayTitle')} on:click={() => (replayResult = null)} />
+                        </div>
+                      </div>
+                      {#if showReplayHeaders && replayRespHeaderEntries.length > 0}
+                        <div class="rr-headers mono">
+                          {#each replayRespHeaderEntries as [hk, hv] (hk)}
+                            <div class="rr-hdr-row">
+                              <span class="rr-hdr-k">{hk}:</span>
+                              <span class="rr-hdr-v">{hv}</span>
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                      {#if replayResult.body}
+                        <div class="drawer-viewer-pad">
+                          <CodePayloadViewer
+                            content={getFormattedBodyText(replayResult.body, replayRespContentType, 'auto')}
+                            language={shortContentType(replayRespContentType) || 'text'}
+                            searchable
+                            compact
+                            maxHeight="280px"
+                            filename={`replay-${selectedFlow?.id || 'flow'}.txt`}
+                          />
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+
+              {:else if activeTab === 'diff'}
+                <div class="sub-toolbar">
+                  <div class="rr-left">
+                    {#if compareBaseId}
+                      <Badge variant="info" size="xs" mono>{$t('core.flows.compareBase', { label: compareBaseLabel })}</Badge>
+                    {:else}
+                      <span class="sub-tb-info">{$t('core.flows.deepInspect.diffEmptyTitle')}</span>
+                    {/if}
+                  </div>
+                  <div class="tb-right">
+                    {#if compareBaseId && compareBaseId !== selectedFlow.id}
+                      <Button variant="primary" size="xs" icon="diff" loading={compareLoading} on:click={() => runCompareWith(selectedFlow)}>
+                        {$t('core.flows.diffVs', { id: compareBaseId })}
+                      </Button>
+                    {/if}
+                    <Button variant="secondary" size="xs" icon="pin" on:click={() => pinCompareBase(selectedFlow)}>
+                      {$t('core.flows.deepInspect.pinCurrentBtn')}
+                    </Button>
+                    {#if compareBaseId}
+                      <Button variant="ghost" size="xs" icon="x" iconOnly title={$t('core.flows.clearCompareBase')} on:click={clearCompareBase} />
+                    {/if}
+                  </div>
+                </div>
+
+                {#if compareResult}
+                  <div class="compare-body compare-tab-body mono">
+                    <div class="cmp-meta">
+                      <span>{$t('core.flows.diffTitle', { a: compareResult.flow_a, b: compareResult.flow_b })}</span>
+                      <Badge variant="info" size="xs">{compareResult.summary || $t('core.flows.diffCompared')}</Badge>
+                    </div>
+                    <div class="cmp-meta">
+                      <span>{$t('core.flows.diffStatus')}: <b>{compareResult.status?.a}</b> -> <b>{compareResult.status?.b}</b></span>
+                      <span>{$t('core.flows.diffLatency')}: <b>{compareResult.latency?.a}ms</b> -> <b>{compareResult.latency?.b}ms</b> ({compareResult.latency?.percent})</span>
+                      <span>{$t('core.flows.diffHeaders')}: +{compareResult.headers?.added?.length || 0} / -{compareResult.headers?.removed?.length || 0} / ~{compareResult.headers?.changed?.length || 0}</span>
+                    </div>
+                    {#if compareResult.headers?.changed?.length > 0 || compareResult.headers?.added?.length > 0 || compareResult.headers?.removed?.length > 0}
+                      <div class="cmp-section">
+                        <div class="cmp-sec-title">{$t('core.flows.diffHeaderChanges')}</div>
+                        {#each compareResult.headers.added || [] as h}
+                          <div class="cmp-line add">+ {h.key}: {h.value}</div>
+                        {/each}
+                        {#each compareResult.headers.removed || [] as h}
+                          <div class="cmp-line rem">- {h.key}: {h.value}</div>
+                        {/each}
+                        {#each compareResult.headers.changed || [] as h}
+                          <div class="cmp-line chg">~ {h.key}: {h.value_a} -> {h.value_b}</div>
+                        {/each}
+                      </div>
+                    {/if}
+                    {#if compareResult.resp_body && compareResult.resp_body.type !== 'identical'}
+                      <div class="cmp-section">
+                        <div class="cmp-sec-title">{$t('core.flows.diffRespBody', { type: compareResult.resp_body.type, sizeA: formatBytes(compareResult.resp_body.size_a), sizeB: formatBytes(compareResult.resp_body.size_b) })}</div>
+                        {#if compareResult.resp_body.json_diff}
+                          {#each compareResult.resp_body.json_diff.added || [] as p}
+                            <div class="cmp-line add">+ {p}</div>
+                          {/each}
+                          {#each compareResult.resp_body.json_diff.removed || [] as p}
+                            <div class="cmp-line rem">- {p}</div>
+                          {/each}
+                          {#each compareResult.resp_body.json_diff.changed || [] as c}
+                            <div class="cmp-line chg">~ {c.path}: {c.value_a} -> {c.value_b}</div>
+                          {/each}
+                        {:else if compareResult.resp_body.text_diff}
+                          <CodePayloadViewer
+                            content={compareResult.resp_body.text_diff}
+                            language="diff"
+                            searchable
+                            compact
+                            maxHeight="320px"
+                            filename={`diff-${compareResult.flow_a}-${compareResult.flow_b}.diff`}
+                          />
+                        {/if}
+                      </div>
+                    {/if}
+                  </div>
+                {:else}
+                  <EmptyState
+                    icon="diff"
+                    title={$t('core.flows.deepInspect.diffEmptyTitle')}
+                    description={$t('core.flows.deepInspect.diffEmptyDesc')}
+                    compact
+                  >
+                    {#if compareBaseId && compareBaseId !== selectedFlow.id}
+                      <Button variant="primary" size="xs" icon="diff" loading={compareLoading} on:click={() => runCompareWith(selectedFlow)}>
+                        {$t('core.flows.diffVs', { id: compareBaseId })}
+                      </Button>
+                    {:else}
+                      <Button variant="secondary" size="xs" icon="pin" on:click={() => pinCompareBase(selectedFlow)}>
+                        {$t('core.flows.deepInspect.pinCurrentBtn')}
+                      </Button>
+                    {/if}
+                  </EmptyState>
+                {/if}
+
+              {:else if activeTab === 'raw-export'}
+                <div class="sub-toolbar sub-nav-bar">
+                  <SegmentedTabs
+                    variant="pill"
+                    size="xs"
+                    active={rawExportSubTab}
+                    items={rawExportSubTabItems}
+                    ariaLabel={$t('core.flows.tabs.rawExport')}
+                    on:change={(e) => {
+                      rawExportSubTab = e.detail.id
+                      if (rawExportSubTab === 'export' && selectedFlow) generateExport()
+                    }}
+                  />
+                  {#if rawExportSubTab === 'export'}
+                    <div class="tb-right">
+                      <SegmentedTabs
+                        variant="pill"
+                        size="xs"
+                        active={exportLang}
+                        items={exportLangTabItems}
+                        on:change={(e) => { exportLang = e.detail.id; generateExport() }}
+                      />
+                    </div>
+                  {/if}
+                </div>
+
+                {#if rawExportSubTab === 'raw'}
+                  <div class="raw-split">
+                    <div class="raw-block">
+                      <CodePayloadViewer
+                        title={$t('core.flows.rawRequestTitle')}
+                        content={buildRawRequest(selectedFlow)}
+                        language="http"
+                        searchable
+                        compact
+                        maxHeight=""
+                        filename={`raw-req-${selectedFlow.id}.http`}
+                      />
+                    </div>
+                    <div class="raw-block">
+                      <CodePayloadViewer
+                        title={$t('core.flows.rawResponseTitle')}
+                        content={buildRawResponse(selectedFlow)}
+                        language="http"
+                        searchable
+                        compact
+                        maxHeight=""
+                        filename={`raw-resp-${selectedFlow.id}.http`}
+                      />
+                    </div>
+                  </div>
+                {:else}
+                  <div class="body-viewer-wrap">
+                    <CodePayloadViewer
+                      content={exportLoading ? $t('core.flows.generatingSnippet') : exportCode}
+                      language={exportLang}
+                      searchable
+                      maxHeight=""
+                      filename={`flow-${selectedFlow?.id || 'all'}.${exportFileExt(exportLang)}`}
+                    />
+                  </div>
+                {/if}
               {/if}
             </div>
           </div>
@@ -5387,21 +5802,34 @@
     flex-wrap: wrap;
   }
 
-  /* Drawers (Replay, Compare, Sign) */
-  .drawer-panel {
+  /* Deep Inspect Specialist Panes */
+  .deep-pane-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .deep-section-card {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
     background: var(--bg-app);
-    border-bottom: 1px solid var(--border-default);
+    overflow: hidden;
     flex-shrink: 0;
   }
 
-  .drawer-head {
+  .deep-section-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 12px;
+    padding: 7px 10px;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
   }
 
   .drawer-title {
@@ -5471,10 +5899,7 @@
     box-shadow: var(--focus-ring);
   }
 
-  .rf-actions {
-    display: flex;
-    justify-content: flex-end;
-  }
+
 
   .rr-left,
   .rr-right {
@@ -5565,20 +5990,125 @@
     max-width: 240px;
   }
 
-  /* Inspector Tabs */
+  .meta-signal-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 19px;
+    padding: 0 6px;
+    border-radius: var(--radius-full);
+    border: 1px solid transparent;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--transition-fast), border-color var(--transition-fast);
+  }
+
+  .meta-signal-btn.warn {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .meta-signal-btn.proto {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .meta-signal-btn:hover {
+    filter: brightness(1.08);
+  }
+
+  /* Inspector Tabs + Progressive Deep Inspect Toggle */
   .inspector-tabs {
     display: flex;
     align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     padding: 0 8px;
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-default);
-    overflow-x: auto;
-    scrollbar-width: none;
     flex-shrink: 0;
   }
 
-  .inspector-tabs::-webkit-scrollbar {
+  .inspector-tabs-scroll {
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .inspector-tabs-scroll::-webkit-scrollbar {
     display: none;
+  }
+
+  .deep-inspect-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+  }
+
+  .deep-inspect-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .deep-inspect-toggle.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .deep-inspect-toggle.has-signals {
+    border-color: var(--accent-border);
+    color: var(--text-primary);
+  }
+
+  .deep-signal-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+  }
+
+  .deep-signal-cnt {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 0 4px;
+    border-radius: var(--radius-full);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .sub-nav-bar {
+    padding: 5px 10px;
+  }
+
+  .sign-tab-list {
+    flex: 1;
+    max-height: none;
+    padding: 10px 12px;
+  }
+
+  .compare-tab-body {
+    flex: 1;
+    max-height: none;
+    padding: 10px 12px;
   }
 
   .inspector-content {
@@ -5755,14 +6285,45 @@
     min-height: 0;
   }
 
-  /* Timing View */
-  .timing-view {
+  /* Overview & Timing View */
+  .overview-scroll {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
-    padding: 14px;
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
+  }
+
+  .overview-params-card {
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-app);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .overview-params-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-wrap: wrap;
+  }
+
+  .overview-kv {
+    max-height: 280px;
+  }
+
+  .overview-empty-hint {
+    padding: 10px 12px;
+    font-size: var(--text-xs);
+    color: var(--text-faint);
   }
 
   .timing-card {

@@ -77,7 +77,8 @@
   $: if ($copilotCaptureDoctorTrigger && $copilotCaptureDoctorTrigger.seq > lastSyncedCopilotDoctorSeq) {
     lastSyncedCopilotDoctorSeq = $copilotCaptureDoctorTrigger.seq
     deviceSubTab = 'physical'
-    doctorExpanded = true
+    deepToolsOpen = true
+    androidDeepTab = 'doctor'
     const trigSerial = String($copilotCaptureDoctorTrigger.device_serial || '').trim()
     if (trigSerial) {
       selectedDevice = trigSerial
@@ -109,10 +110,19 @@
   let whitelistText = S.whitelistText
   let blacklistText = S.blacklistText
 
-  let deviceSubTab = S.deviceSubTab || 'physical'
-  let rightTab = S.rightTab || 'logs'
+  const initialLegacyAvd = S.deviceSubTab === 'avd'
+  let deviceSubTab = initialLegacyAvd ? 'physical' : (['physical', 'ios', 'desktop'].includes(S.deviceSubTab) ? S.deviceSubTab : 'physical')
+  let rightTab = S.rightTab === 'hosts' ? 'hosts' : 'logs'
   let showWifiPanel = S.showWifiPanel
   let showDomainFilter = S.showDomainFilter
+
+  // Progressive Disclosure: Level 2 Deep Tools drawer (collapsed by default)
+  let deepToolsOpen = initialLegacyAvd
+  let androidDeepTab = initialLegacyAvd ? 'avd' : 'inspector' // 'avd' | 'inspector' | 'logcat' | 'protection' | 'doctor'
+  let iosDeepTab = 'apps' // 'apps' | 'syslog' | 'toolchain'
+  let desktopDeepTab = 'processes' // 'processes' | 'toolchain'
+  let tlsAlertsEl = null
+  let deepToolsWrapEl = null
 
   let proxyBusy = false
   let deviceBusy = false
@@ -152,7 +162,6 @@
   let iosDevices = mpCaptureCache.iosDevices
   let selectedIosUdid = mpCaptureCache.selectedIosUdid
   let iosToolchain = mpCaptureCache.iosToolchain
-  let iosToolchainOpen = false
   let iosLoading = false
   let iosTrustingCa = false
   let iosWifiSSID = mpCaptureCache.iosWifiSSID
@@ -173,7 +182,6 @@
   let desktopPlatform = mpCaptureCache.desktopPlatform || 'macos'
   let desktopSetup = mpCaptureCache.desktopSetup
   let desktopToolchain = mpCaptureCache.desktopToolchain
-  let desktopToolchainOpen = false
   let desktopLoading = false
   let desktopCmdId = ''
   let macProxyBusy = false
@@ -182,16 +190,6 @@
   let localProcFilter = ''
   let localProcsLoading = false
 
-  // Collapsible left-column card states (auto-collapse completed setup to eliminate scroll fatigue)
-  let setupExpanded = true
-  let setupAutoCollapsed = false
-  let protectionExpanded = false
-  let protectionAutoExpanded = false
-  let envExpanded = false
-  let envAutoExpanded = false
-  let doctorExpanded = false
-
-  let doctorWrapEl = null
   let logEl = null
   let pollTimer = null
   let unsubs = []
@@ -324,55 +322,6 @@
 
   $: guardStatusVariant = companionWatchdog ? 'success' : companionInstalled ? 'info' : 'neutral'
 
-  $: setupSteps = [
-    {
-      id: 'adb',
-      label: $t('core.capture.device.stepAdb'),
-      done: hasDevice,
-      detail: hasDevice
-        ? `${isWifiDevice ? 'Wi-Fi' : 'USB'} · ${isRooted ? $t('core.capture.profile.rooted') : $t('core.capture.profile.noRoot')}`
-        : $t('core.capture.device.stepAdbNone'),
-    },
-    {
-      id: 'cert',
-      label: $t('core.capture.device.stepCert'),
-      done: certInstalled,
-      warn: certNeedsReboot || (!certInstalled && (certMethod === 'legacy_system_only' || certMethod === 'fingerprint_mismatch')),
-      detail:
-        certNeedsReboot && !certInstalled
-          ? $t('core.capture.protection.certNeedsReboot')
-          : certInstalled && certStore === 'system'
-            ? $t('core.capture.device.stepCertSystem')
-            : certInstalled && certStore === 'user'
-              ? $t('core.capture.device.stepCertUser')
-              : $t('core.capture.device.stepCertNone'),
-    },
-    {
-      id: 'guard',
-      label: $t('core.capture.device.stepGuard'),
-      done: companionWatchdog || companionInstalled,
-      pulse: companionWatchdog,
-      detail: companionWatchdog
-        ? $t('core.capture.device.stepGuardActive')
-        : companionInstalled
-          ? $t('core.capture.device.stepGuardIdle')
-          : $t('core.capture.device.stepGuardNone'),
-    },
-    {
-      id: 'route',
-      label: $t('core.capture.device.stepRoute'),
-      done: activeRouteConnected && !proxyMismatch,
-      warn: proxyMismatch,
-      detail: proxyMismatch
-        ? $t('core.capture.device.stepRouteMismatch', { actual: connStatus?.proxy_address || '?' })
-        : activeRouteConnected
-          ? $t('core.capture.device.stepRouteActive', { mode: activeRouteMode })
-          : $t('core.capture.device.stepRouteIdle'),
-    },
-  ]
-
-  $: setupDoneCount = setupSteps.filter((s) => s.done).length
-  $: setupAllDone = Boolean(isRunning && hasDevice && certInstalled && activeRouteConnected && !proxyMismatch)
   $: hasProtectionWarning = Boolean(
     certNeedsReboot ||
       connStatus?.companion_warning ||
@@ -381,23 +330,126 @@
       (!certInstalled && (certMethod === 'legacy_system_only' || certMethod === 'fingerprint_mismatch'))
   )
 
-  // Auto-collapse completed setup card to crisp 1-line summary bar
-  $: if (setupAllDone && !setupAutoCollapsed) {
-    setupExpanded = false
-    setupAutoCollapsed = true
-  } else if (!setupAllDone && setupAutoCollapsed) {
-    setupAutoCollapsed = false
+  // 3-Step Connect Readiness per Platform
+  $: androidStep1Done = Boolean(isRunning)
+  $: androidStep2Done = Boolean(hasDevice && certInstalled && activeRouteConnected && !proxyMismatch)
+  $: androidStep3Done = totalFlows > 0
+  $: androidStepsDone = (androidStep1Done ? 1 : 0) + (androidStep2Done ? 1 : 0) + (androidStep3Done ? 1 : 0)
+
+  $: iosStep2Done = Boolean(iosLastProfile || isSelectedIosBootedSim || iosDevices.length > 0)
+  $: iosStepsDone = (isRunning ? 1 : 0) + (iosStep2Done ? 1 : 0) + (totalFlows > 0 ? 1 : 0)
+
+  $: desktopStep2Done = Boolean(desktopSetup?.ca_trusted || desktopSetup?.system_proxy_enabled)
+  $: desktopStepsDone = (isRunning ? 1 : 0) + (desktopStep2Done ? 1 : 0) + (totalFlows > 0 ? 1 : 0)
+
+  function openDeepTool(platform, tabId) {
+    if (platform && ['physical', 'ios', 'desktop'].includes(platform)) {
+      deviceSubTab = platform
+    }
+    const targetPlatform = platform || deviceSubTab
+    if (targetPlatform === 'ios') {
+      iosDeepTab = tabId || iosDeepTab
+      if (iosDeepTab === 'toolchain' && !iosToolchain) void refreshIosPanel()
+    } else if (targetPlatform === 'desktop') {
+      desktopDeepTab = tabId || desktopDeepTab
+      if (desktopDeepTab === 'toolchain' && !desktopToolchain) void probeDesktopToolchain()
+      if (desktopDeepTab === 'processes' && localProcesses.length === 0) void refreshLocalProcesses()
+    } else {
+      androidDeepTab = tabId || androidDeepTab
+    }
+    deepToolsOpen = true
+    tick().then(() => {
+      deepToolsWrapEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    })
   }
 
-  $: if (hasProtectionWarning && !protectionAutoExpanded) {
-    protectionExpanded = true
-    protectionAutoExpanded = true
+  $: activeDeepTab = deviceSubTab === 'ios' ? iosDeepTab : deviceSubTab === 'desktop' ? desktopDeepTab : androidDeepTab
+
+  function handleDeepTabChange(tabId) {
+    if (deviceSubTab === 'ios') {
+      iosDeepTab = tabId
+      if (tabId === 'toolchain' && !iosToolchain) void refreshIosPanel()
+    } else if (deviceSubTab === 'desktop') {
+      desktopDeepTab = tabId
+      if (tabId === 'toolchain' && !desktopToolchain) void probeDesktopToolchain()
+      if (tabId === 'processes' && localProcesses.length === 0) void refreshLocalProcesses()
+    } else {
+      androidDeepTab = tabId
+    }
   }
 
-  $: if (deviceEnv && !envAutoExpanded) {
-    envExpanded = true
-    envAutoExpanded = true
-  }
+  $: activeDeepTabItems =
+    deviceSubTab === 'ios'
+      ? [
+          {
+            id: 'apps',
+            label: $t('core.capture.guide.deepTabs.iosApps'),
+            icon: 'box',
+            count: iosApps.length > 0 ? iosApps.length : undefined,
+          },
+          {
+            id: 'syslog',
+            label: $t('core.capture.guide.deepTabs.iosSyslog'),
+            icon: 'file-text',
+          },
+          {
+            id: 'toolchain',
+            label: $t('core.capture.guide.deepTabs.iosToolchain'),
+            icon: 'shield-check',
+            count: iosToolchain ? `${iosToolchain.ready_count ?? 0}/${iosToolchain.total_count ?? 0}` : undefined,
+          },
+        ]
+      : deviceSubTab === 'desktop'
+        ? [
+            {
+              id: 'processes',
+              label: $t('core.capture.guide.deepTabs.localProcs'),
+              icon: 'list',
+              count: localProcesses.length > 0 ? localProcesses.length : undefined,
+            },
+            {
+              id: 'toolchain',
+              label: $t('core.capture.guide.deepTabs.desktopToolchain'),
+              icon: 'cpu',
+              count: desktopToolchain ? `${desktopToolchain.ready_count ?? 0}/${desktopToolchain.total_count ?? 0}` : undefined,
+            },
+          ]
+        : [
+            {
+              id: 'avd',
+              label: $t('core.capture.guide.deepTabs.avd'),
+              icon: 'cpu',
+            },
+            {
+              id: 'inspector',
+              label: $t('core.capture.guide.deepTabs.inspector'),
+              icon: 'eye',
+              dot: Boolean(fridaStatus?.status === 'running'),
+              dotTone: 'success',
+            },
+            {
+              id: 'logcat',
+              label: $t('core.capture.guide.deepTabs.logcat'),
+              icon: 'file-text',
+              count: logcatRows.length > 0 ? logcatRows.length : undefined,
+            },
+            {
+              id: 'protection',
+              label: $t('core.capture.guide.deepTabs.protection'),
+              icon: 'shield-check',
+              dot: hasProtectionWarning || companionWatchdog,
+              dotTone: hasProtectionWarning ? 'warning' : 'success',
+              pulse: companionWatchdog && !hasProtectionWarning,
+            },
+            {
+              id: 'doctor',
+              label: $t('core.capture.guide.deepTabs.doctor'),
+              icon: 'sparkles',
+              count: tlsErrors.length > 0 ? tlsErrors.length : undefined,
+              dot: tlsErrors.length > 0,
+              dotTone: 'warning',
+            },
+          ]
 
   $: captureModeId = vpnMode ? 'vpn' : 'proxy'
 
@@ -424,7 +476,10 @@
       label: $t('core.capture.kpi.activeHosts'),
       value: activeHosts,
       sub: stats?.avg_latency_ms ? `${formatDuration(stats.avg_latency_ms)} avg` : '',
-      onClick: () => (rightTab = 'hosts'),
+      onClick: () => {
+        deepToolsOpen = false
+        rightTab = 'hosts'
+      },
     },
     {
       id: 'errors',
@@ -433,7 +488,13 @@
       value: `${errorRatePct.toFixed(1)}%`,
       sub: tlsErrors.length > 0 ? $t('core.capture.kpi.tlsBadge', { count: tlsErrors.length }) : '',
       tone: tlsErrors.length > 0 ? 'warning' : errorVariant,
-      onClick: () => (rightTab = 'tls'),
+      onClick: () => {
+        if (tlsErrors.length > 0) {
+          tlsAlertsEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        } else {
+          openDeepTool('physical', 'doctor')
+        }
+      },
       title: tlsErrors.length > 0 ? $t('core.capture.kpi.tlsHintSub') : $t('core.capture.kpi.errorRatioSub'),
     },
   ]
@@ -444,11 +505,6 @@
       label: $t('mp.capture.tabs.android'),
       icon: 'smartphone',
       count: devices.length > 0 ? devices.length : undefined,
-    },
-    {
-      id: 'avd',
-      label: $t('mp.capture.tabs.avd'),
-      icon: 'cpu',
     },
     {
       id: 'ios',
@@ -592,20 +648,6 @@
       label: $t('core.capture.console.activeHosts'),
       icon: 'globe',
       count: activeHosts,
-    },
-    {
-      id: 'tls',
-      label: $t('core.capture.console.tlsAlerts'),
-      icon: 'lock',
-      count: tlsErrors.length > 0 ? tlsErrors.length : undefined,
-      dot: tlsErrors.length > 0,
-      dotTone: 'warning',
-    },
-    {
-      id: 'logcat',
-      label: $t('core.capture.console.logcat'),
-      icon: 'file-text',
-      count: logcatRows.length > 0 ? logcatRows.length : undefined,
     },
   ]
 
@@ -983,6 +1025,7 @@
     selectedDevice = clean
     S.selectedDevice = clean
     deviceSubTab = 'physical'
+    deepToolsOpen = false
     await refreshDevices()
     if (selectedDevice !== clean && devices.some((d) => d.serial === clean)) {
       selectedDevice = clean
@@ -1713,7 +1756,8 @@
 
   function triggerAIDoctorForTls(host) {
     deviceSubTab = 'physical'
-    doctorExpanded = true
+    deepToolsOpen = true
+    androidDeepTab = 'doctor'
     const prevSeq = Number($copilotCaptureDoctorTrigger?.seq) || 0
     const nextSeq = Math.max(prevSeq + 1, Date.now())
     copilotCaptureDoctorTrigger.set({
@@ -1723,7 +1767,7 @@
     })
     addLog(translate('core.capture.logs.tlsDoctorTriggered', { host: host || '' }), 'info')
     tick().then(() => {
-      doctorWrapEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+      deepToolsWrapEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     })
   }
 
@@ -1923,1547 +1967,1784 @@
     <MetricStrip compact items={metricItems} />
   </div>
 
-  <!-- Main Workspace Grid -->
-  <div class="workspace-grid">
-    <!-- Left Column: Physical / AVD Subtabs + Collapsible Setup, Protection, Env & AI Doctor Cards -->
-    <div class="device-column">
-      <div class="device-subtabs-bar">
-        <SegmentedTabs
-          variant="segmented"
-          size="sm"
-          bind:active={deviceSubTab}
-          items={deviceSubTabItems}
-          ariaLabel={$t('core.capture.device.workbenchTitle')}
-        />
-      </div>
 
-      {#if deviceSubTab === 'avd'}
-        <AVDManagerPanel
-          proxyPort={Number(port) || 8080}
-          compact
-          onRefreshDevices={() => refreshDevices(true)}
-          onSelectSerial={handleSelectAVDSerial}
-        />
-      {:else if deviceSubTab === 'ios'}
-        <!-- iOS Companion Panel -->
-        <section class="cap-card mp-panel-card">
+  <!-- Live TLS Pinning Alerts (auto-hidden when 0 alerts so the screen stays calm) -->
+  {#if tlsErrors.length > 0}
+    <section class="cap-card tls-live-card" bind:this={tlsAlertsEl}>
+      <div class="tls-live-head">
+        <div class="tls-live-left">
+          <Icon name="alert-triangle" size={14} />
+          <span class="tls-live-title">{$t('core.capture.guide.tlsLiveTitle')}</span>
+          <Badge variant="warning" size="xs" dot pulse mono>{tlsErrors.length}</Badge>
+          <span class="tls-live-sub truncate">{$t('core.capture.console.tlsBanner')}</span>
+        </div>
+        <Button variant="ghost" size="xs" icon="trash" on:click={clearTlsErrors}>
+          {$t('core.capture.console.clearAlerts')}
+        </Button>
+      </div>
+      <div class="tls-live-list">
+        {#each tlsErrors as item (item.host)}
+          <div class="tls-row">
+            <div class="tls-row-main">
+              <div class="tls-row-top">
+                <span class="mono truncate fw-600">{item.host}</span>
+                <Badge variant="danger" size="xs" mono>{$t('core.capture.console.tlsFailures', { count: item.count })}</Badge>
+              </div>
+              {#if item.last_error}
+                <div class="tls-err-sub mono truncate" title={item.last_error}>{item.last_error}</div>
+              {/if}
+            </div>
+            <div class="tls-row-actions">
+              <REHandoffBar
+                maxVisible={3}
+                size="xs"
+                actions={buildTlsHandoffActions(item.host, $t, selectedDevice, selectedApp || $activeRECase?.package_name || '')}
+                on:action={(e) => handleTlsHandoffAction(item.host, e)}
+              />
+            </div>
+          </div>
+        {/each}
+      </div>
+    </section>
+  {/if}
+
+  <!-- Platform Selector Bar (Android | iOS | Desktop) + Level 2 Deep Tools Toggle -->
+  <div class="platform-bar">
+    <div class="platform-tabs-wrap">
+      <SegmentedTabs
+        variant="segmented"
+        size="sm"
+        bind:active={deviceSubTab}
+        items={deviceSubTabItems}
+        ariaLabel={$t('core.capture.device.workbenchTitle')}
+      />
+    </div>
+    <div class="platform-bar-right">
+      <Button
+        variant={deepToolsOpen ? 'subtle' : 'secondary'}
+        size="xs"
+        icon="sliders"
+        iconRight={deepToolsOpen ? 'chevron-up' : 'chevron-down'}
+        active={deepToolsOpen}
+        on:click={() => (deepToolsOpen = !deepToolsOpen)}
+      >
+        <span>{$t('ia.progressive.deepTools')}</span>
+        {#if deviceSubTab === 'physical' && hasProtectionWarning}
+          <span class="deep-warn-dot" aria-hidden="true"></span>
+        {/if}
+      </Button>
+    </div>
+  </div>
+
+  <!-- Main Workspace Grid: Focused 3-Step Connect Card (Left) + Calm Console or Deep Tools Drawer (Right) -->
+  <div class="workspace-grid">
+    <!-- Level 1 Primary Column: ONE Focused 3-Step Connect Card for Selected Platform -->
+    <div class="device-column">
+      {#if deviceSubTab === 'ios'}
+        <section class="cap-card connect-card">
           <div class="section-head">
             <div class="mp-head-left">
-              <Icon name="smartphone" size={14} />
+              <Icon name="layers" size={14} />
               <span class="section-title-text">{$t('mp.capture.ios.title')}</span>
-              <Badge variant={iosDevices.length > 0 ? 'accent' : 'neutral'} size="xs" mono>{iosDevices.length}</Badge>
+              <Badge variant={iosStepsDone === 3 ? 'success' : 'neutral'} size="xs" mono>
+                {iosStepsDone === 3 ? $t('ui.setupReady') : `${iosStepsDone}/3`}
+              </Badge>
             </div>
             <div class="section-head-actions">
-              <Button
-                variant="secondary"
-                size="xs"
-                icon="sliders"
-                active={iosToolchainOpen}
-                on:click={() => {
-                  iosToolchainOpen = !iosToolchainOpen
-                  if (iosToolchainOpen && !iosToolchain) void refreshIosPanel()
-                }}
-              >
-                {iosToolchain
-                  ? $t('mp.capture.ios.toolchainBtn', { ready: iosToolchain.ready_count ?? 0, total: iosToolchain.total_count ?? 0 })
-                  : $t('mp.capture.ios.toolchainBtnIdle')}
-              </Button>
               <Button variant="ghost" size="xs" icon="refresh" loading={iosLoading} on:click={refreshIosPanel}>
                 {$t('mp.capture.ios.scanBtn')}
               </Button>
             </div>
           </div>
 
-          {#if iosToolchainOpen}
-            <div class="mp-drawer-inner">
-              <CollapsibleDrawer
-                bind:open={iosToolchainOpen}
-                title={$t('mp.capture.ios.toolchainTitle')}
-                subtitle={$t('mp.capture.ios.toolchainSubtitle')}
-                icon="shield-check"
-                compact
-              >
-                {#if iosToolchain}
-                  <div class="mp-cap-strip">
-                    <Badge variant={iosToolchain.usb_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.usb')}</Badge>
-                    <Badge variant={iosToolchain.sim_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.sim')}</Badge>
-                    <Badge variant={iosToolchain.macho_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.macho')}</Badge>
-                    <Badge variant={iosToolchain.frida_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.frida')}</Badge>
-                  </div>
-                  <div class="mp-tool-list">
-                    {#each iosToolchain.tools || [] as tool (`cap-ios:${tool.name}`)}
-                      <div class="mp-tool-item" class:is-missing={!tool.found}>
-                        <div class="mp-tool-line">
-                          <span class="mp-tool-label mono">{tool.name}</span>
-                          <Badge variant={tool.found ? 'success' : 'warning'} size="xs">
-                            {tool.found ? (tool.version || $t('mp.common.ready')) : $t('mp.common.missing')}
+          <div class="guide-steps">
+            <!-- Step 1: Proxy Active -->
+            <div class="guide-step" class:done={isRunning}>
+              <div class="guide-step-head">
+                <div class="guide-step-title-wrap">
+                  <span class="step-num mono" class:done={isRunning}>
+                    {#if isRunning}<Icon name="check" size={11} strokeWidth={2.4} />{:else}1{/if}
+                  </span>
+                  <span class="guide-step-kicker">{$t('ia.progressive.step1')}</span>
+                  <span class="guide-step-title">{$t('core.capture.guide.step1Title')}</span>
+                </div>
+                <div class="guide-step-right">
+                  {#if isRunning}
+                    <Badge variant="success" size="xs" dot>{$t('core.capture.status.live')}</Badge>
+                    <Button variant="ghost" size="xs" icon="copy" on:click={copyProxyAddress}>
+                      {$t('ui.copy')}
+                    </Button>
+                  {:else}
+                    <Button variant="primary" size="xs" icon="play" loading={proxyBusy} on:click={toggleProxy}>
+                      {$t('core.capture.startProxy')}
+                    </Button>
+                  {/if}
+                </div>
+              </div>
+              <p class="guide-step-desc mono">
+                {isRunning
+                  ? $t('core.capture.guide.step1RunningDesc', { addr: effectiveProxyEndpoint })
+                  : $t('core.capture.guide.step1StoppedDesc')}
+              </p>
+            </div>
+
+            <!-- Step 2: Trust CA & Device Profile -->
+            <div class="guide-step" class:done={iosStep2Done}>
+              <div class="guide-step-head">
+                <div class="guide-step-title-wrap">
+                  <span class="step-num mono" class:done={iosStep2Done}>
+                    {#if iosStep2Done}<Icon name="check" size={11} strokeWidth={2.4} />{:else}2{/if}
+                  </span>
+                  <span class="guide-step-kicker">{$t('ia.progressive.step2')}</span>
+                  <span class="guide-step-title">{$t('core.capture.guide.step2IosTitle')}</span>
+                </div>
+                <Badge variant={iosDevices.length > 0 ? 'accent' : 'neutral'} size="xs" mono>{iosDevices.length}</Badge>
+              </div>
+
+              {#if iosDevices.length === 0}
+                <EmptyState
+                  icon="smartphone"
+                  title={$t('mp.capture.ios.noDevicesTitle')}
+                  description={$t('mp.capture.ios.noDevicesDesc')}
+                  compact
+                >
+                  <Button variant="secondary" size="xs" icon="refresh" loading={iosLoading} on:click={refreshIosPanel}>
+                    {$t('mp.capture.ios.scanBtn')}
+                  </Button>
+                </EmptyState>
+              {:else}
+                <div class="mp-dev-list">
+                  {#each iosDevices as dev (dev.udid)}
+                    <button
+                      type="button"
+                      class="mp-dev-row"
+                      class:active={selectedIosUdid === dev.udid}
+                      on:click={() => selectIosDevice(dev)}
+                    >
+                      <div class="mp-dev-main">
+                        <div class="mp-dev-top">
+                          <span class="mp-dev-name truncate">{dev.name || dev.product_type || dev.udid}</span>
+                          <Badge variant={dev.is_simulator ? 'purple' : 'info'} size="xs">
+                            {dev.is_simulator ? $t('mp.capture.ios.simulatorBadge') : (dev.connection || $t('mp.capture.ios.usbBadge'))}
+                          </Badge>
+                          <Badge variant={iosDeviceStateVariant(dev)} size="xs" dot>
+                            {dev.state || $t('mp.common.unknown')}
                           </Badge>
                         </div>
-                        {#if !tool.found && tool.install_hint}
-                          <div class="mp-hint-inline">
-                            <code class="mono truncate" title={tool.install_hint}>{tool.install_hint}</code>
-                            <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('mp.common.copyCmd')} on:click={() => copyTextWithFeedback(tool.install_hint)} />
-                          </div>
-                        {/if}
+                        <div class="mp-dev-sub mono truncate">
+                          <span>{dev.ios_version ? `iOS ${dev.ios_version}` : (dev.kind || 'iOS')}</span>
+                          {#if dev.arch}<span>· {dev.arch}</span>{/if}
+                          <span title={dev.udid}>· {dev.udid.length > 16 ? `${dev.udid.slice(0, 12)}…` : dev.udid}</span>
+                        </div>
                       </div>
-                    {/each}
-                  </div>
-                {:else}
-                  <div class="mp-empty-hint">{$t('mp.common.rpcUnavailable')}</div>
-                {/if}
-              </CollapsibleDrawer>
-            </div>
-          {/if}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
 
-          <div class="mp-card-body">
-            {#if iosDevices.length === 0}
-              <EmptyState
-                icon="smartphone"
-                title={$t('mp.capture.ios.noDevicesTitle')}
-                description={$t('mp.capture.ios.noDevicesDesc')}
-                compact
-              >
-                <Button variant="secondary" size="xs" icon="refresh" loading={iosLoading} on:click={refreshIosPanel}>
-                  {$t('mp.capture.ios.scanBtn')}
-                </Button>
-              </EmptyState>
-            {:else}
-              <div class="mp-dev-list">
-                {#each iosDevices as dev (dev.udid)}
-                  <button
-                    type="button"
-                    class="mp-dev-row"
-                    class:active={selectedIosUdid === dev.udid}
-                    on:click={() => selectIosDevice(dev)}
-                  >
-                    <div class="mp-dev-main">
-                      <div class="mp-dev-top">
-                        <span class="mp-dev-name truncate">{dev.name || dev.product_type || dev.udid}</span>
-                        <Badge variant={dev.is_simulator ? 'purple' : 'info'} size="xs">
-                          {dev.is_simulator ? $t('mp.capture.ios.simulatorBadge') : (dev.connection || $t('mp.capture.ios.usbBadge'))}
-                        </Badge>
-                        <Badge variant={iosDeviceStateVariant(dev)} size="xs" dot>
-                          {dev.state || $t('mp.common.unknown')}
-                        </Badge>
-                      </div>
-                      <div class="mp-dev-sub mono truncate">
-                        <span>{dev.ios_version ? `iOS ${dev.ios_version}` : (dev.kind || 'iOS')}</span>
-                        {#if dev.arch}<span>· {dev.arch}</span>{/if}
-                        <span title={dev.udid}>· {dev.udid.length > 16 ? `${dev.udid.slice(0, 12)}…` : dev.udid}</span>
-                      </div>
+              {#if selectedIosDevice?.is_simulator}
+                <div class="prot-block">
+                  <div class="prot-row">
+                    <div class="prot-head-left">
+                      <Icon name="shield-check" size={13} />
+                      <span class="prot-name">{$t('mp.capture.ios.trustSimCaBtn')}</span>
                     </div>
-                  </button>
-                {/each}
-              </div>
-            {/if}
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      icon="shield-check"
+                      disabled={!isSelectedIosBootedSim}
+                      loading={iosTrustingCa}
+                      on:click={installIosSimulatorCa}
+                    >
+                      {$t('mp.capture.ios.trustSimCaBtn')}
+                    </Button>
+                  </div>
+                  <p class="prot-desc">
+                    {isSelectedIosBootedSim ? $t('mp.capture.ios.trustSimCaHint') : $t('mp.capture.ios.simNotBootedHint')}
+                  </p>
+                </div>
+              {/if}
 
-            {#if selectedIosDevice?.is_simulator}
               <div class="prot-block">
                 <div class="prot-row">
                   <div class="prot-head-left">
-                    <Icon name="shield-check" size={13} />
-                    <span class="prot-name">{$t('mp.capture.ios.trustSimCaBtn')}</span>
+                    <Icon name="download" size={13} />
+                    <span class="prot-name">{$t('mp.capture.ios.mobileConfigTitle')}</span>
                   </div>
                   <Button
-                    variant="primary"
+                    variant="secondary"
                     size="xs"
-                    icon="shield-check"
-                    disabled={!isSelectedIosBootedSim}
-                    loading={iosTrustingCa}
-                    on:click={installIosSimulatorCa}
+                    icon="download"
+                    loading={iosGeneratingProfile}
+                    on:click={exportIosMobileConfig}
                   >
-                    {$t('mp.capture.ios.trustSimCaBtn')}
+                    {$t('mp.capture.ios.exportProfileBtn')}
                   </Button>
                 </div>
-                <p class="prot-desc">
-                  {isSelectedIosBootedSim ? $t('mp.capture.ios.trustSimCaHint') : $t('mp.capture.ios.simNotBootedHint')}
-                </p>
-              </div>
-            {/if}
-
-            <!-- Export .mobileconfig Profile -->
-            <div class="prot-block">
-              <div class="prot-row">
-                <div class="prot-head-left">
-                  <Icon name="download" size={13} />
-                  <span class="prot-name">{$t('mp.capture.ios.mobileConfigTitle')}</span>
+                <p class="prot-desc">{$t('mp.capture.ios.mobileConfigDesc')}</p>
+                <div class="mp-inline-form">
+                  <input
+                    type="text"
+                    class="cap-input mono flex-1"
+                    bind:value={iosWifiSSID}
+                    placeholder={$t('mp.capture.ios.wifiSsidPlaceholder')}
+                    aria-label={$t('mp.capture.ios.wifiSsidLabel')}
+                  />
+                  <ToggleSwitch
+                    size="xs"
+                    bind:checked={iosIncludeProxy}
+                    label={$t('mp.capture.ios.includeWifiProxy')}
+                  />
                 </div>
+                {#if iosLastProfile}
+                  <div class="prot-meta mono truncate">
+                    {$t('mp.capture.ios.profileMeta', {
+                      subject: iosLastProfile.ca_subject || 'cap CA',
+                      sha: iosLastProfile.sha256 ? `${iosLastProfile.sha256.slice(0, 16)}…` : '—',
+                    })}
+                  </div>
+                {/if}
+              </div>
+            </div>
+
+            <!-- Step 3: Launch & Verify Traffic -->
+            <div class="guide-step" class:done={totalFlows > 0}>
+              <div class="guide-step-head">
+                <div class="guide-step-title-wrap">
+                  <span class="step-num mono" class:done={totalFlows > 0}>
+                    {#if totalFlows > 0}<Icon name="check" size={11} strokeWidth={2.4} />{:else}3{/if}
+                  </span>
+                  <span class="guide-step-kicker">{$t('ia.progressive.step3')}</span>
+                  <span class="guide-step-title">{$t('core.capture.guide.step3Title')}</span>
+                </div>
+                {#if totalFlows > 0}
+                  <Badge variant="success" size="xs" mono>{formatCount(totalFlows)}</Badge>
+                {/if}
+              </div>
+              <p class="guide-step-desc">
+                {totalFlows > 0
+                  ? $t('core.capture.guide.step3LiveDesc', { flows: formatCount(totalFlows), hosts: activeHosts })
+                  : $t('core.capture.guide.step3IosDesc')}
+              </p>
+              <div class="step-action-row">
                 <Button
                   variant="secondary"
                   size="xs"
-                  icon="download"
-                  loading={iosGeneratingProfile}
-                  on:click={exportIosMobileConfig}
+                  icon="box"
+                  on:click={() => {
+                    openDeepTool('ios', 'apps')
+                    if (selectedIosDevice && iosApps.length === 0) void loadIosApps()
+                  }}
                 >
-                  {$t('mp.capture.ios.exportProfileBtn')}
+                  {$t('core.capture.guide.deepTabs.iosApps')}
+                </Button>
+                <Button variant="primary" size="xs" icon="arrow-right" on:click={() => navigate('flows')}>
+                  {$t('core.capture.guide.openTraffic')}
                 </Button>
               </div>
-              <p class="prot-desc">{$t('mp.capture.ios.mobileConfigDesc')}</p>
-              <div class="mp-inline-form">
-                <input
-                  type="text"
-                  class="cap-input mono flex-1"
-                  bind:value={iosWifiSSID}
-                  placeholder={$t('mp.capture.ios.wifiSsidPlaceholder')}
-                  aria-label={$t('mp.capture.ios.wifiSsidLabel')}
-                />
-                <ToggleSwitch
-                  size="xs"
-                  bind:checked={iosIncludeProxy}
-                  label={$t('mp.capture.ios.includeWifiProxy')}
-                />
-              </div>
-              {#if iosLastProfile}
-                <div class="prot-meta mono truncate">
-                  {$t('mp.capture.ios.profileMeta', {
-                    subject: iosLastProfile.ca_subject || 'cap CA',
-                    sha: iosLastProfile.sha256 ? `${iosLastProfile.sha256.slice(0, 16)}…` : '—',
-                  })}
-                </div>
-              {/if}
             </div>
+          </div>
+
+          <div class="connect-deep-footer">
+            <span class="deep-footer-label">{$t('ia.progressive.deepTools')}:</span>
+            <button type="button" class="deep-link-chip" on:click={() => openDeepTool('ios', 'apps')}>
+              <Icon name="box" size={11} />
+              <span>{$t('core.capture.guide.deepTabs.iosApps')}</span>
+            </button>
+            <button type="button" class="deep-link-chip" on:click={() => openDeepTool('ios', 'syslog')}>
+              <Icon name="file-text" size={11} />
+              <span>{$t('core.capture.guide.deepTabs.iosSyslog')}</span>
+            </button>
+            <button type="button" class="deep-link-chip" on:click={() => openDeepTool('ios', 'toolchain')}>
+              <Icon name="shield-check" size={11} />
+              <span>{$t('core.capture.guide.deepTabs.iosToolchain')}</span>
+            </button>
           </div>
         </section>
 
-        {#if selectedIosDevice}
-          <!-- iOS Installed Apps -->
-          <section class="cap-card mp-panel-card">
-            <div class="section-head">
-              <div class="mp-head-left">
-                <Icon name="box" size={14} />
-                <span class="section-title-text">
-                  {iosApps.length > 0 ? $t('mp.capture.ios.appsCount', { count: iosApps.length }) : $t('mp.capture.ios.appsTitle')}
-                </span>
-              </div>
-              <Button variant="secondary" size="xs" icon="refresh" loading={iosAppsLoading} on:click={loadIosApps}>
-                {$t('mp.capture.ios.loadAppsBtn')}
-              </Button>
-            </div>
-            <div class="mp-card-body">
-              {#if iosApps.length > 0}
-                <SearchInput size="xs" bind:value={iosAppFilter} placeholder={$t('mp.capture.ios.appFilterPlaceholder')} />
-                <div class="mp-list-scroll">
-                  {#each filteredIosApps.slice(0, 120) as appItem (appItem.bundle_id)}
-                    <div class="mp-app-row">
-                      <div class="mp-app-info">
-                        <div class="mp-app-name-row">
-                          <span class="mp-app-name truncate">{appItem.name || appItem.bundle_id}</span>
-                          {#if appItem.version}
-                            <Badge variant="neutral" size="xs" mono>v{appItem.version}</Badge>
-                          {/if}
-                          <Badge variant={appItem.is_system ? 'neutral' : 'info'} size="xs">
-                            {appItem.is_system ? $t('mp.capture.ios.systemApp') : $t('mp.capture.ios.userApp')}
-                          </Badge>
-                        </div>
-                        <div class="mp-app-bid mono truncate" title={appItem.bundle_id}>{appItem.bundle_id}</div>
-                      </div>
-                      <div class="mp-row-btns">
-                        {#if selectedIosDevice.is_simulator}
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            icon="play"
-                            loading={iosLaunchingBundle === appItem.bundle_id}
-                            title={$t('mp.capture.ios.launchBtn')}
-                            on:click={() => launchIosSimulatorApp(appItem.bundle_id)}
-                          >
-                            {$t('mp.capture.ios.launchBtn')}
-                          </Button>
-                        {/if}
-                        <Button
-                          variant="subtle"
-                          size="xs"
-                          icon="zap"
-                          title={$t('mp.capture.ios.attachFridaTitle')}
-                          on:click={() => attachIosAppInFrida(appItem.bundle_id)}
-                        >
-                          {$t('mp.capture.ios.attachFridaBtn')}
-                        </Button>
-                      </div>
-                    </div>
-                  {/each}
-                </div>
-              {:else}
-                <div class="mp-empty-hint">{$t('mp.capture.ios.appsEmpty')}</div>
-              {/if}
-            </div>
-          </section>
-
-          <!-- iOS Syslog Capture -->
-          <section class="cap-card mp-panel-card">
-            <div class="section-head">
-              <div class="mp-head-left">
-                <Icon name="file-text" size={14} />
-                <span class="section-title-text">{$t('mp.capture.ios.syslogTitle')}</span>
-                {#if iosSyslogSource}
-                  <Badge variant="neutral" size="xs" mono>{iosSyslogSource}</Badge>
-                {/if}
-              </div>
-              <Button variant="primary" size="xs" icon="refresh" loading={iosSyslogLoading} on:click={captureIosSyslog}>
-                {$t('mp.capture.ios.captureSyslogBtn')}
-              </Button>
-            </div>
-            <div class="mp-card-body">
-              <div class="mp-inline-form">
-                <div class="flex-1">
-                  <SearchInput size="xs" bind:value={iosSyslogFilter} placeholder={$t('mp.capture.ios.syslogFilterPlaceholder')} />
-                </div>
-                <select class="cap-input logcat-lines-select mono" bind:value={iosSyslogLines}>
-                  {#each [100, 200, 500] as n}
-                    <option value={n}>{n}</option>
-                  {/each}
-                </select>
-              </div>
-              {#if iosSyslogOutput}
-                <CodePayloadViewer
-                  content={iosSyslogOutput}
-                  language="syslog"
-                  tone="terminal"
-                  searchable
-                  privacyMask
-                  filename="ios-syslog.log"
-                  maxHeight="220px"
-                  compact
-                />
-              {:else}
-                <div class="mp-empty-hint">{$t('mp.capture.ios.syslogEmpty')}</div>
-              {/if}
-            </div>
-          </section>
-        {/if}
-
       {:else if deviceSubTab === 'desktop'}
-        <!-- Desktop Capture Panel (macOS / Windows) -->
-        <section class="cap-card mp-panel-card">
+        <section class="cap-card connect-card">
           <div class="section-head">
             <div class="mp-head-left">
               <Icon name="terminal" size={14} />
               <span class="section-title-text">{$t('mp.capture.desktop.title')}</span>
+              <Badge variant={desktopStepsDone === 3 ? 'success' : 'neutral'} size="xs" mono>
+                {desktopStepsDone === 3 ? $t('ui.setupReady') : `${desktopStepsDone}/3`}
+              </Badge>
             </div>
             <div class="section-head-actions">
               <Button
-                variant="secondary"
+                variant="ghost"
                 size="xs"
-                icon="sliders"
-                active={desktopToolchainOpen}
-                on:click={() => {
-                  desktopToolchainOpen = !desktopToolchainOpen
-                  if (desktopToolchainOpen && !desktopToolchain) void probeDesktopToolchain()
-                }}
-              >
-                {desktopToolchain
-                  ? $t('mp.capture.desktop.toolchainBtn', { ready: desktopToolchain.ready_count ?? 0, total: desktopToolchain.total_count ?? 0 })
-                  : $t('mp.capture.desktop.toolchainBtnIdle')}
-              </Button>
-              <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={desktopLoading} title={$t('mp.common.refresh')} on:click={() => loadDesktopSetup(desktopPlatform)} />
+                icon="refresh"
+                iconOnly
+                loading={desktopLoading}
+                title={$t('mp.common.refresh')}
+                on:click={() => loadDesktopSetup(desktopPlatform)}
+              />
             </div>
           </div>
 
-          {#if desktopToolchainOpen}
-            <div class="mp-drawer-inner">
-              <CollapsibleDrawer
-                bind:open={desktopToolchainOpen}
-                title={$t('mp.capture.desktop.toolchainTitle')}
-                subtitle={$t('mp.capture.desktop.toolchainSubtitle')}
-                icon="cpu"
-                compact
-              >
-                {#if desktopToolchain}
-                  <div class="mp-tool-list">
-                    {#each desktopToolchain.tools || [] as tool (`cap-desk:${tool.name}`)}
-                      <div class="mp-tool-item" class:is-missing={!tool.found}>
-                        <div class="mp-tool-line">
-                          <span class="mp-tool-label mono">{tool.name}</span>
-                          <Badge variant={tool.found ? 'success' : 'warning'} size="xs">
-                            {tool.found ? (tool.version || $t('mp.common.ready')) : $t('mp.common.missing')}
-                          </Badge>
-                        </div>
-                        {#if !tool.found && tool.install_hint}
-                          <div class="mp-hint-inline">
-                            <code class="mono truncate" title={tool.install_hint}>{tool.install_hint}</code>
-                            <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('mp.common.copyCmd')} on:click={() => copyTextWithFeedback(tool.install_hint)} />
-                          </div>
-                        {/if}
-                      </div>
-                    {/each}
-                  </div>
-                {:else}
-                  <div class="mp-empty-hint">{$t('mp.common.rpcUnavailable')}</div>
-                {/if}
-              </CollapsibleDrawer>
-            </div>
-          {/if}
-
-          <div class="mp-card-body">
-            <div class="mp-plat-bar">
-              <SegmentedTabs
-                variant="segmented"
-                size="xs"
-                active={desktopPlatform}
-                items={desktopPlatformTabItems}
-                ariaLabel={$t('mp.capture.desktop.title')}
-                on:change={(e) => handleDesktopPlatformChange(e.detail.id)}
-              />
-              {#if desktopPlatform === 'macos' && isMacHostPlatform}
-                {#key macProxyToggleRev}
-                  <ToggleSwitch
-                    size="xs"
-                    checked={Boolean(desktopSetup?.system_proxy_enabled)}
-                    disabled={macProxyBusy}
-                    label={$t('mp.capture.desktop.toggleMacProxy')}
-                    on:change={(e) => handleToggleMacProxy(e.detail.checked)}
-                  />
-                {/key}
-              {/if}
+          <div class="guide-steps">
+            <!-- Step 1: Proxy Active -->
+            <div class="guide-step" class:done={isRunning}>
+              <div class="guide-step-head">
+                <div class="guide-step-title-wrap">
+                  <span class="step-num mono" class:done={isRunning}>
+                    {#if isRunning}<Icon name="check" size={11} strokeWidth={2.4} />{:else}1{/if}
+                  </span>
+                  <span class="guide-step-kicker">{$t('ia.progressive.step1')}</span>
+                  <span class="guide-step-title">{$t('core.capture.guide.step1Title')}</span>
+                </div>
+                <div class="guide-step-right">
+                  {#if isRunning}
+                    <Badge variant="success" size="xs" dot>{$t('core.capture.status.live')}</Badge>
+                    <Button variant="ghost" size="xs" icon="copy" on:click={copyProxyAddress}>
+                      {$t('ui.copy')}
+                    </Button>
+                  {:else}
+                    <Button variant="primary" size="xs" icon="play" loading={proxyBusy} on:click={toggleProxy}>
+                      {$t('core.capture.startProxy')}
+                    </Button>
+                  {/if}
+                </div>
+              </div>
+              <p class="guide-step-desc mono">
+                {isRunning
+                  ? $t('core.capture.guide.step1RunningDesc', { addr: effectiveProxyEndpoint })
+                  : $t('core.capture.guide.step1StoppedDesc')}
+              </p>
             </div>
 
-            <MetricStrip compact dense items={desktopMetricItems} />
+            <!-- Step 2: Trust CA & Configure System / Electron Proxy -->
+            <div class="guide-step" class:done={desktopStep2Done}>
+              <div class="guide-step-head">
+                <div class="guide-step-title-wrap">
+                  <span class="step-num mono" class:done={desktopStep2Done}>
+                    {#if desktopStep2Done}<Icon name="check" size={11} strokeWidth={2.4} />{:else}2{/if}
+                  </span>
+                  <span class="guide-step-kicker">{$t('ia.progressive.step2')}</span>
+                  <span class="guide-step-title">{$t('core.capture.guide.step2DesktopTitle')}</span>
+                </div>
+                <Button variant="ghost" size="xs" icon="download" on:click={exportCACertPem}>
+                  {$t('core.capture.protection.exportPemBtn')}
+                </Button>
+              </div>
 
-            <!-- Ready-to-copy Setup Commands -->
-            <div class="prot-block">
-              <div class="prot-row">
-                <span class="prot-name">{$t('mp.capture.desktop.commandsTitle')}</span>
-                {#if desktopSetup?.proxy_addr}
-                  <Badge variant="neutral" size="xs" mono>{desktopSetup.proxy_addr}</Badge>
+              <div class="mp-plat-bar">
+                <SegmentedTabs
+                  variant="segmented"
+                  size="xs"
+                  active={desktopPlatform}
+                  items={desktopPlatformTabItems}
+                  ariaLabel={$t('mp.capture.desktop.title')}
+                  on:change={(e) => handleDesktopPlatformChange(e.detail.id)}
+                />
+                {#if desktopPlatform === 'macos' && isMacHostPlatform}
+                  {#key macProxyToggleRev}
+                    <ToggleSwitch
+                      size="xs"
+                      checked={Boolean(desktopSetup?.system_proxy_enabled)}
+                      disabled={macProxyBusy}
+                      label={$t('mp.capture.desktop.toggleMacProxy')}
+                      on:change={(e) => handleToggleMacProxy(e.detail.checked)}
+                    />
+                  {/key}
                 {/if}
               </div>
 
-              {#if desktopCommandItems.length > 0 && activeDesktopCmd}
-                {#if desktopCommandItems.length > 1}
-                  <SegmentedTabs
-                    variant="pill"
-                    size="xs"
-                    bind:active={desktopCmdId}
-                    items={desktopCommandItems}
-                    ariaLabel={$t('mp.capture.desktop.commandsTitle')}
-                  />
-                {/if}
-                {#if activeDesktopCmd.description}
-                  <p class="prot-desc">{activeDesktopCmd.description}</p>
-                {/if}
-                <CodePayloadViewer
-                  content={activeDesktopCmd.command || ''}
-                  language={activeDesktopCmd.shell || 'bash'}
-                  tone="terminal"
-                  privacyMask
-                  compact
-                  maxHeight="140px"
-                />
-              {:else}
-                <div class="mp-empty-hint">{$t('mp.capture.desktop.noCommands')}</div>
-              {/if}
-            </div>
-          </div>
-        </section>
+              <MetricStrip compact dense items={desktopMetricItems} />
 
-        <!-- Local Host Processes -->
-        <section class="cap-card mp-panel-card">
-          <div class="section-head">
-            <div class="mp-head-left">
-              <Icon name="list" size={14} />
-              <span class="section-title-text">{$t('mp.capture.desktop.processesTitle')}</span>
-              <Badge variant="neutral" size="xs" mono>
-                {$t('mp.capture.desktop.processesCount', { shown: filteredLocalProcesses.length, total: localProcesses.length })}
-              </Badge>
+              <div class="prot-block">
+                <div class="prot-row">
+                  <span class="prot-name">{$t('mp.capture.desktop.commandsTitle')}</span>
+                  {#if desktopSetup?.proxy_addr}
+                    <Badge variant="neutral" size="xs" mono>{desktopSetup.proxy_addr}</Badge>
+                  {/if}
+                </div>
+
+                {#if desktopCommandItems.length > 0 && activeDesktopCmd}
+                  {#if desktopCommandItems.length > 1}
+                    <SegmentedTabs
+                      variant="pill"
+                      size="xs"
+                      bind:active={desktopCmdId}
+                      items={desktopCommandItems}
+                      ariaLabel={$t('mp.capture.desktop.commandsTitle')}
+                    />
+                  {/if}
+                  {#if activeDesktopCmd.description}
+                    <p class="prot-desc">{activeDesktopCmd.description}</p>
+                  {/if}
+                  <CodePayloadViewer
+                    content={activeDesktopCmd.command || ''}
+                    language={activeDesktopCmd.shell || 'bash'}
+                    tone="terminal"
+                    privacyMask
+                    compact
+                    maxHeight="132px"
+                  />
+                {:else}
+                  <div class="mp-empty-hint">{$t('mp.capture.desktop.noCommands')}</div>
+                {/if}
+              </div>
             </div>
-            <Button variant="ghost" size="xs" icon="refresh" loading={localProcsLoading} on:click={refreshLocalProcesses}>
-              {$t('mp.capture.desktop.refreshProcesses')}
-            </Button>
+
+            <!-- Step 3: Launch & Verify Traffic -->
+            <div class="guide-step" class:done={totalFlows > 0}>
+              <div class="guide-step-head">
+                <div class="guide-step-title-wrap">
+                  <span class="step-num mono" class:done={totalFlows > 0}>
+                    {#if totalFlows > 0}<Icon name="check" size={11} strokeWidth={2.4} />{:else}3{/if}
+                  </span>
+                  <span class="guide-step-kicker">{$t('ia.progressive.step3')}</span>
+                  <span class="guide-step-title">{$t('core.capture.guide.step3Title')}</span>
+                </div>
+                {#if totalFlows > 0}
+                  <Badge variant="success" size="xs" mono>{formatCount(totalFlows)}</Badge>
+                {/if}
+              </div>
+              <p class="guide-step-desc">
+                {totalFlows > 0
+                  ? $t('core.capture.guide.step3LiveDesc', { flows: formatCount(totalFlows), hosts: activeHosts })
+                  : $t('core.capture.guide.step3DesktopDesc')}
+              </p>
+              <div class="step-action-row">
+                <Button variant="secondary" size="xs" icon="list" on:click={() => openDeepTool('desktop', 'processes')}>
+                  {$t('core.capture.guide.deepTabs.localProcs')}
+                </Button>
+                <Button variant="primary" size="xs" icon="arrow-right" on:click={() => navigate('flows')}>
+                  {$t('core.capture.guide.openTraffic')}
+                </Button>
+              </div>
+            </div>
           </div>
-          <div class="mp-card-body">
-            <SearchInput
-              size="xs"
-              bind:value={localProcFilter}
-              placeholder={$t('mp.capture.desktop.processFilterPlaceholder')}
-            />
-            <div class="proc-list mono">
-              {#if filteredLocalProcesses.length === 0}
-                <span class="inspect-empty">{$t('mp.capture.desktop.processesEmpty')}</span>
-              {:else}
-                {#each filteredLocalProcesses.slice(0, 100) as proc (`local-${proc.pid}-${proc.name}`)}
-                  <div class="proc-row" title={proc.path ? maskTooltipPath(proc.path, $privacyConfig, { isDir: false }) : proc.name}>
-                    <span class="proc-pid tabular-nums">{proc.pid}</span>
-                    <span class="proc-name truncate">{proc.name}</span>
-                    {#if proc.user}
-                      <span class="proc-user truncate">{proc.user}</span>
-                    {/if}
-                    {#if proc.arch}
-                      <Badge variant="neutral" size="xs" mono>{proc.arch}</Badge>
-                    {/if}
-                    <button
-                      type="button"
-                      class="proc-frida-btn"
-                      title={$t('mp.capture.desktop.attachFridaTitle', { pid: proc.pid })}
-                      on:click={() => attachLocalProcessInFrida(proc)}
-                    >
-                      <Icon name="zap" size={11} />
-                    </button>
-                  </div>
-                {/each}
-              {/if}
-            </div>
+
+          <div class="connect-deep-footer">
+            <span class="deep-footer-label">{$t('ia.progressive.deepTools')}:</span>
+            <button type="button" class="deep-link-chip" on:click={() => openDeepTool('desktop', 'processes')}>
+              <Icon name="list" size={11} />
+              <span>{$t('core.capture.guide.deepTabs.localProcs')}</span>
+            </button>
+            <button type="button" class="deep-link-chip" on:click={() => openDeepTool('desktop', 'toolchain')}>
+              <Icon name="cpu" size={11} />
+              <span>{$t('core.capture.guide.deepTabs.desktopToolchain')}</span>
+            </button>
           </div>
         </section>
 
       {:else}
-      <!-- 1. Collapsible Guided Setup & Connect Card (Auto-collapses when ready) -->
-      <section class="cap-card stepper-card" class:card-ready={setupAllDone && !setupExpanded}>
-        <div class="section-head">
-          <button
-            type="button"
-            class="collapse-trigger"
-            aria-expanded={setupExpanded}
-            on:click={() => (setupExpanded = !setupExpanded)}
-          >
-            <Icon name={setupAllDone ? 'check-circle' : 'smartphone'} size={14} />
-            <span class="section-title-text">{$t('core.capture.device.workbenchTitle')}</span>
-            <Badge variant={setupAllDone ? 'success' : proxyMismatch ? 'warning' : 'neutral'} size="xs" mono>
-              {setupAllDone ? $t('ui.setupReady') : `${setupDoneCount}/4`}
-            </Badge>
-          </button>
-          <div class="section-head-actions">
-            <Button
-              variant="ghost"
-              size="xs"
-              icon="refresh"
-              loading={deviceBusy}
-              on:click={() => refreshDevices(true)}
-            >
-              {$t('core.capture.device.scan')}
-            </Button>
-            <Button
-              variant="ghost"
-              size="xs"
-              icon={setupExpanded ? 'chevron-up' : 'chevron-down'}
-              on:click={() => (setupExpanded = !setupExpanded)}
-            >
-              {setupExpanded ? $t('ui.collapse') : $t('ui.expand')}
-            </Button>
-          </div>
-        </div>
-
-        {#if !setupExpanded}
-          <button
-            type="button"
-            class="setup-summary-bar"
-            class:ready={setupAllDone}
-            on:click={() => (setupExpanded = true)}
-          >
-            <span class="summary-chip" class:ok={isRunning}>
-              <Icon name={isRunning ? 'check' : 'circle'} size={11} />
-              <span>{isRunning ? $t('core.capture.status.live') : $t('core.capture.status.stopped')}</span>
-            </span>
-            <span class="summary-sep">·</span>
-            <span class="summary-chip" class:ok={hasDevice}>
-              <Icon name={hasDevice ? 'check' : 'circle'} size={11} />
-              <span>{hasDevice ? (isWifiDevice ? 'Wi-Fi' : 'USB') : $t('core.capture.device.stepAdbNone')}</span>
-            </span>
-            <span class="summary-sep">·</span>
-            <span class="summary-chip" class:ok={certInstalled}>
-              <Icon name={certInstalled ? 'check' : 'circle'} size={11} />
-              <span>{certStoreLabel}</span>
-            </span>
-            {#if activeRouteConnected}
-              <span class="summary-sep">·</span>
-              <span class="summary-chip ok">
-                <Icon name="check" size={11} />
-                <span>{activeRouteMode}</span>
-              </span>
-            {/if}
-          </button>
-        {:else}
-          <div class="stepper">
-            {#each setupSteps as step, idx}
-              <div class="step" class:done={step.done} class:warn={step.warn}>
-                <div class="step-dot" class:pulse-dot={step.pulse}>
-                  {#if step.warn}
-                    <Icon name="alert-triangle" size={11} strokeWidth={2.2} />
-                  {:else if step.done}
-                    <Icon name="check" size={11} strokeWidth={2.4} />
-                  {:else}
-                    <span class="mono">{idx + 1}</span>
-                  {/if}
-                </div>
-                <div class="step-info">
-                  <div class="step-label">{step.label}</div>
-                  <div class="step-detail truncate mono" title={step.detail}>{step.detail}</div>
-                </div>
-              </div>
-            {/each}
-          </div>
-
-          <div class="device-controls-body">
-            <div class="field-row">
-              <label class="field-label" for="device-select">{$t('core.capture.device.targetDevice')}</label>
-              <div class="select-wrap">
-                <select
-                  id="device-select"
-                  class="cap-input device-select mono"
-                  bind:value={selectedDevice}
-                  on:change={onDeviceChange}
-                  disabled={deviceBusy}
-                >
-                  {#if devices.length === 0}
-                    <option value="">{$t('core.capture.device.noDevicesOpt')}</option>
-                  {/if}
-                  {#each devices as d}
-                    <option value={d.serial}>{d.serial} ({d.state})</option>
-                  {/each}
-                </select>
-              </div>
-            </div>
-
-            <!-- Capture Mode + Port Row -->
-            <div class="mode-port-row">
-              <div class="mode-col">
-                <span class="field-label">{$t('core.capture.device.captureMode')}</span>
-                <SegmentedTabs
-                  variant="segmented"
-                  size="xs"
-                  active={captureModeId}
-                  items={captureModeTabItems}
-                  ariaLabel={$t('core.capture.device.captureMode')}
-                  on:change={(e) => (vpnMode = e.detail.id === 'vpn')}
-                />
-              </div>
-
-              <label class="port-col">
-                <span class="field-label">{$t('core.capture.device.proxyPort')}</span>
-                <input
-                  type="text"
-                  class="cap-input port-input mono tabular-nums"
-                  bind:value={port}
-                  on:input={handlePortInput}
-                  disabled={deviceBusy}
-                />
-              </label>
-            </div>
-
-            <!-- Safety Toggles -->
-            <div class="toggles-stack">
-              <ToggleSwitch
-                size="xs"
-                bind:checked={installCert}
-                disabled={deviceBusy}
-                label={$t('core.capture.device.installCertOpt')}
-              />
-              <ToggleSwitch
-                size="xs"
-                bind:checked={installCompanion}
-                disabled={deviceBusy}
-                label={$t('core.capture.device.installCompanionOpt')}
-                description={$t('core.capture.device.companionHint')}
-              />
-            </div>
-
-            {#if proxyMismatch}
-              <div class="prot-banner warn">
-                <Icon name="alert-triangle" size={14} />
-                <span>
-                  {$t('core.capture.device.proxyMismatch', {
-                    actual: connStatus?.proxy_address || '—',
-                    expected: connStatus?.expected_proxy || displayAddr,
-                  })}
-                </span>
-              </div>
-            {/if}
-
-            <div class="action-row">
-              <Button
-                variant="primary"
-                size="sm"
-                icon="link"
-                disabled={!selectedDevice}
-                loading={deviceBusy}
-                fullWidth
-                on:click={connectDevice}
-              >
-                {$t('core.capture.device.routeDevice')}
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                icon="x-circle"
-                disabled={!selectedDevice || deviceBusy}
-                on:click={disconnectDevice}
-              >
-                {$t('core.capture.device.teardown')}
-              </Button>
-            </div>
-
-            <!-- Collapsible Utilities: Wi-Fi ADB & Scope Filter -->
-            <div class="utility-toggles">
-              <button
-                class="util-toggle"
-                class:open={showWifiPanel}
-                type="button"
-                on:click={() => (showWifiPanel = !showWifiPanel)}
-              >
-                <Icon name="wifi" size={13} />
-                <span>{$t('core.capture.device.wifiAdb')}</span>
-                <Icon name={showWifiPanel ? 'chevron-up' : 'chevron-down'} size={12} />
-              </button>
-              <button
-                class="util-toggle"
-                class:open={showDomainFilter}
-                type="button"
-                on:click={() => (showDomainFilter = !showDomainFilter)}
-              >
-                <Icon name="filter" size={13} />
-                <span>{$t('core.capture.device.scopeFilter')}</span>
-                <Icon name={showDomainFilter ? 'chevron-up' : 'chevron-down'} size={12} />
-              </button>
-            </div>
-
-            {#if showWifiPanel}
-              <div class="sub-panel">
-                <div class="sub-row">
-                  <input
-                    type="text"
-                    class="cap-input mono flex-1"
-                    bind:value={wifiAddr}
-                    placeholder="192.168.1.50:5555"
-                    on:keydown={(e) => e.key === 'Enter' && connectWifi()}
-                  />
-                  <Button variant="secondary" size="xs" loading={wifiBusy} on:click={connectWifi}>
-                    {$t('core.capture.device.wifiConnect')}
-                  </Button>
-                  <Button variant="ghost" size="xs" disabled={wifiBusy} on:click={disconnectWifi}>
-                    {$t('core.capture.device.wifiDrop')}
-                  </Button>
-                </div>
-              </div>
-            {/if}
-
-            {#if showDomainFilter}
-              <div class="sub-panel scope-panel">
-                <div class="scope-field">
-                  <label class="scope-label" for="wl-input">{$t('core.capture.device.allowlistLabel')}</label>
-                  <input
-                    id="wl-input"
-                    type="text"
-                    class="cap-input mono"
-                    bind:value={whitelistText}
-                    placeholder="api.example.com, auth.example.com"
-                  />
-                </div>
-                <div class="scope-field">
-                  <label class="scope-label" for="bl-input">{$t('core.capture.device.blocklistLabel')}</label>
-                  <input
-                    id="bl-input"
-                    type="text"
-                    class="cap-input mono"
-                    bind:value={blacklistText}
-                    placeholder="googleapis.com, crashlytics.com"
-                  />
-                </div>
-                <div class="scope-actions">
-                  <Button variant="primary" size="xs" icon="check" loading={filterSaving} on:click={saveDomainFilter}>
-                    {$t('core.capture.device.applyScope')}
-                  </Button>
-                </div>
-              </div>
-            {/if}
-          </div>
-        {/if}
-      </section>
-
-      <!-- 2. Collapsible CA Certificate & Companion Guard Safety Card -->
-      <section class="cap-card protection-card">
-        <div class="section-head">
-          <button
-            type="button"
-            class="collapse-trigger"
-            aria-expanded={protectionExpanded}
-            on:click={() => (protectionExpanded = !protectionExpanded)}
-          >
-            <Icon name="shield-check" size={14} />
-            <span class="section-title-text">{$t('core.capture.protection.title')}</span>
-            <Badge variant={certStoreVariant} size="xs" dot>{certStoreLabel}</Badge>
-            {#if companionWatchdog || companionInstalled}
-              <Badge variant={guardStatusVariant} size="xs" dot pulse={companionWatchdog}>
-                {guardStatusLabel}
+        <!-- Android Focused 3-Step Connect Card -->
+        <section class="cap-card connect-card" class:card-ready={androidStepsDone === 3}>
+          <div class="section-head">
+            <div class="mp-head-left">
+              <Icon name={androidStepsDone === 3 ? 'check-circle' : 'smartphone'} size={14} />
+              <span class="section-title-text">{$t('core.capture.device.workbenchTitle')}</span>
+              <Badge variant={androidStepsDone === 3 ? 'success' : proxyMismatch ? 'warning' : 'neutral'} size="xs" mono>
+                {androidStepsDone === 3 ? $t('ui.setupReady') : `${androidStepsDone}/3`}
               </Badge>
-            {/if}
-          </button>
-          <div class="section-head-actions">
-            {#if selectedDevice}
-              <Button variant="ghost" size="xs" icon="refresh" iconOnly title={$t('core.capture.protection.verifyBtn')} loading={statusLoading} on:click={() => refreshConnectionStatus(selectedDevice)} />
-            {/if}
-            <Button
-              variant="ghost"
-              size="xs"
-              icon={protectionExpanded ? 'chevron-up' : 'chevron-down'}
-              iconOnly
-              title={protectionExpanded ? $t('ui.collapse') : $t('ui.expand')}
-              on:click={() => (protectionExpanded = !protectionExpanded)}
-            />
+            </div>
+            <div class="section-head-actions">
+              <Button
+                variant="ghost"
+                size="xs"
+                icon="refresh"
+                loading={deviceBusy}
+                on:click={() => refreshDevices(true)}
+              >
+                {$t('core.capture.device.scan')}
+              </Button>
+            </div>
           </div>
-        </div>
 
-        {#if protectionExpanded}
-          <div class="protection-body">
-            <!-- CA Certificate Sub-Card -->
-            <div class="prot-block">
-              <div class="prot-row">
-                <div class="prot-head-left">
-                  <span class="prot-name">{$t('core.capture.protection.certLabel')}</span>
-                  <Badge variant={certStoreVariant} size="xs" dot>{certStoreLabel}</Badge>
-                </div>
-                <Button
-                  variant="secondary"
-                  size="xs"
-                  icon="shield-check"
-                  disabled={!selectedDevice}
-                  loading={certBusy}
-                  on:click={installDeviceCert}
-                >
-                  {$t('core.capture.protection.installCertBtn')}
-                </Button>
-              </div>
-
-              <div class="prot-meta mono">
-                {#if certHash}
-                  <span>{$t('core.capture.protection.certHash', { hash: certHash })}</span>
-                {:else if caCertInfo && !caCertInfo.exists}
-                  <span>{$t('core.capture.protection.caLocalMissing')}</span>
-                {/if}
-                {#if caCertInfo?.fingerprint}
-                  <span class="truncate" title={caCertInfo.fingerprint}>
-                    {$t('core.capture.protection.caFingerprint')}: {caCertInfo.fingerprint.slice(0, 23)}…
+          <div class="guide-steps">
+            <!-- Step 1: Proxy Active -->
+            <div class="guide-step" class:done={androidStep1Done}>
+              <div class="guide-step-head">
+                <div class="guide-step-title-wrap">
+                  <span class="step-num mono" class:done={androidStep1Done}>
+                    {#if androidStep1Done}<Icon name="check" size={11} strokeWidth={2.4} />{:else}1{/if}
                   </span>
-                {/if}
+                  <span class="guide-step-kicker">{$t('ia.progressive.step1')}</span>
+                  <span class="guide-step-title">{$t('core.capture.guide.step1Title')}</span>
+                </div>
+                <div class="guide-step-right">
+                  {#if isRunning}
+                    <Badge variant="success" size="xs" dot>{$t('core.capture.status.live')}</Badge>
+                    <Button variant="ghost" size="xs" icon="copy" on:click={copyProxyAddress}>
+                      {$t('ui.copy')}
+                    </Button>
+                  {:else}
+                    <Button variant="primary" size="xs" icon="play" loading={proxyBusy} on:click={toggleProxy}>
+                      {$t('core.capture.startProxy')}
+                    </Button>
+                  {/if}
+                </div>
+              </div>
+              <p class="guide-step-desc mono">
+                {isRunning
+                  ? $t('core.capture.guide.step1RunningDesc', { addr: effectiveProxyEndpoint })
+                  : $t('core.capture.guide.step1StoppedDesc')}
+              </p>
+            </div>
+
+            <!-- Step 2: Trust CA & Connect Android Target -->
+            <div class="guide-step" class:done={androidStep2Done} class:warn={proxyMismatch || hasProtectionWarning}>
+              <div class="guide-step-head">
+                <div class="guide-step-title-wrap">
+                  <span class="step-num mono" class:done={androidStep2Done} class:warn={proxyMismatch}>
+                    {#if proxyMismatch}
+                      <Icon name="alert-triangle" size={11} strokeWidth={2.2} />
+                    {:else if androidStep2Done}
+                      <Icon name="check" size={11} strokeWidth={2.4} />
+                    {:else}
+                      2
+                    {/if}
+                  </span>
+                  <span class="guide-step-kicker">{$t('ia.progressive.step2')}</span>
+                  <span class="guide-step-title">{$t('core.capture.guide.step2Title')}</span>
+                </div>
+                <div class="guide-step-badges">
+                  <Badge variant={certStoreVariant} size="xs" dot>{certStoreLabel}</Badge>
+                  {#if companionWatchdog}
+                    <Badge variant="success" size="xs" dot pulse>{$t('core.capture.device.stepGuardActive')}</Badge>
+                  {/if}
+                </div>
               </div>
 
-              <!-- Non-ADB Local CA Export & iOS / Desktop Setup -->
-              <div class="ca-local-bar">
-                {#if caCertInfo?.path}
-                  <div class="ca-path-row">
-                    <Icon name="folder" size={12} />
-                    <span
-                      class="ca-path-text mono truncate"
-                      title={maskTooltipPath(caCertInfo.path, $privacyConfig)}
-                    >{maskLocalPath(caCertInfo.path, $privacyConfig)}</span>
-                  </div>
-                {/if}
-                <div class="ca-local-actions">
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    icon="copy"
-                    disabled={!caCertInfo?.path}
-                    on:click={() => copyTextWithFeedback(caCertInfo?.path || '', { maskPrivacy: true, label: translate('core.capture.toast.copiedCertPath') })}
+              <div class="field-row">
+                <label class="field-label" for="device-select">{$t('core.capture.device.targetDevice')}</label>
+                <div class="select-wrap">
+                  <select
+                    id="device-select"
+                    class="cap-input device-select mono"
+                    bind:value={selectedDevice}
+                    on:change={onDeviceChange}
+                    disabled={deviceBusy}
                   >
-                    {$t('core.capture.protection.copyPathBtn')}
-                  </Button>
-                  <Button
-                    variant="ghost"
+                    {#if devices.length === 0}
+                      <option value="">{$t('core.capture.device.noDevicesOpt')}</option>
+                    {/if}
+                    {#each devices as d}
+                      <option value={d.serial}>{d.serial} ({d.state})</option>
+                    {/each}
+                  </select>
+                </div>
+              </div>
+
+              <div class="mode-port-row">
+                <div class="mode-col">
+                  <span class="field-label">{$t('core.capture.device.captureMode')}</span>
+                  <SegmentedTabs
+                    variant="segmented"
                     size="xs"
-                    icon="external-link"
-                    disabled={!caCertInfo?.path}
-                    on:click={() => revealPathInSystem(caCertInfo?.path || '', true)}
-                  >
-                    {$t('core.capture.protection.revealFolderBtn')}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    icon="download"
-                    on:click={exportCACertPem}
-                  >
-                    {$t('core.capture.protection.exportPemBtn')}
-                  </Button>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon={showNonAdbSetup ? 'chevron-up' : 'chevron-down'}
-                    on:click={() => (showNonAdbSetup = !showNonAdbSetup)}
-                  >
-                    {$t('core.capture.protection.nonAdbSetupBtn')}
-                  </Button>
+                    active={captureModeId}
+                    items={captureModeTabItems}
+                    ariaLabel={$t('core.capture.device.captureMode')}
+                    on:change={(e) => (vpnMode = e.detail.id === 'vpn')}
+                  />
                 </div>
 
-                {#if showNonAdbSetup}
-                  <div class="non-adb-guide">
-                    <div class="guide-item">
-                      <span class="guide-badge">{$t('core.capture.protection.iosGuideTitle')}</span>
-                      <p>{$t('core.capture.protection.iosGuideDesc', { endpoint: effectiveProxyEndpoint })}</p>
-                    </div>
-                    <div class="guide-item">
-                      <span class="guide-badge">{$t('core.capture.protection.desktopGuideTitle')}</span>
-                      <div class="guide-cmd-row">
-                        <code class="guide-cmd mono truncate" title={maskPathsInText(desktopProxyCmd, $privacyConfig)}>
-                          {maskPathsInText(desktopProxyCmd, $privacyConfig)}
-                        </code>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          icon="copy"
-                          iconOnly
-                          title={$t('core.capture.protection.copyCmdTitle')}
-                          on:click={() => copyTextWithFeedback(desktopProxyCmd, { maskPrivacy: true, label: translate('core.capture.toast.copiedProxyCmd') })}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                {/if}
+                <label class="port-col">
+                  <span class="field-label">{$t('core.capture.device.proxyPort')}</span>
+                  <input
+                    type="text"
+                    class="cap-input port-input mono tabular-nums"
+                    bind:value={port}
+                    on:input={handlePortInput}
+                    disabled={deviceBusy}
+                  />
+                </label>
               </div>
 
-              {#if certNeedsReboot}
+              <div class="toggles-stack">
+                <ToggleSwitch
+                  size="xs"
+                  bind:checked={installCert}
+                  disabled={deviceBusy}
+                  label={$t('core.capture.device.installCertOpt')}
+                />
+                <ToggleSwitch
+                  size="xs"
+                  bind:checked={installCompanion}
+                  disabled={deviceBusy}
+                  label={$t('core.capture.device.installCompanionOpt')}
+                  description={$t('core.capture.device.companionHint')}
+                />
+              </div>
+
+              {#if proxyMismatch}
+                <div class="prot-banner warn">
+                  <Icon name="alert-triangle" size={14} />
+                  <span>
+                    {$t('core.capture.device.proxyMismatch', {
+                      actual: connStatus?.proxy_address || '—',
+                      expected: connStatus?.expected_proxy || displayAddr,
+                    })}
+                  </span>
+                </div>
+              {:else if certNeedsReboot}
                 <div class="prot-banner warn">
                   <Icon name="alert-triangle" size={13} />
                   <span>{$t('core.capture.protection.certNeedsReboot')}</span>
                 </div>
-              {:else if !certInstalled && (certMethod === 'legacy_system_only' || certMethod === 'fingerprint_mismatch') && certDetails}
-                <div class="prot-banner warn">
-                  <Icon name="alert-triangle" size={13} />
-                  <span>{certDetails}</span>
-                </div>
-              {:else if hasDevice && !isRooted && (lastManualCertPrompt || certStore !== 'system')}
-                <div class="prot-banner info">
-                  <Icon name="info" size={13} />
-                  <span>{$t('core.capture.protection.nonRootCertHint')}</span>
-                </div>
               {/if}
-            </div>
 
-            <!-- Companion Guard APK Sub-Card -->
-            <div class="prot-block">
-              <div class="prot-row">
-                <div class="prot-head-left">
-                  <span class="prot-name">{$t('core.capture.protection.guardLabel')}</span>
-                  <Badge variant={guardStatusVariant} size="xs" dot pulse={companionWatchdog}>
-                    {guardStatusLabel}
-                  </Badge>
-                </div>
+              <div class="action-row">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  icon="link"
+                  disabled={!selectedDevice}
+                  loading={deviceBusy}
+                  fullWidth
+                  on:click={connectDevice}
+                >
+                  {$t('core.capture.device.routeDevice')}
+                </Button>
+                {#if selectedDevice && !certInstalled}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    icon="shield-check"
+                    loading={certBusy}
+                    on:click={installDeviceCert}
+                  >
+                    {$t('core.capture.protection.installCertBtn')}
+                  </Button>
+                {/if}
                 <Button
                   variant="secondary"
-                  size="xs"
-                  icon="shield"
-                  disabled={!selectedDevice}
-                  loading={guardBusy}
-                  on:click={installCompanionApk}
+                  size="sm"
+                  icon="x-circle"
+                  disabled={!selectedDevice || deviceBusy}
+                  on:click={disconnectDevice}
                 >
-                  {$t('core.capture.protection.installGuardBtn')}
+                  {$t('core.capture.device.teardown')}
                 </Button>
               </div>
 
-              {#if companionInstalled}
-                <div class="guard-badges">
-                  {#if companion?.version}
-                    <Badge variant="neutral" size="xs" mono>{$t('core.capture.protection.guardVersion', { ver: companion.version })}</Badge>
-                  {/if}
-                  <Badge variant={companionPerm ? 'success' : 'warning'} size="xs" mono>
-                    {companionPerm ? $t('core.capture.protection.guardPermGranted') : $t('core.capture.protection.guardPermMissing')}
-                  </Badge>
-                </div>
-              {/if}
-
-              {#if connStatus?.companion_warning || companion?.error}
-                <div class="prot-banner warn">
-                  <Icon name="alert-triangle" size={13} />
-                  <span>{connStatus?.companion_warning || companion?.error}</span>
-                </div>
-              {/if}
-
-              <p class="prot-desc">{$t('core.capture.protection.guardDesc')}</p>
-            </div>
-          </div>
-        {/if}
-      </section>
-
-      <!-- 3. Collapsible Device Environment & Capabilities Card -->
-      <section class="cap-card env-card">
-        <div class="section-head">
-          <button
-            type="button"
-            class="collapse-trigger"
-            aria-expanded={envExpanded}
-            on:click={() => (envExpanded = !envExpanded)}
-          >
-            <Icon name="cpu" size={14} />
-            <span class="section-title-text truncate">
-              {deviceEnv ? `${deviceEnv.brand || ''} ${deviceEnv.model || ''}`.trim() || $t('core.capture.profile.title') : $t('core.capture.profile.title')}
-            </span>
-            {#if fridaStatus?.status === 'running'}
-              <Badge variant="success" size="xs" dot pulse>Frida</Badge>
-            {:else if deviceEnv?.rooted}
-              <Badge variant="success" size="xs">{$t('core.capture.profile.rooted')}</Badge>
-            {/if}
-          </button>
-          <div class="section-head-actions">
-            {#if selectedDevice}
-              <Button variant="ghost" size="xs" icon="refresh" iconOnly title={$t('core.capture.profile.probe')} loading={envLoading} on:click={scanEnv} />
-            {/if}
-            <Button
-              variant="ghost"
-              size="xs"
-              icon={envExpanded ? 'chevron-up' : 'chevron-down'}
-              iconOnly
-              title={envExpanded ? $t('ui.collapse') : $t('ui.expand')}
-              on:click={() => (envExpanded = !envExpanded)}
-            />
-          </div>
-        </div>
-
-        {#if envExpanded}
-          {#if deviceEnv}
-            <div class="env-body">
-              <div class="device-identity">
-                <div>
-                  <div class="device-name">{deviceEnv.brand} {deviceEnv.model}</div>
-                  <div class="device-meta mono">
-                    {$t('core.capture.profile.androidMeta', {
-                      android: deviceEnv.android || '?',
-                      sdk: deviceEnv.sdk ? ` (API ${deviceEnv.sdk})` : '',
-                      cpu: deviceEnv.cpu || 'arm64',
-                      ram: deviceEnv.ram || '—',
-                    })}
-                  </div>
-                </div>
-                {#if deviceEnv.battery}
-                  <Badge variant="neutral" size="xs" mono>{deviceEnv.battery}</Badge>
-                {/if}
+              <div class="utility-toggles">
+                <button
+                  class="util-toggle"
+                  class:open={showWifiPanel}
+                  type="button"
+                  on:click={() => (showWifiPanel = !showWifiPanel)}
+                >
+                  <Icon name="wifi" size={13} />
+                  <span>{$t('core.capture.device.wifiAdb')}</span>
+                  <Icon name={showWifiPanel ? 'chevron-up' : 'chevron-down'} size={12} />
+                </button>
+                <button
+                  class="util-toggle"
+                  class:open={showDomainFilter}
+                  type="button"
+                  on:click={() => (showDomainFilter = !showDomainFilter)}
+                >
+                  <Icon name="filter" size={13} />
+                  <span>{$t('core.capture.device.scopeFilter')}</span>
+                  <Icon name={showDomainFilter ? 'chevron-up' : 'chevron-down'} size={12} />
+                </button>
               </div>
 
-              <div class="cap-badges-grid">
-                <div class="cap-item">
-                  <span class="cap-key">{$t('core.capture.profile.root')}</span>
-                  <Badge variant={deviceEnv.rooted ? 'success' : 'neutral'} size="xs">
-                    {deviceEnv.rooted ? (deviceEnv.root_method || $t('core.capture.profile.rooted')) : $t('core.capture.profile.noRoot')}
-                  </Badge>
-                </div>
-                <div class="cap-item">
-                  <span class="cap-key">{$t('core.capture.profile.magisk')}</span>
-                  <Badge variant={deviceEnv.magisk === 'installed' ? 'success' : 'neutral'} size="xs">
-                    {deviceEnv.magisk === 'installed' ? (deviceEnv.magisk_ver || $t('core.capture.profile.installed')) : $t('core.capture.profile.absent')}
-                  </Badge>
-                </div>
-                <div class="cap-item">
-                  <span class="cap-key">{$t('core.capture.profile.kernelsu')}</span>
-                  <Badge variant={deviceEnv.kernelsu ? 'success' : 'neutral'} size="xs">
-                    {deviceEnv.kernelsu ? (deviceEnv.kernelsu_ver || $t('core.capture.profile.active')) : $t('core.capture.profile.absent')}
-                  </Badge>
-                </div>
-                <div class="cap-item">
-                  <span class="cap-key">{$t('core.capture.profile.zygisk')}</span>
-                  <Badge variant={deviceEnv.zygisk ? 'info' : 'neutral'} size="xs">
-                    {deviceEnv.zygisk ? $t('core.capture.profile.enabled') : $t('core.capture.profile.off')}
-                  </Badge>
-                </div>
-                <div class="cap-item">
-                  <span class="cap-key">{$t('core.capture.profile.lsposed')}</span>
-                  <Badge variant={deviceEnv.lsposed ? 'purple' : 'neutral'} size="xs">
-                    {deviceEnv.lsposed ? (deviceEnv.lsposed_ver || $t('core.capture.profile.active')) : $t('core.capture.profile.absent')}
-                  </Badge>
-                </div>
-                <div class="cap-item">
-                  <span class="cap-key">{$t('core.capture.profile.selinux')}</span>
-                  <Badge variant={deviceEnv.selinux === 'Enforcing' ? 'warning' : 'success'} size="xs">
-                    {deviceEnv.selinux || $t('core.capture.profile.unknown')}
-                  </Badge>
-                </div>
-              </div>
-
-              <!-- Frida Unpin Server Control -->
-              <div class="frida-bar">
-                <div class="frida-info">
-                  <Icon name="zap" size={14} />
-                  <span class="frida-label">{$t('core.capture.profile.fridaServer')}</span>
-                  {#if fridaStatus?.status === 'running'}
-                    <Badge variant="success" size="xs" dot pulse>
-                      {$t('core.capture.profile.fridaRunning', { pid: fridaStatus.pid ? ` #${fridaStatus.pid}` : '' })}
-                    </Badge>
-                  {:else if fridaStatus?.binary}
-                    <Badge variant="warning" size="xs">{$t('core.capture.profile.fridaStopped')}</Badge>
-                  {:else}
-                    <Badge variant="neutral" size="xs">{$t('core.capture.profile.fridaNotFound')}</Badge>
-                  {/if}
-                  {#if fridaStatus?.version}
-                    <Badge variant="info" size="xs" mono>v{fridaStatus.version}</Badge>
-                  {/if}
-                  {#if fridaStatus?.arch}
-                    <Badge variant="neutral" size="xs" mono>{fridaStatus.arch}</Badge>
-                  {/if}
-                </div>
-                <div class="frida-actions">
-                  {#if fridaStatus?.status === 'running'}
-                    <Button variant="danger" size="xs" icon="square" loading={fridaBusy} on:click={stopFridaServer}>
-                      {$t('core.capture.profile.stopFrida')}
-                    </Button>
-                  {:else if fridaStatus?.binary}
-                    <Button variant="subtle" size="xs" icon="play" loading={fridaBusy} on:click={startFridaServer}>
-                      {$t('core.capture.profile.startFrida')}
-                    </Button>
-                  {/if}
-                  <Button variant="secondary" size="xs" icon="zap" on:click={jumpToFridaStudio}>
-                    {$t('core.capture.profile.openFridaStudio')}
-                  </Button>
-                </div>
-              </div>
-
-              <!-- Quick App Launcher & Device RE Tools -->
-              <div class="app-launcher">
-                <div class="app-launcher-row">
-                  <Button variant="ghost" size="xs" icon="box" loading={appsLoading} on:click={loadInstalledApps}>
-                    {apps.length > 0 ? $t('core.capture.profile.appsCount', { count: apps.length }) : $t('core.capture.profile.loadApps')}
-                  </Button>
-                  {#if apps.length > 0}
-                    <select class="cap-input app-select mono" bind:value={selectedApp}>
-                      {#each apps as a}
-                        <option value={a.package}>{a.package}</option>
-                      {/each}
-                    </select>
-                    <Button variant="secondary" size="xs" icon="play" on:click={launchSelectedApp}>
-                      {$t('core.capture.profile.launch')}
-                    </Button>
-                  {/if}
-                </div>
-
-                <div class="device-tools-row">
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon="eye"
-                    disabled={!selectedDevice || !selectedApp}
-                    loading={inspectingApp}
-                    on:click={inspectSelectedApp}
-                  >
-                    {$t('core.capture.tools.inspectApp')}
-                  </Button>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon="download"
-                    disabled={!selectedDevice || !selectedApp}
-                    loading={pullingApk}
-                    on:click={pullSelectedApk}
-                  >
-                    {$t('core.capture.tools.pullApk')}
-                  </Button>
-                  <Button
-                    variant="subtle"
-                    size="xs"
-                    icon="list"
-                    disabled={!selectedDevice}
-                    loading={processesLoading}
-                    active={showProcesses}
-                    on:click={() => {
-                      if (showProcesses && deviceProcesses.length > 0) {
-                        showProcesses = false
-                      } else {
-                        loadDeviceProcesses()
-                      }
-                    }}
-                  >
-                    {$t('core.capture.tools.processes')}
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    icon="file-text"
-                    disabled={!selectedDevice}
-                    on:click={() => {
-                      rightTab = 'logcat'
-                      runLogcat()
-                    }}
-                  >
-                    {$t('core.capture.console.logcat')}
-                  </Button>
-                </div>
-
-                {#if pulledApkPath}
-                  <div class="pulled-apk-banner">
-                    <div class="pulled-apk-info">
-                      <Icon name="check-circle" size={13} />
-                      <span class="mono truncate" title={maskTooltipPath(pulledApkPath, $privacyConfig)}>
-                        {maskLocalPath(pulledApkPath, $privacyConfig)}
-                      </span>
-                    </div>
-                    <div class="pulled-apk-actions">
-                      <Button variant="primary" size="xs" icon="code" on:click={openPulledApkInStaticRE}>
-                        {$t('core.capture.tools.openInStaticRe')}
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        icon="external-link"
-                        iconOnly
-                        title={$t('core.capture.protection.revealFolderBtn')}
-                        on:click={() => revealPathInSystem(pulledApkPath, false)}
-                      />
-                      <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (pulledApkPath = '')} />
-                    </div>
-                  </div>
-                {/if}
-
-                {#if inspectedApp}
-                  <div class="app-inspect-card">
-                    <div class="inspect-head">
-                      <div class="inspect-title-row">
-                        <span class="mono fw-600 truncate">{inspectedApp.package}</span>
-                        {#if inspectedApp.version}
-                          <Badge variant="neutral" size="xs" mono>v{inspectedApp.version}</Badge>
-                        {/if}
-                        {#if inspectedApp.debuggable}
-                          <Badge variant="success" size="xs">{$t('core.capture.tools.debuggable')}</Badge>
-                        {/if}
-                      </div>
-                      <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (inspectedApp = null)} />
-                    </div>
-
-                    <div class="inspect-meta mono">
-                      {#if inspectedApp.target_sdk}
-                        <span>targetSdk {inspectedApp.target_sdk}</span>
-                      {/if}
-                      {#if inspectedApp.min_sdk}
-                        <span>minSdk {inspectedApp.min_sdk}</span>
-                      {/if}
-                      {#if inspectedApp.uid}
-                        <span>UID {inspectedApp.uid}</span>
-                      {/if}
-                    </div>
-
-                    <SegmentedTabs
-                      variant="pill"
-                      size="xs"
-                      bind:active={appInspectSection}
-                      items={appInspectTabItems}
-                      ariaLabel={$t('core.capture.tools.inspectApp')}
+              {#if showWifiPanel}
+                <div class="sub-panel">
+                  <div class="sub-row">
+                    <input
+                      type="text"
+                      class="cap-input mono flex-1"
+                      bind:value={wifiAddr}
+                      placeholder="192.168.1.50:5555"
+                      on:keydown={(e) => e.key === 'Enter' && connectWifi()}
                     />
-
-                    <div class="inspect-list mono">
-                      {#if appInspectSection === 'libs'}
-                        {#if inspectedApp.native_libs?.length}
-                          <div class="lib-chips">
-                            {#each inspectedApp.native_libs as lib (lib)}
-                              <span class="lib-chip">{lib}</span>
-                            {/each}
-                          </div>
-                        {:else}
-                          <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
-                        {/if}
-                      {:else if appInspectSection === 'activities'}
-                        {#if inspectedApp.activities?.length}
-                          {#each inspectedApp.activities.slice(0, 40) as act, i (`a-${i}`)}
-                            <div class="inspect-row truncate" title={act}>{act}</div>
-                          {/each}
-                        {:else}
-                          <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
-                        {/if}
-                      {:else if appInspectSection === 'services'}
-                        {#if inspectedApp.services?.length}
-                          {#each inspectedApp.services.slice(0, 40) as svc, i (`s-${i}`)}
-                            <div class="inspect-row truncate" title={svc}>{svc}</div>
-                          {/each}
-                        {:else}
-                          <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
-                        {/if}
-                      {:else if inspectedApp.permissions?.length}
-                        {#each inspectedApp.permissions.slice(0, 50) as perm, i (`p-${i}`)}
-                          <div class="inspect-row truncate" title={perm}>{perm}</div>
-                        {/each}
-                      {:else}
-                        <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
-                      {/if}
-                    </div>
+                    <Button variant="secondary" size="xs" loading={wifiBusy} on:click={connectWifi}>
+                      {$t('core.capture.device.wifiConnect')}
+                    </Button>
+                    <Button variant="ghost" size="xs" disabled={wifiBusy} on:click={disconnectWifi}>
+                      {$t('core.capture.device.wifiDrop')}
+                    </Button>
                   </div>
-                {/if}
+                </div>
+              {/if}
 
-                {#if showProcesses}
-                  <div class="proc-panel">
-                    <div class="proc-head">
-                      <span class="proc-title">{$t('core.capture.tools.processesTitle', { count: filteredProcesses.length })}</span>
-                      <div class="proc-head-actions">
-                        <div class="proc-search-wrap">
-                          <SearchInput
-                            size="xs"
-                            bind:value={processFilter}
-                            placeholder={$t('core.capture.tools.filterProcesses')}
-                          />
-                        </div>
-                        <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={processesLoading} on:click={loadDeviceProcesses} />
-                        <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showProcesses = false)} />
-                      </div>
-                    </div>
-                    <div class="proc-list mono">
-                      {#if filteredProcesses.length === 0}
-                        <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
-                      {:else}
-                        {#each filteredProcesses.slice(0, 80) as proc (`${proc.pid}-${proc.name}`)}
-                          <div class="proc-row">
-                            <span class="proc-pid tabular-nums">{proc.pid}</span>
-                            <span class="proc-user truncate">{proc.user}</span>
-                            <span class="proc-name truncate" title={proc.name}>{proc.name}</span>
-                            <button
-                              type="button"
-                              class="proc-frida-btn"
-                              title={$t('core.capture.tools.attachFridaTitle')}
-                              on:click={() => attachProcessInFrida(proc.name)}
-                            >
-                              <Icon name="zap" size={11} />
-                            </button>
-                          </div>
-                        {/each}
-                      {/if}
-                    </div>
+              {#if showDomainFilter}
+                <div class="sub-panel scope-panel">
+                  <div class="scope-field">
+                    <label class="scope-label" for="wl-input">{$t('core.capture.device.allowlistLabel')}</label>
+                    <input
+                      id="wl-input"
+                      type="text"
+                      class="cap-input mono"
+                      bind:value={whitelistText}
+                      placeholder="api.example.com, *.target.io"
+                    />
                   </div>
+                  <div class="scope-field">
+                    <label class="scope-label" for="bl-input">{$t('core.capture.device.blocklistLabel')}</label>
+                    <input
+                      id="bl-input"
+                      type="text"
+                      class="cap-input mono"
+                      bind:value={blacklistText}
+                      placeholder="googleapis.com, crashlytics.com"
+                    />
+                  </div>
+                  <div class="scope-actions">
+                    <Button variant="primary" size="xs" icon="check" loading={filterSaving} on:click={saveDomainFilter}>
+                      {$t('core.capture.device.applyScope')}
+                    </Button>
+                  </div>
+                </div>
+              {/if}
+            </div>
+
+            <!-- Step 3: Launch & Verify Traffic -->
+            <div class="guide-step" class:done={androidStep3Done}>
+              <div class="guide-step-head">
+                <div class="guide-step-title-wrap">
+                  <span class="step-num mono" class:done={androidStep3Done}>
+                    {#if androidStep3Done}<Icon name="check" size={11} strokeWidth={2.4} />{:else}3{/if}
+                  </span>
+                  <span class="guide-step-kicker">{$t('ia.progressive.step3')}</span>
+                  <span class="guide-step-title">{$t('core.capture.guide.step3Title')}</span>
+                </div>
+                {#if totalFlows > 0}
+                  <Badge variant="success" size="xs" mono>{formatCount(totalFlows)}</Badge>
                 {/if}
               </div>
+              <p class="guide-step-desc">
+                {totalFlows > 0
+                  ? $t('core.capture.guide.step3LiveDesc', { flows: formatCount(totalFlows), hosts: activeHosts })
+                  : $t('core.capture.guide.step3IdleDesc')}
+              </p>
+              <div class="app-launcher-row">
+                <Button variant="secondary" size="xs" icon="box" disabled={!selectedDevice} loading={appsLoading} on:click={loadInstalledApps}>
+                  {apps.length > 0 ? $t('core.capture.profile.appsCount', { count: apps.length }) : $t('core.capture.profile.loadApps')}
+                </Button>
+                {#if apps.length > 0}
+                  <select class="cap-input app-select mono" bind:value={selectedApp}>
+                    {#each apps as a}
+                      <option value={a.package}>{a.package}</option>
+                    {/each}
+                  </select>
+                  <Button variant="secondary" size="xs" icon="play" on:click={launchSelectedApp}>
+                    {$t('core.capture.profile.launch')}
+                  </Button>
+                {/if}
+                <Button variant="primary" size="xs" icon="arrow-right" on:click={() => navigate('flows')}>
+                  {$t('core.capture.guide.openTraffic')}
+                </Button>
+              </div>
             </div>
-          {:else}
-            <EmptyState
-              icon="usb"
-              title={$t('core.capture.profile.emptyTitle')}
-              description={$t('core.capture.profile.emptyDesc')}
-              compact
-            >
-              <Button variant="secondary" size="xs" icon="refresh" loading={deviceBusy} on:click={() => refreshDevices(true)}>
-                {$t('core.capture.profile.scanAdb')}
-              </Button>
-            </EmptyState>
-          {/if}
-        {/if}
-      </section>
+          </div>
 
-      <!-- 4. Collapsible Capture AI Doctor Card -->
-      <section class="cap-card doctor-collapsible" bind:this={doctorWrapEl}>
-        <div class="section-head">
-          <button
-            type="button"
-            class="collapse-trigger"
-            aria-expanded={doctorExpanded}
-            on:click={() => (doctorExpanded = !doctorExpanded)}
-          >
-            <Icon name="sparkles" size={14} />
-            <span class="section-title-text">{$t('core.capture.console.tlsAiDoctor')}</span>
-            {#if tlsErrors.length > 0}
-              <Badge variant="warning" size="xs">{$t('core.capture.kpi.tlsBadge', { count: tlsErrors.length })}</Badge>
-            {/if}
-          </button>
-          <div class="section-head-actions">
-            <Button
-              variant="ghost"
-              size="xs"
-              icon={doctorExpanded ? 'chevron-up' : 'chevron-down'}
-              on:click={() => (doctorExpanded = !doctorExpanded)}
-            >
-              {doctorExpanded ? $t('ui.collapse') : $t('ui.expand')}
-            </Button>
+          <div class="connect-deep-footer">
+            <span class="deep-footer-label">{$t('ia.progressive.deepTools')}:</span>
+            <button type="button" class="deep-link-chip" on:click={() => openDeepTool('physical', 'avd')}>
+              <Icon name="cpu" size={11} />
+              <span>{$t('core.capture.guide.deepTabs.avd')}</span>
+            </button>
+            <button type="button" class="deep-link-chip" on:click={() => openDeepTool('physical', 'inspector')}>
+              <Icon name="eye" size={11} />
+              <span>{$t('core.capture.guide.deepTabs.inspector')}</span>
+            </button>
+            <button type="button" class="deep-link-chip" on:click={() => openDeepTool('physical', 'logcat')}>
+              <Icon name="file-text" size={11} />
+              <span>{$t('core.capture.guide.deepTabs.logcat')}</span>
+            </button>
+            <button type="button" class="deep-link-chip" class:has-warn={hasProtectionWarning} on:click={() => openDeepTool('physical', 'protection')}>
+              <Icon name="shield-check" size={11} />
+              <span>{$t('core.capture.guide.deepTabs.protection')}</span>
+            </button>
+            <button type="button" class="deep-link-chip" on:click={() => openDeepTool('physical', 'doctor')}>
+              <Icon name="sparkles" size={11} />
+              <span>{$t('core.capture.guide.deepTabs.doctor')}</span>
+            </button>
           </div>
-        </div>
-        {#if doctorExpanded}
-          <div class="doctor-collapsible-body">
-            <CaptureAIDoctorPanel
-              selectedSerial={selectedDevice}
-              targetPackage={$activeRECase?.package_name || ''}
-              compact
-              onOpenFrida={() => navigate('frida')}
-              onRefreshDevices={() => refreshDevices(true)}
-            />
-          </div>
-        {/if}
-      </section>
+        </section>
       {/if}
     </div>
 
-    <!-- Right Column: Activity Console, Top Hosts, TLS Diagnostics, Logcat -->
-    <section class="cap-card console-card">
-      <div class="console-header">
-        <SegmentedTabs
-          variant="underline"
-          size="sm"
-          bind:active={rightTab}
-          items={consoleTabItems}
-          ariaLabel={$t('core.capture.console.activityLog')}
-        />
-
-        <div class="console-actions">
-          {#if rightTab === 'logs'}
-            <div class="console-search-wrap">
-              <SearchInput
-                size="xs"
-                bind:value={logFilter}
-                placeholder={$t('core.capture.console.filterLogsPlaceholder')}
-                ariaLabel={$t('core.capture.console.filterLogsAria')}
-              />
-            </div>
-            <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('core.capture.console.copyLogsTitle')} on:click={copyLogs} />
-            <Button variant="ghost" size="xs" icon="trash" iconOnly title={$t('core.capture.console.clearLogsTitle')} on:click={clearLogs} />
-          {:else if rightTab === 'tls' && tlsErrors.length > 0}
-            <Button variant="ghost" size="xs" icon="trash" on:click={clearTlsErrors}>
-              {$t('core.capture.console.clearAlerts')}
-            </Button>
-          {:else if rightTab === 'logcat'}
-            <Button variant="ghost" size="xs" icon="trash" iconOnly disabled={!logcatOutput && !logcatError} title={$t('core.capture.console.clearLogcatTitle')} on:click={clearLogcat} />
-          {/if}
-        </div>
-      </div>
-
-      <div class="console-body">
-        {#if rightTab === 'logs'}
-          <div class="log-stream mono" bind:this={logEl}>
-            {#if filteredLogs.length === 0}
-              <EmptyState
-                icon="terminal"
-                title={logs.length === 0 ? $t('core.capture.console.readyTitle') : $t('core.capture.console.noLogMatchTitle')}
-                description={logs.length === 0
-                  ? $t('core.capture.console.readyDesc')
-                  : $t('core.capture.console.noLogMatchDesc')}
-                compact
-              />
-            {:else}
-              {#each filteredLogs as entry (typeof entry === 'string' ? entry : entry.id)}
-                {#if typeof entry === 'string'}
-                  <div class="log-row lvl-info">
-                    <span class="log-msg">{maskPathsInText(entry, $privacyConfig)}</span>
-                  </div>
-                {:else}
-                  <div class="log-row lvl-{entry.level}">
-                    <span class="log-time tabular-nums">{entry.time}</span>
-                    <span class="log-dot"></span>
-                    <span class="log-msg">{maskPathsInText(entry.msg, $privacyConfig)}</span>
-                  </div>
-                {/if}
-              {/each}
-            {/if}
-          </div>
-        {:else if rightTab === 'hosts'}
-          {#if topHosts.length === 0}
-            <EmptyState
-              icon="globe"
-              title={$t('core.capture.console.noTrafficTitle')}
-              description={$t('core.capture.console.noTrafficDesc')}
-              compact
-            />
-          {:else}
-            <div class="hosts-table">
-              <div class="hosts-head">
-                <span class="hc-host">{$t('core.capture.console.colHost')}</span>
-                <span class="hc-num">{$t('core.capture.console.colRequests')}</span>
-                <span class="hc-num">{$t('core.capture.console.colAvgLatency')}</span>
-                <span class="hc-num">{$t('core.capture.console.colVolume')}</span>
-              </div>
-              {#each topHosts as h}
-                <button
-                  class="host-row"
-                  type="button"
-                  title={$t('core.capture.console.inspectHostTitle', { host: h.host })}
-                  on:click={() => { FS.filterHost = h.host; navigate('flows') }}
-                >
-                  <span class="hc-host truncate mono">{h.host}</span>
-                  <span class="hc-num mono tabular-nums">{formatCount(h.count)}</span>
-                  <span class="hc-num mono tabular-nums">{formatDuration(h.avg_ms)}</span>
-                  <span class="hc-num mono tabular-nums">{formatBytes(h.bytes)}</span>
-                </button>
-              {/each}
-            </div>
-          {/if}
-        {:else if rightTab === 'tls'}
-          {#if tlsErrors.length === 0}
-            <EmptyState
-              icon="shield-check"
-              title={$t('core.capture.console.noTlsTitle')}
-              description={$t('core.capture.console.noTlsDesc')}
-              compact
-            />
-          {:else}
-            <div class="tls-list">
-              <div class="tls-hint">
-                <Icon name="info" size={14} />
-                <span>{$t('core.capture.console.tlsBanner')}</span>
-              </div>
-              {#each tlsErrors as item (item.host)}
-                <div class="tls-row">
-                  <div class="tls-row-main">
-                    <div class="tls-row-top">
-                      <span class="mono truncate fw-600">{item.host}</span>
-                      <Badge variant="danger" size="xs" mono>{$t('core.capture.console.tlsFailures', { count: item.count })}</Badge>
-                    </div>
-                    {#if item.last_error}
-                      <div class="tls-err-sub mono truncate" title={item.last_error}>{item.last_error}</div>
-                    {/if}
-                  </div>
-                  <div class="tls-row-actions">
-                    <REHandoffBar
-                      maxVisible={3}
-                      size="xs"
-                      actions={buildTlsHandoffActions(item.host, $t, selectedDevice, selectedApp || $activeRECase?.package_name || '')}
-                      on:action={(e) => handleTlsHandoffAction(item.host, e)}
-                    />
-                  </div>
-                </div>
-              {/each}
-            </div>
-          {/if}
-        {:else if rightTab === 'logcat'}
-          <div class="logcat-pane">
-            <div class="logcat-toolbar">
-              <form class="logcat-filter-box" on:submit|preventDefault={runLogcat}>
-                <SearchInput
-                  size="xs"
-                  bind:value={logcatFilter}
-                  placeholder={$t('core.capture.console.logcatFilterPlaceholder')}
-                />
-              </form>
-              <select class="cap-input logcat-lines-select mono" bind:value={logcatLines} aria-label={$t('core.capture.console.logcatLinesAria')}>
-                {#each [100, 200, 500, 1000] as n}
-                  <option value={n}>{$t('core.capture.console.logcatLinesOpt', { count: n })}</option>
-                {/each}
-              </select>
-              <Button
-                variant="primary"
-                size="xs"
-                icon="refresh"
-                disabled={!selectedDevice}
-                loading={logcatLoading}
-                on:click={runLogcat}
-              >
-                {$t('core.capture.console.logcatPull')}
+    <!-- Secondary Column: Calm Live Console (Default) OR Structured Deep Tools CollapsibleDrawer (Level 2) -->
+    <div class="secondary-column" bind:this={deepToolsWrapEl}>
+      {#if deepToolsOpen}
+        <div class="deep-tools-drawer-wrap">
+          <CollapsibleDrawer
+            bind:open={deepToolsOpen}
+            title={$t('ia.progressive.deepTools')}
+            subtitle={$t('core.capture.guide.deepToolsSubtitle')}
+            icon="sliders"
+            compact
+          >
+            <div slot="headerActions" class="deep-drawer-head-actions">
+              <Button variant="ghost" size="xs" icon="terminal" on:click={() => (deepToolsOpen = false)}>
+                {$t('core.capture.console.activityLog')}
               </Button>
             </div>
 
-            {#if !selectedDevice}
-              <EmptyState
-                icon="smartphone"
-                title={$t('core.capture.console.logcatNoDeviceTitle')}
-                description={$t('core.capture.console.logcatNoDeviceDesc')}
-                compact
-              />
-            {:else if logcatError}
-              <div class="logcat-err-box mono">
-                <Icon name="alert-circle" size={13} />
-                <span>{logcatError}</span>
-              </div>
-            {:else if logcatRows.length === 0}
-              <EmptyState
-                icon="file-text"
-                title={$t('core.capture.console.logcatEmptyTitle')}
-                description={$t('core.capture.console.logcatEmptyDesc')}
-                compact
-              >
-                <Button variant="secondary" size="xs" icon="refresh" loading={logcatLoading} on:click={runLogcat}>
-                  {$t('core.capture.console.logcatPull')}
-                </Button>
-              </EmptyState>
-            {:else}
-              <div class="logcat-viewer-wrap">
-                <CodePayloadViewer
-                  content={logcatOutput}
-                  language="logcat"
-                  tone="terminal"
-                  searchable
-                  privacyMask
-                  filename="android-logcat.txt"
-                  maxHeight=""
-                  compact
+            <div class="deep-tools-inner">
+              <div class="deep-tabs-strip">
+                <SegmentedTabs
+                  variant="underline"
+                  size="xs"
+                  active={activeDeepTab}
+                  items={activeDeepTabItems}
+                  ariaLabel={$t('ia.progressive.deepTools')}
+                  on:change={(e) => handleDeepTabChange(e.detail.id)}
                 />
               </div>
+
+              <div class="deep-panel-body">
+                {#if deviceSubTab === 'ios'}
+                  {#if iosDeepTab === 'apps'}
+                    {#if !selectedIosDevice}
+                      <EmptyState
+                        icon="smartphone"
+                        title={$t('mp.capture.ios.appsTitle')}
+                        description={$t('core.capture.guide.selectIosFirst')}
+                        compact
+                      />
+                    {:else}
+                      <div class="deep-panel-scroll">
+                        <div class="deep-sub-head">
+                          <span class="deep-sub-title">
+                            {iosApps.length > 0 ? $t('mp.capture.ios.appsCount', { count: iosApps.length }) : $t('mp.capture.ios.appsTitle')}
+                          </span>
+                          <Button variant="secondary" size="xs" icon="refresh" loading={iosAppsLoading} on:click={loadIosApps}>
+                            {$t('mp.capture.ios.loadAppsBtn')}
+                          </Button>
+                        </div>
+                        {#if iosApps.length > 0}
+                          <SearchInput size="xs" bind:value={iosAppFilter} placeholder={$t('mp.capture.ios.appFilterPlaceholder')} />
+                          <div class="mp-list-scroll deep-list-tall">
+                            {#each filteredIosApps.slice(0, 120) as appItem (appItem.bundle_id)}
+                              <div class="mp-app-row">
+                                <div class="mp-app-info">
+                                  <div class="mp-app-name-row">
+                                    <span class="mp-app-name truncate">{appItem.name || appItem.bundle_id}</span>
+                                    {#if appItem.version}
+                                      <Badge variant="neutral" size="xs" mono>v{appItem.version}</Badge>
+                                    {/if}
+                                    <Badge variant={appItem.is_system ? 'neutral' : 'info'} size="xs">
+                                      {appItem.is_system ? $t('mp.capture.ios.systemApp') : $t('mp.capture.ios.userApp')}
+                                    </Badge>
+                                  </div>
+                                  <div class="mp-app-bid mono truncate" title={appItem.bundle_id}>{appItem.bundle_id}</div>
+                                </div>
+                                <div class="mp-row-btns">
+                                  {#if selectedIosDevice.is_simulator}
+                                    <Button
+                                      variant="ghost"
+                                      size="xs"
+                                      icon="play"
+                                      loading={iosLaunchingBundle === appItem.bundle_id}
+                                      title={$t('mp.capture.ios.launchBtn')}
+                                      on:click={() => launchIosSimulatorApp(appItem.bundle_id)}
+                                    >
+                                      {$t('mp.capture.ios.launchBtn')}
+                                    </Button>
+                                  {/if}
+                                  <Button
+                                    variant="subtle"
+                                    size="xs"
+                                    icon="zap"
+                                    title={$t('mp.capture.ios.attachFridaTitle')}
+                                    on:click={() => attachIosAppInFrida(appItem.bundle_id)}
+                                  >
+                                    {$t('mp.capture.ios.attachFridaBtn')}
+                                  </Button>
+                                </div>
+                              </div>
+                            {/each}
+                          </div>
+                        {:else}
+                          <div class="mp-empty-hint">{$t('mp.capture.ios.appsEmpty')}</div>
+                        {/if}
+                      </div>
+                    {/if}
+                  {:else if iosDeepTab === 'syslog'}
+                    {#if !selectedIosDevice}
+                      <EmptyState
+                        icon="file-text"
+                        title={$t('mp.capture.ios.syslogTitle')}
+                        description={$t('core.capture.guide.selectIosFirst')}
+                        compact
+                      />
+                    {:else}
+                      <div class="deep-panel-scroll">
+                        <div class="deep-sub-head">
+                          <div class="mp-head-left">
+                            <span class="deep-sub-title">{$t('mp.capture.ios.syslogTitle')}</span>
+                            {#if iosSyslogSource}
+                              <Badge variant="neutral" size="xs" mono>{iosSyslogSource}</Badge>
+                            {/if}
+                          </div>
+                          <Button variant="primary" size="xs" icon="refresh" loading={iosSyslogLoading} on:click={captureIosSyslog}>
+                            {$t('mp.capture.ios.captureSyslogBtn')}
+                          </Button>
+                        </div>
+                        <div class="mp-inline-form">
+                          <div class="flex-1">
+                            <SearchInput size="xs" bind:value={iosSyslogFilter} placeholder={$t('mp.capture.ios.syslogFilterPlaceholder')} />
+                          </div>
+                          <select class="cap-input logcat-lines-select mono" bind:value={iosSyslogLines}>
+                            {#each [100, 200, 500] as n}
+                              <option value={n}>{n}</option>
+                            {/each}
+                          </select>
+                        </div>
+                        {#if iosSyslogOutput}
+                          <CodePayloadViewer
+                            content={iosSyslogOutput}
+                            language="syslog"
+                            tone="terminal"
+                            searchable
+                            privacyMask
+                            filename="ios-syslog.log"
+                            maxHeight="340px"
+                            compact
+                          />
+                        {:else}
+                          <div class="mp-empty-hint">{$t('mp.capture.ios.syslogEmpty')}</div>
+                        {/if}
+                      </div>
+                    {/if}
+                  {:else}
+                    <!-- iOS Toolchain -->
+                    <div class="deep-panel-scroll">
+                      <div class="deep-sub-head">
+                        <span class="deep-sub-title">{$t('mp.capture.ios.toolchainTitle')}</span>
+                        <Button variant="ghost" size="xs" icon="refresh" loading={iosLoading} on:click={refreshIosPanel}>
+                          {$t('mp.common.refresh')}
+                        </Button>
+                      </div>
+                      {#if iosToolchain}
+                        <div class="mp-cap-strip">
+                          <Badge variant={iosToolchain.usb_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.usb')}</Badge>
+                          <Badge variant={iosToolchain.sim_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.sim')}</Badge>
+                          <Badge variant={iosToolchain.macho_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.macho')}</Badge>
+                          <Badge variant={iosToolchain.frida_ready ? 'success' : 'neutral'} size="xs" mono>{$t('mp.capture.ios.caps.frida')}</Badge>
+                        </div>
+                        <div class="mp-tool-list">
+                          {#each iosToolchain.tools || [] as tool (`cap-ios:${tool.name}`)}
+                            <div class="mp-tool-item" class:is-missing={!tool.found}>
+                              <div class="mp-tool-line">
+                                <span class="mp-tool-label mono">{tool.name}</span>
+                                <Badge variant={tool.found ? 'success' : 'warning'} size="xs">
+                                  {tool.found ? (tool.version || $t('mp.common.ready')) : $t('mp.common.missing')}
+                                </Badge>
+                              </div>
+                              {#if !tool.found && tool.install_hint}
+                                <div class="mp-hint-inline">
+                                  <code class="mono truncate" title={tool.install_hint}>{tool.install_hint}</code>
+                                  <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('mp.common.copyCmd')} on:click={() => copyTextWithFeedback(tool.install_hint)} />
+                                </div>
+                              {/if}
+                            </div>
+                          {/each}
+                        </div>
+                      {:else}
+                        <div class="mp-empty-hint">{$t('mp.common.rpcUnavailable')}</div>
+                      {/if}
+                    </div>
+                  {/if}
+
+                {:else if deviceSubTab === 'desktop'}
+                  {#if desktopDeepTab === 'processes'}
+                    <div class="deep-panel-scroll">
+                      <div class="deep-sub-head">
+                        <div class="mp-head-left">
+                          <span class="deep-sub-title">{$t('mp.capture.desktop.processesTitle')}</span>
+                          <Badge variant="neutral" size="xs" mono>
+                            {$t('mp.capture.desktop.processesCount', { shown: filteredLocalProcesses.length, total: localProcesses.length })}
+                          </Badge>
+                        </div>
+                        <Button variant="ghost" size="xs" icon="refresh" loading={localProcsLoading} on:click={refreshLocalProcesses}>
+                          {$t('mp.capture.desktop.refreshProcesses')}
+                        </Button>
+                      </div>
+                      <SearchInput
+                        size="xs"
+                        bind:value={localProcFilter}
+                        placeholder={$t('mp.capture.desktop.processFilterPlaceholder')}
+                      />
+                      <div class="proc-list deep-list-tall mono">
+                        {#if filteredLocalProcesses.length === 0}
+                          <span class="inspect-empty">{$t('mp.capture.desktop.processesEmpty')}</span>
+                        {:else}
+                          {#each filteredLocalProcesses.slice(0, 120) as proc (`local-${proc.pid}-${proc.name}`)}
+                            <div class="local-proc-row" title={proc.path ? maskTooltipPath(proc.path, $privacyConfig, { isDir: false }) : proc.name}>
+                              <span class="proc-pid tabular-nums">{proc.pid}</span>
+                              <span class="proc-name flex-1 truncate">{proc.name}</span>
+                              {#if proc.user}
+                                <span class="proc-user truncate">{proc.user}</span>
+                              {/if}
+                              {#if proc.arch}
+                                <Badge variant="neutral" size="xs" mono>{proc.arch}</Badge>
+                              {/if}
+                              <button
+                                type="button"
+                                class="proc-frida-btn"
+                                title={$t('mp.capture.desktop.attachFridaTitle', { pid: proc.pid })}
+                                on:click={() => attachLocalProcessInFrida(proc)}
+                              >
+                                <Icon name="zap" size={11} />
+                              </button>
+                            </div>
+                          {/each}
+                        {/if}
+                      </div>
+                    </div>
+                  {:else}
+                    <!-- Desktop Toolchain -->
+                    <div class="deep-panel-scroll">
+                      <div class="deep-sub-head">
+                        <span class="deep-sub-title">{$t('mp.capture.desktop.toolchainTitle')}</span>
+                        <Button variant="ghost" size="xs" icon="refresh" on:click={probeDesktopToolchain}>
+                          {$t('mp.common.refresh')}
+                        </Button>
+                      </div>
+                      {#if desktopToolchain}
+                        <div class="mp-tool-list">
+                          {#each desktopToolchain.tools || [] as tool (`cap-desk:${tool.name}`)}
+                            <div class="mp-tool-item" class:is-missing={!tool.found}>
+                              <div class="mp-tool-line">
+                                <span class="mp-tool-label mono">{tool.name}</span>
+                                <Badge variant={tool.found ? 'success' : 'warning'} size="xs">
+                                  {tool.found ? (tool.version || $t('mp.common.ready')) : $t('mp.common.missing')}
+                                </Badge>
+                              </div>
+                              {#if !tool.found && tool.install_hint}
+                                <div class="mp-hint-inline">
+                                  <code class="mono truncate" title={tool.install_hint}>{tool.install_hint}</code>
+                                  <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('mp.common.copyCmd')} on:click={() => copyTextWithFeedback(tool.install_hint)} />
+                                </div>
+                              {/if}
+                            </div>
+                          {/each}
+                        </div>
+                      {:else}
+                        <div class="mp-empty-hint">{$t('mp.common.rpcUnavailable')}</div>
+                      {/if}
+                    </div>
+                  {/if}
+
+                {:else}
+                  <!-- Android Deep Tools: AVD | App Inspector & Pull APK | Logcat | Protection / Guard | Capture AI Doctor -->
+                  {#if androidDeepTab === 'avd'}
+                    <div class="deep-panel-scroll">
+                      <AVDManagerPanel
+                        proxyPort={Number(port) || 8080}
+                        compact
+                        onRefreshDevices={() => refreshDevices(true)}
+                        onSelectSerial={handleSelectAVDSerial}
+                      />
+                    </div>
+                  {:else if androidDeepTab === 'inspector'}
+                    <div class="deep-panel-scroll">
+                      <div class="deep-sub-head">
+                        <div class="mp-head-left">
+                          <Icon name="cpu" size={13} />
+                          <span class="deep-sub-title">
+                            {deviceEnv ? `${deviceEnv.brand || ''} ${deviceEnv.model || ''}`.trim() || $t('core.capture.profile.title') : $t('core.capture.profile.title')}
+                          </span>
+                          {#if fridaStatus?.status === 'running'}
+                            <Badge variant="success" size="xs" dot pulse>Frida</Badge>
+                          {:else if deviceEnv?.rooted}
+                            <Badge variant="success" size="xs">{$t('core.capture.profile.rooted')}</Badge>
+                          {/if}
+                        </div>
+                        {#if selectedDevice}
+                          <Button variant="ghost" size="xs" icon="refresh" loading={envLoading} on:click={scanEnv}>
+                            {$t('core.capture.profile.probe')}
+                          </Button>
+                        {/if}
+                      </div>
+
+                      {#if deviceEnv}
+                        <div class="env-body deep-env-body">
+                          <div class="device-identity">
+                            <div>
+                              <div class="device-name">{deviceEnv.brand} {deviceEnv.model}</div>
+                              <div class="device-meta mono">
+                                {$t('core.capture.profile.androidMeta', {
+                                  android: deviceEnv.android || '?',
+                                  sdk: deviceEnv.sdk ? ` (API ${deviceEnv.sdk})` : '',
+                                  cpu: deviceEnv.cpu || 'arm64',
+                                  ram: deviceEnv.ram || '—',
+                                })}
+                              </div>
+                            </div>
+                            {#if deviceEnv.battery}
+                              <Badge variant="neutral" size="xs" mono>{deviceEnv.battery}</Badge>
+                            {/if}
+                          </div>
+
+                          <div class="cap-badges-grid">
+                            <div class="cap-item">
+                              <span class="cap-key">{$t('core.capture.profile.root')}</span>
+                              <Badge variant={deviceEnv.rooted ? 'success' : 'neutral'} size="xs">
+                                {deviceEnv.rooted ? (deviceEnv.root_method || $t('core.capture.profile.rooted')) : $t('core.capture.profile.noRoot')}
+                              </Badge>
+                            </div>
+                            <div class="cap-item">
+                              <span class="cap-key">{$t('core.capture.profile.magisk')}</span>
+                              <Badge variant={deviceEnv.magisk === 'installed' ? 'success' : 'neutral'} size="xs">
+                                {deviceEnv.magisk === 'installed' ? (deviceEnv.magisk_ver || $t('core.capture.profile.installed')) : $t('core.capture.profile.absent')}
+                              </Badge>
+                            </div>
+                            <div class="cap-item">
+                              <span class="cap-key">{$t('core.capture.profile.kernelsu')}</span>
+                              <Badge variant={deviceEnv.kernelsu ? 'success' : 'neutral'} size="xs">
+                                {deviceEnv.kernelsu ? (deviceEnv.kernelsu_ver || $t('core.capture.profile.active')) : $t('core.capture.profile.absent')}
+                              </Badge>
+                            </div>
+                            <div class="cap-item">
+                              <span class="cap-key">{$t('core.capture.profile.zygisk')}</span>
+                              <Badge variant={deviceEnv.zygisk ? 'info' : 'neutral'} size="xs">
+                                {deviceEnv.zygisk ? $t('core.capture.profile.enabled') : $t('core.capture.profile.off')}
+                              </Badge>
+                            </div>
+                            <div class="cap-item">
+                              <span class="cap-key">{$t('core.capture.profile.lsposed')}</span>
+                              <Badge variant={deviceEnv.lsposed ? 'purple' : 'neutral'} size="xs">
+                                {deviceEnv.lsposed ? (deviceEnv.lsposed_ver || $t('core.capture.profile.active')) : $t('core.capture.profile.absent')}
+                              </Badge>
+                            </div>
+                            <div class="cap-item">
+                              <span class="cap-key">{$t('core.capture.profile.selinux')}</span>
+                              <Badge variant={deviceEnv.selinux === 'Enforcing' ? 'warning' : 'success'} size="xs">
+                                {deviceEnv.selinux || $t('core.capture.profile.unknown')}
+                              </Badge>
+                            </div>
+                          </div>
+
+                          <div class="frida-bar">
+                            <div class="frida-info">
+                              <Icon name="zap" size={14} />
+                              <span class="frida-label">{$t('core.capture.profile.fridaServer')}</span>
+                              {#if fridaStatus?.status === 'running'}
+                                <Badge variant="success" size="xs" dot pulse>
+                                  {$t('core.capture.profile.fridaRunning', { pid: fridaStatus.pid ? ` #${fridaStatus.pid}` : '' })}
+                                </Badge>
+                              {:else if fridaStatus?.binary}
+                                <Badge variant="warning" size="xs">{$t('core.capture.profile.fridaStopped')}</Badge>
+                              {:else}
+                                <Badge variant="neutral" size="xs">{$t('core.capture.profile.fridaNotFound')}</Badge>
+                              {/if}
+                              {#if fridaStatus?.version}
+                                <Badge variant="info" size="xs" mono>v{fridaStatus.version}</Badge>
+                              {/if}
+                              {#if fridaStatus?.arch}
+                                <Badge variant="neutral" size="xs" mono>{fridaStatus.arch}</Badge>
+                              {/if}
+                            </div>
+                            <div class="frida-actions">
+                              {#if fridaStatus?.status === 'running'}
+                                <Button variant="danger" size="xs" icon="square" loading={fridaBusy} on:click={stopFridaServer}>
+                                  {$t('core.capture.profile.stopFrida')}
+                                </Button>
+                              {:else if fridaStatus?.binary}
+                                <Button variant="subtle" size="xs" icon="play" loading={fridaBusy} on:click={startFridaServer}>
+                                  {$t('core.capture.profile.startFrida')}
+                                </Button>
+                              {/if}
+                              <Button variant="secondary" size="xs" icon="zap" on:click={jumpToFridaStudio}>
+                                {$t('core.capture.profile.openFridaStudio')}
+                              </Button>
+                            </div>
+                          </div>
+
+                          <div class="app-launcher">
+                            <div class="app-launcher-row">
+                              <Button variant="ghost" size="xs" icon="box" loading={appsLoading} on:click={loadInstalledApps}>
+                                {apps.length > 0 ? $t('core.capture.profile.appsCount', { count: apps.length }) : $t('core.capture.profile.loadApps')}
+                              </Button>
+                              {#if apps.length > 0}
+                                <select class="cap-input app-select mono" bind:value={selectedApp}>
+                                  {#each apps as a}
+                                    <option value={a.package}>{a.package}</option>
+                                  {/each}
+                                </select>
+                                <Button variant="secondary" size="xs" icon="play" on:click={launchSelectedApp}>
+                                  {$t('core.capture.profile.launch')}
+                                </Button>
+                              {/if}
+                            </div>
+
+                            <div class="device-tools-row">
+                              <Button
+                                variant="subtle"
+                                size="xs"
+                                icon="eye"
+                                disabled={!selectedDevice || !selectedApp}
+                                loading={inspectingApp}
+                                on:click={inspectSelectedApp}
+                              >
+                                {$t('core.capture.tools.inspectApp')}
+                              </Button>
+                              <Button
+                                variant="subtle"
+                                size="xs"
+                                icon="download"
+                                disabled={!selectedDevice || !selectedApp}
+                                loading={pullingApk}
+                                on:click={pullSelectedApk}
+                              >
+                                {$t('core.capture.tools.pullApk')}
+                              </Button>
+                              <Button
+                                variant="subtle"
+                                size="xs"
+                                icon="list"
+                                disabled={!selectedDevice}
+                                loading={processesLoading}
+                                active={showProcesses}
+                                on:click={() => {
+                                  if (showProcesses && deviceProcesses.length > 0) {
+                                    showProcesses = false
+                                  } else {
+                                    loadDeviceProcesses()
+                                  }
+                                }}
+                              >
+                                {$t('core.capture.tools.processes')}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                icon="file-text"
+                                disabled={!selectedDevice}
+                                on:click={() => {
+                                  androidDeepTab = 'logcat'
+                                  runLogcat()
+                                }}
+                              >
+                                {$t('core.capture.console.logcat')}
+                              </Button>
+                            </div>
+
+                            {#if pulledApkPath}
+                              <div class="pulled-apk-banner">
+                                <div class="pulled-apk-info">
+                                  <Icon name="check-circle" size={13} />
+                                  <span class="mono truncate" title={maskTooltipPath(pulledApkPath, $privacyConfig)}>
+                                    {maskLocalPath(pulledApkPath, $privacyConfig)}
+                                  </span>
+                                </div>
+                                <div class="pulled-apk-actions">
+                                  <Button variant="primary" size="xs" icon="code" on:click={openPulledApkInStaticRE}>
+                                    {$t('core.capture.tools.openInStaticRe')}
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="xs"
+                                    icon="external-link"
+                                    iconOnly
+                                    title={$t('core.capture.protection.revealFolderBtn')}
+                                    on:click={() => revealPathInSystem(pulledApkPath, false)}
+                                  />
+                                  <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (pulledApkPath = '')} />
+                                </div>
+                              </div>
+                            {/if}
+
+                            {#if inspectedApp}
+                              <div class="app-inspect-card">
+                                <div class="inspect-head">
+                                  <div class="inspect-title-row">
+                                    <span class="mono fw-600 truncate">{inspectedApp.package}</span>
+                                    {#if inspectedApp.version}
+                                      <Badge variant="neutral" size="xs" mono>v{inspectedApp.version}</Badge>
+                                    {/if}
+                                    {#if inspectedApp.debuggable}
+                                      <Badge variant="success" size="xs">{$t('core.capture.tools.debuggable')}</Badge>
+                                    {/if}
+                                  </div>
+                                  <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (inspectedApp = null)} />
+                                </div>
+
+                                <div class="inspect-meta mono">
+                                  {#if inspectedApp.target_sdk}
+                                    <span>targetSdk {inspectedApp.target_sdk}</span>
+                                  {/if}
+                                  {#if inspectedApp.min_sdk}
+                                    <span>minSdk {inspectedApp.min_sdk}</span>
+                                  {/if}
+                                  {#if inspectedApp.uid}
+                                    <span>UID {inspectedApp.uid}</span>
+                                  {/if}
+                                </div>
+
+                                <SegmentedTabs
+                                  variant="pill"
+                                  size="xs"
+                                  bind:active={appInspectSection}
+                                  items={appInspectTabItems}
+                                  ariaLabel={$t('core.capture.tools.inspectApp')}
+                                />
+
+                                <div class="inspect-list mono">
+                                  {#if appInspectSection === 'libs'}
+                                    {#if inspectedApp.native_libs?.length}
+                                      <div class="lib-chips">
+                                        {#each inspectedApp.native_libs as lib (lib)}
+                                          <span class="lib-chip">{lib}</span>
+                                        {/each}
+                                      </div>
+                                    {:else}
+                                      <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                                    {/if}
+                                  {:else if appInspectSection === 'activities'}
+                                    {#if inspectedApp.activities?.length}
+                                      {#each inspectedApp.activities.slice(0, 40) as act, i (`a-${i}`)}
+                                        <div class="inspect-row truncate" title={act}>{act}</div>
+                                      {/each}
+                                    {:else}
+                                      <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                                    {/if}
+                                  {:else if appInspectSection === 'services'}
+                                    {#if inspectedApp.services?.length}
+                                      {#each inspectedApp.services.slice(0, 40) as svc, i (`s-${i}`)}
+                                        <div class="inspect-row truncate" title={svc}>{svc}</div>
+                                      {/each}
+                                    {:else}
+                                      <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                                    {/if}
+                                  {:else if inspectedApp.permissions?.length}
+                                    {#each inspectedApp.permissions.slice(0, 50) as perm, i (`p-${i}`)}
+                                      <div class="inspect-row truncate" title={perm}>{perm}</div>
+                                    {/each}
+                                  {:else}
+                                    <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                                  {/if}
+                                </div>
+                              </div>
+                            {/if}
+
+                            {#if showProcesses}
+                              <div class="proc-panel">
+                                <div class="proc-head">
+                                  <span class="proc-title">{$t('core.capture.tools.processesTitle', { count: filteredProcesses.length })}</span>
+                                  <div class="proc-head-actions">
+                                    <div class="proc-search-wrap">
+                                      <SearchInput
+                                        size="xs"
+                                        bind:value={processFilter}
+                                        placeholder={$t('core.capture.tools.filterProcesses')}
+                                      />
+                                    </div>
+                                    <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={processesLoading} on:click={loadDeviceProcesses} />
+                                    <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showProcesses = false)} />
+                                  </div>
+                                </div>
+                                <div class="proc-list mono">
+                                  {#if filteredProcesses.length === 0}
+                                    <span class="inspect-empty">{$t('core.capture.tools.noneFound')}</span>
+                                  {:else}
+                                    {#each filteredProcesses.slice(0, 80) as proc (`${proc.pid}-${proc.name}`)}
+                                      <div class="proc-row">
+                                        <span class="proc-pid tabular-nums">{proc.pid}</span>
+                                        <span class="proc-user truncate">{proc.user}</span>
+                                        <span class="proc-name truncate" title={proc.name}>{proc.name}</span>
+                                        <button
+                                          type="button"
+                                          class="proc-frida-btn"
+                                          title={$t('core.capture.tools.attachFridaTitle')}
+                                          on:click={() => attachProcessInFrida(proc.name)}
+                                        >
+                                          <Icon name="zap" size={11} />
+                                        </button>
+                                      </div>
+                                    {/each}
+                                  {/if}
+                                </div>
+                              </div>
+                            {/if}
+                          </div>
+                        </div>
+                      {:else}
+                        <EmptyState
+                          icon="usb"
+                          title={$t('core.capture.profile.emptyTitle')}
+                          description={$t('core.capture.profile.emptyDesc')}
+                          compact
+                        >
+                          <Button variant="secondary" size="xs" icon="refresh" loading={deviceBusy} on:click={() => refreshDevices(true)}>
+                            {$t('core.capture.profile.scanAdb')}
+                          </Button>
+                        </EmptyState>
+                      {/if}
+                    </div>
+                  {:else if androidDeepTab === 'logcat'}
+                    <div class="logcat-pane">
+                      <div class="logcat-toolbar">
+                        <form class="logcat-filter-box" on:submit|preventDefault={runLogcat}>
+                          <SearchInput
+                            size="xs"
+                            bind:value={logcatFilter}
+                            placeholder={$t('core.capture.console.logcatFilterPlaceholder')}
+                          />
+                        </form>
+                        <select class="cap-input logcat-lines-select mono" bind:value={logcatLines} aria-label={$t('core.capture.console.logcatLinesAria')}>
+                          {#each [100, 200, 500, 1000] as n}
+                            <option value={n}>{$t('core.capture.console.logcatLinesOpt', { count: n })}</option>
+                          {/each}
+                        </select>
+                        <Button
+                          variant="primary"
+                          size="xs"
+                          icon="refresh"
+                          disabled={!selectedDevice}
+                          loading={logcatLoading}
+                          on:click={runLogcat}
+                        >
+                          {$t('core.capture.console.logcatPull')}
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon="trash"
+                          iconOnly
+                          disabled={!logcatOutput && !logcatError}
+                          title={$t('core.capture.console.clearLogcatTitle')}
+                          on:click={clearLogcat}
+                        />
+                      </div>
+
+                      {#if !selectedDevice}
+                        <EmptyState
+                          icon="smartphone"
+                          title={$t('core.capture.console.logcatNoDeviceTitle')}
+                          description={$t('core.capture.console.logcatNoDeviceDesc')}
+                          compact
+                        />
+                      {:else if logcatError}
+                        <div class="logcat-err-box mono">
+                          <Icon name="alert-circle" size={13} />
+                          <span>{logcatError}</span>
+                        </div>
+                      {:else if logcatRows.length === 0}
+                        <EmptyState
+                          icon="file-text"
+                          title={$t('core.capture.console.logcatEmptyTitle')}
+                          description={$t('core.capture.console.logcatEmptyDesc')}
+                          compact
+                        >
+                          <Button variant="secondary" size="xs" icon="refresh" loading={logcatLoading} on:click={runLogcat}>
+                            {$t('core.capture.console.logcatPull')}
+                          </Button>
+                        </EmptyState>
+                      {:else}
+                        <div class="logcat-viewer-wrap">
+                          <CodePayloadViewer
+                            content={logcatOutput}
+                            language="logcat"
+                            tone="terminal"
+                            searchable
+                            privacyMask
+                            filename="android-logcat.txt"
+                            maxHeight=""
+                            compact
+                          />
+                        </div>
+                      {/if}
+                    </div>
+                  {:else if androidDeepTab === 'protection'}
+                    <div class="deep-panel-scroll">
+                      <div class="deep-sub-head">
+                        <div class="mp-head-left">
+                          <Icon name="shield-check" size={13} />
+                          <span class="deep-sub-title">{$t('core.capture.protection.title')}</span>
+                        </div>
+                        {#if selectedDevice}
+                          <Button
+                            variant="ghost"
+                            size="xs"
+                            icon="refresh"
+                            loading={statusLoading}
+                            on:click={() => refreshConnectionStatus(selectedDevice)}
+                          >
+                            {$t('core.capture.protection.verifyBtn')}
+                          </Button>
+                        {/if}
+                      </div>
+
+                      <div class="protection-body deep-prot-body">
+                        <div class="prot-block">
+                          <div class="prot-row">
+                            <div class="prot-head-left">
+                              <span class="prot-name">{$t('core.capture.protection.certLabel')}</span>
+                              <Badge variant={certStoreVariant} size="xs" dot>{certStoreLabel}</Badge>
+                            </div>
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              icon="shield-check"
+                              disabled={!selectedDevice}
+                              loading={certBusy}
+                              on:click={installDeviceCert}
+                            >
+                              {$t('core.capture.protection.installCertBtn')}
+                            </Button>
+                          </div>
+
+                          <div class="prot-meta mono">
+                            {#if certHash}
+                              <span>{$t('core.capture.protection.certHash', { hash: certHash })}</span>
+                            {:else if caCertInfo && !caCertInfo.exists}
+                              <span>{$t('core.capture.protection.caLocalMissing')}</span>
+                            {/if}
+                            {#if caCertInfo?.fingerprint}
+                              <span class="truncate" title={caCertInfo.fingerprint}>
+                                {$t('core.capture.protection.caFingerprint')}: {caCertInfo.fingerprint.slice(0, 23)}…
+                              </span>
+                            {/if}
+                          </div>
+
+                          <div class="ca-local-bar">
+                            {#if caCertInfo?.path}
+                              <div class="ca-path-row">
+                                <Icon name="folder" size={12} />
+                                <span
+                                  class="ca-path-text mono truncate"
+                                  title={maskTooltipPath(caCertInfo.path, $privacyConfig)}
+                                >{maskLocalPath(caCertInfo.path, $privacyConfig)}</span>
+                              </div>
+                            {/if}
+                            <div class="ca-local-actions">
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                icon="copy"
+                                disabled={!caCertInfo?.path}
+                                on:click={() => copyTextWithFeedback(caCertInfo?.path || '', { maskPrivacy: true, label: translate('core.capture.toast.copiedCertPath') })}
+                              >
+                                {$t('core.capture.protection.copyPathBtn')}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                icon="external-link"
+                                disabled={!caCertInfo?.path}
+                                on:click={() => revealPathInSystem(caCertInfo?.path || '', true)}
+                              >
+                                {$t('core.capture.protection.revealFolderBtn')}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                icon="download"
+                                on:click={exportCACertPem}
+                              >
+                                {$t('core.capture.protection.exportPemBtn')}
+                              </Button>
+                              <Button
+                                variant="subtle"
+                                size="xs"
+                                icon={showNonAdbSetup ? 'chevron-up' : 'chevron-down'}
+                                on:click={() => (showNonAdbSetup = !showNonAdbSetup)}
+                              >
+                                {$t('core.capture.protection.nonAdbSetupBtn')}
+                              </Button>
+                            </div>
+
+                            {#if showNonAdbSetup}
+                              <div class="non-adb-guide">
+                                <div class="guide-item">
+                                  <span class="guide-badge">{$t('core.capture.protection.iosGuideTitle')}</span>
+                                  <p>{$t('core.capture.protection.iosGuideDesc', { endpoint: effectiveProxyEndpoint })}</p>
+                                </div>
+                                <div class="guide-item">
+                                  <span class="guide-badge">{$t('core.capture.protection.desktopGuideTitle')}</span>
+                                  <div class="guide-cmd-row">
+                                    <code class="guide-cmd mono truncate" title={maskPathsInText(desktopProxyCmd, $privacyConfig)}>
+                                      {maskPathsInText(desktopProxyCmd, $privacyConfig)}
+                                    </code>
+                                    <Button
+                                      variant="ghost"
+                                      size="xs"
+                                      icon="copy"
+                                      iconOnly
+                                      title={$t('core.capture.protection.copyCmdTitle')}
+                                      on:click={() => copyTextWithFeedback(desktopProxyCmd, { maskPrivacy: true, label: translate('core.capture.toast.copiedProxyCmd') })}
+                                    />
+                                  </div>
+                                </div>
+                              </div>
+                            {/if}
+                          </div>
+
+                          {#if certNeedsReboot}
+                            <div class="prot-banner warn">
+                              <Icon name="alert-triangle" size={13} />
+                              <span>{$t('core.capture.protection.certNeedsReboot')}</span>
+                            </div>
+                          {:else if !certInstalled && (certMethod === 'legacy_system_only' || certMethod === 'fingerprint_mismatch') && certDetails}
+                            <div class="prot-banner warn">
+                              <Icon name="alert-triangle" size={13} />
+                              <span>{certDetails}</span>
+                            </div>
+                          {:else if hasDevice && !isRooted && (lastManualCertPrompt || certStore !== 'system')}
+                            <div class="prot-banner info">
+                              <Icon name="info" size={13} />
+                              <span>{$t('core.capture.protection.nonRootCertHint')}</span>
+                            </div>
+                          {/if}
+                        </div>
+
+                        <div class="prot-block">
+                          <div class="prot-row">
+                            <div class="prot-head-left">
+                              <span class="prot-name">{$t('core.capture.protection.guardLabel')}</span>
+                              <Badge variant={guardStatusVariant} size="xs" dot pulse={companionWatchdog}>
+                                {guardStatusLabel}
+                              </Badge>
+                            </div>
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              icon="shield"
+                              disabled={!selectedDevice}
+                              loading={guardBusy}
+                              on:click={installCompanionApk}
+                            >
+                              {$t('core.capture.protection.installGuardBtn')}
+                            </Button>
+                          </div>
+
+                          {#if companionInstalled}
+                            <div class="guard-badges">
+                              {#if companion?.version}
+                                <Badge variant="neutral" size="xs" mono>{$t('core.capture.protection.guardVersion', { ver: companion.version })}</Badge>
+                              {/if}
+                              <Badge variant={companionPerm ? 'success' : 'warning'} size="xs" mono>
+                                {companionPerm ? $t('core.capture.protection.guardPermGranted') : $t('core.capture.protection.guardPermMissing')}
+                              </Badge>
+                            </div>
+                          {/if}
+
+                          {#if connStatus?.companion_warning || companion?.error}
+                            <div class="prot-banner warn">
+                              <Icon name="alert-triangle" size={13} />
+                              <span>{connStatus?.companion_warning || companion?.error}</span>
+                            </div>
+                          {/if}
+
+                          <p class="prot-desc">{$t('core.capture.protection.guardDesc')}</p>
+                        </div>
+                      </div>
+                    </div>
+                  {:else}
+                    <!-- Capture AI Doctor -->
+                    <div class="deep-panel-scroll">
+                      <CaptureAIDoctorPanel
+                        selectedSerial={selectedDevice}
+                        targetPackage={$activeRECase?.package_name || ''}
+                        compact
+                        onOpenFrida={() => navigate('frida')}
+                        onRefreshDevices={() => refreshDevices(true)}
+                      />
+                    </div>
+                  {/if}
+                {/if}
+              </div>
+            </div>
+          </CollapsibleDrawer>
+        </div>
+      {:else}
+        <!-- Calm Default Live Console (Activity Log | Active Hosts) -->
+        <section class="cap-card console-card">
+          <div class="console-header">
+            <SegmentedTabs
+              variant="underline"
+              size="sm"
+              bind:active={rightTab}
+              items={consoleTabItems}
+              ariaLabel={$t('core.capture.console.activityLog')}
+            />
+
+            <div class="console-actions">
+              {#if rightTab === 'logs'}
+                <div class="console-search-wrap">
+                  <SearchInput
+                    size="xs"
+                    bind:value={logFilter}
+                    placeholder={$t('core.capture.console.filterLogsPlaceholder')}
+                    ariaLabel={$t('core.capture.console.filterLogsAria')}
+                  />
+                </div>
+                <Button variant="ghost" size="xs" icon="copy" iconOnly title={$t('core.capture.console.copyLogsTitle')} on:click={copyLogs} />
+                <Button variant="ghost" size="xs" icon="trash" iconOnly title={$t('core.capture.console.clearLogsTitle')} on:click={clearLogs} />
+              {/if}
+            </div>
+          </div>
+
+          <div class="console-body">
+            {#if rightTab === 'logs'}
+              <div class="log-stream mono" bind:this={logEl}>
+                {#if filteredLogs.length === 0}
+                  <EmptyState
+                    icon="terminal"
+                    title={logs.length === 0 ? $t('core.capture.console.readyTitle') : $t('core.capture.console.noLogMatchTitle')}
+                    description={logs.length === 0
+                      ? $t('core.capture.console.readyDesc')
+                      : $t('core.capture.console.noLogMatchDesc')}
+                    compact
+                  />
+                {:else}
+                  {#each filteredLogs as entry (typeof entry === 'string' ? entry : entry.id)}
+                    {#if typeof entry === 'string'}
+                      <div class="log-row lvl-info">
+                        <span class="log-msg">{maskPathsInText(entry, $privacyConfig)}</span>
+                      </div>
+                    {:else}
+                      <div class="log-row lvl-{entry.level}">
+                        <span class="log-time tabular-nums">{entry.time}</span>
+                        <span class="log-dot"></span>
+                        <span class="log-msg">{maskPathsInText(entry.msg, $privacyConfig)}</span>
+                      </div>
+                    {/if}
+                  {/each}
+                {/if}
+              </div>
+            {:else}
+              {#if topHosts.length === 0}
+                <EmptyState
+                  icon="globe"
+                  title={$t('core.capture.console.noTrafficTitle')}
+                  description={$t('core.capture.console.noTrafficDesc')}
+                  compact
+                />
+              {:else}
+                <div class="hosts-table">
+                  <div class="hosts-head">
+                    <span class="hc-host">{$t('core.capture.console.colHost')}</span>
+                    <span class="hc-num">{$t('core.capture.console.colRequests')}</span>
+                    <span class="hc-num">{$t('core.capture.console.colAvgLatency')}</span>
+                    <span class="hc-num">{$t('core.capture.console.colVolume')}</span>
+                  </div>
+                  {#each topHosts as h}
+                    <button
+                      class="host-row"
+                      type="button"
+                      title={$t('core.capture.console.inspectHostTitle', { host: h.host })}
+                      on:click={() => { FS.filterHost = h.host; navigate('flows') }}
+                    >
+                      <span class="hc-host truncate mono">{h.host}</span>
+                      <span class="hc-num mono tabular-nums">{formatCount(h.count)}</span>
+                      <span class="hc-num mono tabular-nums">{formatDuration(h.avg_ms)}</span>
+                      <span class="hc-num mono tabular-nums">{formatBytes(h.bytes)}</span>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
             {/if}
           </div>
-        {/if}
-      </div>
-    </section>
+        </section>
+      {/if}
+    </div>
   </div>
 </div>
 
@@ -3610,12 +3891,87 @@
     flex-shrink: 0;
   }
 
+  /* Live TLS Pinning Alerts Strip (only rendered when tlsErrors.length > 0) */
+  .tls-live-card {
+    flex-shrink: 0;
+    border-color: var(--status-warning-border);
+    overflow: hidden;
+  }
+
+  .tls-live-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    background: var(--status-warning-bg);
+    border-bottom: 1px solid var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  .tls-live-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .tls-live-title {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .tls-live-sub {
+    font-size: 11px;
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+
+  .tls-live-list {
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 168px;
+    overflow-y: auto;
+  }
+
+  /* Platform Bar */
+  .platform-bar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .platform-tabs-wrap {
+    min-width: 0;
+  }
+
+  .platform-bar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .deep-warn-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--status-warning);
+    margin-left: 2px;
+  }
+
   /* Main Workspace Grid */
   .workspace-grid {
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: minmax(350px, 430px) minmax(0, 1fr);
+    grid-template-columns: minmax(380px, 470px) minmax(0, 1fr);
     gap: 10px;
   }
 
@@ -3628,16 +3984,11 @@
     padding-right: 2px;
   }
 
-  .device-subtabs-bar {
-    flex-shrink: 0;
-  }
-
-  .device-subtabs-bar :global(.seg-tabs) {
-    width: 100%;
-  }
-
-  .device-subtabs-bar :global(.seg-tab) {
-    flex: 1 1 0;
+  .secondary-column {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
   }
 
   .section-head {
@@ -3645,32 +3996,15 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    padding: 6px 10px;
+    padding: 7px 10px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-header);
   }
 
-  .collapse-trigger {
-    flex: 1 1 auto;
-    min-width: 0;
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    padding: 2px 0;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
+  .section-title-text {
     font-size: var(--text-xs);
     font-weight: 600;
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .collapse-trigger:hover {
     color: var(--text-primary);
-  }
-
-  .section-title-text {
     text-transform: uppercase;
     letter-spacing: 0.04em;
     min-width: 0;
@@ -3679,155 +4013,253 @@
   .section-head-actions {
     display: inline-flex;
     align-items: center;
-    gap: 2px;
+    gap: 4px;
     flex-shrink: 0;
   }
 
-  .stepper-card,
-  .protection-card,
-  .env-card,
-  .doctor-collapsible {
+  /* Focused 3-Step Connect Card */
+  .connect-card {
+    display: flex;
+    flex-direction: column;
     overflow: hidden;
     flex-shrink: 0;
   }
 
-  .stepper-card.card-ready {
+  .connect-card.card-ready {
     border-color: var(--status-success-border);
   }
 
-  .setup-summary-bar {
+  .guide-steps {
     display: flex;
-    align-items: center;
-    gap: 6px;
-    width: 100%;
-    padding: 7px 10px;
-    border: none;
-    background: var(--bg-surface);
-    color: var(--text-secondary);
-    font-size: 11px;
-    text-align: left;
-    cursor: pointer;
-    flex-wrap: wrap;
-    transition: background var(--transition-fast);
-  }
-
-  .setup-summary-bar:hover {
-    background: var(--bg-hover);
-  }
-
-  .setup-summary-bar.ready {
-    background: color-mix(in srgb, var(--status-success-bg) 55%, var(--bg-surface));
-  }
-
-  .summary-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    color: var(--text-muted);
-    font-weight: 500;
-    white-space: nowrap;
-  }
-
-  .summary-chip.ok {
-    color: var(--status-success);
-  }
-
-  .summary-sep {
-    color: var(--text-faint);
-  }
-
-  .doctor-collapsible-body {
-    padding: 8px;
-    background: var(--bg-app);
-  }
-
-  /* Guided 4-step strip */
-  .stepper {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 6px;
-    padding: 8px 10px;
-    border-bottom: 1px solid var(--border-subtle);
-    background: var(--bg-app);
-  }
-
-  .step {
-    display: flex;
-    align-items: center;
+    flex-direction: column;
     gap: 8px;
-    padding: 6px 8px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-surface);
+    padding: 10px;
+  }
+
+  .guide-step {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 9px 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-app);
     border: 1px solid var(--border-subtle);
+  }
+
+  .guide-step.done {
+    border-color: var(--status-success-border);
+  }
+
+  .guide-step.warn {
+    border-color: var(--status-warning-border);
+  }
+
+  .guide-step-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .guide-step-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
     min-width: 0;
   }
 
-  .step.done {
-    border-color: var(--status-success-border);
-    background: color-mix(in srgb, var(--status-success-bg) 55%, var(--bg-surface));
-  }
-
-  .step.warn {
-    border-color: var(--status-warning-border);
-    background: color-mix(in srgb, var(--status-warning-bg) 60%, var(--bg-surface));
-  }
-
-  .step.warn .step-dot {
-    background: var(--status-warning-bg);
-    border-color: var(--status-warning-border);
-    color: var(--status-warning);
-  }
-
-  .step-dot {
-    width: 20px;
-    height: 20px;
+  .step-num {
+    width: 19px;
+    height: 19px;
     border-radius: var(--radius-full);
     background: var(--bg-elevated);
     border: 1px solid var(--border-default);
     color: var(--text-muted);
     font-size: 10px;
-    font-weight: 600;
-    display: flex;
+    font-weight: 700;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
   }
 
-  .step.done .step-dot {
+  .step-num.done {
     background: var(--status-success-bg);
     border-color: var(--status-success-border);
     color: var(--status-success);
   }
 
-  .step-dot.pulse-dot {
-    animation: cap-pulse 1.8s ease-in-out infinite;
+  .step-num.warn {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
   }
 
-  .step-info {
-    min-width: 0;
-    flex: 1;
+  .guide-step-kicker {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-faint);
   }
 
-  .step-label {
+  .guide-step-title {
     font-size: var(--text-xs);
     font-weight: 600;
     color: var(--text-primary);
-    line-height: 1.2;
   }
 
-  .step-detail {
-    font-size: 10px;
+  .guide-step-right,
+  .guide-step-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .guide-step-desc {
+    margin: 0;
+    font-size: 11px;
     color: var(--text-muted);
+    line-height: 1.45;
   }
 
-  /* Device controls */
-  .device-controls-body {
+  .step-action-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .connect-deep-footer {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    padding: 7px 10px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-header);
+  }
+
+  .deep-footer-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-faint);
+    margin-right: 2px;
+  }
+
+  .deep-link-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color var(--transition-fast), color var(--transition-fast), background var(--transition-fast);
+  }
+
+  .deep-link-chip:hover {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .deep-link-chip.has-warn {
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
+  }
+
+  /* Deep Tools Drawer */
+  .deep-tools-drawer-wrap {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .deep-tools-drawer-wrap :global(.cap-drawer) {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .deep-tools-drawer-wrap :global(.drawer-body) {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .deep-drawer-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .deep-tools-inner {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .deep-tabs-strip {
+    padding: 0 10px;
+    background: var(--bg-header);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .deep-panel-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .deep-panel-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
     padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 8px;
   }
 
+  .deep-sub-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .deep-sub-title {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .deep-list-tall {
+    max-height: 360px;
+  }
+
+  .deep-env-body,
+  .deep-prot-body {
+    padding: 0;
+  }
+
+  /* Device controls */
   .field-row {
     display: flex;
     flex-direction: column;
@@ -3885,16 +4317,16 @@
   .toggles-stack {
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    padding: 8px 10px;
+    gap: 6px;
+    padding: 7px 9px;
     border-radius: var(--radius-sm);
-    background: var(--bg-app);
+    background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
   }
 
   .action-row {
     display: flex;
-    gap: 8px;
+    gap: 6px;
   }
 
   .utility-toggles {
@@ -3910,10 +4342,10 @@
     align-items: center;
     justify-content: center;
     gap: 5px;
-    height: 26px;
+    height: 25px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-subtle);
-    background: var(--bg-subtle);
+    background: var(--bg-surface);
     color: var(--text-muted);
     font-size: var(--text-xs);
     cursor: pointer;
@@ -3930,7 +4362,7 @@
   .sub-panel {
     padding: 8px 10px;
     border-radius: var(--radius-sm);
-    background: var(--bg-app);
+    background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
   }
 
@@ -3968,9 +4400,8 @@
     justify-content: flex-end;
   }
 
-  /* CA Cert & Companion Guard Card */
+  /* CA Cert & Companion Guard */
   .protection-body {
-    padding: 10px 12px;
     display: flex;
     flex-direction: column;
     gap: 9px;
@@ -3979,7 +4410,7 @@
   .prot-block {
     padding: 9px 10px;
     border-radius: var(--radius-md);
-    background: var(--bg-app);
+    background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
@@ -4046,14 +4477,14 @@
   }
 
   .prot-desc {
+    margin: 0;
     font-size: 11px;
     color: var(--text-muted);
     line-height: 1.45;
   }
 
-  /* Device Environment Card */
+  /* Device Environment */
   .env-body {
-    padding: 10px 12px;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -4135,17 +4566,19 @@
     display: flex;
     align-items: center;
     gap: 6px;
+    flex-wrap: wrap;
   }
 
   .app-select {
     flex: 1;
-    min-width: 0;
+    min-width: 120px;
     height: 26px;
     font-size: var(--text-xs);
   }
 
   /* Right Column Console */
   .console-card {
+    flex: 1;
     display: flex;
     flex-direction: column;
     min-height: 0;
@@ -4279,35 +4712,13 @@
     color: var(--text-secondary);
   }
 
-  /* TLS Alerts */
-  .tls-list {
-    flex: 1;
-    overflow-y: auto;
-    padding: 12px 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .tls-hint {
-    display: flex;
-    align-items: flex-start;
-    gap: 8px;
-    padding: 9px 11px;
-    border-radius: var(--radius-sm);
-    background: var(--status-warning-bg);
-    border: 1px solid var(--status-warning-border);
-    color: var(--status-warning);
-    font-size: var(--text-xs);
-    line-height: 1.45;
-  }
-
+  /* TLS Rows */
   .tls-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    padding: 8px 10px;
+    padding: 7px 10px;
     border-radius: var(--radius-sm);
     background: var(--bg-app);
     border: 1px solid var(--border-subtle);
@@ -4318,7 +4729,7 @@
   .tls-row-main {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 2px;
     min-width: 0;
     flex: 1 1 180px;
   }
@@ -4381,7 +4792,7 @@
     gap: 8px;
     padding: 8px 10px;
     border-radius: var(--radius-sm);
-    background: var(--bg-surface);
+    background: var(--bg-app);
     border: 1px solid var(--border-subtle);
     font-size: 11px;
     color: var(--text-secondary);
@@ -4506,7 +4917,7 @@
 
   .inspect-list,
   .proc-list {
-    max-height: 150px;
+    max-height: 170px;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -4569,7 +4980,16 @@
     border-radius: var(--radius-xs);
   }
 
-  .proc-row:hover {
+  .local-proc-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 3px 5px;
+    border-radius: var(--radius-xs);
+  }
+
+  .proc-row:hover,
+  .local-proc-row:hover {
     background: var(--bg-subtle);
   }
 
@@ -4662,13 +5082,7 @@
     min-height: 0;
   }
 
-  /* Multi-Platform iOS & Desktop Sub-Tabs */
-  .mp-panel-card {
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-  }
-
+  /* Multi-Platform iOS & Desktop shared pieces */
   .mp-head-left {
     display: inline-flex;
     align-items: center;
@@ -4677,23 +5091,11 @@
     color: var(--accent);
   }
 
-  .mp-drawer-inner {
-    padding: 8px 10px 0;
-  }
-
-  .mp-card-body {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px;
-  }
-
   .mp-cap-strip {
     display: flex;
     align-items: center;
     gap: 5px;
     flex-wrap: wrap;
-    margin-bottom: 8px;
   }
 
   .mp-tool-list {
@@ -4747,7 +5149,7 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
-    max-height: 170px;
+    max-height: 150px;
     overflow-y: auto;
   }
 
@@ -4895,8 +5297,9 @@
       overflow: visible;
     }
 
-    .console-card {
-      min-height: 260px;
+    .console-card,
+    .deep-tools-drawer-wrap {
+      min-height: 300px;
     }
   }
 </style>

@@ -319,8 +319,9 @@
   }
 
   // Device & Server state (device list shared via workbenchContext)
-  let targetSource = S.selectedDevice === 'local' ? 'local' : 'mobile' // 'mobile' | 'local'
+  let targetSource = S.targetSource || (S.selectedDevice === 'local' ? 'local' : 'mobile') // 'mobile' | 'local' | 'remote'
   let selectedDevice = S.selectedDevice
+  let remoteHostInput = S.remoteHostInput || '127.0.0.1:27042'
   let pinnedHandoffSerial = S.pinnedHandoffSerial || ''
   let serverStatus = null
   let toolchain = null
@@ -368,7 +369,7 @@
   // Script Library & Editor
   let scripts = []
   let scriptDir = ''
-  let leftTab = S.leftTab || 'scripts'
+  let leftTab = ['editor', 'scripts', 'codeshare'].includes(S.leftTab) ? S.leftTab : 'editor'
   let scriptCategoryFilter = S.scriptCategoryFilter || 'all'
   let scriptSearch = S.scriptSearch || ''
 
@@ -399,7 +400,7 @@
   let session = null
   let sessionStarting = false
   let reloadingScript = false
-  let consolePaneTab = 'logs' // 'logs' | 'rpc'
+  let consolePaneTab = 'logs' // 'logs' | 'rpc' | 'trace'
   let consoleFilter = S.consoleFilter || 'all'
   let consoleSearch = S.consoleSearch || ''
   let autoScroll = S.autoScroll ?? true
@@ -471,6 +472,8 @@
 
   // Persist lightweight state across route changes
   $: {
+    S.targetSource = targetSource
+    S.remoteHostInput = remoteHostInput
     S.selectedDevice = selectedDevice
     S.pinnedHandoffSerial = pinnedHandoffSerial
     S.target = target
@@ -501,7 +504,9 @@
   $: activeSessionId = String(session?.id || session?.session_id || '').trim()
   $: canHotReload = Boolean(isSessionRunning && session?.can_hot_reload)
   $: events = session?.events || []
-  $: capTraceEventCount = events.filter((ev) => isCapTraceEvent(ev)).length
+  $: capTraceEvents = events.filter((ev) => isCapTraceEvent(ev))
+  $: capTraceEventCount = capTraceEvents.length
+  $: capTracePreviewText = extractCapTraceLines(capTraceEvents.slice(-80)).join('\n')
   $: rpcArgsValidation = validateRpcArgsJson(rpcArgsJson)
   $: hasAnyRpcBackend = Boolean(rpcCaps.listExports || rpcCaps.callRpc || rpcCaps.evalJs)
   let lastSessionError = ''
@@ -527,17 +532,25 @@
   })
 
   $: isLocalTarget = targetSource === 'local'
+  $: isRemoteTarget = targetSource === 'remote'
+  $: isMobileTarget = targetSource === 'mobile'
   $: targetSourceTabs = [
     {
       id: 'mobile',
       label: $t('mp.frida.targetSource.mobile'),
-      icon: 'smartphone',
+      icon: 'usb',
       disabled: isSessionRunning,
     },
     {
       id: 'local',
       label: $t('mp.frida.targetSource.local'),
       icon: 'cpu',
+      disabled: isSessionRunning,
+    },
+    {
+      id: 'remote',
+      label: $t('frida.targetBar.remote'),
+      icon: 'globe',
       disabled: isSessionRunning,
     },
   ]
@@ -620,22 +633,22 @@
     { id: 'runtime', label: $t('frida.drawerTabs.runtime'), icon: 'settings', dot: Boolean(toolchain), dotTone: runtimeBadgeVariant },
   ]
   $: targetModeTabs = [
+    { id: 'attach', label: $t('frida.targetBar.modeAttach'), disabled: isSessionRunning },
     { id: 'spawn', label: $t('frida.targetBar.modeSpawn'), disabled: isSessionRunning },
     {
       id: 'launch_attach',
       label: $t('frida.targetBar.modeLaunchAttach'),
       title: $t('frida.targetBar.modeLaunchAttachTitle'),
-      dot: !isLocalTarget && Boolean(compatReport?.recommend_launch_attach),
+      dot: isMobileTarget && Boolean(compatReport?.recommend_launch_attach),
       dotTone: 'success',
-      count: !isLocalTarget && compatReport?.recommend_launch_attach ? $t('frida.targetBar.modeRecommendedTag') : undefined,
-      disabled: isSessionRunning || isLocalTarget,
+      count: isMobileTarget && compatReport?.recommend_launch_attach ? $t('frida.targetBar.modeRecommendedTag') : undefined,
+      disabled: isSessionRunning || !isMobileTarget,
     },
-    { id: 'attach', label: $t('frida.targetBar.modeAttach'), disabled: isSessionRunning },
   ]
   $: leftTabs = [
+    { id: 'editor', label: $t('frida.leftTabs.editor'), icon: 'code', dot: dirty, dotTone: 'warning' },
     { id: 'scripts', label: $t('frida.leftTabs.scripts'), icon: 'file-code', count: scripts.length },
     { id: 'codeshare', label: $t('frida.leftTabs.codeshare'), icon: 'globe' },
-    { id: 'trace', label: $t('frida.leftTabs.trace'), icon: 'git-branch' },
   ]
   $: scriptCategoryTabs = CATEGORIES.map((cat) => ({
     id: cat,
@@ -644,7 +657,15 @@
   $: aiModeTabs = AI_COWRITER_MODES.map((m) => ({ id: m, label: $t(`frida.aiCowriter.modes.${m}`) }))
   $: consoleTabs = [
     { id: 'logs', label: $t('frida.console.tabLogs'), icon: 'terminal', count: eventCounts.all },
-    { id: 'rpc', label: $t('frida.console.tabRpc'), icon: 'code', count: rpcExports.length > 0 ? rpcExports.length : undefined, dot: rpcExports.length === 0 && isSessionRunning, dotTone: 'success', pulse: isSessionRunning },
+    { id: 'rpc', label: $t('ia.progressive.rpcEval'), icon: 'code', count: rpcExports.length > 0 ? rpcExports.length : undefined, dot: rpcExports.length === 0 && isSessionRunning, dotTone: 'success', pulse: isSessionRunning },
+    {
+      id: 'trace',
+      label: $t('ia.progressive.stalkerTrace'),
+      icon: 'activity',
+      count: capTraceEventCount > 0 ? capTraceEventCount : undefined,
+      dot: capTraceEventCount > 0,
+      dotTone: 'accent',
+    },
   ]
   $: consoleFilterTabs = [
     { id: 'all', label: $t('frida.console.filterAll'), count: eventCounts.all },
@@ -700,7 +721,7 @@
 
   $: if (
     mounted &&
-    !isLocalTarget &&
+    isMobileTarget &&
     !isSerialPinnedByHandoff(pinnedHandoffSerial, selectedDevice) &&
     $workbenchDevices.length > 0 &&
     !$workbenchDevices.some((d) => d.serial === selectedDevice)
@@ -713,7 +734,7 @@
   }
 
   function handleTargetSourceChange(nextSource) {
-    if (nextSource !== 'mobile' && nextSource !== 'local') return
+    if (nextSource !== 'mobile' && nextSource !== 'local' && nextSource !== 'remote') return
     if (nextSource === targetSource) return
     targetSource = nextSource
     processes = []
@@ -722,6 +743,12 @@
     if (nextSource === 'local') {
       pinnedHandoffSerial = ''
       selectedDevice = 'local'
+      serverStatus = null
+      compatReport = null
+      if (mode === 'launch_attach') mode = 'attach'
+    } else if (nextSource === 'remote') {
+      pinnedHandoffSerial = ''
+      selectedDevice = ''
       serverStatus = null
       compatReport = null
       if (mode === 'launch_attach') mode = 'attach'
@@ -736,6 +763,13 @@
         compatReport = null
       }
     }
+  }
+
+  function handleQuickScriptSelect(e) {
+    const nextId = e?.currentTarget?.value || ''
+    if (!nextId) return
+    const found = scripts.find((sc) => sc.id === nextId)
+    if (found) selectScript(found, true, true)
   }
 
   function handleDeviceSelectChange() {
@@ -985,6 +1019,9 @@
         selectedDevice = 'local'
         serverStatus = null
         compatReport = null
+      } else if (isRemoteTarget) {
+        serverStatus = null
+        compatReport = null
       } else {
         const keepPinned = Boolean(
           pinnedHandoffSerial &&
@@ -1017,6 +1054,7 @@
     const app = api()
     if (
       isLocalTarget ||
+      isRemoteTarget ||
       selectedDevice === 'local' ||
       !app?.GetFridaServerStatus ||
       !selectedDevice ||
@@ -1039,6 +1077,7 @@
     const app = api()
     if (
       isLocalTarget ||
+      isRemoteTarget ||
       selectedDevice === 'local' ||
       !app?.DiagnoseFridaCompatibility ||
       !selectedDevice ||
@@ -1308,8 +1347,11 @@
     if (!app?.ListFridaProcesses) return
     loadingProcs = true
     try {
-      const remoteHost = serverStatus?.forwarded ? serverStatus.remote_endpoint : ''
-      const list = await app.ListFridaProcesses(selectedDevice, remoteHost)
+      const remoteHost = isRemoteTarget
+        ? remoteHostInput.trim()
+        : (serverStatus?.forwarded ? serverStatus.remote_endpoint : '')
+      const serialArg = isRemoteTarget ? '' : selectedDevice
+      const list = await app.ListFridaProcesses(serialArg, remoteHost)
       processes = Array.isArray(list) ? list : []
       showProcPicker = true
     } catch (e) {
@@ -1320,8 +1362,8 @@
   }
 
   function pickProcess(p) {
-    if (isLocalTarget) {
-      target = p.pid > 0 ? String(p.pid) : (p.name || p.identifier || '')
+    if (isLocalTarget || isRemoteTarget) {
+      target = p.pid > 0 ? String(p.pid) : (p.identifier || p.name || '')
       mode = 'attach'
       showProcPicker = false
       return
@@ -1337,7 +1379,7 @@
 
   // ==================== Script Management ====================
 
-  function selectScript(sc, resetEd = true) {
+  function selectScript(sc, resetEd = true, focusEditor = false) {
     if (!sc) return
     scriptId = sc.id || ''
     scriptName = sc.name || 'Untitled'
@@ -1346,6 +1388,7 @@
     scriptCode = sc.code || ''
     scriptBuiltin = Boolean(sc.builtin)
     dirty = false
+    if (focusEditor) leftTab = 'editor'
     if (resetEd && editorRef?.resetHistory) {
       editorRef.resetHistory(scriptCode)
     }
@@ -1359,6 +1402,7 @@
     scriptCode = `'use strict';\n\nJava.perform(function () {\n    send({ cap_cat: 'trace', hook: 'init', detail: 'Custom Frida hook active' });\n});\n`
     scriptBuiltin = false
     dirty = true
+    leftTab = 'editor'
     editorRef?.resetHistory?.(scriptCode)
   }
 
@@ -1432,13 +1476,15 @@
     lastSessionError = ''
     try {
       const portNum = Number(deployPort) || 27042
-      const remoteHost = !isLocalTarget && serverStatus?.forwarded
-        ? (serverStatus.remote_endpoint || `127.0.0.1:${portNum}`)
-        : ''
+      const remoteHost = isRemoteTarget
+        ? remoteHostInput.trim()
+        : (!isLocalTarget && serverStatus?.forwarded
+          ? (serverStatus.remote_endpoint || `127.0.0.1:${portNum}`)
+          : '')
       session = await app.StartFridaSession({
-        serial: isLocalTarget ? 'local' : selectedDevice,
+        serial: isLocalTarget ? 'local' : (isRemoteTarget ? '' : selectedDevice),
         target: tTarget,
-        mode: isLocalTarget && mode === 'launch_attach' ? 'attach' : mode,
+        mode: !isMobileTarget && mode === 'launch_attach' ? 'attach' : mode,
         script_code: scriptCode,
         script_id: scriptId,
         script_name: scriptName || 'Untitled Script',
@@ -1975,6 +2021,7 @@
       scriptCode = fetched.source
       scriptBuiltin = false
       dirty = !saveLocally
+      leftTab = 'editor'
       editorRef?.resetHistory?.(scriptCode)
       if (saveLocally) {
         await saveCurrentScript()
@@ -2011,6 +2058,7 @@
         scriptCode = gen.code || ''
         scriptBuiltin = false
         dirty = true
+        leftTab = 'editor'
         editorRef?.resetHistory?.(scriptCode)
         toast.success(
           translate('frida.toast.traceHookGenerated', {
@@ -2048,9 +2096,14 @@
     }
     if (h.target) target = h.target
     if (h.mode === 'spawn' || h.mode === 'attach' || h.mode === 'launch_attach') {
-      mode = targetSource === 'local' && h.mode === 'launch_attach' ? 'attach' : h.mode
+      mode = !isMobileTarget && h.mode === 'launch_attach' ? 'attach' : h.mode
     }
-    if (h.leftTab) leftTab = h.leftTab
+    if (h.leftTab === 'trace') {
+      consolePaneTab = 'trace'
+      void restoreSessionAndTrace()
+    } else if (h.leftTab === 'scripts' || h.leftTab === 'codeshare' || h.leftTab === 'editor') {
+      leftTab = h.leftTab
+    }
     if (h.scriptCode) {
       scriptId = ''
       scriptName = h.scriptName || 'DeepTrace Hook'
@@ -2059,6 +2112,7 @@
       scriptCode = h.scriptCode
       scriptBuiltin = false
       dirty = true
+      leftTab = 'editor'
       editorRef?.resetHistory?.(scriptCode)
     }
     if (h.generatedHook) {
@@ -2193,9 +2247,9 @@
 <svelte:window on:keydown={handleKeydown} />
 
 <div class="frida-page" class:studio-fullscreen={studioFullscreen}>
-  <!-- 1. Top Control Strip: Target Source + Device + Unified Server & Env Pill -->
-  <section class="env-strip">
-    <div class="env-group">
+  <!-- 1. Level-1 Compact Attach Bar: Target (USB | Local | Remote) + Process + Script + Attach & Run + Server & Env -->
+  <section class="attach-bar">
+    <div class="attach-group">
       <SegmentedTabs
         items={targetSourceTabs}
         active={targetSource}
@@ -2207,11 +2261,20 @@
 
       {#if isLocalTarget}
         <Badge variant="accent" size="xs" dot>{$t('mp.frida.localBadge')}</Badge>
-        <span class="local-hint truncate" title={$t('mp.frida.localHint')}>{$t('mp.frida.localHint')}</span>
+      {:else if isRemoteTarget}
+        <input
+          type="text"
+          class="cap-input remote-host-input mono"
+          bind:value={remoteHostInput}
+          disabled={isSessionRunning}
+          aria-label={$t('frida.targetBar.remote')}
+          placeholder={$t('frida.targetBar.remotePlaceholder')}
+        />
       {:else}
         <select
           class="cap-input device-select mono"
           bind:value={selectedDevice}
+          disabled={isSessionRunning}
           on:change={handleDeviceSelectChange}
         >
           {#if hasPinnedNonAdbSerial}
@@ -2239,25 +2302,167 @@
 
     <span class="v-sep"></span>
 
-    <!-- Unified Server, Compat & Runtime Status Pill -->
-    <div class="env-group">
-      {#if isLocalTarget}
+    <!-- Process Picker -->
+    <div class="target-picker-wrap">
+      <div class="target-input-group">
+        <Icon name="target" size={13} />
+        <input
+          type="text"
+          class="cap-input target-input mono"
+          bind:value={target}
+          disabled={isSessionRunning}
+          placeholder={$t('frida.targetBar.targetPlaceholder')}
+          on:keydown={(e) => {
+            if (e.key === 'Enter' && !isSessionRunning) startSession()
+          }}
+        />
         <Button
           variant="secondary"
           size="xs"
-          icon="settings"
-          active={envDrawerOpen}
+          icon="list"
+          loading={loadingProcs}
+          disabled={isMobileTarget ? !selectedDevice : (isRemoteTarget ? !remoteHostInput.trim() : false)}
           on:click={() => {
-            if (envDrawerOpen) {
-              closeEnvDrawer()
-            } else {
-              openEnvDrawerTab('runtime')
-            }
+            if (showProcPicker) showProcPicker = false
+            else loadProcesses()
           }}
         >
-          {$t('frida.drawerTabs.runtime')}
+          {loadingProcs ? $t('frida.targetBar.loadingProcesses') : $t('frida.targetBar.pickProcess')}
+        </Button>
+      </div>
+
+      {#if showProcPicker}
+        <div class="proc-dropdown">
+          <div class="proc-head">
+            <SearchInput
+              bind:value={procFilter}
+              placeholder={isLocalTarget ? $t('mp.capture.desktop.processFilterPlaceholder') : $t('frida.targetBar.processSearch')}
+              size="xs"
+            />
+            <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={loadingProcs} title={$t('mp.common.refresh')} on:click={loadProcesses} />
+            <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showProcPicker = false)} />
+          </div>
+          <div class="proc-list">
+            {#if filteredProcs.length === 0}
+              <div class="proc-empty">
+                {isLocalTarget ? $t('mp.frida.localProcessEmpty') : $t('ui.noMatches')}
+              </div>
+            {:else}
+              {#each filteredProcs.slice(0, 140) as p (p.pid + ':' + p.identifier + ':' + p.name)}
+                <button
+                  type="button"
+                  class="proc-item"
+                  title={p.path ? maskTooltipPath(p.path, $privacyConfig, { isDir: false }) : (p.identifier || p.name)}
+                  on:click={() => pickProcess(p)}
+                >
+                  <span class="proc-dot" class:running={p.running}></span>
+                  <span class="proc-ident mono truncate">{p.identifier || p.name}</span>
+                  {#if isLocalTarget}
+                    {#if p.user}
+                      <span class="proc-meta mono truncate">{p.user}</span>
+                    {/if}
+                    {#if p.arch}
+                      <Badge variant="neutral" size="xs" mono>{p.arch}</Badge>
+                    {/if}
+                  {:else if p.name && p.identifier && p.name !== p.identifier}
+                    <span class="proc-name truncate">{p.name}</span>
+                  {/if}
+                  <span class="proc-pid mono tabular-nums">{p.pid > 0 ? `#${p.pid}` : '—'}</span>
+                </button>
+              {/each}
+            {/if}
+          </div>
+        </div>
+      {/if}
+    </div>
+
+    <!-- Compact Attach Mode + Quick Script Selector -->
+    <SegmentedTabs
+      items={targetModeTabs}
+      bind:active={mode}
+      variant="segmented"
+      size="xs"
+      ariaLabel={$t('frida.targetBar.targetLabel')}
+    />
+
+    {#if mode === 'spawn' && !isSessionRunning}
+      <ToggleSwitch bind:checked={noPause} label={$t('frida.targetBar.noPause')} size="xs" />
+    {/if}
+
+    <select
+      class="cap-input quick-script-select"
+      aria-label={$t('frida.targetBar.scriptSelectLabel')}
+      value={scriptId}
+      on:change={handleQuickScriptSelect}
+    >
+      {#if !scriptId}
+        <option value="">{scriptName || $t('frida.targetBar.scriptCustomOption')}</option>
+      {/if}
+      {#each scripts as sc (sc.id)}
+        <option value={sc.id}>{sc.name}</option>
+      {/each}
+    </select>
+
+    <!-- Primary Attach & Run CTA -->
+    <div class="session-actions">
+      {#if !isSessionRunning}
+        <Button
+          variant="primary"
+          size="xs"
+          icon="zap"
+          loading={sessionStarting}
+          disabled={!target.trim() || !scriptCode.trim()}
+          on:click={startSession}
+        >
+          {sessionStarting ? $t('frida.targetBar.starting') : $t('frida.targetBar.attachAndRun')}
         </Button>
       {:else}
+        {#if canHotReload}
+          <Button
+            variant="secondary"
+            size="xs"
+            icon="refresh"
+            loading={reloadingScript}
+            on:click={hotReloadScript}
+          >
+            {reloadingScript ? $t('frida.targetBar.reloading') : $t('frida.targetBar.hotReload')}
+          </Button>
+        {/if}
+        {#if session?.paused}
+          <Button variant="success" size="xs" icon="play" on:click={resumeSpawnedProcess}>
+            {$t('frida.targetBar.resume')}
+          </Button>
+        {/if}
+        <Button variant="danger" size="xs" icon="square" on:click={stopSession}>
+          {$t('frida.targetBar.stopDetach')}
+        </Button>
+      {/if}
+    </div>
+
+    <div class="env-spacer"></div>
+
+    <!-- Compact Live Session Telemetry (when active) -->
+    {#if session && session.status !== 'idle'}
+      <div class="session-telemetry mono tabular-nums">
+        <Badge
+          variant={isSessionRunning ? 'success' : session.status === 'error' ? 'danger' : 'neutral'}
+          size="xs"
+          dot
+          pulse={isSessionRunning}
+        >
+          {session.status.toUpperCase()}{session.pid ? ` · #${session.pid}` : ''}
+        </Badge>
+        <span class="tele-item">{formatClock(liveElapsedMs)}</span>
+        <span class="tele-item accent">{$t('frida.targetBar.hooksCount', { count: session.hook_count || 0 })}</span>
+        {#if session.error_count > 0}
+          <span class="tele-item danger">{$t('frida.targetBar.errorsCount', { count: session.error_count })}</span>
+        {/if}
+      </div>
+    {/if}
+
+    <!-- Right-side Server & Env Status Pill + Fullscreen Toggle -->
+    <div class="attach-group">
+      {#if isMobileTarget}
         <button
           type="button"
           class="server-env-pill tone-{serverPillMeta.tone}"
@@ -2277,28 +2482,35 @@
         </button>
 
         {#if serverStatus?.running}
-          <Button variant="danger" size="xs" icon="square" loading={serverBusy} on:click={handleStopServer}>
-            {$t('frida.topbar.stopServer')}
-          </Button>
+          <Button variant="danger" size="xs" icon="square" iconOnly loading={serverBusy} title={$t('frida.topbar.stopServer')} on:click={handleStopServer} />
         {:else if serverStatus?.binary_path}
-          <Button variant="success" size="xs" icon="play" loading={serverBusy} on:click={handleStartServer}>
-            {$t('frida.topbar.startServer')}
-          </Button>
+          <Button variant="success" size="xs" icon="play" iconOnly loading={serverBusy} title={$t('frida.topbar.startServer')} on:click={handleStartServer} />
         {/if}
+      {:else}
+        <Button
+          variant="secondary"
+          size="xs"
+          icon="settings"
+          active={envDrawerOpen}
+          title={$t('frida.topbar.serverEnvTitle')}
+          on:click={() => {
+            if (envDrawerOpen) closeEnvDrawer()
+            else openEnvDrawerTab('runtime')
+          }}
+        >
+          {$t('ui.serverAndEnv')}
+        </Button>
       {/if}
+
+      <Button
+        variant={studioFullscreen ? 'primary' : 'ghost'}
+        size="xs"
+        icon={studioFullscreen ? 'minimize' : 'maximize'}
+        iconOnly
+        title={$t('frida.topbar.fullscreenTitle')}
+        on:click={() => (studioFullscreen = !studioFullscreen)}
+      />
     </div>
-
-    <div class="env-spacer"></div>
-
-    <Button
-      variant={studioFullscreen ? 'primary' : 'secondary'}
-      size="xs"
-      icon={studioFullscreen ? 'minimize' : 'maximize'}
-      title={$t('frida.topbar.fullscreenTitle')}
-      on:click={() => (studioFullscreen = !studioFullscreen)}
-    >
-      {studioFullscreen ? $t('frida.topbar.exitFullscreen') : $t('frida.topbar.fullscreen')}
-    </Button>
   </section>
 
   <!-- Unified Collapsible Drawer: Compat | Deploy | Runtime -->
@@ -2712,159 +2924,10 @@
     </CollapsibleDrawer>
   </div>
 
-  <!-- 2. Target & Session Action Bar -->
-  <section class="target-bar">
-    <div class="target-picker-wrap">
-      <div class="target-input-group">
-        <Icon name="target" size={13} />
-        <input
-          type="text"
-          class="cap-input target-input mono"
-          bind:value={target}
-          disabled={isSessionRunning}
-          placeholder={$t('frida.targetBar.targetPlaceholder')}
-          on:keydown={(e) => {
-            if (e.key === 'Enter' && !isSessionRunning) startSession()
-          }}
-        />
-        <Button
-          variant="secondary"
-          size="xs"
-          icon="list"
-          loading={loadingProcs}
-          disabled={!isLocalTarget && !selectedDevice}
-          on:click={() => {
-            if (showProcPicker) showProcPicker = false
-            else loadProcesses()
-          }}
-        >
-          {loadingProcs ? $t('frida.targetBar.loadingProcesses') : $t('frida.targetBar.pickProcess')}
-        </Button>
-      </div>
-
-      {#if showProcPicker}
-        <div class="proc-dropdown">
-          <div class="proc-head">
-            <SearchInput
-              bind:value={procFilter}
-              placeholder={isLocalTarget ? $t('mp.capture.desktop.processFilterPlaceholder') : $t('frida.targetBar.processSearch')}
-              size="xs"
-            />
-            <Button variant="ghost" size="xs" icon="refresh" iconOnly loading={loadingProcs} title={$t('mp.common.refresh')} on:click={loadProcesses} />
-            <Button variant="ghost" size="xs" icon="x" iconOnly on:click={() => (showProcPicker = false)} />
-          </div>
-          <div class="proc-list">
-            {#if filteredProcs.length === 0}
-              <div class="proc-empty">
-                {isLocalTarget ? $t('mp.frida.localProcessEmpty') : $t('ui.noMatches')}
-              </div>
-            {:else}
-              {#each filteredProcs.slice(0, 140) as p (p.pid + ':' + p.identifier + ':' + p.name)}
-                <button
-                  type="button"
-                  class="proc-item"
-                  title={p.path ? maskTooltipPath(p.path, $privacyConfig, { isDir: false }) : (p.identifier || p.name)}
-                  on:click={() => pickProcess(p)}
-                >
-                  <span class="proc-dot" class:running={p.running}></span>
-                  <span class="proc-ident mono truncate">{p.identifier || p.name}</span>
-                  {#if isLocalTarget}
-                    {#if p.user}
-                      <span class="proc-meta mono truncate">{p.user}</span>
-                    {/if}
-                    {#if p.arch}
-                      <Badge variant="neutral" size="xs" mono>{p.arch}</Badge>
-                    {/if}
-                  {:else if p.name && p.identifier && p.name !== p.identifier}
-                    <span class="proc-name truncate">{p.name}</span>
-                  {/if}
-                  <span class="proc-pid mono tabular-nums">{p.pid > 0 ? `#${p.pid}` : '—'}</span>
-                </button>
-              {/each}
-            {/if}
-          </div>
-        </div>
-      {/if}
-    </div>
-
-    <!-- Mode Segmented Toggle -->
-    <SegmentedTabs
-      items={targetModeTabs}
-      bind:active={mode}
-      variant="segmented"
-      size="xs"
-      ariaLabel={$t('frida.targetBar.targetLabel')}
-    />
-
-    {#if mode === 'spawn' && !isSessionRunning}
-      <ToggleSwitch bind:checked={noPause} label={$t('frida.targetBar.noPause')} size="xs" />
-    {/if}
-
-    <!-- Primary Session Buttons -->
-    <div class="session-actions">
-      {#if !isSessionRunning}
-        <Button
-          variant="primary"
-          size="sm"
-          icon="zap"
-          loading={sessionStarting}
-          disabled={!target.trim() || !scriptCode.trim()}
-          on:click={startSession}
-        >
-          {sessionStarting ? $t('frida.targetBar.starting') : $t('frida.targetBar.runHook')}
-        </Button>
-      {:else}
-        {#if canHotReload}
-          <Button
-            variant="secondary"
-            size="sm"
-            icon="refresh"
-            loading={reloadingScript}
-            on:click={hotReloadScript}
-          >
-            {reloadingScript ? $t('frida.targetBar.reloading') : $t('frida.targetBar.hotReload')}
-          </Button>
-        {/if}
-        {#if session?.paused}
-          <Button variant="success" size="sm" icon="play" on:click={resumeSpawnedProcess}>
-            {$t('frida.targetBar.resume')}
-          </Button>
-        {/if}
-        <Button variant="danger" size="sm" icon="square" on:click={stopSession}>
-          {$t('frida.targetBar.stopDetach')}
-        </Button>
-      {/if}
-    </div>
-
-    <div class="env-spacer"></div>
-
-    <!-- Live Session Telemetry -->
-    {#if session && session.status !== 'idle'}
-      <div class="session-telemetry mono tabular-nums">
-        <Badge
-          variant={isSessionRunning ? 'success' : session.status === 'error' ? 'danger' : 'neutral'}
-          size="xs"
-          dot
-          pulse={isSessionRunning}
-        >
-          {session.status.toUpperCase()}{session.pid ? ` · PID ${session.pid}` : ''}
-        </Badge>
-        <span class="tele-item">{formatClock(liveElapsedMs)}</span>
-        <span class="tele-item accent">{$t('frida.targetBar.hooksCount', { count: session.hook_count || 0 })}</span>
-        {#if session.reload_count > 0}
-          <span class="tele-item">{$t('frida.targetBar.reloadsCount', { count: session.reload_count })}</span>
-        {/if}
-        {#if session.error_count > 0}
-          <span class="tele-item danger">{$t('frida.targetBar.errorsCount', { count: session.error_count })}</span>
-        {/if}
-      </div>
-    {/if}
-  </section>
-
-  <!-- 3. Main Split Workspace: Left Library/CodeShare/Trace | Right Editor + Console -->
+  <!-- 2. Main Clean Split Workspace: Left Script Studio (Editor | Scripts | CodeShare) | Right Live Instrumentation (Console | RPC & Eval | Stalker & Trace) -->
   <div class="frida-body">
-    <SplitPane direction="horizontal" initialSize={27} minPrimary={20} minSecondary={52} storageKey="cap.frida.hsplit">
-      <!-- LEFT PANE -->
+    <SplitPane direction="horizontal" initialSize={50} minPrimary={30} minSecondary={32} storageKey="cap.frida.studio.hsplit">
+      <!-- LEFT PANE: Script Editor (Default) | Scripts Library | CodeShare -->
       <div slot="primary" class="left-pane">
         <div class="left-tabs-wrap">
           <SegmentedTabs
@@ -2875,222 +2938,13 @@
             ariaLabel={$t('frida.leftTabs.scripts')}
             on:change={({ detail }) => {
               leftTab = detail.id
-              if (detail.id === 'trace') restoreSessionAndTrace()
             }}
           />
         </div>
 
-        <!-- Tab 1: Script Library -->
-        {#if leftTab === 'scripts'}
-          <div class="left-toolbar">
-            <div class="left-search-wrap">
-              <SearchInput
-                bind:value={scriptSearch}
-                placeholder={$t('frida.scripts.searchPlaceholder')}
-                size="xs"
-              />
-            </div>
-            <Button variant="secondary" size="xs" icon="plus" on:click={createNewScript}>
-              {$t('frida.scripts.newScript')}
-            </Button>
-            <Button
-              variant="ghost"
-              size="xs"
-              icon="refresh"
-              iconOnly
-              title={$t('frida.scripts.openDirTitle', { dir: scriptDir })}
-              on:click={reloadScriptsFromDisk}
-            />
-          </div>
-
-          <div class="cat-tabs-wrap">
-            <SegmentedTabs
-              items={scriptCategoryTabs}
-              bind:active={scriptCategoryFilter}
-              variant="pill"
-              size="xs"
-            />
-          </div>
-
-          <div class="left-scroll">
-            {#if filteredScripts.length === 0}
-              <EmptyState
-                icon="file-code"
-                title={$t('frida.scripts.emptyTitle')}
-                description={$t('frida.scripts.emptyDesc')}
-                compact
-              />
-            {:else}
-              {#each filteredScripts as sc (sc.id)}
-                <button
-                  type="button"
-                  class="script-card"
-                  class:active={scriptId === sc.id}
-                  on:click={() => selectScript(sc)}
-                >
-                  <div class="sc-top">
-                    <Badge variant={categoryVariant(sc.category)} size="xs">
-                      {$t(`frida.scripts.categories.${sc.category}`)}
-                    </Badge>
-                    <span class="sc-origin">
-                      {sc.builtin ? $t('frida.scripts.builtin') : $t('frida.scripts.custom')}
-                    </span>
-                    {#if !sc.builtin}
-                      <span
-                        class="sc-del"
-                        role="button"
-                        tabindex="0"
-                        title={$t('common.actions.delete')}
-                        on:click={(ev) => deleteCustomScript(sc, ev)}
-                        on:keydown={(ev) => { if (ev.key === 'Enter') deleteCustomScript(sc, ev) }}
-                      >
-                        <Icon name="trash" size={11} />
-                      </span>
-                    {/if}
-                  </div>
-                  <div class="sc-name truncate">{sc.name}</div>
-                  {#if sc.description}
-                    <div class="sc-desc">{sc.description}</div>
-                  {/if}
-                </button>
-              {/each}
-            {/if}
-          </div>
-
-        <!-- Tab 2: CodeShare Explorer & App Fingerprint -->
-        {:else if leftTab === 'codeshare'}
-          <div class="cs-controls">
-            <form class="cs-search-row" on:submit|preventDefault={() => searchCodeShare(false)}>
-              <div class="cs-search-field">
-                <SearchInput
-                  bind:value={codeshareQuery}
-                  placeholder={$t('frida.codeshare.searchPlaceholder')}
-                  size="xs"
-                />
-              </div>
-              <Button type="submit" variant="primary" size="xs" icon="search" loading={codeshareLoading}>
-                {$t('frida.codeshare.searchBtn')}
-              </Button>
-            </form>
-            <div class="cs-action-row">
-              <Button variant="secondary" size="xs" icon="flame" loading={codeshareLoading} on:click={() => searchCodeShare(true)}>
-                {$t('frida.codeshare.browsePopular')}
-              </Button>
-              <Button
-                variant="secondary"
-                size="xs"
-                icon="radar"
-                loading={fingerprintLoading}
-                disabled={!selectedDevice || !target.trim()}
-                on:click={runAppFingerprint}
-              >
-                {fingerprintLoading ? $t('frida.codeshare.fingerprinting') : $t('frida.codeshare.fingerprintBtn')}
-              </Button>
-            </div>
-
-            {#if fingerprintResult}
-              <div class="fp-card">
-                <div class="fp-pkg mono truncate">{fingerprintResult.package}</div>
-                <div class="fp-chips">
-                  {#each fingerprintResult.frameworks || [] as fw}
-                    <Badge variant="info" size="xs" mono>{fw}</Badge>
-                  {/each}
-                  {#each fingerprintResult.pinning || [] as pin}
-                    <Badge variant="warning" size="xs" mono>{pin}</Badge>
-                  {/each}
-                  {#each fingerprintResult.security || [] as sec}
-                    <Badge variant="danger" size="xs" mono>{sec}</Badge>
-                  {/each}
-                </div>
-              </div>
-            {/if}
-          </div>
-
-          <div class="left-scroll">
-            {#if codeshareResults.length === 0}
-              <EmptyState
-                icon="globe"
-                title={$t('frida.codeshare.emptyTitle')}
-                description={$t('frida.codeshare.emptyDesc')}
-                compact
-              />
-            {:else}
-              {#each codeshareResults as entry (entry.slug)}
-                <div class="cs-card">
-                  <div class="cs-title truncate">{entry.title}</div>
-                  <div class="cs-meta mono">
-                    <span>{entry.author || entry.slug}</span>
-                    {#if entry.likes}<span class="cs-stat"><Icon name="flame" size={11} /> {entry.likes}</span>{/if}
-                    {#if entry.views}<span class="cs-stat"><Icon name="eye" size={11} /> {entry.views}</span>{/if}
-                  </div>
-                  {#if entry.description}
-                    <div class="sc-desc">{entry.description}</div>
-                  {/if}
-                  <div class="cs-btns">
-                    <Button variant="secondary" size="xs" icon="code" on:click={() => fetchCodeShareEntry(entry, false)}>
-                      {$t('frida.codeshare.loadToEditor')}
-                    </Button>
-                    <Button variant="ghost" size="xs" icon="save" on:click={() => fetchCodeShareEntry(entry, true)}>
-                      {$t('frida.codeshare.saveLocal')}
-                    </Button>
-                  </div>
-                </div>
-              {/each}
-            {/if}
-          </div>
-
-        <!-- Tab 3: From DeepTrace -->
-        {:else if leftTab === 'trace'}
-          <div class="left-scroll trace-panel">
-            {#if traceState?.result}
-              <div class="trace-head-box">
-                <div class="trace-title">{$t('frida.fromTrace.title')}</div>
-                <div class="trace-sub">{$t('frida.fromTrace.subtitle')}</div>
-                <div class="trace-meta mono">
-                  <div><span>{$t('frida.fromTrace.sourcePkg')}:</span> {traceState.result.package || traceState.package}</div>
-                  <div><span>{$t('frida.fromTrace.sourceFlow')}:</span> {traceState.result.method} {traceState.result.url}</div>
-                </div>
-              </div>
-
-              <div class="trace-opts">
-                <ToggleSwitch bind:checked={traceGenOpts.include_java} label={`${$t('frida.fromTrace.includeJava')} (${traceState.result.java_trace?.length || 0})`} size="xs" />
-                <ToggleSwitch bind:checked={traceGenOpts.include_dex_xrefs} label={`${$t('frida.fromTrace.includeDex')} (${traceState.result.dex_xrefs?.length || 0})`} size="xs" />
-                <ToggleSwitch bind:checked={traceGenOpts.include_native} label={`${$t('frida.fromTrace.includeNative')} (${traceState.result.native_trace?.length || 0})`} size="xs" />
-                <ToggleSwitch bind:checked={traceGenOpts.include_crypto} label={$t('frida.fromTrace.includeCrypto')} size="xs" />
-                <ToggleSwitch bind:checked={traceGenOpts.include_ssl_unpin} label={$t('frida.fromTrace.includeUnpin')} size="xs" />
-                <ToggleSwitch bind:checked={traceGenOpts.include_backtrace} label={$t('frida.fromTrace.includeBacktrace')} size="xs" />
-              </div>
-
-              <Button variant="primary" size="sm" icon="zap" fullWidth loading={generatingHook} on:click={generateFromTrace}>
-                {$t('frida.fromTrace.generateBtn')}
-              </Button>
-
-              {#if lastGeneratedHook}
-                <div class="gen-summary">
-                  <Badge variant="success" size="xs" dot>{$t('frida.fromTrace.lastGenerated', { summary: lastGeneratedHook.summary })}</Badge>
-                </div>
-              {/if}
-            {:else}
-              <EmptyState
-                icon="git-branch"
-                title={$t('frida.fromTrace.noTraceTitle')}
-                description={$t('frida.fromTrace.noTraceDesc')}
-                compact
-              >
-                <Button variant="secondary" size="xs" icon="arrow-right" on:click={() => handoffToDeepTrace({ packageName: target.trim() })}>
-                  {$t('frida.fromTrace.openDeepTrace')}
-                </Button>
-              </EmptyState>
-            {/if}
-          </div>
-        {/if}
-      </div>
-
-      <!-- RIGHT PANE: Editor (Top) + Live Structured Console (Bottom) -->
-      <div slot="secondary" class="right-pane">
-        <SplitPane direction="vertical" initialSize={56} minPrimary={25} minSecondary={24} storageKey="cap.frida.vsplit">
-          <!-- TOP: JS Script Editor -->
-          <div slot="primary" class="editor-pane">
+        <!-- Tab 1 (Default Level 1): Script Editor -->
+        {#if leftTab === 'editor'}
+          <div class="editor-pane">
             <div class="editor-header">
               <input
                 type="text"
@@ -3324,91 +3178,275 @@
             </div>
           </div>
 
-          <!-- BOTTOM: Live Hook Console & Interactive RPC / Eval Workbench -->
-          <div slot="secondary" class="console-pane">
-            <div class="console-bar">
-              <div class="console-mode-group">
-                <SegmentedTabs
-                  items={consoleTabs}
-                  active={consolePaneTab}
-                  variant="segmented"
-                  size="xs"
-                  ariaLabel={$t('frida.console.title')}
-                  on:change={({ detail }) => {
-                    if (detail.id === 'rpc') openRpcWorkbenchTab()
-                    else consolePaneTab = 'logs'
-                  }}
-                />
-
-                {#if consolePaneTab === 'logs'}
-                  <SegmentedTabs
-                    items={consoleFilterTabs}
-                    bind:active={consoleFilter}
-                    variant="pill"
-                    size="xs"
-                  />
-                {:else}
-                  <div class="rpc-bar-meta">
-                    <Badge variant={isSessionRunning ? 'success' : 'neutral'} size="xs" dot pulse={isSessionRunning}>
-                      {isSessionRunning
-                        ? $t('frida.rpc.sessionBadge', { id: activeSessionId.slice(0, 14) || 'live' })
-                        : $t('frida.topbar.stopped')}
-                    </Badge>
-                  </div>
-                {/if}
-              </div>
-
-              <div class="c-tools">
-                {#if consolePaneTab === 'logs'}
-                  <div class="console-search-wrap">
-                    <SearchInput
-                      bind:value={consoleSearch}
-                      placeholder={$t('frida.console.searchPlaceholder')}
-                      size="xs"
-                    />
-                  </div>
-                  <ToggleSwitch bind:checked={autoScroll} label={$t('frida.console.autoScroll')} size="xs" />
-                  <REHandoffBar actions={consoleHandoffActions} maxVisible={2} size="xs" />
-                  {#if hasFridaErrors}
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      icon="sparkles"
-                      title={$t('frida.console.aiFixTitle')}
-                      on:click={openFridaAIHeal}
-                    >
-                      {$t('frida.console.aiFixBtn')}
-                    </Button>
-                  {/if}
-                  <Button variant="ghost" size="xs" icon="download" disabled={filteredEvents.length === 0} on:click={exportConsoleJsonl}>
-                    {$t('frida.console.exportJsonl')}
-                  </Button>
-                  <Button variant="ghost" size="xs" icon="copy" disabled={filteredEvents.length === 0} on:click={copyConsole}>
-                    {$t('frida.console.copyAll')}
-                  </Button>
-                  <Button variant="ghost" size="xs" icon="trash" disabled={events.length === 0} on:click={clearConsole}>
-                    {$t('frida.console.clear')}
-                  </Button>
-                {:else}
-                  <Button
-                    variant="secondary"
-                    size="xs"
-                    icon="refresh"
-                    loading={loadingRpcExports}
-                    disabled={!isSessionRunning || !activeSessionId || loadingRpcExports}
-                    on:click={() => listRpcExports(false)}
-                  >
-                    {loadingRpcExports ? $t('frida.rpc.refreshingExports') : $t('frida.rpc.refreshExports')}
-                  </Button>
-                  <REHandoffBar actions={rpcToolbarHandoffActions} maxVisible={1} size="xs" />
-                  {#if rpcEvalHistory.length > 0}
-                    <Button variant="ghost" size="xs" icon="trash" on:click={clearRpcHistory}>
-                      {$t('frida.rpc.clearHistory')}
-                    </Button>
-                  {/if}
-                {/if}
-              </div>
+        <!-- Tab 2: Script Library -->
+        {:else if leftTab === 'scripts'}
+          <div class="left-toolbar">
+            <div class="left-search-wrap">
+              <SearchInput
+                bind:value={scriptSearch}
+                placeholder={$t('frida.scripts.searchPlaceholder')}
+                size="xs"
+              />
             </div>
+            <Button variant="secondary" size="xs" icon="plus" on:click={createNewScript}>
+              {$t('frida.scripts.newScript')}
+            </Button>
+            <Button
+              variant="ghost"
+              size="xs"
+              icon="refresh"
+              iconOnly
+              title={$t('frida.scripts.openDirTitle', { dir: scriptDir })}
+              on:click={reloadScriptsFromDisk}
+            />
+          </div>
+
+          <div class="cat-tabs-wrap">
+            <SegmentedTabs
+              items={scriptCategoryTabs}
+              bind:active={scriptCategoryFilter}
+              variant="pill"
+              size="xs"
+            />
+          </div>
+
+          <div class="left-scroll">
+            {#if filteredScripts.length === 0}
+              <EmptyState
+                icon="file-code"
+                title={$t('frida.scripts.emptyTitle')}
+                description={$t('frida.scripts.emptyDesc')}
+                compact
+              />
+            {:else}
+              {#each filteredScripts as sc (sc.id)}
+                <button
+                  type="button"
+                  class="script-card"
+                  class:active={scriptId === sc.id}
+                  on:click={() => selectScript(sc, true, true)}
+                >
+                  <div class="sc-top">
+                    <Badge variant={categoryVariant(sc.category)} size="xs">
+                      {$t(`frida.scripts.categories.${sc.category}`)}
+                    </Badge>
+                    <span class="sc-origin">
+                      {sc.builtin ? $t('frida.scripts.builtin') : $t('frida.scripts.custom')}
+                    </span>
+                    {#if !sc.builtin}
+                      <span
+                        class="sc-del"
+                        role="button"
+                        tabindex="0"
+                        title={$t('common.actions.delete')}
+                        on:click={(ev) => deleteCustomScript(sc, ev)}
+                        on:keydown={(ev) => { if (ev.key === 'Enter') deleteCustomScript(sc, ev) }}
+                      >
+                        <Icon name="trash" size={11} />
+                      </span>
+                    {/if}
+                  </div>
+                  <div class="sc-name truncate">{sc.name}</div>
+                  {#if sc.description}
+                    <div class="sc-desc">{sc.description}</div>
+                  {/if}
+                </button>
+              {/each}
+            {/if}
+          </div>
+
+        <!-- Tab 3: CodeShare Explorer & App Fingerprint -->
+        {:else if leftTab === 'codeshare'}
+          <div class="cs-controls">
+            <form class="cs-search-row" on:submit|preventDefault={() => searchCodeShare(false)}>
+              <div class="cs-search-field">
+                <SearchInput
+                  bind:value={codeshareQuery}
+                  placeholder={$t('frida.codeshare.searchPlaceholder')}
+                  size="xs"
+                />
+              </div>
+              <Button type="submit" variant="primary" size="xs" icon="search" loading={codeshareLoading}>
+                {$t('frida.codeshare.searchBtn')}
+              </Button>
+            </form>
+            <div class="cs-action-row">
+              <Button variant="secondary" size="xs" icon="flame" loading={codeshareLoading} on:click={() => searchCodeShare(true)}>
+                {$t('frida.codeshare.browsePopular')}
+              </Button>
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="radar"
+                loading={fingerprintLoading}
+                disabled={!isMobileTarget || !selectedDevice || !target.trim()}
+                on:click={runAppFingerprint}
+              >
+                {fingerprintLoading ? $t('frida.codeshare.fingerprinting') : $t('frida.codeshare.fingerprintBtn')}
+              </Button>
+            </div>
+
+            {#if fingerprintResult}
+              <div class="fp-card">
+                <div class="fp-pkg mono truncate">{fingerprintResult.package}</div>
+                <div class="fp-chips">
+                  {#each fingerprintResult.frameworks || [] as fw}
+                    <Badge variant="info" size="xs" mono>{fw}</Badge>
+                  {/each}
+                  {#each fingerprintResult.pinning || [] as pin}
+                    <Badge variant="warning" size="xs" mono>{pin}</Badge>
+                  {/each}
+                  {#each fingerprintResult.security || [] as sec}
+                    <Badge variant="danger" size="xs" mono>{sec}</Badge>
+                  {/each}
+                </div>
+              </div>
+            {/if}
+          </div>
+
+          <div class="left-scroll">
+            {#if codeshareResults.length === 0}
+              <EmptyState
+                icon="globe"
+                title={$t('frida.codeshare.emptyTitle')}
+                description={$t('frida.codeshare.emptyDesc')}
+                compact
+              />
+            {:else}
+              {#each codeshareResults as entry (entry.slug)}
+                <div class="cs-card">
+                  <div class="cs-title truncate">{entry.title}</div>
+                  <div class="cs-meta mono">
+                    <span>{entry.author || entry.slug}</span>
+                    {#if entry.likes}<span class="cs-stat"><Icon name="flame" size={11} /> {entry.likes}</span>{/if}
+                    {#if entry.views}<span class="cs-stat"><Icon name="eye" size={11} /> {entry.views}</span>{/if}
+                  </div>
+                  {#if entry.description}
+                    <div class="sc-desc">{entry.description}</div>
+                  {/if}
+                  <div class="cs-btns">
+                    <Button variant="secondary" size="xs" icon="code" on:click={() => fetchCodeShareEntry(entry, false)}>
+                      {$t('frida.codeshare.loadToEditor')}
+                    </Button>
+                    <Button variant="ghost" size="xs" icon="save" on:click={() => fetchCodeShareEntry(entry, true)}>
+                      {$t('frida.codeshare.saveLocal')}
+                    </Button>
+                  </div>
+                </div>
+              {/each}
+            {/if}
+          </div>
+        {/if}
+      </div>
+
+      <!-- RIGHT PANE: Level-1 Live Console | Level-2 RPC & Live Eval | Level-2 Stalker & Trace -->
+      <div slot="secondary" class="console-pane">
+        <div class="console-bar">
+          <div class="console-mode-group">
+            <SegmentedTabs
+              items={consoleTabs}
+              active={consolePaneTab}
+              variant="segmented"
+              size="xs"
+              ariaLabel={$t('frida.console.title')}
+              on:change={({ detail }) => {
+                if (detail.id === 'rpc') openRpcWorkbenchTab()
+                else if (detail.id === 'trace') {
+                  consolePaneTab = 'trace'
+                  void restoreSessionAndTrace()
+                } else {
+                  consolePaneTab = 'logs'
+                }
+              }}
+            />
+
+            {#if consolePaneTab === 'logs'}
+              <SegmentedTabs
+                items={consoleFilterTabs}
+                bind:active={consoleFilter}
+                variant="pill"
+                size="xs"
+              />
+            {:else if consolePaneTab === 'rpc'}
+              <div class="rpc-bar-meta">
+                <Badge variant={isSessionRunning ? 'success' : 'neutral'} size="xs" dot pulse={isSessionRunning}>
+                  {isSessionRunning
+                    ? $t('frida.rpc.sessionBadge', { id: activeSessionId.slice(0, 14) || 'live' })
+                    : $t('frida.topbar.stopped')}
+                </Badge>
+              </div>
+            {:else}
+              <div class="rpc-bar-meta">
+                <Badge variant={capTraceEventCount > 0 ? 'accent' : 'neutral'} size="xs" mono>
+                  {$t('frida.stalker.capturedCount', { count: capTraceEventCount })}
+                </Badge>
+              </div>
+            {/if}
+          </div>
+
+          <div class="c-tools">
+            {#if consolePaneTab === 'logs'}
+              <div class="console-search-wrap">
+                <SearchInput
+                  bind:value={consoleSearch}
+                  placeholder={$t('frida.console.searchPlaceholder')}
+                  size="xs"
+                />
+              </div>
+              <ToggleSwitch bind:checked={autoScroll} label={$t('frida.console.autoScroll')} size="xs" />
+              <REHandoffBar actions={consoleHandoffActions} maxVisible={2} size="xs" />
+              {#if hasFridaErrors}
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  icon="sparkles"
+                  title={$t('frida.console.aiFixTitle')}
+                  on:click={openFridaAIHeal}
+                >
+                  {$t('frida.console.aiFixBtn')}
+                </Button>
+              {/if}
+              <Button variant="ghost" size="xs" icon="download" disabled={filteredEvents.length === 0} on:click={exportConsoleJsonl}>
+                {$t('frida.console.exportJsonl')}
+              </Button>
+              <Button variant="ghost" size="xs" icon="copy" disabled={filteredEvents.length === 0} on:click={copyConsole}>
+                {$t('frida.console.copyAll')}
+              </Button>
+              <Button variant="ghost" size="xs" icon="trash" disabled={events.length === 0} on:click={clearConsole}>
+                {$t('frida.console.clear')}
+              </Button>
+            {:else if consolePaneTab === 'rpc'}
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="refresh"
+                loading={loadingRpcExports}
+                disabled={!isSessionRunning || !activeSessionId || loadingRpcExports}
+                on:click={() => listRpcExports(false)}
+              >
+                {loadingRpcExports ? $t('frida.rpc.refreshingExports') : $t('frida.rpc.refreshExports')}
+              </Button>
+              <REHandoffBar actions={rpcToolbarHandoffActions} maxVisible={1} size="xs" />
+              {#if rpcEvalHistory.length > 0}
+                <Button variant="ghost" size="xs" icon="trash" on:click={clearRpcHistory}>
+                  {$t('frida.rpc.clearHistory')}
+                </Button>
+              {/if}
+            {:else}
+              <Button
+                variant="primary"
+                size="xs"
+                icon="activity"
+                loading={importingExecTrace}
+                disabled={importingExecTrace || (!activeSessionId && capTraceEventCount === 0)}
+                title={$t('frida.console.importTraceTitle')}
+                on:click={importStalkerTraceToExecTrace}
+              >
+                {importingExecTrace ? $t('frida.console.importingTrace') : $t('frida.console.importTraceBtn')}
+              </Button>
+            {/if}
+          </div>
+        </div>
 
             {#if consolePaneTab === 'logs'}
               {#if lastSavedEvidence}
@@ -3544,7 +3582,7 @@
                   {/each}
                 {/if}
               </div>
-            {:else}
+            {:else if consolePaneTab === 'rpc'}
               <div class="rpc-workbench">
                 {#if !isSessionRunning}
                   <div class="rpc-notice warn">
@@ -3812,10 +3850,96 @@
                   </section>
                 </div>
               </div>
+            {:else}
+              <!-- Level 2: Stalker & Trace (1-click ImportExecTraceFromFrida + DeepTrace Auto Hook) -->
+              <div class="stalker-workbench">
+                <section class="stalker-card">
+                  <div class="stalker-head">
+                    <div class="stalker-title-col">
+                      <span class="stalker-title">
+                        <Icon name="activity" size={14} />
+                        <span>{$t('frida.stalker.title')}</span>
+                      </span>
+                      <span class="stalker-sub">{$t('frida.stalker.subtitle')}</span>
+                    </div>
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      icon="activity"
+                      loading={importingExecTrace}
+                      disabled={importingExecTrace || (!activeSessionId && capTraceEventCount === 0)}
+                      title={$t('frida.console.importTraceTitle')}
+                      on:click={importStalkerTraceToExecTrace}
+                    >
+                      {importingExecTrace ? $t('frida.console.importingTrace') : $t('frida.console.importTraceBtn')}
+                    </Button>
+                  </div>
+
+                  {#if capTracePreviewText}
+                    <CodePayloadViewer
+                      title={`${$t('frida.stalker.recentPreview')} (${capTraceEventCount})`}
+                      content={capTracePreviewText}
+                      language="log"
+                      tone="terminal"
+                      maxHeight="200px"
+                      filename="frida-cap-trace.log"
+                      compact
+                    />
+                  {:else}
+                    <EmptyState
+                      icon="activity"
+                      title={$t('frida.stalker.emptyTitle')}
+                      description={$t('frida.stalker.emptyDesc')}
+                      compact
+                    />
+                  {/if}
+                </section>
+
+                <section class="stalker-card trace-panel">
+                  {#if traceState?.result}
+                    <div class="trace-head-box">
+                      <div class="trace-title">{$t('frida.fromTrace.title')}</div>
+                      <div class="trace-sub">{$t('frida.fromTrace.subtitle')}</div>
+                      <div class="trace-meta mono">
+                        <div><span>{$t('frida.fromTrace.sourcePkg')}:</span> {traceState.result.package || traceState.package}</div>
+                        <div><span>{$t('frida.fromTrace.sourceFlow')}:</span> {traceState.result.method} {traceState.result.url}</div>
+                      </div>
+                    </div>
+
+                    <div class="trace-opts">
+                      <ToggleSwitch bind:checked={traceGenOpts.include_java} label={`${$t('frida.fromTrace.includeJava')} (${traceState.result.java_trace?.length || 0})`} size="xs" />
+                      <ToggleSwitch bind:checked={traceGenOpts.include_dex_xrefs} label={`${$t('frida.fromTrace.includeDex')} (${traceState.result.dex_xrefs?.length || 0})`} size="xs" />
+                      <ToggleSwitch bind:checked={traceGenOpts.include_native} label={`${$t('frida.fromTrace.includeNative')} (${traceState.result.native_trace?.length || 0})`} size="xs" />
+                      <ToggleSwitch bind:checked={traceGenOpts.include_crypto} label={$t('frida.fromTrace.includeCrypto')} size="xs" />
+                      <ToggleSwitch bind:checked={traceGenOpts.include_ssl_unpin} label={$t('frida.fromTrace.includeUnpin')} size="xs" />
+                      <ToggleSwitch bind:checked={traceGenOpts.include_backtrace} label={$t('frida.fromTrace.includeBacktrace')} size="xs" />
+                    </div>
+
+                    <Button variant="primary" size="sm" icon="zap" fullWidth loading={generatingHook} on:click={generateFromTrace}>
+                      {$t('frida.fromTrace.generateBtn')}
+                    </Button>
+
+                    {#if lastGeneratedHook}
+                      <div class="gen-summary">
+                        <Badge variant="success" size="xs" dot>{$t('frida.fromTrace.lastGenerated', { summary: lastGeneratedHook.summary })}</Badge>
+                      </div>
+                    {/if}
+                  {:else}
+                    <EmptyState
+                      icon="git-branch"
+                      title={$t('frida.fromTrace.noTraceTitle')}
+                      description={$t('frida.fromTrace.noTraceDesc')}
+                      compact
+                    >
+                      <Button variant="secondary" size="xs" icon="arrow-right" on:click={() => handoffToDeepTrace({ packageName: target.trim() })}>
+                        {$t('frida.fromTrace.openDeepTrace')}
+                      </Button>
+                    </EmptyState>
+                  {/if}
+                </section>
+              </div>
             {/if}
           </div>
-        </SplitPane>
-      </div>
     </SplitPane>
   </div>
 
@@ -3981,28 +4105,30 @@
     overflow: hidden;
   }
 
-  /* ==================== Top Environment & Server Strip ==================== */
-  .env-strip {
+  /* ==================== Level-1 Compact Attach Bar ==================== */
+  .attach-bar {
     display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 8px 14px;
+    gap: 8px;
+    padding: 6px 14px;
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-default);
     flex-wrap: wrap;
     flex-shrink: 0;
   }
 
-  .env-group {
+  .attach-group {
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 6px;
+    min-width: 0;
   }
 
   .v-sep {
     width: 1px;
     height: 18px;
     background: var(--border-default);
+    flex-shrink: 0;
   }
 
   .env-spacer {
@@ -4011,8 +4137,21 @@
 
   .device-select {
     height: 26px;
-    min-width: 170px;
-    max-width: 240px;
+    min-width: 150px;
+    max-width: 210px;
+    font-size: var(--text-xs);
+  }
+
+  .remote-host-input {
+    height: 26px;
+    width: 160px;
+    font-size: var(--text-xs);
+  }
+
+  .quick-script-select {
+    height: 26px;
+    min-width: 130px;
+    max-width: 210px;
     font-size: var(--text-xs);
   }
 
@@ -4153,18 +4292,7 @@
     color: var(--text-muted);
   }
 
-  /* ==================== Target & Session Bar ==================== */
-  .target-bar {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 14px;
-    background: var(--bg-panel);
-    border-bottom: 1px solid var(--border-default);
-    flex-shrink: 0;
-    flex-wrap: wrap;
-  }
-
+  /* ==================== Target & Process Picker ==================== */
   .target-picker-wrap {
     position: relative;
   }
@@ -4172,13 +4300,13 @@
   .target-input-group {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     color: var(--text-muted);
   }
 
   .target-input {
-    width: 250px;
-    height: 28px;
+    width: 205px;
+    height: 26px;
     font-size: var(--text-xs);
   }
 
@@ -4269,12 +4397,6 @@
     font-size: var(--text-xs);
     color: var(--text-faint);
     text-align: center;
-  }
-
-  .local-hint {
-    max-width: 280px;
-    font-size: 11px;
-    color: var(--text-muted);
   }
 
   .session-actions {
@@ -4532,18 +4654,63 @@
     flex-wrap: wrap;
   }
 
-  /* ==================== Right Pane: Editor + Console ==================== */
-  .right-pane {
-    height: 100%;
+  /* ==================== Stalker & Trace Level-2 Workbench ==================== */
+  .stalker-workbench {
+    flex: 1;
     min-height: 0;
+    overflow-y: auto;
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
+    gap: 10px;
   }
 
+  .stalker-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+  }
+
+  .stalker-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .stalker-title-col {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .stalker-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .stalker-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
+  /* ==================== Left Editor Pane ==================== */
   .editor-pane {
     display: flex;
     flex-direction: column;
-    height: 100%;
+    flex: 1;
     min-height: 0;
     background: var(--bg-app);
   }

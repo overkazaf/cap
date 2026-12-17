@@ -3,7 +3,7 @@
   import '../lib/locales/reLab.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { reLabState as S, reLabHandoff, pageForSubTab, normalizeNativeMode } from '../lib/reLabState.js'
-  import { navigate } from '../lib/navigation.js'
+  import { navigate, activeDeepView, setDeepView } from '../lib/navigation.js'
   import { openAIHealModal, updateAIHealSession } from '../lib/aiState.js'
   import { activeRECase } from '../lib/notebookState.js'
   import { openPromoteModal } from '../lib/pipelineState.js'
@@ -57,9 +57,11 @@
 
   // ==================== Sub-Tab 1: Native Binary & Radare2 + iOS + Windows PE + macOS/ASAR + Symbol Bridge ====================
   let binaryPath = S.binaryPath || ''
+  let binaryPathAutofilledCase = ''
   let binaryAnalysis = S.binaryAnalysis || null
   let analyzingBinary = false
   let nativeMode = normalizeNativeMode(S.nativeMode) || 'elf' // 'elf' | 'ios' | 'pe' | 'macos'
+  let elfViewTab = 'disasm' // 'disasm' | 'mitigations' | 'console'
   let nativeLeftTab = S.nativeLeftTab || 'functions'
   let nativeSearch = S.nativeSearch || ''
   let nativeJniOnly = Boolean(S.nativeJniOnly)
@@ -367,6 +369,8 @@
   let cryptoExportLang = S.cryptoExportLang || 'python'
   let exportingCryptoCode = false
   let cryptoExportedCode = S.cryptoExportedCode || ''
+  let showCryptoExportDrawer = false
+  let showDfaScriptDrawer = false
 
   // Protobuf Inspector & Diff
   let protoInput = S.protoInput || ''
@@ -398,10 +402,14 @@
   let unsubHandoff = null
   let unregisterCmds = null
 
-  // ==================== Section <-> Sub-Tab Sync ====================
-  function syncSubTabToSection(sec) {
+  // ==================== Section <-> Sub-Tab & DeepView Sync ====================
+  function syncSubTabToSection(sec, deepView) {
     if (sec === 're-static') {
-      if (subTab !== 'native' && subTab !== 'jadx') {
+      if (deepView === 'static-jadx') {
+        subTab = 'jadx'
+      } else if (deepView === 'static-binary') {
+        subTab = 'native'
+      } else if (subTab !== 'native' && subTab !== 'jadx') {
         subTab = S.lastStaticTab === 'jadx' ? 'jadx' : 'native'
       }
       if (mounted && subTab === 'jadx' && !jadxInfo) detectJadx()
@@ -435,6 +443,9 @@
     subTab = nextTab
     if (nextTab === 'native' || nextTab === 'jadx') {
       S.lastStaticTab = nextTab
+      if (section === 're-static') {
+        setDeepView(nextTab === 'jadx' ? 'static-jadx' : 'static-binary', { syncPillar: false })
+      }
       if (mounted && nextTab === 'jadx' && !jadxInfo) detectJadx()
     } else if (nextTab === 'emulate' || nextTab === 'exectrace') {
       S.lastEmulateTab = nextTab
@@ -452,7 +463,7 @@
     }
   }
 
-  $: syncSubTabToSection(section)
+  $: syncSubTabToSection(section, $activeDeepView)
 
   // ==================== State Persistence ====================
   $: {
@@ -630,6 +641,24 @@
 
   // ==================== Derived Computations ====================
   $: caseApkPath = String($activeRECase?.target_apk || '').trim()
+  $: isCaseTargetApk = /\.(apk|xapk|dex|jar)$/i.test(caseApkPath)
+  $: caseTargetBasename = caseApkPath ? caseApkPath.split(/[\\/]/).pop() : ''
+  $: detectedPathMode = detectNativeModeFromPath(binaryPath)
+  $: hasActiveNativeReport =
+    nativeMode === 'elf'
+      ? Boolean(binaryAnalysis)
+      : nativeMode === 'ios'
+        ? Boolean(iosReport)
+        : nativeMode === 'pe'
+          ? Boolean(peReport)
+          : Boolean(macReport || macAsarFiles.length > 0)
+
+  $: if (caseApkPath && !binaryPath && !isCaseTargetApk && binaryPathAutofilledCase !== caseApkPath) {
+    binaryPathAutofilledCase = caseApkPath
+    binaryPath = caseApkPath
+    const autoMode = detectNativeModeFromPath(caseApkPath)
+    if (autoMode) nativeMode = autoMode
+  }
 
   $: toolchainPills = [
     { key: 'r2', label: 'r2', ready: Boolean(toolchain?.r2_ready), info: toolchain?.r2 },
@@ -655,33 +684,6 @@
   $: toolchainSummaryTooltip = toolchainPills.map((p) => tooltipForTool(p, $privacyConfig)).join('\n')
 
   // Reactive SegmentedTabs & MetricStrip definitions (reactive to $t)
-  $: staticSubTabs = [
-    { id: 'native', label: $t('reLab.tabs.native'), icon: 'cpu' },
-    {
-      id: 'jadx',
-      label: $t('reLab.tabs.jadx'),
-      icon: 'file-code',
-      count: jadxWorkspace?.class_count > 0 ? jadxWorkspace.class_count : undefined,
-    },
-  ]
-
-  $: emulateSubTabs = [
-    {
-      id: 'emulate',
-      label: $t('reLab.tabs.emulate'),
-      icon: 'play',
-      dot: isJobRunning,
-      dotTone: 'success',
-      pulse: isJobRunning,
-    },
-    {
-      id: 'exectrace',
-      label: $t('reLab.tabs.exectrace'),
-      icon: 'activity',
-      count: traceSessions.length > 0 ? traceSessions.length : undefined,
-    },
-  ]
-
   $: defenseSubTabs = [
     {
       id: 'audit',
@@ -705,12 +707,42 @@
     { id: 'dfa', label: $t('reLab.cryptolab.modes.dfa'), icon: 'key' },
   ]
 
+  $: emuEngineSelectTabs = [
+    { id: 'unidbg', label: 'Unidbg', icon: 'play' },
+    { id: 'qiling', label: 'Qiling', icon: 'cpu' },
+    { id: 'angr', label: 'angr', icon: 'sparkles' },
+    { id: 'radare2', label: 'r2', icon: 'terminal' },
+  ]
+
   $: nativeModeTabs = [
     { id: 'elf', label: $t('mp.relab.modes.elf'), icon: 'cpu' },
     { id: 'ios', label: $t('mp.relab.modes.ios'), icon: 'smartphone' },
     { id: 'pe', label: $t('mp.relab.modes.pe'), icon: 'box' },
     { id: 'macos', label: $t('mp.relab.modes.macos'), icon: 'layers' },
   ]
+
+  $: elfWorkspaceTabs = [
+    {
+      id: 'disasm',
+      label: $t('reLab.native.triage.elfTabs.disasm'),
+      icon: 'code',
+      count: nativeFunctions.length || undefined,
+    },
+    {
+      id: 'mitigations',
+      label: $t('reLab.native.triage.elfTabs.mitigations'),
+      icon: 'shield-check',
+    },
+    {
+      id: 'console',
+      label: $t('reLab.native.triage.elfTabs.console'),
+      icon: 'terminal',
+      count: r2History.length || undefined,
+    },
+  ]
+
+  $: elfMetricItems = buildElfMetricItems(binaryAnalysis, nativeFunctions.length, nativeExports.length, nativeImports.length, nativeStrings.length, $t)
+  $: iosMetricItems = buildIOSMetricItems(iosReport, iosHardeningScore, iosFairPlayEncrypted, iosSwiftSymbols.length, $t)
 
   $: nativePickerExts =
     nativeMode === 'pe'
@@ -1831,6 +1863,153 @@
     binaryPath = picked
     nativeMode = 'macos'
     await analyzeMacTarget()
+  }
+
+  async function browseAnyNativeBinary() {
+    const picked = await pickNativePath({
+      mode: 'file',
+      title: translate('mp.relab.pathPlaceholder'),
+      exts: ['so', 'elf', 'ipa', 'dylib', 'macho', 'exe', 'dll', 'sys', 'asar', 'dmg', 'bin'],
+    })
+    if (!picked) return
+    binaryPath = picked
+    handleBinaryPathPicked(picked)
+    await smartAnalyzeBinary()
+  }
+
+  async function analyzeBoundCaseTarget() {
+    if (!caseApkPath) return
+    if (isCaseTargetApk) {
+      jadxApkPath = caseApkPath
+      goSubTab('jadx')
+      await tick()
+      await decompileWithJadx()
+      return
+    }
+    binaryPath = caseApkPath
+    handleBinaryPathPicked(caseApkPath)
+    await smartAnalyzeBinary()
+  }
+
+  function buildElfMetricItems(rep, fnCount, expCount, impCount, strCount, _t) {
+    if (!rep) return []
+    const mit = rep.mitigations || {}
+    const mitScore = [mit.pie, mit.nx, mit.canary, mit.relro === 'full'].filter(Boolean).length
+    return [
+      {
+        id: 'arch',
+        icon: 'cpu',
+        label: _t('reLab.native.triage.elfMetrics.arch'),
+        value: `${rep.arch || 'ELF'} ${rep.bits ? `${rep.bits}b` : ''}`.trim(),
+        sub: rep.format || '',
+        tone: 'accent',
+        onClick: () => (elfViewTab = 'mitigations'),
+      },
+      {
+        id: 'engine',
+        icon: 'terminal',
+        label: _t('reLab.native.triage.elfMetrics.engine'),
+        value: rep.engine || 'go-elf',
+        sub: rep.file_size ? formatBytes(rep.file_size) : '',
+        tone: rep.engine === 'radare2' ? 'success' : 'info',
+        onClick: () => (elfViewTab = 'console'),
+      },
+      {
+        id: 'mitigations',
+        icon: 'shield-check',
+        label: _t('reLab.native.triage.elfMetrics.mitigations'),
+        value: `${mitScore}/4`,
+        sub: mit.stripped ? _t('reLab.native.mitigations.stripped') : _t('reLab.native.mitigations.unstripped'),
+        tone: mitScore >= 3 ? 'success' : mitScore >= 2 ? 'warning' : 'danger',
+        onClick: () => (elfViewTab = 'mitigations'),
+      },
+      {
+        id: 'functions',
+        icon: 'code',
+        label: _t('reLab.native.triage.elfMetrics.functions'),
+        value: fnCount || 0,
+        tone: 'default',
+        onClick: () => {
+          elfViewTab = 'disasm'
+          nativeLeftTab = 'functions'
+        },
+      },
+      {
+        id: 'symbols',
+        icon: 'link',
+        label: _t('reLab.native.triage.elfMetrics.symbols'),
+        value: `${expCount || 0} / ${impCount || 0}`,
+        tone: 'info',
+        onClick: () => {
+          elfViewTab = 'disasm'
+          nativeLeftTab = 'exports'
+        },
+      },
+      {
+        id: 'strings',
+        icon: 'file-text',
+        label: _t('reLab.native.triage.elfMetrics.strings'),
+        value: strCount || 0,
+        tone: 'neutral',
+        onClick: () => {
+          elfViewTab = 'disasm'
+          nativeLeftTab = 'strings'
+        },
+      },
+    ]
+  }
+
+  function buildIOSMetricItems(rep, score, encrypted, swiftCount, _t) {
+    if (!rep) return []
+    return [
+      {
+        id: 'binary',
+        icon: 'smartphone',
+        label: _t('reLab.native.triage.iosMetrics.binary'),
+        value: rep.main_binary_name || rep.file_name || 'Mach-O',
+        sub: rep.is_universal ? _t('reLab.native.ios.universal') : (rep.file_kind || 'macho').toUpperCase(),
+        tone: 'accent',
+      },
+      {
+        id: 'fairplay',
+        icon: encrypted ? 'lock' : 'unlock',
+        label: _t('reLab.native.triage.iosMetrics.fairplay'),
+        value: encrypted ? `cryptid=${rep.crypt_id}` : 'CLEAR',
+        tone: encrypted ? 'danger' : 'success',
+      },
+      {
+        id: 'hardening',
+        icon: 'shield-check',
+        label: _t('reLab.native.triage.iosMetrics.hardening'),
+        value: `${score}/100`,
+        sub: rep.min_os ? `iOS ${rep.min_os}` : '',
+        tone: score >= 75 ? 'success' : score >= 45 ? 'warning' : 'danger',
+      },
+      {
+        id: 'objc',
+        icon: 'code',
+        label: _t('reLab.native.triage.iosMetrics.objc'),
+        value: rep.objc_classes?.length || 0,
+        tone: 'info',
+        onClick: () => (iosLeftTab = 'objc_classes'),
+      },
+      {
+        id: 'swift',
+        icon: 'sparkles',
+        label: _t('reLab.native.triage.iosMetrics.swift'),
+        value: swiftCount || 0,
+        tone: swiftCount > 0 ? 'purple' : 'neutral',
+        onClick: () => (iosLeftTab = 'swift'),
+      },
+      {
+        id: 'dylibs',
+        icon: 'link',
+        label: _t('reLab.native.triage.iosMetrics.dylibs'),
+        value: (rep.linked_dylibs?.length || 0) + (rep.frameworks?.length || 0),
+        tone: 'neutral',
+        onClick: () => (iosLeftTab = 'dylibs'),
+      },
+    ]
   }
 
   function extractIOSSwiftSymbols(rep) {
@@ -5075,135 +5254,143 @@
 <svelte:window on:keydown={handleKeydown} />
 
 <div class="relab-page">
-  <!-- ==================== 1. TOP STRIP: Focused Single-Tier Section Bar ==================== -->
-  <header class="top-strip">
-    {#if section === 're-static'}
-      <SegmentedTabs
-        items={staticSubTabs}
-        active={subTab}
-        variant="segmented"
-        size="sm"
-        on:change={(e) => goSubTab(e.detail.id)}
-      />
+  <!-- ==================== 1. CONTEXTUAL SUB-MODE STRIP (Only for Defense & Crypto sub-tools; Static & Emulate use DrilldownHeader directly!) ==================== -->
+  {#if section === 're-defense' || section === 're-crypto'}
+    <header class="top-strip">
+      {#if section === 're-defense'}
+        <SegmentedTabs
+          items={defenseSubTabs}
+          active={deobfView}
+          variant="segmented"
+          size="sm"
+          on:change={(e) => {
+            deobfView = e.detail.id
+            if (e.detail.id === 'tls') {
+              if (!tlsApkPath && scanPath) tlsApkPath = scanPath
+              if (!tlsProfiles.length) loadTlsEnvironment()
+            }
+          }}
+        />
 
-      <div class="strip-spacer"></div>
+        <div class="strip-spacer"></div>
 
-      <Button
-        variant="secondary"
-        size="xs"
-        icon="sliders"
-        iconRight={showToolchainDrawer ? 'chevron-up' : 'chevron-down'}
-        active={showToolchainDrawer}
-        title={toolchainSummaryTooltip}
-        on:click={() => (showToolchainDrawer = !showToolchainDrawer)}
-      >
-        <span class="tc-btn-dot" class:all-ok={toolchainReadyCount === toolchainPills.length}></span>
-        <span>{$t('ui.toolchain')}</span>
-        <span class="mono tabular-nums">{toolchainReadyCount}/{toolchainPills.length}</span>
-      </Button>
-    {:else if section === 're-emulate'}
-      <SegmentedTabs
-        items={emulateSubTabs}
-        active={subTab}
-        variant="segmented"
-        size="sm"
-        on:change={(e) => goSubTab(e.detail.id)}
-      />
-
-      <div class="strip-spacer"></div>
-
-      <Button
-        variant="secondary"
-        size="xs"
-        icon="sliders"
-        iconRight={showToolchainDrawer ? 'chevron-up' : 'chevron-down'}
-        active={showToolchainDrawer}
-        title={toolchainSummaryTooltip}
-        on:click={() => (showToolchainDrawer = !showToolchainDrawer)}
-      >
-        <span class="tc-btn-dot" class:all-ok={toolchainReadyCount === toolchainPills.length}></span>
-        <span>{$t('ui.toolchain')}</span>
-        <span class="mono tabular-nums">{toolchainReadyCount}/{toolchainPills.length}</span>
-      </Button>
-    {:else if section === 're-defense'}
-      <SegmentedTabs
-        items={defenseSubTabs}
-        active={deobfView}
-        variant="segmented"
-        size="sm"
-        on:change={(e) => {
-          deobfView = e.detail.id
-          if (e.detail.id === 'tls') {
-            if (!tlsApkPath && scanPath) tlsApkPath = scanPath
-            if (!tlsProfiles.length) loadTlsEnvironment()
-          }
-        }}
-      />
-
-      <div class="strip-spacer"></div>
-
-      {#if deobfView === 'audit' && protectionReport}
-        <Badge
-          variant={riskScore >= 55 ? 'danger' : riskScore >= 30 ? 'warning' : 'success'}
-          size="xs"
-          mono
-        >
-          {riskScore}/100 · {$t(`reLab.deobf.hardening.${riskLevel}`)}
-        </Badge>
-      {:else if deobfView === 'tls' && tlsCurlInfo}
-        <div class="toolchain-strip">
-          <Badge variant={tlsCurlInfo.available ? 'success' : 'neutral'} size="xs" dot mono>
-            {tlsCurlInfo.available
-              ? $t('reLab.deobf.tls.curlReady', { bin: tlsCurlInfo.primary_binary || 'curl-impersonate' })
-              : $t('reLab.deobf.tls.curlMissing')}
+        {#if deobfView === 'audit' && protectionReport}
+          <Badge
+            variant={riskScore >= 55 ? 'danger' : riskScore >= 30 ? 'warning' : 'success'}
+            size="xs"
+            mono
+          >
+            {riskScore}/100 · {$t(`reLab.deobf.hardening.${riskLevel}`)}
           </Badge>
-          <Button
-            variant="ghost"
-            size="xs"
-            icon="refresh"
-            iconOnly
-            loading={loadingTlsProfiles}
-            title={$t('common.actions.refresh')}
-            on:click={loadTlsEnvironment}
-          />
-        </div>
-      {/if}
-    {:else if section === 're-crypto'}
-      <SegmentedTabs
-        items={cryptoSubTabs}
-        active={cryptoMode}
-        variant="segmented"
-        size="sm"
-        on:change={(e) => (cryptoMode = e.detail.id)}
-      />
+        {:else if deobfView === 'tls' && tlsCurlInfo}
+          <div class="toolchain-strip">
+            <Badge variant={tlsCurlInfo.available ? 'success' : 'neutral'} size="xs" dot mono>
+              {tlsCurlInfo.available
+                ? $t('reLab.deobf.tls.curlReady', { bin: tlsCurlInfo.primary_binary || 'curl-impersonate' })
+                : $t('reLab.deobf.tls.curlMissing')}
+            </Badge>
+            <Button
+              variant="ghost"
+              size="xs"
+              icon="refresh"
+              iconOnly
+              loading={loadingTlsProfiles}
+              title={$t('common.actions.refresh')}
+              on:click={loadTlsEnvironment}
+            />
+          </div>
+        {/if}
+      {:else if section === 're-crypto'}
+        <SegmentedTabs
+          items={cryptoSubTabs}
+          active={cryptoMode}
+          variant="segmented"
+          size="sm"
+          on:change={(e) => (cryptoMode = e.detail.id)}
+        />
 
-      <div class="strip-spacer"></div>
+        <div class="strip-spacer"></div>
 
-      {#if cryptoMode === 'pipeline'}
-        <div class="toolchain-strip">
-          <Button
-            variant="secondary"
-            size="xs"
-            icon="sparkles"
-            loading={identifyingCrypto}
-            disabled={!cryptoInput.trim()}
-            on:click={identifyCryptoPayload}
-          >
-            {identifyingCrypto ? $t('reLab.cryptolab.pipeline.identifying') : $t('reLab.cryptolab.pipeline.autoIdentifyBtn')}
-          </Button>
-          <Button
-            variant="primary"
-            size="xs"
-            icon="play"
-            loading={runningCrypto}
-            on:click={runCryptoPipeline}
-          >
-            {runningCrypto ? $t('reLab.cryptolab.pipeline.running') : $t('reLab.cryptolab.pipeline.runBtn')}
-          </Button>
-        </div>
+        {#if cryptoMode === 'pipeline'}
+          <div class="toolchain-strip">
+            <Button
+              variant="secondary"
+              size="xs"
+              icon="code"
+              active={showCryptoExportDrawer}
+              disabled={cryptoSteps.length === 0}
+              on:click={() => (showCryptoExportDrawer = !showCryptoExportDrawer)}
+            >
+              {$t('reLab.cryptolab.pipeline.exportCodeBtn')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="xs"
+              icon="sparkles"
+              loading={identifyingCrypto}
+              disabled={!cryptoInput.trim()}
+              on:click={identifyCryptoPayload}
+            >
+              {identifyingCrypto ? $t('reLab.cryptolab.pipeline.identifying') : $t('reLab.cryptolab.pipeline.autoIdentifyBtn')}
+            </Button>
+            <Button
+              variant="primary"
+              size="xs"
+              icon="play"
+              loading={runningCrypto}
+              on:click={runCryptoPipeline}
+            >
+              {runningCrypto ? $t('reLab.cryptolab.pipeline.running') : $t('reLab.cryptolab.pipeline.runBtn')}
+            </Button>
+          </div>
+        {:else if cryptoMode === 'protobuf'}
+          <div class="toolchain-strip">
+            <Button
+              variant="secondary"
+              size="xs"
+              icon="diff"
+              active={showProtoDiff}
+              on:click={() => (showProtoDiff = !showProtoDiff)}
+            >
+              {$t('reLab.cryptolab.protobuf.diffToggleBtn')}
+            </Button>
+            <Button
+              variant="secondary"
+              size="xs"
+              icon="code"
+              loading={encodingProto}
+              disabled={!protoTree}
+              on:click={encodeProtobuf}
+            >
+              {encodingProto ? $t('reLab.cryptolab.protobuf.encoding') : $t('reLab.cryptolab.protobuf.encodeBtn')}
+            </Button>
+            <Button
+              variant="primary"
+              size="xs"
+              icon="search"
+              loading={decodingProto}
+              disabled={!protoInput.trim()}
+              on:click={decodeProtobuf}
+            >
+              {decodingProto ? $t('reLab.cryptolab.protobuf.decoding') : $t('reLab.cryptolab.protobuf.decodeBtn')}
+            </Button>
+          </div>
+        {:else}
+          <div class="toolchain-strip">
+            <Button
+              variant="secondary"
+              size="xs"
+              icon="code"
+              active={showDfaScriptDrawer}
+              on:click={() => (showDfaScriptDrawer = !showDfaScriptDrawer)}
+            >
+              {$t('reLab.cryptolab.dfa.scriptDrawerBtn')}
+            </Button>
+          </div>
+        {/if}
       {/if}
-    {/if}
-  </header>
+    </header>
+  {/if}
 
   <!-- Collapsible Host Toolchain Config Drawer -->
   <REToolchainDrawer
@@ -5224,11 +5411,11 @@
   <!-- ==================== 2. WORKSPACE CONTENT ==================== -->
   <div class="relab-body">
     <!-- ======================================================================
-         SUB-TAB 1: NATIVE BINARY & RADARE2
+         SUB-TAB 1: NATIVE BINARY & AUTO-TRIAGE (ELF / iOS / PE / macOS & ASAR)
          ====================================================================== -->
     {#if subTab === 'native'}
       <div class="subtab-pane">
-        <!-- Binary Path Bar -->
+        <!-- Level-1 Unified Smart Target Bar -->
         <section class="action-bar">
           <!-- svelte-ignore a11y-no-static-element-interactions -->
           <div class="path-field-wide" on:keydown={(e) => { if (e.key === 'Enter') smartAnalyzeBinary() }}>
@@ -5273,15 +5460,22 @@
                     ? $t('mp.relab.macos.analyzing')
                     : $t('reLab.native.analyzeBtn')}
           </Button>
-          <SegmentedTabs
-            items={nativeModeTabs}
-            bind:active={nativeMode}
-            variant="segmented"
-            size="xs"
-          />
+
+          <!-- Subtle Format Override Pill -->
+          <div class="format-override-wrap" title={detectedPathMode ? $t('reLab.native.triage.autoDetected', { mode: detectedPathMode.toUpperCase() }) : ''}>
+            <SegmentedTabs
+              items={nativeModeTabs}
+              bind:active={nativeMode}
+              variant="segmented"
+              size="xs"
+            />
+          </div>
+
+          <div class="strip-spacer"></div>
+
           <Button
-            variant="secondary"
-            size="sm"
+            variant="ghost"
+            size="xs"
             icon="link"
             active={showSymbolBridgeDrawer}
             on:click={() => (showSymbolBridgeDrawer = !showSymbolBridgeDrawer)}
@@ -5291,47 +5485,19 @@
               <Badge variant="accent" size="xs" mono>{appliedSymbolCount}</Badge>
             {/if}
           </Button>
-          {#if binaryAnalysis && nativeMode === 'elf'}
-            <span class="v-sep"></span>
-            <REHandoffBar
-              size="sm"
-              maxVisible={2}
-              actions={[
-                {
-                  id: 'scan-deobf',
-                  label: $t('reLab.native.scanDeobfBtn'),
-                  icon: 'shield',
-                  primary: true,
-                  onClick: sendBinaryToProtectionScan,
-                },
-                {
-                  id: 'emu-unidbg',
-                  label: 'Unidbg',
-                  icon: 'play',
-                  primary: true,
-                  onClick: () => emulateFunctionIn('unidbg'),
-                },
-                {
-                  id: 'emu-qiling',
-                  label: 'Qiling',
-                  icon: 'cpu',
-                  onClick: () => emulateFunctionIn('qiling'),
-                },
-                {
-                  id: 'emu-angr',
-                  label: 'angr',
-                  icon: 'sparkles',
-                  onClick: () => emulateFunctionIn('angr'),
-                },
-                {
-                  id: 'pin-bin-note',
-                  label: $t('reLab.native.inspector.pinNote'),
-                  icon: 'bookmark',
-                  onClick: pinBinarySummaryToNotes,
-                },
-              ]}
-            />
-          {/if}
+          <Button
+            variant="secondary"
+            size="xs"
+            icon="sliders"
+            iconRight={showToolchainDrawer ? 'chevron-up' : 'chevron-down'}
+            active={showToolchainDrawer}
+            title={toolchainSummaryTooltip}
+            on:click={() => (showToolchainDrawer = !showToolchainDrawer)}
+          >
+            <span class="tc-btn-dot" class:all-ok={toolchainReadyCount === toolchainPills.length}></span>
+            <span>{$t('ui.toolchain')}</span>
+            <span class="mono tabular-nums">{toolchainReadyCount}/{toolchainPills.length}</span>
+          </Button>
         </section>
 
         <!-- Collapsible Symbol Bridge Drawer (IDA / Ghidra / JSON) -->
@@ -5488,55 +5654,101 @@
           </CollapsibleDrawer>
         </div>
 
-        <!-- VIEW: iOS Mach-O / IPA Static Inspector -->
-        {#if nativeMode === 'ios'}
-          {#if !iosReport}
-            <div class="scroll-workspace">
-              <EmptyState
-                icon="smartphone"
-                title={$t('reLab.native.ios.emptyTitle')}
-                description={$t('reLab.native.ios.emptyDesc')}
-              >
-                <Button variant="primary" size="sm" icon="smartphone" loading={analyzingIOS} on:click={analyzeIOSBinary}>
-                  {$t('reLab.native.ios.analyzeBtn')}
+        <!-- LEVEL-1 UNIFIED AUTO-TRIAGE EMPTY STATE (No sprawling empty split panels before analysis!) -->
+        {#if !hasActiveNativeReport}
+          <div class="scroll-workspace native-empty-stage">
+            <EmptyState
+              icon="cpu"
+              title={$t('reLab.native.triage.title')}
+              description={$t('reLab.native.triage.subtitle')}
+            >
+              <div class="triage-cta-row">
+                {#if caseApkPath}
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={isCaseTargetApk ? 'file-code' : 'zap'}
+                    loading={analyzingBinary || analyzingIOS || analyzingPE || analyzingMac || decompilingJadx}
+                    on:click={analyzeBoundCaseTarget}
+                  >
+                    {isCaseTargetApk ? $t('reLab.native.triage.decompileCaseApkBtn') : $t('reLab.native.triage.analyzeCaseBtn')}
+                    {#if caseTargetBasename}
+                      <span class="mono triage-case-name">({caseTargetBasename})</span>
+                    {/if}
+                  </Button>
+                {/if}
+                <Button
+                  variant={caseApkPath ? 'secondary' : 'primary'}
+                  size="sm"
+                  icon="folder"
+                  loading={analyzingBinary || analyzingIOS || analyzingPE || analyzingMac}
+                  on:click={browseAnyNativeBinary}
+                >
+                  {$t('reLab.native.triage.browseFileBtn')}
                 </Button>
-              </EmptyState>
-            </div>
-          {:else}
-            <!-- iOS FairPlay & Mitigations Strip -->
-            <section class="mitigation-strip">
-              <div class="mit-group">
-                <strong class="mono file-tag">{iosReport.main_binary_name || iosReport.file_name}</strong>
-                <Badge variant="accent" size="xs" mono>{(iosReport.file_kind || 'macho').toUpperCase()}</Badge>
-                {#if iosReport.is_universal}
-                  <Badge variant="purple" size="xs">{$t('reLab.native.ios.universal')}</Badge>
-                {/if}
-                <Badge variant={iosFairPlayEncrypted ? 'danger' : 'success'} size="xs" solid={iosFairPlayEncrypted} mono>
-                  {iosFairPlayEncrypted
-                    ? $t('reLab.native.ios.fairplayEncrypted', { id: iosReport.crypt_id })
-                    : $t('reLab.native.ios.fairplayClear')}
-                </Badge>
-                <span class="meta-text mono tabular-nums">{formatBytes(iosReport.file_size)}</span>
-                {#if iosReport.min_os}
-                  <Badge variant="neutral" size="xs" mono>{$t('reLab.native.ios.minOS')}: {iosReport.min_os}</Badge>
-                {/if}
+                <Button variant="ghost" size="sm" icon="layers" on:click={pickMacAppBundleDir}>
+                  {$t('mp.relab.pickAppDir')}
+                </Button>
               </div>
 
-              <div class="strip-spacer"></div>
-
-              <div class="mit-group">
-                <Badge variant={iosHardeningScore >= 75 ? 'success' : iosHardeningScore >= 45 ? 'warning' : 'danger'} size="xs" mono>
-                  {$t('mp.relab.iosEnhanced.hardeningScore')}: {iosHardeningScore}/100
-                </Badge>
-                <Badge variant={iosPieFlag ? 'success' : 'warning'} size="xs" mono>PIE: {iosPieFlag ? 'ON' : 'OFF'}</Badge>
-                <Badge variant={iosNxFlag ? 'success' : 'danger'} size="xs" mono>NX: {iosNxFlag ? 'ON' : 'OFF'}</Badge>
-                <Badge variant={iosArcFlag ? 'success' : 'warning'} size="xs" mono>{$t('reLab.native.ios.arc')}: {iosArcFlag ? 'ON' : 'OFF'}</Badge>
-                <Badge variant={iosCanaryFlag ? 'success' : 'warning'} size="xs" mono>{$t('reLab.native.mitigations.canary')}: {iosCanaryFlag ? 'ON' : 'OFF'}</Badge>
-                {#if iosSwiftSymbols.length > 0 || iosReport.swift?.detected_frameworks?.length > 0}
-                  <Badge variant="purple" size="xs" mono>{$t('mp.relab.iosEnhanced.swiftCount')}: {iosSwiftSymbols.length}</Badge>
-                {/if}
-                <Badge variant="info" size="xs" mono>{$t('mp.relab.iosEnhanced.objcCount')}: {iosReport.objc_classes?.length || 0}</Badge>
-                <span class="v-sep"></span>
+              <div class="triage-format-grid">
+                <button
+                  type="button"
+                  class="triage-format-card"
+                  class:active={nativeMode === 'elf'}
+                  on:click={() => (nativeMode = 'elf')}
+                >
+                  <div class="tf-head">
+                    <Icon name="cpu" size={14} />
+                    <span>{$t('reLab.native.triage.formats.elf')}</span>
+                  </div>
+                  <p class="tf-desc">{$t('reLab.native.triage.formats.elfDesc')}</p>
+                </button>
+                <button
+                  type="button"
+                  class="triage-format-card"
+                  class:active={nativeMode === 'ios'}
+                  on:click={() => (nativeMode = 'ios')}
+                >
+                  <div class="tf-head">
+                    <Icon name="smartphone" size={14} />
+                    <span>{$t('reLab.native.triage.formats.ios')}</span>
+                  </div>
+                  <p class="tf-desc">{$t('reLab.native.triage.formats.iosDesc')}</p>
+                </button>
+                <button
+                  type="button"
+                  class="triage-format-card"
+                  class:active={nativeMode === 'pe'}
+                  on:click={() => (nativeMode = 'pe')}
+                >
+                  <div class="tf-head">
+                    <Icon name="box" size={14} />
+                    <span>{$t('reLab.native.triage.formats.pe')}</span>
+                  </div>
+                  <p class="tf-desc">{$t('reLab.native.triage.formats.peDesc')}</p>
+                </button>
+                <button
+                  type="button"
+                  class="triage-format-card"
+                  class:active={nativeMode === 'macos'}
+                  on:click={() => (nativeMode = 'macos')}
+                >
+                  <div class="tf-head">
+                    <Icon name="layers" size={14} />
+                    <span>{$t('reLab.native.triage.formats.macos')}</span>
+                  </div>
+                  <p class="tf-desc">{$t('reLab.native.triage.formats.macosDesc')}</p>
+                </button>
+              </div>
+            </EmptyState>
+          </div>
+        <!-- VIEW: iOS Mach-O / IPA Static Inspector -->
+        {:else if nativeMode === 'ios'}
+          <div class="mp-static-pane">
+            <!-- Summary MetricStrip + Quick Handoffs -->
+            <MetricStrip compact items={iosMetricItems}>
+              <svelte:fragment slot="right">
                 <REHandoffBar
                   size="xs"
                   maxVisible={2}
@@ -5583,8 +5795,8 @@
                     },
                   ]}
                 />
-              </div>
-            </section>
+              </svelte:fragment>
+            </MetricStrip>
 
             <div class="pane-fill">
               <SplitPane direction="horizontal" initialSize={38} minPrimary={24} minSecondary={40} storageKey="cap.relab.ios.hsplit">
@@ -5779,7 +5991,7 @@
                 </div>
               </SplitPane>
             </div>
-          {/if}
+          </div>
         {:else if nativeMode === 'pe'}
           <!-- VIEW: Windows PE Static Analyzer -->
           {#if !peReport}
@@ -6307,176 +6519,162 @@
             </div>
           {/if}
         {:else}
-        <!-- Security Mitigation Strip -->
-        {#if binaryAnalysis}
-          <section class="mitigation-strip">
-            <div class="mit-group">
-              <strong class="mono file-tag">{binaryAnalysis.file_name}</strong>
-              <Badge variant={binaryAnalysis.engine === 'radare2' ? 'success' : 'info'} size="xs" mono>
-                {binaryAnalysis.engine}
-              </Badge>
-              <Badge variant="neutral" size="xs" mono>{binaryAnalysis.format}</Badge>
-              <Badge variant="accent" size="xs" mono>{binaryAnalysis.arch} · {binaryAnalysis.bits}-bit · {binaryAnalysis.endian}</Badge>
-              <span class="meta-text mono tabular-nums">{formatBytes(binaryAnalysis.file_size)}</span>
-              {#if binaryAnalysis.entry_point}
-                <span class="meta-text mono">{$t('reLab.native.entryPoint')}: {binaryAnalysis.entry_point}</span>
-              {/if}
-            </div>
-
-            <div class="strip-spacer"></div>
-
-            <div class="mit-group">
-              <Badge variant={binaryAnalysis.mitigations?.pie ? 'success' : 'warning'} size="xs" mono>
-                {$t('reLab.native.mitigations.pie')}: {binaryAnalysis.mitigations?.pie ? 'ON' : 'OFF'}
-              </Badge>
-              <Badge variant={binaryAnalysis.mitigations?.nx ? 'success' : 'danger'} size="xs" mono>
-                {$t('reLab.native.mitigations.nx')}: {binaryAnalysis.mitigations?.nx ? 'ON' : 'OFF'}
-              </Badge>
-              <Badge variant={binaryAnalysis.mitigations?.canary ? 'success' : 'warning'} size="xs" mono>
-                {$t('reLab.native.mitigations.canary')}: {binaryAnalysis.mitigations?.canary ? 'ON' : 'OFF'}
-              </Badge>
-              <Badge
-                variant={binaryAnalysis.mitigations?.relro === 'full'
-                  ? 'success'
-                  : binaryAnalysis.mitigations?.relro === 'partial'
-                    ? 'warning'
-                    : 'danger'}
+        <!-- VIEW: ELF / Native Binary Inspector (Summary MetricStrip + Progressive Sub-Tabs) -->
+        <div class="mp-static-pane">
+          <MetricStrip compact items={elfMetricItems}>
+            <svelte:fragment slot="right">
+              <REHandoffBar
                 size="xs"
-                mono
-              >
-                {$t('reLab.native.mitigations.relro')}: {(binaryAnalysis.mitigations?.relro || 'unknown').toUpperCase()}
-              </Badge>
-              <Badge variant={binaryAnalysis.mitigations?.stripped ? 'warning' : 'info'} size="xs">
-                {binaryAnalysis.mitigations?.stripped
-                  ? $t('reLab.native.mitigations.stripped')
-                  : $t('reLab.native.mitigations.unstripped')}
-              </Badge>
-              {#if binaryAnalysis.elapsed_ms > 0}
-                <span class="meta-text mono tabular-nums">{formatDuration(binaryAnalysis.elapsed_ms)}</span>
-              {/if}
-              <Button variant="subtle" size="xs" icon="bookmark" on:click={pinBinarySummaryToNotes}>
-                {$t('reLab.native.inspector.pinNote')}
-              </Button>
-            </div>
-          </section>
-        {/if}
+                maxVisible={2}
+                actions={[
+                  {
+                    id: 'scan-deobf',
+                    label: $t('reLab.native.scanDeobfBtn'),
+                    icon: 'shield',
+                    primary: true,
+                    onClick: sendBinaryToProtectionScan,
+                  },
+                  {
+                    id: 'emu-unidbg',
+                    label: 'Unidbg',
+                    icon: 'play',
+                    primary: true,
+                    onClick: () => emulateFunctionIn('unidbg'),
+                  },
+                  {
+                    id: 'emu-qiling',
+                    label: 'Qiling',
+                    icon: 'cpu',
+                    onClick: () => emulateFunctionIn('qiling'),
+                  },
+                  {
+                    id: 'emu-angr',
+                    label: 'angr',
+                    icon: 'sparkles',
+                    onClick: () => emulateFunctionIn('angr'),
+                  },
+                  {
+                    id: 'pin-bin-note',
+                    label: $t('reLab.native.inspector.pinNote'),
+                    icon: 'bookmark',
+                    onClick: pinBinarySummaryToNotes,
+                  },
+                ]}
+              />
+            </svelte:fragment>
+          </MetricStrip>
 
-        <!-- Main Native SplitPane -->
-        <div class="pane-fill">
-          <SplitPane direction="horizontal" initialSize={36} minPrimary={22} minSecondary={42} storageKey="cap.relab.native.hsplit">
-            <!-- LEFT: Functions / Exports / Imports / Strings / XRefs -->
-            <div slot="primary" class="panel-col surface">
-              <div class="inner-tabs-bar">
-                <SegmentedTabs items={nativeLeftTabs} bind:active={nativeLeftTab} variant="underline" size="xs" />
-              </div>
+          <div class="mp-subtabs-bar">
+            <SegmentedTabs items={elfWorkspaceTabs} bind:active={elfViewTab} variant="underline" size="sm" />
+          </div>
 
-              <div class="list-toolbar">
-                <SearchInput bind:value={nativeSearch} placeholder={$t('reLab.native.searchPlaceholder')} size="xs" />
-                {#if nativeLeftTab === 'functions' || nativeLeftTab === 'exports'}
-                  <button
-                    type="button"
-                    class="filter-chip"
-                    class:active={nativeJniOnly}
-                    on:click={() => (nativeJniOnly = !nativeJniOnly)}
-                  >
-                    {$t('reLab.native.jniOnly')}
-                  </button>
-                {/if}
-              </div>
+          {#if elfViewTab === 'disasm'}
+            <!-- Main Native SplitPane (Full-Height Functions/Symbols + Disasm/Pseudo-C/XRefs) -->
+            <div class="pane-fill">
+              <SplitPane direction="horizontal" initialSize={36} minPrimary={22} minSecondary={42} storageKey="cap.relab.native.hsplit">
+                <!-- LEFT: Functions / Exports / Imports / Strings / XRefs -->
+                <div slot="primary" class="panel-col surface">
+                  <div class="inner-tabs-bar">
+                    <SegmentedTabs items={nativeLeftTabs} bind:active={nativeLeftTab} variant="underline" size="xs" />
+                  </div>
 
-              <div class="list-scroll">
-                {#if !binaryAnalysis}
-                  <EmptyState
-                    icon="cpu"
-                    title={$t('reLab.native.emptyLeftTitle')}
-                    description={$t('reLab.native.emptyLeftDesc')}
-                    compact
-                  />
-                {:else if filteredNativeItems.length === 0}
-                  <EmptyState
-                    icon="search"
-                    title={$t('reLab.native.emptyFilterTitle')}
-                    description={$t('reLab.native.emptyFilterDesc')}
-                    compact
-                  />
-                {:else if nativeLeftTab === 'functions'}
-                  {#each filteredNativeItems.slice(0, 500) as fn, idx (`${fn.addr}:${fn.name}:${idx}`)}
-                    <button
-                      type="button"
-                      class="sym-row"
-                      class:active={selectedFuncKey === fn.name || selectedFuncKey === fn.addr}
-                      on:click={() => inspectFunction(fn.addr || fn.name, fn.name)}
-                    >
-                      <span class="sym-addr mono tabular-nums">{fn.addr || formatHex(fn.offset)}</span>
-                      <span class="sym-name mono truncate" title={fn.name}>{fn.name}</span>
-                      {#if fn.is_jni}
-                        <Badge variant="purple" size="xs" mono>JNI</Badge>
-                      {/if}
-                      {#if fn.size > 0}
-                        <span class="sym-meta mono tabular-nums">{fn.size}B</span>
-                      {/if}
-                    </button>
-                  {/each}
-                {:else if nativeLeftTab === 'exports' || nativeLeftTab === 'imports'}
-                  {#each filteredNativeItems.slice(0, 500) as sym, idx (`${sym.addr}:${sym.name}:${idx}`)}
-                    <button
-                      type="button"
-                      class="sym-row"
-                      class:active={selectedFuncKey === sym.name}
-                      on:click={() => inspectFunction(sym.addr || sym.name, sym.name)}
-                    >
-                      <span class="sym-addr mono tabular-nums">{sym.addr || formatHex(sym.offset)}</span>
-                      <span class="sym-name mono truncate" title={sym.name}>{sym.name}</span>
-                      {#if sym.is_jni}
-                        <Badge variant="purple" size="xs" mono>JNI</Badge>
-                      {/if}
-                      {#if sym.library}
-                        <span class="sym-meta mono truncate">{sym.library}</span>
-                      {:else if sym.type}
-                        <span class="sym-meta mono">{sym.type}</span>
-                      {/if}
-                    </button>
-                  {/each}
-                {:else if nativeLeftTab === 'strings'}
-                  {#each filteredNativeItems.slice(0, 500) as st, idx (`${st.addr}:${st.offset}:${idx}`)}
-                    <button
-                      type="button"
-                      class="sym-row"
-                      on:click={() => copyText(st.value)}
-                    >
-                      <span class="sym-addr mono tabular-nums">{st.addr || formatHex(st.offset)}</span>
-                      <span class="sym-name mono truncate" title={st.value}>{st.value}</span>
-                      {#if st.section}
-                        <Badge variant="neutral" size="xs" mono>{st.section}</Badge>
-                      {/if}
-                    </button>
-                  {/each}
-                {:else}
-                  {#each filteredNativeItems.slice(0, 500) as xr, idx (`${xr.from}:${xr.to}:${idx}`)}
-                    <button
-                      type="button"
-                      class="sym-row xref-row"
-                      on:click={() => inspectFunction(xr.from || xr.to, xr.from_name || xr.from)}
-                    >
-                      <div class="xref-line mono">
-                        <span class="accent-txt">{xr.from_name || xr.from}</span>
-                        <Icon name="arrow-right" size={11} />
-                        <span>{xr.to_name || xr.to}</span>
-                      </div>
-                      {#if xr.opcode}
-                        <div class="xref-op mono truncate">{xr.opcode}</div>
-                      {/if}
-                    </button>
-                  {/each}
-                {/if}
-              </div>
-            </div>
+                  <div class="list-toolbar">
+                    <SearchInput bind:value={nativeSearch} placeholder={$t('reLab.native.searchPlaceholder')} size="xs" />
+                    {#if nativeLeftTab === 'functions' || nativeLeftTab === 'exports'}
+                      <button
+                        type="button"
+                        class="filter-chip"
+                        class:active={nativeJniOnly}
+                        on:click={() => (nativeJniOnly = !nativeJniOnly)}
+                      >
+                        {$t('reLab.native.jniOnly')}
+                      </button>
+                    {/if}
+                  </div>
 
-            <!-- RIGHT: Function Disassembly/Pseudo-C + Read-Only r2 Console -->
-            <div slot="secondary" class="panel-col">
-              <SplitPane direction="vertical" initialSize={66} minPrimary={30} minSecondary={22} storageKey="cap.relab.native.vsplit">
-                <!-- TOP: Disassembly + Pseudo-C Inspector -->
-                <div slot="primary" class="panel-col">
+                  <div class="list-scroll">
+                    {#if filteredNativeItems.length === 0}
+                      <EmptyState
+                        icon="search"
+                        title={$t('reLab.native.emptyFilterTitle')}
+                        description={$t('reLab.native.emptyFilterDesc')}
+                        compact
+                      />
+                    {:else if nativeLeftTab === 'functions'}
+                      {#each filteredNativeItems.slice(0, 500) as fn, idx (`${fn.addr}:${fn.name}:${idx}`)}
+                        <button
+                          type="button"
+                          class="sym-row"
+                          class:active={selectedFuncKey === fn.name || selectedFuncKey === fn.addr}
+                          on:click={() => inspectFunction(fn.addr || fn.name, fn.name)}
+                        >
+                          <span class="sym-addr mono tabular-nums">{fn.addr || formatHex(fn.offset)}</span>
+                          <span class="sym-name mono truncate" title={fn.name}>{fn.name}</span>
+                          {#if fn.is_jni}
+                            <Badge variant="purple" size="xs" mono>JNI</Badge>
+                          {/if}
+                          {#if fn.size > 0}
+                            <span class="sym-meta mono tabular-nums">{fn.size}B</span>
+                          {/if}
+                        </button>
+                      {/each}
+                    {:else if nativeLeftTab === 'exports' || nativeLeftTab === 'imports'}
+                      {#each filteredNativeItems.slice(0, 500) as sym, idx (`${sym.addr}:${sym.name}:${idx}`)}
+                        <button
+                          type="button"
+                          class="sym-row"
+                          class:active={selectedFuncKey === sym.name}
+                          on:click={() => inspectFunction(sym.addr || sym.name, sym.name)}
+                        >
+                          <span class="sym-addr mono tabular-nums">{sym.addr || formatHex(sym.offset)}</span>
+                          <span class="sym-name mono truncate" title={sym.name}>{sym.name}</span>
+                          {#if sym.is_jni}
+                            <Badge variant="purple" size="xs" mono>JNI</Badge>
+                          {/if}
+                          {#if sym.library}
+                            <span class="sym-meta mono truncate">{sym.library}</span>
+                          {:else if sym.type}
+                            <span class="sym-meta mono">{sym.type}</span>
+                          {/if}
+                        </button>
+                      {/each}
+                    {:else if nativeLeftTab === 'strings'}
+                      {#each filteredNativeItems.slice(0, 500) as st, idx (`${st.addr}:${st.offset}:${idx}`)}
+                        <button
+                          type="button"
+                          class="sym-row"
+                          on:click={() => copyText(st.value)}
+                        >
+                          <span class="sym-addr mono tabular-nums">{st.addr || formatHex(st.offset)}</span>
+                          <span class="sym-name mono truncate" title={st.value}>{st.value}</span>
+                          {#if st.section}
+                            <Badge variant="neutral" size="xs" mono>{st.section}</Badge>
+                          {/if}
+                        </button>
+                      {/each}
+                    {:else}
+                      {#each filteredNativeItems.slice(0, 500) as xr, idx (`${xr.from}:${xr.to}:${idx}`)}
+                        <button
+                          type="button"
+                          class="sym-row xref-row"
+                          on:click={() => inspectFunction(xr.from || xr.to, xr.from_name || xr.from)}
+                        >
+                          <div class="xref-line mono">
+                            <span class="accent-txt">{xr.from_name || xr.from}</span>
+                            <Icon name="arrow-right" size={11} />
+                            <span>{xr.to_name || xr.to}</span>
+                          </div>
+                          {#if xr.opcode}
+                            <div class="xref-op mono truncate">{xr.opcode}</div>
+                          {/if}
+                        </button>
+                      {/each}
+                    {/if}
+                  </div>
+                </div>
+
+                <!-- RIGHT: Full-Height Disassembly / Pseudo-C / XRefs Inspector -->
+                <div slot="secondary" class="panel-col">
                   <div class="pane-header">
                     <div class="ph-left">
                       {#if functionDetail}
@@ -6673,77 +6871,135 @@
                     {/if}
                   </div>
                 </div>
-
-                <!-- BOTTOM: Read-Only r2 Command Console -->
-                <div slot="secondary" class="panel-col surface">
-                  <div class="pane-header compact">
-                    <div class="ph-left">
-                      <Icon name="terminal" size={13} />
-                      <span class="ph-title">{$t('reLab.native.console.title')}</span>
-                      <div class="preset-chips">
-                        {#each R2_PRESETS as preset (preset)}
-                          <button
-                            type="button"
-                            class="preset-chip mono"
-                            disabled={!toolchain?.r2_ready || r2Running}
-                            on:click={() => runR2Command(preset)}
-                          >
-                            {preset}
-                          </button>
-                        {/each}
-                      </div>
-                    </div>
-                    <Button variant="ghost" size="xs" icon="trash" disabled={r2History.length === 0} on:click={() => (r2History = [])}>
-                      {$t('common.actions.clear')}
-                    </Button>
-                  </div>
-
-                  {#if !toolchain?.r2_ready}
-                    <div class="r2-guard-banner">
-                      <Icon name="info" size={13} />
-                      <span class="flex-1">{$t('reLab.native.console.r2MissingBanner')}</span>
-                      <Button variant="secondary" size="xs" icon="sliders" on:click={() => (showToolchainDrawer = true)}>
-                        {$t('reLab.native.console.configureR2Btn')}
-                      </Button>
-                    </div>
-                  {/if}
-
-                  <div class="r2-input-row">
-                    <span class="r2-prompt mono">r2&gt;</span>
-                    <input
-                      type="text"
-                      class="cap-input mono flex-1"
-                      bind:value={r2Cmd}
-                      disabled={!toolchain?.r2_ready}
-                      placeholder={$t('reLab.native.console.placeholder')}
-                      on:keydown={(e) => { if (e.key === 'Enter' && toolchain?.r2_ready) runR2Command() }}
-                    />
-                    <Button variant="primary" size="xs" icon="play" loading={r2Running} disabled={!toolchain?.r2_ready} on:click={() => runR2Command()}>
-                      {r2Running ? $t('reLab.native.console.running') : $t('reLab.native.console.runBtn')}
-                    </Button>
-                  </div>
-
-                  <div class="r2-output-scroll mono" bind:this={r2ConsoleEl}>
-                    {#if r2History.length === 0}
-                      <div class="r2-empty">{$t('reLab.native.console.emptyHint')}</div>
-                    {:else}
-                      {#each r2History as entry (entry.id)}
-                        <div class="r2-entry">
-                          <CodePayloadViewer
-                            title={`[0x00000000]> ${entry.cmd}${entry.elapsed_ms > 0 ? ` (${formatDuration(entry.elapsed_ms)})` : ''}`}
-                            content={entry.error || entry.output || '(empty)'}
-                            tone={entry.error ? 'error' : 'terminal'}
-                            maxHeight="220px"
-                            compact
-                          />
-                        </div>
-                      {/each}
-                    {/if}
-                  </div>
-                </div>
               </SplitPane>
             </div>
-          </SplitPane>
+          {:else if elfViewTab === 'mitigations' && binaryAnalysis}
+            <div class="scroll-workspace">
+              <div class="section-card cap-card">
+                <div class="card-head">
+                  <Icon name="cpu" size={13} />
+                  <strong class="mono">{binaryAnalysis.file_name}</strong>
+                  <Badge variant={binaryAnalysis.engine === 'radare2' ? 'success' : 'info'} size="xs" mono>{binaryAnalysis.engine}</Badge>
+                  <Badge variant="neutral" size="xs" mono>{binaryAnalysis.format}</Badge>
+                  <div class="strip-spacer"></div>
+                  {#if binaryAnalysis.elapsed_ms > 0}
+                    <span class="meta-text mono tabular-nums">{formatDuration(binaryAnalysis.elapsed_ms)}</span>
+                  {/if}
+                  <Button variant="subtle" size="xs" icon="bookmark" on:click={pinBinarySummaryToNotes}>
+                    {$t('reLab.native.inspector.pinNote')}
+                  </Button>
+                </div>
+                <div class="plist-kv-grid mono">
+                  <div><span class="meta-text">{$t('reLab.native.triage.elfMetrics.arch')}:</span> <span class="bold">{binaryAnalysis.arch} · {binaryAnalysis.bits}-bit · {binaryAnalysis.endian}</span></div>
+                  <div><span class="meta-text">{$t('reLab.native.entryPoint')}:</span> <span class="accent-txt">{binaryAnalysis.entry_point || '—'}</span></div>
+                  <div><span class="meta-text">Size:</span> <span class="tabular-nums">{formatBytes(binaryAnalysis.file_size)}</span></div>
+                  <div><span class="meta-text">{$t('reLab.native.triage.elfMetrics.functions')}:</span> <span class="tabular-nums">{nativeFunctions.length}</span></div>
+                </div>
+              </div>
+
+              <div class="section-card cap-card">
+                <div class="card-head">
+                  <Icon name="shield-check" size={13} />
+                  <span>{$t('reLab.native.triage.elfMetrics.mitigations')}</span>
+                </div>
+                <div class="chip-wrap">
+                  <Badge variant={binaryAnalysis.mitigations?.pie ? 'success' : 'warning'} size="xs" mono>
+                    {$t('reLab.native.mitigations.pie')}: {binaryAnalysis.mitigations?.pie ? 'ON' : 'OFF'}
+                  </Badge>
+                  <Badge variant={binaryAnalysis.mitigations?.nx ? 'success' : 'danger'} size="xs" mono>
+                    {$t('reLab.native.mitigations.nx')}: {binaryAnalysis.mitigations?.nx ? 'ON' : 'OFF'}
+                  </Badge>
+                  <Badge variant={binaryAnalysis.mitigations?.canary ? 'success' : 'warning'} size="xs" mono>
+                    {$t('reLab.native.mitigations.canary')}: {binaryAnalysis.mitigations?.canary ? 'ON' : 'OFF'}
+                  </Badge>
+                  <Badge
+                    variant={binaryAnalysis.mitigations?.relro === 'full'
+                      ? 'success'
+                      : binaryAnalysis.mitigations?.relro === 'partial'
+                        ? 'warning'
+                        : 'danger'}
+                    size="xs"
+                    mono
+                  >
+                    {$t('reLab.native.mitigations.relro')}: {(binaryAnalysis.mitigations?.relro || 'unknown').toUpperCase()}
+                  </Badge>
+                  <Badge variant={binaryAnalysis.mitigations?.stripped ? 'warning' : 'info'} size="xs">
+                    {binaryAnalysis.mitigations?.stripped
+                      ? $t('reLab.native.mitigations.stripped')
+                      : $t('reLab.native.mitigations.unstripped')}
+                  </Badge>
+                </div>
+              </div>
+            </div>
+          {:else}
+            <!-- Full-Height Read-Only r2 Command Console -->
+            <div class="panel-col surface pane-fill">
+              <div class="pane-header compact">
+                <div class="ph-left">
+                  <Icon name="terminal" size={13} />
+                  <span class="ph-title">{$t('reLab.native.console.title')}</span>
+                  <div class="preset-chips">
+                    {#each R2_PRESETS as preset (preset)}
+                      <button
+                        type="button"
+                        class="preset-chip mono"
+                        disabled={!toolchain?.r2_ready || r2Running}
+                        on:click={() => runR2Command(preset)}
+                      >
+                        {preset}
+                      </button>
+                    {/each}
+                  </div>
+                </div>
+                <Button variant="ghost" size="xs" icon="trash" disabled={r2History.length === 0} on:click={() => (r2History = [])}>
+                  {$t('common.actions.clear')}
+                </Button>
+              </div>
+
+              {#if !toolchain?.r2_ready}
+                <div class="r2-guard-banner">
+                  <Icon name="info" size={13} />
+                  <span class="flex-1">{$t('reLab.native.console.r2MissingBanner')}</span>
+                  <Button variant="secondary" size="xs" icon="sliders" on:click={() => (showToolchainDrawer = true)}>
+                    {$t('reLab.native.console.configureR2Btn')}
+                  </Button>
+                </div>
+              {/if}
+
+              <div class="r2-input-row">
+                <span class="r2-prompt mono">r2&gt;</span>
+                <input
+                  type="text"
+                  class="cap-input mono flex-1"
+                  bind:value={r2Cmd}
+                  disabled={!toolchain?.r2_ready}
+                  placeholder={$t('reLab.native.console.placeholder')}
+                  on:keydown={(e) => { if (e.key === 'Enter' && toolchain?.r2_ready) runR2Command() }}
+                />
+                <Button variant="primary" size="xs" icon="play" loading={r2Running} disabled={!toolchain?.r2_ready} on:click={() => runR2Command()}>
+                  {r2Running ? $t('reLab.native.console.running') : $t('reLab.native.console.runBtn')}
+                </Button>
+              </div>
+
+              <div class="r2-output-scroll mono" bind:this={r2ConsoleEl}>
+                {#if r2History.length === 0}
+                  <div class="r2-empty">{$t('reLab.native.console.emptyHint')}</div>
+                {:else}
+                  {#each r2History as entry (entry.id)}
+                    <div class="r2-entry">
+                      <CodePayloadViewer
+                        title={`[0x00000000]> ${entry.cmd}${entry.elapsed_ms > 0 ? ` (${formatDuration(entry.elapsed_ms)})` : ''}`}
+                        content={entry.error || entry.output || '(empty)'}
+                        tone={entry.error ? 'error' : 'terminal'}
+                        maxHeight="220px"
+                        compact
+                      />
+                    </div>
+                  {/each}
+                {/if}
+              </div>
+            </div>
+          {/if}
         </div>
         {/if}
       </div>
@@ -6753,6 +7009,102 @@
          ====================================================================== -->
     {:else if subTab === 'emulate'}
       <div class="subtab-pane">
+        <!-- Level-1 Emulation Entry Bar: Engine + Project + Run + Tucked Secondary Tools (ExecTrace, Auto-Stub, DeepTrace, Toolchain) -->
+        <section class="action-bar emu-entry-bar">
+          <SegmentedTabs
+            items={emuEngineSelectTabs}
+            active={projEngine}
+            variant="segmented"
+            size="xs"
+            on:change={(e) => {
+              projEngine = e.detail.id
+              projDirty = true
+            }}
+          />
+
+          <input
+            type="text"
+            class="cap-input ed-name"
+            bind:value={projName}
+            placeholder={$t('reLab.emulate.namePlaceholder')}
+            on:input={() => (projDirty = true)}
+          />
+          {#if projDirty}
+            <Badge variant="warning" size="xs" dot />
+          {/if}
+
+          {#if runningAutoHeal}
+            <Button variant="danger" size="xs" icon="square" on:click={cancelREAutoHeal}>
+              {$t('reLab.emulate.ai.stopAutoHeal')}
+            </Button>
+          {:else if !isJobRunning}
+            <Button variant="primary" size="xs" icon="play" loading={startingJob} on:click={startREJob}>
+              {startingJob ? $t('reLab.emulate.starting') : $t('reLab.emulate.runJob')}
+            </Button>
+            {#if canAutoHealEngine}
+              <Button
+                variant="secondary"
+                size="xs"
+                icon="sparkles"
+                title={$t('reLab.emulate.ai.autoHealTitle')}
+                on:click={() => executeREAutoHealLoop(3, $locale || 'en', true)}
+              >
+                {$t('reLab.emulate.ai.autoHealBtn')}
+              </Button>
+            {/if}
+          {:else}
+            <Button variant="danger" size="xs" icon="square" on:click={cancelREJob}>
+              {$t('reLab.emulate.cancelJob')}
+            </Button>
+          {/if}
+
+          <div class="strip-spacer"></div>
+
+          <!-- Tucked Secondary Controls: ExecTrace & Taint | Auto-Stub | From DeepTrace | Toolchain -->
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="activity"
+            on:click={() => goSubTab('exectrace')}
+          >
+            {$t('reLab.tabs.exectrace')}
+            {#if traceSessions.length > 0}
+              <Badge variant="accent" size="xs" mono>{traceSessions.length}</Badge>
+            {/if}
+          </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="sparkles"
+            active={showAutoStubDrawer}
+            on:click={openAutoStubAssistant}
+          >
+            {$t('reLab.emulate.autoStub.btn')}
+          </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="git-branch"
+            active={showTraceGenDrawer}
+            on:click={openTraceGenDrawer}
+          >
+            {$t('reLab.emulate.fromTraceBtn')}
+          </Button>
+          <Button
+            variant="secondary"
+            size="xs"
+            icon="sliders"
+            iconRight={showToolchainDrawer ? 'chevron-up' : 'chevron-down'}
+            active={showToolchainDrawer}
+            title={toolchainSummaryTooltip}
+            on:click={() => (showToolchainDrawer = !showToolchainDrawer)}
+          >
+            <span class="tc-btn-dot" class:all-ok={toolchainReadyCount === toolchainPills.length}></span>
+            <span>{$t('ui.toolchain')}</span>
+            <span class="mono tabular-nums">{toolchainReadyCount}/{toolchainPills.length}</span>
+          </Button>
+        </section>
+
         <!-- Optional Drawer: Generate Harness from DeepTrace -->
         <div class="sub-drawer-wrap" class:is-open={showTraceGenDrawer}>
           <CollapsibleDrawer
@@ -7056,22 +7408,6 @@
                 <!-- TOP: Project Config & CodeEditor -->
                 <div slot="primary" class="panel-col">
                   <div class="editor-header">
-                    <input
-                      type="text"
-                      class="cap-input ed-name"
-                      bind:value={projName}
-                      placeholder={$t('reLab.emulate.namePlaceholder')}
-                      on:input={() => (projDirty = true)}
-                    />
-                    <select class="cap-input ed-cat mono" bind:value={projEngine} on:change={() => (projDirty = true)}>
-                      <option value="unidbg">unidbg</option>
-                      <option value="qiling">qiling</option>
-                      <option value="angr">angr</option>
-                      <option value="radare2">radare2</option>
-                    </select>
-                    {#if projDirty}
-                      <Badge variant="warning" size="xs">●</Badge>
-                    {/if}
                     <Button
                       variant="ghost"
                       size="xs"
@@ -7080,6 +7416,22 @@
                       on:click={() => (showConfigStrip = !showConfigStrip)}
                     >
                       {$t('reLab.emulate.configToggle')}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      icon="sliders"
+                      iconRight={showEmuAdvanced ? 'chevron-up' : 'chevron-down'}
+                      active={showEmuAdvanced || emuAdvancedCount > 0}
+                      on:click={() => {
+                        if (!showConfigStrip) showConfigStrip = true
+                        showEmuAdvanced = !showEmuAdvanced
+                      }}
+                    >
+                      {$t('ui.advancedOptions')}
+                      {#if emuAdvancedCount > 0}
+                        <Badge variant="accent" size="xs" mono>{emuAdvancedCount}</Badge>
+                      {/if}
                     </Button>
                     <div class="strip-spacer"></div>
                     <Button variant="ghost" size="xs" icon="copy" on:click={() => copyText(projCode)}>
@@ -7105,30 +7457,6 @@
                     >
                       {$t('reLab.emulate.promoteBtn')}
                     </Button>
-                    {#if runningAutoHeal}
-                      <Button variant="danger" size="xs" icon="square" on:click={cancelREAutoHeal}>
-                        {$t('reLab.emulate.ai.stopAutoHeal')}
-                      </Button>
-                    {:else if !isJobRunning}
-                      <Button variant="primary" size="xs" icon="play" loading={startingJob} on:click={startREJob}>
-                        {startingJob ? $t('reLab.emulate.starting') : $t('reLab.emulate.runJob')}
-                      </Button>
-                      {#if canAutoHealEngine}
-                        <Button
-                          variant="secondary"
-                          size="xs"
-                          icon="sparkles"
-                          title={$t('reLab.emulate.ai.autoHealTitle')}
-                          on:click={() => executeREAutoHealLoop(3, $locale || 'en', true)}
-                        >
-                          {$t('reLab.emulate.ai.autoHealBtn')}
-                        </Button>
-                      {/if}
-                    {:else}
-                      <Button variant="danger" size="xs" icon="square" on:click={cancelREJob}>
-                        {$t('reLab.emulate.cancelJob')}
-                      </Button>
-                    {/if}
                   </div>
 
                   {#if showConfigStrip}
@@ -7184,21 +7512,6 @@
                           <input type="text" class="cap-input mono" bind:value={projTargetAddr} on:input={() => (projDirty = true)} placeholder="0x1000" />
                         </label>
                       {/if}
-                      <div class="c-field adv-toggle-cell">
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          icon="sliders"
-                          iconRight={showEmuAdvanced ? 'chevron-up' : 'chevron-down'}
-                          active={showEmuAdvanced || emuAdvancedCount > 0}
-                          on:click={() => (showEmuAdvanced = !showEmuAdvanced)}
-                        >
-                          {$t('ui.advancedOptions')}
-                          {#if emuAdvancedCount > 0}
-                            <Badge variant="accent" size="xs" mono>{emuAdvancedCount}</Badge>
-                          {/if}
-                        </Button>
-                      </div>
                     </div>
 
                     {#if showEmuAdvanced}
@@ -7516,6 +7829,22 @@
               {searchingJadx ? $t('reLab.jadx.searching') : $t('reLab.jadx.searchBtn')}
             </Button>
           {/if}
+
+          <div class="strip-spacer"></div>
+
+          <Button
+            variant="secondary"
+            size="xs"
+            icon="sliders"
+            iconRight={showToolchainDrawer ? 'chevron-up' : 'chevron-down'}
+            active={showToolchainDrawer}
+            title={toolchainSummaryTooltip}
+            on:click={() => (showToolchainDrawer = !showToolchainDrawer)}
+          >
+            <span class="tc-btn-dot" class:all-ok={toolchainReadyCount === toolchainPills.length}></span>
+            <span>{$t('ui.toolchain')}</span>
+            <span class="mono tabular-nums">{toolchainReadyCount}/{toolchainPills.length}</span>
+          </Button>
         </section>
 
         <!-- JADX Workspace Metadata Strip -->
@@ -9398,6 +9727,10 @@
       <div class="subtab-pane">
         <!-- Top Actions Bar -->
         <section class="action-bar">
+          <Button variant="secondary" size="xs" icon="chevron-left" on:click={() => goSubTab('emulate')}>
+            {$t('reLab.emulate.backToEmulate')}
+          </Button>
+          <span class="v-sep"></span>
           <Button
             variant="primary"
             size="sm"
@@ -9469,6 +9802,19 @@
               ]}
             />
           {/if}
+          <Button
+            variant="secondary"
+            size="xs"
+            icon="sliders"
+            iconRight={showToolchainDrawer ? 'chevron-up' : 'chevron-down'}
+            active={showToolchainDrawer}
+            title={toolchainSummaryTooltip}
+            on:click={() => (showToolchainDrawer = !showToolchainDrawer)}
+          >
+            <span class="tc-btn-dot" class:all-ok={toolchainReadyCount === toolchainPills.length}></span>
+            <span>{$t('ui.toolchain')}</span>
+            <span class="mono tabular-nums">{toolchainReadyCount}/{toolchainPills.length}</span>
+          </Button>
         </section>
 
         <!-- Drawer: Import Execution Trace -->
@@ -10522,6 +10868,43 @@
       <div class="subtab-pane">
         <!-- MODE 1: CyberChef-Style Composable Crypto Pipeline -->
         {#if cryptoMode === 'pipeline'}
+          <!-- Collapsible Export Runnable Code Drawer (Python / Go / JS / Frida) -->
+          <div class="sub-drawer-wrap" class:is-open={showCryptoExportDrawer}>
+            <CollapsibleDrawer
+              bind:open={showCryptoExportDrawer}
+              title={$t('reLab.cryptolab.pipeline.exportCodeTitle')}
+              icon="code"
+              maxHeight="46vh"
+              compact
+            >
+              <svelte:fragment slot="headerActions">
+                <SegmentedTabs items={cryptoLangTabs} bind:active={cryptoExportLang} variant="segmented" size="xs" />
+                <Button variant="primary" size="xs" icon="code" loading={exportingCryptoCode} disabled={cryptoSteps.length === 0} on:click={exportCryptoRecipeCode}>
+                  {exportingCryptoCode ? $t('reLab.cryptolab.pipeline.exportingCode') : $t('reLab.cryptolab.pipeline.exportCodeBtn')}
+                </Button>
+              </svelte:fragment>
+
+              {#if cryptoExportedCode}
+                <CodePayloadViewer
+                  language={cryptoExportLang}
+                  content={cryptoExportedCode}
+                  filename={cryptoExportFilename}
+                  searchable={true}
+                  maxHeight="260px"
+                  compact
+                >
+                  <svelte:fragment slot="actions">
+                    <Button variant="secondary" size="xs" icon="save" on:click={saveExportedCryptoCode}>
+                      {$t('reLab.cryptolab.pipeline.saveCodeBtn')}
+                    </Button>
+                  </svelte:fragment>
+                </CodePayloadViewer>
+              {:else}
+                <div class="card-empty">{$t('reLab.cryptolab.pipeline.emptyRecipe')}</div>
+              {/if}
+            </CollapsibleDrawer>
+          </div>
+
           <div class="pane-fill">
             <SplitPane direction="horizontal" initialSize={40} minPrimary={28} minSecondary={42} storageKey="cap.relab.crypto.hsplit">
               <!-- LEFT: Operations Catalog + Interactive Step Stack -->
@@ -10846,97 +11229,34 @@
                     {/if}
                   </div>
                 {/if}
-
-                <!-- Export Runnable Recipe Code (Python / Go / JS / Frida) -->
-                {#if cryptoSteps.length > 0}
-                  <div class="section-card cap-card">
-                    <div class="card-head">
-                      <Icon name="code" size={13} />
-                      <span>{$t('reLab.cryptolab.pipeline.exportCodeTitle')}</span>
-                      <div class="strip-spacer"></div>
-                      <SegmentedTabs items={cryptoLangTabs} bind:active={cryptoExportLang} variant="segmented" size="xs" />
-                      <Button variant="primary" size="xs" icon="code" loading={exportingCryptoCode} on:click={exportCryptoRecipeCode}>
-                        {exportingCryptoCode ? $t('reLab.cryptolab.pipeline.exportingCode') : $t('reLab.cryptolab.pipeline.exportCodeBtn')}
-                      </Button>
-                    </div>
-
-                    {#if cryptoExportedCode}
-                      <CodePayloadViewer
-                        language={cryptoExportLang}
-                        content={cryptoExportedCode}
-                        filename={cryptoExportFilename}
-                        searchable={true}
-                        maxHeight="260px"
-                        compact
-                      >
-                        <svelte:fragment slot="actions">
-                          <Button variant="secondary" size="xs" icon="save" on:click={saveExportedCryptoCode}>
-                            {$t('reLab.cryptolab.pipeline.saveCodeBtn')}
-                          </Button>
-                        </svelte:fragment>
-                      </CodePayloadViewer>
-                    {/if}
-                  </div>
-                {/if}
               </div>
             </SplitPane>
           </div>
 
         <!-- MODE 2: Schema-less Protobuf Wire Inspector & Editor -->
         {:else if cryptoMode === 'protobuf'}
-          <div class="scroll-workspace">
-            <div class="section-card cap-card">
-              <div class="card-head">
-                <Icon name="database" size={13} />
-                <span>{$t('reLab.cryptolab.protobuf.title')}</span>
-                <div class="strip-spacer"></div>
-                <Button variant="secondary" size="xs" icon="diff" active={showProtoDiff} on:click={() => (showProtoDiff = !showProtoDiff)}>
-                  {$t('reLab.cryptolab.protobuf.diffToggleBtn')}
+          <!-- Collapsible Protobuf Structural Diff Drawer -->
+          <div class="sub-drawer-wrap" class:is-open={showProtoDiff}>
+            <CollapsibleDrawer
+              bind:open={showProtoDiff}
+              title={$t('reLab.cryptolab.protobuf.diffTitle')}
+              icon="diff"
+              maxHeight="52vh"
+              compact
+            >
+              <svelte:fragment slot="headerActions">
+                <Button variant="ghost" size="xs" disabled={!protoInput.trim()} on:click={() => (protoDiffHexA = protoInput.trim())}>
+                  {$t('reLab.cryptolab.protobuf.diffUseCurrentA')}
                 </Button>
-              </div>
-              <p class="sub-copy">{$t('reLab.cryptolab.protobuf.subtitle')}</p>
-              <textarea
-                class="cap-textarea mono"
-                rows="3"
-                bind:value={protoInput}
-                placeholder={$t('reLab.cryptolab.protobuf.inputPlaceholder')}
-              ></textarea>
-              <div class="drawer-foot">
-                <label class="inline-field">
-                  <span class="meta-text">{$t('reLab.cryptolab.protobuf.wireTypeLabel')}:</span>
-                  <select class="cap-input mono proto-wt-sel" bind:value={newProtoWireType}>
-                    <option value={0}>0: varint</option>
-                    <option value={1}>1: 64-bit</option>
-                    <option value={2}>2: bytes/string</option>
-                    <option value={5}>5: 32-bit</option>
-                  </select>
-                </label>
-                <Button variant="secondary" size="xs" icon="plus" on:click={() => addProtoField(null, newProtoWireType)}>
-                  {$t('reLab.cryptolab.protobuf.addFieldBtn')}
+                <Button variant="ghost" size="xs" disabled={!protoEncodedHex} on:click={() => (protoDiffHexB = protoEncodedHex)}>
+                  {$t('reLab.cryptolab.protobuf.diffUseEncodedB')}
                 </Button>
-                <div class="strip-spacer"></div>
-                <Button variant="secondary" size="xs" icon="code" loading={encodingProto} disabled={!protoTree} on:click={encodeProtobuf}>
-                  {encodingProto ? $t('reLab.cryptolab.protobuf.encoding') : $t('reLab.cryptolab.protobuf.encodeBtn')}
+                <Button variant="primary" size="xs" icon="diff" loading={diffingProto} disabled={!protoDiffHexA.trim() || !protoDiffHexB.trim()} on:click={diffProtobufPayloads}>
+                  {diffingProto ? $t('reLab.cryptolab.protobuf.diffRunning') : $t('reLab.cryptolab.protobuf.diffRunBtn')}
                 </Button>
-                <Button variant="primary" size="xs" icon="search" loading={decodingProto} disabled={!protoInput.trim()} on:click={decodeProtobuf}>
-                  {decodingProto ? $t('reLab.cryptolab.protobuf.decoding') : $t('reLab.cryptolab.protobuf.decodeBtn')}
-                </Button>
-              </div>
-            </div>
+              </svelte:fragment>
 
-            {#if showProtoDiff}
-              <div class="section-card cap-card">
-                <div class="card-head">
-                  <Icon name="diff" size={13} />
-                  <span>{$t('reLab.cryptolab.protobuf.diffTitle')}</span>
-                  <div class="strip-spacer"></div>
-                  <Button variant="ghost" size="xs" disabled={!protoInput.trim()} on:click={() => (protoDiffHexA = protoInput.trim())}>
-                    {$t('reLab.cryptolab.protobuf.diffUseCurrentA')}
-                  </Button>
-                  <Button variant="ghost" size="xs" disabled={!protoEncodedHex} on:click={() => (protoDiffHexB = protoEncodedHex)}>
-                    {$t('reLab.cryptolab.protobuf.diffUseEncodedB')}
-                  </Button>
-                </div>
+              <div class="drawer-stack">
                 <div class="form-grid two-col">
                   <label class="d-field">
                     <span>{$t('reLab.cryptolab.protobuf.diffHexA')}</span>
@@ -10946,12 +11266,6 @@
                     <span>{$t('reLab.cryptolab.protobuf.diffHexB')}</span>
                     <textarea class="cap-textarea mono" rows="3" bind:value={protoDiffHexB} placeholder="089701120774657374696e67"></textarea>
                   </label>
-                </div>
-                <div class="drawer-foot">
-                  <div class="strip-spacer"></div>
-                  <Button variant="primary" size="xs" icon="diff" loading={diffingProto} disabled={!protoDiffHexA.trim() || !protoDiffHexB.trim()} on:click={diffProtobufPayloads}>
-                    {diffingProto ? $t('reLab.cryptolab.protobuf.diffRunning') : $t('reLab.cryptolab.protobuf.diffRunBtn')}
-                  </Button>
                 </div>
 
                 {#if protoDiffResult}
@@ -11011,7 +11325,36 @@
                   />
                 {/if}
               </div>
-            {/if}
+            </CollapsibleDrawer>
+          </div>
+
+          <div class="scroll-workspace">
+            <div class="section-card cap-card">
+              <div class="card-head">
+                <Icon name="database" size={13} />
+                <span>{$t('reLab.cryptolab.protobuf.title')}</span>
+                <div class="strip-spacer"></div>
+                <label class="inline-field">
+                  <span class="meta-text">{$t('reLab.cryptolab.protobuf.wireTypeLabel')}:</span>
+                  <select class="cap-input mono proto-wt-sel" bind:value={newProtoWireType}>
+                    <option value={0}>0: varint</option>
+                    <option value={1}>1: 64-bit</option>
+                    <option value={2}>2: bytes/string</option>
+                    <option value={5}>5: 32-bit</option>
+                  </select>
+                </label>
+                <Button variant="secondary" size="xs" icon="plus" on:click={() => addProtoField(null, newProtoWireType)}>
+                  {$t('reLab.cryptolab.protobuf.addFieldBtn')}
+                </Button>
+              </div>
+              <p class="sub-copy">{$t('reLab.cryptolab.protobuf.subtitle')}</p>
+              <textarea
+                class="cap-textarea mono"
+                rows="3"
+                bind:value={protoInput}
+                placeholder={$t('reLab.cryptolab.protobuf.inputPlaceholder')}
+              ></textarea>
+            </div>
 
             {#if protoEncodedHex}
               <CodePayloadViewer
@@ -11324,128 +11667,121 @@
               </div>
             {/if}
 
-            <!-- Fault-Injection Script Generator -->
-            <div class="section-card cap-card">
-              <div class="card-head">
-                <Icon name="code" size={13} />
-                <span>{$t('reLab.cryptolab.dfa.scriptTitle')}</span>
-                <div class="strip-spacer"></div>
-                <SegmentedTabs items={dfaEngineTabs} bind:active={dfaScriptEngine} variant="segmented" size="xs" />
-              </div>
+            <!-- Collapsible Fault-Injection Script Generator Drawer -->
+            <div class="sub-drawer-wrap" class:is-open={showDfaScriptDrawer}>
+              <CollapsibleDrawer
+                bind:open={showDfaScriptDrawer}
+                title={$t('reLab.cryptolab.dfa.scriptTitle')}
+                icon="code"
+                maxHeight="54vh"
+                compact
+              >
+                <svelte:fragment slot="headerActions">
+                  <SegmentedTabs items={dfaEngineTabs} bind:active={dfaScriptEngine} variant="segmented" size="xs" />
+                  <Button variant="primary" size="xs" icon="sparkles" loading={generatingDfaScript} on:click={generateDfaScript}>
+                    {$t('reLab.cryptolab.dfa.generateBtn')}
+                  </Button>
+                </svelte:fragment>
 
-              <div class="drawer-grid four-col">
-                <div class="d-field">
-                  <span>{$t('reLab.cryptolab.dfa.fields.binaryPath')}</span>
-                  <PathPickerInput
-                    bind:value={dfaScriptCfg.binary_path}
-                    mode="file"
-                    size="xs"
-                    icon="file-code"
-                    exts={['so', 'elf']}
-                    placeholder="/path/to/libwbaes.so"
-                  />
-                </div>
-                {#if dfaScriptEngine === 'unidbg'}
-                  <div class="d-field">
-                    <span>{$t('reLab.cryptolab.dfa.fields.apkPath')}</span>
-                    <PathPickerInput
-                      bind:value={dfaScriptCfg.apk_path}
-                      mode="apk"
-                      size="xs"
-                      icon="box"
-                      exts={['apk', 'xapk']}
-                      placeholder="/path/to/app.apk"
-                      {caseApkPath}
-                    />
+                <div class="drawer-stack">
+                  <div class="drawer-grid four-col">
+                    <div class="d-field">
+                      <span>{$t('reLab.cryptolab.dfa.fields.binaryPath')}</span>
+                      <PathPickerInput
+                        bind:value={dfaScriptCfg.binary_path}
+                        mode="file"
+                        size="xs"
+                        icon="file-code"
+                        exts={['so', 'elf']}
+                        placeholder="/path/to/libwbaes.so"
+                      />
+                    </div>
+                    {#if dfaScriptEngine === 'unidbg'}
+                      <div class="d-field">
+                        <span>{$t('reLab.cryptolab.dfa.fields.apkPath')}</span>
+                        <PathPickerInput
+                          bind:value={dfaScriptCfg.apk_path}
+                          mode="apk"
+                          size="xs"
+                          icon="box"
+                          exts={['apk', 'xapk']}
+                          placeholder="/path/to/app.apk"
+                          {caseApkPath}
+                        />
+                      </div>
+                      <label class="d-field">
+                        <span>{$t('reLab.cryptolab.dfa.fields.targetClass')}</span>
+                        <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.target_class} placeholder="com/example/Whitebox" />
+                      </label>
+                      <label class="d-field">
+                        <span>{$t('reLab.cryptolab.dfa.fields.targetMethod')}</span>
+                        <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.target_method} placeholder="encrypt" />
+                      </label>
+                    {:else}
+                      <div class="d-field">
+                        <span>{$t('reLab.cryptolab.dfa.fields.rootfs')}</span>
+                        <PathPickerInput
+                          bind:value={dfaScriptCfg.rootfs}
+                          mode="dir"
+                          size="xs"
+                          icon="folder"
+                          placeholder="./rootfs/arm64_linux"
+                        />
+                      </div>
+                      <label class="d-field">
+                        <span>{$t('reLab.cryptolab.dfa.fields.targetSymbol')}</span>
+                        <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.target_symbol} placeholder="wb_aes_encrypt" />
+                      </label>
+                      <label class="d-field">
+                        <span>{$t('reLab.cryptolab.dfa.fields.targetAddr')}</span>
+                        <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.target_addr} placeholder="0x1000" />
+                      </label>
+                    {/if}
+                    <label class="d-field">
+                      <span>{$t('reLab.cryptolab.dfa.fields.faultHookAddr')}</span>
+                      <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.fault_hook_addr} placeholder="0x12a40" />
+                    </label>
+                    <label class="d-field">
+                      <span>{$t('reLab.cryptolab.dfa.fields.stateBufReg')}</span>
+                      <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.state_buf_reg} placeholder="x0" />
+                    </label>
+                    <label class="d-field">
+                      <span>{$t('reLab.cryptolab.dfa.fields.faultXor')}</span>
+                      <input type="number" class="cap-input mono" bind:value={dfaScriptCfg.fault_xor} min="1" max="255" />
+                    </label>
+                    <label class="d-field">
+                      <span>{$t('reLab.cryptolab.dfa.fields.faultsPerByte')}</span>
+                      <input type="number" class="cap-input mono" bind:value={dfaScriptCfg.faults_per_byte} min="1" max="32" />
+                    </label>
                   </div>
-                  <label class="d-field">
-                    <span>{$t('reLab.cryptolab.dfa.fields.targetClass')}</span>
-                    <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.target_class} placeholder="com/example/Whitebox" />
-                  </label>
-                  <label class="d-field">
-                    <span>{$t('reLab.cryptolab.dfa.fields.targetMethod')}</span>
-                    <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.target_method} placeholder="encrypt" />
-                  </label>
-                {:else}
-                  <div class="d-field">
-                    <span>{$t('reLab.cryptolab.dfa.fields.rootfs')}</span>
-                    <PathPickerInput
-                      bind:value={dfaScriptCfg.rootfs}
-                      mode="dir"
-                      size="xs"
-                      icon="folder"
-                      placeholder="./rootfs/arm64_linux"
-                    />
-                  </div>
-                  <label class="d-field">
-                    <span>{$t('reLab.cryptolab.dfa.fields.targetSymbol')}</span>
-                    <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.target_symbol} placeholder="wb_aes_encrypt" />
-                  </label>
-                  <label class="d-field">
-                    <span>{$t('reLab.cryptolab.dfa.fields.targetAddr')}</span>
-                    <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.target_addr} placeholder="0x1000" />
-                  </label>
-                {/if}
-                <label class="d-field">
-                  <span>{$t('reLab.cryptolab.dfa.fields.faultHookAddr')}</span>
-                  <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.fault_hook_addr} placeholder="0x12a40" />
-                </label>
-                <label class="d-field">
-                  <span>{$t('reLab.cryptolab.dfa.fields.stateBufReg')}</span>
-                  <input type="text" class="cap-input mono" bind:value={dfaScriptCfg.state_buf_reg} placeholder="x0" />
-                </label>
-                <label class="d-field">
-                  <span>{$t('reLab.cryptolab.dfa.fields.faultXor')}</span>
-                  <input type="number" class="cap-input mono" bind:value={dfaScriptCfg.fault_xor} min="1" max="255" />
-                </label>
-                <label class="d-field">
-                  <span>{$t('reLab.cryptolab.dfa.fields.faultsPerByte')}</span>
-                  <input type="number" class="cap-input mono" bind:value={dfaScriptCfg.faults_per_byte} min="1" max="32" />
-                </label>
-              </div>
 
-              <div class="drawer-foot">
-                <div class="strip-spacer"></div>
-                {#if dfaGeneratedScript}
-                  <REHandoffBar
-                    size="xs"
-                    maxVisible={2}
-                    actions={[
-                      {
-                        id: 'dfa-load-emu',
-                        label: $t('reLab.cryptolab.dfa.loadEmuBtn'),
-                        icon: 'play',
-                        tone: 'success',
-                        primary: true,
-                        onClick: loadDfaScriptIntoEmulation,
-                      },
-                    ]}
-                  />
-                {/if}
-                <Button variant="primary" size="xs" icon="sparkles" loading={generatingDfaScript} on:click={generateDfaScript}>
-                  {$t('reLab.cryptolab.dfa.generateBtn')}
-                </Button>
-              </div>
-
-              {#if dfaGeneratedScript}
-                <div class="collector-preview">
-                  <CodePayloadViewer
-                    title={dfaGeneratedScript.title}
-                    language={dfaGeneratedScript.engine || dfaScriptEngine}
-                    content={dfaGeneratedScript.code || ''}
-                    filename={dfaGeneratedScript.file_name || 'dfa_fault.txt'}
-                    maxHeight="240px"
-                    compact
-                  />
-                  {#if dfaGeneratedScript.notes?.length}
-                    <div class="cp-steps">
-                      {#each dfaGeneratedScript.notes as n, idx (idx)}
-                        <div>• {n}</div>
-                      {/each}
+                  {#if dfaGeneratedScript}
+                    <div class="collector-preview">
+                      <CodePayloadViewer
+                        title={dfaGeneratedScript.title}
+                        language={dfaGeneratedScript.engine || dfaScriptEngine}
+                        content={dfaGeneratedScript.code || ''}
+                        filename={dfaGeneratedScript.file_name || 'dfa_fault.txt'}
+                        maxHeight="240px"
+                        compact
+                      >
+                        <svelte:fragment slot="actions">
+                          <Button variant="primary" size="xs" icon="play" on:click={loadDfaScriptIntoEmulation}>
+                            {$t('reLab.cryptolab.dfa.loadEmuBtn')}
+                          </Button>
+                        </svelte:fragment>
+                      </CodePayloadViewer>
+                      {#if dfaGeneratedScript.notes?.length}
+                        <div class="cp-steps">
+                          {#each dfaGeneratedScript.notes as n, idx (idx)}
+                            <div>• {n}</div>
+                          {/each}
+                        </div>
+                      {/if}
                     </div>
                   {/if}
                 </div>
-              {/if}
+              </CollapsibleDrawer>
             </div>
           </div>
         {/if}
@@ -13456,5 +13792,89 @@
   .mp-asar-viewer-col :global(.viewer-body) {
     flex: 1;
     min-height: 0;
+  }
+
+  /* ==================== Progressive Disclosure: Smart Binary Triage & Emulate Entry ==================== */
+  .format-override-wrap {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+
+  .emu-entry-bar {
+    gap: 8px;
+  }
+
+  .native-empty-stage {
+    justify-content: center;
+    align-items: center;
+    padding: 24px 16px;
+  }
+
+  .triage-cta-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 6px;
+  }
+
+  .triage-case-name {
+    opacity: 0.85;
+    font-size: 11px;
+    margin-left: 3px;
+  }
+
+  .triage-format-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(220px, 280px));
+    gap: 8px;
+    margin-top: 14px;
+    width: 100%;
+    max-width: 580px;
+  }
+
+  .triage-format-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color var(--transition-fast), background var(--transition-fast);
+  }
+
+  .triage-format-card:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-hover);
+  }
+
+  .triage-format-card.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .tf-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .triage-format-card.active .tf-head {
+    color: var(--accent);
+  }
+
+  .tf-desc {
+    margin: 0;
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.4;
   }
 </style>

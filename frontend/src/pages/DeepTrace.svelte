@@ -81,6 +81,7 @@
   let apkPath = ''
   let forceRefresh = false
   let configExpanded = false
+  let showTraceOptions = false
   let toolsMenuOpen = false
 
   let selectedSerial = ''
@@ -1615,6 +1616,7 @@
   $: totalDexEvidenceCount = (result?.dex_xrefs?.length || 0) + (result?.dex_strings?.length || 0)
   $: graphCount = report?.graph?.nodes?.length || result?.call_graph?.length || 0
   $: showFullConfig = !result || configExpanded
+  $: activeTraceOptionCount = (apkPath.trim() ? 1 : 0) + (forceRefresh ? 1 : 0)
   $: toolsReadyCount = toolsStatus ? [toolsStatus.adb, toolsStatus.jadx, toolsStatus.r2].filter(Boolean).length : 0
   $: toolchainTooltip = buildToolchainTooltip(toolsStatus, checkingTools, $t)
   $: summaryMethod = selectedFlow?.method || report?.request_anatomy?.method || ''
@@ -1779,109 +1781,107 @@
         </div>
       </div>
     {:else}
-      <!-- Flow / Package / Primary CTA Grid -->
-      <div class="config-grid">
-        <div class="field flow-field">
-          <div class="field-head">
-            <label class="field-label" for="trace-flow-select">{$t('tools.deepTrace.capturedFlow')}</label>
-            <button
-              type="button"
-              class="inline-link"
-              on:click={() => loadFlows(true)}
-              disabled={loadingFlows}
-              title={$t('tools.deepTrace.refreshFlowsTitle')}
-            >
-              <Icon name="refresh" size={11} />
-              <span>{loadingFlows ? $t('tools.deepTrace.refreshing') : $t('tools.deepTrace.availableCount', { count: totalFlowCount || flows.length })}</span>
-            </button>
+      <!-- Crisp 1-Line Target + Flow + Run DeepTrace Bar -->
+      <div class="trace-entry-bar">
+        <div class="entry-flow-group">
+          <div class="entry-flow-picker">
+            <FlowSearchPicker
+              id="trace-flow-select"
+              {flows}
+              bind:selectedFlowId
+              {selectedFlow}
+              totalCount={totalFlowCount || flows.length}
+              disabled={tracing}
+              loading={loadingFlows}
+              placeholder={$t('tools.deepTrace.selectFlowPlaceholder')}
+              onSearch={handleFlowSearch}
+              on:select={(e) => {
+                if (e.detail?.flow) selectedFlowObj = e.detail.flow
+              }}
+            />
           </div>
-          <FlowSearchPicker
-            id="trace-flow-select"
-            {flows}
-            bind:selectedFlowId
-            {selectedFlow}
-            totalCount={totalFlowCount || flows.length}
-            disabled={tracing}
+          <Button
+            variant="ghost"
+            size="xs"
+            icon="refresh"
+            iconOnly
             loading={loadingFlows}
-            placeholder={$t('tools.deepTrace.selectFlowPlaceholder')}
-            onSearch={handleFlowSearch}
-            on:select={(e) => {
-              if (e.detail?.flow) selectedFlowObj = e.detail.flow
-            }}
+            disabled={loadingFlows}
+            title={`${$t('tools.deepTrace.refreshFlowsTitle')} (${$t('tools.deepTrace.availableCount', { count: totalFlowCount || flows.length })})`}
+            on:click={() => loadFlows(true)}
           />
         </div>
 
-        <div class="field pkg-field">
-          <div class="field-head">
-            <label class="field-label" for="trace-pkg-input">{$t('tools.deepTrace.targetPackage')}</label>
-            <button
-              type="button"
-              class="inline-link"
-              on:click={() => loadDeviceApps()}
-              disabled={loadingApps || $workbenchDevicesLoading || tracing}
-              title={$t('tools.deepTrace.pickFromDeviceTitle')}
-            >
-              <Icon name="smartphone" size={11} />
-              <span>{loadingApps || $workbenchDevicesLoading ? $t('tools.deepTrace.queryingAdb') : $t('tools.deepTrace.pickFromDevice')}</span>
-            </button>
-          </div>
-          <div class="pkg-input-wrap">
+        <div class="pkg-input-wrap entry-pkg-group">
+          <div class="entry-pkg-inner">
             <input
               id="trace-pkg-input"
               type="text"
               bind:value={packageName}
               disabled={tracing}
               class="cap-input mono pkg-input"
+              aria-label={$t('tools.deepTrace.targetPackage')}
               placeholder="com.example.app"
               on:keydown={(e) => {
                 if (e.key === 'Enter' && canRun) runTrace()
               }}
             />
-            {#if showAppPicker}
-              <div class="app-dropdown">
-                <div class="dropdown-head">
-                  <span class="truncate">{$t('tools.deepTrace.installedPackages', { count: deviceApps.length })}</span>
-                  {#if $workbenchDevices.length > 1}
-                    <select
-                      class="cap-input mono dropdown-dev-select"
-                      aria-label={$t('traceGraph.devicePicker.deviceLabel')}
-                      bind:value={selectedSerial}
-                      disabled={loadingApps}
-                      on:change={() => loadDeviceApps(selectedSerial)}
-                    >
-                      {#each $workbenchDevices as dev (dev.serial)}
-                        <option value={dev.serial}>{dev.serial} ({dev.state})</option>
-                      {/each}
-                    </select>
-                  {:else if selectedSerial}
-                    <span class="dropdown-serial mono truncate">{selectedSerial}</span>
-                  {/if}
-                  <button type="button" class="dropdown-close" title={$t('ui.close')} on:click={() => (showAppPicker = false)}>
-                    <Icon name="x" size={12} />
-                  </button>
-                </div>
-                <div class="dropdown-list">
-                  {#if deviceApps.length === 0}
-                    <div class="dropdown-empty">{$t('traceGraph.devicePicker.emptyForDevice')}</div>
-                  {:else}
-                    {#each deviceApps as app (app.package)}
-                      <button type="button" class="dropdown-item mono" on:click={() => pickApp(app.package)}>
-                        <Icon name="box" size={12} />
-                        <span class="truncate">{app.package}</span>
-                      </button>
-                    {/each}
-                  {/if}
-                </div>
-              </div>
-            {/if}
+            <Button
+              variant="secondary"
+              size="xs"
+              icon="smartphone"
+              loading={loadingApps || $workbenchDevicesLoading}
+              disabled={loadingApps || $workbenchDevicesLoading || tracing}
+              title={$t('tools.deepTrace.pickFromDeviceTitle')}
+              on:click={() => loadDeviceApps()}
+            >
+              {$t('tools.deepTrace.pickFromDevice')}
+            </Button>
           </div>
+          {#if showAppPicker}
+            <div class="app-dropdown">
+              <div class="dropdown-head">
+                <span class="truncate">{$t('tools.deepTrace.installedPackages', { count: deviceApps.length })}</span>
+                {#if $workbenchDevices.length > 1}
+                  <select
+                    class="cap-input mono dropdown-dev-select"
+                    aria-label={$t('traceGraph.devicePicker.deviceLabel')}
+                    bind:value={selectedSerial}
+                    disabled={loadingApps}
+                    on:change={() => loadDeviceApps(selectedSerial)}
+                  >
+                    {#each $workbenchDevices as dev (dev.serial)}
+                      <option value={dev.serial}>{dev.serial} ({dev.state})</option>
+                    {/each}
+                  </select>
+                {:else if selectedSerial}
+                  <span class="dropdown-serial mono truncate">{selectedSerial}</span>
+                {/if}
+                <button type="button" class="dropdown-close" title={$t('ui.close')} on:click={() => (showAppPicker = false)}>
+                  <Icon name="x" size={12} />
+                </button>
+              </div>
+              <div class="dropdown-list">
+                {#if deviceApps.length === 0}
+                  <div class="dropdown-empty">{$t('traceGraph.devicePicker.emptyForDevice')}</div>
+                {:else}
+                  {#each deviceApps as app (app.package)}
+                    <button type="button" class="dropdown-item mono" on:click={() => pickApp(app.package)}>
+                      <Icon name="box" size={12} />
+                      <span class="truncate">{app.package}</span>
+                    </button>
+                  {/each}
+                {/if}
+              </div>
+            </div>
+          {/if}
         </div>
 
-        <div class="field action-field">
+        <div class="entry-cta-group">
           {#if tracing}
             <Button
               variant="danger"
-              size="md"
+              size="sm"
               icon="square"
               loading={cancelling}
               disabled={cancelling}
@@ -1892,7 +1892,7 @@
           {:else}
             <Button
               variant="primary"
-              size="md"
+              size="sm"
               icon="radar"
               disabled={!canRun}
               on:click={runTrace}
@@ -1900,75 +1900,91 @@
               {$t('tools.deepTrace.runTrace')}
             </Button>
           {/if}
-        </div>
-      </div>
 
-      <!-- Options Row (Local APK PathPickerInput + Force Re-decompile + Toolchain Badge) -->
-      <div class="options-row">
-        <span class="opt-label">{$t('tools.deepTrace.localApkToggle')}</span>
-        <div class="apk-picker-wrap">
-          <PathPickerInput
-            bind:value={apkPath}
-            mode="apk"
-            exts={['apk', 'so', 'dex']}
-            size="xs"
-            disabled={tracing}
-            title={$t('traceGraph.filePicker.title')}
-            placeholder={$t('tools.deepTrace.localApkPlaceholder')}
-            ariaLabel={$t('tools.deepTrace.localApkLabel')}
-            caseApkPath={$activeRECase?.target_apk || ''}
-            showClear={true}
-            on:pick={handleApkPicked}
-          />
-        </div>
-
-        <div class="options-spacer"></div>
-
-        <div class="force-wrap" title={$t('tools.deepTrace.forceRefreshTooltip')}>
-          <ToggleSwitch
-            bind:checked={forceRefresh}
-            disabled={tracing}
-            size="xs"
-            label={$t('tools.deepTrace.forceRefreshLabel')}
-          />
-        </div>
-
-        <button
-          type="button"
-          class="toolchain-badge toolchain-trigger"
-          class:active={toolsMenuOpen}
-          class:all-ready={toolsReadyCount === 3}
-          title={toolchainTooltip}
-          aria-expanded={toolsMenuOpen}
-          on:click={() => (toolsMenuOpen = !toolsMenuOpen)}
-        >
-          <Icon name="shield-check" size={12} />
-          <span>{$t('ui.toolchain')}</span>
-          <span class="tc-count mono tabular-nums">{checkingTools && !toolsStatus ? '…' : `${toolsReadyCount}/3`}</span>
-        </button>
-
-        {#if result && !tracing}
           <Button
             variant="ghost"
             size="xs"
-            icon="terminal"
-            active={showLiveConsole}
-            on:click={() => (showLiveConsole = !showLiveConsole)}
+            icon="sliders"
+            iconRight={showTraceOptions ? 'chevron-up' : 'chevron-down'}
+            active={showTraceOptions || activeTraceOptionCount > 0}
+            title={$t('ia.progressive.advancedOptions')}
+            on:click={() => (showTraceOptions = !showTraceOptions)}
           >
-            {showLiveConsole ? $t('tools.deepTrace.liveConsole.hideConsole') : $t('tools.deepTrace.liveConsole.showConsole')}
+            {$t('ia.progressive.advancedOptions')}
+            {#if activeTraceOptionCount > 0}
+              <Badge variant="accent" size="xs" mono>{activeTraceOptionCount}</Badge>
+            {/if}
           </Button>
-          <Button
-            variant="ghost"
-            size="xs"
-            icon="chevron-up"
-            on:click={() => (configExpanded = false)}
+
+          <button
+            type="button"
+            class="toolchain-badge toolchain-trigger"
+            class:active={toolsMenuOpen}
+            class:all-ready={toolsReadyCount === 3}
+            title={toolchainTooltip}
+            aria-expanded={toolsMenuOpen}
+            on:click={() => (toolsMenuOpen = !toolsMenuOpen)}
           >
-            {$t('ui.collapse')}
-          </Button>
-        {/if}
+            <Icon name="shield-check" size={12} />
+            <span>{$t('ui.toolchain')}</span>
+            <span class="tc-count mono tabular-nums">{checkingTools && !toolsStatus ? '…' : `${toolsReadyCount}/3`}</span>
+          </button>
+
+          {#if result && !tracing}
+            <Button
+              variant="ghost"
+              size="xs"
+              icon="terminal"
+              active={showLiveConsole}
+              title={showLiveConsole ? $t('tools.deepTrace.liveConsole.hideConsole') : $t('tools.deepTrace.liveConsole.showConsole')}
+              on:click={() => (showLiveConsole = !showLiveConsole)}
+            />
+            <Button
+              variant="ghost"
+              size="xs"
+              icon="chevron-up"
+              iconOnly
+              title={$t('ui.collapse')}
+              on:click={() => (configExpanded = false)}
+            />
+          {/if}
+        </div>
       </div>
 
-      {#if selectedFlow}
+      <!-- Progressive Options Tray (Local APK Override + Force Re-decompile) -->
+      {#if showTraceOptions}
+        <div class="options-row">
+          <span class="opt-label">{$t('tools.deepTrace.localApkToggle')}</span>
+          <div class="apk-picker-wrap">
+            <PathPickerInput
+              bind:value={apkPath}
+              mode="apk"
+              exts={['apk', 'so', 'dex']}
+              size="xs"
+              disabled={tracing}
+              title={$t('traceGraph.filePicker.title')}
+              placeholder={$t('tools.deepTrace.localApkPlaceholder')}
+              ariaLabel={$t('tools.deepTrace.localApkLabel')}
+              caseApkPath={$activeRECase?.target_apk || ''}
+              showClear={true}
+              on:pick={handleApkPicked}
+            />
+          </div>
+
+          <div class="options-spacer"></div>
+
+          <div class="force-wrap" title={$t('tools.deepTrace.forceRefreshTooltip')}>
+            <ToggleSwitch
+              bind:checked={forceRefresh}
+              disabled={tracing}
+              size="xs"
+              label={$t('tools.deepTrace.forceRefreshLabel')}
+            />
+          </div>
+        </div>
+      {/if}
+
+      {#if selectedFlow && (signHints.length > 0 || showTraceOptions)}
         <div class="flow-preview">
           <Badge variant="method" method={selectedFlow.method} size="xs" />
           {#if selectedFlow.status}
@@ -3506,7 +3522,6 @@
   }
 
   .tc-pop-list,
-  .field,
   .insp-block,
   .dex-ctx-block,
   .native-methods-row,
@@ -3516,7 +3531,7 @@
     gap: 5px;
   }
 
-  .tc-pop-head, .field-head {
+  .tc-pop-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -3599,7 +3614,7 @@
     color: var(--text-primary);
   }
 
-  .inline-link:hover:not(:disabled), .symbol-link:hover {
+  .symbol-link:hover {
     text-decoration: underline;
   }
 
@@ -3655,10 +3670,10 @@
     z-index: var(--z-dropdown);
     background: var(--bg-header);
     border-bottom: 1px solid var(--border-default);
-    padding: 9px 16px 10px;
+    padding: 7px 14px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 7px;
     flex-shrink: 0;
   }
 
@@ -3788,56 +3803,51 @@
     max-width: 145px;
   }
 
-  .config-grid {
+  .trace-entry-bar {
     display: flex;
-    align-items: flex-end;
-    gap: 10px;
+    align-items: center;
+    gap: 8px;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
-  .flow-field {
-    flex: 2;
-    min-width: 260px;
-  }
-
-  .pkg-field {
-    flex: 1.3;
+  .entry-flow-group {
+    flex: 2 1 260px;
     min-width: 220px;
-  }
-
-  .action-field {
-    flex-shrink: 0;
-  }
-
-  .field-label {
-    font-size: var(--text-xs);
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--text-muted);
-  }
-
-  .inline-link {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     gap: 4px;
-    border: none;
-    background: transparent;
-    color: var(--accent);
-    font-size: var(--text-xs);
-    cursor: pointer;
-    padding: 0;
-    transition: opacity var(--transition-fast);
   }
 
-  .inline-link:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
+  .entry-flow-picker {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .entry-pkg-group {
+    flex: 1.35 1 220px;
+    min-width: 200px;
+  }
+
+  .entry-pkg-inner {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .entry-cta-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    margin-left: auto;
   }
 
   .pkg-input {
-    width: 100%;
-    height: 34px;
+    flex: 1;
+    min-width: 0;
+    height: 30px;
   }
 
   .pkg-input-wrap {
@@ -3958,7 +3968,7 @@
   .progress-panel {
     background: var(--bg-surface);
     border-bottom: 1px solid var(--border-default);
-    padding: 12px 16px;
+    padding: 10px 14px;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -4257,7 +4267,7 @@
   .trace-body {
     flex: 1;
     overflow-y: auto;
-    padding: 16px;
+    padding: 14px;
     min-height: 0;
   }
 

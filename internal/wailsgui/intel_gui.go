@@ -176,6 +176,18 @@ func (a *App) StartOneShotReverse(req ai.OneShotReverseRequest) (*ai.SwarmSessio
 	packageName := strings.TrimSpace(req.PackageName)
 	targetSO := strings.TrimSpace(req.TargetSO)
 
+	// Snapshot the previously bound case metadata before unbinding or creating a fresh case
+	// so stale paths/packages are never carried forward into unrelated tasks.
+	var staleCaseName, staleTargetAPK, stalePackageName, staleTargetSO string
+	if req.UnbindStaleTarget || req.CreateFreshCase {
+		if oldCase := a.lookupCurrentBoundCase(caseID); oldCase != nil {
+			staleCaseName = strings.TrimSpace(oldCase.Name)
+			staleTargetAPK = strings.TrimSpace(oldCase.TargetAPK)
+			stalePackageName = strings.TrimSpace(oldCase.PackageName)
+			staleTargetSO = strings.TrimSpace(oldCase.TargetSO)
+		}
+	}
+
 	var vaultItem *pkgvault.PackageItem
 	if packageID != "" {
 		if pkgVaultMgr, pvErr := a.ensurePkgVault(); pvErr == nil && pkgVaultMgr != nil {
@@ -196,6 +208,38 @@ func (a *App) StartOneShotReverse(req ai.OneShotReverseRequest) (*ai.SwarmSessio
 			}
 		}
 	}
+
+	if req.UnbindStaleTarget {
+		// Drop stale/missing paths and vault bindings unless the caller supplied a brand-new verified on-disk file.
+		if vaultItem != nil {
+			if !isVerifiedReplacementPath(vaultItem.FilePath, staleTargetAPK) {
+				vaultItem = nil
+				packageID = ""
+				targetPath = ""
+				targetAPK = ""
+			}
+		} else {
+			packageID = ""
+			if targetPath != "" && !isVerifiedReplacementPath(targetPath, staleTargetAPK) {
+				targetPath = ""
+			}
+			if targetAPK != "" && !isVerifiedReplacementPath(targetAPK, staleTargetAPK) {
+				targetAPK = ""
+			}
+		}
+		if targetPath == "" && targetAPK == "" && vaultItem == nil {
+			if strings.EqualFold(caseName, staleCaseName) {
+				caseName = ""
+			}
+			if strings.EqualFold(packageName, stalePackageName) {
+				packageName = ""
+			}
+			if strings.EqualFold(targetSO, staleTargetSO) {
+				targetSO = ""
+			}
+		}
+	}
+
 	if targetAPK == "" && targetPath != "" && isAndroidPackageExt(targetPath) && (targetPlatform == "" || targetPlatform == "android") {
 		targetAPK = targetPath
 	}
@@ -212,47 +256,64 @@ func (a *App) StartOneShotReverse(req ai.OneShotReverseRequest) (*ai.SwarmSessio
 		}
 	}
 
-	// Resolve active case or create a clean "One-Shot: <short goal>" case when CaseID is omitted.
-	if notesMgr, err := a.ensureNotesManager(); err == nil && notesMgr != nil {
-		if caseID == "" {
-			if active := notesMgr.GetActiveCase(); active != nil && strings.TrimSpace(active.ID) != "" {
-				caseID = strings.TrimSpace(active.ID)
+	// Resolve active case, or create an isolated fresh case when CreateFreshCase is requested.
+	if req.CreateFreshCase {
+		created, cErr := a.createFreshCaseForLaunch(
+			req.FreshCaseName,
+			caseName,
+			goal,
+			targetAPK,
+			packageName,
+			targetSO,
+			"One-Shot Pure-Static + Verification Reverse campaign",
+		)
+		if cErr != nil {
+			return nil, fmt.Errorf("create fresh case: %w", cErr)
+		}
+		caseID = strings.TrimSpace(created.ID)
+		caseName = strings.TrimSpace(created.Name)
+	} else if !req.UnbindStaleTarget {
+		if notesMgr, err := a.ensureNotesManager(); err == nil && notesMgr != nil {
+			if caseID == "" {
+				if active := notesMgr.GetActiveCase(); active != nil && strings.TrimSpace(active.ID) != "" {
+					caseID = strings.TrimSpace(active.ID)
+					if caseName == "" {
+						caseName = strings.TrimSpace(active.Name)
+					}
+				} else {
+					createdName := formatOneShotCaseName(caseName, goal)
+					created, cErr := notesMgr.UpsertCase(notes.UpsertCaseRequest{
+						Name:        createdName,
+						Description: "One-Shot Pure-Static + Verification Reverse campaign",
+						TargetAPK:   targetAPK,
+						PackageName: packageName,
+						TargetSO:    targetSO,
+					})
+					if cErr == nil && created != nil && strings.TrimSpace(created.ID) != "" {
+						caseID = strings.TrimSpace(created.ID)
+						caseName = strings.TrimSpace(created.Name)
+						_ = notesMgr.SetActiveCase(caseID)
+					}
+				}
+			} else if existingCase, gErr := notesMgr.GetCase(caseID); gErr == nil && existingCase != nil {
 				if caseName == "" {
-					caseName = strings.TrimSpace(active.Name)
+					caseName = strings.TrimSpace(existingCase.Name)
 				}
-			} else {
-				createdName := formatOneShotCaseName(caseName, goal)
-				created, cErr := notesMgr.UpsertCase(notes.UpsertCaseRequest{
-					Name:        createdName,
-					Description: "One-Shot Pure-Static + Verification Reverse campaign",
-					TargetAPK:   targetAPK,
-					PackageName: packageName,
-					TargetSO:    targetSO,
-				})
-				if cErr == nil && created != nil && strings.TrimSpace(created.ID) != "" {
-					caseID = strings.TrimSpace(created.ID)
-					caseName = strings.TrimSpace(created.Name)
-					_ = notesMgr.SetActiveCase(caseID)
+				// Bind newly supplied APK/Package/SO onto the case when missing.
+				needsUpdate := (targetAPK != "" && strings.TrimSpace(existingCase.TargetAPK) == "") ||
+					(packageName != "" && strings.TrimSpace(existingCase.PackageName) == "") ||
+					(targetSO != "" && strings.TrimSpace(existingCase.TargetSO) == "")
+				if needsUpdate {
+					upd := notes.UpsertCaseRequest{
+						ID:          existingCase.ID,
+						Name:        existingCase.Name,
+						Description: existingCase.Description,
+						TargetAPK:   firstNonEmpty(existingCase.TargetAPK, targetAPK),
+						PackageName: firstNonEmpty(existingCase.PackageName, packageName),
+						TargetSO:    firstNonEmpty(existingCase.TargetSO, targetSO),
+					}
+					_, _ = notesMgr.UpsertCase(upd)
 				}
-			}
-		} else if existingCase, gErr := notesMgr.GetCase(caseID); gErr == nil && existingCase != nil {
-			if caseName == "" {
-				caseName = strings.TrimSpace(existingCase.Name)
-			}
-			// Bind newly supplied APK/Package/SO onto the case when missing.
-			needsUpdate := (targetAPK != "" && strings.TrimSpace(existingCase.TargetAPK) == "") ||
-				(packageName != "" && strings.TrimSpace(existingCase.PackageName) == "") ||
-				(targetSO != "" && strings.TrimSpace(existingCase.TargetSO) == "")
-			if needsUpdate {
-				upd := notes.UpsertCaseRequest{
-					ID:          existingCase.ID,
-					Name:        existingCase.Name,
-					Description: existingCase.Description,
-					TargetAPK:   firstNonEmpty(existingCase.TargetAPK, targetAPK),
-					PackageName: firstNonEmpty(existingCase.PackageName, packageName),
-					TargetSO:    firstNonEmpty(existingCase.TargetSO, targetSO),
-				}
-				_, _ = notesMgr.UpsertCase(upd)
 			}
 		}
 	}
@@ -296,6 +357,12 @@ func (a *App) StartOneShotReverse(req ai.OneShotReverseRequest) (*ai.SwarmSessio
 		}
 	}
 
+	// If CreateFreshCase already isolated the new case with its clean target, StartAISwarm
+	// should not re-unbind or create a second case. When UnbindStaleTarget is used on an
+	// existing case without CreateFreshCase, forward UnbindStaleTarget so hydrateSwarmRequest
+	// skips inheriting the stale case's target metadata and context summary.
+	forwardUnbind := req.UnbindStaleTarget && !req.CreateFreshCase
+
 	swarmReq := ai.SwarmRunRequest{
 		CaseID:             caseID,
 		CaseName:           caseName,
@@ -313,6 +380,7 @@ func (a *App) StartOneShotReverse(req ai.OneShotReverseRequest) (*ai.SwarmSessio
 		DeviceSerial:       strings.TrimSpace(req.DeviceSerial),
 		CaseContextSummary: strings.Join(ctxParts, "\n\n"),
 		Locale:             strings.TrimSpace(req.Locale),
+		UnbindStaleTarget:  forwardUnbind,
 	}
 
 	return a.StartAISwarm(swarmReq)

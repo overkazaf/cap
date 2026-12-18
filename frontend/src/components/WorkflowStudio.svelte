@@ -154,8 +154,9 @@
     draft = cloneDraft(storeSelectedWorkflow)
     draftSourceId = storeSelectedWorkflow.id
     isDirty = false
-    if (draft?.platforms?.[0] && WORKFLOW_PLATFORMS.includes(draft.platforms[0])) {
-      launchPlatform = draft.platforms[0]
+    const matchedPlatform = draft?.platforms?.find((p) => WORKFLOW_PLATFORMS.includes(p))
+    if (matchedPlatform) {
+      launchPlatform = matchedPlatform
     }
   }
 
@@ -317,8 +318,9 @@
     selectedNodeId = ''
     selectedEdgeId = ''
     connectMode = 'off'
-    if (found.platforms?.[0] && WORKFLOW_PLATFORMS.includes(found.platforms[0])) {
-      launchPlatform = found.platforms[0]
+    const matchedPlatform = found.platforms?.find((p) => WORKFLOW_PLATFORMS.includes(p))
+    if (matchedPlatform) {
+      launchPlatform = matchedPlatform
     }
   }
 
@@ -456,13 +458,18 @@
     }
     runningAction = true
     try {
+      const caseApk = activeCase?.target_apk || activeCase?.apk_path || ''
       const run = await startWorkflowRun({
         workflow_id: draft.id,
         goal: effectiveGoal,
-        platform: launchPlatform || draft.platforms?.[0] || 'android',
+        platform:
+          launchPlatform ||
+          draft.platforms?.find((p) => WORKFLOW_PLATFORMS.includes(p)) ||
+          draft.platforms?.[0] ||
+          'android',
         case_id: activeCase?.id || '',
-        target_path: activeCase?.apk_path || activeCase?.target_path || '',
-        target_apk: activeCase?.apk_path || '',
+        target_path: caseApk || activeCase?.target_path || '',
+        target_apk: caseApk,
         max_iterations: draft.loop_policy?.max_iterations || 3,
       })
       mode = 'live'
@@ -483,8 +490,10 @@
     if (!currentRun?.id || runningAction) return
     runningAction = true
     try {
-      await cancelWorkflowRun(currentRun.id)
-      toast.info($t('wf.toast.runCancelled'))
+      const cancelled = await cancelWorkflowRun(currentRun.id)
+      if (cancelled) {
+        toast.info($t('wf.toast.runCancelled'))
+      }
     } catch (err) {
       toast.error($t('wf.toast.cancelFailed', { error: err?.message || String(err) }))
     } finally {

@@ -844,11 +844,15 @@ func (m *Manager) executeRunLoop(
 				active.mu.Unlock()
 
 				_ = m.store.SaveRun(snap)
+				var progressSummary string
+				if snapSt := snap.NodeStates[node.ID]; snapSt != nil {
+					progressSummary = snapSt.Summary
+				}
 				m.dispatchEvent(WorkflowRunEvent{
 					Type:      EventNodeUpdated,
 					Run:       snap,
 					NodeID:    node.ID,
-					Message:   st.Summary,
+					Message:   progressSummary,
 					Timestamp: ts,
 				})
 				active.emitMu.Unlock()
@@ -929,11 +933,17 @@ func (m *Manager) executeRunLoop(
 			active.mu.Unlock()
 
 			_ = m.store.SaveRun(nodeDoneSnap)
+			var doneSummary, doneErr, doneStatus string
+			if doneSt := nodeDoneSnap.NodeStates[node.ID]; doneSt != nil {
+				doneSummary = doneSt.Summary
+				doneErr = doneSt.Error
+				doneStatus = doneSt.Status
+			}
 			m.dispatchEvent(WorkflowRunEvent{
 				Type:      EventNodeUpdated,
 				Run:       nodeDoneSnap,
 				NodeID:    node.ID,
-				Message:   firstNonEmptyString(st.Summary, st.Error, fmt.Sprintf("Node %q finished (%s).", node.Label, st.Status)),
+				Message:   firstNonEmptyString(doneSummary, doneErr, fmt.Sprintf("Node %q finished (%s).", node.Label, doneStatus)),
 				Timestamp: endTS,
 			})
 			active.emitMu.Unlock()

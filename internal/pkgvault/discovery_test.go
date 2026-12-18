@@ -882,3 +882,39 @@ func TestManagerSnapshotDeviceAppsForDiscovery(t *testing.T) {
 		t.Fatalf("expected error for invalid serial")
 	}
 }
+
+func TestFDroidRejectsInvalidPackageNameInAPIResponse(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/search", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<a href="/en/packages/com.legit.sample/">Sample App</a>`))
+	})
+	mux.HandleFunc("/api/v1/packages/com.legit.sample", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"packageName":          "../../etc/passwd",
+			"suggestedVersionCode": 42,
+			"packages":             []map[string]any{{"versionName": "1.0", "versionCode": 42}},
+		})
+	})
+
+	srvURL, dialFn := startLocalDownloadTestServer(t, mux)
+	res, err := DiscoverPackageSources(context.Background(), SourceDiscoveryRequest{
+		Query:    "com.legit.sample",
+		Platform: "android",
+	}, SourceDiscoveryOptions{
+		FDroidAPIBase:    srvURL,
+		FDroidSearchBase: srvURL,
+		AllowLoopback:    true,
+		DialContext:      dialFn,
+		Timeout:          5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverPackageSources: %v", err)
+	}
+	for _, c := range res.Candidates {
+		if c.SourceKind == DiscoverySourceFDroid {
+			t.Fatalf("expected invalid F-Droid packageName to be rejected, got candidate: %+v", c)
+		}
+	}
+}

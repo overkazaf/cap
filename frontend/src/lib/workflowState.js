@@ -140,6 +140,7 @@ export const WORKFLOW_PLATFORMS = Object.freeze([
   'web',
 ])
 export const WORKFLOW_SWARM_ROLES = Object.freeze([
+  'coordinator',
   'preflight',
   'package-scout',
   'intel-scout',
@@ -2208,14 +2209,17 @@ export async function cancelWorkflowRun(runID, apiOverride = null) {
   if (typeof api?.CancelWorkflowRun !== 'function') {
     throw new Error('CancelWorkflowRun backend RPC is unavailable.')
   }
-  await api.CancelWorkflowRun(cleanId)
-  workflowRuns.update((list) =>
-    list.map((r) => (r.id === cleanId && ACTIVE_RUN_STATUSES.has(r.status) ? { ...r, status: 'cancelled' } : r)),
-  )
-  activeWorkflowRun.update((r) =>
-    r && r.id === cleanId && ACTIVE_RUN_STATUSES.has(r.status) ? { ...r, status: 'cancelled' } : r,
-  )
-  return true
+  const res = await api.CancelWorkflowRun(cleanId)
+  const cancelled = res === undefined ? true : Boolean(res)
+  if (cancelled) {
+    workflowRuns.update((list) =>
+      list.map((r) => (r.id === cleanId && ACTIVE_RUN_STATUSES.has(r.status) ? { ...r, status: 'cancelled' } : r)),
+    )
+    activeWorkflowRun.update((r) =>
+      r && r.id === cleanId && ACTIVE_RUN_STATUSES.has(r.status) ? { ...r, status: 'cancelled' } : r,
+    )
+  }
+  return cancelled
 }
 
 export async function steerWorkflowNode(runID, nodeID, directive, apiOverride = null) {
@@ -2229,8 +2233,13 @@ export async function steerWorkflowNode(runID, nodeID, directive, apiOverride = 
   if (typeof api?.SteerWorkflowNode !== 'function') {
     throw new Error('SteerWorkflowNode backend RPC is unavailable.')
   }
-  await api.SteerWorkflowNode(cleanRunId, cleanNodeId, cleanDirective)
-  return true
+  const raw = await api.SteerWorkflowNode(cleanRunId, cleanNodeId, cleanDirective)
+  const run = normalizeWorkflowRun(raw)
+  if (run) {
+    workflowRuns.update((list) => upsertWorkflowRun(list, run))
+    activeWorkflowRun.update((cur) => (!cur || cur.id === run.id ? run : cur))
+  }
+  return run || true
 }
 
 export async function rerunWorkflowFromNode(runID, nodeID, directive = '', apiOverride = null) {

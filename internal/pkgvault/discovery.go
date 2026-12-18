@@ -1908,6 +1908,9 @@ func discoverFromFDroid(
 			if pkgName == "" {
 				pkgName = item.pkgID
 			}
+			if !IsValidAndroidPackageName(pkgName) {
+				return
+			}
 			verCode := info.SuggestedVersionCode
 			verName := ""
 			for _, p := range info.Packages {

@@ -403,7 +403,7 @@
   }
 
   function handleWindowKeydown(e) {
-    if (!open) return
+    if (!open || e.defaultPrevented) return
     if (e.key === 'Escape') {
       e.preventDefault()
       closeModal()

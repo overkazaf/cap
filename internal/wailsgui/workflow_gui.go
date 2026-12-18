@@ -149,7 +149,11 @@ func (a *App) StartWorkflowRun(req workflow.StartRunRequest) (*workflow.Workflow
 		req.ContextImages = sanitized
 	}
 
-	req = a.hydrateWorkflowStartRequest(req)
+	var hErr error
+	req, hErr = a.hydrateWorkflowStartRequest(req)
+	if hErr != nil {
+		return nil, hErr
+	}
 	return mgr.StartRun(a.appBaseContext(), req)
 }
 
@@ -204,7 +208,7 @@ func (a *App) RerunWorkflowFromNode(runID, nodeID, directive string) (*workflow.
 	return mgr.RerunFromNode(a.appBaseContext(), runID, nodeID, directive)
 }
 
-func (a *App) hydrateWorkflowStartRequest(req workflow.StartRunRequest) workflow.StartRunRequest {
+func (a *App) hydrateWorkflowStartRequest(req workflow.StartRunRequest) (workflow.StartRunRequest, error) {
 	req.Platform = strings.ToLower(strings.TrimSpace(req.Platform))
 	req.CaseID = strings.TrimSpace(req.CaseID)
 	req.PackageID = strings.TrimSpace(req.PackageID)
@@ -257,6 +261,20 @@ func (a *App) hydrateWorkflowStartRequest(req workflow.StartRunRequest) workflow
 				req.TargetAPK = ""
 			}
 		}
+	} else if !req.CreateFreshCase && req.CaseID != defaultScratchpadCaseID &&
+		req.TargetAPK == "" && req.TargetPath == "" && req.PackageID == "" {
+		if boundCase := a.lookupCurrentBoundCase(req.CaseID); boundCase != nil {
+			if caseAPK := strings.TrimSpace(boundCase.TargetAPK); caseAPK != "" {
+				req.TargetAPK = caseAPK
+				req.TargetPath = caseAPK
+			}
+			if packageName == "" {
+				packageName = strings.TrimSpace(boundCase.PackageName)
+			}
+			if targetSO == "" {
+				targetSO = strings.TrimSpace(boundCase.TargetSO)
+			}
+		}
 	}
 
 	if req.TargetAPK == "" && req.TargetPath != "" && isAndroidPackageExt(req.TargetPath) && (req.Platform == "" || req.Platform == "android") {
@@ -282,21 +300,21 @@ func (a *App) hydrateWorkflowStartRequest(req workflow.StartRunRequest) workflow
 			targetSO,
 			"Iterative RE Workflow Run",
 		)
-		if cErr == nil && created != nil && strings.TrimSpace(created.ID) != "" {
-			req.CaseID = strings.TrimSpace(created.ID)
-			req.CreateFreshCase = false
-			req.UnbindStaleTarget = false
+		if cErr != nil {
+			return req, fmt.Errorf("create fresh case: %w", cErr)
 		}
-	} else if !req.UnbindStaleTarget {
-		if req.CaseID == "" {
-			req.CaseID = a.resolveAgentCaseID("")
+		if created == nil || strings.TrimSpace(created.ID) == "" {
+			return req, errors.New("create fresh case: empty case returned")
 		}
-	}
-
-	if req.CaseID == "" {
+		req.CaseID = strings.TrimSpace(created.ID)
+		req.CreateFreshCase = false
+		req.UnbindStaleTarget = false
+	} else if req.UnbindStaleTarget && req.CaseID == "" {
+		req.CaseID = defaultScratchpadCaseID
+	} else if req.CaseID == "" {
 		req.CaseID = a.resolveAgentCaseID("")
 	}
-	return req
+	return req, nil
 }
 
 // SwarmNodeExecutor bridges workflow.Manager node execution onto CAP's Preflight,
@@ -652,7 +670,7 @@ func resolveSwarmRoleForNode(node workflow.WorkflowNode) string {
 		return ai.SwarmRoleStatic
 	case ai.SwarmRoleDynamic, "dynamic", "dynamic_debugger":
 		return ai.SwarmRoleDynamic
-	case ai.SwarmRoleAlgo, "algo", "algo_restorer", "verifier":
+	case ai.SwarmRoleAlgo, "algo", "algo_restorer", "verifier", "emulator", "parity-verifier", "parity_verifier":
 		return ai.SwarmRoleAlgo
 	case ai.SwarmRoleDeploy, "deploy", "service_deployer", "gateway":
 		return ai.SwarmRoleDeploy

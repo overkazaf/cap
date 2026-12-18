@@ -13,6 +13,7 @@ import {
   WORKFLOW_NODE_HEIGHT,
   WORKFLOW_GRID_SNAP,
   WORKFLOW_NODE_KINDS,
+  WORKFLOW_SWARM_ROLES,
   BUILTIN_WORKFLOW_PRESETS,
   workflows,
   activeWorkflowId,
@@ -846,5 +847,130 @@ test('Phase 2 unified wiring: openWorkflowStudio routes to Stage 01 Cases -> Wor
       0,
       `${rel} emitted Svelte warnings: ${compiled.warnings.map((w) => `${w.code}: ${w.message}`).join('; ')}`,
     )
+  }
+})
+
+test('Phase 3 audit regressions: coordinator role, cancelWorkflowRun/steerWorkflowNode DTOs, Select portal, and form polish', async () => {
+  // 1. P1 #1: coordinator role present in WORKFLOW_SWARM_ROLES & bilingual wf.roles catalog
+  assert.ok(WORKFLOW_SWARM_ROLES.includes('coordinator'), 'WORKFLOW_SWARM_ROLES must include coordinator')
+  for (const roleId of WORKFLOW_SWARM_ROLES) {
+    assert.ok(workflowLocale.en.roles[roleId], `missing EN wf.roles.${roleId}`)
+    assert.ok(workflowLocale['zh-CN'].roles[roleId], `missing zh-CN wf.roles.${roleId}`)
+  }
+  assert.equal(translate('wf.roles.coordinator', undefined, 'en'), 'Coordinator')
+  assert.ok(translate('wf.roles.coordinator', undefined, 'zh-CN').length > 0)
+
+  // 2. P1 #2: cancelWorkflowRun honors boolean false return without mutating store
+  const runningRun = {
+    id: 'run-cancel-false',
+    workflow_id: 'wf-android-oneshot-sign',
+    workflow_name: 'Android One-Shot Sign',
+    goal: 'Test cancel false',
+    platform: 'android',
+    status: 'running',
+    current_iteration: 1,
+    max_iterations: 3,
+    node_states: {},
+    iterations: [],
+  }
+  workflowRuns.set([runningRun])
+  activeWorkflowRun.set(runningRun)
+
+  const notCancelled = await cancelWorkflowRun('run-cancel-false', {
+    CancelWorkflowRun: async () => false,
+  })
+  assert.equal(notCancelled, false)
+  assert.equal(get(activeWorkflowRun).status, 'running', 'store must stay running when backend returns false')
+  assert.equal(get(workflowRuns)[0].status, 'running')
+
+  const didCancel = await cancelWorkflowRun('run-cancel-false', {
+    CancelWorkflowRun: async () => true,
+  })
+  assert.equal(didCancel, true)
+  assert.equal(get(activeWorkflowRun).status, 'cancelled')
+  assert.equal(get(workflowRuns)[0].status, 'cancelled')
+
+  // 3. P1 #2: steerWorkflowNode normalizes and upserts returned WorkflowRun DTO (incl. persisted runs)
+  const steeredDto = {
+    id: 'run-steer-persisted',
+    workflow_id: 'wf-traffic-protocol-direct',
+    workflow_name: 'Traffic Direct',
+    goal: 'Steer persisted run',
+    platform: 'web',
+    status: 'completed',
+    current_iteration: 1,
+    max_iterations: 3,
+    node_states: {
+      restore_algo: {
+        node_id: 'restore_algo',
+        status: 'passed',
+        reflection: 'Operator steer: verify hmac salt v2',
+      },
+    },
+    iterations: [],
+  }
+  workflowRuns.set([])
+  activeWorkflowRun.set(null)
+
+  const steeredRun = await steerWorkflowNode('run-steer-persisted', 'restore_algo', 'verify hmac salt v2', {
+    SteerWorkflowNode: async () => steeredDto,
+  })
+  assert.equal(steeredRun?.id, 'run-steer-persisted')
+  assert.equal(
+    steeredRun?.node_states?.restore_algo?.reflection,
+    'Operator steer: verify hmac salt v2',
+  )
+  assert.equal(get(activeWorkflowRun)?.id, 'run-steer-persisted')
+  assert.equal(get(workflowRuns).length, 1)
+  assert.equal(
+    get(workflowRuns)[0].node_states.restore_algo.reflection,
+    'Operator steer: verify hmac salt v2',
+  )
+
+  // 4. Static & compiler assertions for P0 #1 (Select portal), P0 #2 (WorkflowStudio target_apk),
+  //    P1 #3 (PluginWorkbench cap-select), P2 #1/#2/#3.
+  const selectSrc = readFileSync(resolve(__dirname, '../components/ui/Select.svelte'), 'utf8')
+  assert.ok(selectSrc.includes('use:portal'), 'Select.svelte must portal menu to document.body')
+  assert.ok(selectSrc.includes('position: fixed;'), 'Select.svelte menu must use position: fixed')
+  assert.ok(selectSrc.includes('z-index: 260;'), 'Select.svelte menu must stack above modals (240)')
+  assert.equal(/backdrop-filter/i.test(selectSrc), false)
+
+  const preflightSrc = readFileSync(resolve(__dirname, '../components/LaunchPreflightModal.svelte'), 'utf8')
+  assert.ok(preflightSrc.includes('e.defaultPrevented'), 'LaunchPreflightModal Escape handler must check e.defaultPrevented')
+
+  const studioSrc = readFileSync(STUDIO_PATH, 'utf8')
+  assert.ok(studioSrc.includes('activeCase?.target_apk'), 'WorkflowStudio must read activeCase.target_apk')
+  assert.ok(
+    studioSrc.includes('platforms?.find((p) => WORKFLOW_PLATFORMS.includes(p))'),
+    'WorkflowStudio must pick first matching WORKFLOW_PLATFORMS entry',
+  )
+
+  const oneShotSrc = readFileSync(resolve(__dirname, '../components/OneShotLaunchCard.svelte'), 'utf8')
+  assert.ok(oneShotSrc.includes('switchedTargetPkg'), 'OneShotLaunchCard must clear stale flow_id when switching target package')
+
+  const pluginBenchSrc = readFileSync(resolve(__dirname, '../components/PluginWorkbench.svelte'), 'utf8')
+  for (const m of pluginBenchSrc.matchAll(/<select\b([^>]*)>/g)) {
+    assert.ok(/\bcap-select\b/.test(m[1]), `PluginWorkbench.svelte <select> missing cap-select: <select${m[1]}>`)
+  }
+  assert.equal(/\.plugin-select\s*\{[^}]*\bbackground:/s.test(pluginBenchSrc), false, '.plugin-select must not use background shorthand')
+  assert.equal(/\.mini-select\s*\{[^}]*\bbackground:/s.test(pluginBenchSrc), false, '.mini-select must not use background shorthand')
+
+  const compiler = await import(pathToFileURL(SVELTE_COMPILER_PATH).href)
+  for (const rel of [
+    '../components/ui/Select.svelte',
+    '../components/LaunchPreflightModal.svelte',
+    '../components/WorkflowStudio.svelte',
+    '../components/OneShotLaunchCard.svelte',
+    '../components/PluginWorkbench.svelte',
+  ]) {
+    const src = readFileSync(resolve(__dirname, rel), 'utf8')
+    for (const dev of [false, true]) {
+      const compiled = compiler.compile(src, { filename: rel, dev })
+      assert.equal(
+        compiled.warnings.length,
+        0,
+        `${rel} (dev=${dev}) emitted Svelte warnings: ${compiled.warnings.map((w) => `${w.code}: ${w.message}`).join('; ')}`,
+      )
+    }
   }
 })

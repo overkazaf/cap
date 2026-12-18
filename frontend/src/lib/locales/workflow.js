@@ -69,6 +69,7 @@ export const workflowLocale = {
       custom_agent: 'Custom prompt-driven agent stage',
     },
     roles: {
+      coordinator: 'Coordinator',
       preflight: 'Preflight Gate',
       'package-scout': 'Package Scout',
       'intel-scout': 'Intel Scout',
@@ -325,6 +326,7 @@ export const workflowLocale = {
       custom_agent: '自定义提示词驱动的智能体阶段',
     },
     roles: {
+      coordinator: '总控协调器',
       preflight: '前置检查',
       'package-scout': '包体侦察',
       'intel-scout': '情报侦察',

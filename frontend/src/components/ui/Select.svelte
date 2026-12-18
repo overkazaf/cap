@@ -3,7 +3,7 @@
 </script>
 
 <script>
-  import { createEventDispatcher, tick } from 'svelte'
+  import { createEventDispatcher, onDestroy, tick } from 'svelte'
   import Icon from '../Icon.svelte'
   import { t } from '../../lib/i18n.js'
 
@@ -45,6 +45,21 @@
   let rootEl = null
   let triggerEl = null
   let menuEl = null
+  let menuStyle = ''
+  let listenersAttached = false
+
+  function portal(node) {
+    if (typeof document !== 'undefined' && document.body) {
+      document.body.appendChild(node)
+    }
+    return {
+      destroy() {
+        if (node && node.parentNode) {
+          node.parentNode.removeChild(node)
+        }
+      },
+    }
+  }
 
   $: normalizedOptions = (Array.isArray(options) ? options : []).map((raw) => {
     if (raw && typeof raw === 'object') {
@@ -118,20 +133,99 @@
     }
   }
 
+  function updateMenuPosition() {
+    if (!open || !triggerEl || typeof triggerEl.getBoundingClientRect !== 'function') return
+    const rect = triggerEl.getBoundingClientRect()
+    if (rect.width === 0 && rect.height === 0) {
+      closeMenu(false)
+      return
+    }
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 800
+    const pad = 8
+    const gap = 4
+
+    const spaceBelow = Math.max(0, vh - rect.bottom - pad - gap)
+    const spaceAbove = Math.max(0, rect.top - pad - gap)
+
+    const measuredHeight = menuEl ? menuEl.scrollHeight : 0
+    const desiredHeight = measuredHeight > 0 ? Math.min(264, measuredHeight + 2) : 210
+
+    const shouldDropUp = spaceBelow < Math.min(desiredHeight, 210) && spaceAbove > spaceBelow
+    dropUp = shouldDropUp
+
+    const availHeight = shouldDropUp ? spaceAbove : spaceBelow
+    const maxHeight = Math.max(88, Math.min(264, Math.floor(availHeight)))
+    const effectiveHeight = measuredHeight > 0 ? Math.min(maxHeight, measuredHeight + 2) : maxHeight
+
+    let top = shouldDropUp ? rect.top - gap - effectiveHeight : rect.bottom + gap
+    top = Math.max(pad, Math.min(vh - pad - effectiveHeight, top))
+
+    const triggerWidth = Math.max(0, Math.round(rect.width))
+    const maxAllowedWidth = Math.max(120, Math.min(360, vw - pad * 2))
+    const minWStyle = menuMinWidth ? `max(${triggerWidth}px, ${menuMinWidth})` : `${triggerWidth}px`
+
+    const measuredWidth = menuEl ? menuEl.offsetWidth : triggerWidth
+    const menuW = Math.min(maxAllowedWidth, Math.max(triggerWidth, measuredWidth))
+
+    let left = align === 'right' ? rect.right - menuW : rect.left
+    left = Math.max(pad, Math.min(vw - pad - menuW, left))
+
+    menuStyle = `top: ${Math.round(top)}px; left: ${Math.round(left)}px; min-width: ${minWStyle}; max-height: ${maxHeight}px;`
+  }
+
+  function handleViewportChange(e) {
+    if (!open) return
+    if (e && e.type === 'scroll' && menuEl && (e.target === menuEl || menuEl.contains(e.target))) {
+      return
+    }
+    updateMenuPosition()
+  }
+
+  function handleCaptureEscape(e) {
+    if (open && e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      closeMenu(true)
+    }
+  }
+
+  function attachViewportListeners() {
+    if (listenersAttached || typeof window === 'undefined') return
+    window.addEventListener('scroll', handleViewportChange, true)
+    window.addEventListener('resize', handleViewportChange)
+    window.addEventListener('keydown', handleCaptureEscape, true)
+    listenersAttached = true
+  }
+
+  function detachViewportListeners() {
+    if (!listenersAttached || typeof window === 'undefined') return
+    window.removeEventListener('scroll', handleViewportChange, true)
+    window.removeEventListener('resize', handleViewportChange)
+    window.removeEventListener('keydown', handleCaptureEscape, true)
+    listenersAttached = false
+  }
+
+  onDestroy(() => {
+    detachViewportListeners()
+  })
+
+  $: if (open && normalizedOptions && menuEl) {
+    void tick().then(() => updateMenuPosition())
+  }
+
   async function openMenu() {
     if (disabled) return
-    if (triggerEl && typeof triggerEl.getBoundingClientRect === 'function') {
-      const rect = triggerEl.getBoundingClientRect()
-      const spaceBelow = window.innerHeight - rect.bottom
-      dropUp = spaceBelow < 210 && rect.top > 220
-    } else {
-      dropUp = false
-    }
     open = true
     highlightedIndex =
       selectedIndex >= 0 && !normalizedOptions[selectedIndex]?.disabled
         ? selectedIndex
         : findEdgeEnabled(false)
+    updateMenuPosition()
+    attachViewportListeners()
+    await tick()
+    if (!open) return
+    updateMenuPosition()
     await scrollHighlightedIntoView()
   }
 
@@ -139,6 +233,7 @@
     if (!open) return
     open = false
     highlightedIndex = -1
+    detachViewportListeners()
     if (refocus && triggerEl && typeof triggerEl.focus === 'function') {
       triggerEl.focus()
     }
@@ -205,16 +300,49 @@
     }
   }
 
-  function handleWindowMouseDown(e) {
+  function handleMenuKeyDown(e) {
     if (!open) return
-    if (rootEl && !rootEl.contains(e.target)) {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      e.stopPropagation()
+      closeMenu(true)
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      highlightedIndex = findNextEnabled(highlightedIndex < 0 ? -1 : highlightedIndex, 1)
+      scrollHighlightedIntoView()
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      highlightedIndex = findNextEnabled(
+        highlightedIndex < 0 ? normalizedOptions.length : highlightedIndex,
+        -1
+      )
+      scrollHighlightedIntoView()
+    } else if (e.key === 'Home') {
+      e.preventDefault()
+      highlightedIndex = findEdgeEnabled(false)
+      scrollHighlightedIntoView()
+    } else if (e.key === 'End') {
+      e.preventDefault()
+      highlightedIndex = findEdgeEnabled(true)
+      scrollHighlightedIntoView()
+    } else if (e.key === 'Tab') {
       closeMenu(false)
     }
+  }
+
+  function handleWindowMouseDown(e) {
+    if (!open) return
+    const target = e.target
+    if (rootEl?.contains(target) || menuEl?.contains(target)) {
+      return
+    }
+    closeMenu(false)
   }
 
   function handleWindowKeyDown(e) {
     if (open && e.key === 'Escape') {
       e.preventDefault()
+      e.stopPropagation()
       closeMenu(true)
     }
   }
@@ -266,13 +394,16 @@
 
   {#if open}
     <div
+      use:portal
       bind:this={menuEl}
       id={listboxId}
-      class="select-menu align-{align}"
+      class="select-menu"
       class:drop-up={dropUp}
       role="listbox"
+      tabindex="-1"
       aria-label={ariaLabel || placeholder || $t('ui.options')}
-      style={menuMinWidth ? `min-width: ${menuMinWidth};` : undefined}
+      style={menuStyle}
+      on:keydown={handleMenuKeyDown}
     >
       {#if normalizedOptions.length === 0}
         <div class="select-empty">{$t('ui.noContent')}</div>
@@ -474,10 +605,8 @@
   }
 
   .select-menu {
-    position: absolute;
-    top: calc(100% + 4px);
-    min-width: 100%;
-    max-width: min(360px, calc(100vw - 24px));
+    position: fixed;
+    max-width: min(360px, calc(100vw - 16px));
     max-height: 264px;
     overflow-y: auto;
     padding: 4px;
@@ -485,23 +614,16 @@
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
     box-shadow: var(--shadow-popover);
-    z-index: var(--z-dropdown);
+    z-index: 260;
     display: flex;
     flex-direction: column;
     gap: 2px;
-  }
-
-  .select-menu.align-left {
-    left: 0;
-  }
-
-  .select-menu.align-right {
-    right: 0;
+    transform-origin: top center;
+    outline: none;
   }
 
   .select-menu.drop-up {
-    top: auto;
-    bottom: calc(100% + 4px);
+    transform-origin: bottom center;
   }
 
   .select-option {

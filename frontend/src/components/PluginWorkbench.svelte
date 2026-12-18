@@ -800,7 +800,7 @@
       <div class="select-wrap">
         <Icon name="puzzle" size={13} className="select-icon" />
         <select
-          class="plugin-select"
+          class="cap-select cap-select-sm plugin-select"
           aria-label={$t('pluginBench.header.pluginSelectAria')}
           value={isNew ? '__new__' : selectedPluginName}
           on:change={handlePluginSelect}
@@ -922,7 +922,7 @@
         <label class="field-inline">
           <span class="field-lbl">{$t('pluginBench.trigger.runtime')}</span>
           <select
-            class="mini-select mono"
+            class="cap-select cap-select-sm mini-select mono"
             bind:value={editRuntime}
             on:change={handleRuntimeChange}
           >
@@ -935,7 +935,7 @@
         <label class="field-inline">
           <span class="field-lbl">{$t('pluginBench.trigger.method')}</span>
           <select
-            class="mini-select mono"
+            class="cap-select cap-select-sm mini-select mono"
             bind:value={editMethod}
             on:change={() => { markDirty(); scheduleMatchCheck(0) }}
           >
@@ -1268,10 +1268,10 @@
   .plugin-select {
     height: 26px;
     max-width: 210px;
-    padding: 0 22px 0 26px;
+    padding: 0 26px 0 26px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-default);
-    background: var(--bg-input);
+    background-color: var(--bg-input);
     color: var(--text-primary);
     font-size: var(--text-xs);
     font-weight: 500;
@@ -1373,10 +1373,10 @@
 
   .mini-select {
     height: 24px;
-    padding: 0 6px;
+    padding: 0 24px 0 7px;
     border-radius: var(--radius-xs);
     border: 1px solid var(--border-default);
-    background: var(--bg-input);
+    background-color: var(--bg-input);
     color: var(--text-primary);
     font-size: 11px;
     outline: none;

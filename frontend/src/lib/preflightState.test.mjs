@@ -728,8 +728,8 @@ test('Audit P0/P1/P2 integration regressions: unbind wiring, flow_id isolation, 
     'OneShotLaunchCard must forward unbind_stale_target: bindingChoice === \'none\'',
   )
   assert.ok(
-    oneShotSrc.includes("const flowId = (useFreshCase || unbindStale) ? '' :"),
-    'OneShotLaunchCard must clear stale breakthrough flow_id on fresh case or unbind',
+    /const flowId\s*=\s*\(?useFreshCase\s*\|\|\s*unbindStale\s*\|\|\s*switchedTargetPkg\)?\s*\?\s*''\s*:/.test(oneShotSrc),
+    'OneShotLaunchCard must clear stale breakthrough flow_id on fresh case, unbind, or switched target package',
   )
 
   const swarmSrc = readFileSync(SWARM_PANEL_PATH, 'utf8')

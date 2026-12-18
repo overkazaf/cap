@@ -4,7 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -231,7 +232,7 @@ func TestWorkflowGUISwarmNodeExecutorLiveMultiIterationAndFreshCase(t *testing.T
 	var staticAttempt atomic.Int32
 	var sawFeedbackInStaticIter2 atomic.Bool
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srvURL := startGUILocalMockServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Messages []struct {
 				Role    string `json:"role"`
@@ -331,13 +332,12 @@ func TestWorkflowGUISwarmNodeExecutorLiveMultiIterationAndFreshCase(t *testing.T
 			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 15, "total_tokens": 35},
 		})
 	}))
-	defer srv.Close()
 
 	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
 		ID:       "wf-test-prof",
 		Name:     "Workflow Test Mock",
 		Provider: ai.ProviderOpenAICompat,
-		BaseURL:  srv.URL + "/v1",
+		BaseURL:  srvURL + "/v1",
 		APIKey:   "sk-wf-test",
 		Model:    "wf-mock-model",
 		Enabled:  true,
@@ -441,5 +441,125 @@ func TestWorkflowGUISwarmNodeExecutorLiveMultiIterationAndFreshCase(t *testing.T
 	}
 	if !gotSwarm {
 		t.Fatal("expected EventAISwarm emitted while SwarmNodeExecutor ran")
+	}
+}
+
+func TestHydrateWorkflowStartRequestBackfillFreshCaseErrorAndRoles(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer app.Shutdown(context.Background())
+
+	boundAPK := filepath.Join(t.TempDir(), "bound-target.apk")
+	if err := os.WriteFile(boundAPK, []byte("fake-apk"), 0o600); err != nil {
+		t.Fatalf("write fake apk: %v", err)
+	}
+	boundCase, err := app.UpsertRECase(notes.UpsertCaseRequest{
+		Name:        "Bound Case With APK",
+		TargetAPK:   boundAPK,
+		PackageName: "com.bound.demo",
+		TargetSO:    "libsign.so",
+	})
+	if err != nil {
+		t.Fatalf("UpsertRECase: %v", err)
+	}
+	if err := app.SetActiveRECase(boundCase.ID); err != nil {
+		t.Fatalf("SetActiveRECase: %v", err)
+	}
+
+	// 1. P0 #2: When caller omits TargetAPK/TargetPath/PackageID on a bound case, hydrate backfills from Case.TargetAPK.
+	hydrated, err := app.hydrateWorkflowStartRequest(workflow.StartRunRequest{
+		WorkflowID: workflow.PresetAndroidOneShotSign,
+		Goal:       "Analyze bound case sign",
+		CaseID:     boundCase.ID,
+	})
+	if err != nil {
+		t.Fatalf("hydrateWorkflowStartRequest (bound case): %v", err)
+	}
+	if hydrated.TargetAPK != boundAPK || hydrated.TargetPath != boundAPK {
+		t.Fatalf("expected backfilled target_apk/target_path=%q, got apk=%q path=%q", boundAPK, hydrated.TargetAPK, hydrated.TargetPath)
+	}
+	if hydrated.CaseID != boundCase.ID {
+		t.Fatalf("expected case_id=%q, got %q", boundCase.ID, hydrated.CaseID)
+	}
+
+	// Also backfills when CaseID is omitted and active case holds TargetAPK.
+	hydratedActive, err := app.hydrateWorkflowStartRequest(workflow.StartRunRequest{
+		WorkflowID: workflow.PresetAndroidOneShotSign,
+		Goal:       "Analyze active case sign",
+	})
+	if err != nil {
+		t.Fatalf("hydrateWorkflowStartRequest (active case): %v", err)
+	}
+	if hydratedActive.TargetAPK != boundAPK || hydratedActive.TargetPath != boundAPK || hydratedActive.CaseID != boundCase.ID {
+		t.Fatalf("expected active case backfill, got %+v", hydratedActive)
+	}
+
+	// 2. P1 #4: UnbindStaleTarget with empty CaseID must bind defaultScratchpadCaseID and NOT backfill stale APK.
+	unboundReq, err := app.hydrateWorkflowStartRequest(workflow.StartRunRequest{
+		WorkflowID:        workflow.PresetTrafficProtocolDirect,
+		Goal:              "Unbound scratchpad research",
+		UnbindStaleTarget: true,
+	})
+	if err != nil {
+		t.Fatalf("hydrateWorkflowStartRequest (unbind): %v", err)
+	}
+	if unboundReq.CaseID != defaultScratchpadCaseID {
+		t.Fatalf("expected defaultScratchpadCaseID=%q when unbinding without case_id, got %q", defaultScratchpadCaseID, unboundReq.CaseID)
+	}
+	if unboundReq.TargetAPK != "" || unboundReq.TargetPath != "" {
+		t.Fatalf("expected empty target when unbinding stale target, got apk=%q path=%q", unboundReq.TargetAPK, unboundReq.TargetPath)
+	}
+
+	// 3. P1 #1: resolveSwarmRoleForNode maps emulator and parity-verifier to ai.SwarmRoleAlgo even on custom_agent nodes.
+	for _, tc := range []struct {
+		name string
+		node workflow.WorkflowNode
+		want string
+	}{
+		{
+			name: "emulator role on custom_agent",
+			node: workflow.WorkflowNode{Kind: workflow.NodeKindCustomAgent, Role: "emulator"},
+			want: ai.SwarmRoleAlgo,
+		},
+		{
+			name: "parity-verifier role on custom_agent",
+			node: workflow.WorkflowNode{Kind: workflow.NodeKindCustomAgent, Role: "parity-verifier"},
+			want: ai.SwarmRoleAlgo,
+		},
+		{
+			name: "parity_verifier role on custom_agent",
+			node: workflow.WorkflowNode{Kind: workflow.NodeKindCustomAgent, Role: "parity_verifier"},
+			want: ai.SwarmRoleAlgo,
+		},
+		{
+			name: "dynamic-debugger role",
+			node: workflow.WorkflowNode{Kind: workflow.NodeKindCustomAgent, Role: "dynamic-debugger"},
+			want: ai.SwarmRoleDynamic,
+		},
+	} {
+		if got := resolveSwarmRoleForNode(tc.node); got != tc.want {
+			t.Errorf("%s: resolveSwarmRoleForNode(%+v) = %q, want %q", tc.name, tc.node, got, tc.want)
+		}
+	}
+
+	// 4. P1 #4: CreateFreshCase failure must propagate error cleanly instead of silently falling back to stale active Case.
+	if _, err := app.ensureWorkflowManager(); err != nil {
+		t.Fatalf("ensureWorkflowManager: %v", err)
+	}
+	blockingFile := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(blockingFile, []byte("block"), 0o600); err != nil {
+		t.Fatalf("write blocking file: %v", err)
+	}
+	app.mu.Lock()
+	app.notesMgr = nil
+	app.certDir = blockingFile
+	app.mu.Unlock()
+
+	if _, err := app.StartWorkflowRun(workflow.StartRunRequest{
+		WorkflowID:      workflow.PresetTrafficProtocolDirect,
+		Goal:            "Should fail when fresh case cannot be created",
+		CreateFreshCase: true,
+		FreshCaseName:   "Broken Fresh Case",
+	}); err == nil || !strings.Contains(err.Error(), "create fresh case") {
+		t.Fatalf("expected StartWorkflowRun to propagate create fresh case error, got err=%v", err)
 	}
 }

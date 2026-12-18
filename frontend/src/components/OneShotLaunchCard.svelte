@@ -753,12 +753,20 @@
     const useFreshCase = Boolean(patch?.create_fresh_case)
     const freshCaseName = String(patch?.fresh_case_name || '').trim()
     const unbindStale = Boolean(patch?.unbind_stale_target || bindingChoice === 'none')
+    const switchedTargetPkg =
+      patch?.action_id === 'pull_device_match' ||
+      patch?.action_id === 'download_completed_pkg' ||
+      patch?.action_id === 'select_vault_match' ||
+      patch?.action_id === 'pick_local_file'
 
     const caseId = useFreshCase ? '' : String(activeCase?.id || '').trim()
     const caseName = useFreshCase
       ? freshCaseName
       : String(activeCase?.name || boundTarget.label || '').trim()
-    const flowId = (useFreshCase || unbindStale) ? '' : String($breakthroughDossier?.flow_id || '').trim()
+    const flowId =
+      useFreshCase || unbindStale || switchedTargetPkg
+        ? ''
+        : String($breakthroughDossier?.flow_id || '').trim()
 
     const effectiveTargetPlatform =
       String(patch?.target_platform || '').trim() ||

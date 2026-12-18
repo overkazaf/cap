@@ -115,9 +115,103 @@ export const WORKFLOW_NODE_KINDS = Object.freeze([
     defaultTimeoutSec: 180,
     defaultAllowIntel: true,
   }),
+  Object.freeze({
+    kind: 'prompt_node',
+    icon: 'sparkles',
+    role: 'coordinator',
+    tone: 'accent',
+    labelKey: 'wf.nodeKinds.prompt_node',
+    descKey: 'wf.nodeKindDesc.prompt_node',
+    defaultTimeoutSec: 120,
+    defaultAllowIntel: false,
+  }),
+  Object.freeze({
+    kind: 're_writeup',
+    icon: 'file-text',
+    role: 'coordinator',
+    tone: 'info',
+    labelKey: 'wf.nodeKinds.re_writeup',
+    descKey: 'wf.nodeKindDesc.re_writeup',
+    defaultTimeoutSec: 300,
+    defaultAllowIntel: false,
+  }),
 ])
 
 const NODE_KIND_MAP = new Map(WORKFLOW_NODE_KINDS.map((item) => [item.kind, item]))
+
+export const PROMPT_TEMPLATE_VARIABLES = Object.freeze([
+  '{{goal}}',
+  '{{target_path}}',
+  '{{platform}}',
+  '{{prev_summary}}',
+  '{{artifacts}}',
+  '{{iteration}}',
+  '{{feedback}}',
+])
+export const PROMPT_EXEC_MODES = Object.freeze(['direct_llm', 'agent_tools'])
+export const PROMPT_OUTPUT_FORMATS = Object.freeze(['markdown', 'json', 'code'])
+export const WRITEUP_FORMATS = Object.freeze(['markdown', 'html_arxiv', 'both'])
+
+export const PROMPT_STARTER_PRESETS = Object.freeze([
+  Object.freeze({
+    id: 'blank',
+    labelKey: 'wf.promptStarters.blank',
+    descKey: 'wf.promptStarters.blankDesc',
+    exec_mode: 'direct_llm',
+    output_format: 'markdown',
+    require_keyword: '',
+    system_prompt: '',
+    user_prompt: '',
+  }),
+  Object.freeze({
+    id: 'protocol_spec',
+    labelKey: 'wf.promptStarters.protocol_spec',
+    descKey: 'wf.promptStarters.protocol_specDesc',
+    exec_mode: 'direct_llm',
+    output_format: 'markdown',
+    require_keyword: '',
+    system_prompt:
+      'You are a senior mobile & network protocol reverse engineer. Summarize only observed evidence into a clean protocol specification (endpoints, headers, parameter taxonomy, signing flow, and gaps).',
+    user_prompt:
+      'Mission Goal: {{goal}}\nTarget: {{target_path}} ({{platform}})\nIteration: {{iteration}}\n\nUpstream Stage Summaries:\n{{prev_summary}}\n\nArtifacts:\n{{artifacts}}\n\nFeedback:\n{{feedback}}\n\nWrite a concise Markdown Protocol Spec Summary.',
+  }),
+  Object.freeze({
+    id: 'sign_formula',
+    labelKey: 'wf.promptStarters.sign_formula',
+    descKey: 'wf.promptStarters.sign_formulaDesc',
+    exec_mode: 'direct_llm',
+    output_format: 'json',
+    require_keyword: '',
+    system_prompt:
+      'Extract the canonical request signing formula strictly as valid JSON with keys: algorithm, canonicalization_order, secret_or_salt_source, input_fields, encoding, test_vectors, confidence, and open_questions.',
+    user_prompt:
+      'Target: {{target_path}} ({{platform}})\nGoal: {{goal}}\n\nUpstream Findings:\n{{prev_summary}}\n\nArtifacts:\n{{artifacts}}\n\nFeedback:\n{{feedback}}\n\nOutput the extracted signing formula as strict JSON.',
+  }),
+  Object.freeze({
+    id: 'frida_hook',
+    labelKey: 'wf.promptStarters.frida_hook',
+    descKey: 'wf.promptStarters.frida_hookDesc',
+    exec_mode: 'direct_llm',
+    output_format: 'code',
+    require_keyword: '',
+    system_prompt:
+      'Generate a minimal, crash-safe Frida JavaScript instrumentation script using Java.perform, null checks, bounded memory reads, and structured send() logging.',
+    user_prompt:
+      'Generate a targeted Frida hook script for {{goal}} (target: {{target_path}}, platform: {{platform}}).\n\nStatic/Upstream Symbols & Findings:\n{{prev_summary}}\n\nArtifacts:\n{{artifacts}}\n\nPrior Feedback:\n{{feedback}}',
+  }),
+  Object.freeze({
+    id: 'custom_pass_gate',
+    labelKey: 'wf.promptStarters.custom_pass_gate',
+    descKey: 'wf.promptStarters.custom_pass_gateDesc',
+    exec_mode: 'direct_llm',
+    output_format: 'markdown',
+    require_keyword: 'VERIFIED',
+    system_prompt:
+      'You are a strict reverse-engineering QA reviewer. Audit upstream evidence against the mission goal. Output the token VERIFIED ONLY if concrete evidence confirms the signing/protocol mechanism; otherwise list exact missing evidence without outputting that token.',
+    user_prompt:
+      'Audit iteration {{iteration}} for mission: {{goal}} ({{platform}}, {{target_path}}).\n\nUpstream Summaries:\n{{prev_summary}}\n\nArtifacts:\n{{artifacts}}\n\nPrior Loop Feedback:\n{{feedback}}',
+  }),
+])
 
 export const WORKFLOW_EDGE_KINDS = Object.freeze(['forward', 'loop_back'])
 export const WORKFLOW_EDGE_CONDITIONS = Object.freeze([
@@ -704,7 +798,7 @@ export function normalizeWorkflowRecommendation(raw) {
   }
 }
 
-// ==================== 6 Built-in Client Fallback Presets ====================
+// ==================== 7 Built-in Client Fallback Presets ====================
 
 function buildPreset(raw) {
   return autoLayoutWorkflow(normalizeWorkflowDef({ ...raw, builtin: true, version: 1 }))
@@ -1209,6 +1303,109 @@ export const BUILTIN_WORKFLOW_PRESETS = Object.freeze([
       },
     ],
   }),
+  buildPreset({
+    id: 'wf-full-re-writeup',
+    name: 'Full RE + Automated RE Writeup',
+    description:
+      'End-to-end reverse engineering pipeline with static analysis, algorithm restoration, self-looping parity verification, custom prompt summary, and automated Markdown/arXiv HTML RE writeup.',
+    category: 'writeup',
+    platforms: ['android', 'ios', 'desktop', 'miniapp', 'web'],
+    intent_kinds: ['analyze_existing', 'acquire_and_analyze', 'research_only'],
+    loop_policy: {
+      enabled: true,
+      max_iterations: 3,
+      target_score: 0.85,
+      exit_condition: 'parity_pass',
+      feedback_prompt:
+        'Parity verification failed. Re-inspect decompiled code, key/salt derivation, and parameter canonicalization before regenerating the technical summary and RE writeup.',
+    },
+    nodes: [
+      {
+        id: 'intent_gate',
+        kind: 'intent_gate',
+        label: 'Intent Gate',
+        role: 'coordinator',
+        prompt: 'Validate target binary/case binding, platform alignment, and writeup scope.',
+        allow_intel: false,
+        timeout_sec: 30,
+      },
+      {
+        id: 'static_re',
+        kind: 'static_re',
+        label: 'Static Analysis',
+        role: 'static-analyst',
+        prompt: 'Inspect DEX/ELF/Mach-O/PE/JS entrypoints, cryptographic primitives, and signing surfaces.',
+        allow_intel: true,
+        timeout_sec: 300,
+      },
+      {
+        id: 'restore_algo',
+        kind: 'restore_algo',
+        label: 'Algorithm Restore',
+        role: 'algo-restorer',
+        prompt: 'Reconstruct a clean-room runnable signer/decoder with verifiable test vectors.',
+        allow_intel: false,
+        timeout_sec: 300,
+      },
+      {
+        id: 'verify_parity',
+        kind: 'verify_parity',
+        label: 'Parity Verify',
+        role: 'parity-verifier',
+        prompt: 'Verify reconstructed signature output byte-for-byte against captured traffic samples.',
+        allow_intel: false,
+        timeout_sec: 180,
+      },
+      {
+        id: 'prompt_summary',
+        kind: 'prompt_node',
+        label: 'Custom Prompt Summary',
+        role: 'coordinator',
+        prompt:
+          'Summarize the reverse-engineering results for {{goal}} (target: {{target_path}}, platform: {{platform}}, iteration: {{iteration}}).\n\nUpstream stage summaries:\n{{prev_summary}}\n\nCollected artifacts:\n{{artifacts}}\n\nSelf-loop feedback:\n{{feedback}}\n\nProvide a concise protocol spec, key signing formula, verification status, and remaining gaps.',
+        allow_intel: false,
+        timeout_sec: 120,
+        config: {
+          exec_mode: 'direct_llm',
+          output_format: 'markdown',
+          system_prompt:
+            'You are a senior reverse-engineering analyst. Distill upstream evidence into a crisp, verifiable technical specification without fabricating unobserved details.',
+          require_keyword: '',
+          starter_preset: 'protocol_spec',
+        },
+      },
+      {
+        id: 're_writeup',
+        kind: 're_writeup',
+        label: 'RE Writeup',
+        role: 'coordinator',
+        prompt:
+          'Produce a complete, evidence-grounded RE technical report covering target fingerprint, static analysis, algorithm restoration, parity verification results, and five-layer hardening recommendations.',
+        allow_intel: false,
+        timeout_sec: 300,
+        config: {
+          format: 'both',
+          include_evidence: true,
+          save_to_notes: true,
+        },
+      },
+    ],
+    edges: [
+      { id: 'e1', source: 'intent_gate', target: 'static_re', kind: 'forward', condition: 'always' },
+      { id: 'e2', source: 'static_re', target: 'restore_algo', kind: 'forward', condition: 'always' },
+      { id: 'e3', source: 'restore_algo', target: 'verify_parity', kind: 'forward', condition: 'always' },
+      { id: 'e4', source: 'verify_parity', target: 'prompt_summary', kind: 'forward', condition: 'always', label: 'On Pass' },
+      { id: 'e5', source: 'prompt_summary', target: 're_writeup', kind: 'forward', condition: 'always' },
+      {
+        id: 'e_loop',
+        source: 'verify_parity',
+        target: 'static_re',
+        kind: 'loop_back',
+        condition: 'on_verify_fail',
+        label: 'Loop Back (max 3)',
+      },
+    ],
+  }),
 ])
 
 function cloneWorkflowDef(def) {
@@ -1427,18 +1624,40 @@ export function createNodeTemplate(kind = 'static_re', existingNodes = []) {
     }
   }
 
+  let defaultPrompt = translate(meta.descKey)
+  let defaultConfig = {}
+  if (meta.kind === 'prompt_node') {
+    defaultPrompt =
+      'Analyze {{goal}} for {{target_path}} ({{platform}}, iteration {{iteration}}).\n\nUpstream summary:\n{{prev_summary}}\n\nArtifacts:\n{{artifacts}}\n\nFeedback:\n{{feedback}}'
+    defaultConfig = {
+      exec_mode: 'direct_llm',
+      output_format: 'markdown',
+      system_prompt: '',
+      require_keyword: '',
+      starter_preset: 'blank',
+    }
+  } else if (meta.kind === 're_writeup') {
+    defaultPrompt =
+      'Generate a complete, evidence-grounded RE technical report covering architecture, static/dynamic findings, algorithm restoration, and hardening recommendations.'
+    defaultConfig = {
+      format: 'both',
+      include_evidence: true,
+      save_to_notes: true,
+    }
+  }
+
   return {
     id,
     kind: meta.kind,
     label: translate(meta.labelKey),
     role: meta.role,
-    prompt: translate(meta.descKey),
+    prompt: defaultPrompt,
     model_override: '',
     allow_intel: meta.defaultAllowIntel,
     x,
     y,
     timeout_sec: meta.defaultTimeoutSec,
-    config: {},
+    config: defaultConfig,
   }
 }
 
@@ -1700,6 +1919,8 @@ export function recommendWorkflowsFallback(defs, req = {}) {
   const goal = String(req.goal ?? '').trim().toLowerCase()
   const hasHardening = Boolean(req.has_hardening ?? req.hasHardening ?? false)
 
+  const writeupCue =
+    /(writeup|write-up|arxiv|报告|文档|论文|总结报告|技术报告|分析报告|逆向报告)/i.test(goal)
   const hardenedCue =
     hasHardening || /(加固|vmp|ollvm|frida|unidbg|hook|壳|反调试|so混淆)/i.test(goal)
   const desktopCue =
@@ -1725,22 +1946,37 @@ export function recommendWorkflowsFallback(defs, req = {}) {
       reasons.push(`supports ${intentKind}`)
     }
 
-    if (hardenedCue && def.id === 'wf-android-hardened-hybrid') {
+    if (
+      writeupCue &&
+      (def.id === 'wf-full-re-writeup' ||
+        def.category === 'writeup' ||
+        (Array.isArray(def.nodes) && def.nodes.some((n) => n.kind === 're_writeup')))
+    ) {
+      score += 55
+      reasons.push('automated RE writeup / report generation cues')
+    } else if (!writeupCue && hardenedCue && def.id === 'wf-android-hardened-hybrid') {
       score += 45
       reasons.push('hardening / dynamic-emulation cues')
-    } else if (desktopCue && def.id === 'wf-desktop-pe-asar') {
+    } else if (!writeupCue && desktopCue && def.id === 'wf-desktop-pe-asar') {
       score += 45
       reasons.push('desktop PE / ASAR cues')
-    } else if (iosCue && def.id === 'wf-ios-macho-protocol') {
+    } else if (!writeupCue && iosCue && def.id === 'wf-ios-macho-protocol') {
       score += 45
       reasons.push('iOS Mach-O cues')
-    } else if (miniappCue && def.id === 'wf-miniapp-wxapkg') {
+    } else if (!writeupCue && miniappCue && def.id === 'wf-miniapp-wxapkg') {
       score += 45
       reasons.push('MiniApp WXAPKG cues')
-    } else if (trafficCue && def.id === 'wf-traffic-protocol-direct') {
+    } else if (!writeupCue && trafficCue && def.id === 'wf-traffic-protocol-direct') {
       score += 40
       reasons.push('direct traffic protocol cues')
-    } else if (!desktopCue && !iosCue && !miniappCue && !hardenedCue && def.id === 'wf-android-oneshot-sign') {
+    } else if (
+      !writeupCue &&
+      !desktopCue &&
+      !iosCue &&
+      !miniappCue &&
+      !hardenedCue &&
+      def.id === 'wf-android-oneshot-sign'
+    ) {
       score += 25
       reasons.push('default Android one-shot workflow')
     }

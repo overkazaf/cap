@@ -14,6 +14,11 @@ import {
   WORKFLOW_GRID_SNAP,
   WORKFLOW_NODE_KINDS,
   WORKFLOW_SWARM_ROLES,
+  PROMPT_TEMPLATE_VARIABLES,
+  PROMPT_EXEC_MODES,
+  PROMPT_OUTPUT_FORMATS,
+  WRITEUP_FORMATS,
+  PROMPT_STARTER_PRESETS,
   BUILTIN_WORKFLOW_PRESETS,
   workflows,
   activeWorkflowId,
@@ -103,9 +108,9 @@ function hasNodeOverlap(nodes) {
   return false
 }
 
-test('WORKFLOW_NODE_KINDS defines exact 10 canonical RE node types with verified Icon.svelte names', () => {
+test('WORKFLOW_NODE_KINDS defines exact 12 canonical RE node types with verified Icon.svelte names', () => {
   const verifiedIcons = loadVerifiedIcons()
-  assert.equal(WORKFLOW_NODE_KINDS.length, 10)
+  assert.equal(WORKFLOW_NODE_KINDS.length, 12)
 
   const expectedKinds = [
     'intent_gate',
@@ -118,6 +123,8 @@ test('WORKFLOW_NODE_KINDS defines exact 10 canonical RE node types with verified
     'verify_parity',
     'publish_gateway',
     'custom_agent',
+    'prompt_node',
+    're_writeup',
   ]
   assert.deepEqual(
     WORKFLOW_NODE_KINDS.map((n) => n.kind),
@@ -133,11 +140,17 @@ test('WORKFLOW_NODE_KINDS defines exact 10 canonical RE node types with verified
   }
 
   assert.equal(getNodeKindMeta('static_re').icon, 'file-code')
+  assert.equal(getNodeKindMeta('prompt_node').icon, 'sparkles')
+  assert.equal(getNodeKindMeta('prompt_node').role, 'coordinator')
+  assert.equal(getNodeKindMeta('prompt_node').tone, 'accent')
+  assert.equal(getNodeKindMeta('re_writeup').icon, 'file-text')
+  assert.equal(getNodeKindMeta('re_writeup').role, 'coordinator')
+  assert.equal(getNodeKindMeta('re_writeup').tone, 'info')
   assert.equal(getNodeKindMeta('nonexistent').kind, 'custom_agent')
 })
 
-test('BUILTIN_WORKFLOW_PRESETS matches exact 6 backend presets with valid self-loops and non-overlapping layout', () => {
-  assert.equal(BUILTIN_WORKFLOW_PRESETS.length, 6)
+test('BUILTIN_WORKFLOW_PRESETS matches exact 7 backend presets with valid self-loops and non-overlapping layout', () => {
+  assert.equal(BUILTIN_WORKFLOW_PRESETS.length, 7)
   assert.deepEqual(
     BUILTIN_WORKFLOW_PRESETS.map((p) => p.id),
     [
@@ -147,6 +160,7 @@ test('BUILTIN_WORKFLOW_PRESETS matches exact 6 backend presets with valid self-l
       'wf-ios-macho-protocol',
       'wf-miniapp-wxapkg',
       'wf-traffic-protocol-direct',
+      'wf-full-re-writeup',
     ],
   )
 
@@ -169,6 +183,10 @@ test('BUILTIN_WORKFLOW_PRESETS matches exact 6 backend presets with valid self-l
       `Preset ${preset.id} nodes must not overlap`,
     )
   }
+
+  const writeupPreset = BUILTIN_WORKFLOW_PRESETS.find((p) => p.id === 'wf-full-re-writeup')
+  assert.ok(writeupPreset.nodes.some((n) => n.kind === 'prompt_node'))
+  assert.ok(writeupPreset.nodes.some((n) => n.kind === 're_writeup'))
 })
 
 test('computeEdgePath builds smooth cubic Bezier curves for forward and arched bottom loop_back edges', () => {
@@ -420,7 +438,7 @@ test('upsertWorkflowRun sorts active runs first and summarizeRunProgress compute
   assert.equal(idleSummary.isActive, false)
 })
 
-test('recommendWorkflowsFallback ranks all 6 domain presets accurately', () => {
+test('recommendWorkflowsFallback ranks all 7 domain presets accurately', () => {
   assert.equal(
     recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
       platform: 'android',
@@ -464,6 +482,13 @@ test('recommendWorkflowsFallback ranks all 6 domain presets accurately', () => {
       goal: '分析当前 APK 登录签名算法',
     })[0].workflow_id,
     'wf-android-oneshot-sign',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      goal: '逆向分析签名并输出完整 writeup 技术报告与总结报告',
+    })[0].workflow_id,
+    'wf-full-re-writeup',
   )
 })
 
@@ -631,7 +656,7 @@ test('all 12 frozen backend RPC wrappers forward exact payloads and update store
   }
 
   const listed = await listWorkflows(mockApi)
-  assert.equal(listed.length, 7)
+  assert.equal(listed.length, 8)
   const fetched = await getWorkflow(customWf.id, mockApi)
   assert.equal(fetched.id, customWf.id)
   const saved = await saveWorkflow(customWf, mockApi)
@@ -973,4 +998,53 @@ test('Phase 3 audit regressions: coordinator role, cancelWorkflowRun/steerWorkfl
       )
     }
   }
+})
+
+test('prompt_node & re_writeup node templates, starter presets, variables, and WorkflowStudio inspector controls', () => {
+  assert.deepEqual(PROMPT_TEMPLATE_VARIABLES, [
+    '{{goal}}',
+    '{{target_path}}',
+    '{{platform}}',
+    '{{prev_summary}}',
+    '{{artifacts}}',
+    '{{iteration}}',
+    '{{feedback}}',
+  ])
+  assert.deepEqual(PROMPT_EXEC_MODES, ['direct_llm', 'agent_tools'])
+  assert.deepEqual(PROMPT_OUTPUT_FORMATS, ['markdown', 'json', 'code'])
+  assert.deepEqual(WRITEUP_FORMATS, ['markdown', 'html_arxiv', 'both'])
+  assert.equal(PROMPT_STARTER_PRESETS.length, 5)
+  assert.deepEqual(
+    PROMPT_STARTER_PRESETS.map((p) => p.id),
+    ['blank', 'protocol_spec', 'sign_formula', 'frida_hook', 'custom_pass_gate'],
+  )
+
+  for (const preset of PROMPT_STARTER_PRESETS) {
+    assert.notEqual(translate(preset.labelKey, undefined, 'en'), preset.labelKey)
+    assert.notEqual(translate(preset.labelKey, undefined, 'zh-CN'), preset.labelKey)
+    assert.notEqual(translate(preset.descKey, undefined, 'en'), preset.descKey)
+    assert.notEqual(translate(preset.descKey, undefined, 'zh-CN'), preset.descKey)
+  }
+
+  const promptNode = createNodeTemplate('prompt_node', [])
+  assert.equal(promptNode.kind, 'prompt_node')
+  assert.equal(promptNode.role, 'coordinator')
+  assert.equal(promptNode.config.exec_mode, 'direct_llm')
+  assert.equal(promptNode.config.output_format, 'markdown')
+  assert.ok(promptNode.prompt.includes('{{goal}}'))
+
+  const writeupNode = createNodeTemplate('re_writeup', [promptNode])
+  assert.equal(writeupNode.kind, 're_writeup')
+  assert.equal(writeupNode.role, 'coordinator')
+  assert.equal(writeupNode.config.format, 'both')
+  assert.equal(writeupNode.config.include_evidence, true)
+  assert.equal(writeupNode.config.save_to_notes, true)
+
+  const studioSrc = readFileSync(STUDIO_PATH, 'utf8')
+  assert.ok(studioSrc.includes('<Select'), 'WorkflowStudio must use shared <Select> for prompt/writeup selectors')
+  assert.ok(studioSrc.includes('revealPathInSystem('), 'WorkflowStudio must wire 1-click Open via revealPathInSystem')
+  assert.ok(studioSrc.includes('PROMPT_TEMPLATE_VARIABLES'), 'WorkflowStudio must render clickable {{variable}} chips')
+  assert.ok(studioSrc.includes('PROMPT_STARTER_PRESETS'), 'WorkflowStudio must expose prompt starter presets')
+  assert.ok(studioSrc.includes('promptExecModeTabs'), 'WorkflowStudio must render Execution Mode SegmentedTabs')
+  assert.ok(studioSrc.includes('selectedWriteupConfig'), 'WorkflowStudio must render RE Writeup config panel')
 })

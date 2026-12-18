@@ -5,10 +5,16 @@
   import SegmentedTabs from './ui/SegmentedTabs.svelte'
   import MetricStrip from './ui/MetricStrip.svelte'
   import ToggleSwitch from './ui/ToggleSwitch.svelte'
+  import Select from './ui/Select.svelte'
   import { t } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
   import { formatDuration, formatTime } from '../lib/format.js'
-  import { saveTextArtifact, copyTextWithFeedback } from '../lib/exportUtils.js'
+  import {
+    saveTextArtifact,
+    copyTextWithFeedback,
+    revealPathInSystem,
+    openExternalURL,
+  } from '../lib/exportUtils.js'
   import { activeRECase } from '../lib/notebookState.js'
   import {
     WORKFLOW_NODE_KINDS,
@@ -17,6 +23,10 @@
     WORKFLOW_EXIT_CONDITIONS,
     WORKFLOW_PLATFORMS,
     WORKFLOW_SWARM_ROLES,
+    PROMPT_TEMPLATE_VARIABLES,
+    PROMPT_OUTPUT_FORMATS,
+    WRITEUP_FORMATS,
+    PROMPT_STARTER_PRESETS,
     workflows,
     builtinWorkflows,
     customWorkflows,
@@ -74,6 +84,7 @@
   let launchPlatform = 'android'
   let steerInput = ''
   let importInputEl = null
+  let promptTextareaEl = null
   let canvasRef = null
   let unsubEvents = null
 
@@ -247,6 +258,54 @@
     : null
 
   $: selectedNodeMeta = selectedNode ? getNodeKindMeta(selectedNode.kind) : null
+  $: selectedPromptConfig =
+    selectedNode?.kind === 'prompt_node'
+      ? {
+          exec_mode: String(selectedNode.config?.exec_mode || 'direct_llm'),
+          output_format: String(selectedNode.config?.output_format || 'markdown'),
+          system_prompt: String(selectedNode.config?.system_prompt ?? ''),
+          require_keyword: String(selectedNode.config?.require_keyword ?? ''),
+          starter_preset: String(selectedNode.config?.starter_preset || 'blank'),
+        }
+      : null
+  $: selectedWriteupConfig =
+    selectedNode?.kind === 're_writeup'
+      ? {
+          format: String(selectedNode.config?.format || 'markdown'),
+          include_evidence: selectedNode.config?.include_evidence !== false,
+          save_to_notes: selectedNode.config?.save_to_notes !== false,
+        }
+      : null
+
+  $: promptStarterOptions = PROMPT_STARTER_PRESETS.map((preset) => ({
+    value: preset.id,
+    label: $t(preset.labelKey),
+    desc: $t(preset.descKey),
+  }))
+
+  $: promptExecModeTabs = [
+    {
+      id: 'direct_llm',
+      label: $t('wf.inspector.execModeDirect'),
+      icon: 'zap',
+    },
+    {
+      id: 'agent_tools',
+      label: $t('wf.inspector.execModeAgent'),
+      icon: 'cpu',
+    },
+  ]
+
+  $: promptOutputFormatOptions = PROMPT_OUTPUT_FORMATS.map((fmt) => ({
+    value: fmt,
+    label: $t(`wf.outputFormats.${fmt}`),
+  }))
+
+  $: writeupFormatOptions = WRITEUP_FORMATS.map((fmt) => ({
+    value: fmt,
+    label: $t(`wf.writeupFormats.${fmt}`),
+  }))
+
   $: selectedNodeState =
     selectedNode && currentRun?.node_states?.[selectedNode.id]
       ? currentRun.node_states[selectedNode.id]
@@ -575,12 +634,85 @@
     isDirty = true
   }
 
+  function patchSelectedNodeConfig(configPatch) {
+    if (!draft || !selectedNodeId) return
+    draft = {
+      ...draft,
+      nodes: draft.nodes.map((n) =>
+        n.id === selectedNodeId
+          ? { ...n, config: { ...(n.config || {}), ...configPatch } }
+          : n,
+      ),
+    }
+    isDirty = true
+  }
+
   function handleNodeKindChange(e) {
     const nextKind = e.currentTarget.value
     const meta = getNodeKindMeta(nextKind)
+    const curConfig = selectedNode?.config ? { ...selectedNode.config } : {}
+    if (meta.kind === 'prompt_node') {
+      if (!curConfig.exec_mode) curConfig.exec_mode = 'direct_llm'
+      if (!curConfig.output_format) curConfig.output_format = 'markdown'
+      if (curConfig.system_prompt === undefined) curConfig.system_prompt = ''
+      if (curConfig.require_keyword === undefined) curConfig.require_keyword = ''
+      if (!curConfig.starter_preset) curConfig.starter_preset = 'blank'
+    } else if (meta.kind === 're_writeup') {
+      if (!curConfig.format) curConfig.format = 'both'
+      if (curConfig.include_evidence === undefined) curConfig.include_evidence = true
+      if (curConfig.save_to_notes === undefined) curConfig.save_to_notes = true
+    }
     patchSelectedNode({
       kind: meta.kind,
       role: meta.role,
+      config: curConfig,
+    })
+  }
+
+  function handleApplyPromptStarter(e) {
+    const presetId = String(e.detail?.value || '').trim()
+    const preset = PROMPT_STARTER_PRESETS.find((p) => p.id === presetId)
+    if (!preset || !selectedNode) return
+    patchSelectedNode({
+      prompt: preset.user_prompt,
+      config: {
+        ...(selectedNode.config || {}),
+        starter_preset: preset.id,
+        exec_mode: preset.exec_mode,
+        output_format: preset.output_format,
+        system_prompt: preset.system_prompt,
+        require_keyword: preset.require_keyword,
+      },
+    })
+    toast.info($t('wf.toast.starterApplied', { name: $t(preset.labelKey) }))
+  }
+
+  function insertPromptVariable(token) {
+    if (!selectedNode) return
+    const current = String(selectedNode.prompt || '')
+    const el = promptTextareaEl
+    let nextValue = current
+    let nextCursor = current.length + token.length
+
+    if (el && typeof el.selectionStart === 'number' && typeof el.selectionEnd === 'number') {
+      const start = el.selectionStart
+      const end = el.selectionEnd
+      nextValue = current.slice(0, start) + token + current.slice(end)
+      nextCursor = start + token.length
+    } else {
+      const sep = current.length > 0 && !/\s$/.test(current) ? ' ' : ''
+      nextValue = current + sep + token
+      nextCursor = nextValue.length
+    }
+
+    patchSelectedNode({ prompt: nextValue })
+    void tick().then(() => {
+      if (promptTextareaEl && typeof promptTextareaEl.focus === 'function') {
+        promptTextareaEl.focus()
+        if (typeof promptTextareaEl.setSelectionRange === 'function') {
+          promptTextareaEl.setSelectionRange(nextCursor, nextCursor)
+        }
+      }
     })
   }
 
@@ -700,6 +832,23 @@
       maskPrivacy: true,
       label: $t('wf.toast.artifactCopied'),
     })
+  }
+
+  async function handleOpenArtifact(art) {
+    const clean = String(art || '').trim()
+    if (!clean) return
+    if (/^https?:\/\//i.test(clean)) {
+      await openExternalURL(clean)
+      return
+    }
+    await revealPathInSystem(clean)
+  }
+
+  function artifactIconName(art) {
+    const low = String(art || '').trim().toLowerCase()
+    if (/^https?:\/\//.test(low)) return 'globe'
+    if (/\.(html?|json|py|js|mjs|ts|go|java|c|cpp|h|sh|yml|yaml)$/.test(low)) return 'file-code'
+    return 'file-text'
   }
 
   function handleOpenSwarm() {
@@ -1150,26 +1299,198 @@
                 />
               </div>
 
-              <div class="field">
-                <label class="field-label" for="wf-node-prompt">{$t('wf.inspector.prompt')}</label>
-                <textarea
-                  id="wf-node-prompt"
-                  class="cap-textarea"
-                  rows="4"
-                  value={selectedNode.prompt}
-                  placeholder={$t('wf.inspector.promptPlaceholder')}
-                  on:input={(e) => patchSelectedNode({ prompt: e.currentTarget.value })}
-                ></textarea>
-              </div>
+              {#if selectedNode.kind === 'prompt_node' && selectedPromptConfig}
+                <div class="policy-divider">
+                  <Icon name="sparkles" size={12} />
+                  <span>{$t('wf.inspector.promptSectionHeading')}</span>
+                </div>
 
-              <div class="field">
-                <ToggleSwitch
-                  checked={selectedNode.allow_intel}
-                  label={$t('wf.inspector.allowIntel')}
-                  description={$t('wf.inspector.allowIntelDesc')}
-                  on:change={(e) => patchSelectedNode({ allow_intel: Boolean(e.detail?.checked) })}
-                />
-              </div>
+                <div class="field">
+                  <span class="field-label">{$t('wf.inspector.promptStarterLabel')}</span>
+                  <Select
+                    id="wf-prompt-starter"
+                    fullWidth={true}
+                    size="sm"
+                    options={promptStarterOptions}
+                    value={selectedPromptConfig.starter_preset}
+                    placeholder={$t('wf.inspector.promptStarterPlaceholder')}
+                    ariaLabel={$t('wf.inspector.promptStarterLabel')}
+                    on:change={handleApplyPromptStarter}
+                  />
+                </div>
+
+                <div class="field">
+                  <span class="field-label">{$t('wf.inspector.execModeLabel')}</span>
+                  <SegmentedTabs
+                    items={promptExecModeTabs}
+                    active={selectedPromptConfig.exec_mode}
+                    variant="segmented"
+                    size="xs"
+                    ariaLabel={$t('wf.inspector.execModeLabel')}
+                    on:change={(e) =>
+                      patchSelectedNodeConfig({ exec_mode: e.detail?.id || 'direct_llm' })}
+                  />
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="wf-prompt-system">
+                    {$t('wf.inspector.systemPromptLabel')}
+                  </label>
+                  <textarea
+                    id="wf-prompt-system"
+                    class="cap-textarea"
+                    rows="3"
+                    value={selectedPromptConfig.system_prompt}
+                    placeholder={$t('wf.inspector.systemPromptPlaceholder')}
+                    on:input={(e) =>
+                      patchSelectedNodeConfig({ system_prompt: e.currentTarget.value })}
+                  ></textarea>
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="wf-node-prompt">
+                    {$t('wf.inspector.userPromptLabel')}
+                  </label>
+                  <textarea
+                    bind:this={promptTextareaEl}
+                    id="wf-node-prompt"
+                    class="cap-textarea"
+                    rows="5"
+                    value={selectedNode.prompt}
+                    placeholder={$t('wf.inspector.userPromptPlaceholder')}
+                    on:input={(e) => patchSelectedNode({ prompt: e.currentTarget.value })}
+                  ></textarea>
+                  <div class="var-chip-block">
+                    <span class="var-chip-caption">{$t('wf.inspector.insertVarHeading')}</span>
+                    <div class="var-chips">
+                      {#each PROMPT_TEMPLATE_VARIABLES as token (token)}
+                        <button
+                          type="button"
+                          class="var-chip mono"
+                          on:click={() => insertPromptVariable(token)}
+                        >
+                          {token}
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <span class="field-label">{$t('wf.inspector.outputFormatLabel')}</span>
+                  <Select
+                    id="wf-prompt-output-fmt"
+                    fullWidth={true}
+                    size="sm"
+                    options={promptOutputFormatOptions}
+                    value={selectedPromptConfig.output_format}
+                    ariaLabel={$t('wf.inspector.outputFormatLabel')}
+                    on:change={(e) =>
+                      patchSelectedNodeConfig({ output_format: e.detail?.value || 'markdown' })}
+                  />
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="wf-prompt-pass-gate">
+                    {$t('wf.inspector.passGateLabel')}
+                  </label>
+                  <input
+                    id="wf-prompt-pass-gate"
+                    type="text"
+                    class="cap-input"
+                    value={selectedPromptConfig.require_keyword}
+                    placeholder={$t('wf.inspector.passGatePlaceholder')}
+                    on:input={(e) =>
+                      patchSelectedNodeConfig({ require_keyword: e.currentTarget.value })}
+                  />
+                  <span class="field-hint">{$t('wf.inspector.passGateHint')}</span>
+                </div>
+
+                {#if selectedPromptConfig.exec_mode === 'agent_tools'}
+                  <div class="field">
+                    <ToggleSwitch
+                      checked={selectedNode.allow_intel}
+                      label={$t('wf.inspector.allowIntel')}
+                      description={$t('wf.inspector.allowIntelDesc')}
+                      on:change={(e) => patchSelectedNode({ allow_intel: Boolean(e.detail?.checked) })}
+                    />
+                  </div>
+                {/if}
+              {:else if selectedNode.kind === 're_writeup' && selectedWriteupConfig}
+                <div class="policy-divider">
+                  <Icon name="file-text" size={12} />
+                  <span>{$t('wf.inspector.writeupSectionHeading')}</span>
+                </div>
+
+                <div class="field">
+                  <span class="field-label">{$t('wf.inspector.writeupFormatLabel')}</span>
+                  <Select
+                    id="wf-writeup-format"
+                    fullWidth={true}
+                    size="sm"
+                    options={writeupFormatOptions}
+                    value={selectedWriteupConfig.format}
+                    ariaLabel={$t('wf.inspector.writeupFormatLabel')}
+                    on:change={(e) =>
+                      patchSelectedNodeConfig({ format: e.detail?.value || 'markdown' })}
+                  />
+                </div>
+
+                <div class="field">
+                  <ToggleSwitch
+                    checked={selectedWriteupConfig.include_evidence}
+                    label={$t('wf.inspector.includeEvidenceLabel')}
+                    description={$t('wf.inspector.includeEvidenceDesc')}
+                    on:change={(e) =>
+                      patchSelectedNodeConfig({ include_evidence: Boolean(e.detail?.checked) })}
+                  />
+                </div>
+
+                <div class="field">
+                  <ToggleSwitch
+                    checked={selectedWriteupConfig.save_to_notes}
+                    label={$t('wf.inspector.saveToNotesLabel')}
+                    description={$t('wf.inspector.saveToNotesDesc')}
+                    on:change={(e) =>
+                      patchSelectedNodeConfig({ save_to_notes: Boolean(e.detail?.checked) })}
+                  />
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="wf-node-prompt">
+                    {$t('wf.inspector.writeupInstructionsLabel')}
+                  </label>
+                  <textarea
+                    id="wf-node-prompt"
+                    class="cap-textarea"
+                    rows="4"
+                    value={selectedNode.prompt}
+                    placeholder={$t('wf.inspector.writeupInstructionsPlaceholder')}
+                    on:input={(e) => patchSelectedNode({ prompt: e.currentTarget.value })}
+                  ></textarea>
+                </div>
+              {:else}
+                <div class="field">
+                  <label class="field-label" for="wf-node-prompt">{$t('wf.inspector.prompt')}</label>
+                  <textarea
+                    id="wf-node-prompt"
+                    class="cap-textarea"
+                    rows="4"
+                    value={selectedNode.prompt}
+                    placeholder={$t('wf.inspector.promptPlaceholder')}
+                    on:input={(e) => patchSelectedNode({ prompt: e.currentTarget.value })}
+                  ></textarea>
+                </div>
+
+                <div class="field">
+                  <ToggleSwitch
+                    checked={selectedNode.allow_intel}
+                    label={$t('wf.inspector.allowIntel')}
+                    description={$t('wf.inspector.allowIntelDesc')}
+                    on:change={(e) => patchSelectedNode({ allow_intel: Boolean(e.detail?.checked) })}
+                  />
+                </div>
+              {/if}
 
               <div class="field-row">
                 <div class="field">
@@ -1504,16 +1825,32 @@
                 {:else}
                   <div class="artifact-list">
                     {#each selectedNodeState.artifacts as art, idx (`${art}-${idx}`)}
-                      <button
-                        type="button"
-                        class="artifact-item"
-                        title={$t('wf.inspector.copyArtifactTip')}
-                        on:click={() => handleCopyArtifact(art)}
-                      >
-                        <Icon name="file-text" size={11} />
-                        <span class="truncate mono">{art}</span>
-                        <Icon name="copy" size={11} />
-                      </button>
+                      <div class="artifact-card">
+                        <div class="artifact-path-row">
+                          <Icon name={artifactIconName(art)} size={12} />
+                          <span class="artifact-path truncate mono" title={art}>{art}</span>
+                        </div>
+                        <div class="artifact-actions">
+                          <button
+                            type="button"
+                            class="artifact-act-btn open"
+                            title={$t('wf.inspector.openArtifactTip')}
+                            on:click={() => handleOpenArtifact(art)}
+                          >
+                            <Icon name="external-link" size={11} />
+                            <span>{$t('wf.inspector.openArtifactBtn')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="artifact-act-btn"
+                            title={$t('wf.inspector.copyArtifactTip')}
+                            on:click={() => handleCopyArtifact(art)}
+                          >
+                            <Icon name="copy" size={11} />
+                            <span>{$t('wf.inspector.copyPathBtn')}</span>
+                          </button>
+                        </div>
+                      </div>
                     {/each}
                   </div>
                 {/if}
@@ -2430,29 +2767,120 @@
     word-break: break-word;
   }
 
-  .artifact-item {
+  .field-hint {
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: var(--text-muted);
+  }
+
+  .var-chip-block {
     display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 2px;
+  }
+
+  .var-chip-caption {
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  .var-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .var-chip {
+    display: inline-flex;
     align-items: center;
-    gap: 6px;
-    width: 100%;
-    padding: 5px 7px;
+    height: 22px;
+    padding: 0 6px;
     border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--accent);
+    font-size: 10.5px;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .var-chip:hover {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
+  .artifact-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
     border: 1px solid var(--border-subtle);
     background: var(--bg-input);
     color: var(--text-secondary);
-    font-size: 11px;
-    cursor: pointer;
-    text-align: left;
   }
 
-  .artifact-item:hover {
+  .artifact-path-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .artifact-path {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 11px;
+    color: var(--text-primary);
+  }
+
+  .artifact-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .artifact-act-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-default);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .artifact-act-btn:hover {
+    background: var(--bg-hover);
     border-color: var(--border-strong);
     color: var(--text-primary);
   }
 
-  .artifact-item span {
-    flex: 1 1 auto;
-    min-width: 0;
+  .artifact-act-btn.open {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .artifact-act-btn.open:hover {
+    background: var(--accent);
+    color: var(--text-inverse);
   }
 
   .steer-actions {

@@ -20,6 +20,9 @@ func RecommendWorkflows(defs []WorkflowDef, intentKind, platform, goal string, h
 	asciiTokens := extractASCIITokens(lowGoal)
 
 	// Extract domain cues carefully (ASCII short keywords use exact token match to avoid false positives).
+	writeupCue := containsAnySubstring(lowGoal, "报告", "文档", "论文", "总结报告", "技术报告", "分析报告", "逆向报告") ||
+		containsAnyToken(asciiTokens, "writeup", "write-up", "report", "paper", "arxiv", "documentation")
+
 	hardeningCue := hasHardening ||
 		containsAnySubstring(lowGoal, "加固", "脱壳", "反调试", "动态调试", "注入", "混淆", "壳") ||
 		containsAnyToken(asciiTokens, "vmp", "ollvm", "frida", "unidbg", "qiling", "hook", "hooking", "jiagu", "secneo", "bangcle", "ijiami", "dexguard", "packed", "hardened", "anti-debug", "antidebug")
@@ -88,18 +91,26 @@ func RecommendWorkflows(defs []WorkflowDef, intentKind, platform, goal string, h
 
 		// 3. Domain-specific signal boosts.
 		switch {
+		case writeupCue:
+			if def.ID == PresetFullREWriteup || def.Category == "writeup" || hasNodeKind(def, NodeKindREWriteup) {
+				score += 45
+				reasons = append(reasons, "Includes end-to-end RE analysis and automated RE Writeup generation")
+			}
 		case desktopCue && !iosCue && !miniappCue:
-			if def.ID == PresetDesktopPEASAR || def.Category == "desktop" || hasAnyPlatform(def.Platforms, "windows", "macos", "desktop") {
+			if def.ID == PresetDesktopPEASAR || def.Category == "desktop" ||
+				(def.Category != "writeup" && def.Category != "traffic" && hasAnyPlatform(def.Platforms, "windows", "macos", "desktop")) {
 				score += 35
 				reasons = append(reasons, "Tailored for Desktop PE / Electron ASAR reverse engineering")
 			}
 		case iosCue && !desktopCue && !miniappCue:
-			if def.ID == PresetIOSMachOProtocol || def.Category == "ios" || slices.Contains(def.Platforms, "ios") {
+			if def.ID == PresetIOSMachOProtocol || def.Category == "ios" ||
+				(def.Category != "writeup" && def.Category != "traffic" && slices.Contains(def.Platforms, "ios")) {
 				score += 35
 				reasons = append(reasons, "Tailored for iOS IPA / Mach-O and ObjC-Swift protocol recovery")
 			}
 		case miniappCue:
-			if def.ID == PresetMiniAppWXAPKG || def.Category == "miniapp" || slices.Contains(def.Platforms, "miniapp") {
+			if def.ID == PresetMiniAppWXAPKG || def.Category == "miniapp" ||
+				(def.Category != "writeup" && def.Category != "traffic" && slices.Contains(def.Platforms, "miniapp")) {
 				score += 35
 				reasons = append(reasons, "Tailored for WXAPKG unpack and MiniApp JS sign recovery")
 			}

@@ -82,6 +82,33 @@
     const translatedRole = $t(roleKey)
     const roleLabel = translatedRole !== roleKey ? translatedRole : node.role
 
+    let modeBadgeIcon = ''
+    let modeBadgeLabel = ''
+    let modeBadgeTone = ''
+    if (node.kind === 'prompt_node') {
+      const execMode = String(node.config?.exec_mode || 'direct_llm').trim().toLowerCase()
+      if (execMode === 'agent_tools') {
+        modeBadgeIcon = 'cpu'
+        modeBadgeLabel = $t('wf.canvas.agentBadge')
+        modeBadgeTone = 'purple'
+      } else {
+        modeBadgeIcon = 'zap'
+        modeBadgeLabel = $t('wf.canvas.directBadge')
+        modeBadgeTone = 'accent'
+      }
+    } else if (node.kind === 're_writeup') {
+      const wfFmt = String(node.config?.format || 'markdown').trim().toLowerCase()
+      modeBadgeIcon = 'file-text'
+      modeBadgeTone = 'info'
+      if (wfFmt === 'html_arxiv') {
+        modeBadgeLabel = $t('wf.canvas.writeupHtmlBadge')
+      } else if (wfFmt === 'both') {
+        modeBadgeLabel = $t('wf.canvas.writeupBothBadge')
+      } else {
+        modeBadgeLabel = $t('wf.canvas.writeupMdBadge')
+      }
+    }
+
     return {
       id: node.id,
       x: Number(node.x) || 0,
@@ -92,6 +119,9 @@
       tone: meta.tone,
       roleLabel,
       allowIntel: Boolean(node.allow_intel),
+      modeBadgeIcon,
+      modeBadgeLabel,
+      modeBadgeTone,
       status: liveStatus,
       isCurrent,
       nodeIter,
@@ -729,6 +759,11 @@
                   <Icon name="layers" size={10} />
                   <span>{card.evidenceLabel}</span>
                 </span>
+              {:else if mode === 'builder' && card.modeBadgeLabel}
+                <span class="meta-pill badge-{card.modeBadgeTone}">
+                  <Icon name={card.modeBadgeIcon} size={9} />
+                  <span>{card.modeBadgeLabel}</span>
+                </span>
               {:else if mode === 'builder' && card.allowIntel}
                 <span class="meta-pill intel">
                   <Icon name="search" size={9} />
@@ -1187,10 +1222,23 @@
     font-weight: 500;
   }
 
-  .meta-pill.intel {
+  .meta-pill.intel,
+  .meta-pill.badge-purple {
     color: var(--status-purple);
     border-color: var(--status-purple-border);
     background: var(--status-purple-bg);
+  }
+
+  .meta-pill.badge-accent {
+    color: var(--accent);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .meta-pill.badge-info {
+    color: var(--status-info);
+    border-color: var(--status-info-border);
+    background: var(--status-info-bg);
   }
 
   .duration-text {

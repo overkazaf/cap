@@ -4,12 +4,42 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/overkazaf/cap/internal/ai"
 )
+
+var promptTemplateVarRe = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_]+)\s*\}\}`)
+
+// RenderPromptTemplate substitutes {{variable}} placeholders in tmpl using vars in a single pass
+// without text/template parsing so arbitrary JSON or user braces never fail or panic.
+// Supported canonical keys include goal, target_path, platform, prev_summary, artifacts, iteration, and feedback.
+func RenderPromptTemplate(tmpl string, vars map[string]string) string {
+	if tmpl == "" || len(vars) == 0 || !strings.Contains(tmpl, "{{") {
+		return tmpl
+	}
+	lowerVars := make(map[string]string, len(vars))
+	for k, v := range vars {
+		lowerVars[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	return promptTemplateVarRe.ReplaceAllStringFunc(tmpl, func(match string) string {
+		sub := promptTemplateVarRe.FindStringSubmatch(match)
+		if len(sub) != 2 {
+			return match
+		}
+		key := sub[1]
+		if val, ok := vars[key]; ok {
+			return val
+		}
+		if val, ok := lowerVars[strings.ToLower(key)]; ok {
+			return val
+		}
+		return match
+	})
+}
 
 // NodeExecutor runs one workflow node during a specific iteration with optional self-loop feedback.
 type NodeExecutor interface {

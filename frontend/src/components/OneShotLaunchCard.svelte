@@ -2,6 +2,7 @@
   import { onMount, onDestroy, tick } from 'svelte'
   import '../lib/locales/oneShotIntel.js'
   import '../lib/locales/preflight.js'
+  import '../lib/locales/workflow.js'
   import { t, translate, locale } from '../lib/i18n.js'
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
   import { isAIConfigured } from '../lib/aiState.js'
@@ -49,8 +50,21 @@
     isValidDownloadURL,
   } from '../lib/pkgDownloadState.js'
   import { runLaunchPreflight, hasBlockingPreflight } from '../lib/preflightState.js'
+  import {
+    workflows,
+    activeWorkflowRun,
+    workflowRecommendations,
+    initWorkflowListeners,
+    listWorkflows,
+    recommendWorkflowsForIntent,
+    startWorkflowRun,
+    hasStartWorkflowRunRpc,
+    openWorkflowStudio,
+    summarizeRunProgress,
+  } from '../lib/workflowState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
+  import Select from './ui/Select.svelte'
   import SegmentedTabs from './ui/SegmentedTabs.svelte'
   import CollapsibleDrawer from './ui/CollapsibleDrawer.svelte'
   import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
@@ -98,16 +112,34 @@
   let activeDocUrl = ''
   let docCache = {} // url -> { loading, data, error }
   let unsubDownloadListener = null
+  let unsubWorkflowListener = null
+
+  // Iterative workflow intent recommendation & selection state
+  let selectedWorkflowId = ''
+  let workflowUserSelected = false
+  let wfRecTimer = null
+  let wfRecGen = 0
+  let lastWfRecSig = ''
 
   onMount(() => {
     unsubDownloadListener = initDownloadListeners()
+    unsubWorkflowListener = initWorkflowListeners()
+    void listWorkflows().catch(() => {})
   })
 
   onDestroy(() => {
     destroyed = true
+    if (wfRecTimer) {
+      clearTimeout(wfRecTimer)
+      wfRecTimer = null
+    }
     if (typeof unsubDownloadListener === 'function') {
       unsubDownloadListener()
       unsubDownloadListener = null
+    }
+    if (typeof unsubWorkflowListener === 'function') {
+      unsubWorkflowListener()
+      unsubWorkflowListener = null
     }
   })
 
@@ -145,6 +177,68 @@
   $: selectedIntelCount = selectedIntelList.length
   $: previewItems = Array.isArray(previewResult?.items) ? previewResult.items : []
   $: activeSourceCount = Array.isArray(intelPolicy?.sources) ? intelPolicy.sources.length : 0
+
+  $: workflowList = Array.isArray($workflows) ? $workflows : []
+  $: topWorkflowRec =
+    Array.isArray($workflowRecommendations) && $workflowRecommendations.length > 0
+      ? $workflowRecommendations[0]
+      : null
+  $: recommendedWorkflowId = topWorkflowRec?.workflow_id || workflowList[0]?.id || ''
+  $: if (
+    (!selectedWorkflowId || !workflowList.some((w) => w.id === selectedWorkflowId)) &&
+    recommendedWorkflowId
+  ) {
+    selectedWorkflowId = recommendedWorkflowId
+  }
+  $: selectedWorkflow =
+    workflowList.find((w) => w.id === selectedWorkflowId) || workflowList[0] || null
+  $: isRecommendedSelected = Boolean(
+    selectedWorkflow && recommendedWorkflowId && selectedWorkflow.id === recommendedWorkflowId,
+  )
+  $: selectedWorkflowMaxIter = Number(selectedWorkflow?.loop_policy?.max_iterations) || 0
+  $: selectedWorkflowLoopEnabled = Boolean(
+    selectedWorkflow?.loop_policy?.enabled && selectedWorkflowMaxIter > 0,
+  )
+
+  $: wfRecPlatform = String(boundTarget.platform || $activeTargetPlatform || 'android')
+    .trim()
+    .toLowerCase()
+  $: wfRecSig = `${String(goal || '').trim()}|${wfRecPlatform}|${boundTarget.packageName}|${boundTarget.targetPath}|${includeDynamic ? '1' : '0'}|${hasAnyTargetBinding ? '1' : '0'}`
+  $: if (wfRecSig !== lastWfRecSig) {
+    lastWfRecSig = wfRecSig
+    scheduleWorkflowRecommendation(
+      String(goal || '').trim(),
+      wfRecPlatform,
+      Boolean(includeDynamic),
+      hasAnyTargetBinding,
+    )
+  }
+
+  $: workflowSelectOptions = buildWorkflowSelectOptions(
+    workflowList,
+    recommendedWorkflowId,
+    topWorkflowRec,
+    $t,
+  )
+  $: targetSelectOptions = buildTargetSelectOptions(
+    hasActiveCaseTarget,
+    $activeRECase,
+    downloadedTarget,
+    vaultList,
+    $t,
+  )
+
+  $: activeRunDef = $activeWorkflowRun?.workflow_id
+    ? workflowList.find((w) => w.id === $activeWorkflowRun.workflow_id) || null
+    : null
+  $: activeRunProgress = summarizeRunProgress($activeWorkflowRun, activeRunDef)
+  $: showActiveWorkflowStrip = Boolean($activeWorkflowRun && activeRunProgress.isActive)
+  $: activeRunTitle =
+    $activeWorkflowRun?.workflow_name ||
+    activeRunDef?.name ||
+    $activeWorkflowRun?.workflow_id ||
+    ''
+
   $: modeTabItems = [
     {
       id: 'static',
@@ -343,8 +437,157 @@
     }
   }
 
-  function handleBindingChange(e) {
-    bindingChoice = String(e?.currentTarget?.value || '')
+  function inferQuickIntentKind(rawGoal, hasTarget) {
+    const clean = String(rawGoal || '').trim()
+    if (/(下载|download|获取最新|pull\s+apk|拉取)/i.test(clean)) {
+      return 'acquire_and_analyze'
+    }
+    if (!hasTarget && /(抓包|流量|har|curl|capture)/i.test(clean)) {
+      return 'capture_live'
+    }
+    return hasTarget ? 'analyze_existing' : ''
+  }
+
+  function scheduleWorkflowRecommendation(goalText, platform, hasHardening, hasTarget) {
+    if (wfRecTimer) {
+      clearTimeout(wfRecTimer)
+      wfRecTimer = null
+    }
+    const gen = ++wfRecGen
+    const delayMs = gen === 1 ? 0 : 220
+    wfRecTimer = setTimeout(async () => {
+      wfRecTimer = null
+      try {
+        const recs = await recommendWorkflowsForIntent({
+          intent_kind: inferQuickIntentKind(goalText, hasTarget),
+          platform,
+          goal: goalText,
+          has_hardening: hasHardening,
+        })
+        if (destroyed || gen !== wfRecGen) return
+        const topId = recs?.[0]?.workflow_id || ''
+        if (topId && (!workflowUserSelected || !workflowList.some((w) => w.id === selectedWorkflowId))) {
+          selectedWorkflowId = topId
+        }
+      } catch (_) {}
+    }, delayMs)
+  }
+
+  function buildWorkflowSelectOptions(list, recId, topRec, tr) {
+    if (!Array.isArray(list) || list.length === 0) return []
+    const ordered = [...list].sort((a, b) => {
+      if (a.id === recId && b.id !== recId) return -1
+      if (b.id === recId && a.id !== recId) return 1
+      if (Boolean(a.builtin) !== Boolean(b.builtin)) return a.builtin ? -1 : 1
+      return 0
+    })
+    return ordered.map((wf) => {
+      const isRec = wf.id === recId
+      const maxIter = Number(wf.loop_policy?.max_iterations) || 0
+      const loopEnabled = Boolean(wf.loop_policy?.enabled && maxIter > 0)
+      let badge = ''
+      if (isRec) {
+        badge = tr('oneShotIntel.card.workflowAutoBadge')
+      } else if (!wf.builtin) {
+        badge = tr('oneShotIntel.card.workflowCustomBadge')
+      } else if (loopEnabled) {
+        badge = tr('oneShotIntel.card.workflowLoopBadge', { max: maxIter })
+      }
+      const descParts = []
+      if (isRec && topRec?.reason) descParts.push(topRec.reason)
+      if (wf.description) descParts.push(wf.description)
+      return {
+        value: wf.id,
+        label: wf.name,
+        desc: descParts.join(' — '),
+        badge,
+        icon: wf.builtin ? 'repeat' : 'sparkles',
+      }
+    })
+  }
+
+  function buildTargetSelectOptions(hasActiveCase, activeCase, dlTarget, vaultItems, tr) {
+    const opts = []
+    if (hasActiveCase) {
+      opts.push({
+        value: '',
+        label: `${tr('oneShotIntel.card.activeCaseTarget')}: ${activeCase?.package_name || activeCase?.name || ''}`,
+        desc: activeCase?.target_apk ? baseFileName(activeCase.target_apk) : '',
+        icon: 'folder',
+      })
+      opts.push({
+        value: 'none',
+        label: tr('oneShotIntel.card.noPkgBound'),
+        icon: 'sparkles',
+      })
+    } else {
+      opts.push({
+        value: '',
+        label: tr('oneShotIntel.card.noPkgBound'),
+        icon: 'sparkles',
+      })
+    }
+    if (dlTarget) {
+      opts.push({
+        value: `dl:${dlTarget.id}`,
+        label: `${tr('oneShotIntel.card.downloadedTargetPrefix')}: ${dlTarget.label}`,
+        desc: dlTarget.targetPath ? baseFileName(dlTarget.targetPath) : '',
+        icon: 'download',
+      })
+    }
+    for (const pkg of vaultItems || []) {
+      if (!pkg?.id) continue
+      opts.push({
+        value: `pkg:${pkg.id}`,
+        label: pkg.name || pkg.file_name || pkg.id,
+        desc: pkg.package_name || pkg.file_name || '',
+        icon: 'box',
+      })
+    }
+    return opts
+  }
+
+  function handleTargetSelectChange(e) {
+    bindingChoice = String(e?.detail?.value ?? '')
+  }
+
+  function handleWorkflowSelectChange(e) {
+    const nextId = String(e?.detail?.value || '').trim()
+    if (!nextId) return
+    selectedWorkflowId = nextId
+    workflowUserSelected = nextId !== recommendedWorkflowId
+  }
+
+  function handlePreflightWorkflowChange(e) {
+    const nextId = String(e?.detail?.workflowId || '').trim()
+    if (!nextId) return
+    selectedWorkflowId = nextId
+    workflowUserSelected = nextId !== recommendedWorkflowId
+  }
+
+  function handleEditWorkflowClick() {
+    openWorkflowStudio({
+      mode: 'builder',
+      workflowId: selectedWorkflowId || recommendedWorkflowId || '',
+    })
+  }
+
+  function handleViewLiveWorkflow() {
+    const run = $activeWorkflowRun
+    openWorkflowStudio({
+      mode: 'live',
+      workflowId: run?.workflow_id || selectedWorkflowId || '',
+      runId: run?.id || '',
+    })
+  }
+
+  function handleOpenActiveSwarm() {
+    const run = $activeWorkflowRun
+    const caseId = String(run?.case_id || $activeRECase?.id || '').trim()
+    const runGoal = String(run?.goal || goal || '').trim()
+    aiDrawerMode.set('swarm')
+    aiDrawerFullscreen.set(true)
+    openAISwarmDrawer({ caseId, goal: runGoal })
   }
 
   function clearBinding() {
@@ -550,41 +793,87 @@
       auto_scout_first: hasActiveSources && Boolean(intelPolicy.auto_scout_first),
     })
 
+    const effectiveWorkflowId = String(
+      patch?.workflow_id || selectedWorkflowId || recommendedWorkflowId || '',
+    ).trim()
+    if (effectiveWorkflowId && effectiveWorkflowId !== selectedWorkflowId) {
+      selectedWorkflowId = effectiveWorkflowId
+    }
+    const effectiveWorkflowObj =
+      workflowList.find((w) => w.id === effectiveWorkflowId) || selectedWorkflow
+
     launching = true
-    // Open the AI Swarm War-Room so the operator can watch live progress while awaiting RPC confirmation.
-    aiDrawerMode.set('swarm')
-    aiDrawerFullscreen.set(true)
-    openAISwarmDrawer({ caseId, goal: cleanGoal })
+    const useWorkflowEngine = Boolean(hasStartWorkflowRunRpc() && effectiveWorkflowId)
+    if (!useWorkflowEngine) {
+      // Fallback: Open the AI Swarm War-Room so the operator can watch live progress.
+      aiDrawerMode.set('swarm')
+      aiDrawerFullscreen.set(true)
+      openAISwarmDrawer({ caseId, goal: cleanGoal })
+    }
 
     try {
-      await startOneShotReverse({
-        case_id: caseId,
-        case_name: caseName,
-        goal: cleanGoal,
-        target_platform: effectiveTargetPlatform,
-        target_apk: effectiveTargetApk,
-        package_id: effectivePackageId,
-        target_path: effectiveTargetPath,
-        package_name: effectivePackageName,
-        target_so: effectiveTargetSo,
-        unbind_stale_target: unbindStale,
-        create_fresh_case: useFreshCase,
-        fresh_case_name: freshCaseName,
-        flow_id: flowId,
-        device_serial: String(patch?.device_serial || '').trim(),
-        include_dynamic: includeDynamic,
-        intel_policy: effectivePolicy,
-        selected_intel: selectedIntelList,
-        context_images: contextImages,
-        role_models: {},
-        skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
-        locale: $locale,
-      })
-      if (useFreshCase) {
-        void refreshRECases().catch(() => {})
-      }
-      if (!destroyed) {
-        toast.success(translate('oneShotIntel.card.launchedToast'))
+      if (useWorkflowEngine) {
+        const startedRun = await startWorkflowRun({
+          workflow_id: effectiveWorkflowId,
+          goal: cleanGoal,
+          platform: effectiveTargetPlatform,
+          case_id: caseId,
+          package_id: effectivePackageId,
+          target_path: effectiveTargetPath,
+          target_apk: effectiveTargetApk,
+          device_serial: String(patch?.device_serial || '').trim(),
+          allow_intel: Boolean(effectivePolicy.enabled),
+          max_iterations: Number(effectiveWorkflowObj?.loop_policy?.max_iterations) || 0,
+          unbind_stale_target: unbindStale,
+          create_fresh_case: useFreshCase,
+          fresh_case_name: freshCaseName,
+          context_images: contextImages,
+        })
+        if (useFreshCase) {
+          void refreshRECases().catch(() => {})
+        }
+        if (!destroyed) {
+          toast.success(
+            translate('oneShotIntel.card.workflowLaunchedToast', {
+              name: startedRun?.workflow_name || effectiveWorkflowObj?.name || effectiveWorkflowId,
+            }),
+          )
+          openWorkflowStudio({
+            mode: 'live',
+            workflowId: startedRun?.workflow_id || effectiveWorkflowId,
+            runId: startedRun?.id || '',
+          })
+        }
+      } else {
+        await startOneShotReverse({
+          case_id: caseId,
+          case_name: caseName,
+          goal: cleanGoal,
+          target_platform: effectiveTargetPlatform,
+          target_apk: effectiveTargetApk,
+          package_id: effectivePackageId,
+          target_path: effectiveTargetPath,
+          package_name: effectivePackageName,
+          target_so: effectiveTargetSo,
+          unbind_stale_target: unbindStale,
+          create_fresh_case: useFreshCase,
+          fresh_case_name: freshCaseName,
+          flow_id: flowId,
+          device_serial: String(patch?.device_serial || '').trim(),
+          include_dynamic: includeDynamic,
+          intel_policy: effectivePolicy,
+          selected_intel: selectedIntelList,
+          context_images: contextImages,
+          role_models: {},
+          skill_ids: Array.isArray($selectedAgentSkillIds) ? $selectedAgentSkillIds : [],
+          locale: $locale,
+        })
+        if (useFreshCase) {
+          void refreshRECases().catch(() => {})
+        }
+        if (!destroyed) {
+          toast.success(translate('oneShotIntel.card.launchedToast'))
+        }
       }
     } catch (err) {
       if (!destroyed) {
@@ -1167,36 +1456,21 @@
       </div>
 
       <div class="os-emb-bar-right">
-        <div class="os-emb-target">
-          <Icon name="box" size={11} />
-          <select
-            class="os-emb-target-select"
-            aria-label={$t('oneShotIntel.card.pkgVaultQuickPick')}
+        <div class="os-emb-target-wrap">
+          <Select
+            options={targetSelectOptions}
+            value={bindingChoice}
+            size="xs"
+            variant="subtle"
+            align="right"
+            icon="box"
+            menuMinWidth="260px"
+            ariaLabel={$t('oneShotIntel.card.pkgVaultQuickPick')}
             title={hasAnyTargetBinding
               ? maskTooltipPath(boundTarget.targetApk || boundTarget.targetPath || boundTarget.packageName || boundTarget.label, $privacyConfig)
               : $t('oneShotIntel.card.optionalHint')}
-            value={bindingChoice}
-            on:change={handleBindingChange}
-          >
-            {#if hasActiveCaseTarget}
-              <option value="">
-                {$t('oneShotIntel.card.activeCaseTarget')}: {$activeRECase?.package_name || $activeRECase?.name}
-              </option>
-              <option value="none">{$t('oneShotIntel.card.noPkgBound')}</option>
-            {:else}
-              <option value="">{$t('oneShotIntel.card.noPkgBound')}</option>
-            {/if}
-            {#if downloadedTarget}
-              <option value={`dl:${downloadedTarget.id}`}>
-                {$t('oneShotIntel.card.downloadedTargetPrefix')}: {downloadedTarget.label}
-              </option>
-            {/if}
-            {#each vaultList as pkg (pkg.id)}
-              <option value={`pkg:${pkg.id}`}>
-                {pkg.name || pkg.file_name}{pkg.package_name ? ` (${pkg.package_name})` : ''}
-              </option>
-            {/each}
-          </select>
+            on:change={handleTargetSelectChange}
+          />
         </div>
 
         <button
@@ -1246,6 +1520,49 @@
         </button>
       </div>
     </div>
+
+    <!-- Embedded Mode: Sleek Intent-Recommended Iterative Workflow Strip -->
+    <div class="os-workflow-strip">
+      <div class="os-wf-left">
+        <span class="os-wf-label">
+          <Icon name="repeat" size={11} />
+          <span>{$t('oneShotIntel.card.workflowLabel')}</span>
+        </span>
+        <div class="os-wf-select-wrap">
+          <Select
+            options={workflowSelectOptions}
+            value={selectedWorkflowId}
+            size="xs"
+            variant="subtle"
+            icon="repeat"
+            menuMinWidth="310px"
+            ariaLabel={$t('oneShotIntel.card.workflowSelectAria')}
+            on:change={handleWorkflowSelectChange}
+          />
+        </div>
+        {#if isRecommendedSelected}
+          <span class="os-wf-badge is-auto">{$t('oneShotIntel.card.workflowAutoBadge')}</span>
+        {/if}
+        {#if selectedWorkflowLoopEnabled}
+          <span class="os-wf-badge is-loop mono tabular-nums">
+            {$t('oneShotIntel.card.workflowLoopBadge', { max: selectedWorkflowMaxIter })}
+          </span>
+        {/if}
+        {#if selectedWorkflow && !selectedWorkflow.builtin}
+          <span class="os-wf-badge is-custom">{$t('oneShotIntel.card.workflowCustomBadge')}</span>
+        {/if}
+      </div>
+
+      <button
+        type="button"
+        class="os-intel-chip-btn os-wf-edit-btn"
+        title={$t('oneShotIntel.card.workflowEditTitle')}
+        on:click={handleEditWorkflowClick}
+      >
+        <Icon name="sliders" size={11} />
+        <span>{$t('oneShotIntel.card.workflowEditBtn')}</span>
+      </button>
+    </div>
   {:else}
     <!-- Standalone Card Mode -->
     <!-- Top Accent Header -->
@@ -1281,7 +1598,7 @@
     <div class="os-goal-row">
       <textarea
         bind:this={goalInputEl}
-        class="os-goal-input"
+        class="cap-textarea os-goal-input"
         rows="2"
         bind:value={goal}
         placeholder={$t('oneShotIntel.card.goalPlaceholder')}
@@ -1295,31 +1612,17 @@
       <div class="os-binding-left">
         <span class="os-row-label">{$t('oneShotIntel.card.optionalBinding')}</span>
 
-        <select
-          class="cap-input os-vault-select"
-          aria-label={$t('oneShotIntel.card.pkgVaultQuickPick')}
-          value={bindingChoice}
-          on:change={handleBindingChange}
-        >
-          {#if hasActiveCaseTarget}
-            <option value="">
-              {$t('oneShotIntel.card.activeCaseTarget')}: {$activeRECase?.package_name || $activeRECase?.name}
-            </option>
-            <option value="none">{$t('oneShotIntel.card.noPkgBound')}</option>
-          {:else}
-            <option value="">{$t('oneShotIntel.card.noPkgBound')}</option>
-          {/if}
-          {#if downloadedTarget}
-            <option value={`dl:${downloadedTarget.id}`}>
-              {$t('oneShotIntel.card.downloadedTargetPrefix')}: {downloadedTarget.label}
-            </option>
-          {/if}
-          {#each vaultList as pkg (pkg.id)}
-            <option value={`pkg:${pkg.id}`}>
-              {pkg.name || pkg.file_name}{pkg.package_name ? ` (${pkg.package_name})` : ''}
-            </option>
-          {/each}
-        </select>
+        <div class="os-vault-select-wrap">
+          <Select
+            options={targetSelectOptions}
+            value={bindingChoice}
+            size="xs"
+            icon="box"
+            menuMinWidth="260px"
+            ariaLabel={$t('oneShotIntel.card.pkgVaultQuickPick')}
+            on:change={handleTargetSelectChange}
+          />
+        </div>
 
         <button
           type="button"
@@ -1472,6 +1775,95 @@
           on:click={handleLaunchOneShot}
         >
           {launching ? $t('oneShotIntel.card.launchingBtn') : $t('oneShotIntel.card.launchBtn')}
+        </Button>
+      </div>
+    </div>
+
+    <!-- Standalone Mode: Sleek Intent-Recommended Iterative Workflow Strip -->
+    <div class="os-workflow-strip">
+      <div class="os-wf-left">
+        <span class="os-wf-label">
+          <Icon name="repeat" size={11} />
+          <span>{$t('oneShotIntel.card.workflowLabel')}</span>
+        </span>
+        <div class="os-wf-select-wrap">
+          <Select
+            options={workflowSelectOptions}
+            value={selectedWorkflowId}
+            size="xs"
+            icon="repeat"
+            menuMinWidth="310px"
+            ariaLabel={$t('oneShotIntel.card.workflowSelectAria')}
+            on:change={handleWorkflowSelectChange}
+          />
+        </div>
+        {#if isRecommendedSelected}
+          <span class="os-wf-badge is-auto">{$t('oneShotIntel.card.workflowAutoBadge')}</span>
+        {/if}
+        {#if selectedWorkflowLoopEnabled}
+          <span class="os-wf-badge is-loop mono tabular-nums">
+            {$t('oneShotIntel.card.workflowLoopBadge', { max: selectedWorkflowMaxIter })}
+          </span>
+        {/if}
+        {#if selectedWorkflow && !selectedWorkflow.builtin}
+          <span class="os-wf-badge is-custom">{$t('oneShotIntel.card.workflowCustomBadge')}</span>
+        {/if}
+      </div>
+
+      <button
+        type="button"
+        class="os-link-chip"
+        title={$t('oneShotIntel.card.workflowEditTitle')}
+        on:click={handleEditWorkflowClick}
+      >
+        <Icon name="sliders" size={11} />
+        <span>{$t('oneShotIntel.card.workflowEditBtn')}</span>
+      </button>
+    </div>
+  {/if}
+
+  {#if showActiveWorkflowStrip}
+    <div class="os-live-wf-strip" class:is-looping={activeRunProgress.status === 'looping'}>
+      <div class="os-live-wf-info">
+        <span
+          class="os-live-dot"
+          class:is-looping={activeRunProgress.status === 'looping'}
+          aria-hidden="true"
+        ></span>
+        <span class="os-live-wf-name truncate">
+          {activeRunProgress.status === 'looping'
+            ? $t('oneShotIntel.card.workflowLoopingStatus', { name: activeRunTitle })
+            : $t('oneShotIntel.card.workflowRunningStatus', { name: activeRunTitle })}
+        </span>
+        <span class="os-live-wf-iter mono tabular-nums">
+          {$t('oneShotIntel.card.workflowIterMeta', {
+            current: activeRunProgress.currentIteration,
+            max: activeRunProgress.maxIterations,
+          })}
+        </span>
+        {#if activeRunProgress.totalNodes > 0}
+          <span class="os-live-wf-nodes mono tabular-nums">
+            {activeRunProgress.passedCount}/{activeRunProgress.totalNodes}
+          </span>
+        {/if}
+      </div>
+
+      <div class="os-live-wf-actions">
+        <Button
+          variant="primary"
+          size="xs"
+          icon="repeat"
+          on:click={handleViewLiveWorkflow}
+        >
+          {$t('oneShotIntel.card.workflowViewGraphBtn')}
+        </Button>
+        <Button
+          variant="secondary"
+          size="xs"
+          icon="radar"
+          on:click={handleOpenActiveSwarm}
+        >
+          {$t('oneShotIntel.card.workflowOpenSwarmBtn')}
         </Button>
       </div>
     </div>
@@ -1837,6 +2229,10 @@
     result={preflightResult}
     {goal}
     busy={launching}
+    selectedWorkflowId={selectedWorkflowId}
+    workflowsList={workflowList}
+    recommendedWorkflow={topWorkflowRec}
+    on:workflowChange={handlePreflightWorkflowChange}
     on:close={() => (preflightModalOpen = false)}
     on:resolve={handlePreflightResolve}
   />
@@ -1908,6 +2304,13 @@
     color: var(--text-primary);
     font-size: var(--text-base);
     outline: none;
+  }
+
+  .os-emb-input:focus,
+  .os-emb-input:focus-visible {
+    outline: none;
+    border-color: transparent;
+    box-shadow: none;
   }
 
   .os-emb-input::placeholder {
@@ -2005,7 +2408,7 @@
     border-radius: var(--radius-md);
     border: 1px solid var(--border-strong);
     background: var(--bg-elevated);
-    box-shadow: var(--shadow-lg);
+    box-shadow: var(--shadow-popover);
     z-index: var(--z-dropdown);
     display: flex;
     flex-direction: column;
@@ -2024,36 +2427,150 @@
     gap: 5px;
   }
 
-  .os-emb-target {
+  .os-emb-target-wrap {
+    max-width: 230px;
+    min-width: 136px;
+  }
+
+  .os-workflow-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .os-wf-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+    flex: 1 1 240px;
+  }
+
+  .os-wf-label {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 24px;
-    padding: 0 7px;
-    border-radius: var(--radius-xs);
-    background: var(--bg-input);
-    border: 1px solid var(--border-subtle);
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 600;
     color: var(--text-muted);
-    max-width: 245px;
-    transition: border-color var(--transition-fast);
+    white-space: nowrap;
   }
 
-  .os-emb-target:hover,
-  .os-emb-target:focus-within {
-    border-color: var(--border-default);
-    color: var(--text-secondary);
+  .os-wf-select-wrap {
+    min-width: 190px;
+    max-width: 290px;
+    flex: 0 1 250px;
   }
 
-  .os-emb-target-select {
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: var(--text-xs);
-    max-width: 215px;
+  .os-wf-badge {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--radius-full);
+    font-size: 10px;
+    font-weight: 600;
+    white-space: nowrap;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+  }
+
+  .os-wf-badge.is-auto {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .os-wf-badge.is-loop {
+    background: var(--status-purple-bg);
+    border-color: var(--status-purple-border);
+    color: var(--status-purple);
+  }
+
+  .os-wf-badge.is-custom {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .os-wf-edit-btn {
+    flex-shrink: 0;
+  }
+
+  .os-live-wf-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--accent) 7%, var(--bg-elevated));
+    border: 1px solid var(--accent-border);
+  }
+
+  .os-live-wf-strip.is-looping {
+    background: color-mix(in srgb, var(--status-warning) 8%, var(--bg-elevated));
+    border-color: var(--status-warning-border);
+  }
+
+  .os-live-wf-info {
+    display: flex;
+    align-items: center;
+    gap: 7px;
     min-width: 0;
-    padding-right: 4px;
-    outline: none;
-    cursor: pointer;
+    flex: 1 1 220px;
+  }
+
+  .os-live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+    animation: cap-pulse 1.5s ease-in-out infinite;
+  }
+
+  .os-live-dot.is-looping {
+    background: var(--status-warning);
+  }
+
+  .os-live-wf-name {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+    min-width: 0;
+  }
+
+  .os-live-wf-iter,
+  .os-live-wf-nodes {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .os-live-wf-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .os-emb-so-tag {
@@ -2212,11 +2729,9 @@
     color: var(--text-muted);
   }
 
-  .os-vault-select {
-    height: 26px;
+  .os-vault-select-wrap {
+    min-width: 170px;
     max-width: 260px;
-    padding: 0 8px;
-    font-size: var(--text-xs);
   }
 
   .os-link-chip {

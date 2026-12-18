@@ -47,6 +47,7 @@
   } from '../lib/pkgDownloadState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
+  import Select from './ui/Select.svelte'
   import MetricStrip from './ui/MetricStrip.svelte'
   import SegmentedTabs from './ui/SegmentedTabs.svelte'
   import ToggleSwitch from './ui/ToggleSwitch.svelte'
@@ -133,6 +134,18 @@
       !autoImport,
   )
   $: shaValid = isValidSha256Hex(expectedSha256)
+  $: platformSelectOptions = DOWNLOAD_PLATFORMS.map((plat) => {
+    const meta = getDownloadPlatformMeta(plat)
+    return {
+      value: plat,
+      label: $t(`pkgDownload.platforms.${plat}`),
+      icon: meta?.icon || 'box',
+    }
+  })
+  $: categorySelectOptions = PKG_EDITABLE_CATEGORIES.map((cat) => ({
+    value: cat,
+    label: $t(getCategoryLabelKey(cat)),
+  }))
   $: metricItems = [
     {
       id: 'active',
@@ -352,12 +365,12 @@
   }
 
   function handlePlatformChange(e) {
-    selectedPlatform = String(e?.currentTarget?.value || 'auto')
+    selectedPlatform = String(e?.detail?.value ?? e?.currentTarget?.value ?? 'auto')
     platformTouched = true
   }
 
   function handleCategoryChange(e) {
-    const val = String(e?.currentTarget?.value || 'other').trim().toLowerCase()
+    const val = String(e?.detail?.value ?? e?.currentTarget?.value ?? 'other').trim().toLowerCase()
     selectedCategory = PKG_EDITABLE_CATEGORIES.includes(val) ? val : 'other'
     categoryTouched = true
   }
@@ -585,16 +598,16 @@
         {/if}
       </div>
 
-      <select
-        class="cap-input dl-plat-select"
-        aria-label={$t('pkgDownload.form.platformAria')}
-        value={selectedPlatform}
-        on:change={handlePlatformChange}
-      >
-        {#each DOWNLOAD_PLATFORMS as plat (plat)}
-          <option value={plat}>{$t(`pkgDownload.platforms.${plat}`)}</option>
-        {/each}
-      </select>
+      <div class="dl-plat-wrap">
+        <Select
+          options={platformSelectOptions}
+          value={selectedPlatform}
+          size={compact ? 'xs' : 'sm'}
+          ariaLabel={$t('pkgDownload.form.platformAria')}
+          menuMinWidth="148px"
+          on:change={handlePlatformChange}
+        />
+      </div>
 
       <Button
         variant="secondary"
@@ -647,16 +660,14 @@
 
         <div class="dl-opt-field">
           <span class="dl-opt-label">{$t('pkgDownload.form.categoryLabel')}</span>
-          <select
-            class="cap-input dl-opt-input"
-            aria-label={$t('pkgDownload.form.categoryLabel')}
+          <Select
+            options={categorySelectOptions}
             value={selectedCategory}
+            size="sm"
+            fullWidth={true}
+            ariaLabel={$t('pkgDownload.form.categoryLabel')}
             on:change={handleCategoryChange}
-          >
-            {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
-              <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
-            {/each}
-          </select>
+          />
         </div>
 
         <div class="dl-opt-field">
@@ -698,16 +709,16 @@
         />
       </div>
 
-      <select
-        class="cap-input dl-plat-select"
-        aria-label={$t('pkgDownload.form.platformAria')}
-        value={selectedPlatform}
-        on:change={handlePlatformChange}
-      >
-        {#each DOWNLOAD_PLATFORMS as plat (plat)}
-          <option value={plat}>{$t(`pkgDownload.platforms.${plat}`)}</option>
-        {/each}
-      </select>
+      <div class="dl-plat-wrap">
+        <Select
+          options={platformSelectOptions}
+          value={selectedPlatform}
+          size={compact ? 'xs' : 'sm'}
+          ariaLabel={$t('pkgDownload.form.platformAria')}
+          menuMinWidth="148px"
+          on:change={handlePlatformChange}
+        />
+      </div>
 
       <Button
         variant="primary"
@@ -1263,6 +1274,13 @@
     outline: none;
   }
 
+  .dl-url-input:focus,
+  .dl-url-input:focus-visible {
+    outline: none;
+    border-color: transparent;
+    box-shadow: none;
+  }
+
   .dl-url-input::placeholder {
     color: var(--text-faint);
   }
@@ -1282,15 +1300,9 @@
     white-space: nowrap;
   }
 
-  .dl-plat-select {
-    height: 28px;
-    padding: 0 7px;
-    font-size: var(--text-xs);
+  .dl-plat-wrap {
     flex-shrink: 0;
-  }
-
-  .compact .dl-plat-select {
-    height: 24px;
+    min-width: 112px;
   }
 
   .dl-options-panel {
@@ -1318,7 +1330,7 @@
   }
 
   .dl-opt-input {
-    height: 26px;
+    height: 28px;
     width: 100%;
     font-size: var(--text-xs);
   }

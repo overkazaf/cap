@@ -42,6 +42,12 @@
   import { openFridaStudio } from '../lib/fridaState.js'
   import { openRELab } from '../lib/reLabState.js'
   import { openGatewayPublishFlow } from '../lib/gatewayState.js'
+  import {
+    activeWorkflowRun,
+    activeWorkflowId,
+    openWorkflowStudio,
+    summarizeRunProgress,
+  } from '../lib/workflowState.js'
   import { privacyConfig, maskPathsInText, maskLocalPath } from '../lib/privacyState.js'
   import {
     agentSkills,
@@ -317,6 +323,7 @@
     Number(session?.total_tokens) || totalPromptTokens + totalCompletionTokens
 
   $: showStickyFollowUp = Boolean(!$aiSwarmRunning && session)
+  $: activeWfProgress = summarizeRunProgress($activeWorkflowRun)
   $: masterConsoleVisible = Boolean(
     (!fullscreen && drawerMasterExpanded) ||
       (fullscreen && warroomLayout === 'master'),
@@ -989,6 +996,17 @@
     if (!fullscreen) {
       aiDrawerFullscreen.set(true)
     }
+  }
+
+  function openWorkflowStudioFromSwarm() {
+    const run = $activeWorkflowRun
+    aiDrawerFullscreen.set(false)
+    closeAIAgentDrawer()
+    openWorkflowStudio({
+      mode: 'live',
+      workflowId: run?.workflow_id || $activeWorkflowId || '',
+      runId: run?.id || '',
+    })
   }
 
   function openSynthesisInIntelRail() {
@@ -3589,6 +3607,22 @@
           on:change={(e) => setWarroomLayout(e.detail.id, true)}
         />
 
+        <button
+          type="button"
+          class="strip-btn workflow-ribbon-btn"
+          class:active={activeWfProgress.isActive}
+          title={$t('aiSwarm.warroom.openWorkflowGraphTitle')}
+          on:click={openWorkflowStudioFromSwarm}
+        >
+          <Icon name="repeat" size={11} />
+          <span>{$t('aiSwarm.warroom.openWorkflowGraph')}</span>
+          {#if $activeWorkflowRun}
+            <span class="intel-count mono tabular-nums">
+              {activeWfProgress.currentIteration}/{activeWfProgress.maxIterations}
+            </span>
+          {/if}
+        </button>
+
         {#if latestAudit}
           {@const auditTone = auditRibbonTone(latestAudit)}
           <button
@@ -3716,6 +3750,17 @@
       </div>
 
       <div class="context-right">
+        <button
+          type="button"
+          class="strip-btn workflow-ribbon-btn"
+          class:active={activeWfProgress.isActive}
+          title={$t('aiSwarm.warroom.openWorkflowGraphTitle')}
+          on:click={openWorkflowStudioFromSwarm}
+        >
+          <Icon name="repeat" size={11} />
+          <span>{$t('aiSwarm.warroom.openWorkflowGraph')}</span>
+        </button>
+
         {#if session}
           <button
             type="button"
@@ -3825,6 +3870,15 @@
       </div>
 
       <div class="header-actions">
+        <Button
+          variant={$activeWorkflowRun ? 'primary' : 'secondary'}
+          size="xs"
+          icon="repeat"
+          title={$t('aiSwarm.warroom.openWorkflowGraphTitle')}
+          on:click={openWorkflowStudioFromSwarm}
+        >
+          {$t('aiSwarm.warroom.openWorkflowGraph')}
+        </Button>
         {#if session}
           <Button
             variant="secondary"
@@ -4151,7 +4205,7 @@
             </label>
             <select
               id="swarm-steps-select"
-              class="cap-input compact-select mono"
+              class="cap-select cap-select-sm compact-select mono"
               disabled={$aiSwarmRunning}
               bind:value={maxStepsPerAgent}
             >
@@ -4168,7 +4222,7 @@
             </label>
             <select
               id="swarm-synth-select"
-              class="cap-input compact-select"
+              class="cap-select cap-select-sm compact-select"
               disabled={$aiSwarmRunning}
               bind:value={synthesisProfileId}
             >
@@ -4230,7 +4284,7 @@
                 </label>
                 <select
                   id="swarm-reporter-model-select"
-                  class="cap-input sidecar-model-select"
+                  class="cap-select cap-select-sm sidecar-model-select"
                   disabled={$aiSwarmRunning}
                   bind:value={reporterProfileId}
                 >
@@ -5253,7 +5307,7 @@
                                 <label class="bb-editor-field">
                                   <span class="bb-editor-label">{$t('aiSwarm.blackboard.fieldKind')}</span>
                                   <select
-                                    class="cap-input bb-edit-select"
+                                    class="cap-select cap-select-sm bb-edit-select"
                                     disabled={bbSubmitting}
                                     bind:value={bbEditKind}
                                   >
@@ -5280,7 +5334,7 @@
                                 <span class="bb-editor-label">{$t('aiSwarm.blackboard.fieldValue')}</span>
                                 <textarea
                                   rows="2"
-                                  class="cap-input bb-edit-textarea mono"
+                                  class="cap-textarea bb-edit-textarea mono"
                                   placeholder={$t('aiSwarm.blackboard.fieldValuePlaceholder')}
                                   disabled={bbSubmitting}
                                   bind:value={bbEditValue}
@@ -5292,7 +5346,7 @@
                                 <span class="bb-editor-label">{$t('aiSwarm.blackboard.fieldEvidence')}</span>
                                 <textarea
                                   rows="2"
-                                  class="cap-input bb-edit-textarea"
+                                  class="cap-textarea bb-edit-textarea"
                                   placeholder={$t('aiSwarm.blackboard.fieldEvidencePlaceholder')}
                                   disabled={bbSubmitting}
                                   bind:value={bbEditEvidence}
@@ -5307,7 +5361,7 @@
                                 </span>
                                 <textarea
                                   rows="3"
-                                  class="cap-input bb-edit-textarea bb-reason-textarea"
+                                  class="cap-textarea bb-edit-textarea bb-reason-textarea"
                                   required
                                   placeholder={$t('aiSwarm.blackboard.fieldReasonPlaceholder')}
                                   disabled={bbSubmitting}
@@ -6369,7 +6423,7 @@
       <!-- Live Mid-Flight Steering Input (injects guidance WITHOUT stopping running swarm) -->
       <div class="dock-steering-row">
         <select
-          class="cap-input steering-role-select"
+          class="cap-select cap-select-sm steering-role-select"
           aria-label={$t('aiSwarm.steering.targetAria')}
           disabled={steeringBusy}
           bind:value={steerRole}
@@ -6487,7 +6541,7 @@
       <div class="convo-tools-row">
         <div class="convo-tools-left">
           <select
-            class="cap-input reply-scope-select"
+            class="cap-select cap-select-sm reply-scope-select"
             aria-label={$t('aiSwarm.conversation.scopeAria')}
             disabled={resuming}
             bind:value={replyTargetScope}
@@ -8103,7 +8157,7 @@
                                             {$t('aiSwarm.blackboard.fieldKind')}
                                           </span>
                                           <select
-                                            class="cap-input bb-edit-select"
+                                            class="cap-select cap-select-sm bb-edit-select"
                                             disabled={bbSubmitting}
                                             bind:value={bbEditKind}
                                           >
@@ -8139,7 +8193,7 @@
                                           </span>
                                           <textarea
                                             rows="3"
-                                            class="cap-input bb-edit-textarea mono"
+                                            class="cap-textarea bb-edit-textarea mono"
                                             placeholder={$t(
                                               'aiSwarm.blackboard.fieldValuePlaceholder',
                                             )}
@@ -8155,7 +8209,7 @@
                                           </span>
                                           <textarea
                                             rows="3"
-                                            class="cap-input bb-edit-textarea"
+                                            class="cap-textarea bb-edit-textarea"
                                             placeholder={$t(
                                               'aiSwarm.blackboard.fieldEvidencePlaceholder',
                                             )}
@@ -8177,7 +8231,7 @@
                                         </span>
                                         <textarea
                                           rows="3"
-                                          class="cap-input bb-edit-textarea bb-reason-textarea"
+                                          class="cap-textarea bb-edit-textarea bb-reason-textarea"
                                           required
                                           placeholder={$t(
                                             'aiSwarm.blackboard.fieldReasonPlaceholder',
@@ -9247,9 +9301,8 @@
     flex: 1;
     min-width: 132px;
     max-width: 240px;
-    height: 24px;
+    height: 28px;
     font-size: 11px;
-    padding: 0 7px;
     border-color: var(--border-subtle);
   }
 
@@ -9330,7 +9383,7 @@
   }
 
   .compact-select {
-    height: 26px;
+    height: 28px;
     font-size: 11px;
     min-width: 112px;
     border-color: var(--border-subtle);
@@ -10438,10 +10491,16 @@
     font-weight: 600;
   }
 
-  .bb-edit-select,
+  .bb-edit-select {
+    width: 100%;
+    height: 28px;
+    font-size: 11.5px;
+    border-color: var(--border-subtle);
+  }
+
   .bb-edit-input {
     width: 100%;
-    height: 27px;
+    height: 28px;
     padding: 0 8px;
     font-size: 11.5px;
     border-color: var(--border-subtle);
@@ -11676,10 +11735,9 @@
 
   .steering-role-select {
     width: auto;
-    min-width: 84px;
-    max-width: 108px;
-    height: 27px;
-    padding: 0 6px;
+    min-width: 96px;
+    max-width: 124px;
+    height: 28px;
     font-size: 11px;
     border-color: var(--border-subtle);
     flex-shrink: 0;
@@ -11688,7 +11746,7 @@
   .steering-input {
     flex: 1 1 160px;
     min-width: 0;
-    height: 27px;
+    height: 28px;
     font-size: 11.5px;
     padding: 0 8px;
     border-color: var(--border-subtle);
@@ -12288,6 +12346,12 @@
     color: var(--accent);
   }
 
+  .workflow-ribbon-btn.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
   .lanes-grid.warroom-2x2 {
     display: grid;
     flex: 1 1 0;
@@ -12673,13 +12737,10 @@
   }
 
   .reply-scope-select {
-    height: 26px;
+    height: 28px;
     max-width: 230px;
-    padding: 0 8px;
     font-size: var(--text-xs);
     border-color: var(--border-subtle);
-    background: var(--bg-input);
-    color: var(--text-primary);
   }
 
   .swap-pill-btn {
@@ -12762,7 +12823,7 @@
     border-radius: var(--radius-md);
     background: var(--bg-elevated);
     border: 1px solid var(--border-strong);
-    box-shadow: var(--shadow-lg);
+    box-shadow: var(--shadow-popover);
     display: flex;
     flex-direction: column;
     gap: 6px;

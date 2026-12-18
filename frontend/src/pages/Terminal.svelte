@@ -1111,6 +1111,11 @@
     background: rgba(15, 17, 24, 0.96);
     border-top: 1px solid rgba(255, 255, 255, 0.10);
     flex-shrink: 0;
+    transition: border-color var(--transition-fast);
+  }
+
+  .prompt-bar:focus-within {
+    border-top-color: var(--accent-border);
   }
 
   .prompt-prefix {
@@ -1146,6 +1151,13 @@
     font-size: 13px;
     outline: none;
     caret-color: var(--terminal-fg);
+  }
+
+  .prompt-input:focus,
+  .prompt-input:focus-visible {
+    outline: none;
+    border-color: transparent;
+    box-shadow: none;
   }
 
   .prompt-input::placeholder {

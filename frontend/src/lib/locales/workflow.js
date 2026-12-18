@@ -251,6 +251,11 @@ export const workflowLocale = {
       newWorkflowDefaultName: 'Custom RE Workflow',
       cloneSuffix: ' (Copy)',
     },
+    commandPalette: {
+      title: 'Workflow Studio (Live & Builder)',
+      subtitle: '01 Start / Cases — Iterative self-looping RE graph',
+      liveBadge: 'Live',
+    },
   },
   'zh-CN': {
     title: '工作流工作室',
@@ -501,6 +506,11 @@ export const workflowLocale = {
     dialogs: {
       newWorkflowDefaultName: '自定义逆向工作流',
       cloneSuffix: '（副本）',
+    },
+    commandPalette: {
+      title: '工作流工作室（实时监控与编排）',
+      subtitle: '01 开始 / 案例 — 自循环迭代逆向工作流画布',
+      liveBadge: '运行中',
     },
   },
 }

@@ -29,14 +29,19 @@
     PREFLIGHT_PACKAGE_EXTS,
     buildPreflightResolutionPatch,
   } from '../lib/preflightState.js'
+  import { workflows, recommendWorkflowsFallback } from '../lib/workflowState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
+  import Select from './ui/Select.svelte'
   import ToggleSwitch from './ui/ToggleSwitch.svelte'
 
   export let open = false
   export let result = null
   export let goal = ''
   export let busy = false
+  export let selectedWorkflowId = ''
+  export let workflowsList = []
+  export let recommendedWorkflow = null
 
   const dispatch = createEventDispatcher()
 
@@ -48,6 +53,7 @@
   let createFreshCase = false
   let freshCaseName = ''
   let pickingLocal = false
+  let chosenWorkflowId = ''
 
   // Connected ADB device direct pull state
   let pullingDeviceKey = ''
@@ -103,6 +109,12 @@
     downloadUrl = String(rawUrls[0] || dlAction?.download_url || '').trim()
     createFreshCase = Boolean(result?.intent?.wants_new_case)
     freshCaseName = String(result?.suggested_case_name || '').trim()
+    chosenWorkflowId = String(
+      selectedWorkflowId ||
+        recommendedWorkflow?.workflow_id ||
+        effectiveWorkflows[0]?.id ||
+        '',
+    ).trim()
 
     pullingDeviceKey = ''
     pullDeviceError = ''
@@ -182,6 +194,43 @@
   $: vaultMatches = Array.isArray(result?.vault_matches) ? result.vault_matches : []
   $: deviceMatches = Array.isArray(result?.device_matches) ? result.device_matches : []
   $: suggestedActions = Array.isArray(result?.suggested_actions) ? result.suggested_actions : []
+
+  $: effectiveWorkflows =
+    Array.isArray(workflowsList) && workflowsList.length > 0
+      ? workflowsList
+      : Array.isArray($workflows)
+        ? $workflows
+        : []
+  $: computedWorkflowRec =
+    recommendedWorkflow ||
+    recommendWorkflowsFallback(effectiveWorkflows, {
+      intent_kind: intent.kind,
+      platform: intent.requested_platform || boundTarget.platform || '',
+      goal,
+    })[0] ||
+    null
+  $: recommendedWorkflowId = String(
+    computedWorkflowRec?.workflow_id || effectiveWorkflows[0]?.id || '',
+  ).trim()
+  $: if (
+    open &&
+    (!chosenWorkflowId || !effectiveWorkflows.some((w) => w.id === chosenWorkflowId)) &&
+    recommendedWorkflowId
+  ) {
+    chosenWorkflowId = recommendedWorkflowId
+  }
+  $: chosenWorkflow =
+    effectiveWorkflows.find((w) => w.id === chosenWorkflowId) || effectiveWorkflows[0] || null
+  $: isChosenRecommended = Boolean(
+    chosenWorkflow && recommendedWorkflowId && chosenWorkflow.id === recommendedWorkflowId,
+  )
+  $: chosenLoopMax = Number(chosenWorkflow?.loop_policy?.max_iterations) || 0
+  $: chosenLoopEnabled = Boolean(chosenWorkflow?.loop_policy?.enabled && chosenLoopMax > 0)
+  $: workflowSelectOptions = buildWorkflowOptions(
+    effectiveWorkflows,
+    recommendedWorkflowId,
+    $t,
+  )
 
   $: hasBoundTarget = Boolean(
     boundTarget.file_path || boundTarget.file_name || boundTarget.case_name || boundTarget.case_package_name,
@@ -361,13 +410,49 @@
     }
   }
 
+  function buildWorkflowOptions(list, recId, tr) {
+    if (!Array.isArray(list) || list.length === 0) return []
+    const ordered = [...list].sort((a, b) => {
+      if (a.id === recId && b.id !== recId) return -1
+      if (b.id === recId && a.id !== recId) return 1
+      if (Boolean(a.builtin) !== Boolean(b.builtin)) return a.builtin ? -1 : 1
+      return 0
+    })
+    return ordered.map((wf) => {
+      const isRec = wf.id === recId
+      const maxIter = Number(wf.loop_policy?.max_iterations) || 0
+      const hasLoop = Boolean(wf.loop_policy?.enabled && maxIter > 0)
+      return {
+        value: wf.id,
+        label: wf.name,
+        desc: wf.description || '',
+        badge: isRec
+          ? tr('preflight.detected.workflowAutoBadge')
+          : hasLoop
+            ? tr('preflight.detected.workflowLoopBadge', { max: maxIter })
+            : '',
+        icon: wf.builtin ? 'repeat' : 'sparkles',
+      }
+    })
+  }
+
+  function handleWorkflowSelect(e) {
+    const nextId = String(e?.detail?.value || '').trim()
+    if (!nextId) return
+    chosenWorkflowId = nextId
+    dispatch('workflowChange', { workflowId: nextId })
+  }
+
   function emitResolution(actionId, extraOpts = {}) {
     if (actionLocked) return
-    const patch = buildPreflightResolutionPatch(actionId, result, {
-      createFreshCase,
-      freshCaseName: freshCaseName.trim(),
-      ...extraOpts,
-    })
+    const patch = {
+      ...buildPreflightResolutionPatch(actionId, result, {
+        createFreshCase,
+        freshCaseName: freshCaseName.trim(),
+        ...extraOpts,
+      }),
+      workflow_id: chosenWorkflowId || recommendedWorkflowId || '',
+    }
     dispatch('resolve', { actionId, action: { id: actionId }, patch })
   }
 
@@ -388,16 +473,19 @@
       if (destroyed) return
       await refreshPackages().catch(() => {})
       if (destroyed || !open) return
-      const patch = buildPreflightResolutionPatch('pull_device_match', result, {
-        pulledPackage: pulled,
-        packageId: pulled?.id || '',
-        targetPath: pulled?.file_path || '',
-        packageName: pulled?.package_name || match.package_name,
-        platform: pulled?.platform || 'android',
-        deviceSerial: String(match.device_serial || '').trim(),
-        createFreshCase,
-        freshCaseName: freshCaseName.trim(),
-      })
+      const patch = {
+        ...buildPreflightResolutionPatch('pull_device_match', result, {
+          pulledPackage: pulled,
+          packageId: pulled?.id || '',
+          targetPath: pulled?.file_path || '',
+          packageName: pulled?.package_name || match.package_name,
+          platform: pulled?.platform || 'android',
+          deviceSerial: String(match.device_serial || '').trim(),
+          createFreshCase,
+          freshCaseName: freshCaseName.trim(),
+        }),
+        workflow_id: chosenWorkflowId || recommendedWorkflowId || '',
+      }
       dispatch('resolve', {
         actionId: 'pull_device_match',
         action: { id: 'pull_device_match' },
@@ -553,18 +641,21 @@
     } catch (_) {}
     if (destroyed || !open) return
 
-    const patch = buildPreflightResolutionPatch('download_completed_pkg', result, {
-      downloadTask: task,
-      packageId: task.package_id,
-      targetPath: task.file_path,
-      platform:
-        task.platform ||
-        activeModalDownloadMeta?.platform ||
-        intent.requested_platform ||
-        '',
-      createFreshCase,
-      freshCaseName: freshCaseName.trim(),
-    })
+    const patch = {
+      ...buildPreflightResolutionPatch('download_completed_pkg', result, {
+        downloadTask: task,
+        packageId: task.package_id,
+        targetPath: task.file_path,
+        platform:
+          task.platform ||
+          activeModalDownloadMeta?.platform ||
+          intent.requested_platform ||
+          '',
+        createFreshCase,
+        freshCaseName: freshCaseName.trim(),
+      }),
+      workflow_id: chosenWorkflowId || recommendedWorkflowId || '',
+    }
 
     activeModalDownloadId = ''
     activeModalDownloadMeta = null
@@ -690,11 +781,14 @@
       if (!picked) {
         return
       }
-      const patch = buildPreflightResolutionPatch('pick_local_file', result, {
-        filePath: picked,
-        createFreshCase,
-        freshCaseName: freshCaseName.trim(),
-      })
+      const patch = {
+        ...buildPreflightResolutionPatch('pick_local_file', result, {
+          filePath: picked,
+          createFreshCase,
+          freshCaseName: freshCaseName.trim(),
+        }),
+        workflow_id: chosenWorkflowId || recommendedWorkflowId || '',
+      }
       dispatch('resolve', { actionId: 'pick_local_file', action: { id: 'pick_local_file' }, patch })
     } finally {
       pickingLocal = false
@@ -890,6 +984,42 @@
             </section>
           </div>
 
+          <!-- Section 1b: Recommended Iterative Workflow Summary & Selector -->
+          {#if workflowSelectOptions.length > 0}
+            <section class="pf-workflow-row">
+              <div class="pf-wf-meta">
+                <span class="pf-wf-kicker">
+                  <Icon name="repeat" size={12} />
+                  <span>{$t('preflight.detected.workflowLabel')}</span>
+                </span>
+                {#if isChosenRecommended}
+                  <span class="pf-pill tone-accent">
+                    <span>{$t('preflight.detected.workflowAutoBadge')}</span>
+                  </span>
+                {/if}
+                {#if chosenLoopEnabled}
+                  <span class="pf-pill tone-purple mono tabular-nums">
+                    <span>{$t('preflight.detected.workflowLoopBadge', { max: chosenLoopMax })}</span>
+                  </span>
+                {/if}
+              </div>
+
+              <div class="pf-wf-select-wrap">
+                <Select
+                  options={workflowSelectOptions}
+                  value={chosenWorkflowId}
+                  size="xs"
+                  align="right"
+                  icon="repeat"
+                  disabled={actionLocked}
+                  menuMinWidth="290px"
+                  ariaLabel={$t('preflight.detected.workflowSelectAria')}
+                  on:change={handleWorkflowSelect}
+                />
+              </div>
+            </section>
+          {/if}
+
           <!-- Section 2: Flagged Issues -->
           {#if issues.length > 0}
             <section class="pf-section">
@@ -935,7 +1065,7 @@
                   <input
                     id="pf-fresh-case-input"
                     type="text"
-                    class="pf-input mono"
+                    class="cap-input pf-input mono"
                     bind:value={freshCaseName}
                     placeholder={$t('preflight.caseOption.caseNamePlaceholder')}
                   />
@@ -1824,6 +1954,42 @@
     color: var(--status-purple);
   }
 
+  .pf-workflow-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    padding: 8px 11px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .pf-wf-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .pf-wf-kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .pf-wf-select-wrap {
+    min-width: 210px;
+    max-width: 310px;
+    flex: 0 1 260px;
+  }
+
   .pf-section {
     display: flex;
     flex-direction: column;
@@ -2400,10 +2566,15 @@
     border-radius: var(--radius-sm);
     border: 1px solid var(--border-default);
     background: var(--bg-input);
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  }
+
+  .pf-dl-input-wrap:hover {
+    border-color: var(--border-strong);
   }
 
   .pf-dl-input-wrap:focus-within {
-    border-color: var(--accent-border);
+    border-color: var(--accent);
     box-shadow: var(--focus-ring);
   }
 
@@ -2421,6 +2592,13 @@
     color: var(--text-primary);
     font-size: 11px;
     outline: none;
+  }
+
+  .pf-dl-input:focus,
+  .pf-dl-input:focus-visible {
+    outline: none;
+    border-color: transparent;
+    box-shadow: none;
   }
 
   .pf-action-cta {

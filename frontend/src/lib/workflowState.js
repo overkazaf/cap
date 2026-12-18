@@ -1,6 +1,7 @@
 import { writable, derived, get } from 'svelte/store'
 import './locales/workflow.js'
 import { translate } from './i18n.js'
+import { navigate } from './navigation.js'
 
 export const WORKFLOW_RUN_EVENT = 'workflow:run-event'
 
@@ -1855,6 +1856,12 @@ export function openWorkflowStudio({ mode = '', workflowId = '', runId = '' } = 
     }
   }
   workflowStudioOpen.set(true)
+  navigate('workflows')
+}
+
+export function hasStartWorkflowRunRpc(apiOverride = null) {
+  const api = appApi(apiOverride)
+  return typeof api?.StartWorkflowRun === 'function'
 }
 
 // ==================== Ref-Counted Wails Event Listener ====================

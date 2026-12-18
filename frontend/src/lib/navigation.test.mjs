@@ -100,7 +100,7 @@ test('STAGES enforces exact 4 Stages x Clean Pillars IA (3, 3, 3, 2) with verifi
     STAGES[0].pillars.map((p) => p.id),
     ['overview', 'packages', 'cases']
   )
-  assert.deepEqual(STAGES[0].pillars[2].deepViews, ['workspaces', 'notebook', 'harness'])
+  assert.deepEqual(STAGES[0].pillars[2].deepViews, ['workspaces', 'notebook', 'workflows', 'harness'])
 
   assert.deepEqual(
     STAGES[1].pillars.map((p) => p.id),
@@ -159,6 +159,10 @@ test('every legacy route ID resolves cleanly to canonical stage, pillar, and dee
     ['notebook', { page: 'pipeline', hubTab: 'cases', deepView: 'notebook' }],
     ['notes', { page: 'pipeline', hubTab: 'cases', deepView: 'notebook' }],
     ['general', { page: 'pipeline', hubTab: 'cases', deepView: 'notebook' }],
+    ['workflow', { page: 'pipeline', hubTab: 'cases', deepView: 'workflows' }],
+    ['workflows', { page: 'pipeline', hubTab: 'cases', deepView: 'workflows' }],
+    ['workflow-studio', { page: 'pipeline', hubTab: 'cases', deepView: 'workflows' }],
+    ['workflow-builder', { page: 'pipeline', hubTab: 'cases', deepView: 'workflows' }],
     ['harness', { page: 'pipeline', hubTab: 'cases', deepView: 'harness' }],
     ['pkgvault', { page: 'pipeline', hubTab: 'packages', deepView: '' }],
     ['packages', { page: 'pipeline', hubTab: 'packages', deepView: '' }],
@@ -321,6 +325,7 @@ test('SUB_TOOLS preserves 1-keystroke Cmd+K access to all specialist destination
     'packages',
     'workspaces',
     'notebook',
+    'workflows',
     'parity',
     'harness',
     'gateway',

@@ -46,8 +46,10 @@ import {
   cancelWorkflowRun,
   steerWorkflowNode,
   rerunWorkflowFromNode,
+  hasStartWorkflowRunRpc,
   cloneBuiltinPresets,
 } from './workflowState.js'
+import { currentPage, pipelineHubTab, activeDeepView } from './navigation.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const FRONTEND_ROOT = resolve(__dirname, '../..')
@@ -766,4 +768,83 @@ test('WorkflowCanvas.svelte & WorkflowStudio.svelte compile with 0 Svelte warnin
   assert.ok(studioSrc.includes('<MetricStrip'), 'WorkflowStudio must reuse MetricStrip')
   assert.ok(studioSrc.includes('<ToggleSwitch'), 'WorkflowStudio must reuse ToggleSwitch')
   assert.ok(studioSrc.includes('<WorkflowCanvas'), 'WorkflowStudio must mount WorkflowCanvas')
+})
+
+test('Phase 2 unified wiring: openWorkflowStudio routes to Stage 01 Cases -> Workflows and all 7 audited components pass form/dropdown polish & 0 warnings', async () => {
+  // 1. hasStartWorkflowRunRpc & openWorkflowStudio -> navigate('workflows')
+  assert.equal(hasStartWorkflowRunRpc({ StartWorkflowRun: async () => ({}) }), true)
+  assert.equal(hasStartWorkflowRunRpc({}), false)
+
+  openWorkflowStudio({ mode: 'live', workflowId: 'wf-android-hardened-hybrid' })
+  assert.equal(get(currentPage), 'pipeline')
+  assert.equal(get(pipelineHubTab), 'cases')
+  assert.equal(get(activeDeepView), 'workflows')
+  assert.equal(get(workflowStudioMode), 'live')
+  assert.equal(get(activeWorkflowId), 'wf-android-hardened-hybrid')
+
+  // 2. End-to-end wiring checks across PipelineHub, CommandPalette, OneShotLaunchCard, LaunchPreflightModal, AISwarmPanel
+  const pipelineHubSrc = readFileSync(resolve(__dirname, '../pages/PipelineHub.svelte'), 'utf8')
+  assert.ok(pipelineHubSrc.includes('<WorkflowStudio'), 'PipelineHub must mount WorkflowStudio')
+  assert.ok(pipelineHubSrc.includes("'workflows'"), 'PipelineHub Cases drilldown must include workflows tab')
+  assert.ok(pipelineHubSrc.includes('$workflowStudioOpen'), 'PipelineHub must react cleanly to openWorkflowStudio')
+
+  const paletteSrc = readFileSync(resolve(__dirname, '../components/CommandPalette.svelte'), 'utf8')
+  assert.ok(paletteSrc.includes("navigate('workflows')"), 'CommandPalette must jump to workflows via navigate')
+
+  const oneShotSrc = readFileSync(resolve(__dirname, '../components/OneShotLaunchCard.svelte'), 'utf8')
+  assert.ok(oneShotSrc.includes('recommendWorkflowsForIntent('), 'OneShotLaunchCard must wire debounced recommendWorkflowsForIntent')
+  assert.ok(oneShotSrc.includes('startWorkflowRun('), 'OneShotLaunchCard must wire startWorkflowRun')
+  assert.ok(oneShotSrc.includes('hasStartWorkflowRunRpc('), 'OneShotLaunchCard must guard fallback with hasStartWorkflowRunRpc')
+  assert.ok(oneShotSrc.includes('<Select'), 'OneShotLaunchCard must use shared <Select> component')
+  assert.equal(/<select\b/.test(oneShotSrc), false, 'OneShotLaunchCard must have zero raw native <select> elements')
+
+  const preflightSrc = readFileSync(resolve(__dirname, '../components/LaunchPreflightModal.svelte'), 'utf8')
+  assert.ok(preflightSrc.includes('<Select'), 'LaunchPreflightModal must render workflow selector via <Select>')
+  assert.ok(preflightSrc.includes('workflow_id:'), 'LaunchPreflightModal must attach chosen workflow_id on resolve')
+
+  const swarmSrc = readFileSync(resolve(__dirname, '../components/AISwarmPanel.svelte'), 'utf8')
+  assert.ok(swarmSrc.includes('openWorkflowStudio('), 'AISwarmPanel must wire Workflow Graph button to openWorkflowStudio')
+  assert.ok(swarmSrc.includes('closeAIAgentDrawer()'), 'AISwarmPanel must close drawer when opening WorkflowStudio')
+
+  const pkgDlSrc = readFileSync(resolve(__dirname, '../components/PackageDownloadManager.svelte'), 'utf8')
+  assert.ok(pkgDlSrc.includes('<Select'), 'PackageDownloadManager must upgrade selects to <Select>')
+  assert.equal(/<select\b/.test(pkgDlSrc), false, 'PackageDownloadManager must have zero raw native <select> elements')
+
+  // 3. Verify zero unstyled native <select> across all 7 audited components (every <select> must carry cap-select)
+  const auditedPaths = [
+    '../components/OneShotLaunchCard.svelte',
+    '../components/LaunchPreflightModal.svelte',
+    '../components/PackageDownloadManager.svelte',
+    '../components/AISwarmPanel.svelte',
+    '../components/WorkflowStudio.svelte',
+    '../pages/Settings.svelte',
+    '../pages/Terminal.svelte',
+  ]
+  const verifiedIcons = loadVerifiedIcons()
+  const compiler = await import(pathToFileURL(SVELTE_COMPILER_PATH).href)
+
+  for (const rel of auditedPaths) {
+    const filePath = resolve(__dirname, rel)
+    const src = readFileSync(filePath, 'utf8')
+    assert.equal(STRICT_EMOJI_RE.test(src), false, `${rel} must have 0 graphical emojis`)
+    assert.equal(src.includes('{@html'), false, `${rel} must have 0 {@html}`)
+    assert.equal(/backdrop-filter/i.test(src), false, `${rel} must have 0 backdrop-filter`)
+
+    for (const m of src.matchAll(/<select\b([^>]*)>/g)) {
+      assert.ok(
+        /\bcap-select\b/.test(m[1]),
+        `${rel} has native <select> without cap-select class: <select${m[1]}>`,
+      )
+    }
+    for (const m of src.matchAll(/<Icon\s+[^>]*name="([a-z0-9-]+)"/g)) {
+      assert.ok(verifiedIcons.has(m[1]), `${rel} uses unknown Icon.svelte name "${m[1]}"`)
+    }
+
+    const compiled = compiler.compile(src, { filename: rel, dev: false })
+    assert.equal(
+      compiled.warnings.length,
+      0,
+      `${rel} emitted Svelte warnings: ${compiled.warnings.map((w) => `${w.code}: ${w.message}`).join('; ')}`,
+    )
+  }
 })

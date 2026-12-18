@@ -2,9 +2,12 @@
   import { tick } from 'svelte'
   import { fade, scale } from 'svelte/transition'
   import '../lib/locales/tools.js'
+  import '../lib/locales/workflow.js'
   import { paletteOpen, closePalette, customCommands } from '../lib/commandPalette.js'
   import { isMac } from '../lib/shortcuts.js'
   import { quickShellOpen, toggleQuickShell, openFullTerminal } from '../lib/terminalState.js'
+  import { navigate } from '../lib/navigation.js'
+  import { activeWorkflowRun, summarizeRunProgress } from '../lib/workflowState.js'
   import { t } from '../lib/i18n.js'
   import Icon from './Icon.svelte'
   import Kbd from './Kbd.svelte'
@@ -43,10 +46,24 @@
     run: () => openFullTerminal(),
   }
 
-  function mergeShellCommands(customList, passedList, toggleCmd, fullCmd) {
+  $: workflowRunProgress = summarizeRunProgress($activeWorkflowRun)
+
+  $: workflowStudioCommand = {
+    id: 'workflow:open-studio',
+    label: $t('wf.commandPalette.title'),
+    subtitle: $t('wf.commandPalette.subtitle'),
+    category: $t('common.palette.categories.actions'),
+    icon: 'repeat',
+    keywords: 'workflow workflows studio live builder graph loop dag iterative preset custom 工作流 工作室 实时 编排 画布 自循环',
+    badge: workflowRunProgress.isActive ? $t('wf.commandPalette.liveBadge') : '01',
+    run: () => navigate('workflows'),
+  }
+
+  function mergeShellCommands(customList, passedList, toggleCmd, fullCmd, workflowCmd) {
     const base = [...customList, ...passedList]
     const existingIds = new Set(base.map((c) => c.id))
     const hasFullTerminal = base.some((c) => c.id === 'tool:terminal' || c.id === 'shell:open-terminal')
+    const hasWorkflowStudio = base.some((c) => c.id === 'tool:workflows' || c.id === 'workflow:open-studio')
 
     const normalized = base.map((c) => {
       if (c.id === 'tool:terminal') {
@@ -56,27 +73,45 @@
           run: () => openFullTerminal(),
         }
       }
+      if (c.id === 'tool:workflows') {
+        return {
+          ...c,
+          label: workflowCmd.label,
+          subtitle: workflowCmd.subtitle,
+          icon: workflowCmd.icon,
+          keywords: `${c.keywords || ''} ${workflowCmd.keywords}`,
+          badge: workflowCmd.badge,
+          run: () => navigate('workflows'),
+        }
+      }
       return c
     })
 
+    let result = normalized
     const hasToggle = existingIds.has('shell:toggle-quick')
-    if (hasToggle && hasFullTerminal) return normalized
-
-    const termIdx = normalized.findIndex((c) => c.id === 'tool:terminal')
-    if (termIdx >= 0) {
-      if (hasToggle) return normalized
-      const next = normalized.slice()
-      next.splice(termIdx, 0, {
-        ...toggleCmd,
-        category: normalized[termIdx].category || toggleCmd.category,
-      })
-      return next
+    if (!hasToggle || !hasFullTerminal) {
+      const termIdx = result.findIndex((c) => c.id === 'tool:terminal')
+      if (termIdx >= 0) {
+        if (!hasToggle) {
+          const next = result.slice()
+          next.splice(termIdx, 0, {
+            ...toggleCmd,
+            category: result[termIdx].category || toggleCmd.category,
+          })
+          result = next
+        }
+      } else {
+        const extras = []
+        if (!hasToggle) extras.push(toggleCmd)
+        if (!hasFullTerminal) extras.push(fullCmd)
+        result = [...extras, ...result]
+      }
     }
 
-    const extras = []
-    if (!hasToggle) extras.push(toggleCmd)
-    if (!hasFullTerminal) extras.push(fullCmd)
-    return [...extras, ...normalized]
+    if (!hasWorkflowStudio) {
+      result = [workflowCmd, ...result]
+    }
+    return result
   }
 
   $: allCommands = mergeShellCommands(
@@ -84,6 +119,7 @@
     commands,
     quickShellCommand,
     fullTerminalFallbackCommand,
+    workflowStudioCommand,
   )
 
   $: filtered = filterCommands(allCommands, query)

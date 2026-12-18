@@ -87,6 +87,10 @@ export const iaRefactor = {
         label: 'Notebook',
         desc: 'Case evidence board, 3D spatial blackboard & notes',
       },
+      workflows: {
+        label: 'Workflows',
+        desc: 'Iterative self-looping RE workflows & visual graph studio',
+      },
       harness: {
         label: 'AI Harness',
         desc: 'Multi-model consensus & reproducible writeup studio',
@@ -274,6 +278,10 @@ export const iaRefactor = {
       notebook: {
         label: '笔记与证据',
         desc: '案例证据板、3D 空间黑板与调查记录',
+      },
+      workflows: {
+        label: '工作流',
+        desc: '自循环迭代逆向工作流与可视化编排画布',
       },
       harness: {
         label: '多模型报告',

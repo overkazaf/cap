@@ -24,6 +24,10 @@ export const preflight = {
       mismatchBadge: 'Target mismatch',
       platformMismatchBadge: 'Platform mismatch',
       onDiskBadge: 'On disk',
+      workflowLabel: 'Iterative Workflow',
+      workflowSelectAria: 'Choose iterative workflow for execution',
+      workflowAutoBadge: 'Auto',
+      workflowLoopBadge: 'Loop x{max}',
     },
     intentKind: {
       acquire_and_analyze: 'Acquire & Analyze',
@@ -174,6 +178,10 @@ export const preflight = {
       mismatchBadge: '目标不匹配',
       platformMismatchBadge: '平台不匹配',
       onDiskBadge: '本地存在',
+      workflowLabel: '执行工作流',
+      workflowSelectAria: '选择本次执行的自循环迭代工作流',
+      workflowAutoBadge: '推荐',
+      workflowLoopBadge: '自循环 x{max}',
     },
     intentKind: {
       acquire_and_analyze: '获取新包并分析',

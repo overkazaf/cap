@@ -27,8 +27,13 @@
     selectRECase,
   } from '../lib/notebookState.js'
   import { isAIConfigured } from '../lib/aiState.js'
-  import { promptGoalAfterAPKImport, openAISwarmDrawer } from '../lib/aiAgentState.js'
+  import { promptGoalAfterAPKImport, openAISwarmDrawer, aiDrawerMode } from '../lib/aiAgentState.js'
   import { reHarnessRunning } from '../lib/reHarnessState.js'
+  import {
+    activeWorkflowRun,
+    workflowStudioOpen,
+    summarizeRunProgress,
+  } from '../lib/workflowState.js'
   import {
     navigate,
     activeDeepView,
@@ -69,12 +74,13 @@
   import WorkspaceHubPanel from '../components/WorkspaceHubPanel.svelte'
   import PackageVaultPanel from '../components/PackageVaultPanel.svelte'
   import OneShotLaunchCard from '../components/OneShotLaunchCard.svelte'
+  import WorkflowStudio from '../components/WorkflowStudio.svelte'
   import Notebook from './Notebook.svelte'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
 
-  const CASES_DEEP_VIEWS = ['workspaces', 'notebook', 'harness']
+  const CASES_DEEP_VIEWS = ['workspaces', 'notebook', 'workflows', 'harness']
   const INTAKE_STEP_ORDER = [
     'inspect_apk',
     'tls_scan',
@@ -147,17 +153,35 @@
   } else if (
     $pipelineHubTab === 'workspaces' ||
     $pipelineHubTab === 'notebook' ||
+    $pipelineHubTab === 'workflows' ||
     $pipelineHubTab === 'harness'
   ) {
     const targetDeep = $pipelineHubTab
     lastCasesDeepView = targetDeep
     pipelineHubTab.set('cases')
     setDeepView(targetDeep)
+  } else if (
+    $pipelineHubTab === 'workflow' ||
+    $pipelineHubTab === 'workflow-studio' ||
+    $pipelineHubTab === 'workflow-builder'
+  ) {
+    lastCasesDeepView = 'workflows'
+    pipelineHubTab.set('cases')
+    setDeepView('workflows')
   } else if ($pipelineHubTab === 'notes' || $pipelineHubTab === 'general') {
     lastCasesDeepView = 'notebook'
     pipelineHubTab.set('cases')
     setDeepView('notebook')
   }
+
+  $: if ($workflowStudioOpen) {
+    lastCasesDeepView = 'workflows'
+    navigate('workflows')
+    workflowStudioOpen.set(false)
+  }
+
+  $: workflowRunProgress = summarizeRunProgress($activeWorkflowRun)
+  $: wfRunActive = Boolean(workflowRunProgress.isActive)
 
   $: if (CASES_DEEP_VIEWS.includes($activeDeepView)) {
     lastCasesDeepView = $activeDeepView
@@ -289,9 +313,9 @@
           : $workspacesList?.length > 0
             ? $workspacesList.length
             : undefined,
-      dot: $reHarnessRunning,
-      dotTone: 'accent',
-      pulse: $reHarnessRunning,
+      dot: $reHarnessRunning || wfRunActive,
+      dotTone: $activeWorkflowRun?.status === 'looping' ? 'warning' : 'accent',
+      pulse: $reHarnessRunning || wfRunActive,
     },
   ]
 
@@ -308,6 +332,14 @@
       label: $t('ia.deep.notebook.label'),
       icon: 'bookmark',
       count: $reCases?.length > 0 ? $reCases.length : undefined,
+    },
+    {
+      id: 'workflows',
+      label: $t('ia.deep.workflows.label'),
+      icon: 'repeat',
+      dot: wfRunActive,
+      dotTone: $activeWorkflowRun?.status === 'looping' ? 'warning' : 'accent',
+      pulse: wfRunActive,
     },
     {
       id: 'harness',
@@ -590,6 +622,14 @@
 
   function handleSelectOverviewPlatform(platformId) {
     setActiveTargetPlatform(platformId, effectivePlatformWorkspaceId)
+  }
+
+  function handleOpenSwarmFromWorkflow() {
+    const run = $activeWorkflowRun
+    const caseId = String(run?.case_id || $activeRECase?.id || '').trim()
+    const goalText = String(run?.goal || '').trim()
+    aiDrawerMode.set('swarm')
+    openAISwarmDrawer({ caseId, goal: goalText })
   }
 
   // ==================== Backend Actions ====================
@@ -1561,6 +1601,10 @@
             onOpenTerminal={handleWorkspaceOpenTerminal}
             onSelectOverview={() => handleSelectHubPillar('overview')}
           />
+        {:else if resolvedCasesDeepView === 'workflows'}
+          <div class="workflow-embed">
+            <WorkflowStudio embedded={true} on:openSwarm={handleOpenSwarmFromWorkflow} />
+          </div>
         {:else if resolvedCasesDeepView === 'harness'}
           <div class="cases-scroll">
             <REHarnessPanel embedded={true} />
@@ -1817,6 +1861,20 @@
   }
 
   .notebook-embed > :global(*) {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .workflow-embed {
+    flex: 1;
+    min-height: 0;
+    padding: 8px 10px 10px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .workflow-embed > :global(*) {
     flex: 1;
     min-height: 0;
   }

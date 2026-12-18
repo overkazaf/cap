@@ -736,7 +736,7 @@
 
       <div class="wf-select-wrap">
         <select
-          class="cap-input wf-select"
+          class="cap-select wf-select"
           aria-label={$t('wf.toolbar.selectWorkflow')}
           value={draft?.id || ''}
           on:change={handleSelectWorkflowChange}
@@ -891,7 +891,7 @@
           on:keydown={handleGoalKeyDown}
         />
         <select
-          class="cap-input plat-select"
+          class="cap-select plat-select"
           aria-label={$t('wf.toolbar.platformLabel')}
           bind:value={launchPlatform}
         >
@@ -1103,7 +1103,7 @@
                 <label class="field-label" for="wf-node-kind">{$t('wf.inspector.kind')}</label>
                 <select
                   id="wf-node-kind"
-                  class="cap-input"
+                  class="cap-select"
                   value={selectedNode.kind}
                   on:change={handleNodeKindChange}
                 >
@@ -1117,7 +1117,7 @@
                 <label class="field-label" for="wf-node-role">{$t('wf.inspector.role')}</label>
                 <select
                   id="wf-node-role"
-                  class="cap-input"
+                  class="cap-select"
                   value={selectedNode.role}
                   on:change={(e) => patchSelectedNode({ role: e.currentTarget.value })}
                 >
@@ -1220,7 +1220,7 @@
                 <label class="field-label" for="wf-edge-kind">{$t('wf.inspector.edgeKind')}</label>
                 <select
                   id="wf-edge-kind"
-                  class="cap-input"
+                  class="cap-select"
                   value={selectedEdge.kind}
                   on:change={(e) => patchSelectedEdge({ kind: e.currentTarget.value })}
                 >
@@ -1234,7 +1234,7 @@
                 <label class="field-label" for="wf-edge-cond">{$t('wf.inspector.condition')}</label>
                 <select
                   id="wf-edge-cond"
-                  class="cap-input"
+                  class="cap-select"
                   value={selectedEdge.condition}
                   on:change={(e) => patchSelectedEdge({ condition: e.currentTarget.value })}
                 >
@@ -1390,7 +1390,7 @@
                 </label>
                 <select
                   id="wf-loop-exit"
-                  class="cap-input"
+                  class="cap-select"
                   value={draft.loop_policy.exit_condition}
                   on:change={(e) => patchLoopPolicy({ exit_condition: e.currentTarget.value })}
                 >
@@ -1649,10 +1649,9 @@
 
   .wf-select {
     height: 28px;
-    min-width: 185px;
-    max-width: 260px;
+    min-width: 190px;
+    max-width: 268px;
     font-size: var(--text-xs);
-    padding: 0 8px;
   }
 
   .origin-pill {
@@ -1836,7 +1835,7 @@
 
   .plat-select {
     height: 28px;
-    width: 118px;
+    width: 124px;
     flex-shrink: 0;
     font-size: var(--text-xs);
   }

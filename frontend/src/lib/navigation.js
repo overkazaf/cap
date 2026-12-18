@@ -35,7 +35,7 @@ export const STAGES = Object.freeze([
         labelKey: 'ia.pillars.cases.label',
         descKey: 'ia.pillars.cases.desc',
         icon: 'folder',
-        deepViews: Object.freeze(['workspaces', 'notebook', 'harness']),
+        deepViews: Object.freeze(['workspaces', 'notebook', 'workflows', 'harness']),
         defaultDeepView: 'workspaces',
       }),
     ]),
@@ -155,6 +155,14 @@ export const DEEP_VIEW_META = Object.freeze({
     icon: 'bookmark',
     labelKey: 'ia.deep.notebook.label',
     descKey: 'ia.deep.notebook.desc',
+  }),
+  workflows: Object.freeze({
+    id: 'workflows',
+    stageId: 'pipeline',
+    pillarId: 'cases',
+    icon: 'repeat',
+    labelKey: 'ia.deep.workflows.label',
+    descKey: 'ia.deep.workflows.desc',
   }),
   harness: Object.freeze({
     id: 'harness',
@@ -307,6 +315,10 @@ export const LEGACY_ROUTES = Object.freeze({
   notebook: Object.freeze({ page: 'pipeline', hubTab: 'cases', deepView: 'notebook' }),
   notes: Object.freeze({ page: 'pipeline', hubTab: 'cases', deepView: 'notebook' }),
   general: Object.freeze({ page: 'pipeline', hubTab: 'cases', deepView: 'notebook' }),
+  workflow: Object.freeze({ page: 'pipeline', hubTab: 'cases', deepView: 'workflows' }),
+  workflows: Object.freeze({ page: 'pipeline', hubTab: 'cases', deepView: 'workflows' }),
+  'workflow-studio': Object.freeze({ page: 'pipeline', hubTab: 'cases', deepView: 'workflows' }),
+  'workflow-builder': Object.freeze({ page: 'pipeline', hubTab: 'cases', deepView: 'workflows' }),
   harness: Object.freeze({ page: 'pipeline', hubTab: 'cases', deepView: 'harness' }),
 
   // Quiet secondary Explore & Pro routes (kept out of primary stage tab bars)
@@ -437,8 +449,11 @@ function normalizePipelineHubTab(hubTab) {
   if (clean === 'cases') {
     return { hubTab: 'cases', deepView: null }
   }
-  if (clean === 'workspaces' || clean === 'notebook' || clean === 'harness') {
+  if (clean === 'workspaces' || clean === 'notebook' || clean === 'workflows' || clean === 'harness') {
     return { hubTab: 'cases', deepView: clean }
+  }
+  if (clean === 'workflow' || clean === 'workflow-studio' || clean === 'workflow-builder') {
+    return { hubTab: 'cases', deepView: 'workflows' }
   }
   if (clean === 'notes' || clean === 'general') {
     return { hubTab: 'cases', deepView: 'notebook' }
@@ -649,6 +664,19 @@ export const SUB_TOOLS = [
     subtitleKey: 'ia.deep.notebook.desc',
     breadcrumbKeys: ['ia.stages.start.full', 'ia.pillars.cases.label'],
     keywords: 'notebook notes cases evidence 3d blackboard 笔记 案例 证据 黑板',
+    stageNum: '01',
+  },
+  {
+    id: 'workflows',
+    stageId: 'pipeline',
+    hubTab: 'cases',
+    deepView: 'workflows',
+    icon: 'repeat',
+    labelKey: 'ia.deep.workflows.label',
+    titleKey: 'ia.deep.workflows.label',
+    subtitleKey: 'ia.deep.workflows.desc',
+    breadcrumbKeys: ['ia.stages.start.full', 'ia.pillars.cases.label'],
+    keywords: 'workflow workflows studio live builder loop graph dag iterative preset custom 工作流 工作室 实时 编排 画布 自循环',
     stageNum: '01',
   },
   {

@@ -1017,7 +1017,7 @@
             </div>
             <textarea
               rows="2"
-              class="cap-input mono privacy-terms-input"
+              class="cap-textarea mono privacy-terms-input"
               bind:value={privacyExtraTermsDraft}
               placeholder={$t('privacy.settings.extraTermsPlaceholder')}
               on:change={commitPrivacyExtraTerms}

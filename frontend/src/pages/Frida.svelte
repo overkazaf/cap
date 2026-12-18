@@ -38,6 +38,7 @@
   import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
   import REHandoffBar from '../components/ui/REHandoffBar.svelte'
   import PathPickerInput from '../components/ui/PathPickerInput.svelte'
+  import Select from '../components/ui/Select.svelte'
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
@@ -765,14 +766,47 @@
     }
   }
 
+  $: deviceSelectOptions = (() => {
+    const items = []
+    if (hasPinnedNonAdbSerial) {
+      items.push({ value: selectedDevice, label: selectedDevice })
+    }
+    if ($workbenchDevices.length === 0 && !hasPinnedNonAdbSerial) {
+      items.push({ value: '', label: $t('frida.topbar.noDevices') })
+    } else {
+      for (const d of $workbenchDevices) {
+        items.push({ value: d.serial, label: d.serial, badge: d.state })
+      }
+    }
+    return items
+  })()
+
+  $: quickScriptOptions = (() => {
+    const items = []
+    if (!scriptId) {
+      items.push({ value: '', label: scriptName || $t('frida.targetBar.scriptCustomOption') })
+    }
+    for (const sc of scripts) {
+      items.push({
+        value: sc.id,
+        label: sc.name,
+        badge: sc.category || '',
+      })
+    }
+    return items
+  })()
+
   function handleQuickScriptSelect(e) {
-    const nextId = e?.currentTarget?.value || ''
+    const nextId = e?.detail?.value ?? e?.currentTarget?.value ?? ''
     if (!nextId) return
     const found = scripts.find((sc) => sc.id === nextId)
     if (found) selectScript(found, true, true)
   }
 
-  function handleDeviceSelectChange() {
+  function handleDeviceSelectChange(e) {
+    if (e?.detail && 'value' in e.detail) {
+      selectedDevice = e.detail.value
+    }
     if ($workbenchDevices.some((d) => d.serial === selectedDevice)) {
       pinnedHandoffSerial = ''
       void refreshServerStatus()
@@ -2271,23 +2305,21 @@
           placeholder={$t('frida.targetBar.remotePlaceholder')}
         />
       {:else}
-        <select
-          class="cap-input device-select mono"
-          bind:value={selectedDevice}
-          disabled={isSessionRunning}
-          on:change={handleDeviceSelectChange}
-        >
-          {#if hasPinnedNonAdbSerial}
-            <option value={selectedDevice}>{selectedDevice}</option>
-          {/if}
-          {#if $workbenchDevices.length === 0 && !hasPinnedNonAdbSerial}
-            <option value="">{$t('frida.topbar.noDevices')}</option>
-          {:else}
-            {#each $workbenchDevices as d (d.serial)}
-              <option value={d.serial}>{d.serial} ({d.state})</option>
-            {/each}
-          {/if}
-        </select>
+        <div class="device-select-wrap">
+          <Select
+            options={deviceSelectOptions}
+            value={selectedDevice}
+            size="xs"
+            mono={true}
+            icon="usb"
+            fullWidth={true}
+            disabled={isSessionRunning}
+            placeholder={$t('frida.topbar.noDevices')}
+            ariaLabel={$t('frida.topbar.refreshDevices')}
+            menuMinWidth="220px"
+            on:change={handleDeviceSelectChange}
+          />
+        </div>
         <Button
           variant="ghost"
           size="xs"
@@ -2389,19 +2421,19 @@
       <ToggleSwitch bind:checked={noPause} label={$t('frida.targetBar.noPause')} size="xs" />
     {/if}
 
-    <select
-      class="cap-input quick-script-select"
-      aria-label={$t('frida.targetBar.scriptSelectLabel')}
-      value={scriptId}
-      on:change={handleQuickScriptSelect}
-    >
-      {#if !scriptId}
-        <option value="">{scriptName || $t('frida.targetBar.scriptCustomOption')}</option>
-      {/if}
-      {#each scripts as sc (sc.id)}
-        <option value={sc.id}>{sc.name}</option>
-      {/each}
-    </select>
+    <div class="quick-script-wrap">
+      <Select
+        options={quickScriptOptions}
+        value={scriptId}
+        size="xs"
+        icon="file-code"
+        fullWidth={true}
+        placeholder={scriptName || $t('frida.targetBar.scriptCustomOption')}
+        ariaLabel={$t('frida.targetBar.scriptSelectLabel')}
+        menuMinWidth="220px"
+        on:change={handleQuickScriptSelect}
+      />
+    </div>
 
     <!-- Primary Attach & Run CTA -->
     <div class="session-actions">
@@ -2786,7 +2818,7 @@
             </label>
             <label class="d-field">
               <span>{$t('frida.deploy.archLabel')}</span>
-              <select class="cap-input mono" bind:value={deployArch}>
+              <select class="cap-select mono" bind:value={deployArch}>
                 <option value="">{$t('frida.deploy.archAuto')} {serverStatus?.frida_arch ? `(${serverStatus.frida_arch})` : ''}</option>
                 <option value="arm64">arm64</option>
                 <option value="arm">arm</option>
@@ -2953,7 +2985,7 @@
                 placeholder={$t('frida.editor.namePlaceholder')}
                 on:input={() => (dirty = true)}
               />
-              <select class="cap-input ed-cat" bind:value={scriptCategory} on:change={() => (dirty = true)}>
+              <select class="cap-select cap-select-sm ed-cat" bind:value={scriptCategory} on:change={() => (dirty = true)}>
                 {#each EDIT_CATEGORIES as cat}
                   <option value={cat}>{$t(`frida.scripts.categories.${cat}`)}</option>
                 {/each}
@@ -3997,7 +4029,7 @@
 
             <label class="ev-field">
               <span class="ev-label">{$t('frida.evidence.kindLabel')}</span>
-              <select class="cap-input" bind:value={evidenceKind}>
+              <select class="cap-select" bind:value={evidenceKind}>
                 {#each EVIDENCE_KINDS as kind}
                   <option value={kind}>{$t(`frida.evidence.kinds.${kind}`)}</option>
                 {/each}
@@ -4135,31 +4167,28 @@
     flex: 1;
   }
 
-  .device-select {
-    height: 26px;
-    min-width: 150px;
-    max-width: 210px;
-    font-size: var(--text-xs);
+  .device-select-wrap {
+    min-width: 156px;
+    max-width: 215px;
   }
 
   .remote-host-input {
-    height: 26px;
+    height: 24px;
     width: 160px;
+    padding: 0 8px;
     font-size: var(--text-xs);
   }
 
-  .quick-script-select {
-    height: 26px;
-    min-width: 130px;
-    max-width: 210px;
-    font-size: var(--text-xs);
+  .quick-script-wrap {
+    min-width: 144px;
+    max-width: 215px;
   }
 
   .server-env-pill {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    height: 26px;
+    height: 24px;
     max-width: 420px;
     padding: 0 9px;
     border-radius: var(--radius-sm);
@@ -4306,7 +4335,8 @@
 
   .target-input {
     width: 205px;
-    height: 26px;
+    height: 24px;
+    padding: 0 8px;
     font-size: var(--text-xs);
   }
 
@@ -4319,8 +4349,8 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
-    box-shadow: var(--shadow-lg);
-    z-index: 40;
+    box-shadow: var(--shadow-popover);
+    z-index: var(--z-dropdown);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -4338,6 +4368,10 @@
   .proc-list {
     overflow-y: auto;
     max-height: 270px;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
   }
 
   .proc-item {
@@ -4345,13 +4379,16 @@
     align-items: center;
     gap: 8px;
     width: 100%;
-    padding: 6px 10px;
+    min-height: 28px;
+    padding: 4px 8px;
     border: none;
+    border-radius: var(--radius-xs);
     background: transparent;
     color: var(--text-primary);
     font-size: var(--text-xs);
     text-align: left;
     cursor: pointer;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1);
   }
 
   .proc-item:hover {

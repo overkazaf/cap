@@ -27,6 +27,7 @@
   import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
   import CollapsibleDrawer from '../components/ui/CollapsibleDrawer.svelte'
   import SearchInput from '../components/ui/SearchInput.svelte'
+  import Select from '../components/ui/Select.svelte'
   import MetricStrip from '../components/ui/MetricStrip.svelte'
   import ToggleSwitch from '../components/ui/ToggleSwitch.svelte'
   import REToolchainDrawer from '../components/relab/REToolchainDrawer.svelte'
@@ -35,6 +36,26 @@
 
   const api = () => window?.go?.wailsgui?.App
   const runtimeApi = () => window?.runtime
+
+  const TRACE_GEN_ENGINE_OPTIONS = [
+    { value: 'unidbg', label: 'Unidbg', badge: 'Java JNI' },
+    { value: 'qiling', label: 'Qiling', badge: 'Python' },
+    { value: 'angr', label: 'angr', badge: 'Symbolic' },
+    { value: 'radare2', label: 'radare2', badge: 'Script' },
+  ]
+
+  $: eventFilterKindOptions = [
+    { value: '', label: $t('reLab.exectrace.events.kindAll') },
+    { value: 'insn', label: 'insn' },
+    { value: 'call', label: 'call' },
+    { value: 'ret', label: 'ret' },
+    { value: 'mem_read', label: 'mem_read' },
+    { value: 'mem_write', label: 'mem_write' },
+    { value: 'jni', label: 'jni' },
+    { value: 'java_enter', label: 'java_enter' },
+    { value: 'java_exit', label: 'java_exit' },
+    { value: 'syscall', label: 'syscall' },
+  ]
 
   // ==================== Global Sub-Tab & Toolchain ====================
   let mounted = false
@@ -5521,7 +5542,7 @@
                 <div class="drawer-grid four-col">
                   <label class="d-field">
                     <span>{$t('reLab.native.symbolBridge.formatLabel')}</span>
-                    <select class="cap-input mono" bind:value={symExportFormat}>
+                    <select class="cap-select mono" bind:value={symExportFormat}>
                       <option value="ida">{$t('reLab.native.symbolBridge.formatIda')}</option>
                       <option value="ghidra">{$t('reLab.native.symbolBridge.formatGhidra')}</option>
                       <option value="json">{$t('reLab.native.symbolBridge.formatJson')}</option>
@@ -7117,18 +7138,20 @@
             compact
           >
             <div class="drawer-grid four-col">
-              <label class="d-field">
+              <div class="d-field">
                 <span>{$t('reLab.emulate.engineLabel')}</span>
-                <select class="cap-input mono" bind:value={traceGenEngine}>
-                  <option value="unidbg">Unidbg (Java JNI)</option>
-                  <option value="qiling">Qiling (Python)</option>
-                  <option value="angr">angr (Symbolic Python)</option>
-                  <option value="radare2">radare2 Script</option>
-                </select>
-              </label>
+                <Select
+                  options={TRACE_GEN_ENGINE_OPTIONS}
+                  bind:value={traceGenEngine}
+                  size="md"
+                  mono={true}
+                  fullWidth={true}
+                  ariaLabel={$t('reLab.emulate.engineLabel')}
+                />
+              </div>
               <label class="d-field">
                 <span>{$t('reLab.emulate.archLabel')}</span>
-                <select class="cap-input mono" bind:value={traceGenArch}>
+                <select class="cap-select mono" bind:value={traceGenArch}>
                   <option value="arm64">arm64</option>
                   <option value="arm">arm</option>
                   <option value="x86_64">x86_64</option>
@@ -8670,7 +8693,7 @@
                         </label>
                         <label class="d-field">
                           <span>{$t('reLab.deobf.generators.fields.arch')}</span>
-                          <select class="cap-input mono" bind:value={genArch}>
+                          <select class="cap-select mono" bind:value={genArch}>
                             <option value="arm64">arm64</option>
                             <option value="arm">arm</option>
                             <option value="x86_64">x86_64</option>
@@ -8683,7 +8706,7 @@
                       <div class="form-grid two-col">
                         <label class="d-field">
                           <span>{$t('reLab.deobf.generators.fields.engine')}</span>
-                          <select class="cap-input mono" bind:value={genStrEngine}>
+                          <select class="cap-select mono" bind:value={genStrEngine}>
                             <option value="qiling">qiling (Python)</option>
                             <option value="unidbg">unidbg (Java)</option>
                           </select>
@@ -9573,7 +9596,7 @@
                   </label>
                   <label class="d-field">
                     <span>{$t('reLab.deobf.tls.fields.platform')}</span>
-                    <select class="cap-input mono" bind:value={tlsFlutterOpts.platform}>
+                    <select class="cap-select mono" bind:value={tlsFlutterOpts.platform}>
                       <option value="android">android</option>
                       <option value="ios">ios</option>
                     </select>
@@ -9855,7 +9878,7 @@
                 {/if}
                 <label class="d-field">
                   <span>{$t('reLab.exectrace.importDrawer.formatLabel')}</span>
-                  <select class="cap-input mono" bind:value={importFormat}>
+                  <select class="cap-select mono" bind:value={importFormat}>
                     <option value="auto">{$t('reLab.exectrace.importDrawer.formatAuto')}</option>
                     <option value="unidbg">Unidbg</option>
                     <option value="stalker">Frida Stalker</option>
@@ -9927,7 +9950,7 @@
               <div class="drawer-grid four-col">
                 <label class="d-field">
                   <span>{$t('reLab.exectrace.collectorDrawer.kindLabel')}</span>
-                  <select class="cap-input mono" bind:value={collectorKind}>
+                  <select class="cap-select mono" bind:value={collectorKind}>
                     <option value="stalker">{$t('reLab.exectrace.collectorDrawer.kinds.stalker')}</option>
                     <option value="java_call">{$t('reLab.exectrace.collectorDrawer.kinds.java_call')}</option>
                     <option value="unidbg">{$t('reLab.exectrace.collectorDrawer.kinds.unidbg')}</option>
@@ -9969,7 +9992,7 @@
                       </label>
                       <label class="d-field">
                         <span>{$t('reLab.exectrace.collectorDrawer.arch')}</span>
-                        <select class="cap-input mono" bind:value={collectorCfg.arch}>
+                        <select class="cap-select mono" bind:value={collectorCfg.arch}>
                           <option value="arm64">arm64</option>
                           <option value="arm">arm</option>
                           <option value="x86_64">x86_64</option>
@@ -10178,7 +10201,7 @@
                       <div class="drawer-grid four-col">
                         <label class="d-field">
                           <span>{$t('reLab.exectrace.diff.sessionA')}</span>
-                          <select class="cap-input mono" bind:value={diffSessionA}>
+                          <select class="cap-select mono" bind:value={diffSessionA}>
                             {#each traceSessions as s (s.id)}
                               <option value={s.id}>{s.name || s.id} ({s.insn_count} insns)</option>
                             {/each}
@@ -10186,7 +10209,7 @@
                         </label>
                         <label class="d-field">
                           <span>{$t('reLab.exectrace.diff.sessionB')}</span>
-                          <select class="cap-input mono" bind:value={diffSessionB}>
+                          <select class="cap-select mono" bind:value={diffSessionB}>
                             {#each traceSessions as s (s.id)}
                               <option value={s.id}>{s.name || s.id} ({s.insn_count} insns)</option>
                             {/each}
@@ -10548,18 +10571,17 @@
                 <!-- VIEW 2: Paginated Events Table + Click to Seed Taint -->
                 <div class="panel-col">
                   <div class="events-filter-bar">
-                    <select class="cap-input mono compact-sel" bind:value={eventFilterKind} on:change={() => queryTraceEvents(0)}>
-                      <option value="">{$t('reLab.exectrace.events.kindAll')}</option>
-                      <option value="insn">insn</option>
-                      <option value="call">call</option>
-                      <option value="ret">ret</option>
-                      <option value="mem_read">mem_read</option>
-                      <option value="mem_write">mem_write</option>
-                      <option value="jni">jni</option>
-                      <option value="java_enter">java_enter</option>
-                      <option value="java_exit">java_exit</option>
-                      <option value="syscall">syscall</option>
-                    </select>
+                    <div class="compact-sel">
+                      <Select
+                        options={eventFilterKindOptions}
+                        bind:value={eventFilterKind}
+                        size="sm"
+                        mono={true}
+                        fullWidth={true}
+                        ariaLabel={$t('reLab.exectrace.events.kindAll')}
+                        on:change={() => queryTraceEvents(0)}
+                      />
+                    </div>
                     <input
                       type="text"
                       class="cap-input mono addr-filter"
@@ -10714,7 +10736,7 @@
                     <div class="drawer-grid four-col">
                       <label class="d-field">
                         <span>{$t('reLab.exectrace.taint.direction')}</span>
-                        <select class="cap-input" bind:value={taintDirection}>
+                        <select class="cap-select" bind:value={taintDirection}>
                           <option value="backward">{$t('reLab.exectrace.taint.backward')}</option>
                           <option value="forward">{$t('reLab.exectrace.taint.forward')}</option>
                         </select>
@@ -10996,7 +11018,7 @@
                                     <label class="d-field">
                                       <span>{param.label}</span>
                                       <select
-                                        class="cap-input mono"
+                                        class="cap-select mono"
                                         value={step.params?.[param.name] ?? param.default ?? ''}
                                         on:change={(e) => updateCryptoStepParam(idx, param.name, e.currentTarget.value)}
                                       >
@@ -11338,7 +11360,7 @@
                 <div class="strip-spacer"></div>
                 <label class="inline-field">
                   <span class="meta-text">{$t('reLab.cryptolab.protobuf.wireTypeLabel')}:</span>
-                  <select class="cap-input mono proto-wt-sel" bind:value={newProtoWireType}>
+                  <select class="cap-select cap-select-sm mono proto-wt-sel" bind:value={newProtoWireType}>
                     <option value={0}>0: varint</option>
                     <option value={1}>1: 64-bit</option>
                     <option value={2}>2: bytes/string</option>
@@ -11416,7 +11438,7 @@
                       </label>
 
                       <select
-                        class="cap-input mono proto-wt-sel"
+                        class="cap-select cap-select-sm mono proto-wt-sel"
                         aria-label={$t('reLab.cryptolab.protobuf.wireTypeLabel')}
                         value={Number(row.field.wire_type ?? 2)}
                         on:change={(e) => updateProtoFieldWireType(row.field, Number(e.currentTarget.value))}
@@ -11428,7 +11450,7 @@
                       </select>
 
                       <select
-                        class="cap-input mono proto-kind-sel"
+                        class="cap-select cap-select-sm mono proto-kind-sel"
                         value={row.field.kind}
                         on:change={(e) => updateProtoFieldKind(row.field, e.currentTarget.value)}
                       >
@@ -13189,9 +13211,8 @@
   }
 
   .compact-sel {
-    width: 130px;
-    height: 28px;
-    font-size: var(--text-xs);
+    width: 142px;
+    flex-shrink: 0;
   }
 
   .addr-filter {
@@ -13526,8 +13547,11 @@
   }
 
   .proto-kind-sel {
-    width: 118px;
+    width: 126px;
     height: 24px;
+    padding: 0 24px 0 7px;
+    background-position: right 7px center;
+    background-size: 11px 11px;
     font-size: 11px;
   }
 
@@ -13576,8 +13600,11 @@
   }
 
   .proto-wt-sel {
-    width: 112px;
+    width: 124px;
     height: 24px;
+    padding: 0 24px 0 7px;
+    background-position: right 7px center;
+    background-size: 11px 11px;
     font-size: 11px;
   }
 

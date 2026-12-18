@@ -115,42 +115,59 @@
 </script>
 
 <div class="path-picker s-{size}" class:disabled class:focused>
-  <div class="input-shell" title={tooltipText}>
-    {#if icon}
-      <span class="lead-icon" aria-hidden="true">
-        <Icon name={icon} size={iconSize} />
-      </span>
-    {/if}
+  <div class="picker-group" title={tooltipText}>
+    <div class="input-shell">
+      {#if icon}
+        <span class="lead-icon" aria-hidden="true">
+          <Icon name={icon} size={iconSize} />
+        </span>
+      {/if}
 
-    <input
-      id={inputId || undefined}
-      type="text"
-      class="path-input mono"
-      class:privacy-blur-target={isBlurPrivacy && Boolean(value)}
-      class:is-masked={isRedactPrivacy && !showRawValue && Boolean(value)}
-      value={renderedValue}
-      placeholder={placeholder}
-      {readonly}
-      {disabled}
-      aria-label={ariaLabel || title || placeholder || $t('ui.browse')}
-      spellcheck="false"
-      autocomplete="off"
-      on:input={handleInput}
-      on:focus={handleFocus}
-      on:blur={handleBlur}
-    />
+      <input
+        id={inputId || undefined}
+        type="text"
+        class="path-input mono"
+        class:privacy-blur-target={isBlurPrivacy && Boolean(value)}
+        class:is-masked={isRedactPrivacy && !showRawValue && Boolean(value)}
+        value={renderedValue}
+        placeholder={placeholder}
+        {readonly}
+        {disabled}
+        aria-label={ariaLabel || title || placeholder || $t('ui.browse')}
+        spellcheck="false"
+        autocomplete="off"
+        on:input={handleInput}
+        on:focus={handleFocus}
+        on:blur={handleBlur}
+      />
 
-    {#if showClear && value && !disabled && !readonly}
-      <button
-        type="button"
-        class="inline-icon-btn"
-        title={$t('ui.clear')}
-        aria-label={$t('ui.clear')}
-        on:click={handleClear}
-      >
-        <Icon name="x" size={12} />
-      </button>
-    {/if}
+      {#if showClear && value && !disabled && !readonly}
+        <button
+          type="button"
+          class="inline-icon-btn"
+          title={$t('ui.clear')}
+          aria-label={$t('ui.clear')}
+          on:click={handleClear}
+        >
+          <Icon name="x" size={12} />
+        </button>
+      {/if}
+    </div>
+
+    <button
+      type="button"
+      class="browse-btn"
+      disabled={disabled || picking}
+      title={title || $t('ui.browse')}
+      on:click={handlePick}
+    >
+      {#if picking}
+        <span class="browse-spinner" aria-hidden="true"></span>
+      {:else}
+        <Icon name="folder" size={iconSize} />
+      {/if}
+      <span>{$t('ui.browse')}</span>
+    </button>
   </div>
 
   {#if showCaseApkChip}
@@ -164,18 +181,6 @@
       <span>{$t('ui.useCaseApk')}</span>
     </button>
   {/if}
-
-  <Button
-    variant="secondary"
-    size={btnSize}
-    icon="folder"
-    loading={picking}
-    {disabled}
-    title={title || $t('ui.browse')}
-    on:click={handlePick}
-  >
-    {$t('ui.browse')}
-  </Button>
 
   {#if showCopy}
     <Button
@@ -208,9 +213,47 @@
   .path-picker {
     display: flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     min-width: 0;
     width: 100%;
+  }
+
+  .picker-group {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: stretch;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--control-shadow);
+    overflow: hidden;
+    transition:
+      border-color 140ms cubic-bezier(0.2, 0, 0, 1),
+      box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .s-sm .picker-group {
+    height: 28px;
+  }
+
+  .s-xs .picker-group {
+    height: 24px;
+  }
+
+  .path-picker:not(.disabled) .picker-group:hover {
+    border-color: var(--border-strong);
+  }
+
+  .path-picker.focused .picker-group,
+  .path-picker:not(.disabled) .picker-group:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
+  .path-picker.disabled .picker-group {
+    opacity: 0.52;
+    cursor: not-allowed;
   }
 
   .input-shell {
@@ -219,34 +262,12 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
     padding: 0 6px 0 8px;
-    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
-  }
-
-  .s-sm .input-shell {
-    height: 28px;
   }
 
   .s-xs .input-shell {
-    height: 24px;
     padding: 0 4px 0 7px;
-  }
-
-  .path-picker:not(.disabled) .input-shell:hover {
-    border-color: var(--border-strong);
-  }
-
-  .path-picker.focused .input-shell {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
-  .path-picker.disabled .input-shell {
-    opacity: 0.55;
-    cursor: not-allowed;
+    gap: 5px;
   }
 
   .lead-icon {
@@ -254,6 +275,11 @@
     align-items: center;
     color: var(--text-muted);
     flex-shrink: 0;
+    transition: color 140ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .path-picker.focused .lead-icon {
+    color: var(--text-secondary);
   }
 
   .path-input {
@@ -261,15 +287,25 @@
     min-width: 0;
     width: 100%;
     height: 100%;
+    padding: 0;
     border: none;
+    border-radius: 0;
     background: transparent;
     color: var(--text-primary);
     font-size: var(--text-xs);
     outline: none;
+    box-shadow: none;
+  }
+
+  .path-input:focus,
+  .path-input:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 
   .path-input::placeholder {
-    color: var(--text-faint);
+    color: var(--text-muted);
+    opacity: 0.78;
     font-family: var(--font-sans);
   }
 
@@ -293,12 +329,74 @@
     color: var(--text-muted);
     cursor: pointer;
     flex-shrink: 0;
-    transition: background var(--transition-fast), color var(--transition-fast);
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1), color 120ms cubic-bezier(0.2, 0, 0, 1);
   }
 
   .inline-icon-btn:hover {
     background: var(--bg-hover);
     color: var(--text-primary);
+  }
+
+  .inline-icon-btn:focus-visible {
+    box-shadow: none;
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .browse-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 100%;
+    padding: 0 9px;
+    border: none;
+    border-left: 1px solid var(--border);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    user-select: none;
+    transition:
+      background-color 120ms cubic-bezier(0.2, 0, 0, 1),
+      color 120ms cubic-bezier(0.2, 0, 0, 1),
+      border-color 120ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .s-xs .browse-btn {
+    padding: 0 7px;
+    gap: 4px;
+    font-size: var(--text-2xs);
+  }
+
+  .browse-btn:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .browse-btn:focus-visible {
+    outline: none;
+    box-shadow: none;
+    background: var(--bg-hover);
+    color: var(--accent);
+  }
+
+  .browse-btn:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
+
+  .browse-spinner {
+    width: 11px;
+    height: 11px;
+    border: 1.75px solid currentColor;
+    border-top-color: transparent;
+    border-radius: 50%;
+    animation: cap-spin 0.65s linear infinite;
   }
 
   .case-chip {
@@ -316,7 +414,7 @@
     white-space: nowrap;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background var(--transition-fast), border-color var(--transition-fast);
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1), border-color 120ms cubic-bezier(0.2, 0, 0, 1);
   }
 
   .s-sm .case-chip {

@@ -47,6 +47,7 @@
   import SplitPane from '../components/SplitPane.svelte'
   import PluginWorkbench from '../components/PluginWorkbench.svelte'
   import SearchInput from '../components/ui/SearchInput.svelte'
+  import Select from '../components/ui/Select.svelte'
   import PathPickerInput from '../components/ui/PathPickerInput.svelte'
   import REHandoffBar from '../components/ui/REHandoffBar.svelte'
   import CodePayloadViewer from '../components/ui/CodePayloadViewer.svelte'
@@ -4378,11 +4379,16 @@
                     </div>
                     <div class="replay-form">
                       <div class="rf-row">
-                        <select class="cap-input mono rf-method" bind:value={replayMethod}>
-                          {#each ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as m}
-                            <option value={m}>{m}</option>
-                          {/each}
-                        </select>
+                        <div class="rf-method">
+                          <Select
+                            options={['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']}
+                            bind:value={replayMethod}
+                            size="md"
+                            mono={true}
+                            fullWidth={true}
+                            ariaLabel={$t('core.flows.replayDrawerTitle')}
+                          />
+                        </div>
                         <input type="text" class="cap-input mono flex-1" bind:value={replayURL} placeholder={$t('core.flows.replayUrlPlaceholder')} />
                       </div>
                       <div class="rf-grid">
@@ -5049,29 +5055,46 @@
     flex: 0 1 175px;
     min-width: 120px;
     background: var(--bg-input);
-    border: 1px solid var(--border-default);
+    border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     color: var(--text-muted);
-    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+    transition:
+      border-color 140ms cubic-bezier(0.2, 0, 0, 1),
+      box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .host-box:hover {
+    border-color: var(--border-strong);
   }
 
   .host-box:focus-within {
     border-color: var(--accent);
-    box-shadow: var(--focus-ring);
+    box-shadow: 0 0 0 2px var(--accent-soft);
   }
 
   .host-box input {
     flex: 1;
     min-width: 0;
+    height: 100%;
+    padding: 0;
     border: none;
+    border-radius: 0;
     background: transparent;
     color: var(--text-primary);
-    font-size: var(--text-sm);
+    font-size: var(--text-xs);
     outline: none;
+    box-shadow: none;
+  }
+
+  .host-box input:focus,
+  .host-box input:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 
   .host-box input::placeholder {
-    color: var(--text-faint);
+    color: var(--text-muted);
+    opacity: 0.78;
   }
 
   .clear-x {
@@ -5135,10 +5158,10 @@
     border-radius: var(--radius-md);
     border: 1px solid var(--border-strong);
     background: var(--bg-elevated);
-    box-shadow: var(--shadow-lg);
+    box-shadow: var(--shadow-popover);
     display: flex;
     flex-direction: column;
-    gap: 1px;
+    gap: 2px;
   }
 
   .more-item {
@@ -5146,16 +5169,18 @@
     align-items: center;
     gap: 8px;
     width: 100%;
-    padding: 6px 8px;
+    min-height: 28px;
+    padding: 4px 8px;
     border: none;
     border-radius: var(--radius-xs);
     background: transparent;
     color: var(--text-primary);
     font-size: var(--text-xs);
+    font-weight: 500;
     cursor: pointer;
     text-align: left;
     white-space: nowrap;
-    transition: background var(--transition-fast), color var(--transition-fast);
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1), color 120ms cubic-bezier(0.2, 0, 0, 1);
   }
 
   .more-item:hover {
@@ -5854,7 +5879,8 @@
   }
 
   .rf-method {
-    width: 88px;
+    width: 100px;
+    flex-shrink: 0;
   }
 
   .flex-1 {
@@ -5880,23 +5906,11 @@
     font-weight: 500;
   }
 
-  .cap-textarea {
-    width: 100%;
+  .rf-col .cap-textarea {
     min-height: 58px;
     max-height: 120px;
     padding: 6px 8px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    color: var(--text-primary);
     font-size: 11.5px;
-    resize: vertical;
-    outline: none;
-  }
-
-  .cap-textarea:focus {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
   }
 
 
@@ -6681,13 +6695,21 @@
     width: 100%;
     resize: none;
     border: none;
+    border-radius: 0;
     outline: none;
+    box-shadow: none;
     background: var(--terminal-bg);
     color: var(--terminal-fg);
     font-size: 12px;
     line-height: 1.5;
     padding: 8px 10px;
     caret-color: var(--terminal-fg);
+  }
+
+  .shell-textarea:focus,
+  .shell-textarea:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 
   /* Shortcut hints in EmptyState */
@@ -6720,7 +6742,7 @@
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
     padding: 4px;
-    box-shadow: var(--shadow-lg);
+    box-shadow: var(--shadow-popover);
   }
 
   .ctx-title {
@@ -6745,15 +6767,17 @@
     align-items: center;
     gap: 8px;
     width: 100%;
-    padding: 6px 8px;
+    min-height: 28px;
+    padding: 4px 8px;
     border: none;
     border-radius: var(--radius-xs);
     background: transparent;
     color: var(--text-primary);
     font-size: var(--text-xs);
+    font-weight: 500;
     cursor: pointer;
     text-align: left;
-    transition: background var(--transition-fast), color var(--transition-fast);
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1), color 120ms cubic-bezier(0.2, 0, 0, 1);
   }
 
   .ctx-item:hover {

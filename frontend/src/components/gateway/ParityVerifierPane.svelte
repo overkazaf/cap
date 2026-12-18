@@ -750,7 +750,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
             />
             <select
               id="gw-parity-flow"
-              class="cap-input mono"
+              class="cap-select mono"
               value={parityFlowId}
               on:change={handleSelectParityFlow}
             >
@@ -828,7 +828,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
           {:else}
             <div class="field-group">
               <label class="field-label" for="gw-parity-signer">{$t('pipeline.parity.signerLabel')}</label>
-              <select id="gw-parity-signer" class="cap-input mono" bind:value={paritySignerId}>
+              <select id="gw-parity-signer" class="cap-select mono" bind:value={paritySignerId}>
                 <option value="">{$t('pipeline.parity.signerNone')}</option>
                 {#each effectiveSigners as s (s.id)}
                   <option value={s.id}>{s.name} ({s.kind || 'script'})</option>
@@ -975,7 +975,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
 
             <div class="field-group">
               <label class="field-label" for="gw-promote-engine">{$t('pipeline.parity.engineLabel')}</label>
-              <select id="gw-promote-engine" class="cap-input mono" bind:value={promoteEngine}>
+              <select id="gw-promote-engine" class="cap-select mono" bind:value={promoteEngine}>
                 {#each PROMOTE_ENGINES as eng (eng)}
                   <option value={eng}>{eng}</option>
                 {/each}
@@ -1071,7 +1071,7 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
                 <label class="field-label" for="gw-promote-bind-flow">{$t('pipeline.parity.bindFlowLabel')}</label>
                 <select
                   id="gw-promote-bind-flow"
-                  class="cap-input mono"
+                  class="cap-select mono"
                   value={promoteBindFlowId}
                   on:change={handleBindFlowChange}
                 >
@@ -1592,18 +1592,30 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
   .slug-input-wrap {
     display: flex;
     align-items: center;
-    border: 1px solid var(--border-default);
+    border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background: var(--bg-input);
     overflow: hidden;
+    transition:
+      border-color 140ms cubic-bezier(0.2, 0, 0, 1),
+      box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .slug-input-wrap:hover {
+    border-color: var(--border-strong);
+  }
+
+  .slug-input-wrap:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
   }
 
   .slug-prefix {
-    padding: 0 7px;
+    padding: 0 8px;
     font-size: var(--text-xs);
     color: var(--text-muted);
-    background: var(--bg-subtle);
-    border-right: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    border-right: 1px solid var(--border);
     height: 30px;
     display: inline-flex;
     align-items: center;
@@ -1615,9 +1627,12 @@ json.dump({"sign": "qiling-sig"}, sys.stdout)
     border-radius: 0;
     flex: 1;
     min-width: 0;
+    box-shadow: none;
   }
 
-  .slug-input:focus {
+  .slug-input:focus,
+  .slug-input:focus-visible {
+    outline: none;
     box-shadow: none;
   }
 

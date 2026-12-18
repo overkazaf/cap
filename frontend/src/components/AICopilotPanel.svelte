@@ -3057,8 +3057,8 @@
     padding: 8px 10px;
     border-radius: var(--radius-md);
     background: var(--bg-elevated);
-    border: 1px solid var(--border-default);
-    box-shadow: var(--shadow-md);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-popover);
   }
 
   .loop-popover-head {
@@ -3085,7 +3085,7 @@
   }
 
   .loop-preset-btn {
-    height: 23px;
+    height: 24px;
     padding: 0 9px;
     border-radius: var(--radius-full);
     background: var(--bg-subtle);
@@ -3131,13 +3131,27 @@
 
   .loop-custom-input {
     width: 68px;
-    height: 23px;
+    height: 24px;
     padding: 0 7px;
     border-radius: var(--radius-xs);
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
+    background-color: var(--bg-input);
+    border: 1px solid var(--border);
     color: var(--text-primary);
     font-size: var(--text-2xs);
+    outline: none;
+    transition:
+      border-color 140ms cubic-bezier(0.2, 0, 0, 1),
+      box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .loop-custom-input:hover:not(:disabled) {
+    border-color: var(--border-strong);
+  }
+
+  .loop-custom-input:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
   }
 
   .loop-custom-input.active-custom {
@@ -3145,14 +3159,15 @@
   }
 
   .loop-apply-btn {
-    height: 23px;
+    height: 24px;
     padding: 0 8px;
     border-radius: var(--radius-xs);
     background: var(--bg-subtle);
-    border: 1px solid var(--border-default);
+    border: 1px solid var(--border);
     color: var(--text-secondary);
     font-size: var(--text-2xs);
     cursor: pointer;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1), border-color 120ms cubic-bezier(0.2, 0, 0, 1), color 120ms cubic-bezier(0.2, 0, 0, 1);
   }
 
   .loop-apply-btn:hover:not(:disabled) {

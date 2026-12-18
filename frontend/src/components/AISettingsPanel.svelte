@@ -721,7 +721,7 @@
           <label class="field-label" for="ai-prof-provider">{$t('ai.settings.editor.providerLabel')}</label>
           <select
             id="ai-prof-provider"
-            class="cap-input"
+            class="cap-select"
             value={form.provider}
             on:change={(e) => handleProviderChange(e.currentTarget.value)}
           >

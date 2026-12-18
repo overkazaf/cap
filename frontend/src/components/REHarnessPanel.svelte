@@ -793,7 +793,7 @@
         <div class="history-picker">
           <Icon name="clock" size={12} />
           <select
-            class="cap-input history-select"
+            class="cap-select cap-select-sm history-select"
             aria-label={$t('reHarness.harness.historyLabel')}
             value={selectedHistoryRunKey}
             disabled={$reHarnessRunning}
@@ -1085,7 +1085,7 @@
         </label>
         <select
           id="re-harness-synth"
-          class="cap-input"
+          class="cap-select"
           disabled={$reHarnessRunning || enabledProfiles.length === 0}
           bind:value={synthesisProfileId}
         >
@@ -1103,7 +1103,7 @@
         </label>
         <select
           id="re-harness-device"
-          class="cap-input mono"
+          class="cap-select mono"
           disabled={$reHarnessRunning}
           bind:value={selectedDeviceSerial}
         >
@@ -1156,7 +1156,7 @@
             </label>
             <select
               id="re-harness-auto-writeup-skill"
-              class="cap-input"
+              class="cap-select"
               disabled={$reHarnessRunning || availableWriteupSkills.length === 0}
               bind:value={autoWriteupSkillId}
             >
@@ -1609,7 +1609,7 @@
           </label>
           <select
             id="re-writeup-skill"
-            class="cap-input"
+            class="cap-select"
             disabled={generatingWriteup || availableWriteupSkills.length === 0}
             bind:value={writeupSkillId}
           >
@@ -1631,7 +1631,7 @@
           </label>
           <select
             id="re-writeup-model"
-            class="cap-input"
+            class="cap-select"
             disabled={generatingWriteup || enabledProfiles.length === 0}
             bind:value={writeupProfileId}
           >
@@ -3701,7 +3701,7 @@
     max-width: 240px;
     height: 26px;
     font-size: var(--text-xs);
-    padding: 0 22px 0 8px;
+    padding: 0 26px 0 8px;
   }
 
   .md-link {

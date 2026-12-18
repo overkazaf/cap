@@ -1470,7 +1470,7 @@
           </label>
           <select
             id="ws-platform-select"
-            class="cap-input full-input"
+            class="cap-select full-input"
             bind:value={formPlatform}
           >
             {#each TARGET_PLATFORMS as plat (plat.id)}

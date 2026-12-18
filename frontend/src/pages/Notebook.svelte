@@ -1769,7 +1769,7 @@
             <div class="quick-add-grid">
               <div class="field-col kind-col">
                 <label class="field-label" for="qa-kind">{$t('notebook.artifacts.kindLabel')}</label>
-                <select id="qa-kind" class="cap-input" bind:value={quickArtifact.kind}>
+                <select id="qa-kind" class="cap-select" bind:value={quickArtifact.kind}>
                   {#each ARTIFACT_KINDS as k}
                     <option value={k}>{kindLabel(k, $t)}</option>
                   {/each}
@@ -1797,7 +1797,7 @@
               </div>
               <div class="field-col mod-col">
                 <label class="field-label" for="qa-mod">{$t('notebook.artifacts.moduleLabel')}</label>
-                <select id="qa-mod" class="cap-input" bind:value={quickArtifact.module}>
+                <select id="qa-mod" class="cap-select" bind:value={quickArtifact.module}>
                   {#each RE_MODULES as mod}
                     <option value={mod}>{moduleLabel(mod, $t)}</option>
                   {/each}
@@ -1902,7 +1902,7 @@
                       <div class="quick-add-grid">
                         <div class="field-col kind-col">
                           <label class="field-label" for="edit-art-kind">{$t('notebook.artifacts.kindLabel')}</label>
-                          <select id="edit-art-kind" class="cap-input" bind:value={editArtifactForm.kind}>
+                          <select id="edit-art-kind" class="cap-select" bind:value={editArtifactForm.kind}>
                             {#each ARTIFACT_KINDS as k}
                               <option value={k}>{kindLabel(k, $t)}</option>
                             {/each}
@@ -1918,7 +1918,7 @@
                         </div>
                         <div class="field-col mod-col">
                           <label class="field-label" for="edit-art-mod">{$t('notebook.artifacts.moduleLabel')}</label>
-                          <select id="edit-art-mod" class="cap-input" bind:value={editArtifactForm.module}>
+                          <select id="edit-art-mod" class="cap-select" bind:value={editArtifactForm.module}>
                             {#each RE_MODULES as mod}
                               <option value={mod}>{moduleLabel(mod, $t)}</option>
                             {/each}
@@ -2063,7 +2063,7 @@
             </div>
 
             <select
-              class="cap-input module-filter-select"
+              class="cap-select module-filter-select"
               bind:value={noteModuleFilter}
               aria-label={$t('notebook.notes.moduleLabel')}
             >
@@ -2239,7 +2239,7 @@
                   <div class="editor-meta-grid">
                     <div class="field-col">
                       <label class="field-label" for="note-ed-cat">{$t('notebook.notes.categoryLabel')}</label>
-                      <select id="note-ed-cat" class="cap-input" bind:value={noteForm.category}>
+                      <select id="note-ed-cat" class="cap-select" bind:value={noteForm.category}>
                         {#each NOTE_CATEGORIES as cat}
                           <option value={cat}>{categoryLabel(cat, $t)}</option>
                         {/each}
@@ -2247,7 +2247,7 @@
                     </div>
                     <div class="field-col">
                       <label class="field-label" for="note-ed-mod">{$t('notebook.notes.moduleLabel')}</label>
-                      <select id="note-ed-mod" class="cap-input" bind:value={noteForm.module}>
+                      <select id="note-ed-mod" class="cap-select" bind:value={noteForm.module}>
                         {#each RE_MODULES as mod}
                           <option value={mod}>{moduleLabel(mod, $t)}</option>
                         {/each}
@@ -2431,7 +2431,7 @@
           <label class="field-label" for="case-so-input">{$t('notebook.caseModal.targetSoLabel')}</label>
           {#if sortedNativeLibs.length > 0}
             <select
-              class="cap-input mono so-select"
+              class="cap-select mono so-select"
               value={sortedNativeLibs.includes(caseForm.target_so) ? caseForm.target_so : ''}
               aria-label={$t('notebook.caseModal.targetSoDiscovered', { count: sortedNativeLibs.length })}
               on:change={(e) => {
@@ -2474,7 +2474,7 @@
 
           <div class="field-col">
             <label class="field-label" for="case-status">{$t('notebook.caseModal.statusLabel')}</label>
-            <select id="case-status" class="cap-input" bind:value={caseForm.status}>
+            <select id="case-status" class="cap-select" bind:value={caseForm.status}>
               <option value="active">{$t('notebook.header.statusActive')}</option>
               <option value="archived">{$t('notebook.header.statusArchived')}</option>
             </select>
@@ -3558,7 +3558,9 @@
   }
 
   .module-filter-select {
-    width: 148px;
+    width: 152px;
+    height: 28px;
+    font-size: var(--text-xs);
   }
 
   .notes-split {

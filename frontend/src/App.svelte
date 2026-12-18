@@ -16,8 +16,16 @@
   } from './lib/navigation.js'
   import { reLabState, reLabHandoff } from './lib/reLabState.js'
   import { pipelineIntakeRunning } from './lib/pipelineState.js'
-  import { openPalette, togglePalette } from './lib/commandPalette.js'
-  import { hasPrimaryMod, isEditableTarget, MOD_LABEL } from './lib/shortcuts.js'
+  import { paletteOpen, openPalette, togglePalette } from './lib/commandPalette.js'
+  import { hasPrimaryMod, isEditableTarget, isMac, MOD_LABEL } from './lib/shortcuts.js'
+  import './lib/locales/tools.js'
+  import {
+    quickShellOpen,
+    anyTerminalTabRunning,
+    toggleQuickShell,
+    closeQuickShell,
+    openFullTerminal,
+  } from './lib/terminalState.js'
   import { formatBytes, formatCount, formatRate } from './lib/format.js'
   import { toast } from './lib/toast.js'
   import {
@@ -38,6 +46,7 @@
   import AIHealDrawer from './components/AIHealDrawer.svelte'
   import AIAgentDrawer from './components/AIAgentDrawer.svelte'
   import NoteDrawer from './components/NoteDrawer.svelte'
+  import QuickTerminalDrawer from './components/QuickTerminalDrawer.svelte'
   import TargetBreakthroughDrawer from './components/TargetBreakthroughDrawer.svelte'
   import WorkspaceSwitcher from './components/WorkspaceSwitcher.svelte'
   import StageShell from './components/StageShell.svelte'
@@ -115,6 +124,8 @@
   const SIDEBAR_KEY = 'cap.ui.sidebarExpanded'
   const GITHUB_REPO_URL = 'https://github.com/overkazaf/cap'
   const DISCORD_COMMUNITY_URL = 'https://discord.gg/yz6QDy4WCK'
+  const quickShellShortHint = isMac ? '⌃`' : 'Ctrl+`'
+  const fullTerminalShortHint = isMac ? `${MOD_LABEL}⇧T` : `${MOD_LABEL}+Shift+T`
 
   let sidebarExpanded = true
   let utilityMenuOpen = false
@@ -397,14 +408,41 @@
   }
 
   function handleGlobalKeydown(e) {
-    if (e.key === 'Escape' && utilityMenuOpen) {
+    const isBackquote = e.code === 'Backquote' || e.key === '`'
+    const isQuickShellToggle =
+      isBackquote &&
+      !e.shiftKey &&
+      ((e.ctrlKey && !e.metaKey && !e.altKey) ||
+        (e.altKey && !e.ctrlKey && !e.metaKey) ||
+        (e.metaKey && !e.ctrlKey && !e.altKey))
+
+    if (isQuickShellToggle) {
       e.preventDefault()
-      utilityMenuOpen = false
+      toggleQuickShell()
       return
+    }
+
+    if (e.key === 'Escape') {
+      if (utilityMenuOpen) {
+        e.preventDefault()
+        utilityMenuOpen = false
+        return
+      }
+      const hasTopModal = typeof document !== 'undefined' && Boolean(document.querySelector('[aria-modal="true"]'))
+      if (!$paletteOpen && !$aiAgentDrawerOpen && !$noteDrawerOpen && !hasTopModal && $quickShellOpen) {
+        e.preventDefault()
+        closeQuickShell()
+        return
+      }
     }
 
     if (hasPrimaryMod(e)) {
       const key = e.key.toLowerCase()
+      if ((key === 't' || e.code === 'KeyT') && e.shiftKey && !e.altKey) {
+        e.preventDefault()
+        openFullTerminal()
+        return
+      }
       if (key === 'k') {
         e.preventDefault()
         togglePalette()
@@ -433,7 +471,7 @@
       if (!e.shiftKey && !e.altKey && ((key >= '0' && key <= '9') || key === ',')) {
         if (key === '0') {
           e.preventDefault()
-          navigate('terminal')
+          openFullTerminal()
           return
         }
         const target = PAGES.find((p) => p.shortcut && p.shortcut === key)
@@ -591,6 +629,15 @@
   $: activeReverseTab = $stageSubTabs?.['reverse-hub'] || 're-static'
   $: activePublishTab = $stageSubTabs?.['publish-hub'] || 'gateway'
 
+  let wasOnFullTerminal = false
+  $: {
+    const onFullTerminal = $currentPage === 'publish-hub' && activePublishTab === 'terminal'
+    if (onFullTerminal && !wasOnFullTerminal && $quickShellOpen) {
+      closeQuickShell()
+    }
+    wasOnFullTerminal = onFullTerminal
+  }
+
   $: activeInterceptDeepView = ['rules', 'recon', 'plugins'].includes($activeDeepView)
     ? $activeDeepView
     : 'rules'
@@ -743,10 +790,12 @@
           ? $t('ia.progressive.paletteExploreCategory')
           : $t('ia.progressive.paletteDeepCategory'),
         icon: tool.icon,
-        shortcut: tool.shortcut ? ['Mod', tool.shortcut] : undefined,
+        shortcut: tool.id === 'terminal'
+          ? (isMac ? ['Mod', '⇧', 'T'] : ['Mod', 'Shift', 'T'])
+          : (tool.shortcut ? ['Mod', tool.shortcut] : undefined),
         keywords: `${tool.id} ${tool.stageId} ${tool.deepView || ''} ${tool.keywords || ''} ${label} ${crumb} ${$t(tool.titleKey)} ${$t(tool.subtitleKey)}`,
         badge: tool.stageNum,
-        run: () => navigate(tool.id),
+        run: () => (tool.id === 'terminal' ? openFullTerminal() : navigate(tool.id)),
       }
     }),
     {
@@ -1241,7 +1290,7 @@
             navigate('pipeline', { hubTab: 'workspaces' })
             workspaceCreateModalOpen.set(true)
           }}
-          onOpenTerminal={() => navigate('terminal')}
+          onOpenTerminal={() => openFullTerminal()}
         />
 
         <button
@@ -1590,6 +1639,8 @@
       {/if}
     </main>
 
+    <QuickTerminalDrawer />
+
     <!-- Bottom IDE-Style Status Bar -->
     <footer class="statusbar">
       <div class="status-left">
@@ -1698,6 +1749,26 @@
       <div class="status-right">
         <span class="status-hint">{$t('common.statusbar.hintSwitch', { mod: MOD_LABEL })}</span>
         <span class="status-hint">{$t('common.statusbar.hintPalette', { mod: MOD_LABEL })}</span>
+        <span class="status-sep"></span>
+        <button
+          type="button"
+          class="status-item status-shell"
+          class:active={$quickShellOpen}
+          class:running={$anyTerminalTabRunning}
+          aria-pressed={$quickShellOpen}
+          on:click={() => toggleQuickShell()}
+          title={$t('tools.terminal.quickShell.statusTooltip', {
+            shortcut: quickShellShortHint,
+            fullShortcut: fullTerminalShortHint,
+          })}
+        >
+          <Icon name="terminal" size={11} />
+          <span>{$t('tools.terminal.quickShell.statusLabel')}</span>
+          {#if $anyTerminalTabRunning}
+            <span class="status-shell-dot" aria-hidden="true"></span>
+          {/if}
+          <span class="status-shell-kbd mono">{quickShellShortHint}</span>
+        </button>
         <span class="status-sep"></span>
         <button
           class="status-item"
@@ -2034,6 +2105,7 @@
 
   /* ==================== Shell Main Column ==================== */
   .shell-main {
+    position: relative;
     flex: 1;
     min-width: 0;
     min-height: 0;
@@ -2607,6 +2679,46 @@
     color: var(--status-warning);
     background: var(--status-warning-bg);
     font-weight: 600;
+  }
+
+  .status-shell {
+    gap: 4px;
+    padding: 0 6px;
+    color: var(--text-secondary);
+  }
+
+  .status-shell.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .status-shell.running:not(.active) {
+    color: var(--status-success);
+  }
+
+  .status-shell-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--status-success);
+    flex-shrink: 0;
+    animation: cap-pulse 1.6s ease-in-out infinite;
+  }
+
+  .status-shell-kbd {
+    font-size: 9.5px;
+    line-height: 1;
+    padding: 1px 4px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-subtle);
+    color: var(--text-faint);
+  }
+
+  .status-shell.active .status-shell-kbd {
+    border-color: var(--accent-border);
+    color: var(--accent);
   }
 
   .status-sep {

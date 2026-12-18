@@ -352,11 +352,13 @@
         { label: isZh ? '打开当前模块 AI 助手 (Copilot)' : 'Open Module AI Copilot', keys: ['Mod', '/'] },
         { label: isZh ? '切换 AI Agent / 蜂群侧边栏' : 'Toggle AI Agent & Swarm Drawer', keys: ['Mod', 'I'] },
         { label: isZh ? '切换快速案例笔记抽屉' : 'Toggle Quick Case Notes Drawer', keys: ['Mod', 'J'] },
+        { label: $t('tools.settings.shortcuts.items.quickShell'), keys: ['Ctrl', '`'] },
+        { label: $t('tools.settings.shortcuts.items.openFullTerminal'), keys: ['Mod', 'Shift', 'T'] },
         ...PAGES.filter((p) => p.group === 'primary' && p.shortcut).map((p) => ({
           label: isZh ? `切换至 ${$t(p.labelKey)}` : `Switch to ${$t(p.labelKey)}`,
           keys: ['Mod', p.shortcut],
         })),
-        ...SUB_TOOLS.filter((s) => s.shortcut && s.id !== 'settings').map((s) => ({
+        ...SUB_TOOLS.filter((s) => s.shortcut && s.id !== 'settings' && s.id !== 'terminal').map((s) => ({
           label: isZh ? `切换至 ${$t(s.labelKey)}` : `Switch to ${$t(s.labelKey)}`,
           keys: ['Mod', s.shortcut],
         })),

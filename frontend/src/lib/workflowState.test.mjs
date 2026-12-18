@@ -1,0 +1,769 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { resolve, dirname } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { get } from 'svelte/store'
+
+import { translate } from './i18n.js'
+import { workflowLocale } from './locales/workflow.js'
+import {
+  WORKFLOW_RUN_EVENT,
+  WORKFLOW_NODE_WIDTH,
+  WORKFLOW_NODE_HEIGHT,
+  WORKFLOW_GRID_SNAP,
+  WORKFLOW_NODE_KINDS,
+  BUILTIN_WORKFLOW_PRESETS,
+  workflows,
+  activeWorkflowId,
+  workflowRuns,
+  activeWorkflowRun,
+  workflowStudioMode,
+  workflowStudioOpen,
+  openWorkflowStudio,
+  getNodeKindMeta,
+  computeEdgePath,
+  autoLayoutWorkflow,
+  validateWorkflowDraft,
+  createBlankWorkflow,
+  createNodeTemplate,
+  createEdgeTemplate,
+  upsertWorkflowRun,
+  summarizeRunProgress,
+  recommendWorkflowsFallback,
+  serializeWorkflowForExport,
+  parseImportedWorkflowJson,
+  initWorkflowListeners,
+  listWorkflows,
+  getWorkflow,
+  saveWorkflow,
+  cloneWorkflow,
+  deleteWorkflow,
+  recommendWorkflowsForIntent,
+  startWorkflowRun,
+  getWorkflowRun,
+  listWorkflowRuns,
+  cancelWorkflowRun,
+  steerWorkflowNode,
+  rerunWorkflowFromNode,
+  cloneBuiltinPresets,
+} from './workflowState.js'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const FRONTEND_ROOT = resolve(__dirname, '../..')
+const ICON_SVELTE_PATH = resolve(__dirname, '../components/Icon.svelte')
+const SVELTE_COMPILER_PATH = resolve(FRONTEND_ROOT, 'node_modules/svelte/src/compiler/index.js')
+const CANVAS_PATH = resolve(__dirname, '../components/WorkflowCanvas.svelte')
+const STUDIO_PATH = resolve(__dirname, '../components/WorkflowStudio.svelte')
+const STATE_PATH = resolve(__dirname, './workflowState.js')
+const LOCALE_PATH = resolve(__dirname, './locales/workflow.js')
+
+const STRICT_EMOJI_RE = /(?:\p{Emoji_Presentation}|[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}])/u
+
+function loadVerifiedIcons() {
+  const src = readFileSync(ICON_SVELTE_PATH, 'utf8')
+  const icons = new Set()
+  for (const m of src.matchAll(/^\s*'([a-z0-9-]+)'\s*:/gm)) {
+    icons.add(m[1])
+  }
+  return icons
+}
+
+function flattenKeys(obj, prefix = '', out = {}) {
+  for (const [k, v] of Object.entries(obj || {})) {
+    const next = prefix ? `${prefix}.${k}` : k
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      flattenKeys(v, next, out)
+    } else {
+      out[next] = String(v ?? '')
+    }
+  }
+  return out
+}
+
+function extractPlaceholders(str) {
+  return Array.from(String(str || '').matchAll(/\{([a-zA-Z0-9_.-]+)\}/g))
+    .map((m) => m[1])
+    .sort()
+}
+
+function hasNodeOverlap(nodes) {
+  for (let i = 0; i < nodes.length; i++) {
+    for (let j = i + 1; j < nodes.length; j++) {
+      const a = nodes[i]
+      const b = nodes[j]
+      const overlapX = a.x < b.x + WORKFLOW_NODE_WIDTH && a.x + WORKFLOW_NODE_WIDTH > b.x
+      const overlapY = a.y < b.y + WORKFLOW_NODE_HEIGHT && a.y + WORKFLOW_NODE_HEIGHT > b.y
+      if (overlapX && overlapY) return true
+    }
+  }
+  return false
+}
+
+test('WORKFLOW_NODE_KINDS defines exact 10 canonical RE node types with verified Icon.svelte names', () => {
+  const verifiedIcons = loadVerifiedIcons()
+  assert.equal(WORKFLOW_NODE_KINDS.length, 10)
+
+  const expectedKinds = [
+    'intent_gate',
+    'acquire_pkg',
+    'intel_search',
+    'static_re',
+    'dynamic_hook',
+    'emulate',
+    'restore_algo',
+    'verify_parity',
+    'publish_gateway',
+    'custom_agent',
+  ]
+  assert.deepEqual(
+    WORKFLOW_NODE_KINDS.map((n) => n.kind),
+    expectedKinds,
+  )
+
+  for (const item of WORKFLOW_NODE_KINDS) {
+    assert.ok(verifiedIcons.has(item.icon), `Unknown icon "${item.icon}" for kind "${item.kind}"`)
+    assert.ok(item.role.length > 0)
+    assert.ok(item.tone.length > 0)
+    assert.notEqual(translate(item.labelKey, undefined, 'en'), item.labelKey)
+    assert.notEqual(translate(item.labelKey, undefined, 'zh-CN'), item.labelKey)
+  }
+
+  assert.equal(getNodeKindMeta('static_re').icon, 'file-code')
+  assert.equal(getNodeKindMeta('nonexistent').kind, 'custom_agent')
+})
+
+test('BUILTIN_WORKFLOW_PRESETS matches exact 6 backend presets with valid self-loops and non-overlapping layout', () => {
+  assert.equal(BUILTIN_WORKFLOW_PRESETS.length, 6)
+  assert.deepEqual(
+    BUILTIN_WORKFLOW_PRESETS.map((p) => p.id),
+    [
+      'wf-android-oneshot-sign',
+      'wf-android-hardened-hybrid',
+      'wf-desktop-pe-asar',
+      'wf-ios-macho-protocol',
+      'wf-miniapp-wxapkg',
+      'wf-traffic-protocol-direct',
+    ],
+  )
+
+  for (const preset of BUILTIN_WORKFLOW_PRESETS) {
+    assert.equal(preset.builtin, true)
+    assert.equal(preset.loop_policy.enabled, true)
+    assert.ok(
+      preset.edges.some((e) => e.kind === 'loop_back'),
+      `Preset ${preset.id} must define a loop_back feedback edge`,
+    )
+    const validation = validateWorkflowDraft(preset)
+    assert.equal(
+      validation.valid,
+      true,
+      `Preset ${preset.id} failed validation: ${validation.errors.map((e) => e.message).join('; ')}`,
+    )
+    assert.equal(
+      hasNodeOverlap(preset.nodes),
+      false,
+      `Preset ${preset.id} nodes must not overlap`,
+    )
+  }
+})
+
+test('computeEdgePath builds smooth cubic Bezier curves for forward and arched bottom loop_back edges', () => {
+  const src = { id: 'n1', x: 48, y: 64 }
+  const dst = { id: 'n2', x: 352, y: 64 }
+
+  const fwd = computeEdgePath(src, dst, 'forward')
+  assert.equal(fwd.isLoopBack, false)
+  assert.ok(fwd.d.startsWith('M ') && fwd.d.includes(' C '))
+  assert.equal(fwd.sx, 48 + WORKFLOW_NODE_WIDTH)
+  assert.equal(fwd.sy, 64 + WORKFLOW_NODE_HEIGHT * 0.5)
+  assert.equal(fwd.tx, 352)
+  assert.equal(fwd.ty, 64 + WORKFLOW_NODE_HEIGHT * 0.5)
+  assert.ok(fwd.mx > fwd.sx && fwd.mx < fwd.tx)
+  assert.equal(fwd.my, fwd.sy)
+
+  // Loop-back from downstream right node back to upstream left node arches cleanly underneath
+  const loop = computeEdgePath(dst, src, 'loop_back')
+  assert.equal(loop.isLoopBack, true)
+  assert.ok(loop.d.startsWith('M ') && loop.d.includes(' C '))
+  assert.equal(loop.sy, 64 + WORKFLOW_NODE_HEIGHT)
+  assert.equal(loop.ty, 64 + WORKFLOW_NODE_HEIGHT)
+  assert.ok(loop.my > loop.sy + 40, 'loop_back midpoint must arch clearly underneath nodes')
+  assert.ok(Number.isFinite(loop.mx) && Number.isFinite(loop.my))
+
+  // Self-loop on same node also yields finite non-degenerate bottom loop
+  const selfLoop = computeEdgePath(src, src, 'loop_back')
+  assert.equal(selfLoop.isLoopBack, true)
+  assert.ok(selfLoop.sx > selfLoop.tx)
+  assert.ok(selfLoop.my > selfLoop.sy + 40)
+
+  // Reverse horizontal forward edge wraps gracefully without NaN
+  const reverseFwd = computeEdgePath(dst, src, 'forward')
+  assert.ok(Number.isFinite(reverseFwd.mx) && Number.isFinite(reverseFwd.my))
+  assert.ok(reverseFwd.my < reverseFwd.sy)
+})
+
+test('autoLayoutWorkflow layers forward DAG cleanly while ignoring loop_back cycles and snapping to 16px grid', () => {
+  const branching = {
+    id: 'wf-branch',
+    name: 'Branching Graph',
+    loop_policy: { enabled: true, max_iterations: 3, target_score: 0.85, exit_condition: 'parity_pass' },
+    nodes: [
+      { id: 'a', kind: 'intent_gate', label: 'A', role: 'preflight', x: 0, y: 0 },
+      { id: 'b1', kind: 'intel_search', label: 'B1', role: 'intel-scout', x: 0, y: 0 },
+      { id: 'b2', kind: 'static_re', label: 'B2', role: 'static-analyst', x: 0, y: 0 },
+      { id: 'c', kind: 'restore_algo', label: 'C', role: 'algo-restorer', x: 0, y: 0 },
+      { id: 'd', kind: 'verify_parity', label: 'D', role: 'parity-verifier', x: 0, y: 0 },
+    ],
+    edges: [
+      { id: 'e1', source: 'a', target: 'b1', kind: 'forward', condition: 'always' },
+      { id: 'e2', source: 'a', target: 'b2', kind: 'forward', condition: 'always' },
+      { id: 'e3', source: 'b1', target: 'c', kind: 'forward', condition: 'always' },
+      { id: 'e4', source: 'b2', target: 'c', kind: 'forward', condition: 'always' },
+      { id: 'e5', source: 'c', target: 'd', kind: 'forward', condition: 'always' },
+      { id: 'e_loop', source: 'd', target: 'b2', kind: 'loop_back', condition: 'on_verify_fail' },
+    ],
+  }
+
+  const laidOut = autoLayoutWorkflow(branching)
+  assert.equal(hasNodeOverlap(laidOut.nodes), false)
+
+  const byId = new Map(laidOut.nodes.map((n) => [n.id, n]))
+  assert.ok(byId.get('a').x < byId.get('b1').x)
+  assert.equal(byId.get('b1').x, byId.get('b2').x)
+  assert.notEqual(byId.get('b1').y, byId.get('b2').y)
+  assert.ok(byId.get('b1').x < byId.get('c').x)
+  assert.ok(byId.get('c').x < byId.get('d').x)
+
+  for (const n of laidOut.nodes) {
+    assert.equal(n.x % WORKFLOW_GRID_SNAP, 0)
+    assert.equal(n.y % WORKFLOW_GRID_SNAP, 0)
+  }
+
+  // Malformed forward cycle still layouts all nodes without dropping or overlapping
+  const cyclic = {
+    id: 'wf-cycle',
+    name: 'Cycle',
+    nodes: [
+      { id: 'x', kind: 'static_re', label: 'X', role: 'static-analyst', x: 0, y: 0 },
+      { id: 'y', kind: 'restore_algo', label: 'Y', role: 'algo-restorer', x: 0, y: 0 },
+    ],
+    edges: [
+      { id: 'c1', source: 'x', target: 'y', kind: 'forward' },
+      { id: 'c2', source: 'y', target: 'x', kind: 'forward' },
+    ],
+  }
+  const cyclicOut = autoLayoutWorkflow(cyclic)
+  assert.equal(cyclicOut.nodes.length, 2)
+  assert.equal(hasNodeOverlap(cyclicOut.nodes), false)
+})
+
+test('validateWorkflowDraft enforces node bounds, unique safe IDs, edge endpoints, and max_iterations 1..8', () => {
+  const blank = createBlankWorkflow('My Iterative Workflow')
+  assert.equal(validateWorkflowDraft(blank).valid, true)
+
+  // Missing name + 0 nodes + out-of-range iterations
+  const bad1 = validateWorkflowDraft({
+    id: '../escape',
+    name: '   ',
+    nodes: [],
+    edges: [],
+    loop_policy: { enabled: true, max_iterations: 9, target_score: 1.5 },
+  })
+  assert.equal(bad1.valid, false)
+  const codes1 = new Set(bad1.errors.map((e) => e.code))
+  assert.ok(codes1.has('name_required'))
+  assert.ok(codes1.has('invalid_workflow_id'))
+  assert.ok(codes1.has('nodes_empty'))
+  assert.ok(codes1.has('invalid_max_iterations'))
+  assert.ok(codes1.has('invalid_target_score'))
+
+  // Too many nodes (> 20)
+  const tooManyNodes = Array.from({ length: 21 }, (_, idx) => ({
+    id: `n_${idx + 1}`,
+    kind: 'static_re',
+    label: `Node ${idx + 1}`,
+    role: 'static-analyst',
+  }))
+  const badCount = validateWorkflowDraft({
+    name: 'Too Big',
+    nodes: tooManyNodes,
+    edges: [],
+    loop_policy: { enabled: true, max_iterations: 3, target_score: 0.8 },
+  })
+  assert.equal(badCount.valid, false)
+  assert.ok(badCount.errors.some((e) => e.code === 'nodes_too_many'))
+
+  // Duplicate node ID, invalid edge endpoint, forward self-edge
+  const badGraph = validateWorkflowDraft({
+    name: 'Broken Graph',
+    nodes: [
+      { id: 'dup', kind: 'static_re', label: 'A' },
+      { id: 'dup', kind: 'restore_algo', label: 'B' },
+    ],
+    edges: [
+      { id: 'e1', source: 'dup', target: 'dup', kind: 'forward' },
+      { id: 'e2', source: 'dup', target: 'ghost', kind: 'forward' },
+    ],
+    loop_policy: { enabled: true, max_iterations: 0, target_score: 0.8 },
+  })
+  assert.equal(badGraph.valid, false)
+  const codesGraph = new Set(badGraph.errors.map((e) => e.code))
+  assert.ok(codesGraph.has('duplicate_node_id'))
+  assert.ok(codesGraph.has('forward_self_edge'))
+  assert.ok(codesGraph.has('invalid_edge_endpoint'))
+  assert.ok(codesGraph.has('invalid_max_iterations'))
+
+  // loop_back self-edge IS permitted
+  const okSelfLoop = validateWorkflowDraft({
+    name: 'Self Loop Allowed',
+    nodes: [{ id: 'verify_1', kind: 'verify_parity', label: 'Verify' }],
+    edges: [{ id: 'e_self', source: 'verify_1', target: 'verify_1', kind: 'loop_back' }],
+    loop_policy: { enabled: true, max_iterations: 2, target_score: 0.9 },
+  })
+  assert.equal(okSelfLoop.valid, true)
+})
+
+test('createNodeTemplate and createEdgeTemplate generate unique IDs and non-overlapping coordinates', () => {
+  const existing = [
+    { id: 'static_re_1', kind: 'static_re', x: 48, y: 64 },
+    { id: 'static_re_2', kind: 'static_re', x: 352, y: 64 },
+  ]
+  const nextNode = createNodeTemplate('static_re', existing)
+  assert.equal(nextNode.id, 'static_re_3')
+  assert.equal(nextNode.kind, 'static_re')
+  assert.equal(nextNode.role, 'static-analyst')
+  assert.equal(hasNodeOverlap([...existing, nextNode]), false)
+
+  const edge = createEdgeTemplate('static_re_2', 'static_re_1', 'loop_back', [{ id: 'edge_1' }])
+  assert.equal(edge.id, 'edge_2')
+  assert.equal(edge.kind, 'loop_back')
+  assert.equal(edge.condition, 'on_verify_fail')
+})
+
+test('upsertWorkflowRun sorts active runs first and summarizeRunProgress computes exact metrics', () => {
+  const preset = BUILTIN_WORKFLOW_PRESETS[0]
+  const runDone = {
+    id: 'run-done',
+    workflow_id: preset.id,
+    status: 'completed',
+    goal_achieved: true,
+    current_iteration: 2,
+    max_iterations: 3,
+    updated_at: '2026-12-18T02:00:00Z',
+    node_states: {
+      intent_gate: { node_id: 'intent_gate', status: 'passed', duration_ms: 420 },
+      intel_search: { node_id: 'intel_search', status: 'passed', duration_ms: 1200 },
+      static_re: { node_id: 'static_re', status: 'passed', duration_ms: 4500 },
+      restore_algo: { node_id: 'restore_algo', status: 'passed', duration_ms: 3100 },
+      verify_parity: { node_id: 'verify_parity', status: 'passed', duration_ms: 900 },
+      publish_gateway: { node_id: 'publish_gateway', status: 'passed', duration_ms: 500 },
+    },
+    iterations: [
+      {
+        iteration: 1,
+        trigger_node_id: 'verify_parity',
+        loop_back_to_id: 'static_re',
+        failure_summary: 'X-Sign mismatch',
+        next_directive: 'Check timestamp salt order',
+      },
+    ],
+  }
+
+  const runLooping = {
+    id: 'run-looping',
+    workflow_id: preset.id,
+    status: 'looping',
+    goal_achieved: false,
+    current_iteration: 2,
+    max_iterations: 3,
+    updated_at: '2026-12-18T01:59:00Z',
+    node_states: {
+      intent_gate: { node_id: 'intent_gate', status: 'passed' },
+      intel_search: { node_id: 'intel_search', status: 'passed' },
+      static_re: { node_id: 'static_re', status: 'looping', iteration: 2 },
+      restore_algo: { node_id: 'restore_algo', status: 'pending' },
+      verify_parity: { node_id: 'verify_parity', status: 'failed' },
+      publish_gateway: { node_id: 'publish_gateway', status: 'pending' },
+    },
+    iterations: [{ iteration: 1, trigger_node_id: 'verify_parity', loop_back_to_id: 'static_re' }],
+  }
+
+  let list = upsertWorkflowRun([], runDone)
+  list = upsertWorkflowRun(list, runLooping)
+  assert.equal(list.length, 2)
+  assert.equal(list[0].id, 'run-looping', 'Active looping run must sort ahead of completed run')
+
+  const loopSummary = summarizeRunProgress(list[0], preset)
+  assert.equal(loopSummary.status, 'looping')
+  assert.equal(loopSummary.isActive, true)
+  assert.equal(loopSummary.passedCount, 2)
+  assert.equal(loopSummary.loopingCount, 1)
+  assert.equal(loopSummary.failedCount, 1)
+  assert.equal(loopSummary.pendingCount, 2)
+  assert.equal(loopSummary.totalNodes, 6)
+  assert.equal(loopSummary.goalStatus, 'iterating')
+  assert.equal(loopSummary.loopCount, 1)
+
+  const doneSummary = summarizeRunProgress(list[1], preset)
+  assert.equal(doneSummary.goalAchieved, true)
+  assert.equal(doneSummary.goalStatus, 'achieved')
+  assert.equal(doneSummary.passedCount, 6)
+  assert.equal(doneSummary.progressPct, 100)
+
+  const idleSummary = summarizeRunProgress(null, preset)
+  assert.equal(idleSummary.status, 'idle')
+  assert.equal(idleSummary.totalNodes, 6)
+  assert.equal(idleSummary.isActive, false)
+})
+
+test('recommendWorkflowsFallback ranks all 6 domain presets accurately', () => {
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      goal: '分析加固 VMP OLLVM 保护的 APK 签名',
+      has_hardening: true,
+    })[0].workflow_id,
+    'wf-android-hardened-hybrid',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'desktop',
+      goal: 'Reverse Electron ASAR and Windows PE login API',
+    })[0].workflow_id,
+    'wf-desktop-pe-asar',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'ios',
+      goal: 'Analyze IPA Mach-O signing selector',
+    })[0].workflow_id,
+    'wf-ios-macho-protocol',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'miniapp',
+      goal: '解包 wxapkg 小程序并还原签名',
+    })[0].workflow_id,
+    'wf-miniapp-wxapkg',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      intent_kind: 'capture_live',
+      platform: 'web',
+      goal: '直接通过抓包 HAR 流量还原签名',
+    })[0].workflow_id,
+    'wf-traffic-protocol-direct',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      goal: '分析当前 APK 登录签名算法',
+    })[0].workflow_id,
+    'wf-android-oneshot-sign',
+  )
+})
+
+test('JSON export/import round-trips workflows, strips builtin flag, and rejects invalid JSON', () => {
+  const exported = serializeWorkflowForExport(BUILTIN_WORKFLOW_PRESETS[0])
+  const imported = parseImportedWorkflowJson(exported, BUILTIN_WORKFLOW_PRESETS)
+  assert.equal(imported.builtin, false)
+  assert.notEqual(imported.id, BUILTIN_WORKFLOW_PRESETS[0].id)
+  assert.equal(imported.nodes.length, BUILTIN_WORKFLOW_PRESETS[0].nodes.length)
+  assert.equal(validateWorkflowDraft(imported).valid, true)
+
+  assert.throws(() => parseImportedWorkflowJson('{bad json'), /Invalid JSON/)
+  assert.throws(
+    () => parseImportedWorkflowJson(JSON.stringify({ name: '', nodes: [] })),
+    /name is required/i,
+  )
+})
+
+test('initWorkflowListeners is ref-counted and syncs workflow:run-event updates into stores', () => {
+  workflowRuns.set([])
+  activeWorkflowRun.set(null)
+
+  let registeredCount = 0
+  let unsubscribedCount = 0
+  let handler = null
+
+  const mockRuntime = {
+    EventsOn(eventName, cb) {
+      assert.equal(eventName, WORKFLOW_RUN_EVENT)
+      registeredCount += 1
+      handler = cb
+      return () => {
+        unsubscribedCount += 1
+        handler = null
+      }
+    },
+  }
+
+  const receivedA = []
+  const receivedB = []
+  const offA = initWorkflowListeners((ev) => receivedA.push(ev), mockRuntime)
+  const offB = initWorkflowListeners((ev) => receivedB.push(ev), mockRuntime)
+  assert.equal(registeredCount, 1, 'Second subscriber must share single EventsOn listener')
+
+  handler({
+    type: 'iteration_loop',
+    node_id: 'verify_parity',
+    message: 'Parity mismatch, looping back to static_re',
+    timestamp: '2026-12-18T02:10:00Z',
+    run: {
+      id: 'run-live-1',
+      workflow_id: 'wf-android-oneshot-sign',
+      workflow_name: 'Android One-Shot Sign Recovery',
+      status: 'looping',
+      current_node_id: 'static_re',
+      current_iteration: 2,
+      max_iterations: 3,
+      node_states: {
+        verify_parity: { node_id: 'verify_parity', status: 'failed', reflection: 'Salt order off' },
+        static_re: { node_id: 'static_re', status: 'looping', iteration: 2 },
+      },
+      iterations: [
+        {
+          iteration: 1,
+          trigger_node_id: 'verify_parity',
+          loop_back_to_id: 'static_re',
+          failure_summary: 'Digest mismatch',
+          next_directive: 'Check HMAC key derivation',
+        },
+      ],
+    },
+  })
+
+  assert.equal(receivedA.length, 1)
+  assert.equal(receivedB.length, 1)
+  assert.equal(get(activeWorkflowRun)?.id, 'run-live-1')
+  assert.equal(get(activeWorkflowRun)?.status, 'looping')
+  assert.equal(get(workflowRuns).length, 1)
+
+  offA()
+  assert.equal(unsubscribedCount, 0, 'Must not unsubscribe while another subscriber remains')
+  offA() // idempotent
+  assert.equal(unsubscribedCount, 0)
+  offB()
+  assert.equal(unsubscribedCount, 1, 'Must tear down EventsOn when final subscriber unsubscribes')
+})
+
+test('all 12 frozen backend RPC wrappers forward exact payloads and update stores cleanly', async () => {
+  workflows.set(cloneBuiltinPresets())
+  workflowRuns.set([])
+  activeWorkflowRun.set(null)
+
+  const calls = []
+  const customWf = createBlankWorkflow('Custom RPC Workflow')
+  const sampleRun = {
+    id: 'run-rpc-1',
+    workflow_id: customWf.id,
+    workflow_name: customWf.name,
+    status: 'running',
+    current_iteration: 1,
+    max_iterations: 3,
+    node_states: { intent_gate_1: { node_id: 'intent_gate_1', status: 'running' } },
+    iterations: [],
+  }
+
+  const mockApi = {
+    async ListWorkflows() {
+      calls.push('ListWorkflows')
+      return [...cloneBuiltinPresets(), customWf]
+    },
+    async GetWorkflow(id) {
+      calls.push(`GetWorkflow:${id}`)
+      return customWf
+    },
+    async SaveWorkflow(def) {
+      calls.push(`SaveWorkflow:${def.name}`)
+      return { ...def, version: 2 }
+    },
+    async CloneWorkflow(id, newName) {
+      calls.push(`CloneWorkflow:${id}:${newName}`)
+      return { ...customWf, id: 'wf-cloned-1', name: newName, builtin: false }
+    },
+    async DeleteWorkflow(id) {
+      calls.push(`DeleteWorkflow:${id}`)
+      return true
+    },
+    async RecommendWorkflowsForIntent(req) {
+      calls.push(`RecommendWorkflowsForIntent:${req.platform}`)
+      return [
+        {
+          workflow_id: 'wf-android-hardened-hybrid',
+          workflow_name: 'Android Hardened Hybrid',
+          score: 95,
+          loop_capable: true,
+          node_count: 6,
+          platforms: ['android'],
+          builtin: true,
+        },
+      ]
+    },
+    async StartWorkflowRun(req) {
+      calls.push(`StartWorkflowRun:${req.workflow_id}:${req.goal}`)
+      return sampleRun
+    },
+    async GetWorkflowRun(runID) {
+      calls.push(`GetWorkflowRun:${runID}`)
+      return { ...sampleRun, status: 'completed', goal_achieved: true }
+    },
+    async ListWorkflowRuns(limit) {
+      calls.push(`ListWorkflowRuns:${limit}`)
+      return [sampleRun]
+    },
+    async CancelWorkflowRun(runID) {
+      calls.push(`CancelWorkflowRun:${runID}`)
+      return true
+    },
+    async SteerWorkflowNode(runID, nodeID, directive) {
+      calls.push(`SteerWorkflowNode:${runID}:${nodeID}:${directive}`)
+      return true
+    },
+    async RerunWorkflowFromNode(runID, nodeID, directive) {
+      calls.push(`RerunWorkflowFromNode:${runID}:${nodeID}:${directive}`)
+      return { ...sampleRun, id: 'run-rpc-2', status: 'running' }
+    },
+  }
+
+  const listed = await listWorkflows(mockApi)
+  assert.equal(listed.length, 7)
+  const fetched = await getWorkflow(customWf.id, mockApi)
+  assert.equal(fetched.id, customWf.id)
+  const saved = await saveWorkflow(customWf, mockApi)
+  assert.equal(saved.version, 2)
+  const cloned = await cloneWorkflow(customWf.id, 'Cloned Flow', mockApi)
+  assert.equal(cloned.id, 'wf-cloned-1')
+  const recs = await recommendWorkflowsForIntent(
+    { intent_kind: 'analyze_existing', platform: 'android', goal: 'VMP', has_hardening: true },
+    mockApi,
+  )
+  assert.equal(recs[0].workflow_id, 'wf-android-hardened-hybrid')
+
+  const started = await startWorkflowRun(
+    { workflow_id: customWf.id, goal: 'Recover X-Sign', platform: 'android' },
+    mockApi,
+  )
+  assert.equal(started.id, 'run-rpc-1')
+  assert.equal(get(activeWorkflowRun)?.id, 'run-rpc-1')
+
+  const runs = await listWorkflowRuns(20, mockApi)
+  assert.equal(runs.length, 1)
+
+  await steerWorkflowNode('run-rpc-1', 'static_re_1', 'Focus on libsign.so', mockApi)
+  const rerun = await rerunWorkflowFromNode('run-rpc-1', 'static_re_1', 'Retry with new salt', mockApi)
+  assert.equal(rerun.id, 'run-rpc-2')
+
+  await cancelWorkflowRun('run-rpc-2', mockApi)
+  assert.equal(get(activeWorkflowRun)?.status, 'cancelled')
+
+  const refreshed = await getWorkflowRun('run-rpc-1', mockApi)
+  assert.equal(refreshed.goal_achieved, true)
+
+  await deleteWorkflow('wf-cloned-1', mockApi)
+  assert.equal(
+    get(workflows).some((w) => w.id === 'wf-cloned-1'),
+    false,
+  )
+
+  // Reject deleting builtin preset
+  await assert.rejects(() => deleteWorkflow('wf-android-oneshot-sign', mockApi), /Built-in preset/)
+
+  // Helper openWorkflowStudio updates open/mode/workflowId stores
+  openWorkflowStudio({ mode: 'builder', workflowId: 'wf-desktop-pe-asar' })
+  assert.equal(get(workflowStudioOpen), true)
+  assert.equal(get(workflowStudioMode), 'builder')
+  assert.equal(get(activeWorkflowId), 'wf-desktop-pe-asar')
+
+  assert.equal(calls.length, 12)
+})
+
+test('locales/workflow.js has 100% EN <-> zh-CN key & placeholder parity, dynamic wf.* registration, and 0 emojis', () => {
+  const enFlat = flattenKeys(workflowLocale.en)
+  const zhFlat = flattenKeys(workflowLocale['zh-CN'])
+
+  const enKeys = Object.keys(enFlat).sort()
+  const zhKeys = Object.keys(zhFlat).sort()
+  assert.deepEqual(enKeys, zhKeys, 'EN and zh-CN keys in locales/workflow.js must match 100%')
+  assert.ok(enKeys.length >= 100, 'workflow locale should contain complete bilingual UI strings')
+
+  for (const key of enKeys) {
+    assert.deepEqual(
+      extractPlaceholders(enFlat[key]),
+      extractPlaceholders(zhFlat[key]),
+      `Placeholder mismatch for key "${key}"`,
+    )
+  }
+
+  const localeSrc = readFileSync(LOCALE_PATH, 'utf8')
+  assert.equal(STRICT_EMOJI_RE.test(localeSrc), false, 'locales/workflow.js must contain 0 emojis')
+
+  assert.equal(translate('wf.tabs.live', undefined, 'en'), 'Live Execution')
+  assert.equal(translate('wf.tabs.live', undefined, 'zh-CN'), '实时执行')
+  assert.equal(translate('wf.canvas.iterBadge', { current: 2, max: 3 }, 'en'), 'Iter 2/3')
+  assert.equal(translate('wf.canvas.iterBadge', { current: 2, max: 3 }, 'zh-CN'), '第 2/3 轮')
+})
+
+test('WorkflowCanvas.svelte & WorkflowStudio.svelte compile with 0 Svelte warnings (dev+prod) and pass strict hygiene audits', async () => {
+  const verifiedIcons = loadVerifiedIcons()
+  const compiler = await import(pathToFileURL(SVELTE_COMPILER_PATH).href)
+
+  // Hygiene audit on workflowState.js as well
+  const stateSrc = readFileSync(STATE_PATH, 'utf8')
+  assert.equal(STRICT_EMOJI_RE.test(stateSrc), false, 'workflowState.js must contain 0 emojis')
+
+  const components = [
+    { name: 'WorkflowCanvas.svelte', path: CANVAS_PATH },
+    { name: 'WorkflowStudio.svelte', path: STUDIO_PATH },
+  ]
+
+  const enFlat = flattenKeys(workflowLocale.en)
+  const zhFlat = flattenKeys(workflowLocale['zh-CN'])
+
+  for (const comp of components) {
+    const src = readFileSync(comp.path, 'utf8')
+    assert.equal(STRICT_EMOJI_RE.test(src), false, `${comp.name} must contain 0 graphical emojis`)
+    assert.equal(src.includes('{@html'), false, `${comp.name} must contain 0 {@html} injections`)
+    assert.equal(/backdrop-filter/i.test(src), false, `${comp.name} must contain 0 backdrop-filter rules`)
+
+    for (const m of src.matchAll(/<Icon\s+[^>]*name="([a-z0-9-]+)"/g)) {
+      assert.ok(
+        verifiedIcons.has(m[1]),
+        `${comp.name} references unknown Icon.svelte name "${m[1]}"`,
+      )
+    }
+
+    // Verify every static $t('wf....') key exists in both EN and zh-CN catalogs
+    for (const m of src.matchAll(/\$t\(\s*'wf\.([a-zA-Z0-9_.-]+)'/g)) {
+      const subKey = m[1]
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(enFlat, subKey),
+        `${comp.name} references missing EN locale key "wf.${subKey}"`,
+      )
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(zhFlat, subKey),
+        `${comp.name} references missing zh-CN locale key "wf.${subKey}"`,
+      )
+    }
+
+    for (const dev of [false, true]) {
+      const compiled = compiler.compile(src, {
+        filename: comp.name,
+        dev,
+      })
+      assert.equal(
+        compiled.warnings.length,
+        0,
+        `${comp.name} (dev=${dev}) produced Svelte warnings: ${compiled.warnings.map((w) => `${w.code}: ${w.message}`).join('; ')}`,
+      )
+    }
+  }
+
+  // Confirm shared UI primitives are genuinely reused in WorkflowStudio
+  const studioSrc = readFileSync(STUDIO_PATH, 'utf8')
+  assert.ok(studioSrc.includes('<SegmentedTabs'), 'WorkflowStudio must reuse SegmentedTabs')
+  assert.ok(studioSrc.includes('<MetricStrip'), 'WorkflowStudio must reuse MetricStrip')
+  assert.ok(studioSrc.includes('<ToggleSwitch'), 'WorkflowStudio must reuse ToggleSwitch')
+  assert.ok(studioSrc.includes('<WorkflowCanvas'), 'WorkflowStudio must mount WorkflowCanvas')
+})

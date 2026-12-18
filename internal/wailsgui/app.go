@@ -29,6 +29,7 @@ import (
 	"github.com/overkazaf/cap/internal/screen"
 	"github.com/overkazaf/cap/internal/store"
 	"github.com/overkazaf/cap/internal/types"
+	"github.com/overkazaf/cap/internal/workflow"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -98,6 +99,7 @@ type App struct {
 	intelClient              *intel.Client
 	notesMgr                 *notes.Manager
 	pipelineMgr              *pipeline.Manager
+	workflowMgr              *workflow.Manager
 	pkgVault                 *pkgvault.Manager
 	downloadMgr              *pkgvault.DownloadManager
 	downloadMgrAllowLoopback bool
@@ -250,10 +252,14 @@ func (a *App) Shutdown(ctx context.Context) {
 	gatewayMgr := a.gatewayMgr
 	reconMgr := a.reconMgr
 	pipelineMgr := a.pipelineMgr
+	workflowMgr := a.workflowMgr
 	downloadMgr := a.downloadMgr
 	a.downloadMgr = nil
 	a.mu.Unlock()
 
+	if workflowMgr != nil {
+		workflowMgr.Shutdown()
+	}
 	if downloadMgr != nil {
 		downloadMgr.Close()
 	}

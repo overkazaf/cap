@@ -32,8 +32,8 @@ func containsGraphicalEmoji(s string) bool {
 
 func TestBuiltinPresetsValidationAndLayout(t *testing.T) {
 	presets := BuiltinPresets()
-	if len(presets) != 6 {
-		t.Fatalf("expected 6 built-in presets, got %d", len(presets))
+	if len(presets) != 7 {
+		t.Fatalf("expected 7 built-in presets, got %d", len(presets))
 	}
 
 	expectedIDs := map[string]int{
@@ -43,6 +43,7 @@ func TestBuiltinPresetsValidationAndLayout(t *testing.T) {
 		PresetIOSMachOProtocol:      3,
 		PresetMiniAppWXAPKG:         3,
 		PresetTrafficProtocolDirect: 3,
+		PresetFullREWriteup:         3,
 	}
 
 	seenIDs := make(map[string]bool)
@@ -214,8 +215,8 @@ func TestStoreCustomCRUDClonePersistenceAndOrphanRecovery(t *testing.T) {
 		t.Fatalf("NewStore: %v", err)
 	}
 
-	if got := len(st.ListDefs()); got != 6 {
-		t.Fatalf("expected 6 initial builtin defs, got %d", got)
+	if got := len(st.ListDefs()); got != 7 {
+		t.Fatalf("expected 7 initial builtin defs, got %d", got)
 	}
 
 	// 1. Deleting a builtin is rejected cleanly.
@@ -302,8 +303,8 @@ func TestStoreCustomCRUDClonePersistenceAndOrphanRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload NewStore: %v", err)
 	}
-	if got := len(reloaded.ListDefs()); got != 8 { // 6 builtins + 2 custom
-		t.Fatalf("expected 8 defs after reload, got %d", got)
+	if got := len(reloaded.ListDefs()); got != 9 { // 7 builtins + 2 custom
+		t.Fatalf("expected 9 defs after reload, got %d", got)
 	}
 	gotRun1, err := reloaded.GetRun("wfr-orphan-running")
 	if err != nil || gotRun1.Status != RunStatusCancelled {
@@ -989,5 +990,192 @@ func TestRunnerLowConfidenceAndPassedWithoutGoalConvergence(t *testing.T) {
 	}
 	if finalRun.Status != RunStatusCompleted || finalRun.GoalAchieved {
 		t.Fatalf("expected completed with GoalAchieved=false on exhausted partial verify, got status=%s goal=%v", finalRun.Status, finalRun.GoalAchieved)
+	}
+}
+
+func TestRenderPromptTemplateAllVarsAndSafeBraces(t *testing.T) {
+	vars := map[string]string{
+		"goal":         "Recover X-Sign header ({{feedback}} should not recurse)",
+		"target_path":  "/tmp/demo.apk",
+		"platform":     "android",
+		"prev_summary": "Static located Signer.compute",
+		"artifacts":    "workspace/signer.py",
+		"iteration":    "2",
+		"feedback":     "Check HMAC salt suffix",
+	}
+
+	tmpl := `JSON={"nested":{"ok":true},"arr":[1,2]}
+Goal={{goal}}
+Target={{ target_path }}
+Platform={{platform}}
+Summary={{prev_summary}}
+Artifacts={{artifacts}}
+Iter={{iteration}}
+Feedback={{feedback}}
+KeepUnknown={{unknown_placeholder}}`
+
+	got := RenderPromptTemplate(tmpl, vars)
+
+	checks := []string{
+		`JSON={"nested":{"ok":true},"arr":[1,2]}`,
+		`Goal=Recover X-Sign header ({{feedback}} should not recurse)`,
+		`Target=/tmp/demo.apk`,
+		`Platform=android`,
+		`Summary=Static located Signer.compute`,
+		`Artifacts=workspace/signer.py`,
+		`Iter=2`,
+		`Feedback=Check HMAC salt suffix`,
+		`KeepUnknown={{unknown_placeholder}}`,
+	}
+	for _, want := range checks {
+		if !strings.Contains(got, want) {
+			t.Errorf("RenderPromptTemplate output missing %q\ngot:\n%s", want, got)
+		}
+	}
+
+	// Empty template and empty vars return original cleanly without panic.
+	if RenderPromptTemplate("", vars) != "" {
+		t.Fatal("expected empty template to return empty string")
+	}
+	rawJSON := `{"a": "{{goal}}", "b": {{{bad}}`
+	if RenderPromptTemplate(rawJSON, nil) != rawJSON {
+		t.Fatal("expected nil vars to return template unchanged")
+	}
+}
+
+func TestPromptNodeAndREWriteupValidationAndPresetStructure(t *testing.T) {
+	kinds := ValidNodeKinds()
+	if len(kinds) != 12 {
+		t.Fatalf("expected 12 valid node kinds, got %d", len(kinds))
+	}
+	if !IsValidNodeKind(NodeKindPrompt) || !IsValidNodeKind(NodeKindREWriteup) {
+		t.Fatal("expected NodeKindPrompt and NodeKindREWriteup to be valid")
+	}
+	if !IsBuiltinPresetID(PresetFullREWriteup) {
+		t.Fatal("expected PresetFullREWriteup to be recognized as built-in preset")
+	}
+
+	// Valid custom workflow using prompt_node + re_writeup.
+	def := WorkflowDef{
+		Name: "Prompt and Writeup Pipeline",
+		LoopPolicy: WorkflowLoopPolicy{
+			Enabled:       true,
+			MaxIterations: 3,
+		},
+		Nodes: []WorkflowNode{
+			{
+				ID:     "custom_prompt",
+				Kind:   NodeKindPrompt,
+				Label:  "Analyze Prompt",
+				Role:   "coordinator",
+				Prompt: "Analyze {{goal}} at {{target_path}}",
+				Config: map[string]any{
+					"exec_mode":       "DIRECT_LLM",
+					"output_format":   "JSON",
+					"system_prompt":   "Respond strictly in JSON.",
+					"require_keyword": " VERIFIED ",
+				},
+			},
+			{
+				ID:     "writeup",
+				Kind:   NodeKindREWriteup,
+				Label:  "RE Writeup",
+				Role:   "coordinator",
+				Prompt: "Include key signing vectors.",
+				Config: map[string]any{
+					"format":           "BOTH",
+					"include_evidence": true,
+					"save_to_notes":    true,
+				},
+			},
+		},
+		Edges: []WorkflowEdge{
+			{ID: "e1", Source: "custom_prompt", Target: "writeup", Kind: EdgeKindForward},
+			{ID: "e2", Source: "custom_prompt", Target: "custom_prompt", Kind: EdgeKindLoopBack, Condition: EdgeCondOnVerifyFail},
+		},
+	}
+	if err := ValidateWorkflow(&def); err != nil {
+		t.Fatalf("expected valid prompt_node + re_writeup workflow, got: %v", err)
+	}
+	if def.Nodes[0].Config["exec_mode"] != "direct_llm" || def.Nodes[0].Config["output_format"] != "json" || def.Nodes[0].Config["require_keyword"] != "VERIFIED" {
+		t.Fatalf("expected prompt_node config normalized, got %+v", def.Nodes[0].Config)
+	}
+	if def.Nodes[1].Config["format"] != "both" {
+		t.Fatalf("expected re_writeup format normalized to both, got %+v", def.Nodes[1].Config)
+	}
+
+	// Reject invalid config enum values cleanly.
+	badExecMode := def.Clone()
+	badExecMode.Nodes[0].Config["exec_mode"] = "invalid_mode"
+	if err := ValidateWorkflow(&badExecMode); err == nil {
+		t.Fatal("expected invalid prompt_node exec_mode to fail validation")
+	}
+
+	badOutFmt := def.Clone()
+	badOutFmt.Nodes[0].Config["output_format"] = "xml"
+	if err := ValidateWorkflow(&badOutFmt); err == nil {
+		t.Fatal("expected invalid prompt_node output_format to fail validation")
+	}
+
+	badWriteupFmt := def.Clone()
+	badWriteupFmt.Nodes[1].Config["format"] = "docx"
+	if err := ValidateWorkflow(&badWriteupFmt); err == nil {
+		t.Fatal("expected invalid re_writeup format to fail validation")
+	}
+
+	// Verify wf-full-re-writeup contains both prompt_node and re_writeup nodes.
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	wf, err := st.GetDef(PresetFullREWriteup)
+	if err != nil {
+		t.Fatalf("GetDef(%s): %v", PresetFullREWriteup, err)
+	}
+	var hasPrompt, hasWriteup bool
+	for _, n := range wf.Nodes {
+		if n.Kind == NodeKindPrompt {
+			hasPrompt = true
+		}
+		if n.Kind == NodeKindREWriteup {
+			hasWriteup = true
+		}
+	}
+	if !hasPrompt || !hasWriteup {
+		t.Fatalf("expected %s to include prompt_node and re_writeup, got nodes=%+v", PresetFullREWriteup, wf.Nodes)
+	}
+
+	// Verify ArtifactsDir enforces path traversal protection.
+	if _, err := st.ArtifactsDir("../escape"); err == nil {
+		t.Fatal("expected ArtifactsDir to reject path-traversal runID")
+	}
+	artDir, err := st.ArtifactsDir("wfr-safe-123")
+	if err != nil || !strings.HasSuffix(artDir, filepath.Join("workflows", "artifacts", "wfr-safe-123")) {
+		t.Fatalf("unexpected ArtifactsDir: %q err=%v", artDir, err)
+	}
+}
+
+func TestRouterMatchesFullREWriteupPreset(t *testing.T) {
+	defs := BuiltinPresets()
+	cases := []struct {
+		name     string
+		intent   string
+		platform string
+		goal     string
+	}{
+		{"en writeup keyword", "analyze_existing", "android", "Reverse login sign and generate a detailed writeup"},
+		{"zh report keyword", "analyze_existing", "android", "逆向分析当前 APK 签名算法并输出技术报告"},
+		{"zh doc keyword", "analyze_existing", "ios", "分析 iOS Mach-O 协议并生成逆向文档"},
+		{"zh paper keyword", "analyze_existing", "", "分析目标算法并输出 arXiv 风格论文"},
+		{"zh summary report keyword", "research_only", "", "整理全部逆向结论并导出总结报告"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			recs := RecommendWorkflows(defs, tc.intent, tc.platform, tc.goal, false)
+			if len(recs) == 0 || recs[0].WorkflowID != PresetFullREWriteup {
+				t.Fatalf("expected %s top recommendation for %q, got %+v", PresetFullREWriteup, tc.goal, recs)
+			}
+		})
 	}
 }

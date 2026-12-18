@@ -21,13 +21,13 @@ func TestWorkflowGUIRPCsCRUDRecommendAndControl(t *testing.T) {
 	app := newTestAIAgentApp(t)
 	defer app.Shutdown(context.Background())
 
-	// 1. ListWorkflows returns all 6 built-in presets.
+	// 1. ListWorkflows returns all 7 built-in presets.
 	list, err := app.ListWorkflows()
 	if err != nil {
 		t.Fatalf("ListWorkflows: %v", err)
 	}
-	if len(list) != 6 {
-		t.Fatalf("expected 6 built-in presets, got %d", len(list))
+	if len(list) != 7 {
+		t.Fatalf("expected 7 built-in presets, got %d", len(list))
 	}
 
 	// 2. GetWorkflow retrieves a built-in preset.
@@ -561,5 +561,351 @@ func TestHydrateWorkflowStartRequestBackfillFreshCaseErrorAndRoles(t *testing.T)
 		FreshCaseName:   "Broken Fresh Case",
 	}); err == nil || !strings.Contains(err.Error(), "create fresh case") {
 		t.Fatalf("expected StartWorkflowRun to propagate create fresh case error, got err=%v", err)
+	}
+}
+
+func TestWorkflowGUIPromptNodeDirectLLMRequireKeywordLoopAndREWriteup(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer app.Shutdown(context.Background())
+
+	demoTarget := filepath.Join(t.TempDir(), "sample-sign.apk")
+	if err := os.WriteFile(demoTarget, []byte("PK-demo"), 0o600); err != nil {
+		t.Fatalf("write demo target: %v", err)
+	}
+
+	reCase, err := app.UpsertRECase(notes.UpsertCaseRequest{
+		Name:        "Writeup Integration Case",
+		TargetAPK:   demoTarget,
+		PackageName: "com.demo.sign",
+	})
+	if err != nil {
+		t.Fatalf("UpsertRECase: %v", err)
+	}
+	if err := app.SetActiveRECase(reCase.ID); err != nil {
+		t.Fatalf("SetActiveRECase: %v", err)
+	}
+	if _, err := app.UpsertREArtifact(reCase.ID, notes.UpsertArtifactRequest{
+		Kind:   notes.ArtifactKindSymbol,
+		Label:  "SignEntry",
+		Value:  "com.demo.SignHelper.signRequest",
+		Module: "re-static",
+		Pinned: true,
+	}); err != nil {
+		t.Fatalf("UpsertREArtifact: %v", err)
+	}
+
+	var promptCalls atomic.Int32
+	var sawIter1Vars, sawIter2Feedback atomic.Bool
+	var sawWriteupMDCall, sawWriteupHTMLCall atomic.Bool
+
+	srvURL := startGUILocalMockServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		var sysPrompt, userPrompt string
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				sysPrompt += m.Content + "\n"
+			} else if m.Role == "user" {
+				userPrompt += m.Content + "\n"
+			}
+		}
+
+		var content string
+		switch {
+		case strings.Contains(sysPrompt, "OUTPUT FORMAT CONTRACT (html_arxiv)"):
+			sawWriteupHTMLCall.Store(true)
+			content = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Demo Sign arXiv Report</title></head><body><div class="paper"><div class="title">Demo Sign arXiv Report</div><h2>1. Overview</h2><p>Recovered HMAC-SHA256 signing flow for com.demo.sign.</p><pre class="term">SignHelper.signRequest -> HMAC-SHA256</pre></div></body></html>`
+
+		case strings.Contains(sysPrompt, "OUTPUT FORMAT CONTRACT (markdown)"):
+			sawWriteupMDCall.Store(true)
+			content = "# Demo Sign RE Writeup\n\n## 1. Executive Summary\n\nRecovered `HMAC-SHA256` request signature in `com.demo.SignHelper.signRequest`.\n\n## 2. Artifacts\n\n- Target: `sample-sign.apk`\n"
+
+		default:
+			// Direct LLM prompt_node call.
+			attempt := promptCalls.Add(1)
+			if attempt == 1 {
+				if strings.Contains(sysPrompt, "platform=android") &&
+					strings.Contains(userPrompt, "Goal=Analyze com.demo.sign writeup") &&
+					strings.Contains(userPrompt, "sample-sign.apk") &&
+					strings.Contains(userPrompt, "Iter=1") &&
+					strings.Contains(userPrompt, "Intent=") {
+					sawIter1Vars.Store(true)
+				}
+				// Intentionally omit VERIFIED_OK so require_keyword triggers loop-back.
+				content = "Draft analysis: found SignHelper.signRequest, still checking final salt."
+			} else {
+				if strings.Contains(userPrompt, "Iter=2") &&
+					strings.Contains(userPrompt, "VERIFIED_OK") {
+					sawIter2Feedback.Store(true)
+				}
+				content = "Final analysis confirmed HMAC-SHA256(body + salt_v2). Gate status: VERIFIED_OK."
+			}
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-prompt-writeup-test",
+			"model": "mock-prompt-model",
+			"choices": []map[string]any{
+				{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": content}},
+			},
+			"usage": map[string]any{"prompt_tokens": 30, "completion_tokens": 25, "total_tokens": 55},
+		})
+	}))
+
+	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
+		ID:       "wf-prompt-prof",
+		Name:     "Prompt Writeup Mock",
+		Provider: ai.ProviderOpenAICompat,
+		BaseURL:  srvURL + "/v1",
+		APIKey:   "sk-secret-prompt-test",
+		Model:    "mock-prompt-model",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertAIProfile: %v", err)
+	}
+	if err := app.SetActiveAIProfile("wf-prompt-prof"); err != nil {
+		t.Fatalf("SetActiveAIProfile: %v", err)
+	}
+
+	def, err := app.SaveWorkflow(workflow.WorkflowDef{
+		Name:        "Prompt Gate + RE Writeup Flow",
+		Description: "Tests direct_llm prompt_node with require_keyword loop and re_writeup dual format + notes save",
+		Category:    "writeup",
+		Platforms:   []string{"android"},
+		LoopPolicy: workflow.WorkflowLoopPolicy{
+			Enabled:        true,
+			MaxIterations:  3,
+			TargetScore:    0.85,
+			ExitCondition:  workflow.ExitCondParityPass,
+			FeedbackPrompt: "Re-verify signing salt and emit VERIFIED_OK once confirmed.",
+		},
+		Nodes: []workflow.WorkflowNode{
+			{
+				ID:    "gate",
+				Kind:  workflow.NodeKindIntentGate,
+				Label: "Intent Gate",
+				Role:  "coordinator",
+				X:     60,
+				Y:     140,
+			},
+			{
+				ID:     "prompt_check",
+				Kind:   workflow.NodeKindPrompt,
+				Label:  "Prompt Pass Gate",
+				Role:   "coordinator",
+				Prompt: "Goal={{goal}}\nTarget={{target_path}}\nIter={{iteration}}\nUpstream={{prev_summary}}\nArtifacts={{artifacts}}\nFeedback={{feedback}}",
+				X:      340,
+				Y:      140,
+				Config: map[string]any{
+					"exec_mode":       "direct_llm",
+					"output_format":   "markdown",
+					"system_prompt":   "Analyst mode platform={{platform}}",
+					"require_keyword": "VERIFIED_OK",
+				},
+			},
+			{
+				ID:     "report_out",
+				Kind:   workflow.NodeKindREWriteup,
+				Label:  "RE Writeup",
+				Role:   "coordinator",
+				Prompt: "Include explicit signing formula section for {{goal}}.",
+				X:      620,
+				Y:      140,
+				Config: map[string]any{
+					"format":           "both",
+					"include_evidence": true,
+					"save_to_notes":    true,
+					"author":           "CAP-Test",
+				},
+			},
+		},
+		Edges: []workflow.WorkflowEdge{
+			{ID: "e1", Source: "gate", Target: "prompt_check", Kind: workflow.EdgeKindForward},
+			{ID: "e2", Source: "prompt_check", Target: "report_out", Kind: workflow.EdgeKindForward},
+			{ID: "e3", Source: "prompt_check", Target: "prompt_check", Kind: workflow.EdgeKindLoopBack, Condition: workflow.EdgeCondOnVerifyFail},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveWorkflow: %v", err)
+	}
+
+	started, err := app.StartWorkflowRun(workflow.StartRunRequest{
+		WorkflowID: def.ID,
+		Goal:       "Analyze com.demo.sign writeup",
+		Platform:   "android",
+		CaseID:     reCase.ID,
+		TargetPath: demoTarget,
+	})
+	if err != nil {
+		t.Fatalf("StartWorkflowRun: %v", err)
+	}
+
+	mgr, _ := app.ensureWorkflowManager()
+	finalRun, done := mgr.WaitRun(started.ID, 15*time.Second)
+	if !done {
+		t.Fatal("timed out waiting for prompt_node + re_writeup workflow run")
+	}
+	if finalRun.Status != workflow.RunStatusCompleted || !finalRun.GoalAchieved {
+		raw, _ := json.MarshalIndent(finalRun, "", "  ")
+		t.Fatalf("expected completed run with GoalAchieved=true, got %s", string(raw))
+	}
+	if promptCalls.Load() != 2 {
+		t.Fatalf("expected prompt_check executed 2 times (iter 1 fail -> iter 2 pass), got %d", promptCalls.Load())
+	}
+	if !sawIter1Vars.Load() {
+		t.Fatal("expected iteration 1 prompt_node to interpolate goal, target_path, platform, prev_summary, iteration")
+	}
+	if !sawIter2Feedback.Load() {
+		t.Fatal("expected iteration 2 prompt_node to receive loop-back feedback mentioning VERIFIED_OK")
+	}
+	if len(finalRun.Iterations) != 1 || finalRun.Iterations[0].TriggerNodeID != "prompt_check" || finalRun.Iterations[0].LoopBackToID != "prompt_check" {
+		t.Fatalf("expected 1 self-loop iteration on prompt_check, got %+v", finalRun.Iterations)
+	}
+	if !sawWriteupMDCall.Load() || !sawWriteupHTMLCall.Load() {
+		t.Fatalf("expected re_writeup to invoke CAP writeup engine for both md (%v) and html (%v)", sawWriteupMDCall.Load(), sawWriteupHTMLCall.Load())
+	}
+
+	reportState := finalRun.NodeStates["report_out"]
+	if reportState == nil || reportState.Status != workflow.NodeStatusPassed {
+		t.Fatalf("expected report_out passed, got %+v", reportState)
+	}
+	if len(reportState.Artifacts) != 2 {
+		t.Fatalf("expected 2 generated report artifacts (.md + .html), got %v", reportState.Artifacts)
+	}
+	var mdPath, htmlPath string
+	for _, p := range reportState.Artifacts {
+		if strings.HasSuffix(p, "writeup_"+finalRun.ID+".md") {
+			mdPath = p
+		}
+		if strings.HasSuffix(p, "writeup_"+finalRun.ID+".html") {
+			htmlPath = p
+		}
+	}
+	if mdPath == "" || htmlPath == "" {
+		t.Fatalf("expected writeup_<runID>.md and writeup_<runID>.html in artifacts, got %v", reportState.Artifacts)
+	}
+	mdBytes, err := os.ReadFile(mdPath)
+	if err != nil || !strings.Contains(string(mdBytes), "Demo Sign RE Writeup") {
+		t.Fatalf("expected readable Markdown writeup at %s, err=%v content=%q", mdPath, err, string(mdBytes))
+	}
+	htmlBytes, err := os.ReadFile(htmlPath)
+	if err != nil || !strings.Contains(strings.ToLower(string(htmlBytes)), "<!doctype html") || !strings.Contains(string(htmlBytes), "<svg") {
+		t.Fatalf("expected self-contained arXiv HTML writeup with SVG at %s, err=%v", htmlPath, err)
+	}
+
+	// Verify auto-save into Case Notes persisted a Markdown note.
+	updatedCase, err := app.GetRECase(reCase.ID)
+	if err != nil {
+		t.Fatalf("GetRECase: %v", err)
+	}
+	if len(updatedCase.Notes) == 0 {
+		t.Fatalf("expected re_writeup with save_to_notes=true to save a note into case %s", reCase.ID)
+	}
+	foundWriteupNote := false
+	for _, n := range updatedCase.Notes {
+		if n.Module == "workflow" && strings.Contains(n.Content, mdPath) && strings.Contains(n.Content, "Demo Sign RE Writeup") {
+			foundWriteupNote = true
+			break
+		}
+	}
+	if !foundWriteupNote {
+		t.Fatalf("expected saved workflow writeup note referencing %s, got notes=%+v", mdPath, updatedCase.Notes)
+	}
+}
+
+func TestWorkflowGUIREWriteupOfflineDeterministicFallback(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer app.Shutdown(context.Background())
+
+	// Do NOT configure any AI profile -> tests offline deterministic Markdown + arXiv HTML fallback.
+	reCase, err := app.UpsertRECase(notes.UpsertCaseRequest{
+		Name:        "Offline Writeup Case",
+		PackageName: "com.offline.app",
+	})
+	if err != nil {
+		t.Fatalf("UpsertRECase: %v", err)
+	}
+
+	def, err := app.SaveWorkflow(workflow.WorkflowDef{
+		Name: "Offline Writeup Flow",
+		LoopPolicy: workflow.WorkflowLoopPolicy{
+			Enabled:       false,
+			MaxIterations: 1,
+		},
+		Nodes: []workflow.WorkflowNode{
+			{ID: "gate", Kind: workflow.NodeKindIntentGate, Label: "Intent Gate", Role: "coordinator", X: 60, Y: 140},
+			{
+				ID:     "writeup",
+				Kind:   workflow.NodeKindREWriteup,
+				Label:  "Offline RE Writeup",
+				Role:   "coordinator",
+				Prompt: "Focus on <script>alert(1)</script> escaping & offline summary.",
+				X:      340,
+				Y:      140,
+				Config: map[string]any{
+					"format":           "both",
+					"include_evidence": true,
+					"save_to_notes":    false,
+				},
+			},
+		},
+		Edges: []workflow.WorkflowEdge{
+			{ID: "e1", Source: "gate", Target: "writeup", Kind: workflow.EdgeKindForward},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveWorkflow: %v", err)
+	}
+
+	started, err := app.StartWorkflowRun(workflow.StartRunRequest{
+		WorkflowID: def.ID,
+		Goal:       "Offline writeup smoke test",
+		Platform:   "android",
+		CaseID:     reCase.ID,
+	})
+	if err != nil {
+		t.Fatalf("StartWorkflowRun: %v", err)
+	}
+
+	mgr, _ := app.ensureWorkflowManager()
+	finalRun, done := mgr.WaitRun(started.ID, 10*time.Second)
+	if !done || finalRun.Status != workflow.RunStatusCompleted {
+		t.Fatalf("expected offline writeup workflow completed, done=%v run=%+v", done, finalRun)
+	}
+
+	st := finalRun.NodeStates["writeup"]
+	if st == nil || st.Status != workflow.NodeStatusPassed || len(st.Artifacts) != 2 {
+		t.Fatalf("expected 2 fallback artifacts from offline re_writeup, got %+v", st)
+	}
+	for _, p := range st.Artifacts {
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil || len(raw) == 0 {
+			t.Fatalf("expected non-empty fallback artifact at %s: err=%v", p, rErr)
+		}
+		if strings.HasSuffix(p, ".html") {
+			s := string(raw)
+			if !strings.Contains(s, "<!DOCTYPE html>") || !strings.Contains(s, "<svg") {
+				t.Fatalf("expected valid self-contained HTML with inline SVG at %s", p)
+			}
+			if strings.Contains(s, "<script>alert(1)</script>") {
+				t.Fatalf("expected raw script tag escaped in deterministic HTML fallback at %s", p)
+			}
+		}
+	}
+
+	// save_to_notes=false must NOT add notes to the case.
+	afterCase, err := app.GetRECase(reCase.ID)
+	if err != nil {
+		t.Fatalf("GetRECase: %v", err)
+	}
+	if len(afterCase.Notes) != 0 {
+		t.Fatalf("expected 0 notes when save_to_notes=false, got %d", len(afterCase.Notes))
 	}
 }

@@ -10,11 +10,12 @@ const (
 	PresetIOSMachOProtocol      = "wf-ios-macho-protocol"
 	PresetMiniAppWXAPKG         = "wf-miniapp-wxapkg"
 	PresetTrafficProtocolDirect = "wf-traffic-protocol-direct"
+	PresetFullREWriteup         = "wf-full-re-writeup"
 )
 
 const builtinPresetTimestamp = "2026-01-01T00:00:00Z"
 
-// BuiltinPresets returns fresh deep clones of the 6 built-in iterative RE workflows.
+// BuiltinPresets returns fresh deep clones of the 7 built-in iterative RE workflows.
 // Every preset uses clean horizontal coordinates (spacing 280px, y=140) so loop-back
 // feedback arcs route cleanly underneath without overlapping node cards.
 func BuiltinPresets() []WorkflowDef {
@@ -25,6 +26,7 @@ func BuiltinPresets() []WorkflowDef {
 		presetIOSMachOProtocol(),
 		presetMiniAppWXAPKG(),
 		presetTrafficProtocolDirect(),
+		presetFullREWriteup(),
 	}
 	out := make([]WorkflowDef, len(defs))
 	for i, d := range defs {
@@ -33,7 +35,7 @@ func BuiltinPresets() []WorkflowDef {
 	return out
 }
 
-// IsBuiltinPresetID reports whether id matches one of the 6 built-in preset workflow IDs.
+// IsBuiltinPresetID reports whether id matches one of the 7 built-in preset workflow IDs.
 func IsBuiltinPresetID(id string) bool {
 	switch id {
 	case PresetAndroidOneShotSign,
@@ -41,7 +43,8 @@ func IsBuiltinPresetID(id string) bool {
 		PresetDesktopPEASAR,
 		PresetIOSMachOProtocol,
 		PresetMiniAppWXAPKG,
-		PresetTrafficProtocolDirect:
+		PresetTrafficProtocolDirect,
+		PresetFullREWriteup:
 		return true
 	default:
 		return false
@@ -594,6 +597,116 @@ func presetTrafficProtocolDirect() WorkflowDef {
 			{ID: "e3", Source: "restore_algo", Target: "verify_parity", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
 			{ID: "e4", Source: "verify_parity", Target: "publish_gateway", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: "On Pass"},
 			{ID: "e5", Source: "verify_parity", Target: "restore_algo", Kind: EdgeKindLoopBack, Condition: EdgeCondOnVerifyFail, Label: "Loop Back (max 3)"},
+		},
+		CreatedAt: builtinPresetTimestamp,
+		UpdatedAt: builtinPresetTimestamp,
+	}
+}
+
+func presetFullREWriteup() WorkflowDef {
+	return WorkflowDef{
+		ID:          PresetFullREWriteup,
+		Name:        "Full RE + Automated RE Writeup",
+		Description: "End-to-end reverse engineering pipeline with static analysis, algorithm restoration, self-looping parity verification, custom prompt summary synthesis, and automated Markdown/arXiv HTML technical writeup generation.",
+		Category:    "writeup",
+		Platforms:   []string{"android", "ios", "desktop", "miniapp", "web"},
+		IntentKinds: []string{"analyze_existing", "acquire_and_analyze", "research_only"},
+		Builtin:     true,
+		Version:     1,
+		LoopPolicy: WorkflowLoopPolicy{
+			Enabled:        true,
+			MaxIterations:  3,
+			TargetScore:    0.85,
+			ExitCondition:  ExitCondParityPass,
+			FeedbackPrompt: "Parity verification failed. Re-inspect decompiled code, key/salt derivation, and parameter canonicalization before regenerating the technical summary and RE writeup.",
+		},
+		Nodes: []WorkflowNode{
+			{
+				ID:         "intent_gate",
+				Kind:       NodeKindIntentGate,
+				Label:      "Intent Gate",
+				Role:       "coordinator",
+				Prompt:     "Validate target binary/case binding, platform alignment, and writeup scope before running specialist stages.",
+				AllowIntel: false,
+				X:          60,
+				Y:          140,
+				TimeoutSec: 30,
+			},
+			{
+				ID:         "static_re",
+				Kind:       NodeKindStaticRE,
+				Label:      "Static Analysis",
+				Role:       ai.SwarmRoleStatic,
+				Prompt:     "Inspect binary/DEX/ELF/Mach-O/JS entrypoints, identify cryptographic primitives, signing hooks, and key protocol surfaces.",
+				AllowIntel: true,
+				X:          340,
+				Y:          140,
+				TimeoutSec: 300,
+			},
+			{
+				ID:         "restore_algo",
+				Kind:       NodeKindRestoreAlgo,
+				Label:      "Algorithm Restore",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Reconstruct a clean-room runnable signer/decoder with concrete test vectors grounded in static and runtime evidence.",
+				AllowIntel: false,
+				X:          620,
+				Y:          140,
+				TimeoutSec: 300,
+			},
+			{
+				ID:         "verify_parity",
+				Kind:       NodeKindVerifyParity,
+				Label:      "Parity Verify",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Verify reconstructed algorithm output byte-for-byte against captured ground-truth samples before report publication.",
+				AllowIntel: false,
+				X:          900,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+			{
+				ID:         "prompt_summary",
+				Kind:       NodeKindPrompt,
+				Label:      "Custom Prompt Summary",
+				Role:       "coordinator",
+				Prompt:     "Summarize the reverse-engineering results for {{goal}} (target: {{target_path}}, platform: {{platform}}, iteration: {{iteration}}).\n\nUpstream stage summaries:\n{{prev_summary}}\n\nCollected artifacts:\n{{artifacts}}\n\nSelf-loop feedback:\n{{feedback}}\n\nProvide a concise protocol spec, key signing formula, verification status, and remaining gaps.",
+				AllowIntel: false,
+				X:          1180,
+				Y:          140,
+				TimeoutSec: 120,
+				Config: map[string]any{
+					"exec_mode":       "direct_llm",
+					"output_format":   "markdown",
+					"system_prompt":   "You are a senior reverse-engineering analyst. Distill upstream evidence into a crisp, verifiable technical specification without fabricating unobserved details.",
+					"require_keyword": "",
+					"starter_preset":  "protocol_spec",
+				},
+			},
+			{
+				ID:         "re_writeup",
+				Kind:       NodeKindREWriteup,
+				Label:      "RE Writeup",
+				Role:       "coordinator",
+				Prompt:     "Produce a complete, evidence-grounded RE technical report covering target fingerprint, static analysis, algorithm restoration, parity verification results, and five-layer hardening recommendations.",
+				AllowIntel: false,
+				X:          1460,
+				Y:          140,
+				TimeoutSec: 300,
+				Config: map[string]any{
+					"format":           "both",
+					"include_evidence": true,
+					"save_to_notes":    true,
+				},
+			},
+		},
+		Edges: []WorkflowEdge{
+			{ID: "e1", Source: "intent_gate", Target: "static_re", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e2", Source: "static_re", Target: "restore_algo", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e3", Source: "restore_algo", Target: "verify_parity", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e4", Source: "verify_parity", Target: "prompt_summary", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: "On Pass"},
+			{ID: "e5", Source: "prompt_summary", Target: "re_writeup", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e6", Source: "verify_parity", Target: "static_re", Kind: EdgeKindLoopBack, Condition: EdgeCondOnVerifyFail, Label: "Loop Back (max 3)"},
 		},
 		CreatedAt: builtinPresetTimestamp,
 		UpdatedAt: builtinPresetTimestamp,

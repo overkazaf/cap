@@ -21,6 +21,28 @@ import (
 var safeWorkflowIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$`)
 var safeNodeIDRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
+var validNodeKindAllowlist = map[WorkflowNodeKind]struct{}{
+	NodeKindIntentGate:     {},
+	NodeKindAcquirePkg:     {},
+	NodeKindIntelSearch:    {},
+	NodeKindStaticRE:       {},
+	NodeKindDynamicHook:    {},
+	NodeKindEmulate:        {},
+	NodeKindRestoreAlgo:    {},
+	NodeKindVerifyParity:   {},
+	NodeKindPublishGateway: {},
+	NodeKindCustomAgent:    {},
+	NodeKindPrompt:         {},
+	NodeKindREWriteup:      {},
+}
+
+func isAllowedNodeKind(k WorkflowNodeKind) bool {
+	if _, ok := validNodeKindAllowlist[k]; ok {
+		return true
+	}
+	return IsValidNodeKind(k)
+}
+
 // IsValidWorkflowID reports whether id is non-empty and strictly path-traversal safe.
 func IsValidWorkflowID(id string) bool {
 	return safeWorkflowIDRe.MatchString(id)
@@ -74,8 +96,11 @@ func ValidateWorkflow(def *WorkflowDef) error {
 		}
 		nodeSet[n.ID] = struct{}{}
 
-		if !IsValidNodeKind(n.Kind) {
+		if !isAllowedNodeKind(n.Kind) {
 			return fmt.Errorf("node %q has unsupported kind %q", n.ID, n.Kind)
+		}
+		if err := validateNodeConfig(n); err != nil {
+			return err
 		}
 		n.Label = strings.TrimSpace(n.Label)
 		if n.Label == "" {
@@ -565,6 +590,87 @@ func (s *Store) ListRuns(limit int) []WorkflowRun {
 		list = list[:limit]
 	}
 	return list
+}
+
+// BaseDir returns the configured storage root directory (empty when in-memory).
+func (s *Store) BaseDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.baseDir
+}
+
+// ArtifactsDir returns the confined artifact output directory
+// <baseDir>/workflows/artifacts/<runID> after validating runID against path traversal.
+func (s *Store) ArtifactsDir(runID string) (string, error) {
+	cleanID := strings.TrimSpace(runID)
+	if !IsValidWorkflowID(cleanID) {
+		return "", fmt.Errorf("invalid workflow run id %q", runID)
+	}
+	root := strings.TrimSpace(s.baseDir)
+	if root == "" {
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			root = filepath.Join(home, ".cap")
+		} else {
+			root = filepath.Join(os.TempDir(), "cap")
+		}
+	}
+	artRoot := filepath.Clean(filepath.Join(root, "workflows", "artifacts"))
+	target := filepath.Clean(filepath.Join(artRoot, cleanID))
+	prefix := artRoot + string(os.PathSeparator)
+	if !strings.HasPrefix(target, prefix) {
+		return "", fmt.Errorf("invalid workflow run id %q: escapes artifacts directory", runID)
+	}
+	return target, nil
+}
+
+func validateNodeConfig(n *WorkflowNode) error {
+	if n == nil || len(n.Config) == 0 {
+		return nil
+	}
+	switch n.Kind {
+	case NodeKindPrompt:
+		if raw, ok := n.Config["exec_mode"]; ok {
+			mode := strings.ToLower(strings.TrimSpace(fmt.Sprint(raw)))
+			if mode != "" {
+				switch mode {
+				case "direct_llm", "agent_tools":
+					n.Config["exec_mode"] = mode
+				default:
+					return fmt.Errorf("node %q has invalid prompt exec_mode %q (must be direct_llm or agent_tools)", n.ID, mode)
+				}
+			}
+		}
+		if raw, ok := n.Config["output_format"]; ok {
+			outFmt := strings.ToLower(strings.TrimSpace(fmt.Sprint(raw)))
+			if outFmt != "" {
+				switch outFmt {
+				case "markdown", "json", "code":
+					n.Config["output_format"] = outFmt
+				default:
+					return fmt.Errorf("node %q has invalid prompt output_format %q (must be markdown, json, or code)", n.ID, outFmt)
+				}
+			}
+		}
+		if raw, ok := n.Config["require_keyword"]; ok {
+			if s, okStr := raw.(string); okStr {
+				n.Config["require_keyword"] = strings.TrimSpace(s)
+			}
+		}
+	case NodeKindREWriteup:
+		if raw, ok := n.Config["format"]; ok {
+			wfFmt := strings.ToLower(strings.TrimSpace(fmt.Sprint(raw)))
+			if wfFmt != "" {
+				switch wfFmt {
+				case "markdown", "html_arxiv", "both":
+					n.Config["format"] = wfFmt
+				default:
+					return fmt.Errorf("node %q has invalid re_writeup format %q (must be markdown, html_arxiv, or both)", n.ID, wfFmt)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) defFilePath(id string) (string, error) {

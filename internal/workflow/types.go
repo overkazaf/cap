@@ -6,7 +6,7 @@ import (
 	"github.com/overkazaf/cap/internal/ai"
 )
 
-// WorkflowNodeKind enumerates the 10 canonical reverse-engineering workflow node kinds.
+// WorkflowNodeKind enumerates the 12 canonical reverse-engineering workflow node kinds.
 type WorkflowNodeKind string
 
 const (
@@ -20,6 +20,8 @@ const (
 	NodeKindVerifyParity   WorkflowNodeKind = "verify_parity"
 	NodeKindPublishGateway WorkflowNodeKind = "publish_gateway"
 	NodeKindCustomAgent    WorkflowNodeKind = "custom_agent"
+	NodeKindPrompt         WorkflowNodeKind = "prompt_node"
+	NodeKindREWriteup      WorkflowNodeKind = "re_writeup"
 )
 
 // ValidNodeKinds returns the full allowlist of canonical WorkflowNodeKind values.
@@ -35,10 +37,12 @@ func ValidNodeKinds() []WorkflowNodeKind {
 		NodeKindVerifyParity,
 		NodeKindPublishGateway,
 		NodeKindCustomAgent,
+		NodeKindPrompt,
+		NodeKindREWriteup,
 	}
 }
 
-// IsValidNodeKind reports whether k is one of the 10 canonical node kinds.
+// IsValidNodeKind reports whether k is one of the 12 canonical node kinds.
 func IsValidNodeKind(k WorkflowNodeKind) bool {
 	switch k {
 	case NodeKindIntentGate,
@@ -50,7 +54,9 @@ func IsValidNodeKind(k WorkflowNodeKind) bool {
 		NodeKindRestoreAlgo,
 		NodeKindVerifyParity,
 		NodeKindPublishGateway,
-		NodeKindCustomAgent:
+		NodeKindCustomAgent,
+		NodeKindPrompt,
+		NodeKindREWriteup:
 		return true
 	default:
 		return false

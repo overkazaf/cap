@@ -1,7 +1,10 @@
 <script>
   import { tick } from 'svelte'
   import { fade, scale } from 'svelte/transition'
+  import '../lib/locales/tools.js'
   import { paletteOpen, closePalette, customCommands } from '../lib/commandPalette.js'
+  import { isMac } from '../lib/shortcuts.js'
+  import { quickShellOpen, toggleQuickShell, openFullTerminal } from '../lib/terminalState.js'
   import { t } from '../lib/i18n.js'
   import Icon from './Icon.svelte'
   import Kbd from './Kbd.svelte'
@@ -9,12 +12,79 @@
   /** @type {Array<{id:string, label:string, subtitle?:string, category:string, icon?:string, shortcut?:string|string[], keywords?:string, badge?:string, run:()=>void}>} */
   export let commands = []
 
+  const quickShellShortcut = isMac ? ['⌃', '`'] : ['Ctrl', '`']
+  const fullTerminalShortcut = isMac ? ['Mod', '⇧', 'T'] : ['Mod', 'Shift', 'T']
+
   let query = ''
   let activeIndex = 0
   let inputEl
   let listEl
 
-  $: allCommands = [...$customCommands, ...commands]
+  $: quickShellCommand = {
+    id: 'shell:toggle-quick',
+    label: $t('tools.terminal.quickShell.paletteToggle'),
+    subtitle: $t('tools.terminal.quickShell.paletteToggleSub'),
+    category: $t('common.palette.categories.actions'),
+    icon: 'terminal',
+    shortcut: quickShellShortcut,
+    keywords: 'quick shell terminal drawer overlay console cli bash zsh adb frida ctrl backtick 快捷终端 抽屉 命令行 终端',
+    badge: $quickShellOpen ? $t('tools.terminal.quickShell.openBadge') : '',
+    run: () => toggleQuickShell(),
+  }
+
+  $: fullTerminalFallbackCommand = {
+    id: 'shell:open-terminal',
+    label: $t('tools.terminal.quickShell.paletteOpenFull'),
+    subtitle: $t('tools.terminal.quickShell.paletteOpenFullSub'),
+    category: $t('common.palette.categories.actions'),
+    icon: 'maximize',
+    shortcut: fullTerminalShortcut,
+    keywords: 'terminal full page shell cli adb bash zsh maximize 全屏终端 完整终端 命令行',
+    run: () => openFullTerminal(),
+  }
+
+  function mergeShellCommands(customList, passedList, toggleCmd, fullCmd) {
+    const base = [...customList, ...passedList]
+    const existingIds = new Set(base.map((c) => c.id))
+    const hasFullTerminal = base.some((c) => c.id === 'tool:terminal' || c.id === 'shell:open-terminal')
+
+    const normalized = base.map((c) => {
+      if (c.id === 'tool:terminal') {
+        return {
+          ...c,
+          shortcut: fullTerminalShortcut,
+          run: () => openFullTerminal(),
+        }
+      }
+      return c
+    })
+
+    const hasToggle = existingIds.has('shell:toggle-quick')
+    if (hasToggle && hasFullTerminal) return normalized
+
+    const termIdx = normalized.findIndex((c) => c.id === 'tool:terminal')
+    if (termIdx >= 0) {
+      if (hasToggle) return normalized
+      const next = normalized.slice()
+      next.splice(termIdx, 0, {
+        ...toggleCmd,
+        category: normalized[termIdx].category || toggleCmd.category,
+      })
+      return next
+    }
+
+    const extras = []
+    if (!hasToggle) extras.push(toggleCmd)
+    if (!hasFullTerminal) extras.push(fullCmd)
+    return [...extras, ...normalized]
+  }
+
+  $: allCommands = mergeShellCommands(
+    $customCommands,
+    commands,
+    quickShellCommand,
+    fullTerminalFallbackCommand,
+  )
 
   $: filtered = filterCommands(allCommands, query)
 

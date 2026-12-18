@@ -1,9 +1,14 @@
 import { writable, derived, get } from 'svelte/store'
 import './locales/tools.js'
 import { translate } from './i18n.js'
+import { navigate } from './navigation.js'
 import { activeWorkspace, workspaceTerminalUseCwd } from './workspaceState.js'
 
 export const TERMINAL_STORAGE_KEY = 'cap.ui.terminal.v1'
+export const QUICK_SHELL_HEIGHT_STORAGE_KEY = 'cap.ui.quickShellHeight.v1'
+export const QUICK_SHELL_DEFAULT_HEIGHT = 300
+export const QUICK_SHELL_MIN_HEIGHT = 180
+export const QUICK_SHELL_MAX_HEIGHT = 680
 export const TERMINAL_MAX_TABS = 12
 export const TERMINAL_MAX_BLOCKS_PER_TAB = 60
 export const TERMINAL_MAX_BLOCK_OUTPUT_BYTES = 32 * 1024
@@ -473,6 +478,81 @@ export const activeTerminalTab = derived(_state, ($s) => {
   if (!$s.tabs.length) return null
   return $s.tabs.find((t) => t.id === $s.activeTabId) || $s.tabs[0] || null
 })
+
+export const anyTerminalTabRunning = derived(_state, ($s) =>
+  $s.tabs.some((t) => Boolean(t.running)),
+)
+
+export function clampQuickShellHeight(raw, maxHeight = null) {
+  if (raw === null || raw === undefined || raw === '') {
+    return QUICK_SHELL_DEFAULT_HEIGHT
+  }
+  const parsed = Number(raw)
+  if (!Number.isFinite(parsed)) {
+    return QUICK_SHELL_DEFAULT_HEIGHT
+  }
+  const effectiveMax =
+    typeof maxHeight === 'number' && Number.isFinite(maxHeight) && maxHeight >= QUICK_SHELL_MIN_HEIGHT
+      ? Math.min(QUICK_SHELL_MAX_HEIGHT, Math.round(maxHeight))
+      : QUICK_SHELL_MAX_HEIGHT
+  return Math.max(QUICK_SHELL_MIN_HEIGHT, Math.min(effectiveMax, Math.round(parsed)))
+}
+
+function loadQuickShellHeight() {
+  const storage = getStorage()
+  if (!storage) return QUICK_SHELL_DEFAULT_HEIGHT
+  try {
+    const raw = storage.getItem(QUICK_SHELL_HEIGHT_STORAGE_KEY)
+    if (raw === null || raw === undefined || raw === '') return QUICK_SHELL_DEFAULT_HEIGHT
+    return clampQuickShellHeight(raw)
+  } catch (_) {
+    return QUICK_SHELL_DEFAULT_HEIGHT
+  }
+}
+
+function persistQuickShellHeight(height) {
+  const storage = getStorage()
+  if (!storage) return false
+  try {
+    storage.setItem(QUICK_SHELL_HEIGHT_STORAGE_KEY, String(clampQuickShellHeight(height)))
+    return true
+  } catch (_) {
+    return false
+  }
+}
+
+export const quickShellOpen = writable(false)
+export const quickShellFocusSeq = writable(0)
+
+const _quickShellHeight = writable(loadQuickShellHeight())
+
+export const quickShellHeight = {
+  subscribe: _quickShellHeight.subscribe,
+  set(value) {
+    const next = clampQuickShellHeight(value)
+    _quickShellHeight.set(next)
+    persistQuickShellHeight(next)
+    return next
+  },
+  update(updater) {
+    let next = QUICK_SHELL_DEFAULT_HEIGHT
+    _quickShellHeight.update((curr) => {
+      next = clampQuickShellHeight(typeof updater === 'function' ? updater(curr) : curr)
+      return next
+    })
+    persistQuickShellHeight(next)
+    return next
+  },
+}
+
+export function setQuickShellHeight(value, { persist = true, maxHeight = null } = {}) {
+  const next = clampQuickShellHeight(value, maxHeight)
+  _quickShellHeight.set(next)
+  if (persist) {
+    persistQuickShellHeight(next)
+  }
+  return next
+}
 
 export function ensureDefaultTerminalTab() {
   let changed = false
@@ -975,13 +1055,93 @@ export async function executeTerminalCommand(rawCmd, targetTabId = null) {
   }
 }
 
+function prepareTerminalTarget(opts = {}) {
+  const options = opts && typeof opts === 'object' ? opts : {}
+  let tab = null
+
+  if (options.newTab) {
+    tab = addTerminalTab()
+  } else if (typeof options.tabId === 'string' && options.tabId.trim()) {
+    ensureDefaultTerminalTab()
+    selectTerminalTab(options.tabId.trim())
+    tab = get(activeTerminalTab)
+  } else {
+    tab = ensureDefaultTerminalTab()
+  }
+
+  if (tab && typeof options.cwd === 'string' && options.cwd.trim()) {
+    const nextCwd = clampString(options.cwd.trim(), 1024)
+    let cwdChanged = false
+    _state.update((state) => {
+      const idx = state.tabs.findIndex((t) => t.id === tab.id)
+      if (idx === -1) return state
+      if (state.tabs[idx].cwd === nextCwd) return state
+      cwdChanged = true
+      const nextTabs = state.tabs.slice()
+      nextTabs[idx] = { ...state.tabs[idx], cwd: nextCwd }
+      return { ...state, tabs: nextTabs }
+    })
+    if (cwdChanged) {
+      schedulePersist({ immediate: true })
+    }
+  }
+
+  const cmdText =
+    typeof options.cmd === 'string'
+      ? options.cmd
+      : typeof options.command === 'string'
+        ? options.command
+        : ''
+
+  if (tab && cmdText) {
+    if (options.run === true) {
+      void executeTerminalCommand(cmdText, tab.id)
+    } else {
+      updateTerminalTabInput(tab.id, cmdText)
+    }
+  }
+
+  return get(activeTerminalTab) || tab
+}
+
+export function openQuickShell(opts = {}) {
+  const tab = prepareTerminalTarget(opts)
+  quickShellOpen.set(true)
+  quickShellFocusSeq.update((n) => n + 1)
+  return { open: true, tabId: tab?.id ?? null }
+}
+
+export function closeQuickShell() {
+  quickShellOpen.set(false)
+  return false
+}
+
+export function toggleQuickShell(opts = {}) {
+  if (get(quickShellOpen)) {
+    closeQuickShell()
+    return false
+  }
+  openQuickShell(opts)
+  return true
+}
+
+export function openFullTerminal(opts = {}) {
+  closeQuickShell()
+  const tab = prepareTerminalTarget(opts)
+  navigate('terminal')
+  return { tabId: tab?.id ?? null }
+}
+
 export function resetTerminalStateForTests({ clearStorage = true, hydrateFromStorage = false } = {}) {
   cancelPendingPersist()
   stateEpoch += 1
+  quickShellOpen.set(false)
+  quickShellFocusSeq.set(0)
 
   if (hydrateFromStorage) {
     const loaded = loadPersistedState()
     _state.set(loaded)
+    _quickShellHeight.set(loadQuickShellHeight())
     return loaded
   }
 
@@ -990,10 +1150,12 @@ export function resetTerminalStateForTests({ clearStorage = true, hydrateFromSto
     if (storage) {
       try {
         storage.removeItem(TERMINAL_STORAGE_KEY)
+        storage.removeItem(QUICK_SHELL_HEIGHT_STORAGE_KEY)
       } catch (_) {}
     }
   }
 
+  _quickShellHeight.set(QUICK_SHELL_DEFAULT_HEIGHT)
   const fresh = createEmptyState()
   _state.set(fresh)
   return fresh

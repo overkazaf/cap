@@ -26,6 +26,8 @@
   import {
     terminalState,
     activeTerminalTab,
+    quickShellOpen,
+    quickShellFocusSeq,
     ensureDefaultTerminalTab,
     addTerminalTab,
     closeTerminalTab,
@@ -40,6 +42,9 @@
     stepTerminalHistory,
     flushTerminalPersistence,
   } from '../lib/terminalState.js'
+  import { paletteOpen } from '../lib/commandPalette.js'
+
+  export let embedded = false
 
   const isWindows =
     typeof navigator !== 'undefined' &&
@@ -60,9 +65,10 @@
   let mounted = false
   let lastAutoScrollKey = ''
   let lastRunningTabKey = ''
+  let lastHandledFocusSeq = 0
   let proxyPort = '8080'
-  let showPresets = readInitialPresetsOpen()
-  let userToggledPresets = showPresets
+  let showPresets = false
+  let userToggledPresets = false
   let savingTranscript = false
 
   function parsePortFromSettings(s) {
@@ -157,6 +163,12 @@
     lastRunningTabKey = runningKey
   }
 
+  $: if (mounted && embedded && $quickShellOpen && $quickShellFocusSeq !== lastHandledFocusSeq) {
+    lastHandledFocusSeq = $quickShellFocusSeq
+    scrollToBottom()
+    focusPrompt()
+  }
+
   function addTab() {
     addTerminalTab()
     focusPrompt()
@@ -209,10 +221,12 @@
   function handleTogglePresets() {
     userToggledPresets = true
     showPresets = !showPresets
-    try {
-      localStorage.setItem(PRESETS_PREF_KEY, showPresets ? '1' : '0')
-    } catch (_) {}
-    toggleTerminalPresets(showPresets)
+    if (!embedded) {
+      try {
+        localStorage.setItem(PRESETS_PREF_KEY, showPresets ? '1' : '0')
+      } catch (_) {}
+      toggleTerminalPresets(showPresets)
+    }
   }
 
   async function stopActiveCommand(targetTabId = activeTabId) {
@@ -232,12 +246,13 @@
       const sel = window.getSelection?.()?.toString() || ''
       if (isMac || !sel) {
         e.preventDefault()
+        e.stopPropagation()
         stopActiveCommand(activeTab.id)
         return
       }
     }
 
-    if (e.key === 'l' && (e.ctrlKey || e.metaKey)) {
+    if (e.key.toLowerCase() === 'l' && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
       e.preventDefault()
       clearActiveSession()
       return
@@ -340,6 +355,10 @@
   }
 
   function handleGlobalKey(e) {
+    if (e.defaultPrevented || $paletteOpen) return
+    if (!embedded && $quickShellOpen) return
+    if (embedded && !$quickShellOpen) return
+
     if (e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'c' && activeTab?.running) {
       const sel = window.getSelection?.()?.toString() || ''
       if (isMac || !sel) {
@@ -348,17 +367,17 @@
         return
       }
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 't') {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 't') {
       e.preventDefault()
       addTab()
       return
     }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'w') {
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'w') {
       e.preventDefault()
       if (activeTabId) closeTab(activeTabId)
       return
     }
-    if (e.ctrlKey && e.key === 'Tab') {
+    if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
       e.preventDefault()
       const idx = tabs.findIndex((tItem) => tItem.id === activeTabId)
       if (idx >= 0 && tabs.length > 1) {
@@ -380,7 +399,13 @@
   onMount(() => {
     mounted = true
     ensureDefaultTerminalTab()
-    toggleTerminalPresets(showPresets)
+    if (!embedded) {
+      showPresets = readInitialPresetsOpen()
+      userToggledPresets = showPresets
+      toggleTerminalPresets(showPresets)
+    } else {
+      lastHandledFocusSeq = $quickShellFocusSeq
+    }
     loadTerminalSettings()
     window.addEventListener('keydown', handleGlobalKey)
     scrollToBottom()
@@ -394,7 +419,7 @@
   })
 </script>
 
-<div class="terminal-page">
+<div class="terminal-page" class:embedded>
   <!-- Session Tab Bar & Controls -->
   <div class="term-chrome">
     <div class="tabs-strip">
@@ -419,14 +444,22 @@
         </button>
       {/if}
 
-      <button type="button" class="tab-add" on:click={addTab} title={$t('tools.terminal.newTabTitle', { mod: MOD_LABEL })}>
+      <button
+        type="button"
+        class="tab-add"
+        on:click={addTab}
+        title={$t('tools.terminal.newTabTitle', { mod: MOD_LABEL })}
+        aria-label={$t('tools.terminal.newTabTitle', { mod: MOD_LABEL })}
+      >
         <Icon name="plus" size={13} />
-        <span>{$t('tools.terminal.newTab')}</span>
+        {#if !embedded}
+          <span>{$t('tools.terminal.newTab')}</span>
+        {/if}
       </button>
     </div>
 
     <div class="chrome-actions">
-      {#if $activeWorkspace?.workspace_dir}
+      {#if !embedded && $activeWorkspace?.workspace_dir}
         {@const cwdTooltipPath = maskTooltipPath($activeWorkspace.workspace_dir, $privacyConfig, { isDir: true })}
         <button
           type="button"
@@ -1158,5 +1191,59 @@
     border-color: var(--border-focus);
     background: var(--accent-soft);
     color: var(--accent);
+  }
+
+  /* Slim Embedded Mode (QuickTerminalDrawer) */
+  .terminal-page.embedded .term-chrome {
+    height: 30px;
+    padding: 0 8px;
+    gap: 6px;
+    background: var(--bg-surface);
+  }
+
+  .terminal-page.embedded .tab-add {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .terminal-page.embedded .chrome-actions {
+    gap: 2px;
+  }
+
+  .terminal-page.embedded .presets-bar {
+    padding: 5px 10px;
+  }
+
+  .terminal-page.embedded .console-surface {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .terminal-page.embedded .welcome-banner {
+    padding: 10px 12px;
+    gap: 8px;
+    max-width: none;
+  }
+
+  .terminal-page.embedded .welcome-icon {
+    width: 28px;
+    height: 28px;
+  }
+
+  .terminal-page.embedded .welcome-hints {
+    padding-top: 6px;
+    gap: 10px;
+  }
+
+  .terminal-page.embedded .prompt-bar {
+    padding: 6px 10px;
+    gap: 8px;
+  }
+
+  .terminal-page.embedded .prompt-input {
+    height: 24px;
+    font-size: 12.5px;
   }
 </style>

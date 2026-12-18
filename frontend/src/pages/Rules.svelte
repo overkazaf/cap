@@ -859,7 +859,7 @@
             <div class="match-grid">
               <div class="form-field">
                 <label class="f-label" for="m-method">{$t('tools.rules.httpMethod')}</label>
-                <select id="m-method" class="cap-input mono" bind:value={eMethod}>
+                <select id="m-method" class="cap-select mono" bind:value={eMethod}>
                   {#each httpMethods as m}
                     <option value={m}>{m || $t('tools.rules.anyMethod')}</option>
                   {/each}

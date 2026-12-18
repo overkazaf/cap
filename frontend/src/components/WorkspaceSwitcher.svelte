@@ -510,9 +510,9 @@
     width: 348px;
     max-width: calc(100vw - 24px);
     background: var(--bg-elevated);
-    border: 1px solid var(--border-default);
+    border: 1px solid var(--border-strong);
     border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-lg);
+    box-shadow: var(--shadow-popover);
     z-index: var(--z-dropdown);
     display: flex;
     flex-direction: column;

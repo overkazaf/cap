@@ -1828,7 +1828,7 @@
             />
             <Button
               variant="secondary"
-              size="xs"
+              size="sm"
               icon="smartphone"
               loading={loadingApps || $workbenchDevicesLoading}
               disabled={loadingApps || $workbenchDevicesLoading || tracing}
@@ -1844,7 +1844,7 @@
                 <span class="truncate">{$t('tools.deepTrace.installedPackages', { count: deviceApps.length })}</span>
                 {#if $workbenchDevices.length > 1}
                   <select
-                    class="cap-input mono dropdown-dev-select"
+                    class="cap-select cap-select-sm mono dropdown-dev-select"
                     aria-label={$t('traceGraph.devicePicker.deviceLabel')}
                     bind:value={selectedSerial}
                     disabled={loadingApps}
@@ -3757,7 +3757,7 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
-    box-shadow: var(--shadow-md);
+    box-shadow: var(--shadow-popover);
     z-index: var(--z-dropdown);
     display: flex;
     flex-direction: column;
@@ -3847,7 +3847,7 @@
   .pkg-input {
     flex: 1;
     min-width: 0;
-    height: 30px;
+    height: 28px;
   }
 
   .pkg-input-wrap {
@@ -3862,7 +3862,7 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
-    box-shadow: var(--shadow-md);
+    box-shadow: var(--shadow-popover);
     z-index: var(--z-dropdown);
     overflow: hidden;
   }
@@ -3871,6 +3871,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 6px;
     padding: 6px 10px;
     border-bottom: 1px solid var(--border-subtle);
     font-size: var(--text-xs);
@@ -3892,14 +3893,18 @@
     max-height: 220px;
     overflow-y: auto;
     padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
   }
 
   .dropdown-item {
     width: 100%;
+    min-height: 28px;
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 6px 8px;
+    padding: 4px 8px;
     border: none;
     background: transparent;
     color: var(--text-secondary);
@@ -3907,6 +3912,7 @@
     border-radius: var(--radius-xs);
     cursor: pointer;
     text-align: left;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1), color 120ms cubic-bezier(0.2, 0, 0, 1);
   }
 
   .opt-label {
@@ -5173,10 +5179,12 @@
   }
 
   .dropdown-dev-select {
-    height: 22px;
-    max-width: 155px;
-    font-size: 10.5px;
-    padding: 0 4px;
+    height: 24px;
+    max-width: 165px;
+    font-size: 11px;
+    padding: 0 22px 0 7px;
+    background-position: right 6px center;
+    background-size: 11px 11px;
     margin-left: auto;
   }
 

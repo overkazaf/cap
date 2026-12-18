@@ -1590,7 +1590,7 @@
               </span>
 
               <select
-                class="mc-model-select"
+                class="cap-select cap-select-sm mc-model-select"
                 value={roleModels?.[role.id] || ''}
                 disabled={isLaneRunning || launching}
                 aria-label={$t('swarmMaster.matrix.modelAria', { role: rTitle })}
@@ -3177,34 +3177,22 @@
   }
 
   .mc-model-select {
-    height: 20px;
-    max-width: 126px;
-    padding: 0 6px;
+    height: 22px;
+    max-width: 138px;
+    padding: 0 22px 0 7px;
+    background-position: right 6px center;
+    background-size: 10px 10px;
     border-radius: var(--radius-xs);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
     color: var(--text-secondary);
     font-size: var(--text-2xs);
-    outline: none;
-    cursor: pointer;
   }
 
   .mc-console.compact .mc-model-select {
-    max-width: 102px;
+    max-width: 112px;
   }
 
   .mc-model-select:hover:not(:disabled) {
-    border-color: var(--border-strong);
     color: var(--text-primary);
-  }
-
-  .mc-model-select:focus {
-    border-color: var(--accent);
-  }
-
-  .mc-model-select:disabled {
-    opacity: 0.55;
-    cursor: not-allowed;
   }
 
   .mc-rationale-line {
@@ -3756,7 +3744,7 @@
     right: 0;
     z-index: var(--z-dropdown);
     width: min(320px, 82vw);
-    box-shadow: var(--shadow-md);
+    box-shadow: var(--shadow-popover);
     border-radius: var(--radius-md);
   }
 

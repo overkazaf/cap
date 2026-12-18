@@ -4212,20 +4212,29 @@
     height: 32px;
     padding: 0 10px;
     border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
-    background: var(--bg-input);
+    border: 1px solid var(--border);
+    background-color: var(--bg-input);
     color: var(--text-primary);
     font-size: var(--text-xs);
     outline: none;
+    transition:
+      border-color 140ms cubic-bezier(0.2, 0, 0, 1),
+      box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
   }
 
   .shd-note-input::placeholder {
-    color: var(--text-faint);
+    color: var(--text-muted);
+    opacity: 0.78;
+  }
+
+  .shd-note-input:hover:not(:disabled) {
+    border-color: var(--border-strong);
   }
 
   .shd-note-input:focus {
+    outline: none;
     border-color: var(--accent);
-    box-shadow: var(--focus-ring);
+    box-shadow: 0 0 0 2px var(--accent-soft);
   }
 
   .shd-dispatch-btn {
@@ -4287,28 +4296,46 @@
     height: 28px;
     padding: 0 9px;
     border-radius: var(--radius-sm);
-    border: 1px solid var(--border-default);
+    border: 1px solid var(--border);
     background: var(--bg-input);
     color: var(--text-muted);
+    transition:
+      border-color 140ms cubic-bezier(0.2, 0, 0, 1),
+      box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .shd-intel-query-wrap:hover {
+    border-color: var(--border-strong);
   }
 
   .shd-intel-query-wrap:focus-within {
     border-color: var(--accent);
-    box-shadow: var(--focus-ring);
+    box-shadow: 0 0 0 2px var(--accent-soft);
   }
 
   .shd-intel-query-input {
     flex: 1;
     min-width: 0;
+    height: 100%;
+    padding: 0;
     border: none;
+    border-radius: 0;
     background: transparent;
     color: var(--text-primary);
     font-size: var(--text-xs);
     outline: none;
+    box-shadow: none;
+  }
+
+  .shd-intel-query-input:focus,
+  .shd-intel-query-input:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 
   .shd-intel-query-input::placeholder {
-    color: var(--text-faint);
+    color: var(--text-muted);
+    opacity: 0.78;
   }
 
   .shd-intel-controls-row {

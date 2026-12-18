@@ -34,7 +34,9 @@
   const dispatch = createEventDispatcher()
 
   let menuOpen = false
+  let dropUp = false
   let rootEl = null
+  let overflowWrapEl = null
 
   function resolveMeta(action, translateFn) {
     const meta = action?.target ? getHandoffTargetMeta(action.target) : null
@@ -95,6 +97,13 @@
   }
 
   function toggleMenu() {
+    if (!menuOpen && overflowWrapEl && typeof overflowWrapEl.getBoundingClientRect === 'function') {
+      const rect = overflowWrapEl.getBoundingClientRect()
+      const spaceBelow = window.innerHeight - rect.bottom
+      dropUp = spaceBelow < 200 && rect.top > 210
+    } else if (menuOpen) {
+      dropUp = false
+    }
     menuOpen = !menuOpen
   }
 
@@ -133,7 +142,7 @@
     {/each}
 
     {#if overflowActions.length > 0}
-      <div class="overflow-wrap">
+      <div class="overflow-wrap" bind:this={overflowWrapEl}>
         <Button
           variant="secondary"
           {size}
@@ -149,7 +158,7 @@
         </Button>
 
         {#if menuOpen}
-          <div class="overflow-menu align-{align}" role="menu">
+          <div class="overflow-menu align-{align}" class:drop-up={dropUp} role="menu">
             {#each overflowActions as action (action.id || action.target || action.label)}
               {@const meta = resolveMeta(action, $t)}
               <button
@@ -196,17 +205,22 @@
   .overflow-menu {
     position: absolute;
     top: calc(100% + 4px);
-    min-width: 176px;
-    max-width: 240px;
+    min-width: 184px;
+    max-width: 248px;
     padding: 4px;
     background: var(--bg-elevated);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
-    box-shadow: var(--shadow-md);
+    box-shadow: var(--shadow-popover);
     z-index: var(--z-dropdown);
     display: flex;
     flex-direction: column;
     gap: 2px;
+  }
+
+  .overflow-menu.drop-up {
+    top: auto;
+    bottom: calc(100% + 4px);
   }
 
   .overflow-menu.align-right {
@@ -222,20 +236,27 @@
     align-items: center;
     gap: 8px;
     width: 100%;
-    padding: 6px 8px;
+    min-height: 28px;
+    padding: 4px 8px;
     border: none;
     border-radius: var(--radius-xs);
     background: transparent;
     color: var(--text-primary);
     font-size: var(--text-xs);
     font-weight: 500;
+    line-height: 1.3;
     text-align: left;
     cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast);
+    transition:
+      background-color 120ms cubic-bezier(0.2, 0, 0, 1),
+      color 120ms cubic-bezier(0.2, 0, 0, 1);
   }
 
-  .menu-item:hover:not(:disabled) {
+  .menu-item:hover:not(:disabled),
+  .menu-item:focus-visible:not(:disabled) {
     background: var(--bg-hover);
+    outline: none;
+    box-shadow: none;
   }
 
   .menu-item:disabled {

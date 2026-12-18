@@ -540,7 +540,7 @@
           <label class="field-label" for="notify-bot-provider">{$t('notify.form.providerLabel')}</label>
           <select
             id="notify-bot-provider"
-            class="cap-input"
+            class="cap-select"
             value={form.provider}
             disabled={isEditingExisting}
             on:change={(e) => handleProviderSelect(e.currentTarget.value)}

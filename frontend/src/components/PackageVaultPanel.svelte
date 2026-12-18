@@ -1611,7 +1611,7 @@
         <span class="inline-select-label">{$t('pkgVault.filters.defaultCategoryLabel')}</span>
         <select
           id="vault-default-cat"
-          class="cap-input compact-select"
+          class="cap-select cap-select-sm"
           bind:value={defaultImportCategory}
         >
           {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
@@ -1661,7 +1661,7 @@
           <div class="inline-row">
             <select
               id="pull-device-select"
-              class="cap-input mono device-select"
+              class="cap-select pull-control mono device-select"
               bind:value={pullSerial}
               on:change={loadPullApps}
             >
@@ -1687,7 +1687,7 @@
 
         <div class="field-inline">
           <label class="field-label" for="pull-cat-select">{$t('pkgVault.pullDrawer.categoryLabel')}</label>
-          <select id="pull-cat-select" class="cap-input compact-select" bind:value={pullCategory}>
+          <select id="pull-cat-select" class="cap-select pull-control" bind:value={pullCategory}>
             {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
               <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
             {/each}
@@ -1699,7 +1699,7 @@
           <input
             id="pull-tags-input"
             type="text"
-            class="cap-input"
+            class="cap-input pull-control"
             bind:value={pullTagsInput}
             placeholder={$t('pkgVault.pullDrawer.tagsPlaceholder')}
           />
@@ -2424,7 +2424,7 @@
               <div class="android-install-box">
                 <div class="install-row">
                   <select
-                    class="cap-input mono flex-grow"
+                    class="cap-select install-device-select mono flex-grow"
                     aria-label={$t('pkgVault.pipelineActions.installDeviceLabel')}
                     bind:value={installSerial}
                   >
@@ -2745,7 +2745,7 @@
                 <div class="two-col">
                   <div class="field-group">
                     <label class="field-label" for="edit-pkg-platform">{$t('pkgVault.editor.platformLabel')}</label>
-                    <select id="edit-pkg-platform" class="cap-input" bind:value={editPlatform}>
+                    <select id="edit-pkg-platform" class="cap-select" bind:value={editPlatform}>
                       {#each PKG_EDITABLE_PLATFORMS as plat (plat)}
                         <option value={plat}>{$t(getPlatformBadgeMeta(plat).labelKey)}</option>
                       {/each}
@@ -2754,7 +2754,7 @@
 
                   <div class="field-group">
                     <label class="field-label" for="edit-pkg-category">{$t('pkgVault.editor.categoryLabel')}</label>
-                    <select id="edit-pkg-category" class="cap-input" bind:value={editCategory}>
+                    <select id="edit-pkg-category" class="cap-select" bind:value={editCategory}>
                       {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
                         <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
                       {/each}
@@ -2940,12 +2940,12 @@
     position: absolute;
     top: calc(100% + 5px);
     left: 0;
-    min-width: 184px;
+    min-width: 190px;
     padding: 4px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-strong);
     background: var(--bg-elevated);
-    box-shadow: var(--shadow-lg);
+    box-shadow: var(--shadow-popover);
     z-index: var(--z-dropdown);
     display: flex;
     flex-direction: column;
@@ -2957,7 +2957,8 @@
     align-items: center;
     gap: 8px;
     width: 100%;
-    padding: 6px 9px;
+    min-height: 28px;
+    padding: 4px 8px;
     border: none;
     border-radius: var(--radius-xs);
     background: transparent;
@@ -2966,7 +2967,7 @@
     font-weight: 500;
     text-align: left;
     cursor: pointer;
-    transition: background var(--transition-fast), color var(--transition-fast);
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1), color 120ms cubic-bezier(0.2, 0, 0, 1);
   }
 
   .import-menu-item:hover:not(:disabled) {
@@ -3010,10 +3011,10 @@
     white-space: nowrap;
   }
 
-  .compact-select {
-    height: 26px;
+  .pull-control,
+  .install-device-select {
+    height: 28px;
     font-size: var(--text-xs);
-    padding: 0 8px;
   }
 
   .drawer-stack {

@@ -2518,7 +2518,7 @@
                 <div class="select-wrap">
                   <select
                     id="device-select"
-                    class="cap-input device-select mono"
+                    class="cap-select device-select mono"
                     bind:value={selectedDevice}
                     on:change={onDeviceChange}
                     disabled={deviceBusy}
@@ -2723,7 +2723,7 @@
                   {apps.length > 0 ? $t('core.capture.profile.appsCount', { count: apps.length }) : $t('core.capture.profile.loadApps')}
                 </Button>
                 {#if apps.length > 0}
-                  <select class="cap-input app-select mono" bind:value={selectedApp}>
+                  <select class="cap-select cap-select-sm app-select mono" bind:value={selectedApp}>
                     {#each apps as a}
                       <option value={a.package}>{a.package}</option>
                     {/each}
@@ -2888,7 +2888,7 @@
                           <div class="flex-1">
                             <SearchInput size="xs" bind:value={iosSyslogFilter} placeholder={$t('mp.capture.ios.syslogFilterPlaceholder')} />
                           </div>
-                          <select class="cap-input logcat-lines-select mono" bind:value={iosSyslogLines}>
+                          <select class="cap-select cap-select-sm logcat-lines-select mono" bind:value={iosSyslogLines}>
                             {#each [100, 200, 500] as n}
                               <option value={n}>{n}</option>
                             {/each}
@@ -3162,7 +3162,7 @@
                                 {apps.length > 0 ? $t('core.capture.profile.appsCount', { count: apps.length }) : $t('core.capture.profile.loadApps')}
                               </Button>
                               {#if apps.length > 0}
-                                <select class="cap-input app-select mono" bind:value={selectedApp}>
+                                <select class="cap-select cap-select-sm app-select mono" bind:value={selectedApp}>
                                   {#each apps as a}
                                     <option value={a.package}>{a.package}</option>
                                   {/each}
@@ -3387,7 +3387,7 @@
                             placeholder={$t('core.capture.console.logcatFilterPlaceholder')}
                           />
                         </form>
-                        <select class="cap-input logcat-lines-select mono" bind:value={logcatLines} aria-label={$t('core.capture.console.logcatLinesAria')}>
+                        <select class="cap-select cap-select-sm logcat-lines-select mono" bind:value={logcatLines} aria-label={$t('core.capture.console.logcatLinesAria')}>
                           {#each [100, 200, 500, 1000] as n}
                             <option value={n}>{$t('core.capture.console.logcatLinesOpt', { count: n })}</option>
                           {/each}
@@ -3834,15 +3834,21 @@
     align-items: center;
     height: 28px;
     background: var(--bg-input);
-    border: 1px solid var(--border-default);
+    border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     overflow: hidden;
-    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+    transition:
+      border-color 140ms cubic-bezier(0.2, 0, 0, 1),
+      box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .addr-field:hover {
+    border-color: var(--border-strong);
   }
 
   .addr-field:focus-within {
     border-color: var(--accent);
-    box-shadow: var(--focus-ring);
+    box-shadow: 0 0 0 2px var(--accent-soft);
   }
 
   .addr-prefix {
@@ -3850,17 +3856,26 @@
     align-items: center;
     justify-content: center;
     padding: 0 6px 0 8px;
-    color: var(--text-faint);
+    color: var(--text-muted);
   }
 
   .addr-input {
     width: 132px;
     height: 100%;
+    padding: 0;
     border: none;
+    border-radius: 0;
     background: transparent;
     color: var(--text-primary);
     font-size: var(--text-xs);
     outline: none;
+    box-shadow: none;
+  }
+
+  .addr-input:focus,
+  .addr-input:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 
   .addr-input:disabled {
@@ -4572,7 +4587,7 @@
   .app-select {
     flex: 1;
     min-width: 120px;
-    height: 26px;
+    height: 24px;
     font-size: var(--text-xs);
   }
 
@@ -5047,7 +5062,9 @@
 
   .logcat-lines-select {
     height: 24px;
-    padding: 0 6px;
+    padding: 0 24px 0 7px;
+    background-position: right 7px center;
+    background-size: 11px 11px;
     font-size: 11px;
   }
 

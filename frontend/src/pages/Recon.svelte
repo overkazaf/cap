@@ -4218,7 +4218,7 @@
     background: var(--bg-elevated);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-md);
-    box-shadow: var(--shadow-lg);
+    box-shadow: var(--shadow-popover);
     z-index: var(--z-dropdown);
     display: flex;
     flex-direction: column;
@@ -4236,16 +4236,30 @@
 
   .captured-search {
     flex: 1;
+    height: 22px;
+    padding: 0;
     border: none;
+    border-radius: 0;
     background: transparent;
     color: var(--text-primary);
     font-size: var(--text-xs);
     outline: none;
+    box-shadow: none;
+  }
+
+  .captured-search:focus,
+  .captured-search:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 
   .captured-list {
     overflow-y: auto;
     max-height: 268px;
+    padding: 4px;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
   }
 
   .captured-empty {
@@ -4260,13 +4274,16 @@
     align-items: center;
     gap: 8px;
     width: 100%;
-    padding: 7px 10px;
+    min-height: 28px;
+    padding: 4px 8px;
     border: none;
+    border-radius: var(--radius-xs);
     background: transparent;
     color: var(--text-primary);
     font-size: var(--text-xs);
     text-align: left;
     cursor: pointer;
+    transition: background-color 120ms cubic-bezier(0.2, 0, 0, 1);
   }
 
   .captured-item:hover {
@@ -4383,8 +4400,9 @@
 
   .custom-ports-input {
     width: 190px;
-    height: 26px;
+    height: 24px;
     font-size: var(--text-xs);
+    padding: 0 7px;
   }
 
   .custom-ports-input.invalid {

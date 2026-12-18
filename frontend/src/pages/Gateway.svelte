@@ -4835,7 +4835,7 @@ rpc.exports = {
                             {:else}
                               <label class="f-block">
                                 <span class="f-label">{$t('gateway.routes.publishFlow.selectSignerLabel')}</span>
-                                <select class="cap-input" bind:value={publishSignerId}>
+                                <select class="cap-select" bind:value={publishSignerId}>
                                   <option value="">{$t('gateway.routes.publishFlow.selectSignerPlaceholder')}</option>
                                   {#each flowAssessment.existing_signers as sig (sig.id)}
                                     <option value={sig.id}>
@@ -4850,7 +4850,7 @@ rpc.exports = {
                               <label class="f-block">
                                 <span class="f-label">{$t('gateway.routes.publishFlow.engineLabel')}</span>
                                 <select
-                                  class="cap-input"
+                                  class="cap-select"
                                   value={publishScriptEngine}
                                   on:change={(e) => handlePublishEngineChange(e.currentTarget.value)}
                                 >
@@ -4863,7 +4863,7 @@ rpc.exports = {
                               </label>
                               <label class="f-block">
                                 <span class="f-label">{$t('gateway.routes.publishFlow.injectTargetLabel')}</span>
-                                <select class="cap-input" bind:value={publishInjectTarget}>
+                                <select class="cap-select" bind:value={publishInjectTarget}>
                                   <option value="query">{$t('gateway.routes.publishFlow.injectTargetQuery')}</option>
                                   <option value="header">{$t('gateway.routes.publishFlow.injectTargetHeader')}</option>
                                   <option value="body_json">{$t('gateway.routes.publishFlow.injectTargetBodyJson')}</option>
@@ -4905,7 +4905,7 @@ rpc.exports = {
                                   {/if}
                                 </div>
                                 <select
-                                  class="cap-input mono"
+                                  class="cap-select mono"
                                   value={publishWorkspaceScript}
                                   on:change={(e) => selectWorkspaceScript(e.currentTarget.value)}
                                 >
@@ -5177,7 +5177,7 @@ rpc.exports = {
                     <div class="method-url-row">
                       <label class="f-block method-col">
                         <span class="f-label">{$t('gateway.routes.editor.method')}</span>
-                        <select class="cap-input mono" bind:value={rMethod}>
+                        <select class="cap-select mono" bind:value={rMethod}>
                           {#each HTTP_METHODS as m}
                             <option value={m}>{m}</option>
                           {/each}
@@ -5207,7 +5207,7 @@ rpc.exports = {
                       </label>
                       <label class="f-block">
                         <span class="f-label">{$t('gateway.routes.editor.signer')}</span>
-                        <select class="cap-input" bind:value={rSignerId}>
+                        <select class="cap-select" bind:value={rSignerId}>
                           <option value="">{$t('gateway.routes.editor.signerNone')}</option>
                           {#each signers as sg (sg.id)}
                             <option value={sg.id}>[{sg.kind}] {sg.name}</option>
@@ -5406,7 +5406,7 @@ rpc.exports = {
                         <label class="f-block">
                           <span class="f-label">{$t('gateway.routes.editor.tlsProfile')}</span>
                           <select
-                            class="cap-input mono"
+                            class="cap-select mono"
                             bind:value={rTlsProfile}
                             on:change={() => loadJa3ForProfile(rTlsProfile)}
                           >
@@ -5571,7 +5571,7 @@ rpc.exports = {
                         <div class="pool-bind-box">
                           <label class="f-block">
                             <span class="f-label">{$t('gateway.routes.editor.refreshRouteSlug')}</span>
-                            <select class="cap-input mono" bind:value={rRefreshRouteSlug}>
+                            <select class="cap-select mono" bind:value={rRefreshRouteSlug}>
                               <option value="">{$t('gateway.routes.editor.refreshRouteNone')}</option>
                               {#each refreshRouteCandidates as cand (cand.id)}
                                 <option value={cand.slug}>/gw/{cand.slug} — {cand.name || cand.slug}</option>
@@ -5759,19 +5759,19 @@ rpc.exports = {
                   <div class="tester-bar-left">
                     <Icon name="zap" size={13} />
                     <span class="tester-title">{$t('gateway.routes.tester.title')}</span>
-                    <select class="cap-input mini-select" bind:value={testDeviceId}>
+                    <select class="cap-select cap-select-sm mini-select" bind:value={testDeviceId}>
                       <option value="">{$t('gateway.routes.tester.deviceOverride')}</option>
                       {#each devices as dev (dev.id)}
                         <option value={dev.id}>{dev.name} ({dev.kind})</option>
                       {/each}
                     </select>
-                    <select class="cap-input mini-select" bind:value={testProxyId}>
+                    <select class="cap-select cap-select-sm mini-select" bind:value={testProxyId}>
                       <option value="">{$t('gateway.routes.tester.proxyOverride')}</option>
                       {#each proxies as p (p.id)}
                         <option value={p.id}>{p.name}{p.region ? ` [${p.region}]` : ''}</option>
                       {/each}
                     </select>
-                    <select class="cap-input mini-select" bind:value={testAccountId}>
+                    <select class="cap-select cap-select-sm mini-select" bind:value={testAccountId}>
                       <option value="">{$t('gateway.routes.tester.accountOverride')}</option>
                       {#each accounts as acc (acc.id)}
                         <option value={acc.id}>{acc.name}{acc.username ? ` (${acc.username})` : ''}</option>
@@ -5790,7 +5790,7 @@ rpc.exports = {
                   <div class="tester-bar-right">
                     <div class="sdk-copy-group">
                       <select
-                        class="cap-input mini-select mono"
+                        class="cap-select cap-select-sm mini-select mono"
                         bind:value={sdkLang}
                         title={$t('gateway.routes.tester.sdkLangTitle')}
                       >
@@ -6002,7 +6002,7 @@ rpc.exports = {
           <div class="pool-bar-row">
             <label class="inline-field">
               <span>{$t('gateway.proxies.strategy')}</span>
-              <select class="cap-input" bind:value={proxyConfig.strategy}>
+              <select class="cap-select" bind:value={proxyConfig.strategy}>
                 {#each PROXY_STRATEGIES as st}
                   <option value={st}>{$t(`gateway.proxies.strategies.${st}`)}</option>
                 {/each}
@@ -6063,7 +6063,7 @@ rpc.exports = {
               bind:value={proxyConfig.provider_url}
               placeholder={$t('gateway.proxies.providerUrlPlaceholder')}
             />
-            <select class="cap-input format-select" bind:value={proxyConfig.provider_format}>
+            <select class="cap-select format-select" bind:value={proxyConfig.provider_format}>
               <option value="lines">{$t('gateway.proxies.formatLines')}</option>
               <option value="json">{$t('gateway.proxies.formatJson')}</option>
             </select>
@@ -6150,7 +6150,7 @@ rpc.exports = {
                 <div class="bulk-opts">
                   <label class="f-block">
                     <span class="f-label">{$t('gateway.proxies.drawer.defaultScheme')}</span>
-                    <select class="cap-input mono" bind:value={bulkDefaultScheme}>
+                    <select class="cap-select mono" bind:value={bulkDefaultScheme}>
                       <option value="http">http</option>
                       <option value="https">https</option>
                       <option value="socks5">socks5</option>
@@ -6314,7 +6314,7 @@ rpc.exports = {
               <div class="preset-popover cap-card">
                 <label class="f-block">
                   <span class="f-label">{$t('gateway.devices.choosePreset')}</span>
-                  <select class="cap-input" bind:value={selectedPresetId}>
+                  <select class="cap-select" bind:value={selectedPresetId}>
                     {#each devicePresets as pr (pr.id)}
                       <option value={pr.id}>{pr.name} ({pr.fingerprint?.model} · Android {pr.fingerprint?.os_version})</option>
                     {/each}
@@ -6456,7 +6456,7 @@ rpc.exports = {
                         </label>
                         <label class="f-block">
                           <span class="f-label">{$t('gateway.devices.editor.kind')}</span>
-                          <select class="cap-input" bind:value={dKind}>
+                          <select class="cap-select" bind:value={dKind}>
                             <option value="virtual">{$t('gateway.devices.virtual')}</option>
                             <option value="physical">{$t('gateway.devices.physical')}</option>
                           </select>
@@ -6471,7 +6471,7 @@ rpc.exports = {
                         </label>
                         <label class="f-block">
                           <span class="f-label">{$t('gateway.devices.editor.stickyProxy')}</span>
-                          <select class="cap-input mono" bind:value={dStickyProxyId}>
+                          <select class="cap-select mono" bind:value={dStickyProxyId}>
                             <option value="">{$t('gateway.devices.editor.stickyProxyNone')}</option>
                             {#each proxies as p (p.id)}
                               <option value={p.id}>{p.name}{p.region ? ` [${p.region}]` : ''} ({redactProxyURL(p.url)})</option>
@@ -6784,7 +6784,7 @@ rpc.exports = {
                     <div class="grid-2">
                       <label class="f-block">
                         <span class="f-label">{$t('gateway.signers.editor.hmacAlgo')}</span>
-                        <select class="cap-input mono" bind:value={sHmacAlgo}>
+                        <select class="cap-select mono" bind:value={sHmacAlgo}>
                           {#each HMAC_ALGORITHMS as alg}
                             <option value={alg}>{alg}</option>
                           {/each}
@@ -6807,7 +6807,7 @@ rpc.exports = {
                     <div class="script-meta-row">
                       <label class="inline-field">
                         <span>{$t('gateway.signers.editor.runtime')}</span>
-                        <select class="cap-input mono" bind:value={sRuntime}>
+                        <select class="cap-select mono" bind:value={sRuntime}>
                           {#each SCRIPT_RUNTIMES as rt}
                             <option value={rt}>{rt}</option>
                           {/each}
@@ -6842,7 +6842,7 @@ rpc.exports = {
                           {$t('gateway.signers.editor.manageWorkers')} →
                         </button>
                       </div>
-                      <select class="cap-input mono" bind:value={sWorkerPoolId}>
+                      <select class="cap-select mono" bind:value={sWorkerPoolId}>
                         <option value="">{$t('gateway.signers.editor.workerPoolNone')}</option>
                         {#each workers as w (w.id)}
                           {@const ws = workerStatusById[w.id]}
@@ -6857,7 +6857,7 @@ rpc.exports = {
                     <div class="method-url-row">
                       <label class="f-block method-col">
                         <span class="f-label">{$t('gateway.signers.editor.httpMethod')}</span>
-                        <select class="cap-input mono" bind:value={sHttpMethod}>
+                        <select class="cap-select mono" bind:value={sHttpMethod}>
                           <option value="POST">POST</option>
                           <option value="GET">GET</option>
                           <option value="PUT">PUT</option>
@@ -6952,7 +6952,7 @@ rpc.exports = {
                   <div class="grid-2">
                     <label class="f-block">
                       <span class="f-label">{$t('gateway.signers.editor.injectTarget')}</span>
-                      <select class="cap-input" bind:value={sInjectTarget}>
+                      <select class="cap-select" bind:value={sInjectTarget}>
                         {#each INJECT_TARGETS as it}
                           <option value={it}>{$t(`gateway.signers.editor.injectTargets.${it}`)}</option>
                         {/each}
@@ -7000,7 +7000,7 @@ rpc.exports = {
                   <div class="method-url-row">
                     <label class="f-block method-col">
                       <span class="f-label">{$t('gateway.signers.tester.method')}</span>
-                      <select class="cap-input mono" bind:value={sTestMethod}>
+                      <select class="cap-select mono" bind:value={sTestMethod}>
                         {#each HTTP_METHODS as m}
                           <option value={m}>{m}</option>
                         {/each}
@@ -7026,7 +7026,7 @@ rpc.exports = {
                   <div class="grid-2">
                     <label class="f-block">
                       <span class="f-label">{$t('gateway.signers.tester.deviceContext')}</span>
-                      <select class="cap-input" bind:value={sTestDeviceId}>
+                      <select class="cap-select" bind:value={sTestDeviceId}>
                         <option value="">{$t('gateway.signers.tester.deviceNone')}</option>
                         {#each devices as dev (dev.id)}
                           <option value={dev.id}>{dev.name} ({dev.kind})</option>
@@ -7035,7 +7035,7 @@ rpc.exports = {
                     </label>
                     <label class="f-block">
                       <span class="f-label">{$t('gateway.signers.tester.accountContext')}</span>
-                      <select class="cap-input" bind:value={sTestAccountId}>
+                      <select class="cap-select" bind:value={sTestAccountId}>
                         <option value="">{$t('gateway.signers.tester.accountNone')}</option>
                         {#each accounts as acc (acc.id)}
                           <option value={acc.id}>{acc.name}{acc.username ? ` (${acc.username})` : ''}</option>
@@ -7134,7 +7134,7 @@ rpc.exports = {
     {:else if activeTab === 'logs'}
       <div class="full-tab-shell">
         <div class="table-filter-bar">
-          <select class="cap-input route-filter-select mono" bind:value={logRouteFilter}>
+          <select class="cap-select route-filter-select mono" bind:value={logRouteFilter}>
             <option value="all">{$t('gateway.logs.allRoutes')}</option>
             {#each logRouteSlugs as sl (sl)}
               <option value={sl}>/gw/{sl}</option>
@@ -7407,7 +7407,7 @@ rpc.exports = {
 
           <label class="inline-field">
             <span>{$t('gateway.accounts.strategy')}</span>
-            <select class="cap-input" bind:value={accountPoolConfig.strategy} disabled={savingAccountCfg} on:change={saveAccountPoolConfig}>
+            <select class="cap-select" bind:value={accountPoolConfig.strategy} disabled={savingAccountCfg} on:change={saveAccountPoolConfig}>
               {#each ACCOUNT_STRATEGIES as st}
                 <option value={st}>{$t(`gateway.accounts.strategies.${st}`)}</option>
               {/each}
@@ -7439,7 +7439,7 @@ rpc.exports = {
             <div class="grid-3">
               <label class="f-block">
                 <span class="f-label">{$t('gateway.accounts.refreshRouteSlug')}</span>
-                <select class="cap-input mono" bind:value={accountPoolConfig.refresh.refresh_route_slug}>
+                <select class="cap-select mono" bind:value={accountPoolConfig.refresh.refresh_route_slug}>
                   <option value="">{$t('gateway.accounts.refreshRouteNone')}</option>
                   {#each routes as rt (rt.id)}
                     <option value={rt.slug}>/gw/{rt.slug} ({rt.name || rt.slug})</option>
@@ -7634,7 +7634,7 @@ rpc.exports = {
                         </label>
                         <label class="f-block">
                           <span class="f-label">{$t('gateway.accounts.editor.status')}</span>
-                          <select class="cap-input" bind:value={aStatus}>
+                          <select class="cap-select" bind:value={aStatus}>
                             {#each ACCOUNT_STATUSES as st}
                               <option value={st}>{$t(`gateway.accounts.statuses.${st}`)}</option>
                             {/each}
@@ -7646,7 +7646,7 @@ rpc.exports = {
                         </label>
                         <label class="f-block">
                           <span class="f-label">{$t('gateway.accounts.editor.stickyDevice')}</span>
-                          <select class="cap-input" bind:value={aStickyDeviceId}>
+                          <select class="cap-select" bind:value={aStickyDeviceId}>
                             <option value="">{$t('gateway.accounts.editor.stickyDeviceNone')}</option>
                             {#each devices as dev (dev.id)}
                               <option value={dev.id}>{dev.name} ({dev.kind})</option>
@@ -7655,7 +7655,7 @@ rpc.exports = {
                         </label>
                         <label class="f-block">
                           <span class="f-label">{$t('gateway.accounts.editor.stickyProxy')}</span>
-                          <select class="cap-input mono" bind:value={aStickyProxyId}>
+                          <select class="cap-select mono" bind:value={aStickyProxyId}>
                             <option value="">{$t('gateway.accounts.editor.stickyProxyNone')}</option>
                             {#each proxies as p (p.id)}
                               <option value={p.id}>{p.name}{p.region ? ` [${p.region}]` : ''}</option>
@@ -8026,7 +8026,7 @@ rpc.exports = {
                         </label>
                         <label class="f-block">
                           <span class="f-label">{$t('gateway.workers.editor.kind')}</span>
-                          <select class="cap-input mono" bind:value={wKind}>
+                          <select class="cap-select mono" bind:value={wKind}>
                             {#each WORKER_KINDS as wk}
                               <option value={wk}>{$t(`gateway.workers.kinds.${wk}`)} ({wk})</option>
                             {/each}
@@ -8314,20 +8314,37 @@ rpc.exports = {
     height: 28px;
     border-radius: var(--radius-sm);
     background: var(--bg-input);
-    border: 1px solid var(--border-default);
+    border: 1px solid var(--border);
     color: var(--text-muted);
+    transition:
+      border-color 140ms cubic-bezier(0.2, 0, 0, 1),
+      box-shadow 140ms cubic-bezier(0.2, 0, 0, 1);
+  }
+
+  .addr-group:hover {
+    border-color: var(--border-strong);
+  }
+
+  .addr-group:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
   }
 
   .addr-input {
     width: 164px;
     height: 24px;
     border: none;
+    border-radius: 0;
     background: transparent;
     padding: 0 4px;
     font-size: var(--text-xs);
+    outline: none;
+    box-shadow: none;
   }
 
-  .addr-input:focus {
+  .addr-input:focus,
+  .addr-input:focus-visible {
+    outline: none;
     box-shadow: none;
   }
 
@@ -8812,24 +8829,6 @@ rpc.exports = {
     gap: 8px;
   }
 
-  .cap-textarea {
-    width: 100%;
-    padding: 7px 10px;
-    background: var(--bg-input);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    color: var(--text-primary);
-    font-size: 12px;
-    line-height: 1.45;
-    resize: vertical;
-    outline: none;
-  }
-
-  .cap-textarea:focus {
-    border-color: var(--accent);
-    box-shadow: var(--focus-ring);
-  }
-
   .grid-2 {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -9025,8 +9024,10 @@ rpc.exports = {
   .mini-select {
     height: 24px;
     font-size: 11px;
-    padding: 0 6px;
-    max-width: 155px;
+    padding: 0 24px 0 7px;
+    background-position: right 7px center;
+    background-size: 11px 11px;
+    max-width: 165px;
   }
 
   .tester-split {
@@ -9106,12 +9107,20 @@ rpc.exports = {
     height: 100%;
     padding: 8px 10px;
     border: none;
+    border-radius: 0;
     resize: none;
     background: var(--bg-input);
     color: var(--text-primary);
     font-size: 11.5px;
     line-height: 1.5;
     outline: none;
+    box-shadow: none;
+  }
+
+  .code-box:focus,
+  .code-box:focus-visible {
+    outline: none;
+    box-shadow: none;
   }
 
   .test-meta-strip {
@@ -9382,7 +9391,9 @@ rpc.exports = {
     width: 320px;
     padding: 12px;
     background: var(--bg-elevated);
-    box-shadow: var(--shadow-lg);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    box-shadow: var(--shadow-popover);
     z-index: var(--z-dropdown);
     display: flex;
     flex-direction: column;

@@ -64,6 +64,7 @@
   import SegmentedTabs from '../components/ui/SegmentedTabs.svelte'
   import DrilldownHeader from '../components/ui/DrilldownHeader.svelte'
   import PathPickerInput from '../components/ui/PathPickerInput.svelte'
+  import Select from '../components/ui/Select.svelte'
   import REHarnessPanel from '../components/REHarnessPanel.svelte'
   import WorkspaceHubPanel from '../components/WorkspaceHubPanel.svelte'
   import PackageVaultPanel from '../components/PackageVaultPanel.svelte'
@@ -671,8 +672,31 @@
     }
   }
 
-  async function handleCaseChange(event) {
-    const id = event?.currentTarget?.value || ''
+  $: caseSelectOptions = (() => {
+    const list = Array.isArray($reCases) ? $reCases : []
+    const items = []
+    if (list.length === 0 || !$activeRECase?.id) {
+      items.push({ value: '', label: $t('pipeline.topbar.noCaseOption') })
+    }
+    for (const c of list) {
+      items.push({
+        value: c.id,
+        label: c.name,
+        desc: c.package_name || '',
+      })
+    }
+    return items
+  })()
+
+  $: platformSelectOptions = TARGET_PLATFORMS.map((plat) => ({
+    value: plat.id,
+    label: $t(plat.shortLabelKey),
+    desc: $t(plat.taglineKey),
+    icon: plat.icon,
+  }))
+
+  async function handleCaseSelect(e) {
+    const id = e?.detail?.value || ''
     await handleSwitchCaseById(id)
   }
 
@@ -1016,30 +1040,20 @@
           <div class="context-left">
             <!-- Active Case Pill + Selector -->
             <div class="case-pill">
-              <span class="pill-icon" aria-hidden="true">
-                <Icon name="folder" size={12} />
-              </span>
               <span class="pill-k">{$t('pipeline.launch.activeCaseLabel')}</span>
-              <select
-                class="case-inline-select"
-                aria-label={$t('pipeline.topbar.caseSelectAria')}
-                value={$activeRECase?.id || ''}
-                disabled={switchingCase}
-                on:change={handleCaseChange}
-              >
-                {#if !$reCases || $reCases.length === 0}
-                  <option value="">{$t('pipeline.topbar.noCaseOption')}</option>
-                {:else}
-                  {#if !$activeRECase?.id}
-                    <option value="">{$t('pipeline.topbar.noCaseOption')}</option>
-                  {/if}
-                  {#each $reCases as c (c.id)}
-                    <option value={c.id}>
-                      {c.name}{c.package_name ? ` (${c.package_name})` : ''}
-                    </option>
-                  {/each}
-                {/if}
-              </select>
+              <div class="case-select-wrap">
+                <Select
+                  options={caseSelectOptions}
+                  value={$activeRECase?.id || ''}
+                  size="xs"
+                  icon="folder"
+                  placeholder={$t('pipeline.topbar.noCaseOption')}
+                  disabled={switchingCase}
+                  ariaLabel={$t('pipeline.topbar.caseSelectAria')}
+                  menuMinWidth="220px"
+                  on:change={handleCaseSelect}
+                />
+              </div>
             </div>
 
             <Button variant="secondary" size="xs" icon="plus" on:click={openNewCaseModal}>
@@ -1093,22 +1107,19 @@
             {/if}
 
             <!-- Compact Platform Badge / Quick Switcher -->
-            <div
-              class="platform-badge-wrap"
-              title={$t(activePlatformMeta.taglineKey)}
-              data-tour="pipeline-mode"
-            >
-              <Icon name={activePlatformMeta.icon} size={12} />
-              <select
-                class="platform-inline-select"
-                aria-label={$t('platform.header.selectorLabel')}
+            <div class="platform-select-wrap" data-tour="pipeline-mode">
+              <Select
+                options={platformSelectOptions}
                 value={$activeTargetPlatform}
-                on:change={(e) => handleSelectOverviewPlatform(e.currentTarget.value)}
-              >
-                {#each TARGET_PLATFORMS as plat (plat.id)}
-                  <option value={plat.id}>{$t(plat.shortLabelKey)}</option>
-                {/each}
-              </select>
+                size="xs"
+                variant="pill"
+                align="right"
+                icon={activePlatformMeta.icon}
+                ariaLabel={$t('platform.header.selectorLabel')}
+                title={$t(activePlatformMeta.taglineKey)}
+                menuMinWidth="200px"
+                on:change={(e) => handleSelectOverviewPlatform(e.detail.value)}
+              />
             </div>
           </div>
         </section>
@@ -1839,46 +1850,20 @@
   .case-pill {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 26px;
-    padding: 0 6px 0 8px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-elevated);
-    border: 1px solid var(--border-default);
+    gap: 6px;
     min-width: 0;
-  }
-
-  .pill-icon {
-    color: var(--accent);
-    display: inline-flex;
-    align-items: center;
-    flex-shrink: 0;
   }
 
   .pill-k {
     font-size: 11px;
     font-weight: 600;
-    color: var(--text-faint);
+    color: var(--text-muted);
     white-space: nowrap;
   }
 
-  .case-inline-select {
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    max-width: 210px;
-    min-width: 110px;
-    height: 22px;
-    padding-right: 4px;
-    outline: none;
-    cursor: pointer;
-  }
-
-  .case-inline-select option {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
+  .case-select-wrap {
+    min-width: 132px;
+    max-width: 230px;
   }
 
   .ctx-divider {
@@ -1892,7 +1877,7 @@
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 26px;
+    height: 24px;
     max-width: 240px;
     padding: 0 9px;
     border-radius: var(--radius-sm);
@@ -1978,33 +1963,10 @@
     min-width: 0;
   }
 
-  .platform-badge-wrap {
+  .platform-select-wrap {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    height: 26px;
-    padding: 0 7px 0 8px;
-    border-radius: var(--radius-full);
-    border: 1px solid var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--accent);
     flex-shrink: 0;
-  }
-
-  .platform-inline-select {
-    border: none;
-    background: transparent;
-    color: var(--accent);
-    font-size: var(--text-xs);
-    font-weight: 600;
-    outline: none;
-    cursor: pointer;
-    padding-right: 2px;
-  }
-
-  .platform-inline-select option {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
   }
 
   /* ==================== ZONE 2: Centered Mission Card ==================== */

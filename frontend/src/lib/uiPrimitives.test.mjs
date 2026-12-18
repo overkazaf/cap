@@ -87,6 +87,7 @@ const EXPECTED_UI_COMPONENTS = [
   'SegmentedTabs.svelte',
   'CollapsibleDrawer.svelte',
   'SearchInput.svelte',
+  'Select.svelte',
   'MetricStrip.svelte',
   'ToggleSwitch.svelte',
   'DrilldownHeader.svelte',
@@ -188,12 +189,24 @@ test('uiPrimitives locale has 100% en <-> zh-CN key parity, zero emojis, and is 
   assert.equal(translate('ui.handoff.cryptolab', undefined, 'zh-CN'), '加解密实验室')
 })
 
-test('tokens.css defines slim 38px topbar height and shared .cap-textarea primitive', () => {
+test('tokens.css defines slim 38px topbar height, theme color-scheme, and shared form/dropdown primitives', () => {
   const css = readFileSync(TOKENS_CSS_PATH, 'utf8')
   assert.match(css, /--topbar-height:\s*38px;/)
+  assert.match(css, /color-scheme:\s*dark;/)
+  assert.match(css, /\[data-theme="light"\][\s\S]*?color-scheme:\s*light;/)
+  assert.match(css, /:where\(select\)\s*\{/)
+  assert.match(css, /appearance:\s*none;/)
+  assert.match(css, /-webkit-appearance:\s*none;/)
+  assert.match(css, /\.cap-select\s*\{/)
+  assert.match(css, /\.cap-select-sm\s*\{/)
+  assert.match(css, /\.cap-input\s*\{/)
+  assert.match(css, /\.cap-input-sm\s*\{/)
+  assert.match(css, /\.cap-mono-input\s*\{/)
   assert.match(css, /\.cap-textarea\s*\{/)
   assert.match(css, /\.cap-textarea:focus\s*\{/)
-  assert.match(css, /\.cap-input\s*\{/)
+  assert.match(css, /\.cap-popover\s*\{/)
+  assert.match(css, /\.cap-menu\s*\{/)
+  assert.match(css, /\.cap-menu-item\s*\{/)
   assert.match(css, /\.cap-card\s*\{/)
   assert.equal(/backdrop-filter/i.test(css), false, 'tokens.css must not use backdrop-filter')
 })
@@ -719,7 +732,7 @@ test('workbenchContext normalizes devices, picks online-first, and deduplicates/
 
 // ==================== Static Hygiene & Svelte 4 Compiler Checks ====================
 
-test('all 9 ui primitives exist, pass static hygiene/icon/i18n audits, and compile with 0 Svelte warnings', async () => {
+test('all 10 ui primitives exist, pass static hygiene/icon/i18n audits, and compile with 0 Svelte warnings', async () => {
   const actualFiles = readdirSync(UI_COMPONENTS_DIR).filter((f) => f.endsWith('.svelte')).sort()
   assert.deepEqual(actualFiles, [...EXPECTED_UI_COMPONENTS].sort())
 

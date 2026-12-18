@@ -1138,7 +1138,7 @@
               on:input={() => (dirty = true)}
             />
             <select
-              class="cap-input type-select"
+              class="cap-select type-select"
               bind:value={editType}
               on:change={() => (dirty = true)}
             >
@@ -1229,7 +1229,7 @@
               <label class="cfg-item">
                 <span class="cfg-k">{$t('tools.plugins.config.runtime')}</span>
                 <select
-                  class="cap-input cfg-select"
+                  class="cap-select cap-select-sm cfg-select"
                   bind:value={editRuntime}
                   on:change={() => (dirty = true)}
                 >
@@ -1249,7 +1249,7 @@
               <label class="cfg-item">
                 <span class="cfg-k">{$t('tools.plugins.config.method')}</span>
                 <select
-                  class="cap-input cfg-method mono"
+                  class="cap-select cap-select-sm cfg-method mono"
                   bind:value={editMethod}
                   on:change={() => (dirty = true)}
                 >
@@ -2023,33 +2023,31 @@
   }
 
   .cfg-select {
-    height: 25px;
+    height: 26px;
     font-size: var(--text-xs);
-    padding: 0 7px;
     cursor: pointer;
   }
 
   .cfg-method {
-    height: 25px;
-    width: 78px;
+    height: 26px;
+    width: 96px;
     font-size: var(--text-xs);
-    padding: 0 6px;
     cursor: pointer;
   }
 
   .cfg-pattern {
-    height: 25px;
+    height: 26px;
     flex: 1;
     min-width: 100px;
     font-size: var(--text-xs);
-    padding: 0 7px;
+    padding: 0 8px;
   }
 
   .cfg-timeout {
-    height: 25px;
-    width: 56px;
+    height: 26px;
+    width: 60px;
     font-size: var(--text-xs);
-    padding: 0 6px;
+    padding: 0 7px;
   }
 
   .inline-starter {
@@ -2115,9 +2113,10 @@
   }
 
   .flow-id-input {
-    height: 25px;
+    height: 26px;
     width: 104px;
     font-size: var(--text-xs);
+    padding: 0 7px;
   }
 
   .drawer-viewer-wrap {

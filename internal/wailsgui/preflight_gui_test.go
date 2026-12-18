@@ -1,13 +1,17 @@
 package wailsgui
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -633,3 +637,312 @@ func TestStartAISwarm_UnbindStaleTargetAndCreateFreshCase(t *testing.T) {
 		t.Fatalf("expected resolved vault package on StartAISwarm, got apk=%q pkg=%q", sess3.TargetAPK, sess3.PackageName)
 	}
 }
+
+func startLocalPreflightDiscoveryServer(t *testing.T, handler http.Handler) (string, func(context.Context, string, string) (net.Conn, error)) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	addr := srv.Listener.Addr().String()
+	probe, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+	if err == nil {
+		_ = probe.Close()
+		return srv.URL, nil
+	}
+
+	// Fallback in-memory pipe listener when OS sandbox blocks loopback connect(2).
+	connCh := make(chan net.Conn, 16)
+	closedCh := make(chan struct{})
+	var closeOnce sync.Once
+	pl := &preflightPipeListener{ch: connCh, closed: closedCh, once: &closeOnce, addr: srv.Listener.Addr()}
+	pipeSrv := &http.Server{Handler: handler}
+	go func() { _ = pipeSrv.Serve(pl) }()
+	t.Cleanup(func() {
+		_ = pipeSrv.Close()
+		_ = pl.Close()
+	})
+	return srv.URL, func(ctx context.Context, _, target string) (net.Conn, error) {
+		if target != addr {
+			return nil, fmt.Errorf("unexpected dial target %q (want %q)", target, addr)
+		}
+		return pl.DialContext(ctx)
+	}
+}
+
+type preflightPipeListener struct {
+	ch     chan net.Conn
+	closed chan struct{}
+	once   *sync.Once
+	addr   net.Addr
+}
+
+func (l *preflightPipeListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *preflightPipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *preflightPipeListener) Addr() net.Addr { return l.addr }
+
+func (l *preflightPipeListener) DialContext(ctx context.Context) (net.Conn, error) {
+	c1, c2 := net.Pipe()
+	select {
+	case l.ch <- c2:
+		return c1, nil
+	case <-l.closed:
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		_ = c1.Close()
+		_ = c2.Close()
+		return nil, ctx.Err()
+	}
+}
+
+func TestPreflightSwarmLaunch_FastADBDeviceMatchAndTimeoutIsolation(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	mgr, err := app.ensurePkgVault()
+	if err != nil {
+		t.Fatalf("ensurePkgVault: %v", err)
+	}
+
+	// 1. Mock connected ADB device with NetEase CloudMusic installed (and empty Vault).
+	var adbCalls atomic.Int32
+	mgr.SetADBRunner(func(ctx context.Context, args ...string) (string, error) {
+		adbCalls.Add(1)
+		joined := strings.Join(args, " ")
+		switch joined {
+		case "devices -l":
+			return "List of devices attached\nemulator-5554 device product:sdk_gphone64_arm64 model:Pixel_8_Pro device:emu64a transport_id:1\n", nil
+		case "-s emulator-5554 shell pm list packages -f":
+			return "package:/data/app/~~abc==/com.netease.cloudmusic-xyz==/base.apk=com.netease.cloudmusic\n" +
+				"package:/data/app/~~abc==/com.tencent.mm-xyz==/base.apk=com.tencent.mm\n", nil
+		default:
+			return "", fmt.Errorf("unexpected adb command: %v", args)
+		}
+	})
+
+	res, err := app.PreflightSwarmLaunch(ai.PreflightLaunchRequest{
+		Goal: "下载网易云音乐最新的apk包并分析它的音频下载接口",
+	})
+	if err != nil {
+		t.Fatalf("PreflightSwarmLaunch(device match): %v", err)
+	}
+	if res.Status != ai.PreflightStatusNeedsClarification {
+		t.Fatalf("Status = %q, want needs_clarification", res.Status)
+	}
+	if len(res.DeviceMatches) != 1 {
+		t.Fatalf("expected 1 device match, got %+v", res.DeviceMatches)
+	}
+	dm := res.DeviceMatches[0]
+	if dm.DeviceSerial != "emulator-5554" || dm.DeviceModel != "Pixel 8 Pro" || dm.PackageName != "com.netease.cloudmusic" || dm.Score < 95 {
+		t.Fatalf("unexpected DeviceMatch: %+v", dm)
+	}
+	foundPull := false
+	for _, act := range res.SuggestedActions {
+		if act.ID == ai.PreflightActionPullDeviceMatch {
+			foundPull = true
+			if !act.Recommended || act.LabelKey != "preflight.actions.pullDeviceMatch" ||
+				act.PackageName != "com.netease.cloudmusic" || act.DeviceSerial != "emulator-5554" || act.Platform != "android" {
+				t.Fatalf("unexpected pull_device_match action: %+v", act)
+			}
+		}
+	}
+	if !foundPull {
+		t.Fatalf("expected pull_device_match in SuggestedActions: %+v", res.SuggestedActions)
+	}
+
+	// 2. Non-Android platform (iOS) must skip ADB device check completely.
+	beforeCalls := adbCalls.Load()
+	resIOS, err := app.PreflightSwarmLaunch(ai.PreflightLaunchRequest{
+		Goal: "下载网易云音乐最新的 iOS ipa 包并分析音频接口",
+	})
+	if err != nil {
+		t.Fatalf("PreflightSwarmLaunch(ios): %v", err)
+	}
+	if adbCalls.Load() != beforeCalls {
+		t.Fatalf("expected ADB lookup skipped for iOS request, calls went %d -> %d", beforeCalls, adbCalls.Load())
+	}
+	if len(resIOS.DeviceMatches) != 0 {
+		t.Fatalf("expected 0 device matches for iOS request, got %+v", resIOS.DeviceMatches)
+	}
+
+	// 3. Stalled ADB command must respect strict bounded timeout without stalling or erroring.
+	preflightTestHooksMu.Lock()
+	origTimeout := preflightADBMatchTimeout
+	preflightADBMatchTimeout = 120 * time.Millisecond
+	preflightTestHooksMu.Unlock()
+	defer func() {
+		preflightTestHooksMu.Lock()
+		preflightADBMatchTimeout = origTimeout
+		preflightTestHooksMu.Unlock()
+	}()
+
+	mgr.SetADBRunner(func(ctx context.Context, args ...string) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	})
+
+	start := time.Now()
+	resTimeout, err := app.PreflightSwarmLaunch(ai.PreflightLaunchRequest{
+		Goal: "下载网易云音乐最新的apk包并分析它的音频下载接口",
+	})
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("PreflightSwarmLaunch(stalled adb) returned error: %v", err)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("PreflightSwarmLaunch stalled for %v on hung ADB", elapsed)
+	}
+	if len(resTimeout.DeviceMatches) != 0 {
+		t.Fatalf("expected 0 device matches on timeout, got %+v", resTimeout.DeviceMatches)
+	}
+}
+
+func TestDiscoverPackageSourcesRPC_WiringAndSSRFDefault(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	mgr, err := app.ensurePkgVault()
+	if err != nil {
+		t.Fatalf("ensurePkgVault: %v", err)
+	}
+
+	// 1. Default AllowLoopback=false must block loopback URLs in DiscoverPackageSources RPC!
+	ssrfRes, err := app.DiscoverPackageSources(pkgvault.SourceDiscoveryRequest{
+		PageURL:       "http://127.0.0.1:8080/internal-secret.apk",
+		IncludeGitHub: boolPtrGUI(false),
+		IncludeFDroid: boolPtrGUI(false),
+		IncludeDevice: boolPtrGUI(false),
+	})
+	if err != nil {
+		t.Fatalf("DiscoverPackageSources(ssrf default): %v", err)
+	}
+	if len(ssrfRes.Candidates) != 0 || len(ssrfRes.Warnings) == 0 {
+		t.Fatalf("expected loopback URL blocked by default, got cands=%+v warnings=%v", ssrfRes.Candidates, ssrfRes.Warnings)
+	}
+
+	// 2. Wire settings["github_token"] + mock ADB device + local mock GitHub/F-Droid/landing server.
+	app.mu.Lock()
+	if app.settings == nil {
+		app.settings = map[string]string{}
+	}
+	app.settings["github_token"] = "gui-settings-token"
+	app.mu.Unlock()
+
+	mgr.SetADBRunner(func(ctx context.Context, args ...string) (string, error) {
+		switch strings.Join(args, " ") {
+		case "devices -l":
+			return "List of devices attached\nR5CR-GUI device model:Pixel_9 transport_id:1\n", nil
+		case "-s R5CR-GUI shell pm list packages -f":
+			return "package:/data/app/com.termux/base.apk=com.termux\n", nil
+		default:
+			return "", fmt.Errorf("unexpected adb args: %v", args)
+		}
+	})
+
+	var sawAuthHeader atomic.Value
+	var srvURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/search/repositories", func(w http.ResponseWriter, r *http.Request) {
+		sawAuthHeader.Store(r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{
+					"full_name":        "termux/termux-app",
+					"name":             "termux",
+					"description":      "Android terminal",
+					"html_url":         "https://github.com/termux/termux-app",
+					"stargazers_count": 30000,
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/repos/termux/termux-app/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.118.1",
+			"html_url": "https://github.com/termux/termux-app/releases/tag/v0.118.1",
+			"assets": []map[string]any{
+				{
+					"name":                 "termux-v0.118.1-arm64-v8a.apk",
+					"size":                 20480000,
+					"browser_download_url": srvURL + "/dl/termux-v0.118.1-arm64-v8a.apk",
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/api/search_apps", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"apps": []map[string]any{
+				{"name": "Termux", "summary": "Terminal emulator", "url": "https://f-droid.org/en/packages/com.termux/"},
+			},
+		})
+	})
+	mux.HandleFunc("/api/v1/packages/com.termux", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"packageName":          "com.termux",
+			"suggestedVersionCode": 118,
+			"packages":             []map[string]any{{"versionName": "0.118.0", "versionCode": 118}},
+		})
+	})
+
+	urlStr, dialFn := startLocalPreflightDiscoveryServer(t, mux)
+	srvURL = urlStr
+
+	preflightTestHooksMu.Lock()
+	origOverride := discoverPackageSourcesOptsFn
+	discoverPackageSourcesOptsFn = func(_ *App, base pkgvault.SourceDiscoveryOptions) pkgvault.SourceDiscoveryOptions {
+		base.GitHubAPIBase = srvURL
+		base.FDroidAPIBase = srvURL
+		base.FDroidSearchBase = srvURL
+		base.AllowLoopback = true
+		base.DialContext = dialFn
+		return base
+	}
+	preflightTestHooksMu.Unlock()
+	defer func() {
+		preflightTestHooksMu.Lock()
+		discoverPackageSourcesOptsFn = origOverride
+		preflightTestHooksMu.Unlock()
+	}()
+
+	res, err := app.DiscoverPackageSources(pkgvault.SourceDiscoveryRequest{
+		Query:    "termux",
+		Targets:  []string{"termux"},
+		Platform: "android",
+	})
+	if err != nil {
+		t.Fatalf("DiscoverPackageSources: %v", err)
+	}
+	if auth, _ := sawAuthHeader.Load().(string); auth != "Bearer gui-settings-token" {
+		t.Errorf("GitHub Authorization header = %q, want Bearer gui-settings-token", auth)
+	}
+	if len(res.Candidates) != 3 {
+		t.Fatalf("expected 3 candidates (adb_device + github_release + fdroid), got %d: %+v", len(res.Candidates), res.Candidates)
+	}
+	if res.Candidates[0].SourceKind != pkgvault.DiscoverySourceADBDevice || res.Candidates[0].DeviceSerial != "R5CR-GUI" {
+		t.Fatalf("expected ADB device candidate #1, got %+v", res.Candidates[0])
+	}
+	kinds := map[string]bool{}
+	for _, c := range res.Candidates {
+		kinds[c.SourceKind] = true
+	}
+	for _, want := range []string{pkgvault.DiscoverySourceADBDevice, pkgvault.DiscoverySourceGitHubRelease, pkgvault.DiscoverySourceFDroid} {
+		if !kinds[want] {
+			t.Errorf("missing expected source_kind %q in %+v", want, res.Candidates)
+		}
+	}
+}
+
+func boolPtrGUI(v bool) *bool { return &v }

@@ -1,14 +1,28 @@
 package wailsgui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/pkgvault"
+)
+
+const (
+	defaultPreflightADBMatchTimeout = 1500 * time.Millisecond
+	discoveryDeviceLookupTimeout    = 2 * time.Second
+)
+
+var (
+	preflightTestHooksMu         sync.RWMutex
+	preflightADBMatchTimeout     = defaultPreflightADBMatchTimeout
+	discoverPackageSourcesOptsFn func(a *App, base pkgvault.SourceDiscoveryOptions) pkgvault.SourceDiscoveryOptions
 )
 
 // ==================== Pre-Flight Intent & Target Alignment RPC ====================
@@ -109,7 +123,106 @@ func (a *App) PreflightSwarmLaunch(req ai.PreflightLaunchRequest) (*ai.Preflight
 		}
 	}
 
-	return ai.EvaluateSwarmPreflight(req, vaultItems), nil
+	initial := ai.EvaluateSwarmPreflight(req, vaultItems)
+	if initial != nil && initial.Status == ai.PreflightStatusNeedsClarification &&
+		(initial.Intent.RequestedPlatform == "" || initial.Intent.RequestedPlatform == "android") {
+		if deviceMatches := a.fastMatchConnectedADBDevice(req.Goal, initial.Intent.ExtractedTargets); len(deviceMatches) > 0 {
+			return ai.EvaluateSwarmPreflightWithDevices(req, vaultItems, deviceMatches), nil
+		}
+	}
+	return initial, nil
+}
+
+// DiscoverPackageSources runs CAP's safe, read-only package source discovery
+// engine across connected ADB devices, direct/landing-page URLs, GitHub Releases,
+// and F-Droid, returning ranked candidate metadata for explicit user confirmation.
+func (a *App) DiscoverPackageSources(req pkgvault.SourceDiscoveryRequest) (*pkgvault.SourceDiscoveryResult, error) {
+	a.mu.Lock()
+	ghToken := ""
+	if a.settings != nil {
+		ghToken = strings.TrimSpace(a.settings["github_token"])
+	}
+	a.mu.Unlock()
+	if ghToken == "" {
+		ghToken = strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+	}
+
+	opts := pkgvault.SourceDiscoveryOptions{
+		GitHubToken:   ghToken,
+		AllowLoopback: false,
+		Timeout:       10 * time.Second,
+		DevicePackagesFn: func(ctx context.Context, serial string) (string, string, []pkgvault.DeviceAppEntry, error) {
+			mgr, err := a.ensurePkgVault()
+			if err != nil || mgr == nil {
+				return "", "", nil, err
+			}
+			devCtx, cancel := context.WithTimeout(ctx, discoveryDeviceLookupTimeout)
+			defer cancel()
+			return mgr.SnapshotDeviceAppsForDiscovery(devCtx, serial)
+		},
+	}
+
+	preflightTestHooksMu.RLock()
+	overrideFn := discoverPackageSourcesOptsFn
+	preflightTestHooksMu.RUnlock()
+	if overrideFn != nil {
+		opts = overrideFn(a, opts)
+	}
+
+	return pkgvault.DiscoverPackageSources(a.pkgVaultBaseContext(), req, opts)
+}
+
+func (a *App) fastMatchConnectedADBDevice(goal string, targets []string) []ai.PreflightDeviceMatch {
+	if strings.TrimSpace(goal) == "" && len(targets) == 0 {
+		return nil
+	}
+
+	preflightTestHooksMu.RLock()
+	timeout := preflightADBMatchTimeout
+	preflightTestHooksMu.RUnlock()
+	if timeout <= 0 {
+		timeout = defaultPreflightADBMatchTimeout
+	}
+
+	devCtx, cancel := context.WithTimeout(a.pkgVaultBaseContext(), timeout)
+	defer cancel()
+
+	resultCh := make(chan []ai.PreflightDeviceMatch, 1)
+	go func() {
+		mgr, err := a.ensurePkgVault()
+		if err != nil || mgr == nil {
+			resultCh <- nil
+			return
+		}
+		serial, model, pkgs, err := mgr.SnapshotDeviceAppsForDiscovery(devCtx, "")
+		if err != nil || len(pkgs) == 0 {
+			resultCh <- nil
+			return
+		}
+		matched := pkgvault.MatchDeviceApps(goal, targets, serial, model, pkgs)
+		if len(matched) == 0 {
+			resultCh <- nil
+			return
+		}
+		out := make([]ai.PreflightDeviceMatch, 0, len(matched))
+		for _, m := range matched {
+			out = append(out, ai.PreflightDeviceMatch{
+				DeviceSerial: m.DeviceSerial,
+				DeviceModel:  m.DeviceModel,
+				PackageName:  m.PackageName,
+				AppName:      m.AppName,
+				Score:        m.Score,
+			})
+		}
+		resultCh <- out
+	}()
+
+	select {
+	case matches := <-resultCh:
+		return matches
+	case <-devCtx.Done():
+		return nil
+	}
 }
 
 func (a *App) lookupCurrentBoundCase(caseID string) *notes.Case {

@@ -44,6 +44,7 @@ const (
 // Canonical pre-flight suggested action IDs.
 const (
 	PreflightActionSelectVaultMatch  = "select_vault_match"
+	PreflightActionPullDeviceMatch   = "pull_device_match"
 	PreflightActionDownloadPackage   = "download_package"
 	PreflightActionPullDevice        = "pull_device"
 	PreflightActionPickLocalFile     = "pick_local_file"
@@ -115,28 +116,41 @@ type PreflightBoundTarget struct {
 	FileSize        int64  `json:"file_size"`
 }
 
+// PreflightDeviceMatch represents a matching installed application discovered
+// on a connected Android device via ADB during pre-flight evaluation.
+type PreflightDeviceMatch struct {
+	DeviceSerial string `json:"device_serial"`
+	DeviceModel  string `json:"device_model,omitempty"`
+	PackageName  string `json:"package_name"`
+	AppName      string `json:"app_name,omitempty"`
+	Score        int    `json:"score"`
+}
+
 // PreflightAction describes a recommended or available remediation action.
 type PreflightAction struct {
-	ID          string `json:"id"`
-	LabelKey    string `json:"label_key"`
-	Recommended bool   `json:"recommended"`
-	PackageID   string `json:"package_id,omitempty"`
-	DownloadURL string `json:"download_url,omitempty"`
-	Platform    string `json:"platform,omitempty"`
+	ID           string `json:"id"`
+	LabelKey     string `json:"label_key"`
+	Recommended  bool   `json:"recommended"`
+	PackageID    string `json:"package_id,omitempty"`
+	PackageName  string `json:"package_name,omitempty"`
+	DeviceSerial string `json:"device_serial,omitempty"`
+	DownloadURL  string `json:"download_url,omitempty"`
+	Platform     string `json:"platform,omitempty"`
 }
 
 // PreflightCheckResult is the deterministic output returned by EvaluateSwarmPreflight
 // and the Wails PreflightSwarmLaunch RPC.
 type PreflightCheckResult struct {
-	Status            string               `json:"status"`
-	Blocking          bool                 `json:"blocking"`
-	Summary           string               `json:"summary"`
-	Intent            PreflightIntent      `json:"intent"`
-	BoundTarget       PreflightBoundTarget `json:"bound_target"`
-	Issues            []PreflightIssue     `json:"issues"`
-	VaultMatches      []PreflightVaultItem `json:"vault_matches"`
-	SuggestedActions  []PreflightAction    `json:"suggested_actions"`
-	SuggestedCaseName string               `json:"suggested_case_name"`
+	Status            string                 `json:"status"`
+	Blocking          bool                   `json:"blocking"`
+	Summary           string                 `json:"summary"`
+	Intent            PreflightIntent        `json:"intent"`
+	BoundTarget       PreflightBoundTarget   `json:"bound_target"`
+	Issues            []PreflightIssue       `json:"issues"`
+	VaultMatches      []PreflightVaultItem   `json:"vault_matches"`
+	DeviceMatches     []PreflightDeviceMatch `json:"device_matches,omitempty"`
+	SuggestedActions  []PreflightAction      `json:"suggested_actions"`
+	SuggestedCaseName string                 `json:"suggested_case_name"`
 }
 
 type preflightAppAlias struct {
@@ -458,6 +472,13 @@ var (
 // EvaluateSwarmPreflight runs deterministic, sub-5ms, zero-token intent recognition
 // and target alignment checks before launching a Swarm or One-Shot Reverse campaign.
 func EvaluateSwarmPreflight(req PreflightLaunchRequest, vaultItems []PreflightVaultItem) *PreflightCheckResult {
+	return EvaluateSwarmPreflightWithDevices(req, vaultItems, nil)
+}
+
+// EvaluateSwarmPreflightWithDevices runs deterministic intent recognition and
+// target alignment checks while also incorporating matching installed apps
+// discovered on a connected Android device.
+func EvaluateSwarmPreflightWithDevices(req PreflightLaunchRequest, vaultItems []PreflightVaultItem, deviceMatches []PreflightDeviceMatch) *PreflightCheckResult {
 	goal := strings.TrimSpace(req.Goal)
 	bound := buildPreflightBoundTarget(req)
 
@@ -572,6 +593,7 @@ func EvaluateSwarmPreflight(req PreflightLaunchRequest, vaultItems []PreflightVa
 	}
 
 	vaultMatches := matchPreflightVaultItems(vaultItems, extractedProfile, boundProfile, requestedPlatform, hasMissingOnDisk, hasPlatformMismatch, noTargetBound)
+	normalizedDevices := normalizePreflightDeviceMatches(deviceMatches)
 
 	blocking := false
 	for _, iss := range issues {
@@ -596,6 +618,7 @@ func EvaluateSwarmPreflight(req PreflightLaunchRequest, vaultItems []PreflightVa
 		intent,
 		bound,
 		vaultMatches,
+		normalizedDevices,
 		hasBoundIdentity,
 		hasMissingOnDisk,
 		hasTargetMismatch,
@@ -613,6 +636,7 @@ func EvaluateSwarmPreflight(req PreflightLaunchRequest, vaultItems []PreflightVa
 		BoundTarget:       bound,
 		Issues:            issues,
 		VaultMatches:      vaultMatches,
+		DeviceMatches:     normalizedDevices,
 		SuggestedActions:  suggestedActions,
 		SuggestedCaseName: suggestedCaseName,
 	}
@@ -1659,11 +1683,55 @@ func matchPreflightVaultItems(
 	return out
 }
 
+func normalizePreflightDeviceMatches(raw []PreflightDeviceMatch) []PreflightDeviceMatch {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]PreflightDeviceMatch, 0, len(raw))
+	for _, m := range raw {
+		pkg := strings.TrimSpace(m.PackageName)
+		if pkg == "" {
+			continue
+		}
+		serial := strings.TrimSpace(m.DeviceSerial)
+		key := strings.ToLower(serial) + "\x00" + strings.ToLower(pkg)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, PreflightDeviceMatch{
+			DeviceSerial: serial,
+			DeviceModel:  strings.TrimSpace(m.DeviceModel),
+			PackageName:  pkg,
+			AppName:      strings.TrimSpace(m.AppName),
+			Score:        m.Score,
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		if out[i].PackageName != out[j].PackageName {
+			return out[i].PackageName < out[j].PackageName
+		}
+		return out[i].DeviceSerial < out[j].DeviceSerial
+	})
+	if len(out) > maxPreflightVaultMatches {
+		out = out[:maxPreflightVaultMatches]
+	}
+	return out
+}
+
 func buildPreflightSuggestedActions(
 	status string,
 	intent PreflightIntent,
 	bound PreflightBoundTarget,
 	vaultMatches []PreflightVaultItem,
+	deviceMatches []PreflightDeviceMatch,
 	hasBoundIdentity bool,
 	hasMissingOnDisk bool,
 	hasTargetMismatch bool,
@@ -1697,7 +1765,7 @@ func buildPreflightSuggestedActions(
 		}
 	}
 
-	actions := make([]PreflightAction, 0, 6)
+	actions := make([]PreflightAction, 0, 7)
 	recommendedSet := false
 	claimRecommended := func() bool {
 		if recommendedSet {
@@ -1719,6 +1787,19 @@ func buildPreflightSuggestedActions(
 			Recommended: claimRecommended(),
 			PackageID:   top.ID,
 			Platform:    plat,
+		})
+	}
+
+	if len(deviceMatches) > 0 {
+		top := deviceMatches[0]
+		rec := len(vaultMatches) == 0 && claimRecommended()
+		actions = append(actions, PreflightAction{
+			ID:           PreflightActionPullDeviceMatch,
+			LabelKey:     "preflight.actions.pullDeviceMatch",
+			Recommended:  rec,
+			PackageName:  top.PackageName,
+			DeviceSerial: top.DeviceSerial,
+			Platform:     "android",
 		})
 	}
 

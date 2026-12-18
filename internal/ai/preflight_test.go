@@ -564,3 +564,113 @@ func TestPreflightSuggestedActionLabelKeysMatchFrontendLocales(t *testing.T) {
 		}
 	}
 }
+
+func TestPreflightEvaluateWithDevices_PullDeviceMatchAndRecommendation(t *testing.T) {
+	tmpDir := t.TempDir()
+	missingAPK := filepath.Join(tmpDir, "UnCrackable-Level2.apk")
+
+	devices := []PreflightDeviceMatch{
+		{
+			DeviceSerial: "emulator-5554",
+			DeviceModel:  "Pixel 7 Pro",
+			PackageName:  "com.netease.cloudmusic.lite",
+			AppName:      "NetEase Lite",
+			Score:        92,
+		},
+		{
+			DeviceSerial: "emulator-5554",
+			DeviceModel:  "Pixel 7 Pro",
+			PackageName:  "com.netease.cloudmusic",
+			AppName:      "NetEase CloudMusic",
+			Score:        99,
+		},
+		{
+			// Duplicate entry should be deduplicated cleanly.
+			DeviceSerial: "emulator-5554",
+			DeviceModel:  "Pixel 7 Pro",
+			PackageName:  "com.netease.cloudmusic",
+			AppName:      "NetEase CloudMusic",
+			Score:        99,
+		},
+		{
+			// Blank package name should be dropped.
+			DeviceSerial: "emulator-5554",
+			PackageName:  "",
+			Score:        100,
+		},
+	}
+
+	// 1. No Vault matches + connected ADB device matches -> pull_device_match is RECOMMENDED.
+	resNoVault := EvaluateSwarmPreflightWithDevices(PreflightLaunchRequest{
+		Goal:            "下载网易云音乐最新的apk包并分析它的音频下载接口",
+		TargetAPK:       missingAPK,
+		CasePackageName: "owasp.mstg.uncrackable2",
+	}, nil, devices)
+
+	if resNoVault.Status != PreflightStatusNeedsClarification {
+		t.Fatalf("Status = %q, want needs_clarification", resNoVault.Status)
+	}
+	if len(resNoVault.DeviceMatches) != 2 {
+		t.Fatalf("DeviceMatches len = %d, want 2 deduplicated matches: %+v", len(resNoVault.DeviceMatches), resNoVault.DeviceMatches)
+	}
+	if resNoVault.DeviceMatches[0].PackageName != "com.netease.cloudmusic" || resNoVault.DeviceMatches[0].Score != 99 {
+		t.Fatalf("top DeviceMatch = %+v, want com.netease.cloudmusic (99)", resNoVault.DeviceMatches[0])
+	}
+
+	pullAct, ok := findPreflightAction(resNoVault.SuggestedActions, PreflightActionPullDeviceMatch)
+	if !ok {
+		t.Fatalf("expected %q action in %+v", PreflightActionPullDeviceMatch, resNoVault.SuggestedActions)
+	}
+	if !pullAct.Recommended || pullAct.LabelKey != "preflight.actions.pullDeviceMatch" ||
+		pullAct.PackageName != "com.netease.cloudmusic" || pullAct.DeviceSerial != "emulator-5554" || pullAct.Platform != "android" {
+		t.Fatalf("unexpected pull_device_match action: %+v", pullAct)
+	}
+	if dlAct, hasDL := findPreflightAction(resNoVault.SuggestedActions, PreflightActionDownloadPackage); hasDL && dlAct.Recommended {
+		t.Fatalf("download_package should not also be recommended when pull_device_match claimed recommendation: %+v", resNoVault.SuggestedActions)
+	}
+
+	// Verify JSON schema for device_matches and pull_device_match action.
+	raw, err := json.Marshal(resNoVault)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	for _, needle := range []string{
+		`"device_matches"`,
+		`"device_serial":"emulator-5554"`,
+		`"device_model":"Pixel 7 Pro"`,
+		`"package_name":"com.netease.cloudmusic"`,
+		`"pull_device_match"`,
+		`"preflight.actions.pullDeviceMatch"`,
+	} {
+		if !strings.Contains(string(raw), needle) {
+			t.Errorf("JSON missing %s: %s", needle, string(raw))
+		}
+	}
+
+	// 2. With Vault match present -> select_vault_match stays Recommended, pull_device_match has Recommended=false.
+	resWithVault := EvaluateSwarmPreflightWithDevices(PreflightLaunchRequest{
+		Goal:            "下载网易云音乐最新的apk包并分析它的音频下载接口",
+		TargetAPK:       missingAPK,
+		CasePackageName: "owasp.mstg.uncrackable2",
+	}, []PreflightVaultItem{
+		{
+			ID:           "pkg-netease",
+			Name:         "NetEase CloudMusic",
+			FileName:     "cloudmusic.apk",
+			FilePath:     filepath.Join(tmpDir, "cloudmusic.apk"),
+			PackageName:  "com.netease.cloudmusic",
+			Platform:     "android",
+			FileSize:     4096,
+			ExistsOnDisk: true,
+		},
+	}, devices)
+
+	vaultAct, okV := findPreflightAction(resWithVault.SuggestedActions, PreflightActionSelectVaultMatch)
+	pullAct2, okP := findPreflightAction(resWithVault.SuggestedActions, PreflightActionPullDeviceMatch)
+	if !okV || !vaultAct.Recommended {
+		t.Fatalf("expected select_vault_match recommended when Vault match exists: %+v", resWithVault.SuggestedActions)
+	}
+	if !okP || pullAct2.Recommended {
+		t.Fatalf("expected pull_device_match present with Recommended=false when Vault match exists: %+v", pullAct2)
+	}
+}

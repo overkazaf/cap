@@ -1200,6 +1200,41 @@ test('detectPlatformFromIntent and platform-first workflow routing cover all 6 p
   assert.equal(detectPlatformFromIntent('Verify HMAC signature so we confirm parity', '', 'web'), 'web')
   assert.equal(detectPlatformFromIntent('Analyze WeChat Android APK login API', '', 'ios'), 'android')
 
+  // Audit P1 #2 & P2 #1 regressions: macOS vs iOS precedence, dylib alignment, and URL stripping before \bweb\b
+  assert.equal(detectPlatformFromIntent('分析苹果电脑客户端签名', '', 'android'), 'macos')
+  assert.equal(detectPlatformFromIntent('分析 macOS Mach-O / Swift 签名', '', 'android'), 'macos')
+  assert.equal(detectPlatformFromIntent('分析 libsign.dylib 签名算法', '', 'android'), 'macos')
+  assert.equal(detectPlatformFromIntent('Reverse dylib signature routine', '', 'android'), 'macos')
+  assert.equal(
+    detectPlatformFromIntent('Download https://web.example.com/releases/latest and inspect signature', '', 'android'),
+    'android',
+  )
+  assert.equal(
+    detectPlatformFromIntent('Download https://web.example.com/releases/app.apk and analyze', '', 'ios'),
+    'android',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      goal: '分析苹果电脑客户端签名',
+    })[0].workflow_id,
+    'wf-desktop-pe-asar',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      goal: '分析 macOS Mach-O / Swift 签名',
+    })[0].workflow_id,
+    'wf-desktop-pe-asar',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      goal: 'Reverse libsign.dylib signature algorithm',
+    })[0].workflow_id,
+    'wf-desktop-pe-asar',
+  )
+
   // 2. File extension detection via targetPath when goal is platform-agnostic
   assert.equal(detectPlatformFromIntent('分析登录签名算法', '/vault/ClientSetup.exe', 'android'), 'windows')
   assert.equal(detectPlatformFromIntent('分析登录签名算法', '/vault/Client.msi', 'android'), 'windows')

@@ -1062,6 +1062,24 @@ func TestPreflightSwarmLaunchDetectedPlatformAndRecommendedWorkflow(t *testing.T
 			wantWFID:     workflow.PresetDesktopPEASAR,
 		},
 		{
+			name: "macos zh 苹果电脑客户端签名",
+			req: ai.PreflightLaunchRequest{
+				Goal:              "分析苹果电脑客户端签名",
+				UnbindStaleTarget: true,
+			},
+			wantPlatform: "macos",
+			wantWFID:     workflow.PresetDesktopPEASAR,
+		},
+		{
+			name: "macos mach-o swift goal cue",
+			req: ai.PreflightLaunchRequest{
+				Goal:              "分析 macOS Mach-O / Swift 签名",
+				UnbindStaleTarget: true,
+			},
+			wantPlatform: "macos",
+			wantWFID:     workflow.PresetDesktopPEASAR,
+		},
+		{
 			name: "ios goal cue",
 			req: ai.PreflightLaunchRequest{
 				Goal:              "逆向苹果版 iOS Swift 接口签名",

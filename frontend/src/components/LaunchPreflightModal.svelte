@@ -28,6 +28,7 @@
   import {
     PREFLIGHT_PACKAGE_EXTS,
     buildPreflightResolutionPatch,
+    resolveInitialPreflightWorkflowId,
   } from '../lib/preflightState.js'
   import {
     workflows,
@@ -44,6 +45,8 @@
   export let goal = ''
   export let busy = false
   export let selectedWorkflowId = ''
+  export let workflowUserSelected = false
+  export let manualOverridePlatform = ''
   export let workflowsList = []
   export let recommendedWorkflow = null
 
@@ -144,14 +147,16 @@
             goal,
           })[0]?.workflow_id || ''
         : ''
-    chosenWorkflowId = String(
-      validIntentRecId ||
-        topForDetectedPlat ||
-        selectedWorkflowId ||
-        recommendedWorkflow?.workflow_id ||
-        initWorkflows[0]?.id ||
-        '',
-    ).trim()
+    chosenWorkflowId = resolveInitialPreflightWorkflowId({
+      workflowsList: initWorkflows,
+      selectedWorkflowId,
+      workflowUserSelected,
+      manualOverridePlatform,
+      detectedPlatform: resDetectedPlat,
+      intentRecommendedId: validIntentRecId,
+      topForDetectedPlatform: topForDetectedPlat,
+      recommendedWorkflowId: recommendedWorkflow?.workflow_id || '',
+    })
 
     pullingDeviceKey = ''
     pullDeviceError = ''

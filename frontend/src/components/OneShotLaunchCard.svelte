@@ -2317,6 +2317,8 @@
     {goal}
     busy={launching}
     selectedWorkflowId={selectedWorkflowId}
+    workflowUserSelected={workflowUserSelected}
+    manualOverridePlatform={workflowUserSelected ? workflowUserSelectedPlatform : ''}
     workflowsList={workflowList}
     recommendedWorkflow={topWorkflowRec}
     on:workflowChange={handlePreflightWorkflowChange}

@@ -23,6 +23,7 @@ import {
   evaluatePreflightFallback,
   runLaunchPreflight,
   buildPreflightResolutionPatch,
+  resolveInitialPreflightWorkflowId,
   deriveTargetChipHealth,
   inferPlatformFromFilePath,
 } from './preflightState.js'
@@ -948,4 +949,104 @@ test('normalizePreflightResult falls back cleanly when detected_platform is omit
   })
   assert.equal(unboundMiniApp.intent.detected_platform, 'miniapp')
   assert.equal(unboundMiniApp.intent.recommended_workflow_id, 'wf-miniapp-wxapkg')
+})
+
+test('resolveInitialPreflightWorkflowId preserves same-platform manual workflow override while yielding on platform change or non-manual selection', () => {
+  const wfList = [
+    { id: 'wf-android-oneshot-sign', name: 'Android One-Shot Sign' },
+    { id: 'wf-custom-android-deep', name: 'Custom Android Deep' },
+    { id: 'wf-ios-macho-protocol', name: 'iOS Mach-O Protocol' },
+  ]
+
+  // 1. Same-platform manual override must be preserved even when backend intent recommends a built-in preset
+  assert.equal(
+    resolveInitialPreflightWorkflowId({
+      workflowsList: wfList,
+      selectedWorkflowId: 'wf-custom-android-deep',
+      workflowUserSelected: true,
+      manualOverridePlatform: 'android',
+      detectedPlatform: 'android',
+      intentRecommendedId: 'wf-android-oneshot-sign',
+      topForDetectedPlatform: 'wf-android-oneshot-sign',
+    }),
+    'wf-custom-android-deep',
+  )
+
+  // 2. Manual override with empty detectedPlatform or empty manualOverridePlatform stays preserved
+  assert.equal(
+    resolveInitialPreflightWorkflowId({
+      workflowsList: wfList,
+      selectedWorkflowId: 'wf-custom-android-deep',
+      workflowUserSelected: true,
+      manualOverridePlatform: '',
+      detectedPlatform: 'android',
+      intentRecommendedId: 'wf-android-oneshot-sign',
+    }),
+    'wf-custom-android-deep',
+  )
+
+  // 3. Cross-platform mismatch must yield to intentRecommendedId (or topForDetectedPlatform)
+  assert.equal(
+    resolveInitialPreflightWorkflowId({
+      workflowsList: wfList,
+      selectedWorkflowId: 'wf-custom-android-deep',
+      workflowUserSelected: true,
+      manualOverridePlatform: 'android',
+      detectedPlatform: 'ios',
+      intentRecommendedId: 'wf-ios-macho-protocol',
+      topForDetectedPlatform: 'wf-ios-macho-protocol',
+    }),
+    'wf-ios-macho-protocol',
+  )
+
+  // 4. Non-manual selection prefers intentRecommendedId over selectedWorkflowId
+  assert.equal(
+    resolveInitialPreflightWorkflowId({
+      workflowsList: wfList,
+      selectedWorkflowId: 'wf-custom-android-deep',
+      workflowUserSelected: false,
+      manualOverridePlatform: 'android',
+      detectedPlatform: 'android',
+      intentRecommendedId: 'wf-android-oneshot-sign',
+    }),
+    'wf-android-oneshot-sign',
+  )
+
+  // 5. Stale/deleted manual workflow ID falls back cleanly to intentRecommendedId
+  assert.equal(
+    resolveInitialPreflightWorkflowId({
+      workflowsList: wfList,
+      selectedWorkflowId: 'wf-deleted-id',
+      workflowUserSelected: true,
+      manualOverridePlatform: 'android',
+      detectedPlatform: 'android',
+      intentRecommendedId: 'wf-android-oneshot-sign',
+    }),
+    'wf-android-oneshot-sign',
+  )
+
+  // 6. Verify OneShotLaunchCard & LaunchPreflightModal prop wiring
+  const oneShotSrc = readFileSync(ONESHOT_CARD_PATH, 'utf8')
+  assert.ok(
+    oneShotSrc.includes('manualOverridePlatform={workflowUserSelected ? workflowUserSelectedPlatform : \'\'}'),
+    'OneShotLaunchCard must pass manualOverridePlatform into LaunchPreflightModal',
+  )
+  assert.ok(
+    oneShotSrc.includes('workflowUserSelected={workflowUserSelected}'),
+    'OneShotLaunchCard must pass workflowUserSelected into LaunchPreflightModal',
+  )
+
+  const modalSrc = readFileSync(MODAL_PATH, 'utf8')
+  assert.ok(
+    modalSrc.includes('export let workflowUserSelected = false'),
+    'LaunchPreflightModal must accept workflowUserSelected prop',
+  )
+  assert.ok(
+    modalSrc.includes('export let manualOverridePlatform = \'\''),
+    'LaunchPreflightModal must accept manualOverridePlatform prop',
+  )
+  assert.ok(
+    modalSrc.includes('resolveInitialPreflightWorkflowId('),
+    'LaunchPreflightModal must initialize chosenWorkflowId via resolveInitialPreflightWorkflowId',
+  )
 })

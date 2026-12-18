@@ -1437,6 +1437,27 @@ func TestWorkflowPlatformFirstRoutingAllSixPlatformsAndExtensions(t *testing.T) 
 			wantTopID:    PresetDesktopPEASAR,
 		},
 		{
+			name:         "macos zh 苹果电脑 not shadowed by ios",
+			intentKind:   "analyze_existing",
+			goal:         "分析苹果电脑客户端签名",
+			wantPlatform: "macos",
+			wantTopID:    PresetDesktopPEASAR,
+		},
+		{
+			name:         "macos mach-o swift precedence over ios",
+			intentKind:   "analyze_existing",
+			goal:         "分析 macOS Mach-O / Swift 签名",
+			wantPlatform: "macos",
+			wantTopID:    PresetDesktopPEASAR,
+		},
+		{
+			name:         "macos dylib cue",
+			intentKind:   "analyze_existing",
+			goal:         "Reverse libsign.dylib signature routine",
+			wantPlatform: "macos",
+			wantTopID:    PresetDesktopPEASAR,
+		},
+		{
 			name:         "macos extension fallback .dmg",
 			intentKind:   "analyze_existing",
 			goal:         "还原请求加密逻辑",

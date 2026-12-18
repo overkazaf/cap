@@ -428,13 +428,11 @@ func (m *Manager) flushPendingLogEmit(active *activeWorkflowRun) {
 
 	active.mu.Lock()
 	if active.finished || !active.logDirty {
-		active.logTimer = nil
+		clearPendingLogTimerLocked(active)
 		active.mu.Unlock()
 		return
 	}
-	active.logDirty = false
-	active.logTimer = nil
-	active.lastLogEmit = time.Now()
+	clearPendingLogTimerLocked(active)
 	nodeID := active.lastLogNodeID
 	msg := active.lastLogMessage
 	ts := active.lastLogTS

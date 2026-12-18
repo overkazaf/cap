@@ -361,15 +361,15 @@ var (
 	// English verb-guided target extraction.
 	preflightENVerbTargetRe = regexp.MustCompile(`(?i)\b(?:download|fetch|pull|grab|analyze|analyse|reverse|decompile|inspect|unpack|crack|debug|hook)\s+(?:the\s+)?(?:latest\s+|newest\s+|official\s+|current\s+)?([A-Za-z][A-Za-z0-9_.\-]{1,48})(?:\s+(apk|xapk|apks|ipa|exe|dmg|installer|app|client|package|binary))?`)
 
-	// Platform inference patterns (EN & ZH across windows, macos, desktop, ios, android, miniapp, web).
-	preflightPlatMiniAppRe      = regexp.MustCompile(`(?i)(?:\.(?:wxapkg|ttapkg|qapkg)\b|\b(?:wxapkg|miniapp|mini-app|miniprogram|wxapp|v1mmwx|wechat\s+mini)\b|微信小程序|支付宝小程序|抖音小程序|小程序|微信小游戏)`)
-	preflightPlatIOSRe          = regexp.MustCompile(`(?i)(?:\.(?:ipa|mobileconfig|plist|xcarchive)\b|\b(?:ipa|ios|iphone|ipad|mach-o|macho|objc|objective-c|swift|simctl|mobileconfig|plist|fairplay|class-dump)\b|苹果客户端|苹果app|苹果包|苹果版|苹果端|ios端|ios版|ios包)`)
-	preflightPlatWindowsRe      = regexp.MustCompile(`(?i)(?:\.(?:exe|dll|msi|sys|ocx)\b|\b(?:windows|win32|win64|win10|win11|pe32|pe64|winhttp|wininet|x64dbg|exe|dll|msi)\b|pc端|pc版|电脑版|电脑客户端|windows客户端|windows版|windows端|pe文件|可执行程序)`)
-	preflightPlatMacOSRe        = regexp.MustCompile(`(?i)(?:\.(?:dmg|pkg|dylib)\b|\b(?:macos|mac\s*os|osx|darwin|dmg|codesign|otool)\b|mac版|mac端|mac客户端|苹果电脑)`)
-	preflightPlatDesktopRe      = regexp.MustCompile(`(?i)(?:\.(?:asar|appimage|deb|rpm)\b|\b(?:desktop|electron|asar|tauri|cef)\b|桌面端|桌面版|桌面客户端|pc客户端)`)
+	// Platform inference patterns (EN & ZH across windows, macos, desktop, ios, android, miniapp, web; matched against lowercased input).
+	preflightPlatMiniAppRe      = regexp.MustCompile(`(?:\.(?:wxapkg|ttapkg|qapkg)\b|\b(?:wxapkg|miniapp|mini-app|miniprogram|wxapp|v1mmwx|wechat\s+mini)\b|微信小程序|支付宝小程序|抖音小程序|小程序|微信小游戏)`)
+	preflightPlatIOSRe          = regexp.MustCompile(`(?:\.(?:ipa|mobileconfig|plist|xcarchive)\b|\b(?:ipa|ios|iphone|ipad|mach-o|macho|objc|objective-c|swift|simctl|mobileconfig|plist|fairplay|class-dump)\b|苹果客户端|苹果app|苹果包|苹果版|苹果端|苹果手机|ios端|ios版|ios包)`)
+	preflightPlatWindowsRe      = regexp.MustCompile(`(?:\.(?:exe|dll|msi|sys|ocx)\b|\b(?:windows|win32|win64|win10|win11|pe32|pe64|winhttp|wininet|x64dbg|exe|dll|msi)\b|pc端|pc版|电脑版|电脑客户端|windows客户端|windows版|windows端|pe文件|可执行程序)`)
+	preflightPlatMacOSRe        = regexp.MustCompile(`(?:\.(?:dmg|pkg|dylib)\b|\b(?:macos|mac\s*os|osx|darwin|dmg|dylib|codesign|otool)\b|mac版|mac端|mac客户端|苹果电脑)`)
+	preflightPlatDesktopRe      = regexp.MustCompile(`(?:\.(?:asar|appimage|deb|rpm)\b|\b(?:desktop|electron|asar|tauri|cef)\b|桌面端|桌面版|桌面客户端|pc客户端)`)
 	preflightPlatMacAppRe       = regexp.MustCompile(`(?i)(?:^|[\s/\\'"(\[])([A-Za-z0-9_\-]+\.app)(?:$|[\s'"\)\],.;，。！？])`)
-	preflightPlatAndroidRe      = regexp.MustCompile(`(?i)(?:\.(?:apk|xapk|apks|dex|so|aar)\b|\b(?:apk|xapk|apks|android|dex|smali|jadx|jni|unidbg|adb)\b|安卓版|安卓端|安卓|apk包)`)
-	preflightPlatWebRe          = regexp.MustCompile(`(?i)(?:\.(?:har|wasm)\b|\b(?:web|webapp|web\s+app|web\s+client|h5|browser\s+js|webpack|wasm|xhr|har|frontend\s+js)\b|网页版|网页端|网页|web端|h5页面|浏览器端|浏览器|前端js|前端|js逆向|网站|抓包流量|纯流量)`)
+	preflightPlatAndroidRe      = regexp.MustCompile(`(?:\.(?:apk|xapk|apks|dex|so|aar)\b|\b(?:apk|xapk|apks|android|dex|smali|jadx|jni|unidbg|adb)\b|安卓版|安卓端|安卓|apk包)`)
+	preflightPlatWebRe          = regexp.MustCompile(`(?:\.(?:har|wasm)\b|\b(?:web|webapp|web\s+app|web\s+client|h5|browser\s+js|webpack|wasm|xhr|har|frontend\s+js)\b|网页版|网页端|网页|web端|h5页面|浏览器端|浏览器|前端js|前端|js逆向|网站|抓包流量|纯流量)`)
 	preflightPlatWebSoftRe      = regexp.MustCompile(`(?i)\b(?:cookie|fetch)\b`)
 	preflightENFetchAcquireRe   = regexp.MustCompile(`(?i)\bfetch\s+(?:the\s+)?(?:latest|newest|official|new|https?://|(?:[A-Za-z0-9_.\-]+\s+){0,3}(?:apk|xapk|apks|ipa|exe|msi|dmg|installer|package|binary|client|app|bundle|wxapkg|asar)|(?:com|org|net|cn|io|me|tv|cc|app|owasp)\.[A-Za-z0-9_.]+)`)
 
@@ -868,6 +868,9 @@ func describeBoundTarget(bound PreflightBoundTarget) string {
 }
 
 func extractPreflightURLs(goal string) []string {
+	if !strings.Contains(goal, "://") {
+		return []string{}
+	}
 	matches := preflightURLRe.FindAllString(goal, -1)
 	if len(matches) == 0 {
 		return []string{}
@@ -889,6 +892,9 @@ func extractPreflightURLs(goal string) []string {
 }
 
 func stripPreflightURLs(goal string) string {
+	if !strings.Contains(goal, "://") {
+		return goal
+	}
 	return preflightURLRe.ReplaceAllString(goal, " ")
 }
 
@@ -921,23 +927,26 @@ func detectPreflightDownloadIntent(goal, goalNoURL string) bool {
 		return false
 	}
 
-	// English explicit acquisition patterns.
-	if preflightENAcquirePkgRe.MatchString(goalNoURL) ||
-		preflightENAcquireLatestRe.MatchString(goalNoURL) ||
-		preflightENPullDeviceRe.MatchString(goalNoURL) ||
-		preflightENAcquireURLRe.MatchString(goal) ||
-		preflightENAcquirePkgIDRe.MatchString(goalNoURL) {
-		return true
-	}
-	if m := preflightENAcquireActRe.FindStringSubmatch(goalNoURL); len(m) > 1 {
-		candidate := strings.ToLower(strings.TrimSpace(m[1]))
-		if _, stop := preflightStopwords[candidate]; !stop {
+	low := strings.ToLower(goalNoURL)
+
+	// English explicit acquisition patterns (fast-guarded by ASCII verb presence to avoid unnecessary regex scans on pure ZH goals).
+	if preflightContainsAny(low, []string{"download", "fetch", "pull", "grab", "obtain", "acquire", "get"}) {
+		if preflightENAcquirePkgRe.MatchString(goalNoURL) ||
+			preflightENAcquireLatestRe.MatchString(goalNoURL) ||
+			preflightENPullDeviceRe.MatchString(goalNoURL) ||
+			preflightENAcquireURLRe.MatchString(goal) ||
+			preflightENAcquirePkgIDRe.MatchString(goalNoURL) {
 			return true
+		}
+		if m := preflightENAcquireActRe.FindStringSubmatch(goalNoURL); len(m) > 1 {
+			candidate := strings.ToLower(strings.TrimSpace(m[1]))
+			if _, stop := preflightStopwords[candidate]; !stop {
+				return true
+			}
 		}
 	}
 
 	// Chinese explicit acquisition patterns.
-	low := strings.ToLower(goalNoURL)
 	if detectZHAcquireVerb(low) {
 		return true
 	}
@@ -1029,7 +1038,6 @@ func inferPreflightPlatforms(goal, goalWithoutURLs string, downloadURLs []string
 	if strings.TrimSpace(goal) == "" {
 		return "", nil, false
 	}
-	scanText := stripPreflightNegatedBinaryPhrases(goalWithoutURLs)
 	lowScan := stripPreflightNegatedBinaryPhrases(strings.ToLower(goalWithoutURLs))
 
 	var mentioned []string
@@ -1039,18 +1047,20 @@ func inferPreflightPlatforms(goal, goalWithoutURLs string, downloadURLs []string
 		}
 	}
 
-	// Priority order: miniapp -> ios -> windows -> macos -> desktop -> android -> web.
+	// Priority order: miniapp -> macos -> windows -> ios -> desktop -> android -> web.
 	if preflightPlatMiniAppRe.MatchString(lowScan) {
 		add("miniapp")
 	}
-	if preflightPlatIOSRe.MatchString(lowScan) {
-		add("ios")
+	if preflightPlatMacOSRe.MatchString(lowScan) || (strings.Contains(lowScan, ".app") && hasNonReverseDNSMacApp(stripPreflightNegatedBinaryPhrases(goalWithoutURLs))) {
+		add("macos")
 	}
-	if preflightPlatWindowsRe.MatchString(lowScan) {
+	// Strip "苹果电脑" before testing generic Chinese "电脑版"/"电脑客户端" cues so macOS prompts never match windows.
+	winLowScan := strings.ReplaceAll(lowScan, "苹果电脑", " ")
+	if preflightPlatWindowsRe.MatchString(winLowScan) {
 		add("windows")
 	}
-	if preflightPlatMacOSRe.MatchString(lowScan) || hasNonReverseDNSMacApp(scanText) {
-		add("macos")
+	if preflightPlatIOSRe.MatchString(lowScan) {
+		add("ios")
 	}
 	if preflightPlatDesktopRe.MatchString(lowScan) {
 		add("desktop")
@@ -1071,8 +1081,11 @@ func inferPreflightPlatforms(goal, goalWithoutURLs string, downloadURLs []string
 		}
 	}
 
-	strippedFetchAcquire := preflightENFetchAcquireRe.ReplaceAllString(scanText, " ")
-	softWeb := preflightPlatWebSoftRe.MatchString(strippedFetchAcquire)
+	softWeb := false
+	if strings.Contains(lowScan, "cookie") || strings.Contains(lowScan, "fetch") {
+		strippedFetchAcquire := preflightENFetchAcquireRe.ReplaceAllString(stripPreflightNegatedBinaryPhrases(goalWithoutURLs), " ")
+		softWeb = preflightPlatWebSoftRe.MatchString(strippedFetchAcquire)
+	}
 
 	if len(mentioned) == 0 {
 		return "", nil, softWeb
@@ -1128,16 +1141,21 @@ func extractPreflightTargets(goal, goalNoURL string, downloadURLs []string) []st
 	}
 
 	// 1. Reverse-DNS package identifiers (e.g. com.netease.cloudmusic, owasp.mstg.uncrackable2).
-	for _, pkgID := range preflightPkgIDRe.FindAllString(goalNoURL, -1) {
-		low := strings.ToLower(pkgID)
-		if preflightHasAnyPrefix(low, preflightIgnoredPkgPrefixes) {
-			continue
+	if strings.ContainsRune(goalNoURL, '.') {
+		for _, pkgID := range preflightPkgIDRe.FindAllString(goalNoURL, -1) {
+			low := strings.ToLower(pkgID)
+			if preflightHasAnyPrefix(low, preflightIgnoredPkgPrefixes) {
+				continue
+			}
+			addTarget(pkgID)
 		}
-		addTarget(pkgID)
 	}
 
 	// 2. Explicit package/binary filenames in goal and inside package download URLs.
 	extractFilenamesFrom := func(s string) {
+		if !strings.ContainsRune(s, '.') {
+			return
+		}
 		for _, m := range preflightFilenameRe.FindAllStringSubmatch(s, -1) {
 			if len(m) < 2 {
 				continue
@@ -1413,6 +1431,9 @@ func hitBoundaryWord(remLow string, prevWasASCII bool) bool {
 }
 
 func extractVerbGuidedTargetsEN(text string) []string {
+	if !strings.ContainsAny(text, " \t\n\r") {
+		return nil
+	}
 	var out []string
 	matches := preflightENVerbTargetRe.FindAllStringSubmatch(text, -1)
 	for _, m := range matches {

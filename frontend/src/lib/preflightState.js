@@ -1153,6 +1153,44 @@ export function buildPreflightResolutionPatch(action, res = null, opts = {}) {
   return base
 }
 
+export function resolveInitialPreflightWorkflowId({
+  workflowsList = [],
+  selectedWorkflowId = '',
+  workflowUserSelected = false,
+  manualOverridePlatform = '',
+  detectedPlatform = '',
+  intentRecommendedId = '',
+  topForDetectedPlatform = '',
+  recommendedWorkflowId = '',
+} = {}) {
+  const list = Array.isArray(workflowsList) ? workflowsList : []
+  const hasWorkflow = (id) => Boolean(id && list.some((w) => w?.id === id))
+  const cleanSelected = String(selectedWorkflowId || '').trim()
+  const validSelected = hasWorkflow(cleanSelected) ? cleanSelected : ''
+  const normManualPlat = String(manualOverridePlatform || '').trim().toLowerCase()
+  const normDetectedPlat = String(detectedPlatform || '').trim().toLowerCase()
+  const cleanIntentRec = String(intentRecommendedId || '').trim()
+  const validIntentRecId = hasWorkflow(cleanIntentRec) ? cleanIntentRec : ''
+  const cleanTopForPlat = String(topForDetectedPlatform || '').trim()
+  const cleanRecId = String(recommendedWorkflowId || '').trim()
+
+  const preserveManualOverride = Boolean(
+    workflowUserSelected &&
+      validSelected &&
+      (!normDetectedPlat || !normManualPlat || normManualPlat === normDetectedPlat),
+  )
+
+  return String(
+    (preserveManualOverride ? validSelected : '') ||
+      validIntentRecId ||
+      cleanTopForPlat ||
+      cleanSelected ||
+      cleanRecId ||
+      list[0]?.id ||
+      '',
+  ).trim()
+}
+
 /**
  * Derive a compact UI health badge for the Master Console / War-Room target APK chip.
  * Returns null when healthy or no target is bound.

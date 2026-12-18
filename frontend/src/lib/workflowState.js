@@ -2117,16 +2117,19 @@ function isDesktopPlatformFamily(plat) {
  */
 export function detectPlatformFromIntent(goal = '', targetPath = '', fallbackPlatform = '') {
   const rawGoal = String(goal || '').trim()
-  const lowGoal = rawGoal.toLowerCase()
-  const goalNoNeg = stripNegatedBinaryPhrases(lowGoal)
+  const urlRe = /https?:\/\/[^\s<>'"`)\]},;，。！？、）】》」』]+/gi
+  const rawUrls = rawGoal ? rawGoal.match(urlRe) || [] : []
+  const rawNoUrls = rawGoal ? rawGoal.replace(urlRe, ' ') : ''
+  const lowGoalNoUrls = rawNoUrls.toLowerCase()
+  const goalNoNeg = stripNegatedBinaryPhrases(lowGoalNoUrls)
 
   // 1. Explicit goal cues take highest priority so switching intent immediately re-routes
-  if (lowGoal) {
+  if (rawGoal) {
     // MiniApp cues (checked before generic WeChat / Android mentions)
     if (
-      /\.wxapkg(?:$|[/?#"'`)\]},;\s])/i.test(lowGoal) ||
-      /\b(?:wxapkg|miniapp|mini-app|miniprogram|wechat\s+mini)\b/i.test(lowGoal) ||
-      /(?:小程序|微信小游戏|app-service\.js)/i.test(rawGoal)
+      /\.wxapkg(?:$|[/?#"'`)\]},;\s])/i.test(lowGoalNoUrls) ||
+      /\b(?:wxapkg|miniapp|mini-app|miniprogram|wechat\s+mini)\b/i.test(lowGoalNoUrls) ||
+      /(?:小程序|微信小游戏|app-service\.js)/i.test(rawNoUrls)
     ) {
       return 'miniapp'
     }
@@ -2135,18 +2138,18 @@ export function detectPlatformFromIntent(goal = '', targetPath = '', fallbackPla
     if (
       /\.(?:exe|msi|dll|pdb)(?:$|[/?#"'`)\]},;\s])/i.test(goalNoNeg) ||
       /\b(?:windows|win32|win64|exe|msi|dll|pe32|pe64|pe|x64dbg|windbg|winapi)\b/i.test(goalNoNeg) ||
-      /(?:windows端|windows版|windows客户端|win端|win版|win客户端|pe文件)/i.test(rawGoal)
+      /(?:windows端|windows版|windows客户端|win端|win版|win客户端|pe文件)/i.test(rawNoUrls)
     ) {
       return 'windows'
     }
 
     // macOS cues (avoid matching "hmac", "macro", "machine")
     if (
-      /\.(?:dmg|pkg)(?:$|[/?#"'`)\]},;\s])/i.test(goalNoNeg) ||
+      /\.(?:dmg|pkg|dylib)(?:$|[/?#"'`)\]},;\s])/i.test(goalNoNeg) ||
       /(?:^|[\s"'`(/\\])[a-z0-9_-]+\.app(?:$|[\s/?#"'`)\]},;])/i.test(goalNoNeg) ||
-      /\b(?:macos|mac\s*os|osx|os\s*x|darwin|macbook|dmg|cocoa|appkit)\b/i.test(goalNoNeg) ||
+      /\b(?:macos|mac\s*os|osx|os\s*x|darwin|macbook|dmg|dylib|cocoa|appkit|codesign|otool)\b/i.test(goalNoNeg) ||
       /\bmac\s+(?:client|app|binary|desktop)\b/i.test(goalNoNeg) ||
-      /(?:mac端|mac版|mac客户端|mac应用|mac电脑|苹果电脑|macos端|macos版)/i.test(rawGoal)
+      /(?:mac端|mac版|mac客户端|mac应用|mac电脑|苹果电脑|macos端|macos版)/i.test(rawNoUrls)
     ) {
       return 'macos'
     }
@@ -2155,7 +2158,7 @@ export function detectPlatformFromIntent(goal = '', targetPath = '', fallbackPla
     if (
       /\.(?:asar|appimage|deb|rpm)(?:$|[/?#"'`)\]},;\s])/i.test(goalNoNeg) ||
       /\b(?:electron|asar|desktop|tauri|cef|pc\s*client)\b/i.test(goalNoNeg) ||
-      /(?:桌面端|桌面版|桌面应用|桌面客户端|电脑端|电脑版|pc端|pc客户端|pc版)/i.test(rawGoal)
+      /(?:桌面端|桌面版|桌面应用|桌面客户端|电脑端|电脑版|pc端|pc客户端|pc版)/i.test(rawNoUrls)
     ) {
       return 'desktop'
     }
@@ -2163,8 +2166,8 @@ export function detectPlatformFromIntent(goal = '', targetPath = '', fallbackPla
     // iOS cues
     if (
       /\.ipa(?:$|[/?#"'`)\]},;\s])/i.test(goalNoNeg) ||
-      /\b(?:ios|ipa|iphone|ipad|mach-o|macho|objc|objective-c|swift|dylib|jailbreak)\b/i.test(goalNoNeg) ||
-      /(?:苹果端|苹果版|苹果手机|info\.plist|ios端|ios版|ios客户端)/i.test(rawGoal)
+      /\b(?:ios|ipa|iphone|ipad|mach-o|macho|objc|objective-c|swift|jailbreak)\b/i.test(goalNoNeg) ||
+      /(?:苹果端|苹果版|苹果手机|info\.plist|ios端|ios版|ios客户端)/i.test(rawNoUrls)
     ) {
       return 'ios'
     }
@@ -2179,13 +2182,24 @@ export function detectPlatformFromIntent(goal = '', targetPath = '', fallbackPla
       return 'android'
     }
 
-    // Web / H5 / Binary-free traffic cues
+    // Web / H5 / Binary-free traffic cues (tested against URL-stripped text so hostnames like web.example.com do not match)
     if (
-      /\.(?:har|pcap|pcapng|saz)(?:$|[/?#"'`)\]},;\s])/i.test(lowGoal) ||
-      /\b(?:web|h5|browser|webapp|har|pcap|charles|mitm|burp|curl|webpack|website|binary-free)\b/i.test(lowGoal) ||
-      /(?:网页版|网页端|网页应用|浏览器|h5页面|h5端|前端js|纯流量|只有流量|只有截图|抓包|流量|无安装包|没有安装包)/i.test(rawGoal)
+      /\.(?:har|pcap|pcapng|saz)(?:$|[/?#"'`)\]},;\s])/i.test(lowGoalNoUrls) ||
+      /\b(?:web|h5|browser|webapp|har|pcap|charles|mitm|burp|curl|webpack|website|binary-free)\b/i.test(lowGoalNoUrls) ||
+      /(?:网页版|网页端|网页应用|浏览器|h5页面|h5端|前端js|纯流量|只有流量|只有截图|抓包|流量|无安装包|没有安装包)/i.test(rawNoUrls)
     ) {
       return 'web'
+    }
+
+    // Check embedded download URLs for package file extensions (aligned with Go router)
+    for (const rawUrl of rawUrls) {
+      const cleaned = rawUrl.replace(/[.,;:!?)\]}>"']+$/, '')
+      let urlPath = cleaned
+      try {
+        urlPath = new URL(cleaned).pathname || ''
+      } catch (_) {}
+      const urlPlat = inferDetectedPlatformFromPath(urlPath)
+      if (urlPlat) return urlPlat
     }
   }
 

@@ -15,13 +15,13 @@ var (
 	routerReverseDNSPkgRe   = regexp.MustCompile(`\b(?:com|org|net|cn|io|me|tv|cc|app|owasp|gov|edu|de|jp|kr|uk|fr|ru|in|sg|hk|tw)\.[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+\b`)
 	routerMacAppRe          = regexp.MustCompile(`(?i)(?:^|[\s/\\'"(\[])([A-Za-z0-9_\-]+\.app)(?:$|[\s'"\)\],.;，。！？])`)
 	routerENFetchAcquireRe  = regexp.MustCompile(`(?i)\bfetch\s+(?:the\s+)?(?:latest|newest|official|new|https?://|(?:[A-Za-z0-9_.\-]+\s+){0,3}(?:apk|xapk|apks|ipa|exe|msi|dmg|installer|package|binary|client|app|bundle|wxapkg|asar)|(?:com|org|net|cn|io|me|tv|cc|app|owasp)\.[A-Za-z0-9_.]+)`)
-	routerPlatMiniAppRe     = regexp.MustCompile(`(?i)(?:\.(?:wxapkg|ttapkg|qapkg)\b|\b(?:wxapkg|miniapp|mini-app|miniprogram|wxapp|v1mmwx)\b|微信小程序|支付宝小程序|抖音小程序|小程序|微信小游戏|app-service\.js)`)
-	routerPlatIOSRe         = regexp.MustCompile(`(?i)(?:\.(?:ipa|mobileconfig|plist|xcarchive)\b|\b(?:ipa|ios|iphone|ipad|mach-o|macho|objc|objective-c|swift|simctl|mobileconfig|plist|fairplay|class-dump)\b|苹果客户端|苹果app|苹果包|苹果版|苹果端|苹果|ios端|ios版|ios包|info\.plist)`)
-	routerPlatWindowsRe     = regexp.MustCompile(`(?i)(?:\.(?:exe|dll|msi|sys|ocx)\b|\b(?:windows|win32|win64|win10|win11|pe32|pe64|winhttp|wininet|x64dbg|exe|dll|msi)\b|pc端|pc版|电脑版|电脑客户端|windows客户端|windows版|windows端|pe文件|可执行程序)`)
-	routerPlatMacOSRe       = regexp.MustCompile(`(?i)(?:\.(?:dmg|pkg|dylib)\b|\b(?:macos|mac\s*os|osx|darwin|dmg|codesign|otool)\b|mac版|mac端|mac客户端|苹果电脑)`)
-	routerPlatDesktopRe     = regexp.MustCompile(`(?i)(?:\.(?:asar|appimage|deb|rpm)\b|\b(?:desktop|electron|asar|tauri|cef)\b|桌面端|桌面版|桌面客户端|桌面|pc客户端)`)
-	routerPlatAndroidRe     = regexp.MustCompile(`(?i)(?:\.(?:apk|xapk|apks|dex|so|aar)\b|\b(?:apk|xapk|apks|android|dex|smali|jadx|jni|unidbg|adb)\b|安卓版|安卓端|安卓|apk包)`)
-	routerPlatWebStrongRe   = regexp.MustCompile(`(?i)(?:\.(?:har|wasm)\b|\b(?:web|webapp|web\s+app|web\s+client|h5|browser\s+js|webpack|wasm|xhr|har|frontend\s+js)\b|网页版|网页端|网页|web端|h5页面|浏览器端|浏览器|前端js|前端|js逆向|网站|抓包流量|纯流量)`)
+	routerPlatMiniAppRe     = regexp.MustCompile(`(?:\.(?:wxapkg|ttapkg|qapkg)\b|\b(?:wxapkg|miniapp|mini-app|miniprogram|wxapp|v1mmwx)\b|微信小程序|支付宝小程序|抖音小程序|小程序|微信小游戏|app-service\.js)`)
+	routerPlatIOSRe         = regexp.MustCompile(`(?:\.(?:ipa|mobileconfig|plist|xcarchive)\b|\b(?:ipa|ios|iphone|ipad|mach-o|macho|objc|objective-c|swift|simctl|mobileconfig|plist|fairplay|class-dump)\b|苹果客户端|苹果app|苹果包|苹果版|苹果端|苹果手机|ios端|ios版|ios包|info\.plist)`)
+	routerPlatWindowsRe     = regexp.MustCompile(`(?:\.(?:exe|dll|msi|sys|ocx)\b|\b(?:windows|win32|win64|win10|win11|pe32|pe64|winhttp|wininet|x64dbg|exe|dll|msi)\b|pc端|pc版|电脑版|电脑客户端|windows客户端|windows版|windows端|pe文件|可执行程序)`)
+	routerPlatMacOSRe       = regexp.MustCompile(`(?:\.(?:dmg|pkg|dylib)\b|\b(?:macos|mac\s*os|osx|darwin|dmg|dylib|codesign|otool)\b|mac版|mac端|mac客户端|苹果电脑)`)
+	routerPlatDesktopRe     = regexp.MustCompile(`(?:\.(?:asar|appimage|deb|rpm)\b|\b(?:desktop|electron|asar|tauri|cef)\b|桌面端|桌面版|桌面客户端|桌面|pc客户端)`)
+	routerPlatAndroidRe     = regexp.MustCompile(`(?:\.(?:apk|xapk|apks|dex|so|aar)\b|\b(?:apk|xapk|apks|android|dex|smali|jadx|jni|unidbg|adb)\b|安卓版|安卓端|安卓|apk包)`)
+	routerPlatWebStrongRe   = regexp.MustCompile(`(?:\.(?:har|wasm)\b|\b(?:web|webapp|web\s+app|web\s+client|h5|browser\s+js|webpack|wasm|xhr|har|frontend\s+js)\b|网页版|网页端|网页|web端|h5页面|浏览器端|浏览器|前端js|前端|js逆向|网站|抓包流量|纯流量)`)
 	routerPlatWebSoftWordRe = regexp.MustCompile(`(?i)\b(?:cookie|fetch|traffic|pcap|charles|mitm|burp|curl|screenshot|screenshots)\b`)
 )
 
@@ -309,18 +309,20 @@ func detectStrongPlatformFromGoal(goal string) (string, []string) {
 		}
 	}
 
-	// Priority order: miniapp -> ios -> windows -> macos -> desktop -> android -> web.
+	// Priority order: miniapp -> macos -> windows -> ios -> desktop -> android -> web.
 	if routerPlatMiniAppRe.MatchString(cleanText) {
 		add("miniapp")
 	}
-	if routerPlatIOSRe.MatchString(cleanText) {
-		add("ios")
+	if routerPlatMacOSRe.MatchString(cleanText) || (strings.Contains(cleanText, ".app") && hasRouterNonReverseDNSMacApp(rawNoURLs)) {
+		add("macos")
 	}
-	if routerPlatWindowsRe.MatchString(cleanText) {
+	// Strip "苹果电脑" before testing generic Chinese "电脑版"/"电脑客户端" cues so macOS prompts never match windows.
+	winCleanText := strings.ReplaceAll(cleanText, "苹果电脑", " ")
+	if routerPlatWindowsRe.MatchString(winCleanText) {
 		add("windows")
 	}
-	if routerPlatMacOSRe.MatchString(cleanText) || hasRouterNonReverseDNSMacApp(rawNoURLs) {
-		add("macos")
+	if routerPlatIOSRe.MatchString(cleanText) {
+		add("ios")
 	}
 	if routerPlatDesktopRe.MatchString(cleanText) {
 		add("desktop")

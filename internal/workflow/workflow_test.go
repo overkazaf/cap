@@ -1,0 +1,993 @@
+package workflow
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+	"unicode"
+)
+
+func containsGraphicalEmoji(s string) bool {
+	for _, r := range s {
+		switch {
+		case r >= 0x1F300 && r <= 0x1FAFF:
+			return true
+		case r >= 0x2600 && r <= 0x27BF:
+			return true
+		case r == 0xFE0F || r == 0x200D:
+			return true
+		case unicode.Is(unicode.So, r) && r > 0x2000:
+			return true
+		}
+	}
+	return false
+}
+
+func TestBuiltinPresetsValidationAndLayout(t *testing.T) {
+	presets := BuiltinPresets()
+	if len(presets) != 6 {
+		t.Fatalf("expected 6 built-in presets, got %d", len(presets))
+	}
+
+	expectedIDs := map[string]int{
+		PresetAndroidOneShotSign:    3,
+		PresetAndroidHardenedHybrid: 4,
+		PresetDesktopPEASAR:         3,
+		PresetIOSMachOProtocol:      3,
+		PresetMiniAppWXAPKG:         3,
+		PresetTrafficProtocolDirect: 3,
+	}
+
+	seenIDs := make(map[string]bool)
+	for _, p := range presets {
+		if seenIDs[p.ID] {
+			t.Fatalf("duplicate preset ID %q", p.ID)
+		}
+		seenIDs[p.ID] = true
+
+		wantMaxIter, ok := expectedIDs[p.ID]
+		if !ok {
+			t.Fatalf("unexpected preset ID %q", p.ID)
+		}
+		if !p.Builtin {
+			t.Errorf("preset %q must have Builtin=true", p.ID)
+		}
+		if !p.LoopPolicy.Enabled || p.LoopPolicy.MaxIterations != wantMaxIter {
+			t.Errorf("preset %q loop policy = %+v, want enabled with max_iterations=%d", p.ID, p.LoopPolicy, wantMaxIter)
+		}
+		if err := ValidateWorkflow(&p); err != nil {
+			t.Errorf("preset %q failed ValidateWorkflow: %v", p.ID, err)
+		}
+
+		// Verify horizontal non-overlapping layout and zero emojis.
+		if containsGraphicalEmoji(p.Name) || containsGraphicalEmoji(p.Description) || containsGraphicalEmoji(p.LoopPolicy.FeedbackPrompt) {
+			t.Errorf("preset %q contains forbidden emoji/pictograph symbol", p.ID)
+		}
+		prevX := -1.0
+		for _, n := range p.Nodes {
+			if n.X <= prevX {
+				t.Errorf("preset %q node %q has non-increasing X=%.1f (prev=%.1f)", p.ID, n.ID, n.X, prevX)
+			}
+			prevX = n.X
+			if containsGraphicalEmoji(n.Label) || containsGraphicalEmoji(n.Prompt) {
+				t.Errorf("preset %q node %q contains forbidden emoji/pictograph", p.ID, n.ID)
+			}
+		}
+
+		loopBackCount := 0
+		for _, e := range p.Edges {
+			if containsGraphicalEmoji(e.Label) {
+				t.Errorf("preset %q edge %q contains forbidden emoji/pictograph", p.ID, e.ID)
+			}
+			if e.Kind == EdgeKindLoopBack {
+				loopBackCount++
+			}
+		}
+		if loopBackCount == 0 {
+			t.Errorf("preset %q must have at least one loop_back edge", p.ID)
+		}
+
+		// Verify JSON snake_case round-trip.
+		raw, err := json.Marshal(p)
+		if err != nil {
+			t.Fatalf("marshal preset %q: %v", p.ID, err)
+		}
+		if !strings.Contains(string(raw), `"loop_policy"`) || !strings.Contains(string(raw), `"max_iterations"`) || !strings.Contains(string(raw), `"allow_intel"`) {
+			t.Errorf("preset %q JSON missing expected snake_case keys: %s", p.ID, string(raw))
+		}
+		var decoded WorkflowDef
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unmarshal preset %q: %v", p.ID, err)
+		}
+		if decoded.ID != p.ID || len(decoded.Nodes) != len(p.Nodes) || len(decoded.Edges) != len(p.Edges) {
+			t.Errorf("preset %q JSON round-trip mismatch", p.ID)
+		}
+	}
+}
+
+func TestValidateWorkflowRejectsInvalidInputsAndClampsLoopPolicy(t *testing.T) {
+	base := func() WorkflowDef {
+		return WorkflowDef{
+			ID:   "wf-custom-valid",
+			Name: "Valid Flow",
+			LoopPolicy: WorkflowLoopPolicy{
+				Enabled:       true,
+				MaxIterations: 3,
+			},
+			Nodes: []WorkflowNode{
+				{ID: "n1", Kind: NodeKindIntentGate, Label: "Gate"},
+				{ID: "n2", Kind: NodeKindVerifyParity, Label: "Verify"},
+			},
+			Edges: []WorkflowEdge{
+				{ID: "e1", Source: "n1", Target: "n2", Kind: EdgeKindForward},
+			},
+		}
+	}
+
+	// Valid + clamp MaxIterations > 8 down to 8.
+	d := base()
+	d.LoopPolicy.MaxIterations = 42
+	if err := ValidateWorkflow(&d); err != nil {
+		t.Fatalf("expected valid def, got %v", err)
+	}
+	if d.LoopPolicy.MaxIterations != MaxLoopIterations {
+		t.Fatalf("expected MaxIterations clamped to %d, got %d", MaxLoopIterations, d.LoopPolicy.MaxIterations)
+	}
+
+	// Clamp negative MaxIterations to 1.
+	d = base()
+	d.LoopPolicy.MaxIterations = -3
+	if err := ValidateWorkflow(&d); err != nil {
+		t.Fatalf("expected valid def, got %v", err)
+	}
+	if d.LoopPolicy.MaxIterations != MinLoopIterations {
+		t.Fatalf("expected MaxIterations clamped to %d, got %d", MinLoopIterations, d.LoopPolicy.MaxIterations)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*WorkflowDef)
+	}{
+		{"empty name", func(w *WorkflowDef) { w.Name = "   " }},
+		{"zero nodes", func(w *WorkflowDef) { w.Nodes = nil; w.Edges = nil }},
+		{"too many nodes", func(w *WorkflowDef) {
+			w.Nodes = make([]WorkflowNode, 21)
+			for i := range w.Nodes {
+				w.Nodes[i] = WorkflowNode{ID: "n" + string(rune('a'+i)), Kind: NodeKindStaticRE, Label: "Step"}
+			}
+			w.Edges = nil
+		}},
+		{"duplicate node ID", func(w *WorkflowDef) {
+			w.Nodes[1].ID = "n1"
+		}},
+		{"invalid node kind", func(w *WorkflowDef) {
+			w.Nodes[0].Kind = "bogus_kind"
+		}},
+		{"dangling edge source", func(w *WorkflowDef) {
+			w.Edges[0].Source = "missing"
+		}},
+		{"dangling edge target", func(w *WorkflowDef) {
+			w.Edges[0].Target = "missing"
+		}},
+		{"forward self-edge", func(w *WorkflowDef) {
+			w.Edges[0].Target = w.Edges[0].Source
+		}},
+		{"path traversal workflow id", func(w *WorkflowDef) {
+			w.ID = "../escape"
+		}},
+		{"slash workflow id", func(w *WorkflowDef) {
+			w.ID = "sub/dir"
+		}},
+		{"invalid edge kind", func(w *WorkflowDef) {
+			w.Edges[0].Kind = "sideways"
+		}},
+		{"invalid edge condition", func(w *WorkflowDef) {
+			w.Edges[0].Condition = "when_moon_full"
+		}},
+		{"invalid exit condition", func(w *WorkflowDef) {
+			w.LoopPolicy.ExitCondition = "unknown_exit"
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := base()
+			tc.mutate(&w)
+			if err := ValidateWorkflow(&w); err == nil {
+				t.Fatalf("expected ValidateWorkflow to reject case %q", tc.name)
+			}
+		})
+	}
+}
+
+func TestStoreCustomCRUDClonePersistenceAndOrphanRecovery(t *testing.T) {
+	dir := t.TempDir()
+	st, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	if got := len(st.ListDefs()); got != 6 {
+		t.Fatalf("expected 6 initial builtin defs, got %d", got)
+	}
+
+	// 1. Deleting a builtin is rejected cleanly.
+	if err := st.DeleteDef(PresetAndroidOneShotSign); err == nil {
+		t.Fatal("expected deleting builtin preset to return an error")
+	}
+	if err := st.DeleteDef("../evil"); err == nil {
+		t.Fatal("expected deleting path-traversal ID to return an error")
+	}
+
+	// 2. Clone a builtin preset into a custom workflow.
+	cloned, err := st.CloneDef(PresetAndroidHardenedHybrid, "Custom VMP Flow")
+	if err != nil {
+		t.Fatalf("CloneDef: %v", err)
+	}
+	if cloned.Builtin || cloned.ID == PresetAndroidHardenedHybrid || cloned.Name != "Custom VMP Flow" {
+		t.Fatalf("unexpected cloned def: %+v", cloned)
+	}
+	defFile := filepath.Join(dir, "workflows", "defs", cloned.ID+".json")
+	if _, statErr := os.Stat(defFile); statErr != nil {
+		t.Fatalf("expected custom def JSON on disk at %s: %v", defFile, statErr)
+	}
+
+	// 3. Edit and save the custom workflow -> version bumps cleanly.
+	cloned.Description = "Updated custom description"
+	saved, err := st.SaveDef(*cloned)
+	if err != nil {
+		t.Fatalf("SaveDef update: %v", err)
+	}
+	if saved.Version != 2 || saved.CreatedAt != cloned.CreatedAt {
+		t.Fatalf("expected version 2 with preserved CreatedAt, got v=%d created=%q", saved.Version, saved.CreatedAt)
+	}
+
+	// 4. Editing a builtin via SaveDef creates an override copy and leaves builtin intact.
+	builtinDef, err := st.GetDef(PresetDesktopPEASAR)
+	if err != nil {
+		t.Fatalf("GetDef builtin: %v", err)
+	}
+	builtinDef.Name = "My Desktop Override"
+	overrideCopy, err := st.SaveDef(*builtinDef)
+	if err != nil {
+		t.Fatalf("SaveDef builtin override: %v", err)
+	}
+	if overrideCopy.ID == PresetDesktopPEASAR || overrideCopy.Builtin {
+		t.Fatalf("expected override copy to have custom non-builtin ID, got %+v", overrideCopy)
+	}
+	stillBuiltin, err := st.GetDef(PresetDesktopPEASAR)
+	if err != nil || !stillBuiltin.Builtin || stillBuiltin.Name == "My Desktop Override" {
+		t.Fatalf("expected original builtin to remain immutable, got %+v err=%v", stillBuiltin, err)
+	}
+
+	// 5. Persist orphaned running & looping runs and verify reload normalizes them to cancelled.
+	orphanRunning := &WorkflowRun{
+		ID:         "wfr-orphan-running",
+		WorkflowID: PresetAndroidOneShotSign,
+		Status:     RunStatusRunning,
+		NodeStates: map[string]*WorkflowNodeRunState{
+			"static_re": {NodeID: "static_re", Status: NodeStatusRunning, Iteration: 1, Artifacts: []string{}},
+		},
+		Iterations: []WorkflowIterationLog{},
+		StartedAt:  "2026-01-01T00:00:00Z",
+		UpdatedAt:  "2026-01-01T00:00:05Z",
+	}
+	orphanLooping := &WorkflowRun{
+		ID:         "wfr-orphan-looping",
+		WorkflowID: PresetAndroidOneShotSign,
+		Status:     RunStatusLooping,
+		NodeStates: map[string]*WorkflowNodeRunState{
+			"verify_parity": {NodeID: "verify_parity", Status: NodeStatusLooping, Iteration: 2, Artifacts: []string{}},
+		},
+		Iterations: []WorkflowIterationLog{},
+		StartedAt:  "2026-01-01T00:01:00Z",
+		UpdatedAt:  "2026-01-01T00:01:05Z",
+	}
+	if err := st.SaveRun(orphanRunning); err != nil {
+		t.Fatalf("SaveRun orphanRunning: %v", err)
+	}
+	if err := st.SaveRun(orphanLooping); err != nil {
+		t.Fatalf("SaveRun orphanLooping: %v", err)
+	}
+
+	// Reload store from disk.
+	reloaded, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("reload NewStore: %v", err)
+	}
+	if got := len(reloaded.ListDefs()); got != 8 { // 6 builtins + 2 custom
+		t.Fatalf("expected 8 defs after reload, got %d", got)
+	}
+	gotRun1, err := reloaded.GetRun("wfr-orphan-running")
+	if err != nil || gotRun1.Status != RunStatusCancelled {
+		t.Fatalf("expected orphanRunning normalized to cancelled, got %+v err=%v", gotRun1, err)
+	}
+	if gotRun1.NodeStates["static_re"].Status != NodeStatusSkipped {
+		t.Fatalf("expected orphan running node normalized to skipped, got %q", gotRun1.NodeStates["static_re"].Status)
+	}
+	gotRun2, err := reloaded.GetRun("wfr-orphan-looping")
+	if err != nil || gotRun2.Status != RunStatusCancelled {
+		t.Fatalf("expected orphanLooping normalized to cancelled, got %+v err=%v", gotRun2, err)
+	}
+
+	// 6. Delete custom workflow removes JSON file.
+	if err := reloaded.DeleteDef(cloned.ID); err != nil {
+		t.Fatalf("DeleteDef custom: %v", err)
+	}
+	if _, statErr := os.Stat(defFile); !os.IsNotExist(statErr) {
+		t.Fatalf("expected deleted custom workflow JSON removed from disk")
+	}
+}
+
+func TestRouterAccuracyAcrossAllSixDomains(t *testing.T) {
+	defs := BuiltinPresets()
+
+	tests := []struct {
+		name         string
+		intentKind   string
+		platform     string
+		goal         string
+		hasHardening bool
+		wantTopID    string
+	}{
+		{
+			name:       "android default oneshot sign",
+			intentKind: "analyze_existing",
+			platform:   "android",
+			goal:       "Reverse the request sign parameter in this Android APK",
+			wantTopID:  PresetAndroidOneShotSign,
+		},
+		{
+			name:         "android hardened flag",
+			intentKind:   "analyze_existing",
+			platform:     "android",
+			goal:         "Restore libsign.so algorithm",
+			hasHardening: true,
+			wantTopID:    PresetAndroidHardenedHybrid,
+		},
+		{
+			name:       "android hardened keywords zh+en",
+			intentKind: "analyze_existing",
+			platform:   "android",
+			goal:       "这个APK有VMP加固和OLLVM混淆，请用Frida hook和Unidbg还原签名",
+			wantTopID:  PresetAndroidHardenedHybrid,
+		},
+		{
+			name:       "desktop electron asar & exe",
+			intentKind: "analyze_existing",
+			platform:   "windows",
+			goal:       "Analyze Electron app.asar and Windows PE exe signing routine",
+			wantTopID:  PresetDesktopPEASAR,
+		},
+		{
+			name:       "desktop macos cue without platform",
+			intentKind: "analyze_existing",
+			platform:   "",
+			goal:       "Inspect macOS desktop client Electron ASAR bundle crypto",
+			wantTopID:  PresetDesktopPEASAR,
+		},
+		{
+			name:       "ios ipa mach-o",
+			intentKind: "analyze_existing",
+			platform:   "ios",
+			goal:       "Reverse iOS IPA Mach-O ObjC signing protocol",
+			wantTopID:  PresetIOSMachOProtocol,
+		},
+		{
+			name:       "miniapp wxapkg",
+			intentKind: "analyze_existing",
+			platform:   "miniapp",
+			goal:       "解包微信小程序wxapkg并还原JS签名算法",
+			wantTopID:  PresetMiniAppWXAPKG,
+		},
+		{
+			name:       "traffic and screenshot without binary",
+			intentKind: "research_only",
+			platform:   "",
+			goal:       "没有安装包，只有抓包HAR流量和截图，帮我直接还原接口签名",
+			wantTopID:  PresetTrafficProtocolDirect,
+		},
+		{
+			name:       "short token boundary avoids false pe match",
+			intentKind: "analyze_existing",
+			platform:   "android",
+			goal:       "Open type-safe API sign helper in Android APK",
+			wantTopID:  PresetAndroidOneShotSign,
+		},
+		{
+			name:       "empty cues default to android oneshot",
+			intentKind: "",
+			platform:   "",
+			goal:       "",
+			wantTopID:  PresetAndroidOneShotSign,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			recs := RecommendWorkflows(defs, tc.intentKind, tc.platform, tc.goal, tc.hasHardening)
+			if len(recs) != len(defs) {
+				t.Fatalf("expected %d recommendations, got %d", len(defs), len(recs))
+			}
+			if recs[0].WorkflowID != tc.wantTopID {
+				t.Fatalf("top recommendation = %s (score=%d, reason=%q), want %s; all=%+v",
+					recs[0].WorkflowID, recs[0].Score, recs[0].Reason, tc.wantTopID, recs)
+			}
+			if !recs[0].LoopCapable {
+				t.Errorf("expected preset %s to be LoopCapable=true", recs[0].WorkflowID)
+			}
+		})
+	}
+
+	// Custom workflow with matching keywords surfaces to top.
+	custom := BuiltinPresets()[0].Clone()
+	custom.ID = "wf-custom-cloudmusic"
+	custom.Name = "NetEase CloudMusic EAPI Sign"
+	custom.Description = "Specialized workflow for CloudMusic EAPI AES-ECB signing"
+	custom.Builtin = false
+	withCustom := append(defs, custom)
+	recs := RecommendWorkflows(withCustom, "analyze_existing", "android", "Reverse NetEase CloudMusic EAPI sign", false)
+	if recs[0].WorkflowID != "wf-custom-cloudmusic" {
+		t.Fatalf("expected custom matching workflow first, got %s (score=%d) vs custom", recs[0].WorkflowID, recs[0].Score)
+	}
+}
+
+func TestRunnerMultiIterationSelfLoopConvergence(t *testing.T) {
+	dir := t.TempDir()
+
+	var evMu sync.Mutex
+	var events []WorkflowRunEvent
+	emit := func(ev WorkflowRunEvent) {
+		evMu.Lock()
+		events = append(events, ev)
+		evMu.Unlock()
+	}
+
+	var execMu sync.Mutex
+	var execTrace []string
+	var staticDirectives []string
+
+	executor := NodeExecutorFunc(func(ctx context.Context, run *WorkflowRun, node WorkflowNode, iteration int, feedbackDirective string) (NodeExecOutcome, error) {
+		execMu.Lock()
+		execTrace = append(execTrace, node.ID+"#"+string(rune('0'+iteration)))
+		if node.ID == "static_re" {
+			staticDirectives = append(staticDirectives, feedbackDirective)
+		}
+		execMu.Unlock()
+
+		switch node.ID {
+		case "intent_gate":
+			return NodeExecOutcome{Passed: true, Summary: "Target APK validated", Confidence: 0.95}, nil
+		case "intel_search":
+			return NodeExecOutcome{Passed: true, Summary: "Found 2 GitHub leads", EvidenceCount: 2, Artifacts: []string{"https://example.com/lead"}}, nil
+		case "static_re":
+			if iteration == 1 {
+				return NodeExecOutcome{
+					Passed:        true,
+					Summary:       "Initial JADX scan complete",
+					EvidenceCount: 3,
+					Artifacts:     []string{"static/SignV1.java"},
+					SwarmLaneID:   "static-analyst",
+					SessionID:     "swm-test-1",
+				}, nil
+			}
+			return NodeExecOutcome{
+				Passed:        true,
+				Summary:       "Found hidden salt suffix v2 in libsign.so",
+				EvidenceCount: 5,
+				Artifacts:     []string{"static/libsign_salt_v2.txt"},
+				SwarmLaneID:   "static-analyst",
+				SessionID:     "swm-test-1",
+			}, nil
+		case "restore_algo":
+			return NodeExecOutcome{
+				Passed:        true,
+				Summary:       "Generated clean-room signer",
+				EvidenceCount: 2,
+				Artifacts:     []string{"workspace/signer.py"},
+				SwarmLaneID:   "algo-restorer",
+			}, nil
+		case "verify_parity":
+			if iteration == 1 {
+				return NodeExecOutcome{
+					Passed:        false,
+					GoalAchieved:  false,
+					Confidence:    0.35,
+					Summary:       "Parity mismatch on sample #1",
+					Error:         "digest mismatch at byte 0",
+					Reflection:    "Missing hidden salt suffix v2 from native JNI helper",
+					EvidenceCount: 1,
+					SwarmLaneID:   "algo-restorer",
+				}, nil
+			}
+			return NodeExecOutcome{
+				Passed:        true,
+				GoalAchieved:  true,
+				Confidence:    0.99,
+				Summary:       "100% byte-for-byte parity verified",
+				EvidenceCount: 4,
+				Artifacts:     []string{"workspace/parity_pass.json"},
+				SwarmLaneID:   "algo-restorer",
+			}, nil
+		case "publish_gateway":
+			return NodeExecOutcome{
+				Passed:       true,
+				GoalAchieved: true,
+				Summary:      "Published /gw/sign route",
+				Artifacts:    []string{"deploy/docker-compose.yml"},
+				SwarmLaneID:  "service-deployer",
+			}, nil
+		default:
+			return NodeExecOutcome{Passed: true}, nil
+		}
+	})
+
+	mgr, err := NewManager(dir, executor, emit)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+
+	started, err := mgr.StartRun(context.Background(), StartRunRequest{
+		WorkflowID: PresetAndroidOneShotSign,
+		Goal:       "Restore Android sign algorithm",
+		Platform:   "android",
+		CaseID:     "case-loop-1",
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	finalRun, done := mgr.WaitRun(started.ID, 5*time.Second)
+	if !done {
+		t.Fatal("timed out waiting for self-looping workflow run")
+	}
+
+	if finalRun.Status != RunStatusCompleted {
+		t.Fatalf("expected status=%s, got %s", RunStatusCompleted, finalRun.Status)
+	}
+	if !finalRun.GoalAchieved {
+		t.Fatal("expected GoalAchieved=true after iteration 2 convergence")
+	}
+	if finalRun.CurrentIteration != 2 {
+		t.Fatalf("expected CurrentIteration=2, got %d", finalRun.CurrentIteration)
+	}
+	if finalRun.SessionID != "swm-test-1" {
+		t.Fatalf("expected SessionID propagated, got %q", finalRun.SessionID)
+	}
+	if len(finalRun.Iterations) != 1 {
+		t.Fatalf("expected 1 iteration log entry, got %d", len(finalRun.Iterations))
+	}
+	iterLog := finalRun.Iterations[0]
+	if iterLog.Iteration != 1 || iterLog.TriggerNodeID != "verify_parity" || iterLog.LoopBackToID != "static_re" {
+		t.Fatalf("unexpected iteration log: %+v", iterLog)
+	}
+	if !strings.Contains(iterLog.FailureSummary, "Missing hidden salt suffix v2") {
+		t.Fatalf("expected FailureSummary to include reflection, got %q", iterLog.FailureSummary)
+	}
+	if !strings.Contains(iterLog.NextDirective, "static/SignV1.java") || !strings.Contains(iterLog.NextDirective, "Parity verification failed") {
+		t.Fatalf("expected NextDirective to include prior artifacts and policy guidance, got %q", iterLog.NextDirective)
+	}
+
+	// Verify intent_gate and intel_search ran once, while static_re..verify_parity ran twice, and publish_gateway ran once after convergence.
+	wantTrace := []string{
+		"intent_gate#1",
+		"intel_search#1",
+		"static_re#1",
+		"restore_algo#1",
+		"verify_parity#1",
+		"static_re#2",
+		"restore_algo#2",
+		"verify_parity#2",
+		"publish_gateway#2",
+	}
+	if strings.Join(execTrace, ",") != strings.Join(wantTrace, ",") {
+		t.Fatalf("execution trace mismatch:\ngot:  %v\nwant: %v", execTrace, wantTrace)
+	}
+	if len(staticDirectives) != 2 || staticDirectives[0] != "" || !strings.Contains(staticDirectives[1], "Missing hidden salt suffix v2") {
+		t.Fatalf("expected iteration 2 static_re directive to carry iteration 1 reflection, got %#v", staticDirectives)
+	}
+
+	// Verify event stream includes run_started, iteration_loop, run_completed.
+	evMu.Lock()
+	var seenStart, seenLoop, seenComplete bool
+	for _, ev := range events {
+		switch ev.Type {
+		case EventRunStarted:
+			seenStart = true
+		case EventIterationLoop:
+			seenLoop = true
+		case EventRunCompleted:
+			seenComplete = true
+		}
+	}
+	evMu.Unlock()
+	if !seenStart || !seenLoop || !seenComplete {
+		t.Fatalf("missing expected lifecycle events: start=%v loop=%v complete=%v", seenStart, seenLoop, seenComplete)
+	}
+
+	// Verify persisted on disk.
+	persisted, err := mgr.Store().GetRun(finalRun.ID)
+	if err != nil || persisted.Status != RunStatusCompleted || !persisted.GoalAchieved {
+		t.Fatalf("persisted run mismatch: %+v err=%v", persisted, err)
+	}
+}
+
+func TestRunnerMaxIterationsExhaustion(t *testing.T) {
+	dir := t.TempDir()
+	var verifyCalls atomic.Int32
+	var publishCalls atomic.Int32
+
+	executor := NodeExecutorFunc(func(ctx context.Context, run *WorkflowRun, node WorkflowNode, iteration int, feedbackDirective string) (NodeExecOutcome, error) {
+		switch node.ID {
+		case "verify_parity":
+			verifyCalls.Add(1)
+			return NodeExecOutcome{
+				Passed:       false,
+				GoalAchieved: false,
+				Error:        "persistent parity mismatch",
+				Reflection:   "still diverging",
+			}, nil
+		case "publish_gateway":
+			publishCalls.Add(1)
+			return NodeExecOutcome{Passed: true}, nil
+		default:
+			return NodeExecOutcome{Passed: true, Summary: "ok"}, nil
+		}
+	})
+
+	mgr, err := NewManager(dir, executor, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+
+	started, err := mgr.StartRun(context.Background(), StartRunRequest{
+		WorkflowID:    PresetAndroidOneShotSign,
+		Goal:          "Test max iteration cap",
+		MaxIterations: 3,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	finalRun, done := mgr.WaitRun(started.ID, 5*time.Second)
+	if !done {
+		t.Fatal("timed out waiting for exhausted workflow run")
+	}
+	if finalRun.Status != RunStatusFailed {
+		t.Fatalf("expected status=%s, got %s", RunStatusFailed, finalRun.Status)
+	}
+	if finalRun.GoalAchieved {
+		t.Fatal("expected GoalAchieved=false when max iterations exhausted")
+	}
+	if verifyCalls.Load() != 3 {
+		t.Fatalf("expected verify_parity called 3 times, got %d", verifyCalls.Load())
+	}
+	if publishCalls.Load() != 0 {
+		t.Fatalf("expected publish_gateway skipped on failure, called %d times", publishCalls.Load())
+	}
+	if len(finalRun.Iterations) != 2 {
+		t.Fatalf("expected 2 loop-back logs for 3 total iterations, got %d", len(finalRun.Iterations))
+	}
+	if finalRun.NodeStates["publish_gateway"].Status != NodeStatusSkipped {
+		t.Fatalf("expected publish_gateway status=skipped, got %q", finalRun.NodeStates["publish_gateway"].Status)
+	}
+}
+
+func TestRunnerCancellation(t *testing.T) {
+	dir := t.TempDir()
+	entered := make(chan struct{})
+
+	executor := NodeExecutorFunc(func(ctx context.Context, run *WorkflowRun, node WorkflowNode, iteration int, feedbackDirective string) (NodeExecOutcome, error) {
+		if node.ID == "intel_search" {
+			close(entered)
+			<-ctx.Done()
+			return NodeExecOutcome{Passed: false, Error: ctx.Err().Error()}, ctx.Err()
+		}
+		return NodeExecOutcome{Passed: true, Summary: "ok"}, nil
+	})
+
+	var cancelEventSeen atomic.Bool
+	mgr, err := NewManager(dir, executor, func(ev WorkflowRunEvent) {
+		if ev.Type == EventRunCancelled {
+			cancelEventSeen.Store(true)
+		}
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+
+	started, err := mgr.StartRun(context.Background(), StartRunRequest{
+		WorkflowID: PresetAndroidOneShotSign,
+		Goal:       "Test cancellation",
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for node to start")
+	}
+
+	if !mgr.CancelRun(started.ID) {
+		t.Fatal("expected CancelRun to return true for active run")
+	}
+
+	finalRun, done := mgr.WaitRun(started.ID, 3*time.Second)
+	if !done {
+		t.Fatal("timed out waiting for cancelled run to exit")
+	}
+	if finalRun.Status != RunStatusCancelled {
+		t.Fatalf("expected status=%s, got %s", RunStatusCancelled, finalRun.Status)
+	}
+	if !cancelEventSeen.Load() {
+		t.Fatal("expected EventRunCancelled to be emitted")
+	}
+}
+
+func TestRunnerSteerAndRerunFromNode(t *testing.T) {
+	dir := t.TempDir()
+
+	gateEntered := make(chan struct{})
+	gateRelease := make(chan struct{})
+	var mu sync.Mutex
+	seenDirectives := make(map[string]string)
+	var execLog []string
+	var failRestoreOnce atomic.Bool
+	failRestoreOnce.Store(true)
+
+	executor := NodeExecutorFunc(func(ctx context.Context, run *WorkflowRun, node WorkflowNode, iteration int, feedbackDirective string) (NodeExecOutcome, error) {
+		mu.Lock()
+		execLog = append(execLog, run.ID+":"+node.ID)
+		seenDirectives[run.ID+":"+node.ID] = feedbackDirective
+		mu.Unlock()
+
+		switch node.ID {
+		case "intent_gate":
+			select {
+			case <-gateEntered:
+			default:
+				close(gateEntered)
+			}
+			select {
+			case <-gateRelease:
+			case <-ctx.Done():
+				return NodeExecOutcome{}, ctx.Err()
+			}
+			return NodeExecOutcome{Passed: true, Summary: "Gate ok", Artifacts: []string{"gate.json"}}, nil
+		case "intel_search":
+			return NodeExecOutcome{Passed: true, Summary: "Intel ok", Artifacts: []string{"intel.json"}}, nil
+		case "static_re":
+			return NodeExecOutcome{Passed: true, Summary: "Static mapped JNI_OnLoad", Artifacts: []string{"static_map.json"}}, nil
+		case "restore_algo":
+			if failRestoreOnce.Swap(false) {
+				return NodeExecOutcome{Passed: false, Error: "signer syntax error"}, errors.New("signer syntax error")
+			}
+			return NodeExecOutcome{Passed: true, Summary: "Restored AES-CBC signer", Artifacts: []string{"signer_aes.py"}}, nil
+		case "verify_parity":
+			return NodeExecOutcome{Passed: true, GoalAchieved: true, Confidence: 0.97, Summary: "Parity passed"}, nil
+		case "publish_gateway":
+			return NodeExecOutcome{Passed: true, GoalAchieved: true, Summary: "Gateway ready"}, nil
+		default:
+			return NodeExecOutcome{Passed: true}, nil
+		}
+	})
+
+	mgr, err := NewManager(dir, executor, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+
+	var steerHookCalled atomic.Bool
+	mgr.SetOnSteer(func(run *WorkflowRun, nodeID, directive string) {
+		if nodeID == "static_re" && strings.Contains(directive, "JNI_OnLoad") {
+			steerHookCalled.Store(true)
+		}
+	})
+
+	// 1. Start run #1 and steer static_re mid-flight while intent_gate is executing.
+	run1, err := mgr.StartRun(context.Background(), StartRunRequest{
+		WorkflowID: PresetAndroidOneShotSign,
+		Goal:       "Steer and rerun test",
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+
+	select {
+	case <-gateEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for intent_gate")
+	}
+
+	if _, err := mgr.SteerNode(run1.ID, "static_re", "focus on JNI_OnLoad table"); err != nil {
+		t.Fatalf("SteerNode: %v", err)
+	}
+	if !steerHookCalled.Load() {
+		t.Fatal("expected OnSteer callback to fire")
+	}
+
+	close(gateRelease)
+	final1, done1 := mgr.WaitRun(run1.ID, 5*time.Second)
+	if !done1 {
+		t.Fatal("timed out waiting for run1")
+	}
+	// restore_algo has no outgoing loop_back edge, so run1 fails at restore_algo.
+	if final1.Status != RunStatusFailed {
+		t.Fatalf("expected run1 to fail at restore_algo, got %s", final1.Status)
+	}
+
+	mu.Lock()
+	staticDir := seenDirectives[run1.ID+":static_re"]
+	mu.Unlock()
+	if !strings.Contains(staticDir, "focus on JNI_OnLoad table") {
+		t.Fatalf("expected static_re to receive live steer directive, got %q", staticDir)
+	}
+
+	// 2. Rerun from restore_algo -> skips intent_gate/intel_search/static_re, preserves their passed state & artifacts!
+	run2, err := mgr.RerunFromNode(context.Background(), run1.ID, "restore_algo", "use AES-CBC with PKCS7")
+	if err != nil {
+		t.Fatalf("RerunFromNode: %v", err)
+	}
+	if run2.ID == run1.ID {
+		t.Fatal("expected fresh run ID on RerunFromNode")
+	}
+
+	final2, done2 := mgr.WaitRun(run2.ID, 5*time.Second)
+	if !done2 {
+		t.Fatal("timed out waiting for rerun2")
+	}
+	if final2.Status != RunStatusCompleted || !final2.GoalAchieved {
+		t.Fatalf("expected rerun2 completed with GoalAchieved=true, got status=%s goal=%v", final2.Status, final2.GoalAchieved)
+	}
+	if final2.NodeStates["static_re"].Status != NodeStatusPassed || len(final2.NodeStates["static_re"].Artifacts) == 0 {
+		t.Fatalf("expected upstream static_re state & artifacts preserved, got %+v", final2.NodeStates["static_re"])
+	}
+
+	mu.Lock()
+	restoreDir := seenDirectives[run2.ID+":restore_algo"]
+	ranStaticInRun2 := false
+	for _, entry := range execLog {
+		if entry == run2.ID+":static_re" || entry == run2.ID+":intent_gate" {
+			ranStaticInRun2 = true
+		}
+	}
+	mu.Unlock()
+
+	if ranStaticInRun2 {
+		t.Fatal("expected RerunFromNode to skip upstream passed nodes")
+	}
+	if !strings.Contains(restoreDir, "use AES-CBC with PKCS7") || !strings.Contains(restoreDir, "static_map.json") {
+		t.Fatalf("expected rerun directive to include operator directive and preserved upstream artifact, got %q", restoreDir)
+	}
+}
+
+func TestTopoSortBreaksMalformedForwardCycle(t *testing.T) {
+	def := WorkflowDef{
+		Nodes: []WorkflowNode{
+			{ID: "a", Kind: NodeKindIntentGate, Label: "A"},
+			{ID: "b", Kind: NodeKindStaticRE, Label: "B"},
+			{ID: "c", Kind: NodeKindVerifyParity, Label: "C"},
+		},
+		Edges: []WorkflowEdge{
+			{ID: "e1", Source: "a", Target: "b", Kind: EdgeKindForward},
+			{ID: "e2", Source: "b", Target: "a", Kind: EdgeKindForward}, // malformed cycle
+			{ID: "e3", Source: "b", Target: "c", Kind: EdgeKindForward},
+		},
+	}
+	ordered := TopoSortNodes(def)
+	if len(ordered) != 3 {
+		t.Fatalf("expected 3 nodes from TopoSortNodes even on cycle, got %d", len(ordered))
+	}
+}
+
+func TestJSONEmptySlicesNeverSerializeAsNull(t *testing.T) {
+	run := (&WorkflowRun{
+		ID:         "wfr-empty-slices",
+		WorkflowID: PresetAndroidOneShotSign,
+		Status:     RunStatusRunning,
+		NodeStates: map[string]*WorkflowNodeRunState{
+			"gate": {NodeID: "gate", Status: NodeStatusPending},
+		},
+	}).Clone()
+	rawRun, err := json.Marshal(run)
+	if err != nil {
+		t.Fatalf("marshal run: %v", err)
+	}
+	sRun := string(rawRun)
+	if strings.Contains(sRun, `"iterations":null`) || strings.Contains(sRun, `"artifacts":null`) {
+		t.Fatalf("expected non-null empty JSON arrays in WorkflowRun, got %s", sRun)
+	}
+
+	def := (WorkflowDef{
+		ID:    "wf-custom-empty",
+		Name:  "Empty Slices",
+		Nodes: []WorkflowNode{{ID: "n1", Kind: NodeKindIntentGate, Label: "Gate"}},
+	}).Clone()
+	rawDef, err := json.Marshal(def)
+	if err != nil {
+		t.Fatalf("marshal def: %v", err)
+	}
+	sDef := string(rawDef)
+	if strings.Contains(sDef, `"platforms":null`) || strings.Contains(sDef, `"intent_kinds":null`) {
+		t.Fatalf("expected non-null empty JSON arrays in WorkflowDef, got %s", sDef)
+	}
+}
+
+func TestRunnerLowConfidenceAndPassedWithoutGoalConvergence(t *testing.T) {
+	dir := t.TempDir()
+	var calls atomic.Int32
+
+	executor := NodeExecutorFunc(func(ctx context.Context, run *WorkflowRun, node WorkflowNode, iteration int, feedbackDirective string) (NodeExecOutcome, error) {
+		if node.ID == "verify" {
+			calls.Add(1)
+			// Structurally passed, but low confidence and GoalAchieved=false on all iterations.
+			return NodeExecOutcome{
+				Passed:       true,
+				GoalAchieved: false,
+				Confidence:   0.45,
+				Summary:      "Partial match only",
+				Reflection:   "Confidence below threshold",
+			}, nil
+		}
+		return NodeExecOutcome{Passed: true, Summary: "ok"}, nil
+	})
+
+	mgr, err := NewManager(dir, executor, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+
+	def, err := mgr.SaveWorkflow(WorkflowDef{
+		Name: "Confidence Gate Flow",
+		LoopPolicy: WorkflowLoopPolicy{
+			Enabled:        true,
+			MaxIterations:  2,
+			TargetScore:    0.90,
+			ExitCondition:  ExitCondConfidenceThreshold,
+			FeedbackPrompt: "Gather stronger evidence.",
+		},
+		Nodes: []WorkflowNode{
+			{ID: "static", Kind: NodeKindStaticRE, Label: "Static"},
+			{ID: "verify", Kind: NodeKindVerifyParity, Label: "Verify"},
+		},
+		Edges: []WorkflowEdge{
+			{ID: "e1", Source: "static", Target: "verify", Kind: EdgeKindForward, Condition: EdgeCondAlways},
+			{ID: "e2", Source: "verify", Target: "static", Kind: EdgeKindLoopBack, Condition: EdgeCondOnLowConfidence},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveWorkflow: %v", err)
+	}
+
+	started, err := mgr.StartRun(context.Background(), StartRunRequest{
+		WorkflowID: def.ID,
+		Goal:       "Test confidence loop exhaustion",
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	finalRun, done := mgr.WaitRun(started.ID, 5*time.Second)
+	if !done {
+		t.Fatal("timed out waiting for confidence loop run")
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 iterations of verify, got %d", calls.Load())
+	}
+	if finalRun.Status != RunStatusCompleted || finalRun.GoalAchieved {
+		t.Fatalf("expected completed with GoalAchieved=false on exhausted partial verify, got status=%s goal=%v", finalRun.Status, finalRun.GoalAchieved)
+	}
+}

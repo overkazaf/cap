@@ -34,6 +34,7 @@ const (
 	EventPipelineProgress         = "pipeline:progress"
 	EventPkgDownloadProgress      = "pkg:download-progress"
 	EventPkgVaultDownloadProgress = "pkgvault:download-progress"
+	EventWorkflowRunEvent         = "workflow:run-event"
 )
 
 type EventBus struct {

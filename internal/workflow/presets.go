@@ -1,0 +1,601 @@
+package workflow
+
+import "github.com/overkazaf/cap/internal/ai"
+
+// Canonical built-in preset workflow IDs.
+const (
+	PresetAndroidOneShotSign    = "wf-android-oneshot-sign"
+	PresetAndroidHardenedHybrid = "wf-android-hardened-hybrid"
+	PresetDesktopPEASAR         = "wf-desktop-pe-asar"
+	PresetIOSMachOProtocol      = "wf-ios-macho-protocol"
+	PresetMiniAppWXAPKG         = "wf-miniapp-wxapkg"
+	PresetTrafficProtocolDirect = "wf-traffic-protocol-direct"
+)
+
+const builtinPresetTimestamp = "2026-01-01T00:00:00Z"
+
+// BuiltinPresets returns fresh deep clones of the 6 built-in iterative RE workflows.
+// Every preset uses clean horizontal coordinates (spacing 280px, y=140) so loop-back
+// feedback arcs route cleanly underneath without overlapping node cards.
+func BuiltinPresets() []WorkflowDef {
+	defs := []WorkflowDef{
+		presetAndroidOneShotSign(),
+		presetAndroidHardenedHybrid(),
+		presetDesktopPEASAR(),
+		presetIOSMachOProtocol(),
+		presetMiniAppWXAPKG(),
+		presetTrafficProtocolDirect(),
+	}
+	out := make([]WorkflowDef, len(defs))
+	for i, d := range defs {
+		out[i] = d.Clone()
+	}
+	return out
+}
+
+// IsBuiltinPresetID reports whether id matches one of the 6 built-in preset workflow IDs.
+func IsBuiltinPresetID(id string) bool {
+	switch id {
+	case PresetAndroidOneShotSign,
+		PresetAndroidHardenedHybrid,
+		PresetDesktopPEASAR,
+		PresetIOSMachOProtocol,
+		PresetMiniAppWXAPKG,
+		PresetTrafficProtocolDirect:
+		return true
+	default:
+		return false
+	}
+}
+
+func presetAndroidOneShotSign() WorkflowDef {
+	return WorkflowDef{
+		ID:          PresetAndroidOneShotSign,
+		Name:        "Android One-Shot Sign & Protocol",
+		Description: "Pure-static Android APK/DEX/ELF analysis, external intel scouting, algorithm reconstruction, and automated parity verification with self-looping static re-analysis before Gateway promotion.",
+		Category:    "android",
+		Platforms:   []string{"android"},
+		IntentKinds: []string{"analyze_existing", "acquire_and_analyze"},
+		Builtin:     true,
+		Version:     1,
+		LoopPolicy: WorkflowLoopPolicy{
+			Enabled:        true,
+			MaxIterations:  3,
+			TargetScore:    0.85,
+			ExitCondition:  ExitCondParityPass,
+			FeedbackPrompt: "Parity verification failed. Re-inspect decompiled DEX/JNI call chains, key derivation constants, parameter canonicalization order, and RegisterNatives bindings using the mismatch diff.",
+		},
+		Nodes: []WorkflowNode{
+			{
+				ID:         "intent_gate",
+				Kind:       NodeKindIntentGate,
+				Label:      "Intent Gate",
+				Role:       "coordinator",
+				Prompt:     "Validate target APK binding, platform alignment, and mission scope before running specialist stages.",
+				AllowIntel: false,
+				X:          60,
+				Y:          140,
+				TimeoutSec: 30,
+			},
+			{
+				ID:         "intel_search",
+				Kind:       NodeKindIntelSearch,
+				Label:      "External Intel",
+				Role:       ai.SwarmRoleStatic,
+				Prompt:     "Scout public GitHub repositories, technical writeups, and Frida CodeShare references for known signing schemes or SDK clues.",
+				AllowIntel: true,
+				X:          340,
+				Y:          140,
+				TimeoutSec: 90,
+			},
+			{
+				ID:         "static_re",
+				Kind:       NodeKindStaticRE,
+				Label:      "Static Analysis (JADX/ELF)",
+				Role:       ai.SwarmRoleStatic,
+				Prompt:     "Decompile DEX classes with JADX, inspect ELF/JNI exports and RegisterNatives tables, and trace request signing/encryption entrypoints.",
+				AllowIntel: true,
+				X:          620,
+				Y:          140,
+				TimeoutSec: 300,
+			},
+			{
+				ID:         "restore_algo",
+				Kind:       NodeKindRestoreAlgo,
+				Label:      "Algorithm Restore",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Reconstruct a clean-room runnable Python/Node signer reproducing the target request signature, headers, and body encryption.",
+				AllowIntel: false,
+				X:          900,
+				Y:          140,
+				TimeoutSec: 300,
+			},
+			{
+				ID:         "verify_parity",
+				Kind:       NodeKindVerifyParity,
+				Label:      "Parity Verify",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Run clean-room parity verification comparing generated signatures against captured ground-truth samples byte-for-byte.",
+				AllowIntel: false,
+				X:          1180,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+			{
+				ID:         "publish_gateway",
+				Kind:       NodeKindPublishGateway,
+				Label:      "Gateway Publish",
+				Role:       ai.SwarmRoleDeploy,
+				Prompt:     "Promote the parity-verified signer into a CAP Gateway /gw/<slug> route and export a deployable OpenAPI/Docker bundle.",
+				AllowIntel: false,
+				X:          1460,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+		},
+		Edges: []WorkflowEdge{
+			{ID: "e1", Source: "intent_gate", Target: "intel_search", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e2", Source: "intel_search", Target: "static_re", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e3", Source: "static_re", Target: "restore_algo", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e4", Source: "restore_algo", Target: "verify_parity", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e5", Source: "verify_parity", Target: "publish_gateway", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: "On Pass"},
+			{ID: "e6", Source: "verify_parity", Target: "static_re", Kind: EdgeKindLoopBack, Condition: EdgeCondOnVerifyFail, Label: "Loop Back (max 3)"},
+		},
+		CreatedAt: builtinPresetTimestamp,
+		UpdatedAt: builtinPresetTimestamp,
+	}
+}
+
+func presetAndroidHardenedHybrid() WorkflowDef {
+	return WorkflowDef{
+		ID:          PresetAndroidHardenedHybrid,
+		Name:        "Android Hardened Hybrid (Frida + Emulate)",
+		Description: "Static defense triage combined with Frida runtime hooking and Unidbg/Qiling native emulation for packed, VMP, or OLLVM-hardened Android targets with self-looping dynamic refinement.",
+		Category:    "android",
+		Platforms:   []string{"android"},
+		IntentKinds: []string{"analyze_existing", "acquire_and_analyze", "capture_live"},
+		Builtin:     true,
+		Version:     1,
+		LoopPolicy: WorkflowLoopPolicy{
+			Enabled:        true,
+			MaxIterations:  4,
+			TargetScore:    0.90,
+			ExitCondition:  ExitCondParityPass,
+			FeedbackPrompt: "Parity or emulation verification failed on the hardened binary. Refine Frida runtime hooks, dump decrypted arguments/keys and JNI transitions, adjust Unidbg/Qiling stubs, and re-verify.",
+		},
+		Nodes: []WorkflowNode{
+			{
+				ID:         "intent_gate",
+				Kind:       NodeKindIntentGate,
+				Label:      "Intent Gate",
+				Role:       "coordinator",
+				Prompt:     "Verify target APK, device connectivity hints, and hardening triage context.",
+				AllowIntel: false,
+				X:          60,
+				Y:          140,
+				TimeoutSec: 30,
+			},
+			{
+				ID:         "static_re",
+				Kind:       NodeKindStaticRE,
+				Label:      "Static Triage & Defense",
+				Role:       ai.SwarmRoleStatic,
+				Prompt:     "Identify packers, VMP/OLLVM obfuscation, anti-Frida/anti-debug guards, and candidate JNI/native library entrypoints.",
+				AllowIntel: true,
+				X:          340,
+				Y:          140,
+				TimeoutSec: 240,
+			},
+			{
+				ID:         "dynamic_hook",
+				Kind:       NodeKindDynamicHook,
+				Label:      "Frida Dynamic Hook",
+				Role:       ai.SwarmRoleDynamic,
+				Prompt:     "Attach Frida hooks to bypass anti-debug/SSL pinning, intercept live JNI/crypto arguments, and capture real request/signature pairs.",
+				AllowIntel: true,
+				X:          620,
+				Y:          140,
+				TimeoutSec: 300,
+			},
+			{
+				ID:         "emulate",
+				Kind:       NodeKindEmulate,
+				Label:      "Emulate (Unidbg/Qiling)",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Emulate target ARM/ARM64 native signing routines via Unidbg or Qiling using captured JNI environment and inputs.",
+				AllowIntel: false,
+				X:          900,
+				Y:          140,
+				TimeoutSec: 360,
+			},
+			{
+				ID:         "verify_parity",
+				Kind:       NodeKindVerifyParity,
+				Label:      "Parity Verify",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Validate emulated/reconstructed signature output against live device captures byte-for-byte.",
+				AllowIntel: false,
+				X:          1180,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+			{
+				ID:         "publish_gateway",
+				Kind:       NodeKindPublishGateway,
+				Label:      "Gateway Publish",
+				Role:       ai.SwarmRoleDeploy,
+				Prompt:     "Wrap the verified native emulator or restored signer into a CAP Gateway service route and export deployment artifacts.",
+				AllowIntel: false,
+				X:          1460,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+		},
+		Edges: []WorkflowEdge{
+			{ID: "e1", Source: "intent_gate", Target: "static_re", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e2", Source: "static_re", Target: "dynamic_hook", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e3", Source: "dynamic_hook", Target: "emulate", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e4", Source: "emulate", Target: "verify_parity", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e5", Source: "verify_parity", Target: "publish_gateway", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: "On Pass"},
+			{ID: "e6", Source: "verify_parity", Target: "dynamic_hook", Kind: EdgeKindLoopBack, Condition: EdgeCondOnVerifyFail, Label: "Loop Back (max 4)"},
+		},
+		CreatedAt: builtinPresetTimestamp,
+		UpdatedAt: builtinPresetTimestamp,
+	}
+}
+
+func presetDesktopPEASAR() WorkflowDef {
+	return WorkflowDef{
+		ID:          PresetDesktopPEASAR,
+		Name:        "Desktop PE & Electron ASAR",
+		Description: "Windows PE, macOS, and Electron ASAR artifact inspection, endpoint and crypto recovery, algorithm reconstruction, and iterative parity verification.",
+		Category:    "desktop",
+		Platforms:   []string{"windows", "macos", "desktop"},
+		IntentKinds: []string{"analyze_existing", "acquire_and_analyze"},
+		Builtin:     true,
+		Version:     1,
+		LoopPolicy: WorkflowLoopPolicy{
+			Enabled:        true,
+			MaxIterations:  3,
+			TargetScore:    0.85,
+			ExitCondition:  ExitCondParityPass,
+			FeedbackPrompt: "Desktop parity check failed. Re-inspect unpacked ASAR JS/renderer bundles, native .node/DLL exports, and canonical request signing logic.",
+		},
+		Nodes: []WorkflowNode{
+			{
+				ID:         "intent_gate",
+				Kind:       NodeKindIntentGate,
+				Label:      "Intent Gate",
+				Role:       "coordinator",
+				Prompt:     "Verify desktop target path (PE/EXE/DMG/ASAR), platform alignment, and objective.",
+				AllowIntel: false,
+				X:          60,
+				Y:          140,
+				TimeoutSec: 30,
+			},
+			{
+				ID:         "acquire_pkg",
+				Kind:       NodeKindAcquirePkg,
+				Label:      "Acquire/Inspect PE & ASAR",
+				Role:       ai.SwarmRoleStatic,
+				Prompt:     "Inspect desktop installer/binary layout, unpack Electron app.asar archives, and enumerate native addons/DLLs.",
+				AllowIntel: true,
+				X:          340,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+			{
+				ID:         "static_re",
+				Kind:       NodeKindStaticRE,
+				Label:      "Endpoint & Crypto Recovery",
+				Role:       ai.SwarmRoleStatic,
+				Prompt:     "Locate API endpoints, request interceptors, IPC bridges, and cryptographic signing routines in unpacked JS and PE/Mach-O modules.",
+				AllowIntel: true,
+				X:          620,
+				Y:          140,
+				TimeoutSec: 300,
+			},
+			{
+				ID:         "restore_algo",
+				Kind:       NodeKindRestoreAlgo,
+				Label:      "Algorithm Restore",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Reconstruct a standalone Node/Python signer matching the desktop client's signing headers and payload encryption.",
+				AllowIntel: false,
+				X:          900,
+				Y:          140,
+				TimeoutSec: 300,
+			},
+			{
+				ID:         "verify_parity",
+				Kind:       NodeKindVerifyParity,
+				Label:      "Parity Verify",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Verify reconstructed desktop signature outputs against captured ground-truth requests.",
+				AllowIntel: false,
+				X:          1180,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+			{
+				ID:         "publish_gateway",
+				Kind:       NodeKindPublishGateway,
+				Label:      "Gateway Publish",
+				Role:       ai.SwarmRoleDeploy,
+				Prompt:     "Publish the verified desktop signer as a CAP Gateway endpoint with deployment specs.",
+				AllowIntel: false,
+				X:          1460,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+		},
+		Edges: []WorkflowEdge{
+			{ID: "e1", Source: "intent_gate", Target: "acquire_pkg", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e2", Source: "acquire_pkg", Target: "static_re", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e3", Source: "static_re", Target: "restore_algo", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e4", Source: "restore_algo", Target: "verify_parity", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e5", Source: "verify_parity", Target: "publish_gateway", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: "On Pass"},
+			{ID: "e6", Source: "verify_parity", Target: "static_re", Kind: EdgeKindLoopBack, Condition: EdgeCondOnVerifyFail, Label: "Loop Back (max 3)"},
+		},
+		CreatedAt: builtinPresetTimestamp,
+		UpdatedAt: builtinPresetTimestamp,
+	}
+}
+
+func presetIOSMachOProtocol() WorkflowDef {
+	return WorkflowDef{
+		ID:          PresetIOSMachOProtocol,
+		Name:        "iOS Mach-O & Protocol",
+		Description: "iOS IPA, Info.plist, and Mach-O Objective-C/Swift static inspection followed by protocol signing reconstruction and iterative parity verification.",
+		Category:    "ios",
+		Platforms:   []string{"ios"},
+		IntentKinds: []string{"analyze_existing", "acquire_and_analyze"},
+		Builtin:     true,
+		Version:     1,
+		LoopPolicy: WorkflowLoopPolicy{
+			Enabled:        true,
+			MaxIterations:  3,
+			TargetScore:    0.85,
+			ExitCondition:  ExitCondParityPass,
+			FeedbackPrompt: "iOS protocol parity check failed. Re-examine Mach-O Objective-C selectors, Swift demangled crypto helpers, plist/keychain salts, and request header serialization.",
+		},
+		Nodes: []WorkflowNode{
+			{
+				ID:         "intent_gate",
+				Kind:       NodeKindIntentGate,
+				Label:      "Intent Gate",
+				Role:       "coordinator",
+				Prompt:     "Verify iOS IPA/Mach-O target binding and protocol analysis goal.",
+				AllowIntel: false,
+				X:          60,
+				Y:          140,
+				TimeoutSec: 30,
+			},
+			{
+				ID:         "static_re",
+				Kind:       NodeKindStaticRE,
+				Label:      "iOS Mach-O / Plist / ObjC-Swift",
+				Role:       ai.SwarmRoleStatic,
+				Prompt:     "Inspect IPA contents, Info.plist configuration, Mach-O load commands, Objective-C selectors, and Swift symbols for networking and crypto paths.",
+				AllowIntel: true,
+				X:          340,
+				Y:          140,
+				TimeoutSec: 300,
+			},
+			{
+				ID:         "restore_algo",
+				Kind:       NodeKindRestoreAlgo,
+				Label:      "Protocol & Sign Restore",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Reconstruct the iOS signing algorithm, token derivation, and payload framing in clean-room code.",
+				AllowIntel: false,
+				X:          620,
+				Y:          140,
+				TimeoutSec: 300,
+			},
+			{
+				ID:         "verify_parity",
+				Kind:       NodeKindVerifyParity,
+				Label:      "Parity Verify",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Compare reconstructed iOS protocol signatures against captured ground-truth traffic samples.",
+				AllowIntel: false,
+				X:          900,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+			{
+				ID:         "publish_gateway",
+				Kind:       NodeKindPublishGateway,
+				Label:      "Gateway Publish",
+				Role:       ai.SwarmRoleDeploy,
+				Prompt:     "Promote the verified iOS signer to a CAP Gateway route and package deployment artifacts.",
+				AllowIntel: false,
+				X:          1180,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+		},
+		Edges: []WorkflowEdge{
+			{ID: "e1", Source: "intent_gate", Target: "static_re", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e2", Source: "static_re", Target: "restore_algo", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e3", Source: "restore_algo", Target: "verify_parity", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e4", Source: "verify_parity", Target: "publish_gateway", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: "On Pass"},
+			{ID: "e5", Source: "verify_parity", Target: "static_re", Kind: EdgeKindLoopBack, Condition: EdgeCondOnVerifyFail, Label: "Loop Back (max 3)"},
+		},
+		CreatedAt: builtinPresetTimestamp,
+		UpdatedAt: builtinPresetTimestamp,
+	}
+}
+
+func presetMiniAppWXAPKG() WorkflowDef {
+	return WorkflowDef{
+		ID:          PresetMiniAppWXAPKG,
+		Name:        "MiniApp WXAPKG Unpack & Sign",
+		Description: "WXAPKG decryption and unpacking, JavaScript bundle endpoint and signature recovery, and iterative parity verification for MiniApp targets.",
+		Category:    "miniapp",
+		Platforms:   []string{"miniapp"},
+		IntentKinds: []string{"analyze_existing", "acquire_and_analyze"},
+		Builtin:     true,
+		Version:     1,
+		LoopPolicy: WorkflowLoopPolicy{
+			Enabled:        true,
+			MaxIterations:  3,
+			TargetScore:    0.85,
+			ExitCondition:  ExitCondParityPass,
+			FeedbackPrompt: "MiniApp signature parity failed. Re-scan unpacked app-service.js and webpack chunks for obfuscated sign helpers, nonce/timestamp formatting, and hidden salt keys.",
+		},
+		Nodes: []WorkflowNode{
+			{
+				ID:         "intent_gate",
+				Kind:       NodeKindIntentGate,
+				Label:      "Intent Gate",
+				Role:       "coordinator",
+				Prompt:     "Validate WXAPKG package path, AppID context, and MiniApp reverse engineering objective.",
+				AllowIntel: false,
+				X:          60,
+				Y:          140,
+				TimeoutSec: 30,
+			},
+			{
+				ID:         "acquire_pkg",
+				Kind:       NodeKindAcquirePkg,
+				Label:      "WXAPKG Decrypt & Unpack",
+				Role:       ai.SwarmRoleStatic,
+				Prompt:     "Decrypt and unpack .wxapkg archive files into readable app-service.js, page frames, and config manifests.",
+				AllowIntel: false,
+				X:          340,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+			{
+				ID:         "static_re",
+				Kind:       NodeKindStaticRE,
+				Label:      "JS Endpoint & Sign Recovery",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Deobfuscate unpacked MiniApp JS bundles, trace wx.request wrappers, and reconstruct signing/encryption helpers.",
+				AllowIntel: true,
+				X:          620,
+				Y:          140,
+				TimeoutSec: 300,
+			},
+			{
+				ID:         "verify_parity",
+				Kind:       NodeKindVerifyParity,
+				Label:      "Parity Verify",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Verify recovered MiniApp signature output against captured ground-truth wx.request flows.",
+				AllowIntel: false,
+				X:          900,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+			{
+				ID:         "publish_gateway",
+				Kind:       NodeKindPublishGateway,
+				Label:      "Gateway Publish",
+				Role:       ai.SwarmRoleDeploy,
+				Prompt:     "Publish the verified MiniApp signer to CAP Gateway and generate deployment bundle.",
+				AllowIntel: false,
+				X:          1180,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+		},
+		Edges: []WorkflowEdge{
+			{ID: "e1", Source: "intent_gate", Target: "acquire_pkg", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e2", Source: "acquire_pkg", Target: "static_re", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e3", Source: "static_re", Target: "verify_parity", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e4", Source: "verify_parity", Target: "publish_gateway", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: "On Pass"},
+			{ID: "e5", Source: "verify_parity", Target: "static_re", Kind: EdgeKindLoopBack, Condition: EdgeCondOnVerifyFail, Label: "Loop Back (max 3)"},
+		},
+		CreatedAt: builtinPresetTimestamp,
+		UpdatedAt: builtinPresetTimestamp,
+	}
+}
+
+func presetTrafficProtocolDirect() WorkflowDef {
+	return WorkflowDef{
+		ID:          PresetTrafficProtocolDirect,
+		Name:        "Traffic & Protocol Direct Restore",
+		Description: "Binary-free traffic, HAR, and screenshot protocol analysis combining external intel scouting, CryptoLab signature restoration, and live parity verification.",
+		Category:    "traffic",
+		Platforms:   []string{"web", "traffic", "android", "ios", "desktop", "miniapp"},
+		IntentKinds: []string{"research_only", "capture_live"},
+		Builtin:     true,
+		Version:     1,
+		LoopPolicy: WorkflowLoopPolicy{
+			Enabled:        true,
+			MaxIterations:  3,
+			TargetScore:    0.85,
+			ExitCondition:  ExitCondParityPass,
+			FeedbackPrompt: "Live protocol parity mismatch. Re-test canonical header/query sorting, HMAC/AES/RSA parameters, and encoding variants in CryptoLab using captured samples.",
+		},
+		Nodes: []WorkflowNode{
+			{
+				ID:         "intent_gate",
+				Kind:       NodeKindIntentGate,
+				Label:      "Intent Gate",
+				Role:       "coordinator",
+				Prompt:     "Validate captured flow, HAR, or screenshot inputs for binary-free protocol analysis.",
+				AllowIntel: false,
+				X:          60,
+				Y:          140,
+				TimeoutSec: 30,
+			},
+			{
+				ID:         "intel_search",
+				Kind:       NodeKindIntelSearch,
+				Label:      "External Intel",
+				Role:       ai.SwarmRoleStatic,
+				Prompt:     "Search public documentation and RE writeups for matching API headers, signature parameter names, and SDK protocol patterns.",
+				AllowIntel: true,
+				X:          340,
+				Y:          140,
+				TimeoutSec: 90,
+			},
+			{
+				ID:         "restore_algo",
+				Kind:       NodeKindRestoreAlgo,
+				Label:      "CryptoLab & Sign Restore",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Analyze captured request/response pairs and screenshots using CryptoLab probes to reconstruct the signing/encryption transform.",
+				AllowIntel: true,
+				X:          620,
+				Y:          140,
+				TimeoutSec: 300,
+			},
+			{
+				ID:         "verify_parity",
+				Kind:       NodeKindVerifyParity,
+				Label:      "Live Parity Verify",
+				Role:       ai.SwarmRoleAlgo,
+				Prompt:     "Validate the reconstructed signer against captured traffic samples and replay verification.",
+				AllowIntel: false,
+				X:          900,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+			{
+				ID:         "publish_gateway",
+				Kind:       NodeKindPublishGateway,
+				Label:      "Gateway Publish",
+				Role:       ai.SwarmRoleDeploy,
+				Prompt:     "Promote the verified protocol signer into a CAP Gateway route and export OpenAPI/Docker bundle.",
+				AllowIntel: false,
+				X:          1180,
+				Y:          140,
+				TimeoutSec: 180,
+			},
+		},
+		Edges: []WorkflowEdge{
+			{ID: "e1", Source: "intent_gate", Target: "intel_search", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e2", Source: "intel_search", Target: "restore_algo", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e3", Source: "restore_algo", Target: "verify_parity", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: ""},
+			{ID: "e4", Source: "verify_parity", Target: "publish_gateway", Kind: EdgeKindForward, Condition: EdgeCondAlways, Label: "On Pass"},
+			{ID: "e5", Source: "verify_parity", Target: "restore_algo", Kind: EdgeKindLoopBack, Condition: EdgeCondOnVerifyFail, Label: "Loop Back (max 3)"},
+		},
+		CreatedAt: builtinPresetTimestamp,
+		UpdatedAt: builtinPresetTimestamp,
+	}
+}

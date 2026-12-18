@@ -6,6 +6,7 @@
   import MetricStrip from './ui/MetricStrip.svelte'
   import ToggleSwitch from './ui/ToggleSwitch.svelte'
   import Select from './ui/Select.svelte'
+  import CodePayloadViewer from './ui/CodePayloadViewer.svelte'
   import { t } from '../lib/i18n.js'
   import { toast } from '../lib/toast.js'
   import { formatDuration, formatTime } from '../lib/format.js'
@@ -17,6 +18,9 @@
   } from '../lib/exportUtils.js'
   import { activeRECase } from '../lib/notebookState.js'
   import {
+    WORKFLOW_MIN_ITERATIONS,
+    WORKFLOW_MAX_ITERATIONS,
+    WORKFLOW_ITERATION_PRESETS,
     WORKFLOW_NODE_KINDS,
     WORKFLOW_EDGE_KINDS,
     WORKFLOW_EDGE_CONDITIONS,
@@ -35,6 +39,7 @@
     activeWorkflowRun,
     workflowStudioMode,
     getNodeKindMeta,
+    formatNodeLogsText,
     autoLayoutWorkflow,
     validateWorkflowDraft,
     createBlankWorkflow,
@@ -83,6 +88,8 @@
   let launchGoal = ''
   let launchPlatform = 'android'
   let steerInput = ''
+  let nodeLogFilter = 'all'
+  let lastSelectedNodeId = ''
   let importInputEl = null
   let promptTextareaEl = null
   let canvasRef = null
@@ -315,6 +322,20 @@
     selectedNodeState && selectedNodeState.duration_ms > 0
       ? formatDuration(selectedNodeState.duration_ms)
       : '—'
+
+  $: if (selectedNodeId !== lastSelectedNodeId) {
+    lastSelectedNodeId = selectedNodeId
+    nodeLogFilter = 'all'
+  }
+  $: selectedNodeLogs = Array.isArray(selectedNodeState?.logs) ? selectedNodeState.logs : []
+  $: selectedNodeToolLogCount = selectedNodeLogs.filter((entry) => entry?.level === 'tool').length
+  $: selectedNodeErrorLogCount = selectedNodeLogs.filter((entry) => entry?.level === 'error').length
+  $: nodeLogFilterTabs = [
+    { id: 'all', label: $t('wf.inspector.logsFilterAll'), count: selectedNodeLogs.length },
+    { id: 'tool', label: $t('wf.inspector.logsFilterTools'), count: selectedNodeToolLogCount },
+    { id: 'error', label: $t('wf.inspector.logsFilterErrors'), count: selectedNodeErrorLogCount },
+  ]
+  $: formattedSelectedNodeLogs = formatNodeLogsText(selectedNodeLogs, nodeLogFilter)
 
   $: iterationCards = (Array.isArray(currentRun?.iterations) ? currentRun.iterations : []).map(
     (entry, idx) => ({
@@ -1226,6 +1247,7 @@
         bind:selectedNodeId
         bind:selectedEdgeId
         bind:connectMode
+        on:selectNode={() => (inspectorOpen = true)}
         on:change={handleCanvasChange}
         on:createEdge={handleCreateEdge}
         on:autoLayout={handleAutoLayout}
@@ -1684,13 +1706,19 @@
                   <input
                     id="wf-loop-max"
                     type="number"
-                    min="1"
-                    max="8"
+                    min={WORKFLOW_MIN_ITERATIONS}
+                    max={WORKFLOW_MAX_ITERATIONS}
                     class="cap-input"
                     value={draft.loop_policy.max_iterations}
                     on:change={(e) =>
                       patchLoopPolicy({
-                        max_iterations: Math.max(1, Math.min(8, Math.round(Number(e.currentTarget.value) || 1))),
+                        max_iterations: Math.max(
+                          WORKFLOW_MIN_ITERATIONS,
+                          Math.min(
+                            WORKFLOW_MAX_ITERATIONS,
+                            Math.round(Number(e.currentTarget.value) || WORKFLOW_MIN_ITERATIONS),
+                          ),
+                        ),
                       })}
                   />
                 </div>
@@ -1711,6 +1739,26 @@
                         target_score: Math.max(0.1, Math.min(1, Number(e.currentTarget.value) || 0.85)),
                       })}
                   />
+                </div>
+              </div>
+
+              <div class="iter-quick-row">
+                <span class="iter-quick-label">{$t('wf.inspector.maxIterationsQuickLabel')}</span>
+                <div
+                  class="iter-preset-pills"
+                  role="group"
+                  aria-label={$t('wf.inspector.maxIterationsQuickAria')}
+                >
+                  {#each WORKFLOW_ITERATION_PRESETS as cap (cap)}
+                    <button
+                      type="button"
+                      class="iter-preset-pill tabular-nums"
+                      class:active={Number(draft.loop_policy.max_iterations) === cap}
+                      on:click={() => patchLoopPolicy({ max_iterations: cap })}
+                    >
+                      {cap}
+                    </button>
+                  {/each}
                 </div>
               </div>
 
@@ -1815,6 +1863,40 @@
                   <p class="callout-copy">{selectedNodeState.reflection}</p>
                 </div>
               {/if}
+
+              <div class="live-block logs-block">
+                <div class="logs-head">
+                  <span class="logs-title">
+                    <Icon name="terminal" size={12} />
+                    <span>{$t('wf.inspector.logsHeading', { count: selectedNodeLogs.length })}</span>
+                  </span>
+                </div>
+
+                <SegmentedTabs
+                  items={nodeLogFilterTabs}
+                  active={nodeLogFilter}
+                  variant="segmented"
+                  size="xs"
+                  ariaLabel={$t('wf.inspector.logsFilterAria')}
+                  on:change={(e) => (nodeLogFilter = e.detail?.id || 'all')}
+                />
+
+                {#if selectedNodeLogs.length === 0}
+                  <p class="empty-copy logs-empty-hint">{$t('wf.inspector.logsEmptyPending')}</p>
+                {:else}
+                  <CodePayloadViewer
+                    tone="terminal"
+                    searchable={true}
+                    wrap={true}
+                    privacyMask={true}
+                    compact={true}
+                    maxHeight="280px"
+                    filename={`workflow-${selectedNode.id}-logs.log`}
+                    content={formattedSelectedNodeLogs}
+                    emptyText={$t('wf.inspector.logsEmptyFiltered')}
+                  />
+                {/if}
+              </div>
 
               <div class="live-block">
                 <span class="field-label">
@@ -2211,7 +2293,7 @@
   }
 
   .right-inspector {
-    width: 300px;
+    width: 340px;
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
@@ -2887,5 +2969,85 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 6px;
+  }
+
+  .iter-quick-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-top: -2px;
+  }
+
+  .iter-quick-label {
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .iter-preset-pills {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+
+  .iter-preset-pill {
+    height: 22px;
+    min-width: 28px;
+    padding: 0 7px;
+    border-radius: var(--radius-full);
+    border: 1px solid var(--border-default);
+    background: var(--bg-input);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition:
+      background var(--transition-fast),
+      border-color var(--transition-fast),
+      color var(--transition-fast);
+  }
+
+  .iter-preset-pill:hover {
+    background: var(--bg-hover);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .iter-preset-pill.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .logs-block {
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .logs-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .logs-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .logs-empty-hint {
+    padding: 8px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px dashed var(--border-default);
   }
 </style>

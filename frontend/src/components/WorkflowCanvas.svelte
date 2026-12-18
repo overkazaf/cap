@@ -76,6 +76,7 @@
     const isCurrent = Boolean(run && run.current_node_id === node.id)
     const nodeIter = state?.iteration || (liveStatus === 'looping' ? currentIteration : 0)
     const evidenceCount = state?.evidence_count || 0
+    const logCount = Array.isArray(state?.logs) ? state.logs.length : 0
     const durationText =
       state && state.duration_ms > 0 ? formatDuration(state.duration_ms) : ''
     const roleKey = `wf.roles.${node.role}`
@@ -135,6 +136,9 @@
       evidenceCount,
       evidenceLabel:
         evidenceCount > 0 ? $t('wf.canvas.evidenceCount', { count: evidenceCount }) : '',
+      logCount,
+      logCountTip:
+        logCount > 0 ? $t('wf.canvas.logCountTip', { count: logCount }) : '',
       durationText,
       selected: selectedNodeId === node.id,
       isConnectSource: connectSourceId === node.id,
@@ -754,6 +758,12 @@
             <span class="role-pill truncate">{card.roleLabel}</span>
 
             <div class="node-meta">
+              {#if card.logCount > 0}
+                <span class="meta-pill logs tabular-nums" title={card.logCountTip}>
+                  <Icon name="terminal" size={9} />
+                  <span>{card.logCount}</span>
+                </span>
+              {/if}
               {#if card.evidenceLabel}
                 <span class="meta-pill tabular-nums">
                   <Icon name="layers" size={10} />
@@ -1199,13 +1209,14 @@
     border-radius: var(--radius-xs);
     background: var(--bg-subtle);
     color: var(--text-muted);
-    max-width: 112px;
+    max-width: 96px;
+    min-width: 0;
   }
 
   .node-meta {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
     flex-shrink: 0;
   }
 
@@ -1220,6 +1231,13 @@
     color: var(--text-secondary);
     font-size: 10px;
     font-weight: 500;
+  }
+
+  .meta-pill.logs {
+    color: var(--accent);
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    font-weight: 600;
   }
 
   .meta-pill.intel,

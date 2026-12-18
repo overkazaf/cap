@@ -1,4 +1,10 @@
 import './locales/preflight.js'
+import {
+  BUILTIN_WORKFLOW_PRESETS,
+  detectPlatformFromIntent,
+  normalizeDetectedPlatform,
+  recommendWorkflowsFallback,
+} from './workflowState.js'
 
 export const PREFLIGHT_STATUS_READY = 'ready'
 export const PREFLIGHT_STATUS_NEEDS_CLARIFICATION = 'needs_clarification'
@@ -592,11 +598,22 @@ export function normalizePreflightResult(raw, source = 'rpc') {
       ? 'acquire_and_analyze'
       : 'analyze_existing'
 
+  const detectedPlatform =
+    normalizeDetectedPlatform(rawIntent.detected_platform ?? rawIntent.detectedPlatform ?? '') ||
+    normalizeDetectedPlatform(rawIntent.requested_platform ?? rawIntent.requestedPlatform ?? '')
+
   const intent = {
     kind: intentKind,
     wants_download: Boolean(rawIntent.wants_download),
     wants_new_case: Boolean(rawIntent.wants_new_case),
     requested_platform: normalizePlatformCode(rawIntent.requested_platform || ''),
+    detected_platform: detectedPlatform,
+    recommended_workflow_id: String(
+      rawIntent.recommended_workflow_id ?? rawIntent.recommendedWorkflowId ?? '',
+    ).trim(),
+    recommended_workflow_name: String(
+      rawIntent.recommended_workflow_name ?? rawIntent.recommendedWorkflowName ?? '',
+    ).trim(),
     extracted_targets: dedupeStrings(rawIntent.extracted_targets, 12),
     download_urls: dedupeStrings(rawIntent.download_urls, 8),
   }
@@ -813,6 +830,17 @@ export function evaluatePreflightFallback(req = {}, vaultItems = []) {
     }
   }
 
+  const effectiveTargetPath = effectiveUnbind ? '' : rawPath
+  const fallbackPlat = effectiveUnbind ? '' : String(req.target_platform || '').trim()
+  const detectedPlatform = detectPlatformFromIntent(goal, effectiveTargetPath, fallbackPlat)
+  const fallbackTopRec =
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      intent_kind: quick.kind,
+      platform: detectedPlatform,
+      target_path: effectiveTargetPath,
+      goal,
+    })[0] || null
+
   return normalizePreflightResult(
     {
       status,
@@ -823,6 +851,9 @@ export function evaluatePreflightFallback(req = {}, vaultItems = []) {
         wants_download: quick.wants_download,
         wants_new_case: wantsNewCase,
         requested_platform: quick.requested_platform,
+        detected_platform: detectedPlatform,
+        recommended_workflow_id: fallbackTopRec?.workflow_id || '',
+        recommended_workflow_name: fallbackTopRec?.workflow_name || '',
         extracted_targets: quick.extracted_targets,
         download_urls: quick.download_urls,
       },

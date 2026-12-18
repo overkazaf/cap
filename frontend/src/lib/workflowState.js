@@ -11,7 +11,17 @@ export const WORKFLOW_GRID_SNAP = 16
 export const WORKFLOW_MIN_NODES = 1
 export const WORKFLOW_MAX_NODES = 20
 export const WORKFLOW_MIN_ITERATIONS = 1
-export const WORKFLOW_MAX_ITERATIONS = 8
+export const WORKFLOW_MAX_ITERATIONS = 50
+export const MAX_WORKFLOW_ITERATIONS = WORKFLOW_MAX_ITERATIONS
+export const WORKFLOW_ITERATION_PRESETS = Object.freeze([3, 5, 10, 25, 50])
+export const WORKFLOW_LOG_LEVELS = Object.freeze([
+  'info',
+  'tool',
+  'thought',
+  'warn',
+  'error',
+  'ok',
+])
 
 // Every icon name below is strictly verified against frontend/src/components/Icon.svelte
 export const WORKFLOW_NODE_KINDS = Object.freeze([
@@ -254,6 +264,7 @@ const VALID_EXIT_CONDITIONS = new Set(WORKFLOW_EXIT_CONDITIONS)
 const VALID_NODE_STATUSES = new Set(['pending', 'running', 'looping', 'passed', 'failed', 'skipped'])
 const VALID_RUN_STATUSES = new Set(['running', 'looping', 'paused', 'completed', 'failed', 'cancelled'])
 const ACTIVE_RUN_STATUSES = new Set(['running', 'looping', 'paused'])
+const VALID_LOG_LEVELS = new Set(WORKFLOW_LOG_LEVELS)
 const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/
 
 export function getNodeKindMeta(kind) {
@@ -667,6 +678,81 @@ export function normalizeWorkflowDef(raw) {
   }
 }
 
+export function normalizeWorkflowNodeLog(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const rawLevel = String(raw.level ?? raw.Level ?? 'info').trim().toLowerCase()
+  let level = rawLevel
+  if (level === 'warning') level = 'warn'
+  else if (level === 'success' || level === 'passed') level = 'ok'
+  else if (level === 'err' || level === 'fatal') level = 'error'
+  if (!VALID_LOG_LEVELS.has(level)) level = 'info'
+
+  const timestamp = String(raw.timestamp ?? raw.Timestamp ?? '').trim()
+  const iteration = Math.max(0, Math.round(Number(raw.iteration ?? raw.Iteration ?? 0) || 0))
+  const source = String(raw.source ?? raw.Source ?? '').trim()
+  const message = String(raw.message ?? raw.Message ?? '')
+  if (!message && !source) return null
+
+  return {
+    timestamp,
+    iteration,
+    level,
+    source,
+    message,
+  }
+}
+
+function formatLogTimestamp(rawTs) {
+  const ts = String(rawTs || '').trim()
+  if (!ts) return ''
+  if (/^\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(ts)) {
+    return ts.slice(0, 8)
+  }
+  const parsed = new Date(ts)
+  if (!Number.isNaN(parsed.getTime())) {
+    const hh = String(parsed.getHours()).padStart(2, '0')
+    const mm = String(parsed.getMinutes()).padStart(2, '0')
+    const ss = String(parsed.getSeconds()).padStart(2, '0')
+    return `${hh}:${mm}:${ss}`
+  }
+  return ts
+}
+
+/**
+ * Pure formatter turning normalized node execution logs into readable terminal lines:
+ * e.g. `[16:37:01] [Iter 1] [TOOL] static_analyze_so: Analyzed libsign.so`
+ * Supports filterLevel: `'all' | 'tool' | 'error'` (or any canonical log level).
+ */
+export function formatNodeLogsText(logs, filterLevel = 'all') {
+  if (!Array.isArray(logs) || logs.length === 0) return ''
+  const cleanFilter = String(filterLevel || 'all').trim().toLowerCase()
+  const lines = []
+  for (const raw of logs) {
+    const entry = normalizeWorkflowNodeLog(raw)
+    if (!entry) continue
+    if (cleanFilter && cleanFilter !== 'all') {
+      if (cleanFilter === 'tool' || cleanFilter === 'tools') {
+        if (entry.level !== 'tool') continue
+      } else if (cleanFilter === 'error' || cleanFilter === 'errors') {
+        if (entry.level !== 'error') continue
+      } else if (entry.level !== cleanFilter) {
+        continue
+      }
+    }
+    const parts = []
+    const timeText = formatLogTimestamp(entry.timestamp)
+    if (timeText) parts.push(`[${timeText}]`)
+    if (entry.iteration > 0) parts.push(`[Iter ${entry.iteration}]`)
+    parts.push(`[${entry.level.toUpperCase()}]`)
+    const body =
+      entry.source && entry.message
+        ? `${entry.source}: ${entry.message}`
+        : entry.message || entry.source
+    lines.push(`${parts.join(' ')} ${body}`)
+  }
+  return lines.join('\n')
+}
+
 export function normalizeWorkflowNodeState(raw, fallbackNodeId = '') {
   if (!raw || typeof raw !== 'object') return null
   const nodeId = String(raw.node_id ?? raw.nodeId ?? raw.NodeID ?? fallbackNodeId ?? '').trim()
@@ -683,6 +769,10 @@ export function normalizeWorkflowNodeState(raw, fallbackNodeId = '') {
     Math.round(Number(raw.evidence_count ?? raw.evidenceCount ?? raw.EvidenceCount ?? 0) || 0),
   )
   const artifacts = dedupeStringList(raw.artifacts ?? raw.Artifacts ?? [], 64)
+  const rawLogs = raw.logs ?? raw.Logs ?? []
+  const logs = Array.isArray(rawLogs)
+    ? rawLogs.map((entry) => normalizeWorkflowNodeLog(entry)).filter(Boolean)
+    : []
 
   return {
     node_id: nodeId,
@@ -697,8 +787,11 @@ export function normalizeWorkflowNodeState(raw, fallbackNodeId = '') {
     artifacts,
     reflection: String(raw.reflection ?? raw.Reflection ?? ''),
     swarm_lane_id: String(raw.swarm_lane_id ?? raw.swarmLaneId ?? raw.SwarmLaneID ?? '').trim(),
+    logs,
   }
 }
+
+export const normalizeNodeRunState = normalizeWorkflowNodeState
 
 export function normalizeWorkflowIterationLog(raw, fallbackIdx = 0) {
   if (!raw || typeof raw !== 'object') return null
@@ -1434,7 +1527,7 @@ export function cloneBuiltinPresets() {
  * - Optional safe workflow ID (no path traversal)
  * - 1..20 nodes, unique valid IDs, valid node kinds, non-empty labels
  * - Valid edge endpoints, unique edge IDs, no forward self-edge
- * - loop_policy.max_iterations in 1..8
+ * - loop_policy.max_iterations in 1..50
  */
 export function validateWorkflowDraft(def) {
   const errors = []
@@ -1910,42 +2003,270 @@ export function summarizeRunProgress(run, def = null) {
   }
 }
 
-// ==================== Client-Side Intent Router Fallback ====================
+// ==================== Platform-Aware Intent Detection & Router Fallback ====================
+
+const NEGATED_BINARY_PHRASES = Object.freeze([
+  '没有安装包',
+  '无安装包',
+  '不提供安装包',
+  '没有apk',
+  '无apk',
+  '不分析apk',
+  '不拆包',
+  'without apk',
+  'no apk',
+  'without binary',
+  'no binary',
+  'without package',
+  'no package',
+  'binary-free',
+  'binary free',
+])
+
+function stripNegatedBinaryPhrases(lowText) {
+  let out = String(lowText || '')
+  for (const phrase of NEGATED_BINARY_PHRASES) {
+    if (out.includes(phrase)) {
+      out = out.split(phrase).join(' ')
+    }
+  }
+  return out
+}
+
+export function normalizeDetectedPlatform(raw = '') {
+  const clean = String(raw || '').trim().toLowerCase()
+  if (!clean) return ''
+  switch (clean) {
+    case 'android':
+    case 'apk':
+    case 'xapk':
+    case 'apks':
+    case 'aab':
+      return 'android'
+    case 'ios':
+    case 'ipa':
+    case 'iphone':
+    case 'ipad':
+    case 'mach-o':
+    case 'macho':
+      return 'ios'
+    case 'windows':
+    case 'win':
+    case 'win32':
+    case 'win64':
+    case 'pe':
+    case 'exe':
+    case 'msi':
+    case 'dll':
+      return 'windows'
+    case 'macos':
+    case 'mac':
+    case 'osx':
+    case 'darwin':
+    case 'dmg':
+    case 'pkg':
+      return 'macos'
+    case 'desktop':
+    case 'electron':
+    case 'asar':
+    case 'pc':
+    case 'linux':
+    case 'tauri':
+    case 'cef':
+      return 'desktop'
+    case 'miniapp':
+    case 'mini-app':
+    case 'miniprogram':
+    case 'wxapkg':
+    case 'wechat-miniapp':
+      return 'miniapp'
+    case 'web':
+    case 'h5':
+    case 'har':
+    case 'browser':
+    case 'http':
+    case 'https':
+    case 'traffic':
+      return 'web'
+    default:
+      return ''
+  }
+}
+
+function inferDetectedPlatformFromPath(rawPath = '') {
+  const clean = String(rawPath || '').trim().toLowerCase()
+  if (!clean) return ''
+  if (/\.wxapkg(?:$|[?#])/.test(clean)) return 'miniapp'
+  if (/\.(?:ipa|app\.zip)(?:$|[?#])/.test(clean)) return 'ios'
+  if (/\.(?:exe|msi|dll|pdb|sys)(?:$|[?#])/.test(clean)) return 'windows'
+  if (/\.(?:dmg|pkg|dylib)(?:$|[?#])/.test(clean) || /\.app(?:\/|$|[?#])/.test(clean)) return 'macos'
+  if (/\.(?:asar|appimage|deb|rpm)(?:$|[?#])/.test(clean)) return 'desktop'
+  if (/\.(?:apk|xapk|apks|aab|dex|smali)(?:$|[?#])/.test(clean)) return 'android'
+  if (/\.(?:har|pcap|pcapng|saz)(?:$|[?#])/.test(clean)) return 'web'
+  return ''
+}
+
+function isDesktopPlatformFamily(plat) {
+  return plat === 'windows' || plat === 'macos' || plat === 'desktop'
+}
+
+/**
+ * Pure platform detector combining explicit EN/ZH intent cues, file extensions,
+ * bound target path, and fallback platform into a canonical platform tag:
+ * `'android' | 'ios' | 'windows' | 'macos' | 'desktop' | 'miniapp' | 'web' | ''`
+ */
+export function detectPlatformFromIntent(goal = '', targetPath = '', fallbackPlatform = '') {
+  const rawGoal = String(goal || '').trim()
+  const lowGoal = rawGoal.toLowerCase()
+  const goalNoNeg = stripNegatedBinaryPhrases(lowGoal)
+
+  // 1. Explicit goal cues take highest priority so switching intent immediately re-routes
+  if (lowGoal) {
+    // MiniApp cues (checked before generic WeChat / Android mentions)
+    if (
+      /\.wxapkg(?:$|[/?#"'`)\]},;\s])/i.test(lowGoal) ||
+      /\b(?:wxapkg|miniapp|mini-app|miniprogram|wechat\s+mini)\b/i.test(lowGoal) ||
+      /(?:小程序|微信小游戏|app-service\.js)/i.test(rawGoal)
+    ) {
+      return 'miniapp'
+    }
+
+    // Windows PE / executable cues
+    if (
+      /\.(?:exe|msi|dll|pdb)(?:$|[/?#"'`)\]},;\s])/i.test(goalNoNeg) ||
+      /\b(?:windows|win32|win64|exe|msi|dll|pe32|pe64|pe|x64dbg|windbg|winapi)\b/i.test(goalNoNeg) ||
+      /(?:windows端|windows版|windows客户端|win端|win版|win客户端|pe文件)/i.test(rawGoal)
+    ) {
+      return 'windows'
+    }
+
+    // macOS cues (avoid matching "hmac", "macro", "machine")
+    if (
+      /\.(?:dmg|pkg)(?:$|[/?#"'`)\]},;\s])/i.test(goalNoNeg) ||
+      /(?:^|[\s"'`(/\\])[a-z0-9_-]+\.app(?:$|[\s/?#"'`)\]},;])/i.test(goalNoNeg) ||
+      /\b(?:macos|mac\s*os|osx|os\s*x|darwin|macbook|dmg|cocoa|appkit)\b/i.test(goalNoNeg) ||
+      /\bmac\s+(?:client|app|binary|desktop)\b/i.test(goalNoNeg) ||
+      /(?:mac端|mac版|mac客户端|mac应用|mac电脑|苹果电脑|macos端|macos版)/i.test(rawGoal)
+    ) {
+      return 'macos'
+    }
+
+    // Generic Desktop / Electron / ASAR cues
+    if (
+      /\.(?:asar|appimage|deb|rpm)(?:$|[/?#"'`)\]},;\s])/i.test(goalNoNeg) ||
+      /\b(?:electron|asar|desktop|tauri|cef|pc\s*client)\b/i.test(goalNoNeg) ||
+      /(?:桌面端|桌面版|桌面应用|桌面客户端|电脑端|电脑版|pc端|pc客户端|pc版)/i.test(rawGoal)
+    ) {
+      return 'desktop'
+    }
+
+    // iOS cues
+    if (
+      /\.ipa(?:$|[/?#"'`)\]},;\s])/i.test(goalNoNeg) ||
+      /\b(?:ios|ipa|iphone|ipad|mach-o|macho|objc|objective-c|swift|dylib|jailbreak)\b/i.test(goalNoNeg) ||
+      /(?:苹果端|苹果版|苹果手机|info\.plist|ios端|ios版|ios客户端)/i.test(rawGoal)
+    ) {
+      return 'ios'
+    }
+
+    // Android cues (avoid matching English word "so")
+    if (
+      /\.(?:apk|xapk|apks|aab|dex|smali)(?:$|[/?#"'`)\]},;\s])/i.test(goalNoNeg) ||
+      /\blib[a-z0-9_.-]+\.so\b/i.test(goalNoNeg) ||
+      /\b(?:android|apk|xapk|apks|aab|dex|jadx|smali|jni|adb|unidbg)\b/i.test(goalNoNeg) ||
+      /(?:安卓|android端|android版|apk包|so文件|so层|so混淆)/i.test(goalNoNeg)
+    ) {
+      return 'android'
+    }
+
+    // Web / H5 / Binary-free traffic cues
+    if (
+      /\.(?:har|pcap|pcapng|saz)(?:$|[/?#"'`)\]},;\s])/i.test(lowGoal) ||
+      /\b(?:web|h5|browser|webapp|har|pcap|charles|mitm|burp|curl|webpack|website|binary-free)\b/i.test(lowGoal) ||
+      /(?:网页版|网页端|网页应用|浏览器|h5页面|h5端|前端js|纯流量|只有流量|只有截图|抓包|流量|无安装包|没有安装包)/i.test(rawGoal)
+    ) {
+      return 'web'
+    }
+  }
+
+  // 2. Bound target file extension
+  const pathPlatform = inferDetectedPlatformFromPath(targetPath)
+  if (pathPlatform) return pathPlatform
+
+  // 3. Fallback platform
+  return normalizeDetectedPlatform(fallbackPlatform)
+}
 
 export function recommendWorkflowsFallback(defs, req = {}) {
   const list = Array.isArray(defs) && defs.length > 0 ? defs : BUILTIN_WORKFLOW_PRESETS
   const intentKind = String(req.intent_kind ?? req.intentKind ?? '').trim().toLowerCase()
-  const platform = String(req.platform ?? '').trim().toLowerCase()
-  const goal = String(req.goal ?? '').trim().toLowerCase()
+  const targetPath = String(req.target_path ?? req.targetPath ?? '').trim()
+  const rawGoal = String(req.goal ?? '').trim()
+  const goal = rawGoal.toLowerCase()
   const hasHardening = Boolean(req.has_hardening ?? req.hasHardening ?? false)
+
+  const detectedPlatform = detectPlatformFromIntent(rawGoal, targetPath, req.platform)
 
   const writeupCue =
     /(writeup|write-up|arxiv|报告|文档|论文|总结报告|技术报告|分析报告|逆向报告)/i.test(goal)
   const hardenedCue =
-    hasHardening || /(加固|vmp|ollvm|frida|unidbg|hook|壳|反调试|so混淆)/i.test(goal)
-  const desktopCue =
-    platform === 'desktop' || /(exe|pe|asar|electron|windows|macos|dmg|dll)/i.test(goal)
-  const iosCue = platform === 'ios' || /(ipa|ios|mach-o|objc|swift)/i.test(goal)
-  const miniappCue = platform === 'miniapp' || /(wxapkg|小程序|miniapp|wechat)/i.test(goal)
+    hasHardening ||
+    /(加固|脱壳|vmp|ollvm|frida|unidbg|qiling|hook|壳|反调试|so混淆|packed|hardened)/i.test(goal)
+  const desktopCue = isDesktopPlatformFamily(detectedPlatform)
+  const iosCue = detectedPlatform === 'ios'
+  const miniappCue = detectedPlatform === 'miniapp'
+  const androidCue = detectedPlatform === 'android'
   const trafficCue =
-    platform === 'web' ||
+    detectedPlatform === 'web' ||
     intentKind === 'capture_live' ||
-    /(流量|截图|抓包|har|curl|http)/i.test(goal)
+    (!desktopCue &&
+      !iosCue &&
+      !miniappCue &&
+      !androidCue &&
+      /(流量|截图|抓包|har|pcap|curl|http)/i.test(goal))
 
   const scored = list.map((def) => {
-    let score = 10
+    let score = 15
     const reasons = []
-    const defPlatforms = Array.isArray(def.platforms) ? def.platforms : []
+    const defPlatforms = Array.isArray(def.platforms)
+      ? def.platforms.map((p) => String(p || '').trim().toLowerCase()).filter(Boolean)
+      : []
 
-    if (platform && defPlatforms.includes(platform)) {
-      score += 30
-      reasons.push(`matches ${platform}`)
+    const loopCapable =
+      Boolean(def.loop_policy?.enabled) &&
+      Array.isArray(def.edges) &&
+      def.edges.some((e) => e.kind === 'loop_back')
+    if (loopCapable) {
+      score += 5
     }
+
+    // 1. Strict platform-first alignment (penalize mismatched platforms just like Go router.go)
+    if (detectedPlatform) {
+      const exactMatch = defPlatforms.includes(detectedPlatform)
+      const desktopFamilyMatch =
+        !exactMatch &&
+        isDesktopPlatformFamily(detectedPlatform) &&
+        defPlatforms.some(isDesktopPlatformFamily)
+      const isSpecialized = defPlatforms.length > 0 && defPlatforms.length <= 2
+
+      if (exactMatch) {
+        score += isSpecialized ? 35 : 25
+        reasons.push(`Matches ${detectedPlatform}`)
+      } else if (desktopFamilyMatch) {
+        score += isSpecialized ? 35 : 22
+        reasons.push(`Matches desktop family (${detectedPlatform})`)
+      } else if (!(trafficCue && def.category === 'traffic')) {
+        score -= 25
+      }
+    }
+
+    // 2. Intent alignment
     if (intentKind && Array.isArray(def.intent_kinds) && def.intent_kinds.includes(intentKind)) {
-      score += 20
-      reasons.push(`supports ${intentKind}`)
+      score += 15
+      reasons.push(`Supports ${intentKind}`)
     }
 
+    // 3. Domain-specific boosts
     if (
       writeupCue &&
       (def.id === 'wf-full-re-writeup' ||
@@ -1953,53 +2274,70 @@ export function recommendWorkflowsFallback(defs, req = {}) {
         (Array.isArray(def.nodes) && def.nodes.some((n) => n.kind === 're_writeup')))
     ) {
       score += 55
-      reasons.push('automated RE writeup / report generation cues')
-    } else if (!writeupCue && hardenedCue && def.id === 'wf-android-hardened-hybrid') {
+      reasons.push('Automated RE writeup / report generation cues')
+    } else if (!writeupCue && desktopCue && (def.id === 'wf-desktop-pe-asar' || def.category === 'desktop')) {
       score += 45
-      reasons.push('hardening / dynamic-emulation cues')
-    } else if (!writeupCue && desktopCue && def.id === 'wf-desktop-pe-asar') {
+      reasons.push('Desktop PE / macOS / Electron ASAR cues')
+    } else if (!writeupCue && iosCue && (def.id === 'wf-ios-macho-protocol' || def.category === 'ios')) {
       score += 45
-      reasons.push('desktop PE / ASAR cues')
-    } else if (!writeupCue && iosCue && def.id === 'wf-ios-macho-protocol') {
-      score += 45
-      reasons.push('iOS Mach-O cues')
-    } else if (!writeupCue && miniappCue && def.id === 'wf-miniapp-wxapkg') {
+      reasons.push('iOS IPA / Mach-O protocol cues')
+    } else if (!writeupCue && miniappCue && (def.id === 'wf-miniapp-wxapkg' || def.category === 'miniapp')) {
       score += 45
       reasons.push('MiniApp WXAPKG cues')
-    } else if (!writeupCue && trafficCue && def.id === 'wf-traffic-protocol-direct') {
-      score += 40
-      reasons.push('direct traffic protocol cues')
+    } else if (!writeupCue && trafficCue && (def.id === 'wf-traffic-protocol-direct' || def.category === 'traffic')) {
+      score += 45
+      reasons.push('Direct Web / traffic protocol cues')
+    } else if (
+      !writeupCue &&
+      hardenedCue &&
+      !desktopCue &&
+      !iosCue &&
+      !miniappCue &&
+      !trafficCue &&
+      def.id === 'wf-android-hardened-hybrid'
+    ) {
+      score += 45
+      reasons.push('Hardening / dynamic-emulation cues')
     } else if (
       !writeupCue &&
       !desktopCue &&
       !iosCue &&
       !miniappCue &&
+      !trafficCue &&
       !hardenedCue &&
       def.id === 'wf-android-oneshot-sign'
     ) {
-      score += 25
-      reasons.push('default Android one-shot workflow')
+      score += 30
+      reasons.push('Default Android one-shot workflow')
     }
 
-    const loopCapable =
-      Boolean(def.loop_policy?.enabled) &&
-      Array.isArray(def.edges) &&
-      def.edges.some((e) => e.kind === 'loop_back')
+    const rawScore = score
+    const clampedScore = Math.max(0, Math.min(100, Math.round(rawScore)))
 
     return {
-      workflow_id: def.id,
-      workflow_name: def.name,
-      description: def.description,
-      reason: reasons.join(', ') || 'General workflow match',
-      score,
-      loop_capable: loopCapable,
-      node_count: Array.isArray(def.nodes) ? def.nodes.length : 0,
-      platforms: [...defPlatforms],
-      builtin: Boolean(def.builtin),
+      rawScore,
+      rec: {
+        workflow_id: def.id,
+        workflow_name: def.name,
+        description: def.description,
+        reason: reasons.join('; ') || 'General workflow match',
+        score: clampedScore,
+        loop_capable: loopCapable,
+        node_count: Array.isArray(def.nodes) ? def.nodes.length : 0,
+        platforms: [...defPlatforms],
+        builtin: Boolean(def.builtin),
+      },
     }
   })
 
-  return scored.sort((a, b) => b.score - a.score || a.workflow_id.localeCompare(b.workflow_id))
+  return scored
+    .sort(
+      (a, b) =>
+        b.rawScore - a.rawScore ||
+        Number(b.rec.builtin) - Number(a.rec.builtin) ||
+        a.rec.workflow_id.localeCompare(b.rec.workflow_id),
+    )
+    .map((entry) => entry.rec)
 }
 
 // ==================== JSON Export / Import Helpers ====================
@@ -2138,12 +2476,54 @@ export function initWorkflowListeners(onEvent = null, runtimeOverride = null) {
       const nodeId = String(rawEv.node_id ?? rawEv.nodeId ?? rawEv.NodeID ?? '').trim()
       const message = String(rawEv.message ?? rawEv.Message ?? '')
       const timestamp = String(rawEv.timestamp ?? rawEv.Timestamp ?? '').trim()
+      const rawLogEntry = rawEv.log ?? rawEv.Log ?? null
 
       if (run) {
         workflowRuns.update((list) => upsertWorkflowRun(list, run))
         const currentActive = get(activeWorkflowRun)
         if (!currentActive || currentActive.id === run.id || type === 'run_started') {
           activeWorkflowRun.set(run)
+        }
+      } else if (type === 'node_log' && nodeId) {
+        const logEntry = normalizeWorkflowNodeLog(
+          rawLogEntry || {
+            timestamp,
+            level: rawEv.level ?? rawEv.Level ?? 'info',
+            source: rawEv.source ?? rawEv.Source ?? '',
+            iteration: rawEv.iteration ?? rawEv.Iteration ?? 0,
+            message,
+          },
+        )
+        const targetRunId = String(rawEv.run_id ?? rawEv.runId ?? rawEv.RunID ?? '').trim()
+        if (logEntry) {
+          const appendLogToRun = (existing) => {
+            if (!existing || (targetRunId && existing.id !== targetRunId)) return existing
+            const prevState = existing.node_states?.[nodeId] || {
+              node_id: nodeId,
+              status: 'running',
+              iteration: logEntry.iteration || existing.current_iteration || 1,
+              started_at: '',
+              ended_at: '',
+              duration_ms: 0,
+              summary: '',
+              error: '',
+              evidence_count: 0,
+              artifacts: [],
+              reflection: '',
+              swarm_lane_id: '',
+              logs: [],
+            }
+            const nextLogs = [...(Array.isArray(prevState.logs) ? prevState.logs : []), logEntry]
+            return {
+              ...existing,
+              node_states: {
+                ...(existing.node_states || {}),
+                [nodeId]: { ...prevState, logs: nextLogs },
+              },
+            }
+          }
+          workflowRuns.update((list) => list.map(appendLogToRun))
+          activeWorkflowRun.update(appendLogToRun)
         }
       }
 
@@ -2334,6 +2714,7 @@ export async function recommendWorkflowsForIntent(req = {}, apiOverride = null) 
   const payload = {
     intent_kind: String(req.intent_kind ?? req.intentKind ?? '').trim(),
     platform: String(req.platform ?? '').trim().toLowerCase(),
+    target_path: String(req.target_path ?? req.targetPath ?? '').trim(),
     goal: String(req.goal ?? '').trim(),
     has_hardening: Boolean(req.has_hardening ?? req.hasHardening ?? false),
   }

@@ -1191,9 +1191,10 @@ func (e *SwarmNodeExecutor) executeREWriteupNode(
 		writeupTitle = fmt.Sprintf("RE Writeup: %s", firstNonEmpty(truncateRunes(strings.TrimSpace(run.Goal), 72), run.WorkflowName, run.ID))
 	}
 
+	safeRunID := strings.TrimSpace(run.ID)
 	var savedPaths []string
 	if wantMD {
-		mdPath := filepath.Join(artDir, fmt.Sprintf("writeup_%s.md", run.ID))
+		mdPath := filepath.Join(artDir, fmt.Sprintf("writeup_%s.md", safeRunID))
 		data := []byte(mdContent)
 		if len(data) == 0 || data[len(data)-1] != '\n' {
 			data = append(data, '\n')
@@ -1204,7 +1205,7 @@ func (e *SwarmNodeExecutor) executeREWriteupNode(
 		savedPaths = append(savedPaths, mdPath)
 	}
 	if wantHTML {
-		htmlPath := filepath.Join(artDir, fmt.Sprintf("writeup_%s.html", run.ID))
+		htmlPath := filepath.Join(artDir, fmt.Sprintf("writeup_%s.html", safeRunID))
 		data := []byte(htmlContent)
 		if len(data) == 0 || data[len(data)-1] != '\n' {
 			data = append(data, '\n')
@@ -1356,8 +1357,12 @@ func buildDeterministicWorkflowWriteupMarkdown(
 	now := time.Now().UTC().Format("2006-01-02 15:04 UTC")
 
 	goal := "Reverse Engineering Assessment"
-	if run != nil && strings.TrimSpace(run.Goal) != "" {
-		goal = strings.TrimSpace(run.Goal)
+	runID := "run"
+	if run != nil {
+		if trimmedGoal := strings.TrimSpace(run.Goal); trimmedGoal != "" {
+			goal = trimmedGoal
+		}
+		runID = firstNonEmpty(strings.TrimSpace(run.ID), runID)
 	}
 	if isZH {
 		fmt.Fprintf(&b, "# 逆向工程技术分析报告：%s\n\n", goal)
@@ -1369,7 +1374,7 @@ func buildDeterministicWorkflowWriteupMarkdown(
 	b.WriteString("| --- | --- |\n")
 	if run != nil {
 		fmt.Fprintf(&b, "| Workflow | `%s` (%s) |\n", run.WorkflowID, firstNonEmpty(run.WorkflowName, run.WorkflowID))
-		fmt.Fprintf(&b, "| Run ID | `%s` |\n", run.ID)
+		fmt.Fprintf(&b, "| Run ID | `%s` |\n", runID)
 		fmt.Fprintf(&b, "| Platform | `%s` |\n", firstNonEmpty(run.Platform, "auto"))
 		fmt.Fprintf(&b, "| Target Path | `%s` |\n", firstNonEmpty(run.TargetPath, run.TargetAPK, "N/A"))
 		fmt.Fprintf(&b, "| Case ID | `%s` |\n", firstNonEmpty(run.CaseID, "N/A"))
@@ -1379,7 +1384,7 @@ func buildDeterministicWorkflowWriteupMarkdown(
 	fmt.Fprintf(&b, "| Generated At | %s |\n\n", now)
 
 	b.WriteString("## 1. Executive Summary\n\n")
-	fmt.Fprintf(&b, "This report consolidates automated evidence collected during workflow run `%s` for mission: **%s**.\n\n", run.ID, goal)
+	fmt.Fprintf(&b, "This report consolidates automated evidence collected during workflow run `%s` for mission: **%s**.\n\n", runID, goal)
 	if customInstructions != "" {
 		b.WriteString("### Custom Section Focus\n\n")
 		b.WriteString(customInstructions + "\n\n")

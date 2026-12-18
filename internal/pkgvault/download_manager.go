@@ -1272,12 +1272,36 @@ func validateDownloadParsedURL(u *url.URL, allowLoopback bool) error {
 		return nil
 	}
 
+	if !allowLoopback && isNonCanonicalNumericIPv4Host(host) {
+		return fmt.Errorf("pkgvault: blocked SSRF non-canonical numeric IPv4 host %q", host)
+	}
+
 	if !(allowLoopback && strings.EqualFold(host, "localhost")) {
 		if isBlockedDownloadHostname(host) {
 			return fmt.Errorf("pkgvault: blocked SSRF hostname %q", host)
 		}
 	}
 	return nil
+}
+
+// isNonCanonicalNumericIPv4Host reports whether host is a non-canonical
+// inet_aton-style numeric, hex, or octal IPv4 literal (e.g. "127.1",
+// "2130706433", "0x7f000001", "0177.0.0.1", or trailing-dot IPv4) where
+// every dot-separated label parses as a base-0 uint32 integer.
+func isNonCanonicalNumericIPv4Host(host string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(host), ".")
+	if trimmed == "" {
+		return false
+	}
+	for _, label := range strings.Split(trimmed, ".") {
+		if label == "" {
+			return false
+		}
+		if _, err := strconv.ParseUint(label, 0, 32); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 func isAllowedDownloadPublicIP(ip net.IP) bool {

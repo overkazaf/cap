@@ -951,6 +951,12 @@ func TestDownloadManagerOutboundProxyRoutingSSRFAndSelfLoopGuard(t *testing.T) {
 		"http://10.0.0.5/internal.apk",
 		"http://192.168.1.20/router.bin",
 		"http://[fe80::1%25en0]/linklocal.apk",
+		"http://127.1/secret.apk",
+		"http://2130706433/secret.apk",
+		"http://0x7f000001/secret.apk",
+		"http://0177.0.0.1/secret.apk",
+		"http://0x7f.1/secret.apk",
+		"http://127.0.0.1./secret.apk",
 	} {
 		if _, err := dm.Enqueue(DownloadEnqueueRequest{URL: forbidden}); err == nil {
 			t.Errorf("expected SSRF rejection for %q even with ProxyURL configured", forbidden)
@@ -959,9 +965,17 @@ func TestDownloadManagerOutboundProxyRoutingSSRFAndSelfLoopGuard(t *testing.T) {
 	// Also test RoundTrip directly (defense-in-depth bypassing Enqueue).
 	rt, closeIdle := newSafeOutboundTransport(false, proxySrvURL, proxyDialFn)
 	defer closeIdle()
-	directLoopbackReq, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:8080/bypass.apk", nil)
-	if _, err := rt.RoundTrip(directLoopbackReq); err == nil {
-		t.Fatalf("expected safeOutboundRoundTripper.RoundTrip to reject 127.0.0.1 destination even with ProxyURL set")
+	for _, bypassURL := range []string{
+		"http://127.0.0.1:8080/bypass.apk",
+		"http://127.1/bypass.apk",
+		"http://2130706433/bypass.apk",
+		"http://0x7f000001/bypass.apk",
+		"http://0177.0.0.1/bypass.apk",
+	} {
+		directLoopbackReq, _ := http.NewRequest(http.MethodGet, bypassURL, nil)
+		if _, err := rt.RoundTrip(directLoopbackReq); err == nil {
+			t.Fatalf("expected safeOutboundRoundTripper.RoundTrip to reject %q even with ProxyURL set", bypassURL)
+		}
 	}
 	if proxyHits.Load() != hitsBefore {
 		t.Fatalf("SSRF destination leaked to proxy: hits went %d -> %d", hitsBefore, proxyHits.Load())
@@ -1028,4 +1042,34 @@ func TestDownloadManagerOutboundProxyRoutingSSRFAndSelfLoopGuard(t *testing.T) {
 			t.Fatalf("expected NO_PROXY=.f-droid.org to bypass proxy, got (%v, %v)", bypassed, err)
 		}
 	})
+}
+
+func TestValidateDownloadURLRejectsNonCanonicalNumericIPv4(t *testing.T) {
+	blocked := []string{
+		"http://127.1/pkg.apk",
+		"http://127.0.1/pkg.apk",
+		"http://2130706433/pkg.apk",
+		"http://0x7f000001/pkg.apk",
+		"http://0X7F000001/pkg.apk",
+		"http://0177.0.0.1/pkg.apk",
+		"http://0x7f.0.0.1/pkg.apk",
+		"http://0xa9fea9fe/latest/meta-data/",
+		"http://127.0.0.1./pkg.apk",
+	}
+	for _, raw := range blocked {
+		if _, err := ValidateDownloadURL(raw, false); err == nil {
+			t.Errorf("ValidateDownloadURL(%q, false) = nil, want SSRF error", raw)
+		}
+	}
+
+	allowed := []string{
+		"https://8.8.8.8/release.apk",
+		"https://123.example.com/release.apk",
+		"https://1.2.cdn.f-droid.org/repo/app.apk",
+	}
+	for _, raw := range allowed {
+		if _, err := ValidateDownloadURL(raw, false); err != nil {
+			t.Errorf("ValidateDownloadURL(%q, false) unexpected error: %v", raw, err)
+		}
+	}
 }

@@ -909,3 +909,10 @@ func TestWorkflowGUIREWriteupOfflineDeterministicFallback(t *testing.T) {
 		t.Fatalf("expected 0 notes when save_to_notes=false, got %d", len(afterCase.Notes))
 	}
 }
+
+func TestWorkflowWriteupMarkdownHandlesNilRun(t *testing.T) {
+	md := buildDeterministicWorkflowWriteupMarkdown(nil, nil, "", "", "en")
+	if !strings.Contains(md, "workflow run `run`") {
+		t.Fatalf("expected fallback run ID in nil-run markdown writeup, got:\n%s", md)
+	}
+}

@@ -13,7 +13,6 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -128,12 +127,15 @@ type DeviceAppMatch struct {
 }
 
 // SourceDiscoveryOptions configures injectable endpoints, security flags,
-// timeouts, and device hooks for DiscoverPackageSources.
+// timeouts, proxy settings, and device hooks for DiscoverPackageSources.
 type SourceDiscoveryOptions struct {
 	GitHubAPIBase    string
 	GitHubToken      string
 	FDroidAPIBase    string
 	FDroidSearchBase string
+	FDroidMirrorBase string
+	ProxyURL         string
+	SelfProxyAddrs   []string
 	AllowLoopback    bool
 	DevicePackagesFn func(ctx context.Context, serial string) (deviceSerial string, deviceModel string, pkgs []DeviceAppEntry, err error)
 	Timeout          time.Duration
@@ -142,212 +144,274 @@ type SourceDiscoveryOptions struct {
 }
 
 type discoveryBrandAlias struct {
-	Canonical   string
-	DisplayName string
-	Aliases     []string
-	PackageIDs  []string // exact or prefix package identifiers (lowercased)
+	Canonical              string
+	DisplayName            string
+	Aliases                []string
+	PackageIDs             []string // exact or prefix package identifiers (lowercased)
+	ClosedSourceCommercial bool
 }
 
 // discoveryBrandAliases maps well-known Chinese/English app brands to canonical
 // names and Android package identifiers for deterministic cross-language matching.
 var discoveryBrandAliases = []discoveryBrandAlias{
 	{
-		Canonical:   "netease-cloudmusic",
-		DisplayName: "NetEase CloudMusic",
-		Aliases:     []string{"网易云音乐", "网易云", "云音乐", "netease cloudmusic", "netease music", "cloudmusic", "163music", "com.netease.cloudmusic"},
-		PackageIDs:  []string{"com.netease.cloudmusic"},
+		Canonical:              "netease-cloudmusic",
+		DisplayName:            "NetEase CloudMusic",
+		Aliases:                []string{"网易云音乐", "网易云", "云音乐", "netease cloudmusic", "netease music", "netease", "cloudmusic", "163music", "com.netease.cloudmusic", "netease.cloudmusic"},
+		PackageIDs:             []string{"com.netease.cloudmusic"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "youku",
-		DisplayName: "Youku",
-		Aliases:     []string{"优酷", "优酷视频", "youku", "com.youku", "com.youku.phone"},
-		PackageIDs:  []string{"com.youku.phone", "com.youku"},
+		Canonical:              "youku",
+		DisplayName:            "Youku",
+		Aliases:                []string{"优酷", "优酷视频", "youku", "com.youku", "com.youku.phone"},
+		PackageIDs:             []string{"com.youku.phone", "com.youku"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "wechat",
-		DisplayName: "WeChat",
-		Aliases:     []string{"微信", "wechat", "weixin", "com.tencent.mm"},
-		PackageIDs:  []string{"com.tencent.mm"},
+		Canonical:              "wechat",
+		DisplayName:            "WeChat",
+		Aliases:                []string{"微信", "wechat", "weixin", "com.tencent.mm"},
+		PackageIDs:             []string{"com.tencent.mm"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "qqmusic",
-		DisplayName: "QQ Music",
-		Aliases:     []string{"qq音乐", "qqmusic", "com.tencent.qqmusic"},
-		PackageIDs:  []string{"com.tencent.qqmusic"},
+		Canonical:              "wecom",
+		DisplayName:            "WeCom",
+		Aliases:                []string{"企业微信", "企微", "wecom", "wework", "com.tencent.wework"},
+		PackageIDs:             []string{"com.tencent.wework"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "qq",
-		DisplayName: "QQ",
-		Aliases:     []string{"手机qq", "腾讯qq", "qq客户端", "mobileqq", "com.tencent.mobileqq"},
-		PackageIDs:  []string{"com.tencent.mobileqq"},
+		Canonical:              "qqmusic",
+		DisplayName:            "QQ Music",
+		Aliases:                []string{"qq音乐", "q音", "qqmusic", "com.tencent.qqmusic"},
+		PackageIDs:             []string{"com.tencent.qqmusic"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "douyin",
-		DisplayName: "Douyin",
-		Aliases:     []string{"抖音", "douyin", "aweme", "tiktok", "musically", "com.ss.android.ugc.aweme"},
-		PackageIDs:  []string{"com.ss.android.ugc.aweme", "com.zhiliaoapp.musically", "com.ss.android.ugc.trill"},
+		Canonical:              "qq",
+		DisplayName:            "QQ",
+		Aliases:                []string{"手机qq", "腾讯qq", "qq客户端", "qq", "mobileqq", "com.tencent.mobileqq"},
+		PackageIDs:             []string{"com.tencent.mobileqq"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "kuaishou",
-		DisplayName: "Kuaishou",
-		Aliases:     []string{"快手", "kuaishou", "kwai", "gifmaker", "com.smile.gifmaker"},
-		PackageIDs:  []string{"com.smile.gifmaker", "com.kuaishou.nebula"},
+		Canonical:              "douyin",
+		DisplayName:            "Douyin",
+		Aliases:                []string{"抖音", "抖音极速版", "douyin", "aweme", "tiktok", "musically", "com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.lite"},
+		PackageIDs:             []string{"com.ss.android.ugc.aweme", "com.zhiliaoapp.musically", "com.ss.android.ugc.trill"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "iqiyi",
-		DisplayName: "iQIYI",
-		Aliases:     []string{"爱奇艺", "iqiyi", "qiyi", "com.qiyi.video"},
-		PackageIDs:  []string{"com.qiyi.video"},
+		Canonical:              "kuaishou",
+		DisplayName:            "Kuaishou",
+		Aliases:                []string{"快手", "快手极速版", "kuaishou", "kwai", "gifmaker", "com.smile.gifmaker", "com.kuaishou.nebula"},
+		PackageIDs:             []string{"com.smile.gifmaker", "com.kuaishou.nebula"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "tencent-video",
-		DisplayName: "Tencent Video",
-		Aliases:     []string{"腾讯视频", "qqlive", "com.tencent.qqlive"},
-		PackageIDs:  []string{"com.tencent.qqlive"},
+		Canonical:              "iqiyi",
+		DisplayName:            "iQIYI",
+		Aliases:                []string{"爱奇艺", "奇艺", "iqiyi", "qiyi", "com.qiyi.video"},
+		PackageIDs:             []string{"com.qiyi.video"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "taobao",
-		DisplayName: "Taobao",
-		Aliases:     []string{"淘宝", "手淘", "taobao", "com.taobao.taobao"},
-		PackageIDs:  []string{"com.taobao.taobao"},
+		Canonical:              "tencent-video",
+		DisplayName:            "Tencent Video",
+		Aliases:                []string{"腾讯视频", "qqlive", "com.tencent.qqlive"},
+		PackageIDs:             []string{"com.tencent.qqlive"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "tmall",
-		DisplayName: "Tmall",
-		Aliases:     []string{"天猫", "tmall", "com.tmall.wireless"},
-		PackageIDs:  []string{"com.tmall.wireless"},
+		Canonical:              "taobao",
+		DisplayName:            "Taobao",
+		Aliases:                []string{"淘宝", "手淘", "taobao", "com.taobao.taobao"},
+		PackageIDs:             []string{"com.taobao.taobao"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "meituan",
-		DisplayName: "Meituan",
-		Aliases:     []string{"美团外卖", "美团", "meituan", "com.sankuai.meituan"},
-		PackageIDs:  []string{"com.sankuai.meituan", "com.sankuai.meituan.takeoutnew"},
+		Canonical:              "tmall",
+		DisplayName:            "Tmall",
+		Aliases:                []string{"天猫", "tmall", "com.tmall.wireless"},
+		PackageIDs:             []string{"com.tmall.wireless"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "dianping",
-		DisplayName: "Dianping",
-		Aliases:     []string{"大众点评", "dianping", "com.dianping.v1"},
-		PackageIDs:  []string{"com.dianping.v1"},
+		Canonical:              "meituan",
+		DisplayName:            "Meituan",
+		Aliases:                []string{"美团外卖", "美团", "meituan", "com.sankuai.meituan"},
+		PackageIDs:             []string{"com.sankuai.meituan", "com.sankuai.meituan.takeoutnew"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "xiaohongshu",
-		DisplayName: "Xiaohongshu",
-		Aliases:     []string{"小红书", "xiaohongshu", "xhs", "rednote", "com.xingin.xhs"},
-		PackageIDs:  []string{"com.xingin.xhs"},
+		Canonical:              "dianping",
+		DisplayName:            "Dianping",
+		Aliases:                []string{"大众点评", "点评", "dianping", "com.dianping.v1"},
+		PackageIDs:             []string{"com.dianping.v1"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "sina-weibo",
-		DisplayName: "Sina Weibo",
-		Aliases:     []string{"新浪微博", "微博", "新浪", "weibo", "sina", "com.sina", "com.sina.weibo"},
-		PackageIDs:  []string{"com.sina.weibo", "com.sina"},
+		Canonical:              "xiaohongshu",
+		DisplayName:            "Xiaohongshu",
+		Aliases:                []string{"小红书", "红薯", "xiaohongshu", "xhs", "rednote", "com.xingin.xhs", "xingin.xhs"},
+		PackageIDs:             []string{"com.xingin.xhs"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "bilibili",
-		DisplayName: "Bilibili",
-		Aliases:     []string{"哔哩哔哩", "b站", "bilibili", "bili", "tv.danmaku.bili"},
-		PackageIDs:  []string{"tv.danmaku.bili", "com.bilibili.app.in"},
+		Canonical:              "sina-weibo",
+		DisplayName:            "Sina Weibo",
+		Aliases:                []string{"新浪微博", "微博", "新浪", "weibo", "sina", "com.sina", "com.sina.weibo"},
+		PackageIDs:             []string{"com.sina.weibo", "com.sina"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "jd",
-		DisplayName: "JD",
-		Aliases:     []string{"京东", "jingdong", "jd", "jd.com", "com.jingdong.app.mall"},
-		PackageIDs:  []string{"com.jingdong.app.mall"},
+		Canonical:              "bilibili",
+		DisplayName:            "Bilibili",
+		Aliases:                []string{"哔哩哔哩", "b站", "小破站", "bilibili", "bili", "tv.danmaku.bili", "danmaku.bili", "com.bilibili.app.in"},
+		PackageIDs:             []string{"tv.danmaku.bili", "com.bilibili.app.in"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "pinduoduo",
-		DisplayName: "Pinduoduo",
-		Aliases:     []string{"拼多多", "pinduoduo", "pdd", "com.xunmeng.pinduoduo"},
-		PackageIDs:  []string{"com.xunmeng.pinduoduo"},
+		Canonical:              "jd",
+		DisplayName:            "JD",
+		Aliases:                []string{"京东", "jingdong", "jd", "jd.com", "com.jingdong.app.mall"},
+		PackageIDs:             []string{"com.jingdong.app.mall"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "alipay",
-		DisplayName: "Alipay",
-		Aliases:     []string{"支付宝", "alipay", "com.eg.android.alipaygphone"},
-		PackageIDs:  []string{"com.eg.android.alipaygphone"},
+		Canonical:              "pinduoduo",
+		DisplayName:            "Pinduoduo",
+		Aliases:                []string{"拼多多", "拼夕夕", "pinduoduo", "pdd", "com.xunmeng.pinduoduo", "xunmeng.pinduoduo"},
+		PackageIDs:             []string{"com.xunmeng.pinduoduo"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "zhihu",
-		DisplayName: "Zhihu",
-		Aliases:     []string{"知乎", "zhihu", "com.zhihu.android"},
-		PackageIDs:  []string{"com.zhihu.android"},
+		Canonical:              "alipay",
+		DisplayName:            "Alipay",
+		Aliases:                []string{"支付宝", "zfb", "alipay", "com.eg.android.alipaygphone", "eg.android.alipaygphone"},
+		PackageIDs:             []string{"com.eg.android.alipaygphone"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "baidu",
-		DisplayName: "Baidu",
-		Aliases:     []string{"百度", "baidu", "com.baidu.searchbox"},
-		PackageIDs:  []string{"com.baidu.searchbox"},
+		Canonical:              "zhihu",
+		DisplayName:            "Zhihu",
+		Aliases:                []string{"知乎", "zhihu", "com.zhihu.android"},
+		PackageIDs:             []string{"com.zhihu.android"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "amap",
-		DisplayName: "Amap",
-		Aliases:     []string{"高德地图", "高德", "amap", "autonavi", "com.autonavi.minimap"},
-		PackageIDs:  []string{"com.autonavi.minimap"},
+		Canonical:              "baidu",
+		DisplayName:            "Baidu",
+		Aliases:                []string{"百度", "baidu", "com.baidu.searchbox"},
+		PackageIDs:             []string{"com.baidu.searchbox"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "kugou",
-		DisplayName: "Kugou Music",
-		Aliases:     []string{"酷狗音乐", "酷狗", "kugou", "com.kugou.android"},
-		PackageIDs:  []string{"com.kugou.android"},
+		Canonical:              "amap",
+		DisplayName:            "Amap",
+		Aliases:                []string{"高德地图", "高德", "amap", "autonavi", "com.autonavi.minimap"},
+		PackageIDs:             []string{"com.autonavi.minimap"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "kuwo",
-		DisplayName: "Kuwo Music",
-		Aliases:     []string{"酷我音乐", "酷我", "kuwo", "cn.kuwo.player"},
-		PackageIDs:  []string{"cn.kuwo.player"},
+		Canonical:              "kugou",
+		DisplayName:            "Kugou Music",
+		Aliases:                []string{"酷狗音乐", "酷狗", "kugou", "com.kugou.android"},
+		PackageIDs:             []string{"com.kugou.android"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "ximalaya",
-		DisplayName: "Ximalaya",
-		Aliases:     []string{"喜马拉雅", "ximalaya", "com.ximalaya.ting.android"},
-		PackageIDs:  []string{"com.ximalaya.ting.android"},
+		Canonical:              "kuwo",
+		DisplayName:            "Kuwo Music",
+		Aliases:                []string{"酷我音乐", "酷我", "kuwo", "cn.kuwo.player"},
+		PackageIDs:             []string{"cn.kuwo.player"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "xianyu",
-		DisplayName: "Xianyu",
-		Aliases:     []string{"闲鱼", "xianyu", "idlefish", "com.taobao.idlefish"},
-		PackageIDs:  []string{"com.taobao.idlefish"},
+		Canonical:              "ximalaya",
+		DisplayName:            "Ximalaya",
+		Aliases:                []string{"喜马拉雅", "喜马", "ximalaya", "com.ximalaya.ting.android"},
+		PackageIDs:             []string{"com.ximalaya.ting.android"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "dewu",
-		DisplayName: "Dewu",
-		Aliases:     []string{"得物", "毒app", "dewu", "poizon", "com.shizhuang.duapp"},
-		PackageIDs:  []string{"com.shizhuang.duapp"},
+		Canonical:              "xianyu",
+		DisplayName:            "Xianyu",
+		Aliases:                []string{"闲鱼", "xianyu", "idlefish", "com.taobao.idlefish"},
+		PackageIDs:             []string{"com.taobao.idlefish"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "feishu",
-		DisplayName: "Feishu",
-		Aliases:     []string{"飞书", "feishu", "lark", "com.ss.android.lark"},
-		PackageIDs:  []string{"com.ss.android.lark"},
+		Canonical:              "dewu",
+		DisplayName:            "Dewu",
+		Aliases:                []string{"得物", "毒app", "dewu", "poizon", "com.shizhuang.duapp"},
+		PackageIDs:             []string{"com.shizhuang.duapp"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "dingtalk",
-		DisplayName: "DingTalk",
-		Aliases:     []string{"钉钉", "dingtalk", "com.alibaba.android.rimet"},
-		PackageIDs:  []string{"com.alibaba.android.rimet"},
+		Canonical:              "feishu",
+		DisplayName:            "Feishu",
+		Aliases:                []string{"飞书", "feishu", "lark", "com.ss.android.lark"},
+		PackageIDs:             []string{"com.ss.android.lark"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "eleme",
-		DisplayName: "Ele.me",
-		Aliases:     []string{"饿了么", "eleme", "me.ele"},
-		PackageIDs:  []string{"me.ele"},
+		Canonical:              "dingtalk",
+		DisplayName:            "DingTalk",
+		Aliases:                []string{"钉钉", "dingtalk", "com.alibaba.android.rimet"},
+		PackageIDs:             []string{"com.alibaba.android.rimet"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "didi",
-		DisplayName: "DiDi",
-		Aliases:     []string{"滴滴出行", "滴滴", "didi", "com.sdu.didi.psnger"},
-		PackageIDs:  []string{"com.sdu.didi.psnger"},
+		Canonical:              "eleme",
+		DisplayName:            "Ele.me",
+		Aliases:                []string{"饿了么", "eleme", "me.ele"},
+		PackageIDs:             []string{"me.ele"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "ctrip",
-		DisplayName: "Ctrip",
-		Aliases:     []string{"携程", "ctrip", "ctrip.android.view"},
-		PackageIDs:  []string{"ctrip.android.view"},
+		Canonical:              "didi",
+		DisplayName:            "DiDi",
+		Aliases:                []string{"滴滴出行", "滴滴", "didi", "com.sdu.didi.psnger"},
+		PackageIDs:             []string{"com.sdu.didi.psnger"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "spotify",
-		DisplayName: "Spotify",
-		Aliases:     []string{"spotify", "com.spotify.music"},
-		PackageIDs:  []string{"com.spotify.music"},
+		Canonical:              "ctrip",
+		DisplayName:            "Ctrip",
+		Aliases:                []string{"携程", "ctrip", "ctrip.android.view"},
+		PackageIDs:             []string{"ctrip.android.view"},
+		ClosedSourceCommercial: true,
+	},
+	{
+		Canonical:              "toutiao",
+		DisplayName:            "Toutiao",
+		Aliases:                []string{"今日头条", "头条", "toutiao", "com.ss.android.article.news"},
+		PackageIDs:             []string{"com.ss.android.article.news"},
+		ClosedSourceCommercial: true,
+	},
+	{
+		Canonical:              "douban",
+		DisplayName:            "Douban",
+		Aliases:                []string{"豆瓣", "douban", "com.douban.frodo"},
+		PackageIDs:             []string{"com.douban.frodo"},
+		ClosedSourceCommercial: true,
+	},
+	{
+		Canonical:              "quark",
+		DisplayName:            "Quark",
+		Aliases:                []string{"夸克", "夸克浏览器", "quark", "com.quark.browser"},
+		PackageIDs:             []string{"com.quark.browser"},
+		ClosedSourceCommercial: true,
+	},
+	{
+		Canonical:              "spotify",
+		DisplayName:            "Spotify",
+		Aliases:                []string{"spotify", "com.spotify.music"},
+		PackageIDs:             []string{"com.spotify.music"},
+		ClosedSourceCommercial: true,
 	},
 	{
 		Canonical:   "telegram",
@@ -356,22 +420,25 @@ var discoveryBrandAliases = []discoveryBrandAlias{
 		PackageIDs:  []string{"org.telegram.messenger"},
 	},
 	{
-		Canonical:   "instagram",
-		DisplayName: "Instagram",
-		Aliases:     []string{"instagram", "com.instagram.android"},
-		PackageIDs:  []string{"com.instagram.android"},
+		Canonical:              "instagram",
+		DisplayName:            "Instagram",
+		Aliases:                []string{"instagram", "com.instagram.android"},
+		PackageIDs:             []string{"com.instagram.android"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "twitter",
-		DisplayName: "X / Twitter",
-		Aliases:     []string{"twitter", "com.twitter.android"},
-		PackageIDs:  []string{"com.twitter.android"},
+		Canonical:              "twitter",
+		DisplayName:            "X / Twitter",
+		Aliases:                []string{"twitter", "com.twitter.android"},
+		PackageIDs:             []string{"com.twitter.android"},
+		ClosedSourceCommercial: true,
 	},
 	{
-		Canonical:   "youtube",
-		DisplayName: "YouTube",
-		Aliases:     []string{"youtube", "com.google.android.youtube"},
-		PackageIDs:  []string{"com.google.android.youtube"},
+		Canonical:              "youtube",
+		DisplayName:            "YouTube",
+		Aliases:                []string{"youtube", "com.google.android.youtube"},
+		PackageIDs:             []string{"com.google.android.youtube"},
+		ClosedSourceCommercial: true,
 	},
 	{
 		Canonical:   "termux",
@@ -862,6 +929,10 @@ func DiscoverPackageSources(ctx context.Context, req SourceDiscoveryRequest, opt
 	if fdroidSearchBase == "" {
 		fdroidSearchBase = defaultDiscoveryFDroidSearchBase
 	}
+	fdroidMirrorBase := strings.TrimRight(strings.TrimSpace(opts.FDroidMirrorBase), "/")
+	if fdroidMirrorBase == "" {
+		fdroidMirrorBase = strings.TrimRight(strings.TrimSpace(os.Getenv("CAP_FDROID_MIRROR")), "/")
+	}
 
 	includeDevice := req.IncludeDevice == nil || *req.IncludeDevice
 	includeGitHub := req.IncludeGitHub == nil || *req.IncludeGitHub
@@ -870,13 +941,14 @@ func DiscoverPackageSources(ctx context.Context, req SourceDiscoveryRequest, opt
 	totalCtx, cancelTotal := context.WithTimeout(ctx, totalTimeout)
 	defer cancelTotal()
 
-	httpClient, closeIdle := buildDiscoveryHTTPClient(opts.AllowLoopback, opts.DialContext)
+	httpClient, closeIdle := buildDiscoveryHTTPClient(opts.AllowLoopback, opts.ProxyURL, opts.SelfProxyAddrs, opts.DialContext)
 	defer closeIdle()
 
 	// Collect candidate URLs from PageURL and Query.
 	candidateURLs := collectDiscoveryInputURLs(reqPageURL, reqQuery)
 	searchTerm := deriveDiscoverySearchTerm(reqQuery, cleanTargets)
 	directGHRepos := extractGitHubOwnerRepos(reqQuery, reqPageURL, cleanTargets)
+	isCommercialApp := isCommercialClosedSourceQuery(reqQuery, cleanTargets)
 
 	var (
 		mu         sync.Mutex
@@ -1030,8 +1102,9 @@ func DiscoverPackageSources(ctx context.Context, req SourceDiscoveryRequest, opt
 			defer cancel()
 
 			fdCands, warns := discoverFromFDroid(
-				pCtx, httpClient, fdroidAPIBase, fdroidSearchBase,
-				searchTerm, extractReverseDNSPackages(reqQuery, cleanTargets), cleanTargets, opts.AllowLoopback,
+				pCtx, httpClient, fdroidAPIBase, fdroidSearchBase, fdroidMirrorBase,
+				searchTerm, extractReverseDNSPackages(reqQuery, cleanTargets), cleanTargets,
+				isCommercialApp, opts.AllowLoopback,
 			)
 			for _, w := range warns {
 				addWarning(w)
@@ -1049,79 +1122,27 @@ func DiscoverPackageSources(ctx context.Context, req SourceDiscoveryRequest, opt
 	return result, nil
 }
 
-// --- SSRF-Hardened HTTP Client for Discovery --------------------------------
+// --- SSRF-Hardened HTTP Client & Friendly Error Classification --------------
 
-func buildDiscoveryHTTPClient(allowLoopback bool, customDial func(ctx context.Context, network, addr string) (net.Conn, error)) (*http.Client, func()) {
-	dialer := &net.Dialer{
-		Timeout:   discoveryConnectTimeout,
-		KeepAlive: 15 * time.Second,
-	}
-	dialTarget := func(ctx context.Context, network, target string) (net.Conn, error) {
-		if customDial != nil {
-			return customDial(ctx, network, target)
-		}
-		return dialer.DialContext(ctx, network, target)
-	}
+const commercialAppFDroidNote = "Commercial app detected (not hosted on open-source F-Droid) — use Connected ADB Device Pull or paste the official download URL."
 
-	safeDialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("pkgvault: invalid dial address %q: %w", addr, err)
-		}
-		if parsedAddr, parseErr := netip.ParseAddr(host); parseErr == nil {
-			cleanAddr := parsedAddr.WithZone("").Unmap()
-			if !(allowLoopback && cleanAddr.IsLoopback() && parsedAddr.Zone() == "") {
-				if !isAllowedDownloadPublicAddr(cleanAddr) {
-					return nil, fmt.Errorf("pkgvault: blocked SSRF dial to non-public IP %q", host)
-				}
-			}
-			return dialTarget(ctx, network, net.JoinHostPort(cleanAddr.String(), port))
-		}
-
-		if !(allowLoopback && strings.EqualFold(host, "localhost")) {
-			if isBlockedDownloadHostname(host) {
-				return nil, fmt.Errorf("pkgvault: blocked SSRF hostname %q", host)
-			}
-		}
-
-		ips, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if lookupErr != nil {
-			return nil, fmt.Errorf("pkgvault: resolve host %q: %w", host, lookupErr)
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("pkgvault: no IP addresses resolved for %q", host)
-		}
-		for _, ipAddr := range ips {
-			if allowLoopback && ipAddr.IP.IsLoopback() {
-				continue
-			}
-			if !isAllowedDownloadPublicIP(ipAddr.IP) {
-				return nil, fmt.Errorf("pkgvault: blocked SSRF resolved non-public IP %s for host %q", ipAddr.IP.String(), host)
-			}
-		}
-
-		var lastErr error
-		for _, ipAddr := range ips {
-			conn, dialErr := dialTarget(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
-	}
-
-	transport := &http.Transport{
-		DialContext:           safeDialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          8,
+func buildDiscoveryHTTPClient(
+	allowLoopback bool,
+	proxyURL string,
+	selfProxyAddrs []string,
+	customDial func(ctx context.Context, network, addr string) (net.Conn, error),
+) (*http.Client, func()) {
+	transport, closeIdle := newSafeOutboundTransportWithConfig(safeOutboundTransportConfig{
+		AllowLoopback:         allowLoopback,
+		ProxyURL:              proxyURL,
+		SelfProxyAddrs:        selfProxyAddrs,
+		ConnectTimeout:        discoveryConnectTimeout,
 		IdleConnTimeout:       15 * time.Second,
 		TLSHandshakeTimeout:   discoveryConnectTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
 		ResponseHeaderTimeout: defaultDiscoveryProviderTimeout,
-		// Disable proxy bypass so SSRF checks cannot be circumvented via HTTP_PROXY.
-		Proxy: nil,
-	}
+		DialContext:           customDial,
+	})
 
 	client := &http.Client{
 		Transport: transport,
@@ -1141,7 +1162,123 @@ func buildDiscoveryHTTPClient(allowLoopback bool, customDial func(ctx context.Co
 			return nil
 		},
 	}
-	return client, transport.CloseIdleConnections
+	return client, closeIdle
+}
+
+func isSSRFBlockError(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "blocked ssrf") ||
+		strings.Contains(low, "unsafe redirect") ||
+		strings.Contains(low, "unsupported url scheme") ||
+		strings.Contains(low, "embedded credentials")
+}
+
+// friendlyDiscoveryNetErr translates raw Go transport/socket/TLS/DNS stack traces
+// into clean, actionable messages without leaking local LAN IPs, remote IPs,
+// port numbers, or raw TCP socket dumps.
+func friendlyDiscoveryNetErr(provider string, err error) string {
+	name := strings.TrimSpace(provider)
+	if name == "" {
+		name = "Source provider"
+	}
+	if err == nil {
+		return fmt.Sprintf("%s unreachable (set HTTPS_PROXY or configure Outbound Proxy in Settings)", name)
+	}
+
+	low := strings.ToLower(err.Error())
+
+	if isSSRFBlockError(err) {
+		return fmt.Sprintf("%s blocked unsafe target or redirect (SSRF protection)", name)
+	}
+	if strings.Contains(low, "exceeded 2 mib") {
+		return fmt.Sprintf("%s response exceeded 2 MiB size cap", name)
+	}
+	if strings.Contains(low, "proxyconnect") ||
+		strings.Contains(low, "invalid outbound proxy") ||
+		strings.Contains(low, "unsupported outbound proxy") ||
+		strings.Contains(low, "missing resolved outbound proxy") ||
+		strings.Contains(low, "bad proxy") {
+		return fmt.Sprintf("%s unreachable via configured proxy (check HTTPS_PROXY or Outbound Proxy in Settings)", name)
+	}
+	if strings.Contains(low, "tls handshake timeout") {
+		return fmt.Sprintf("%s timed out during TLS handshake (set HTTPS_PROXY or configure Outbound Proxy in Settings)", name)
+	}
+	if strings.Contains(low, "connection reset by peer") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "wsarecv") ||
+		strings.Contains(low, "broken pipe") ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		strings.Contains(low, ": eof") ||
+		strings.HasSuffix(low, " eof") ||
+		low == "eof" {
+		return fmt.Sprintf("%s unreachable (connection reset by network; set HTTPS_PROXY or configure Outbound Proxy in Settings)", name)
+	}
+	if strings.Contains(low, "connection refused") {
+		return fmt.Sprintf("%s connection refused (check network or configure Outbound Proxy in Settings)", name)
+	}
+
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) ||
+		strings.Contains(low, "no such host") ||
+		strings.Contains(low, "server misbehaving") ||
+		strings.Contains(low, "resolve host") {
+		return fmt.Sprintf("%s DNS lookup failed (check internet connectivity or configure Outbound Proxy in Settings)", name)
+	}
+
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &netErr) && netErr.Timeout()) ||
+		strings.Contains(low, "i/o timeout") ||
+		strings.Contains(low, "client.timeout") ||
+		strings.Contains(low, "deadline exceeded") {
+		return fmt.Sprintf("%s request timed out (network slow or blocked; set HTTPS_PROXY or configure Outbound Proxy in Settings)", name)
+	}
+
+	if strings.Contains(low, "x509:") ||
+		strings.Contains(low, "tls:") ||
+		strings.Contains(low, "certificate") ||
+		strings.Contains(low, "remote error:") {
+		return fmt.Sprintf("%s TLS handshake failed (check certificates or configure Outbound Proxy in Settings)", name)
+	}
+
+	if strings.Contains(low, "network is unreachable") ||
+		strings.Contains(low, "no route to host") ||
+		strings.Contains(low, "operation not permitted") ||
+		strings.Contains(low, "host is down") {
+		return fmt.Sprintf("%s unreachable from current network (set HTTPS_PROXY or configure Outbound Proxy in Settings)", name)
+	}
+
+	if errors.Is(err, context.Canceled) {
+		return fmt.Sprintf("%s lookup canceled", name)
+	}
+
+	return fmt.Sprintf("%s unreachable due to a network error (set HTTPS_PROXY or configure Outbound Proxy in Settings)", name)
+}
+
+func isCommercialClosedSourceQuery(query string, targets []string) bool {
+	prof := buildDiscoveryQueryProfile(query, targets)
+	for _, entry := range prof.AliasGroups {
+		if entry.ClosedSourceCommercial {
+			return true
+		}
+	}
+	for pid := range prof.ExactPkg {
+		for _, entry := range discoveryBrandAliases {
+			if !entry.ClosedSourceCommercial {
+				continue
+			}
+			for _, knownPID := range entry.PackageIDs {
+				if pid == knownPID || strings.HasPrefix(pid, knownPID+".") {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func readDiscoveryBodyCapped(r io.Reader, limit int64) ([]byte, bool, error) {
@@ -1181,7 +1318,7 @@ func discoverFromLandingPage(
 
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, []string{fmt.Sprintf("landing page fetch failed for %s: %v", pageURL.Hostname(), err)}
+		return nil, []string{friendlyDiscoveryNetErr(fmt.Sprintf("Landing page (%s)", pageURL.Hostname()), err)}
 	}
 	defer resp.Body.Close()
 
@@ -1211,7 +1348,7 @@ func discoverFromLandingPage(
 
 	body, truncated, err := readDiscoveryBodyCapped(resp.Body, maxDiscoveryResponseBytes)
 	if err != nil {
-		return nil, []string{fmt.Sprintf("failed reading landing page %s: %v", finalURL.Hostname(), err)}
+		return nil, []string{friendlyDiscoveryNetErr(fmt.Sprintf("Landing page (%s)", finalURL.Hostname()), err)}
 	}
 	if truncated {
 		warnings = append(warnings, fmt.Sprintf("landing page %s exceeded 2 MiB; inspected the first 2 MiB only", finalURL.Hostname()))
@@ -1550,7 +1687,7 @@ func discoverFromGitHubReleases(
 		} else {
 			status, body, rateLimited, err := doGitHubGET(ctx, client, searchURL, token)
 			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("GitHub search failed: %v", err))
+				warnings = append(warnings, friendlyDiscoveryNetErr("GitHub Releases", err))
 			} else if rateLimited {
 				warnings = append(warnings, "GitHub API rate limit reached; set GITHUB_TOKEN or settings.github_token to increase quota")
 			} else if status >= 200 && status < 300 {
@@ -1577,10 +1714,11 @@ func discoverFromGitHubReleases(
 
 	qTokens := collectMatchTokens(searchTerm, targets)
 	var (
-		mu         sync.Mutex
-		wg         sync.WaitGroup
-		candidates []PackageSourceCandidate
-		rateWarned bool
+		mu          sync.Mutex
+		wg          sync.WaitGroup
+		candidates  []PackageSourceCandidate
+		rateWarned  bool
+		firstNetErr error
 	)
 
 	for _, repo := range repos {
@@ -1594,6 +1732,11 @@ func discoverFromGitHubReleases(
 			}
 			status, body, rateLimited, err := doGitHubGET(ctx, client, relURL, token)
 			if err != nil {
+				mu.Lock()
+				if firstNetErr == nil {
+					firstNetErr = err
+				}
+				mu.Unlock()
 				return
 			}
 			if rateLimited {
@@ -1693,6 +1836,9 @@ func discoverFromGitHubReleases(
 	}
 
 	wg.Wait()
+	if len(candidates) == 0 && firstNetErr != nil && len(warnings) == 0 {
+		warnings = append(warnings, friendlyDiscoveryNetErr("GitHub Releases", firstNetErr))
+	}
 	return candidates, warnings
 }
 
@@ -1805,9 +1951,11 @@ func discoverFromFDroid(
 	client *http.Client,
 	apiBase string,
 	searchBase string,
+	mirrorBase string,
 	searchTerm string,
 	directPkgIDs []string,
 	targets []string,
+	isCommercialApp bool,
 	allowLoopback bool,
 ) ([]PackageSourceCandidate, []string) {
 	type fdroidMeta struct {
@@ -1839,40 +1987,95 @@ func discoverFromFDroid(
 		enqueue(fdroidMeta{pkgID: pkgID, directHit: true})
 	}
 
+	effectiveAPIBase := apiBase
+	cleanMirrorBase := strings.TrimRight(strings.TrimSpace(mirrorBase), "/")
+
 	if searchTerm != "" {
-		searchURL := fmt.Sprintf("%s/api/search_apps?q=%s", searchBase, url.QueryEscape(searchTerm))
-		if _, err := ValidateDownloadURL(searchURL, allowLoopback); err != nil {
-			warnings = append(warnings, fmt.Sprintf("F-Droid search URL rejected: %v", err))
-		} else {
+		searchBases := []string{searchBase}
+		if cleanMirrorBase != "" && cleanMirrorBase != searchBase {
+			searchBases = append(searchBases, cleanMirrorBase)
+		}
+
+		var (
+			searchOK       bool
+			searchStatus   int
+			searchBody     []byte
+			lastSearchErr  error
+			usedMirrorBase bool
+		)
+		for idx, base := range searchBases {
+			searchURL := fmt.Sprintf("%s/api/search_apps?q=%s", base, url.QueryEscape(searchTerm))
+			if _, err := ValidateDownloadURL(searchURL, allowLoopback); err != nil {
+				if idx == 0 {
+					warnings = append(warnings, fmt.Sprintf("F-Droid search URL rejected: %v", err))
+				}
+				continue
+			}
 			status, body, err := doJSONGET(ctx, client, searchURL)
 			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("F-Droid search failed: %v", err))
-			} else if status >= 200 && status < 300 {
-				var parsed fdroidSearchAPIResponse
-				if jerr := json.Unmarshal(body, &parsed); jerr != nil {
-					warnings = append(warnings, fmt.Sprintf("F-Droid search decode failed: %v", jerr))
-				} else {
-					limit := len(parsed.Apps)
-					if limit > maxDiscoveryFDroidSearchApps {
-						limit = maxDiscoveryFDroidSearchApps
-					}
-					for i := 0; i < limit; i++ {
-						app := parsed.Apps[i]
-						pkgID := extractFDroidPackageFromURL(app.URL)
-						if pkgID == "" {
-							continue
-						}
-						enqueue(fdroidMeta{
-							pkgID:       pkgID,
-							displayName: strings.TrimSpace(app.Name),
-							summary:     strings.TrimSpace(app.Summary),
-							directHit:   false,
-						})
-					}
+				lastSearchErr = err
+				// For known closed-source commercial apps, avoid wasting time retrying
+				// F-Droid mirrors after a primary network failure.
+				if isCommercialApp && !isSSRFBlockError(err) {
+					break
 				}
-			} else if status != http.StatusNotFound {
-				warnings = append(warnings, fmt.Sprintf("F-Droid search returned HTTP %d", status))
+				continue
 			}
+			searchOK = true
+			searchStatus = status
+			searchBody = body
+			if idx > 0 {
+				usedMirrorBase = true
+			}
+			break
+		}
+
+		if usedMirrorBase && cleanMirrorBase != "" {
+			effectiveAPIBase = cleanMirrorBase
+		}
+
+		if !searchOK {
+			if lastSearchErr != nil {
+				if isCommercialApp && !isSSRFBlockError(lastSearchErr) {
+					warnings = append(warnings, commercialAppFDroidNote)
+				} else {
+					warnings = append(warnings, friendlyDiscoveryNetErr("F-Droid", lastSearchErr))
+				}
+			}
+		} else if searchStatus >= 200 && searchStatus < 300 {
+			var parsed fdroidSearchAPIResponse
+			if jerr := json.Unmarshal(searchBody, &parsed); jerr != nil {
+				warnings = append(warnings, "F-Droid search returned an unreadable response")
+			} else {
+				limit := len(parsed.Apps)
+				if limit > maxDiscoveryFDroidSearchApps {
+					limit = maxDiscoveryFDroidSearchApps
+				}
+				for i := 0; i < limit; i++ {
+					app := parsed.Apps[i]
+					pkgID := extractFDroidPackageFromURL(app.URL)
+					if pkgID == "" {
+						continue
+					}
+					enqueue(fdroidMeta{
+						pkgID:       pkgID,
+						displayName: strings.TrimSpace(app.Name),
+						summary:     strings.TrimSpace(app.Summary),
+						directHit:   false,
+					})
+				}
+				if len(queue) == 0 && isCommercialApp {
+					warnings = append(warnings, commercialAppFDroidNote)
+				}
+			}
+		} else if searchStatus != http.StatusNotFound {
+			if isCommercialApp {
+				warnings = append(warnings, commercialAppFDroidNote)
+			} else {
+				warnings = append(warnings, fmt.Sprintf("F-Droid search returned HTTP %d", searchStatus))
+			}
+		} else if len(queue) == 0 && isCommercialApp {
+			warnings = append(warnings, commercialAppFDroidNote)
 		}
 	}
 
@@ -1882,22 +2085,47 @@ func discoverFromFDroid(
 
 	qTokens := collectMatchTokens(searchTerm, targets)
 	var (
-		mu         sync.Mutex
-		wg         sync.WaitGroup
-		candidates []PackageSourceCandidate
+		mu          sync.Mutex
+		wg          sync.WaitGroup
+		candidates  []PackageSourceCandidate
+		firstPkgErr error
 	)
+
+	apiBases := []string{effectiveAPIBase}
+	if cleanMirrorBase != "" && cleanMirrorBase != effectiveAPIBase {
+		apiBases = append(apiBases, cleanMirrorBase)
+	}
 
 	for _, item := range queue {
 		item := item
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			pkgURL := fmt.Sprintf("%s/api/v1/packages/%s", apiBase, url.PathEscape(item.pkgID))
-			if _, err := ValidateDownloadURL(pkgURL, allowLoopback); err != nil {
-				return
+			var (
+				status      int
+				body        []byte
+				err         error
+				resolvedAPI string
+			)
+			for _, base := range apiBases {
+				pkgURL := fmt.Sprintf("%s/api/v1/packages/%s", base, url.PathEscape(item.pkgID))
+				if _, uerr := ValidateDownloadURL(pkgURL, allowLoopback); uerr != nil {
+					continue
+				}
+				status, body, err = doJSONGET(ctx, client, pkgURL)
+				if err == nil && status >= 200 && status < 300 {
+					resolvedAPI = base
+					break
+				}
+				if err != nil {
+					mu.Lock()
+					if firstPkgErr == nil {
+						firstPkgErr = err
+					}
+					mu.Unlock()
+				}
 			}
-			status, body, err := doJSONGET(ctx, client, pkgURL)
-			if err != nil || status < 200 || status >= 300 {
+			if resolvedAPI == "" {
 				return
 			}
 			var info fdroidPackageAPIResponse
@@ -1931,7 +2159,7 @@ func discoverFromFDroid(
 			}
 
 			fileName := fmt.Sprintf("%s_%d.apk", pkgName, verCode)
-			rawDownloadURL := fmt.Sprintf("%s/repo/%s", apiBase, fileName)
+			rawDownloadURL := fmt.Sprintf("%s/repo/%s", resolvedAPI, fileName)
 			dlURL, uerr := ValidateDownloadURL(rawDownloadURL, allowLoopback)
 			if uerr != nil {
 				return
@@ -1962,7 +2190,7 @@ func discoverFromFDroid(
 				Platform:      "android",
 				Version:       verName,
 				DownloadURL:   dlURL.String(),
-				SourcePageURL: fmt.Sprintf("%s/packages/%s/", apiBase, pkgName),
+				SourcePageURL: fmt.Sprintf("%s/packages/%s/", resolvedAPI, pkgName),
 				SourceKind:    DiscoverySourceFDroid,
 				SourceLabel:   "F-Droid",
 				Host:          dlURL.Hostname(),
@@ -1975,6 +2203,13 @@ func discoverFromFDroid(
 	}
 
 	wg.Wait()
+	if len(candidates) == 0 && firstPkgErr != nil && len(warnings) == 0 {
+		if isCommercialApp && !isSSRFBlockError(firstPkgErr) {
+			warnings = append(warnings, commercialAppFDroidNote)
+		} else {
+			warnings = append(warnings, friendlyDiscoveryNetErr("F-Droid", firstPkgErr))
+		}
+	}
 	return candidates, warnings
 }
 
@@ -2576,6 +2811,18 @@ func matchDiscoveryAliasInLowerText(lowText, alias string) bool {
 		leftOK := start == 0 || !isDiscoveryASCIIAlphaNumByte(lowText[start-1])
 		rightOK := end == len(lowText) || !isDiscoveryASCIIAlphaNumByte(lowText[end])
 		if leftOK && rightOK {
+			if alias == "qq" && hasQQCompoundProductSuffix(lowText[end:]) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func hasQQCompoundProductSuffix(tail string) bool {
+	for _, suf := range []string{"音乐", "浏览器", "邮箱", "空间", "阅读", "安全", "同步", "输入法"} {
+		if strings.HasPrefix(tail, suf) {
 			return true
 		}
 	}

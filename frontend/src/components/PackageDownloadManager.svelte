@@ -86,6 +86,7 @@
   let discovering = false
   let discoveryResult = null
   let discoveryError = ''
+  let discoveryWarningsExpanded = false
   let discoveryGen = 0
   let busyCandidateIds = {}
 
@@ -237,6 +238,7 @@
     const gen = ++discoveryGen
     discovering = true
     discoveryError = ''
+    discoveryWarningsExpanded = false
 
     const isUrl = isValidDownloadURL(rawInput)
     try {
@@ -758,25 +760,30 @@
           {/if}
         </div>
 
-        {#if discoveryWarnings.length > 0}
-          <div class="dl-discovery-warnings">
-            {#each discoveryWarnings as warn, wIdx (`dl-warn-${wIdx}`)}
-              <div class="dl-discovery-warn-line">
-                <Icon name="alert-triangle" size={10} />
-                <span>{maskPathsInText(warn, $privacyConfig)}</span>
-              </div>
-            {/each}
-          </div>
-        {/if}
-
         {#if discoveryCandidates.length === 0}
-          <div class="dl-empty">
-            <Icon name="search" size={12} />
-            <span>
-              {$t('pkgDownload.discovery.noResults', {
-                query: discoveryResult.query || discoverQuery,
-              })}
-            </span>
+          {#if discoveryWarnings.length > 0}
+            <div class="dl-discovery-warnings">
+              {#each discoveryWarnings as warn, wIdx (`dl-warn-${wIdx}`)}
+                <div class="dl-discovery-warn-line">
+                  <Icon name="info" size={11} />
+                  <span>{maskPathsInText(warn, $privacyConfig)}</span>
+                </div>
+              {/each}
+            </div>
+          {/if}
+
+          <div class="dl-empty dl-empty-stack">
+            <div class="dl-empty-line">
+              <Icon name="search" size={12} />
+              <span>
+                {$t('pkgDownload.discovery.noResults', {
+                  query: discoveryResult.query || discoverQuery,
+                })}
+              </span>
+            </div>
+            <div class="dl-empty-hint">
+              {$t('pkgDownload.discovery.actionableHint')}
+            </div>
           </div>
         {:else}
           <div class="dl-cand-list">
@@ -870,6 +877,30 @@
               </div>
             {/each}
           </div>
+
+          {#if discoveryWarnings.length > 0}
+            <div class="dl-discovery-notes">
+              <button
+                type="button"
+                class="dl-discovery-notes-toggle"
+                aria-expanded={discoveryWarningsExpanded}
+                on:click={() => (discoveryWarningsExpanded = !discoveryWarningsExpanded)}
+              >
+                <Icon name="info" size={10} />
+                <span>{$t('pkgDownload.discovery.partialNotesToggle', { count: discoveryWarnings.length })}</span>
+                <Icon name={discoveryWarningsExpanded ? 'chevron-down' : 'chevron-right'} size={10} />
+              </button>
+              {#if discoveryWarningsExpanded}
+                <div class="dl-discovery-notes-list">
+                  {#each discoveryWarnings as warn, wIdx (`dl-note-${wIdx}`)}
+                    <div class="dl-discovery-note-line">
+                      <span>{maskPathsInText(warn, $privacyConfig)}</span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
         {/if}
       </div>
     {:else}
@@ -1151,15 +1182,82 @@
   .dl-discovery-warnings {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--status-warning-bg);
+    border: 1px solid var(--status-warning-border);
   }
 
   .dl-discovery-warn-line {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 5px;
     font-size: 10.5px;
+    line-height: 1.4;
     color: var(--status-warning);
+  }
+
+  .dl-discovery-notes {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .dl-discovery-notes-toggle {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .dl-discovery-notes-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--text-secondary);
+  }
+
+  .dl-discovery-notes-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 5px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .dl-discovery-note-line {
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: var(--text-muted);
+  }
+
+  .dl-empty-stack {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .dl-empty-line {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    color: var(--text-secondary);
+  }
+
+  .dl-empty-hint {
+    padding-left: 18px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    line-height: 1.4;
   }
 
   .dl-cand-list {

@@ -674,3 +674,115 @@ func TestPreflightEvaluateWithDevices_PullDeviceMatchAndRecommendation(t *testin
 		t.Fatalf("expected pull_device_match present with Recommended=false when Vault match exists: %+v", pullAct2)
 	}
 }
+
+func TestPreflightShortChineseAliasesMatchVaultAndCanonicalCase(t *testing.T) {
+	tmpDir := t.TempDir()
+	missingOld := filepath.Join(tmpDir, "UnCrackable-Level2.apk")
+
+	vaultItems := []PreflightVaultItem{
+		{
+			ID:           "pkg-netease",
+			Name:         "NetEase CloudMusic",
+			FileName:     "cloudmusic_9.1.apk",
+			FilePath:     filepath.Join(tmpDir, "cloudmusic_9.1.apk"),
+			PackageName:  "com.netease.cloudmusic",
+			Platform:     "android",
+			FileSize:     4096,
+			ExistsOnDisk: true,
+		},
+		{
+			ID:           "pkg-xhs",
+			Name:         "Xiaohongshu",
+			FileName:     "xhs.apk",
+			FilePath:     filepath.Join(tmpDir, "xhs.apk"),
+			PackageName:  "com.xingin.xhs",
+			Platform:     "android",
+			FileSize:     4096,
+			ExistsOnDisk: true,
+		},
+		{
+			ID:           "pkg-bili",
+			Name:         "Bilibili",
+			FileName:     "bili.apk",
+			FilePath:     filepath.Join(tmpDir, "bili.apk"),
+			PackageName:  "tv.danmaku.bili",
+			Platform:     "android",
+			FileSize:     4096,
+			ExistsOnDisk: true,
+		},
+		{
+			ID:           "pkg-zhihu",
+			Name:         "Zhihu",
+			FileName:     "zhihu.apk",
+			FilePath:     filepath.Join(tmpDir, "zhihu.apk"),
+			PackageName:  "com.zhihu.android",
+			Platform:     "android",
+			FileSize:     4096,
+			ExistsOnDisk: true,
+		},
+		{
+			ID:           "pkg-qq",
+			Name:         "QQ",
+			FileName:     "mobileqq.apk",
+			FilePath:     filepath.Join(tmpDir, "mobileqq.apk"),
+			PackageName:  "com.tencent.mobileqq",
+			Platform:     "android",
+			FileSize:     4096,
+			ExistsOnDisk: true,
+		},
+		{
+			ID:           "pkg-qqmusic",
+			Name:         "QQ Music",
+			FileName:     "qqmusic.apk",
+			FilePath:     filepath.Join(tmpDir, "qqmusic.apk"),
+			PackageName:  "com.tencent.qqmusic",
+			Platform:     "android",
+			FileSize:     4096,
+			ExistsOnDisk: true,
+		},
+	}
+
+	cases := []struct {
+		goal         string
+		wantVaultID  string
+		wantCaseName string
+	}{
+		{goal: "下载云音乐最新的apk包并分析它的音频下载接口", wantVaultID: "pkg-netease", wantCaseName: "netease-cloudmusic"},
+		{goal: "下载小红书最新的apk并分析签名", wantVaultID: "pkg-xhs", wantCaseName: "xiaohongshu"},
+		{goal: "下载b站最新的apk并分析接口", wantVaultID: "pkg-bili", wantCaseName: "bilibili"},
+		{goal: "下载知乎最新的apk并分析接口", wantVaultID: "pkg-zhihu", wantCaseName: "zhihu"},
+		{goal: "下载QQ最新的apk并分析协议", wantVaultID: "pkg-qq", wantCaseName: "qq"},
+		{goal: "下载QQ音乐最新的apk并分析音频接口", wantVaultID: "pkg-qqmusic", wantCaseName: "qqmusic"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.wantVaultID, func(t *testing.T) {
+			res := EvaluateSwarmPreflight(PreflightLaunchRequest{
+				Goal:            tc.goal,
+				TargetAPK:       missingOld,
+				CasePackageName: "owasp.mstg.uncrackable2",
+			}, vaultItems)
+			if len(res.VaultMatches) == 0 || res.VaultMatches[0].ID != tc.wantVaultID {
+				t.Fatalf("goal %q: VaultMatches = %+v, want top %q", tc.goal, res.VaultMatches, tc.wantVaultID)
+			}
+			if res.SuggestedCaseName != tc.wantCaseName {
+				t.Errorf("goal %q: SuggestedCaseName = %q, want %q", tc.goal, res.SuggestedCaseName, tc.wantCaseName)
+			}
+		})
+	}
+
+	// Bound com.netease.cloudmusic + short nickname "云音乐" analysis goal -> ready!
+	neteaseAPK := filepath.Join(tmpDir, "NetEaseCloudMusic_9.1.apk")
+	if err := os.WriteFile(neteaseAPK, []byte("PK\x03\x04netease"), 0o600); err != nil {
+		t.Fatalf("write netease apk: %v", err)
+	}
+	readyRes := EvaluateSwarmPreflight(PreflightLaunchRequest{
+		Goal:            "分析云音乐的音频下载接口",
+		TargetAPK:       neteaseAPK,
+		CasePackageName: "com.netease.cloudmusic",
+	}, nil)
+	if readyRes.Status != PreflightStatusReady || readyRes.Blocking || len(readyRes.Issues) != 0 {
+		t.Fatalf("expected ready when bound com.netease.cloudmusic matches 云音乐, got status=%q blocking=%v issues=%+v",
+			readyRes.Status, readyRes.Blocking, readyRes.Issues)
+	}
+}

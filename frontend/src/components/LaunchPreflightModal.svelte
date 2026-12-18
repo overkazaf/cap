@@ -65,6 +65,7 @@
   let discoveryResult = null
   let discoveryError = ''
   let discoverySearched = false
+  let discoveryWarningsExpanded = false
   let discoveryGen = 0
 
   // In-modal live download -> auto-resume state
@@ -130,6 +131,7 @@
     discoveryResult = null
     discoveryError = ''
     discoverySearched = false
+    discoveryWarningsExpanded = false
     discoveryGen += 1
 
     activeModalDownloadId = ''
@@ -526,6 +528,7 @@
     discoveryLoading = true
     discoveryError = ''
     discoverySearched = true
+    discoveryWarningsExpanded = false
 
     try {
       const res = await discoverPackageSources({
@@ -1381,17 +1384,6 @@
                   </div>
                 {/if}
 
-                {#if discoveryWarnings.length > 0}
-                  <div class="pf-discovery-warnings">
-                    {#each discoveryWarnings as warn, wIdx (`warn-${wIdx}`)}
-                      <div class="pf-discovery-warn-row">
-                        <Icon name="alert-triangle" size={10} />
-                        <span>{maskPathsInText(warn, $privacyConfig)}</span>
-                      </div>
-                    {/each}
-                  </div>
-                {/if}
-
                 {#if discoveryCandidates.length > 0}
                   <div class="pf-cand-list">
                     {#each discoveryCandidates as cand (cand.id)}
@@ -1492,10 +1484,50 @@
                       </div>
                     {/each}
                   </div>
+
+                  {#if discoveryWarnings.length > 0}
+                    <div class="pf-discovery-notes">
+                      <button
+                        type="button"
+                        class="pf-discovery-notes-toggle"
+                        aria-expanded={discoveryWarningsExpanded}
+                        on:click={() => (discoveryWarningsExpanded = !discoveryWarningsExpanded)}
+                      >
+                        <Icon name="info" size={10} />
+                        <span>{$t('preflight.discovery.partialNotesToggle', { count: discoveryWarnings.length })}</span>
+                        <Icon name={discoveryWarningsExpanded ? 'chevron-down' : 'chevron-right'} size={10} />
+                      </button>
+                      {#if discoveryWarningsExpanded}
+                        <div class="pf-discovery-notes-list">
+                          {#each discoveryWarnings as warn, wIdx (`note-${wIdx}`)}
+                            <div class="pf-discovery-note-row">
+                              <span>{maskPathsInText(warn, $privacyConfig)}</span>
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                    </div>
+                  {/if}
                 {:else if discoverySearched}
-                  <div class="pf-discovery-hint">
-                    <Icon name="info" size={11} />
-                    <span>{$t('preflight.discovery.noCandidates')}</span>
+                  {#if discoveryWarnings.length > 0}
+                    <div class="pf-discovery-warnings">
+                      {#each discoveryWarnings as warn, wIdx (`warn-${wIdx}`)}
+                        <div class="pf-discovery-warn-row">
+                          <Icon name="info" size={11} />
+                          <span>{maskPathsInText(warn, $privacyConfig)}</span>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+
+                  <div class="pf-discovery-hint pf-discovery-hint-stack">
+                    <div class="pf-discovery-hint-line">
+                      <Icon name="info" size={11} />
+                      <span>{$t('preflight.discovery.noCandidates')}</span>
+                    </div>
+                    <div class="pf-discovery-hint-sub">
+                      {$t('preflight.discovery.actionableHint')}
+                    </div>
                   </div>
                 {/if}
               {/if}
@@ -2343,6 +2375,26 @@
     line-height: 1.4;
   }
 
+  .pf-discovery-hint-stack {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .pf-discovery-hint-line {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    color: var(--text-secondary);
+  }
+
+  .pf-discovery-hint-sub {
+    padding-left: 17px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
   .pf-discovery-meta {
     display: flex;
     align-items: center;
@@ -2355,15 +2407,62 @@
   .pf-discovery-warnings {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--status-warning-bg);
+    border: 1px solid var(--status-warning-border);
   }
 
   .pf-discovery-warn-row {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 5px;
     font-size: 10.5px;
+    line-height: 1.4;
     color: var(--status-warning);
+  }
+
+  .pf-discovery-notes {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .pf-discovery-notes-toggle {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .pf-discovery-notes-toggle:hover {
+    background: var(--bg-hover);
+    color: var(--text-secondary);
+  }
+
+  .pf-discovery-notes-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 5px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .pf-discovery-note-row {
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: var(--text-muted);
   }
 
   .pf-cand-list {

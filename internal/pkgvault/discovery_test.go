@@ -625,6 +625,7 @@ func TestDiscoverPackageSources_DirectURLAndLandingPageExtractor(t *testing.T) {
 }
 
 func TestDiscoverPackageSources_SSRFRejectionWhenAllowLoopbackFalse(t *testing.T) {
+	clearProxyEnvForTest(t)
 	var hits atomic.Int32
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -916,5 +917,345 @@ func TestFDroidRejectsInvalidPackageNameInAPIResponse(t *testing.T) {
 		if c.SourceKind == DiscoverySourceFDroid {
 			t.Fatalf("expected invalid F-Droid packageName to be rejected, got candidate: %+v", c)
 		}
+	}
+}
+
+func TestFriendlyDiscoveryNetErr_NeverLeaksRawIPOrSocketDump(t *testing.T) {
+	cases := []struct {
+		name      string
+		provider  string
+		errText   string
+		wantSub   string
+		forbidSub []string
+	}{
+		{
+			name:      "exact live China TCP RST dump",
+			provider:  "F-Droid",
+			errText:   `Get "https://search.f-droid.org/api/search_apps?q=%E4%BA%91%E9%9F%B3%E4%B9%90": read tcp 10.221.71.30:62436->37.218.242.152:443: read: connection reset by peer`,
+			wantSub:   "connection reset",
+			forbidSub: []string{"10.221.71.30", "37.218.242.152", "62436", "read tcp", "->", "search.f-droid.org"},
+		},
+		{
+			name:      "EOF reset",
+			provider:  "F-Droid",
+			errText:   `Get "https://search.f-droid.org/api/search_apps?q=termux": EOF`,
+			wantSub:   "HTTPS_PROXY",
+			forbidSub: []string{"search.f-droid.org", "Get \""},
+		},
+		{
+			name:      "i/o timeout",
+			provider:  "GitHub Releases",
+			errText:   `Get "https://api.github.com/search/repositories?q=test": dial tcp 140.82.112.6:443: i/o timeout`,
+			wantSub:   "timed out",
+			forbidSub: []string{"140.82.112.6", "dial tcp", "api.github.com"},
+		},
+		{
+			name:      "TLS handshake timeout",
+			provider:  "F-Droid",
+			errText:   `Get "https://f-droid.org/api/v1/packages/com.termux": net/http: TLS handshake timeout`,
+			wantSub:   "TLS handshake",
+			forbidSub: []string{"f-droid.org", "net/http:"},
+		},
+		{
+			name:      "DNS no such host",
+			provider:  "GitHub Releases",
+			errText:   `Get "https://api.github.com/search/repositories": lookup api.github.com on 10.221.0.1:53: no such host`,
+			wantSub:   "DNS lookup failed",
+			forbidSub: []string{"10.221.0.1", "api.github.com"},
+		},
+		{
+			name:      "proxy connect error",
+			provider:  "F-Droid",
+			errText:   `Get "https://search.f-droid.org/api/search_apps": proxyconnect tcp: dial tcp 127.0.0.1:7890: connect: connection refused`,
+			wantSub:   "configured proxy",
+			forbidSub: []string{"127.0.0.1:7890", "proxyconnect tcp", "dial tcp"},
+		},
+		{
+			name:      "SSRF block preserved cleanly",
+			provider:  "Landing page (example.test)",
+			errText:   `Get "http://169.254.169.254/meta": pkgvault: unsafe redirect target: pkgvault: blocked SSRF target IP "169.254.169.254"`,
+			wantSub:   "SSRF",
+			forbidSub: []string{"169.254.169.254"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := friendlyDiscoveryNetErr(tc.provider, fmt.Errorf("%s", tc.errText))
+			if !strings.Contains(strings.ToLower(msg), strings.ToLower(tc.wantSub)) {
+				t.Errorf("friendlyDiscoveryNetErr = %q, want substring %q", msg, tc.wantSub)
+			}
+			for _, bad := range tc.forbidSub {
+				if strings.Contains(msg, bad) {
+					t.Errorf("friendlyDiscoveryNetErr leaked forbidden raw detail %q in %q", bad, msg)
+				}
+			}
+		})
+	}
+}
+
+func TestDiscoverPackageSources_OutboundProxyRoutingAndSSRFGuard(t *testing.T) {
+	clearProxyEnvForTest(t)
+
+	var proxyHits atomic.Int32
+	proxyMux := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Host == "api.github.test" && r.URL.Path == "/search/repositories":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []map[string]any{
+					{
+						"full_name":        "termux/termux-app",
+						"name":             "termux-app",
+						"description":      "Android terminal emulator",
+						"html_url":         "https://github.com/termux/termux-app",
+						"stargazers_count": 40000,
+					},
+				},
+			})
+		case r.Host == "api.github.test" && r.URL.Path == "/repos/termux/termux-app/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v0.118.1",
+				"html_url": "https://github.com/termux/termux-app/releases/tag/v0.118.1",
+				"assets": []map[string]any{
+					{
+						"name":                 "termux-v0.118.1-arm64-v8a.apk",
+						"size":                 20000000,
+						"browser_download_url": "https://github.com/termux/termux-app/releases/download/v0.118.1/termux-v0.118.1-arm64-v8a.apk",
+					},
+				},
+			})
+		case r.Host == "search.f-droid.test" && r.URL.Path == "/api/search_apps":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"apps": []map[string]any{
+					{"name": "Termux", "summary": "Terminal emulator", "url": "https://f-droid.org/en/packages/com.termux/"},
+				},
+			})
+		case r.Host == "f-droid.test" && r.URL.Path == "/api/v1/packages/com.termux":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"packageName":          "com.termux",
+				"suggestedVersionCode": 118,
+				"packages":             []map[string]any{{"versionName": "0.118.0", "versionCode": 118}},
+			})
+		case r.Host == "landing.example.test" && r.URL.Path == "/redir-ssrf":
+			http.Redirect(w, r, "http://127.0.0.1:8080/internal.apk", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	proxyURL, proxyDial := startLocalDownloadTestServer(t, proxyMux)
+
+	// 1. Production AllowLoopback=false with local ProxyURL discovers GitHub + F-Droid cleanly.
+	res, err := DiscoverPackageSources(context.Background(), SourceDiscoveryRequest{
+		Query:         "termux",
+		Platform:      "android",
+		IncludeGitHub: boolPtr(true),
+		IncludeFDroid: boolPtr(true),
+		IncludeDevice: boolPtr(false),
+	}, SourceDiscoveryOptions{
+		GitHubAPIBase:    "http://api.github.test",
+		FDroidAPIBase:    "http://f-droid.test",
+		FDroidSearchBase: "http://search.f-droid.test",
+		ProxyURL:         proxyURL,
+		AllowLoopback:    false,
+		DialContext:      proxyDial,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverPackageSources(via proxy): %v", err)
+	}
+	if proxyHits.Load() < 4 {
+		t.Fatalf("expected proxy to handle GitHub + F-Droid requests, got hits=%d", proxyHits.Load())
+	}
+	if len(res.Candidates) != 2 {
+		t.Fatalf("expected 2 candidates (GitHub + F-Droid) via proxy, got %d: %+v (warnings=%v)", len(res.Candidates), res.Candidates, res.Warnings)
+	}
+
+	// 2. Destination loopback/private SSRF MUST STILL be rejected even with ProxyURL configured!
+	hitsBefore := proxyHits.Load()
+	ssrfRes, err := DiscoverPackageSources(context.Background(), SourceDiscoveryRequest{
+		PageURL:       "http://127.0.0.1:8080/secret.apk",
+		IncludeGitHub: boolPtr(false),
+		IncludeFDroid: boolPtr(false),
+		IncludeDevice: boolPtr(false),
+	}, SourceDiscoveryOptions{
+		ProxyURL:      proxyURL,
+		AllowLoopback: false,
+		DialContext:   proxyDial,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverPackageSources(ssrf with proxy): %v", err)
+	}
+	if len(ssrfRes.Candidates) != 0 || len(ssrfRes.Warnings) == 0 {
+		t.Fatalf("expected SSRF destination rejected with warning even when proxy is set, got cands=%+v warns=%v", ssrfRes.Candidates, ssrfRes.Warnings)
+	}
+	if proxyHits.Load() != hitsBefore {
+		t.Fatalf("loopback destination leaked to outbound proxy: hits %d -> %d", hitsBefore, proxyHits.Load())
+	}
+
+	// 3. Redirect from public landing page to 127.0.0.1 MUST STILL be rejected over proxy!
+	redirRes, err := DiscoverPackageSources(context.Background(), SourceDiscoveryRequest{
+		PageURL:       "http://landing.example.test/redir-ssrf",
+		IncludeGitHub: boolPtr(false),
+		IncludeFDroid: boolPtr(false),
+		IncludeDevice: boolPtr(false),
+	}, SourceDiscoveryOptions{
+		ProxyURL:      proxyURL,
+		AllowLoopback: false,
+		DialContext:   proxyDial,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverPackageSources(ssrf redirect with proxy): %v", err)
+	}
+	if len(redirRes.Candidates) != 0 || len(redirRes.Warnings) == 0 || !strings.Contains(strings.ToLower(redirRes.Warnings[0]), "ssrf") {
+		t.Fatalf("expected SSRF redirect blocked cleanly over proxy, got cands=%+v warns=%v", redirRes.Candidates, redirRes.Warnings)
+	}
+}
+
+func TestDiscoverPackageSources_ShortChineseAliasesCommercialSuppressionAndMirrorFallback(t *testing.T) {
+	clearProxyEnvForTest(t)
+
+	// 1. Short Chinese aliases match connected ADB device apps immediately.
+	installed := []DeviceAppEntry{
+		{PackageName: "com.netease.cloudmusic", APKPath: "/data/app/netease/base.apk", SplitCount: 1},
+		{PackageName: "com.xingin.xhs", APKPath: "/data/app/xhs/base.apk", SplitCount: 1},
+		{PackageName: "tv.danmaku.bili", APKPath: "/data/app/bili/base.apk", SplitCount: 1},
+		{PackageName: "com.zhihu.android", APKPath: "/data/app/zhihu/base.apk", SplitCount: 1},
+		{PackageName: "com.tencent.mobileqq", APKPath: "/data/app/qq/base.apk", SplitCount: 1},
+		{PackageName: "com.tencent.qqmusic", APKPath: "/data/app/qqmusic/base.apk", SplitCount: 1},
+		{PackageName: "com.tencent.wework", APKPath: "/data/app/wework/base.apk", SplitCount: 1},
+	}
+
+	aliasCases := []struct {
+		query   string
+		wantPkg string
+	}{
+		{query: "云音乐", wantPkg: "com.netease.cloudmusic"},
+		{query: "网易云", wantPkg: "com.netease.cloudmusic"},
+		{query: "小红书", wantPkg: "com.xingin.xhs"},
+		{query: "红薯", wantPkg: "com.xingin.xhs"},
+		{query: "b站", wantPkg: "tv.danmaku.bili"},
+		{query: "知乎", wantPkg: "com.zhihu.android"},
+		{query: "QQ", wantPkg: "com.tencent.mobileqq"},
+		{query: "QQ音乐", wantPkg: "com.tencent.qqmusic"},
+		{query: "Q音", wantPkg: "com.tencent.qqmusic"},
+		{query: "企微", wantPkg: "com.tencent.wework"},
+	}
+
+	for _, tc := range aliasCases {
+		t.Run("alias_"+tc.query, func(t *testing.T) {
+			matches := MatchDeviceApps(tc.query, nil, "DEV-ALIAS", "Pixel 9", installed)
+			if len(matches) == 0 || matches[0].PackageName != tc.wantPkg || matches[0].Score < 95 {
+				t.Fatalf("MatchDeviceApps(%q) = %+v, want top %q (score >= 95)", tc.query, matches, tc.wantPkg)
+			}
+		})
+	}
+
+	// 2. Commercial-app F-Droid suppression when F-Droid resets TCP connection!
+	resetDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return nil, fmt.Errorf("read tcp 10.221.71.30:62436->37.218.242.152:443: read: connection reset by peer")
+	}
+
+	for _, commercialQuery := range []string{"云音乐", "网易云音乐", "微信", "抖音", "QQ"} {
+		res, err := DiscoverPackageSources(context.Background(), SourceDiscoveryRequest{
+			Query:         commercialQuery,
+			Platform:      "android",
+			IncludeGitHub: boolPtr(false),
+			IncludeFDroid: boolPtr(true),
+			IncludeDevice: boolPtr(false),
+		}, SourceDiscoveryOptions{
+			FDroidAPIBase:    "http://127.0.0.1:49152",
+			FDroidSearchBase: "http://127.0.0.1:49152",
+			AllowLoopback:    true,
+			DialContext:      resetDial,
+		})
+		if err != nil {
+			t.Fatalf("DiscoverPackageSources(%q): %v", commercialQuery, err)
+		}
+		if len(res.Warnings) != 1 || res.Warnings[0] != commercialAppFDroidNote {
+			t.Fatalf("DiscoverPackageSources(%q) warnings = %v, want [%q]", commercialQuery, res.Warnings, commercialAppFDroidNote)
+		}
+		if strings.Contains(res.Warnings[0], "10.221") || strings.Contains(res.Warnings[0], "37.218") {
+			t.Fatalf("warning leaked raw IP: %q", res.Warnings[0])
+		}
+	}
+
+	// Non-commercial open-source app against the same failing F-Droid returns clean friendly network error (no raw IPs!).
+	fossRes, err := DiscoverPackageSources(context.Background(), SourceDiscoveryRequest{
+		Query:         "termux",
+		Platform:      "android",
+		IncludeGitHub: boolPtr(false),
+		IncludeFDroid: boolPtr(true),
+		IncludeDevice: boolPtr(false),
+	}, SourceDiscoveryOptions{
+		FDroidAPIBase:    "http://127.0.0.1:49152",
+		FDroidSearchBase: "http://127.0.0.1:49152",
+		AllowLoopback:    true,
+		DialContext:      resetDial,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverPackageSources(termux reset): %v", err)
+	}
+	if len(fossRes.Warnings) != 1 || !strings.Contains(fossRes.Warnings[0], "HTTPS_PROXY") {
+		t.Fatalf("expected friendly proxy guidance for FOSS app on TCP reset, got %v", fossRes.Warnings)
+	}
+	if strings.Contains(fossRes.Warnings[0], "10.221") || strings.Contains(fossRes.Warnings[0], "37.218") || strings.Contains(fossRes.Warnings[0], "read tcp") {
+		t.Fatalf("FOSS warning leaked raw socket info: %q", fossRes.Warnings[0])
+	}
+
+	// 3. F-Droid mirror fallback succeeds cleanly when primary F-Droid search resets TCP!
+	mirrorMux := http.NewServeMux()
+	mirrorMux.HandleFunc("/api/search_apps", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"apps": []map[string]any{
+				{"name": "Termux", "summary": "Terminal emulator", "url": "https://f-droid.org/en/packages/com.termux/"},
+			},
+		})
+	})
+	mirrorMux.HandleFunc("/api/v1/packages/com.termux", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"packageName":          "com.termux",
+			"suggestedVersionCode": 118,
+			"packages":             []map[string]any{{"versionName": "0.118.0", "versionCode": 118}},
+		})
+	})
+	mirrorURL, mirrorDial := startLocalDownloadTestServer(t, mirrorMux)
+	mirrorHost := strings.TrimPrefix(mirrorURL, "http://")
+
+	fallbackDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == "127.0.0.1:49152" {
+			return nil, fmt.Errorf("read tcp 10.221.71.30:62436->37.218.242.152:443: read: connection reset by peer")
+		}
+		if addr == mirrorHost && mirrorDial != nil {
+			return mirrorDial(ctx, network, addr)
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, network, addr)
+	}
+
+	mirrorRes, err := DiscoverPackageSources(context.Background(), SourceDiscoveryRequest{
+		Query:         "termux",
+		Platform:      "android",
+		IncludeGitHub: boolPtr(false),
+		IncludeFDroid: boolPtr(true),
+		IncludeDevice: boolPtr(false),
+	}, SourceDiscoveryOptions{
+		FDroidAPIBase:    "http://127.0.0.1:49152",
+		FDroidSearchBase: "http://127.0.0.1:49152",
+		FDroidMirrorBase: mirrorURL,
+		AllowLoopback:    true,
+		DialContext:      fallbackDial,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverPackageSources(fdroid mirror): %v", err)
+	}
+	if len(mirrorRes.Candidates) != 1 || mirrorRes.Candidates[0].PackageName != "com.termux" || !strings.HasPrefix(mirrorRes.Candidates[0].DownloadURL, mirrorURL+"/repo/") {
+		t.Fatalf("expected candidate from F-Droid mirror %s, got cands=%+v warnings=%v", mirrorURL, mirrorRes.Candidates, mirrorRes.Warnings)
+	}
+	if len(mirrorRes.Warnings) != 0 {
+		t.Fatalf("expected 0 warnings after clean F-Droid mirror fallback, got %v", mirrorRes.Warnings)
 	}
 }

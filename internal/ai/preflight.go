@@ -163,35 +163,39 @@ type preflightAppAlias struct {
 var knownAppAliases = []preflightAppAlias{
 	{
 		Canonical: "netease-cloudmusic",
-		Aliases:   []string{"网易云音乐", "网易云", "云音乐", "netease cloudmusic", "netease music", "cloudmusic", "com.netease.cloudmusic", "netease.cloudmusic", "163music"},
+		Aliases:   []string{"网易云音乐", "网易云", "云音乐", "netease cloudmusic", "netease music", "netease", "cloudmusic", "com.netease.cloudmusic", "netease.cloudmusic", "163music"},
 	},
 	{
 		Canonical: "wechat",
 		Aliases:   []string{"微信", "wechat", "weixin", "com.tencent.mm", "tencent.mm"},
 	},
 	{
+		Canonical: "wecom",
+		Aliases:   []string{"企业微信", "企微", "wecom", "wework", "com.tencent.wework"},
+	},
+	{
 		Canonical: "qqmusic",
-		Aliases:   []string{"qq音乐", "qqmusic", "com.tencent.qqmusic"},
+		Aliases:   []string{"qq音乐", "q音", "qqmusic", "com.tencent.qqmusic"},
 	},
 	{
 		Canonical: "qq",
-		Aliases:   []string{"手机qq", "腾讯qq", "qq客户端", "mobileqq", "com.tencent.mobileqq"},
+		Aliases:   []string{"手机qq", "腾讯qq", "qq客户端", "qq", "mobileqq", "com.tencent.mobileqq"},
 	},
 	{
 		Canonical: "douyin",
-		Aliases:   []string{"抖音", "douyin", "aweme", "com.ss.android.ugc.aweme", "tiktok", "musically"},
+		Aliases:   []string{"抖音", "抖音极速版", "douyin", "aweme", "com.ss.android.ugc.aweme", "com.ss.android.ugc.aweme.lite", "tiktok", "musically"},
 	},
 	{
 		Canonical: "kuaishou",
-		Aliases:   []string{"快手", "kuaishou", "kwai", "gifmaker", "com.smile.gifmaker"},
+		Aliases:   []string{"快手", "快手极速版", "kuaishou", "kwai", "gifmaker", "com.smile.gifmaker", "com.kuaishou.nebula"},
 	},
 	{
 		Canonical: "youku",
-		Aliases:   []string{"优酷", "youku", "com.youku.phone"},
+		Aliases:   []string{"优酷", "优酷视频", "youku", "com.youku.phone"},
 	},
 	{
 		Canonical: "iqiyi",
-		Aliases:   []string{"爱奇艺", "iqiyi", "qiyi", "com.qiyi.video"},
+		Aliases:   []string{"爱奇艺", "奇艺", "iqiyi", "qiyi", "com.qiyi.video"},
 	},
 	{
 		Canonical: "tencent-video",
@@ -211,11 +215,11 @@ var knownAppAliases = []preflightAppAlias{
 	},
 	{
 		Canonical: "dianping",
-		Aliases:   []string{"大众点评", "dianping", "com.dianping.v1"},
+		Aliases:   []string{"大众点评", "点评", "dianping", "com.dianping.v1"},
 	},
 	{
 		Canonical: "xiaohongshu",
-		Aliases:   []string{"小红书", "xiaohongshu", "xhs", "rednote", "com.xingin.xhs", "xingin.xhs"},
+		Aliases:   []string{"小红书", "红薯", "xiaohongshu", "xhs", "rednote", "com.xingin.xhs", "xingin.xhs"},
 	},
 	{
 		Canonical: "sina-weibo",
@@ -223,7 +227,7 @@ var knownAppAliases = []preflightAppAlias{
 	},
 	{
 		Canonical: "bilibili",
-		Aliases:   []string{"哔哩哔哩", "b站", "bilibili", "bili", "tv.danmaku.bili", "danmaku.bili"},
+		Aliases:   []string{"哔哩哔哩", "b站", "小破站", "bilibili", "bili", "tv.danmaku.bili", "danmaku.bili", "com.bilibili.app.in"},
 	},
 	{
 		Canonical: "jd",
@@ -231,11 +235,11 @@ var knownAppAliases = []preflightAppAlias{
 	},
 	{
 		Canonical: "pinduoduo",
-		Aliases:   []string{"拼多多", "pinduoduo", "pdd", "com.xunmeng.pinduoduo", "xunmeng.pinduoduo"},
+		Aliases:   []string{"拼多多", "拼夕夕", "pinduoduo", "pdd", "com.xunmeng.pinduoduo", "xunmeng.pinduoduo"},
 	},
 	{
 		Canonical: "alipay",
-		Aliases:   []string{"支付宝", "alipay", "com.eg.android.alipaygphone", "eg.android.alipaygphone"},
+		Aliases:   []string{"支付宝", "zfb", "alipay", "com.eg.android.alipaygphone", "eg.android.alipaygphone"},
 	},
 	{
 		Canonical: "zhihu",
@@ -259,7 +263,7 @@ var knownAppAliases = []preflightAppAlias{
 	},
 	{
 		Canonical: "ximalaya",
-		Aliases:   []string{"喜马拉雅", "ximalaya", "com.ximalaya.ting.android"},
+		Aliases:   []string{"喜马拉雅", "喜马", "ximalaya", "com.ximalaya.ting.android"},
 	},
 	{
 		Canonical: "xianyu",
@@ -288,6 +292,18 @@ var knownAppAliases = []preflightAppAlias{
 	{
 		Canonical: "ctrip",
 		Aliases:   []string{"携程", "ctrip", "ctrip.android.view"},
+	},
+	{
+		Canonical: "toutiao",
+		Aliases:   []string{"今日头条", "头条", "toutiao", "com.ss.android.article.news"},
+	},
+	{
+		Canonical: "douban",
+		Aliases:   []string{"豆瓣", "douban", "com.douban.frodo"},
+	},
+	{
+		Canonical: "quark",
+		Aliases:   []string{"夸克", "夸克浏览器", "quark", "com.quark.browser"},
 	},
 	{
 		Canonical: "spotify",
@@ -1152,6 +1168,18 @@ func matchAliasInLowerText(lowText, alias string) bool {
 		leftOK := start == 0 || !isASCIIAlphaNumByte(lowText[start-1])
 		rightOK := end == len(lowText) || !isASCIIAlphaNumByte(lowText[end])
 		if leftOK && rightOK {
+			if alias == "qq" && hasPreflightQQCompoundSuffix(lowText[end:]) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func hasPreflightQQCompoundSuffix(tail string) bool {
+	for _, suf := range []string{"音乐", "浏览器", "邮箱", "空间", "阅读", "安全", "同步", "输入法"} {
+		if strings.HasPrefix(tail, suf) {
 			return true
 		}
 	}

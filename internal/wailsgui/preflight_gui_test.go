@@ -945,4 +945,65 @@ func TestDiscoverPackageSourcesRPC_WiringAndSSRFDefault(t *testing.T) {
 	}
 }
 
+func TestDiscoverPackageSourcesRPC_WiresSettingsOutboundProxyAndFDroidMirror(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	app.mu.Lock()
+	if app.settings == nil {
+		app.settings = map[string]string{}
+	}
+	app.settings["ai_proxy"] = "http://127.0.0.1:1080"
+	app.mu.Unlock()
+	if got := app.configuredOutboundProxyURL(); got != "http://127.0.0.1:1080" {
+		t.Fatalf("configuredOutboundProxyURL(ai_proxy) = %q, want http://127.0.0.1:1080", got)
+	}
+
+	app.mu.Lock()
+	app.settings["upstream_proxy"] = "http://127.0.0.1:7891"
+	app.mu.Unlock()
+	if got := app.configuredOutboundProxyURL(); got != "http://127.0.0.1:7891" {
+		t.Fatalf("configuredOutboundProxyURL(upstream_proxy) = %q, want http://127.0.0.1:7891", got)
+	}
+
+	app.mu.Lock()
+	app.settings["outbound_proxy"] = "http://127.0.0.1:7890"
+	app.settings["fdroid_mirror"] = "https://mirrors.example.test/fdroid"
+	app.mu.Unlock()
+	if got := app.configuredOutboundProxyURL(); got != "http://127.0.0.1:7890" {
+		t.Fatalf("configuredOutboundProxyURL(outbound_proxy) = %q, want http://127.0.0.1:7890", got)
+	}
+
+	var capturedOpts pkgvault.SourceDiscoveryOptions
+	preflightTestHooksMu.Lock()
+	origOverride := discoverPackageSourcesOptsFn
+	discoverPackageSourcesOptsFn = func(_ *App, base pkgvault.SourceDiscoveryOptions) pkgvault.SourceDiscoveryOptions {
+		capturedOpts = base
+		return base
+	}
+	preflightTestHooksMu.Unlock()
+	defer func() {
+		preflightTestHooksMu.Lock()
+		discoverPackageSourcesOptsFn = origOverride
+		preflightTestHooksMu.Unlock()
+	}()
+
+	_, err := app.DiscoverPackageSources(pkgvault.SourceDiscoveryRequest{
+		Query:         "",
+		IncludeGitHub: boolPtrGUI(false),
+		IncludeFDroid: boolPtrGUI(false),
+		IncludeDevice: boolPtrGUI(false),
+	})
+	if err != nil {
+		t.Fatalf("DiscoverPackageSources: %v", err)
+	}
+	if capturedOpts.ProxyURL != "http://127.0.0.1:7890" {
+		t.Errorf("SourceDiscoveryOptions.ProxyURL = %q, want http://127.0.0.1:7890", capturedOpts.ProxyURL)
+	}
+	if capturedOpts.FDroidMirrorBase != "https://mirrors.example.test/fdroid" {
+		t.Errorf("SourceDiscoveryOptions.FDroidMirrorBase = %q, want https://mirrors.example.test/fdroid", capturedOpts.FDroidMirrorBase)
+	}
+	if capturedOpts.AllowLoopback {
+		t.Errorf("SourceDiscoveryOptions.AllowLoopback = true, want false")
+	}
+}
+
 func boolPtrGUI(v bool) *bool { return &v }

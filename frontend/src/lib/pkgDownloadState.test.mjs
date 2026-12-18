@@ -631,4 +631,6 @@ test('PackageDownloadManager.svelte and OneShotLaunchCard.svelte satisfy hygiene
   assert.ok(dlMgrSrc.includes('<SegmentedTabs'), 'PackageDownloadManager must mount SegmentedTabs for Direct URL | Find Sources')
   assert.ok(dlMgrSrc.includes('discoverPackageSources('), 'PackageDownloadManager must wire discoverPackageSources')
   assert.ok(dlMgrSrc.includes('sourceKindBadgeMeta('), 'PackageDownloadManager must render sourceKindBadgeMeta')
+  assert.ok(dlMgrSrc.includes('pkgDownload.discovery.partialNotesToggle'), 'PackageDownloadManager must collapse secondary warnings when candidates exist')
+  assert.ok(dlMgrSrc.includes('pkgDownload.discovery.actionableHint'), 'PackageDownloadManager must render actionable hint when 0 candidates found')
 })

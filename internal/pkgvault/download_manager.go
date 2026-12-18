@@ -128,12 +128,16 @@ type DownloadTask struct {
 
 // DownloadManagerConfig configures a DownloadManager instance.
 type DownloadManagerConfig struct {
-	MaxConcurrency   int
-	MaxBytes         int64
-	AllowLoopback    bool
-	OnProgress       func(DownloadTask)
-	ProgressInterval time.Duration
-	DialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
+	MaxConcurrency     int
+	MaxBytes           int64
+	AllowLoopback      bool
+	ProxyURL           string
+	ProxyURLFunc       func() string
+	SelfProxyAddrs     []string
+	SelfProxyAddrsFunc func() []string
+	OnProgress         func(DownloadTask)
+	ProgressInterval   time.Duration
+	DialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 type persistedDownloadsState struct {
@@ -159,14 +163,18 @@ type downloadEntry struct {
 // <vaultDir>/downloads.json, throttled live progress callbacks, and automatic
 // Package Vault import on completion.
 type DownloadManager struct {
-	vault            *Manager
-	downloadsDir     string
-	statePath        string
-	maxConcurrency   int
-	maxBytes         int64
-	allowLoopback    bool
-	progressInterval time.Duration
-	dialContext      func(ctx context.Context, network, addr string) (net.Conn, error)
+	vault              *Manager
+	downloadsDir       string
+	statePath          string
+	maxConcurrency     int
+	maxBytes           int64
+	allowLoopback      bool
+	proxyURL           string
+	proxyURLFunc       func() string
+	selfProxyAddrs     []string
+	selfProxyAddrsFunc func() []string
+	progressInterval   time.Duration
+	dialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	fileMu sync.Mutex // lock order: ALWAYS acquire fileMu before mu
 	mu     sync.Mutex
@@ -214,19 +222,23 @@ func NewDownloadManager(vault *Manager, cfg DownloadManagerConfig) (*DownloadMan
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	dm := &DownloadManager{
-		vault:            vault,
-		downloadsDir:     downloadsDir,
-		statePath:        filepath.Join(vaultDir, downloadsStateFileName),
-		maxConcurrency:   maxConc,
-		maxBytes:         maxBytes,
-		allowLoopback:    cfg.AllowLoopback,
-		progressInterval: progressInterval,
-		dialContext:      cfg.DialContext,
-		onProgress:       cfg.OnProgress,
-		tasks:            make(map[string]*downloadEntry),
-		baseCtx:          baseCtx,
-		baseCancel:       baseCancel,
-		wakeCh:           make(chan struct{}, maxConc+1),
+		vault:              vault,
+		downloadsDir:       downloadsDir,
+		statePath:          filepath.Join(vaultDir, downloadsStateFileName),
+		maxConcurrency:     maxConc,
+		maxBytes:           maxBytes,
+		allowLoopback:      cfg.AllowLoopback,
+		proxyURL:           strings.TrimSpace(cfg.ProxyURL),
+		proxyURLFunc:       cfg.ProxyURLFunc,
+		selfProxyAddrs:     append([]string(nil), cfg.SelfProxyAddrs...),
+		selfProxyAddrsFunc: cfg.SelfProxyAddrsFunc,
+		progressInterval:   progressInterval,
+		dialContext:        cfg.DialContext,
+		onProgress:         cfg.OnProgress,
+		tasks:              make(map[string]*downloadEntry),
+		baseCtx:            baseCtx,
+		baseCancel:         baseCancel,
+		wakeCh:             make(chan struct{}, maxConc+1),
 	}
 
 	if err := dm.loadState(); err != nil {
@@ -1343,77 +1355,19 @@ func sameDownloadOrigin(a, b *url.URL) bool {
 }
 
 func (dm *DownloadManager) buildHTTPClient(customHeaders map[string]string) (*http.Client, func()) {
-	dialer := &net.Dialer{
-		Timeout:   downloadManagerConnectTimeout,
-		KeepAlive: 30 * time.Second,
-	}
-
-	dialTarget := func(ctx context.Context, network, target string) (net.Conn, error) {
-		if dm.dialContext != nil {
-			return dm.dialContext(ctx, network, target)
-		}
-		return dialer.DialContext(ctx, network, target)
-	}
-
-	safeDialContext := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, fmt.Errorf("pkgvault: invalid dial address %q: %w", addr, err)
-		}
-		if parsedAddr, parseErr := netip.ParseAddr(host); parseErr == nil {
-			cleanAddr := parsedAddr.WithZone("").Unmap()
-			if !(dm.allowLoopback && cleanAddr.IsLoopback() && parsedAddr.Zone() == "") {
-				if !isAllowedDownloadPublicAddr(cleanAddr) {
-					return nil, fmt.Errorf("pkgvault: blocked SSRF dial to non-public IP %q", host)
-				}
-			}
-			return dialTarget(ctx, network, net.JoinHostPort(cleanAddr.String(), port))
-		}
-
-		if !(dm.allowLoopback && strings.EqualFold(host, "localhost")) {
-			if isBlockedDownloadHostname(host) {
-				return nil, fmt.Errorf("pkgvault: blocked SSRF hostname %q", host)
-			}
-		}
-
-		ips, lookupErr := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if lookupErr != nil {
-			return nil, fmt.Errorf("pkgvault: resolve host %q: %w", host, lookupErr)
-		}
-		if len(ips) == 0 {
-			return nil, fmt.Errorf("pkgvault: no IP addresses resolved for %q", host)
-		}
-		for _, ipAddr := range ips {
-			if dm.allowLoopback && ipAddr.IP.IsLoopback() {
-				continue
-			}
-			if !isAllowedDownloadPublicIP(ipAddr.IP) {
-				return nil, fmt.Errorf("pkgvault: blocked SSRF resolved non-public IP %s for host %q", ipAddr.IP.String(), host)
-			}
-		}
-
-		var lastErr error
-		for _, ipAddr := range ips {
-			conn, dialErr := dialTarget(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
-			if dialErr == nil {
-				return conn, nil
-			}
-			lastErr = dialErr
-		}
-		return nil, lastErr
-	}
-
-	transport := &http.Transport{
-		DialContext:           safeDialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          8,
+	transport, closeIdle := newSafeOutboundTransportWithConfig(safeOutboundTransportConfig{
+		AllowLoopback:         dm.allowLoopback,
+		ProxyURL:              dm.proxyURL,
+		ProxyURLFunc:          dm.proxyURLFunc,
+		SelfProxyAddrs:        dm.selfProxyAddrs,
+		SelfProxyAddrsFunc:    dm.selfProxyAddrsFunc,
+		ConnectTimeout:        downloadManagerConnectTimeout,
 		IdleConnTimeout:       30 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
 		ResponseHeaderTimeout: downloadManagerResponseHeadTimeout,
-		// Disable proxy bypass so SSRF checks cannot be circumvented via HTTP_PROXY.
-		Proxy: nil,
-	}
+		DialContext:           dm.dialContext,
+	})
 
 	client := &http.Client{
 		Transport: transport,
@@ -1436,7 +1390,7 @@ func (dm *DownloadManager) buildHTTPClient(customHeaders map[string]string) (*ht
 		},
 	}
 
-	return client, transport.CloseIdleConnections
+	return client, closeIdle
 }
 
 // --- Persistence & Helpers --------------------------------------------------

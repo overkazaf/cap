@@ -664,6 +664,8 @@ test('LaunchPreflightModal & edited Swarm/OneShot components pass zero-emoji, ze
   assert.ok(modalSrc.includes('pullDeviceAPK('), 'LaunchPreflightModal must pull ADB matches via pkgVaultState.pullDeviceAPK')
   assert.ok(modalSrc.includes('discoverPackageSources('), 'LaunchPreflightModal must integrate DiscoverPackageSources')
   assert.ok(modalSrc.includes("'download_completed_pkg'"), 'LaunchPreflightModal must auto-resume on download completion')
+  assert.ok(modalSrc.includes('preflight.discovery.partialNotesToggle'), 'LaunchPreflightModal must collapse secondary warnings when candidates exist')
+  assert.ok(modalSrc.includes('preflight.discovery.actionableHint'), 'LaunchPreflightModal must render actionable hint when 0 candidates found')
 })
 
 test('runLaunchPreflight forwards unbind_stale_target to RPC & fallback ignores stale case metadata when unbound', async () => {

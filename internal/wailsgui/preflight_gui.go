@@ -139,8 +139,10 @@ func (a *App) PreflightSwarmLaunch(req ai.PreflightLaunchRequest) (*ai.Preflight
 func (a *App) DiscoverPackageSources(req pkgvault.SourceDiscoveryRequest) (*pkgvault.SourceDiscoveryResult, error) {
 	a.mu.Lock()
 	ghToken := ""
+	fdroidMirror := ""
 	if a.settings != nil {
 		ghToken = strings.TrimSpace(a.settings["github_token"])
+		fdroidMirror = strings.TrimSpace(a.settings["fdroid_mirror"])
 	}
 	a.mu.Unlock()
 	if ghToken == "" {
@@ -148,9 +150,12 @@ func (a *App) DiscoverPackageSources(req pkgvault.SourceDiscoveryRequest) (*pkgv
 	}
 
 	opts := pkgvault.SourceDiscoveryOptions{
-		GitHubToken:   ghToken,
-		AllowLoopback: false,
-		Timeout:       10 * time.Second,
+		GitHubToken:      ghToken,
+		FDroidMirrorBase: fdroidMirror,
+		ProxyURL:         a.configuredOutboundProxyURL(),
+		SelfProxyAddrs:   a.selfMITMProxyAddrs(),
+		AllowLoopback:    false,
+		Timeout:          10 * time.Second,
 		DevicePackagesFn: func(ctx context.Context, serial string) (string, string, []pkgvault.DeviceAppEntry, error) {
 			mgr, err := a.ensurePkgVault()
 			if err != nil || mgr == nil {

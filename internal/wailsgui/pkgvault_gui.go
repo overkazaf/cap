@@ -635,6 +635,34 @@ func (a *App) UnpackWxapkg(pkgIDOrPath string, wxid string) (*pkgvault.WxapkgUnp
 
 // ==================== Managed Package Download Queue RPCs ====================
 
+func (a *App) configuredOutboundProxyURL() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.settings == nil {
+		return ""
+	}
+	for _, key := range []string{"outbound_proxy", "upstream_proxy", "ai_proxy"} {
+		if v := strings.TrimSpace(a.settings[key]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (a *App) selfMITMProxyAddrs() []string {
+	a.mu.Lock()
+	running := a.isRunning
+	p := a.proxy
+	a.mu.Unlock()
+	if !running || p == nil {
+		return nil
+	}
+	if addr := strings.TrimSpace(p.Addr()); addr != "" {
+		return []string{addr}
+	}
+	return nil
+}
+
 func (a *App) ensureDownloadManager() (*pkgvault.DownloadManager, error) {
 	a.mu.Lock()
 	mgr := a.downloadMgr
@@ -651,7 +679,9 @@ func (a *App) ensureDownloadManager() (*pkgvault.DownloadManager, error) {
 	}
 
 	created, err := pkgvault.NewDownloadManager(vault, pkgvault.DownloadManagerConfig{
-		AllowLoopback: allowLoopback,
+		AllowLoopback:      allowLoopback,
+		ProxyURLFunc:       a.configuredOutboundProxyURL,
+		SelfProxyAddrsFunc: a.selfMITMProxyAddrs,
 		OnProgress: func(task pkgvault.DownloadTask) {
 			if events != nil {
 				events.Emit(EventPkgVaultDownloadProgress, task)

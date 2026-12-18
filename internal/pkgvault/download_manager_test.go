@@ -654,7 +654,18 @@ func TestDownloadManagerPersistenceRestartNormalizationAndQueueManagement(t *tes
 	}
 }
 
+func clearProxyEnvForTest(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+		"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
 func TestDownloadManagerSSRFBlockingWhenLoopbackDisallowed(t *testing.T) {
+	clearProxyEnvForTest(t)
 	vault, err := NewManager(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
@@ -867,4 +878,154 @@ func TestDownloadManagerAutoImportFailureCleansUpFinalFile(t *testing.T) {
 			t.Errorf("found orphaned download file after auto-import failure: %s", e.Name())
 		}
 	}
+}
+
+func TestDownloadManagerOutboundProxyRoutingSSRFAndSelfLoopGuard(t *testing.T) {
+	clearProxyEnvForTest(t)
+
+	apkBytes, apkSHA := buildSyntheticTestAPK(t, 24*1024)
+	var proxyHits atomic.Int32
+	var lastProxiedTarget atomic.Value
+
+	proxySrvURL, proxyDialFn := startLocalDownloadTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		lastProxiedTarget.Store(r.URL.String())
+
+		switch r.URL.Path {
+		case "/releases/sample.apk":
+			w.Header().Set("Content-Type", "application/vnd.android.package-archive")
+			w.Header().Set("Content-Disposition", `attachment; filename="proxied_sample.apk"`)
+			w.Header().Set("Content-Length", strconv.Itoa(len(apkBytes)))
+			_, _ = w.Write(apkBytes)
+		case "/redir-to-loopback":
+			http.Redirect(w, r, "http://127.0.0.1:8080/internal-admin.apk", http.StatusFound)
+		case "/redir-to-metadata":
+			http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/iam", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	proxyAddr := strings.TrimPrefix(proxySrvURL, "http://")
+
+	vault, err := NewManager(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// 1. Production AllowLoopback=false with explicit local ProxyURL (e.g. Clash/Surge on 127.0.0.1:port):
+	//    public-looking destination routes cleanly through proxy and auto-imports into Vault!
+	dm, err := NewDownloadManager(vault, DownloadManagerConfig{
+		AllowLoopback: false,
+		ProxyURL:      proxySrvURL,
+		DialContext:   proxyDialFn,
+	})
+	if err != nil {
+		t.Fatalf("NewDownloadManager(proxy): %v", err)
+	}
+	defer dm.Close()
+
+	task, err := dm.Enqueue(DownloadEnqueueRequest{
+		URL:            "http://downloads.example.test/releases/sample.apk",
+		ExpectedSHA256: apkSHA,
+	})
+	if err != nil {
+		t.Fatalf("Enqueue(public via proxy): %v", err)
+	}
+	done := waitForDownloadStatus(t, dm, task.ID, DownloadTaskCompleted, 5*time.Second)
+	if done.SHA256 != apkSHA || done.PackageID == "" || done.Filename != "proxied_sample.apk" {
+		t.Fatalf("unexpected proxied download result: %+v", done)
+	}
+	if proxyHits.Load() < 1 {
+		t.Fatalf("expected outbound proxy to receive request, hits=%d", proxyHits.Load())
+	}
+	if gotTarget, _ := lastProxiedTarget.Load().(string); !strings.Contains(gotTarget, "downloads.example.test/releases/sample.apk") {
+		t.Fatalf("proxy received unexpected target URL %q", gotTarget)
+	}
+
+	// 2. Destination SSRF URLs MUST STILL be rejected even when an outbound proxy is configured!
+	hitsBefore := proxyHits.Load()
+	for _, forbidden := range []string{
+		"http://127.0.0.1:8080/secret.apk",
+		"http://localhost:9000/secret.apk",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.5/internal.apk",
+		"http://192.168.1.20/router.bin",
+		"http://[fe80::1%25en0]/linklocal.apk",
+	} {
+		if _, err := dm.Enqueue(DownloadEnqueueRequest{URL: forbidden}); err == nil {
+			t.Errorf("expected SSRF rejection for %q even with ProxyURL configured", forbidden)
+		}
+	}
+	// Also test RoundTrip directly (defense-in-depth bypassing Enqueue).
+	rt, closeIdle := newSafeOutboundTransport(false, proxySrvURL, proxyDialFn)
+	defer closeIdle()
+	directLoopbackReq, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:8080/bypass.apk", nil)
+	if _, err := rt.RoundTrip(directLoopbackReq); err == nil {
+		t.Fatalf("expected safeOutboundRoundTripper.RoundTrip to reject 127.0.0.1 destination even with ProxyURL set")
+	}
+	if proxyHits.Load() != hitsBefore {
+		t.Fatalf("SSRF destination leaked to proxy: hits went %d -> %d", hitsBefore, proxyHits.Load())
+	}
+
+	// 3. Redirect from public host to loopback or cloud metadata MUST STILL be blocked over proxy!
+	for _, redirPath := range []string{"/redir-to-loopback", "/redir-to-metadata"} {
+		redirTask, err := dm.Enqueue(DownloadEnqueueRequest{
+			URL: "http://downloads.example.test" + redirPath,
+		})
+		if err != nil {
+			t.Fatalf("Enqueue(%s): %v", redirPath, err)
+		}
+		failed := waitForDownloadStatus(t, dm, redirTask.ID, DownloadTaskFailed, 5*time.Second)
+		lowErr := strings.ToLower(failed.Error)
+		if !strings.Contains(lowErr, "ssrf") && !strings.Contains(lowErr, "redirect") {
+			t.Fatalf("expected SSRF/redirect block for %s, got %q", redirPath, failed.Error)
+		}
+	}
+
+	// 4. Environment HTTP_PROXY & ALL_PROXY routing + NO_PROXY bypass + CAP self-proxy loop protection.
+	t.Run("env_proxy_and_self_proxy_loop_guard", func(t *testing.T) {
+		clearProxyEnvForTest(t)
+		t.Setenv("HTTP_PROXY", proxySrvURL)
+
+		envRT, envClose := newSafeOutboundTransportWithConfig(safeOutboundTransportConfig{
+			AllowLoopback: false,
+			DialContext:   proxyDialFn,
+		})
+		defer envClose()
+
+		reqPub, _ := http.NewRequest(http.MethodGet, "http://downloads.example.test/releases/sample.apk", nil)
+		resolved, err := envRT.resolveProxy(reqPub)
+		if err != nil || resolved == nil || resolved.Host != proxyAddr {
+			t.Fatalf("resolveProxy(HTTP_PROXY) = (%v, %v), want host %q", resolved, err, proxyAddr)
+		}
+
+		// Self-proxy loop: if proxy points to CAP's own MITM listener port (e.g. 0.0.0.0:<port>), ignore it!
+		_, proxyPort, _ := net.SplitHostPort(proxyAddr)
+		selfRT, selfClose := newSafeOutboundTransportWithConfig(safeOutboundTransportConfig{
+			AllowLoopback:  false,
+			SelfProxyAddrs: []string{"0.0.0.0:" + proxyPort},
+			DialContext:    proxyDialFn,
+		})
+		defer selfClose()
+		selfResolved, err := selfRT.resolveProxy(reqPub)
+		if err != nil || selfResolved != nil {
+			t.Fatalf("expected self-proxy loop to be ignored (nil), got (%v, %v)", selfResolved, err)
+		}
+
+		// ALL_PROXY fallback works when HTTP_PROXY/HTTPS_PROXY are unset.
+		clearProxyEnvForTest(t)
+		t.Setenv("ALL_PROXY", "socks5://127.0.0.1:7890")
+		allReq, _ := http.NewRequest(http.MethodGet, "https://search.f-droid.org/api/search_apps?q=termux", nil)
+		allResolved, err := envRT.resolveProxy(allReq)
+		if err != nil || allResolved == nil || allResolved.Scheme != "socks5" || allResolved.Host != "127.0.0.1:7890" {
+			t.Fatalf("resolveProxy(ALL_PROXY) = (%v, %v), want socks5://127.0.0.1:7890", allResolved, err)
+		}
+
+		// NO_PROXY bypasses matching hosts cleanly.
+		t.Setenv("NO_PROXY", ".f-droid.org,10.0.0.0/8")
+		bypassed, err := envRT.resolveProxy(allReq)
+		if err != nil || bypassed != nil {
+			t.Fatalf("expected NO_PROXY=.f-droid.org to bypass proxy, got (%v, %v)", bypassed, err)
+		}
+	})
 }

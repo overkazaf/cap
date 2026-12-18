@@ -1,11 +1,29 @@
 <script>
-  import { createEventDispatcher } from 'svelte'
+  import { onMount, onDestroy, createEventDispatcher } from 'svelte'
   import '../lib/locales/preflight.js'
+  import '../lib/locales/pkgDownload.js'
   import { t, translate } from '../lib/i18n.js'
   import { privacyConfig, maskLocalPath, maskPathsInText } from '../lib/privacyState.js'
   import { formatBytes } from '../lib/format.js'
-  import { pickNativePath } from '../lib/exportUtils.js'
-  import { isValidDownloadURL } from '../lib/pkgDownloadState.js'
+  import { pickNativePath, openExternalURL } from '../lib/exportUtils.js'
+  import { pullDeviceAPK, refreshPackages } from '../lib/pkgVaultState.js'
+  import {
+    downloadTasks,
+    hasDownloadManagerRpc,
+    hasSourceDiscoveryRpc,
+    initDownloadListeners,
+    enqueueDownload,
+    cancelDownload,
+    retryDownload,
+    discoverPackageSources,
+    isValidDownloadURL,
+    isDirectPackageURL,
+    sourceKindBadgeMeta,
+    formatDownloadBytes,
+    formatSpeed,
+    formatETA,
+    maskUrlForDisplay,
+  } from '../lib/pkgDownloadState.js'
   import { toast } from '../lib/toast.js'
   import {
     PREFLIGHT_PACKAGE_EXTS,
@@ -22,12 +40,47 @@
 
   const dispatch = createEventDispatcher()
 
+  let destroyed = false
+  let unsubDownloadListener = null
   let lastResultRef = null
   let wasOpen = false
   let downloadUrl = ''
   let createFreshCase = false
   let freshCaseName = ''
   let pickingLocal = false
+
+  // Connected ADB device direct pull state
+  let pullingDeviceKey = ''
+  let pullDeviceError = ''
+
+  // Safe package source discovery state
+  let discoveryQuery = ''
+  let discoveryLoading = false
+  let discoveryResult = null
+  let discoveryError = ''
+  let discoverySearched = false
+  let discoveryGen = 0
+
+  // In-modal live download -> auto-resume state
+  let activeModalDownloadId = ''
+  let activeModalDownloadMeta = null
+  let modalDownloadStarting = false
+  let modalDownloadActionBusy = false
+  let modalDownloadError = ''
+  let autoResumeHandledId = ''
+
+  onMount(() => {
+    unsubDownloadListener = initDownloadListeners()
+  })
+
+  onDestroy(() => {
+    destroyed = true
+    discoveryGen += 1
+    if (typeof unsubDownloadListener === 'function') {
+      unsubDownloadListener()
+      unsubDownloadListener = null
+    }
+  })
 
   function portalToBody(node) {
     if (typeof document !== 'undefined' && document.body) {
@@ -46,11 +99,64 @@
     lastResultRef = result
     wasOpen = true
     const dlAction = (result?.suggested_actions || []).find((a) => a?.id === 'download_package')
-    downloadUrl = String(result?.intent?.download_urls?.[0] || dlAction?.download_url || '').trim()
+    const rawUrls = Array.isArray(result?.intent?.download_urls) ? result.intent.download_urls : []
+    downloadUrl = String(rawUrls[0] || dlAction?.download_url || '').trim()
     createFreshCase = Boolean(result?.intent?.wants_new_case)
     freshCaseName = String(result?.suggested_case_name || '').trim()
+
+    pullingDeviceKey = ''
+    pullDeviceError = ''
+
+    const landingUrl = rawUrls.find((u) => isValidDownloadURL(u) && !isDirectPackageURL(u)) || ''
+    const extractedTargets = Array.isArray(result?.intent?.extracted_targets)
+      ? result.intent.extracted_targets
+      : []
+    discoveryQuery = String(
+      landingUrl || extractedTargets.join(' ') || result?.suggested_case_name || '',
+    ).trim()
+    discoveryLoading = false
+    discoveryResult = null
+    discoveryError = ''
+    discoverySearched = false
+    discoveryGen += 1
+
+    activeModalDownloadId = ''
+    activeModalDownloadMeta = null
+    modalDownloadStarting = false
+    modalDownloadActionBusy = false
+    modalDownloadError = ''
+    autoResumeHandledId = ''
+
+    const hasVault = Array.isArray(result?.vault_matches) && result.vault_matches.length > 0
+    const hasDevice = Array.isArray(result?.device_matches) && result.device_matches.length > 0
+    const hasDirectUrl = rawUrls.some((u) => isDirectPackageURL(u))
+
+    if (
+      hasSourceDiscoveryRpc() &&
+      Boolean(result?.intent?.wants_download) &&
+      !hasVault &&
+      !hasDevice &&
+      !hasDirectUrl &&
+      (discoveryQuery || extractedTargets.length > 0)
+    ) {
+      void runSourceDiscovery({
+        input: discoveryQuery,
+        targets: extractedTargets,
+        platform: result?.intent?.requested_platform || '',
+      })
+    }
   } else if (!open && wasOpen) {
     wasOpen = false
+    discoveryGen += 1
+    discoveryLoading = false
+    pullingDeviceKey = ''
+    pullDeviceError = ''
+    activeModalDownloadId = ''
+    activeModalDownloadMeta = null
+    modalDownloadStarting = false
+    modalDownloadActionBusy = false
+    modalDownloadError = ''
+    autoResumeHandledId = ''
   }
 
   $: intent = result?.intent || {
@@ -74,6 +180,7 @@
   }
   $: issues = Array.isArray(result?.issues) ? result.issues : []
   $: vaultMatches = Array.isArray(result?.vault_matches) ? result.vault_matches : []
+  $: deviceMatches = Array.isArray(result?.device_matches) ? result.device_matches : []
   $: suggestedActions = Array.isArray(result?.suggested_actions) ? result.suggested_actions : []
 
   $: hasBoundTarget = Boolean(
@@ -95,8 +202,71 @@
       boundMissingOnDisk ||
       hasBoundTarget,
   )
+
   $: hasValidUrlInput = isValidDownloadURL(downloadUrl)
-  $: recommendedId = (suggestedActions.find((a) => a?.recommended)?.id) || (vaultMatches.length > 0 ? 'select_vault_match' : intent.wants_download ? 'download_package' : 'pick_local_file')
+  $: isDirectUrlInput = hasValidUrlInput && isDirectPackageURL(downloadUrl)
+  $: isLandingPageUrlInput = hasValidUrlInput && !isDirectUrlInput
+  $: downloadRpcAvailable = open ? hasDownloadManagerRpc() : false
+  $: sourceDiscoveryRpcAvailable = open ? hasSourceDiscoveryRpc() : false
+
+  $: discoveryCandidates = Array.isArray(discoveryResult?.candidates)
+    ? discoveryResult.candidates
+    : []
+  $: discoveryCheckedSources = Array.isArray(discoveryResult?.sources_checked)
+    ? discoveryResult.sources_checked
+    : []
+  $: discoveryWarnings = Array.isArray(discoveryResult?.warnings)
+    ? discoveryResult.warnings
+    : []
+
+  $: activeModalTask = activeModalDownloadId
+    ? ($downloadTasks || []).find((task) => task && task.id === activeModalDownloadId) || null
+    : null
+  $: modalDownloadActive = Boolean(
+    modalDownloadStarting ||
+      (activeModalTask &&
+        (activeModalTask.status === 'queued' || activeModalTask.status === 'downloading')),
+  )
+  $: modalDownloadFailed = Boolean(
+    activeModalTask?.status === 'failed' ||
+      (!activeModalTask && !modalDownloadStarting && Boolean(modalDownloadError)),
+  )
+  $: modalDownloadCancelled = activeModalTask?.status === 'cancelled'
+  $: showLiveDownloadCard = Boolean(
+    modalDownloadStarting || activeModalTask || modalDownloadError,
+  )
+
+  $: actionLocked = Boolean(
+    busy || pickingLocal || Boolean(pullingDeviceKey) || modalDownloadActive,
+  )
+  $: closeLocked = Boolean(
+    busy || pickingLocal || Boolean(pullingDeviceKey) || modalDownloadStarting,
+  )
+
+  $: recommendedId =
+    suggestedActions.find((a) => a?.recommended)?.id ||
+    (vaultMatches.length > 0
+      ? 'select_vault_match'
+      : deviceMatches.length > 0
+        ? 'pull_device_match'
+        : intent.wants_download
+          ? 'download_package'
+          : 'pick_local_file')
+
+  // Seamless Auto-Resume: the moment the confirmed in-modal download completes,
+  // refresh Package Vault and emit `resolve` with `download_completed_pkg` so
+  // OneShotLaunchCard / AISwarmPanel immediately launch the original mission!
+  $: if (
+    open &&
+    activeModalDownloadId &&
+    activeModalTask &&
+    activeModalTask.status === 'completed' &&
+    (activeModalTask.package_id || activeModalTask.file_path) &&
+    autoResumeHandledId !== activeModalTask.id
+  ) {
+    autoResumeHandledId = activeModalTask.id
+    void completeInModalDownload(activeModalTask)
+  }
 
   function platformIcon(plat) {
     switch (String(plat || '').toLowerCase()) {
@@ -105,6 +275,8 @@
       case 'ios':
         return 'cpu'
       case 'desktop':
+      case 'windows':
+      case 'macos':
         return 'terminal'
       case 'miniapp':
         return 'puzzle'
@@ -117,6 +289,9 @@
 
   function platformLabel(plat, tr) {
     const clean = String(plat || '').trim().toLowerCase()
+    if (clean === 'windows' || clean === 'macos') {
+      return tr(`pkgDownload.platforms.${clean}`)
+    }
     if (clean === 'android' || clean === 'ios' || clean === 'desktop' || clean === 'miniapp' || clean === 'web') {
       return tr(`preflight.platforms.${clean}`)
     }
@@ -157,8 +332,24 @@
     return localized && localized !== key ? localized : ''
   }
 
+  function deviceMatchKey(match) {
+    return `${String(match?.device_serial || 'default').trim()}:${String(match?.package_name || '').trim()}`
+  }
+
+  function liveProgressCaption(task, tr) {
+    if (!task) return tr('preflight.liveDownload.queuedStatus')
+    const done = formatDownloadBytes(task.bytes_done)
+    if (task.total_bytes > 0) {
+      return `${done} / ${formatDownloadBytes(task.total_bytes)}`
+    }
+    if (task.bytes_done > 0) {
+      return `${done} (${tr('pkgDownload.task.unknownTotal')})`
+    }
+    return tr('preflight.liveDownload.queuedStatus')
+  }
+
   function closeModal() {
-    if (busy || pickingLocal) return
+    if (closeLocked) return
     dispatch('close')
   }
 
@@ -171,17 +362,292 @@
   }
 
   function emitResolution(actionId, extraOpts = {}) {
-    if (busy || pickingLocal) return
+    if (actionLocked) return
     const patch = buildPreflightResolutionPatch(actionId, result, {
       createFreshCase,
       freshCaseName: freshCaseName.trim(),
       ...extraOpts,
     })
-    dispatch('resolve', { actionId, patch })
+    dispatch('resolve', { actionId, action: { id: actionId }, patch })
   }
 
   function handleSelectVault(item) {
     emitResolution('select_vault_match', { vaultItem: item, packageId: item.id })
+  }
+
+  async function handlePullDeviceMatch(match) {
+    if (!match?.package_name || actionLocked) return
+    const key = deviceMatchKey(match)
+    pullingDeviceKey = key
+    pullDeviceError = ''
+    try {
+      const pulled = await pullDeviceAPK({
+        serial: String(match.device_serial || '').trim(),
+        package_name: String(match.package_name || '').trim(),
+      })
+      if (destroyed) return
+      await refreshPackages().catch(() => {})
+      if (destroyed || !open) return
+      const patch = buildPreflightResolutionPatch('pull_device_match', result, {
+        pulledPackage: pulled,
+        packageId: pulled?.id || '',
+        targetPath: pulled?.file_path || '',
+        packageName: pulled?.package_name || match.package_name,
+        platform: pulled?.platform || 'android',
+        deviceSerial: String(match.device_serial || '').trim(),
+        createFreshCase,
+        freshCaseName: freshCaseName.trim(),
+      })
+      dispatch('resolve', {
+        actionId: 'pull_device_match',
+        action: { id: 'pull_device_match' },
+        patch,
+      })
+    } catch (err) {
+      if (!destroyed) {
+        const errMsg = err?.message || String(err || 'unknown')
+        pullDeviceError = errMsg
+        toast.error(translate('preflight.toast.devicePullFailed', { error: errMsg }))
+      }
+    } finally {
+      if (!destroyed) pullingDeviceKey = ''
+    }
+  }
+
+  async function runSourceDiscovery({ input = '', pageUrl = '', targets = [], platform = '' } = {}) {
+    if (!hasSourceDiscoveryRpc()) {
+      discoveryError = translate('preflight.discovery.rpcUnavailable')
+      return
+    }
+    const cleanInput = String(input || '').trim()
+    const explicitPageUrl = String(pageUrl || '').trim()
+    const effectivePageUrl =
+      explicitPageUrl || (isValidDownloadURL(cleanInput) ? cleanInput : '')
+    const effectiveQuery =
+      explicitPageUrl
+        ? String(targets.join(' ') || '').trim()
+        : isValidDownloadURL(cleanInput)
+          ? String(targets.join(' ') || '').trim()
+          : cleanInput
+
+    if (!effectiveQuery && !effectivePageUrl && targets.length === 0) {
+      return
+    }
+
+    const gen = ++discoveryGen
+    discoveryLoading = true
+    discoveryError = ''
+    discoverySearched = true
+
+    try {
+      const res = await discoverPackageSources({
+        query: effectiveQuery,
+        targets,
+        platform: String(platform || intent.requested_platform || '').trim(),
+        page_url: effectivePageUrl,
+        include_github: true,
+        include_fdroid: true,
+        include_device: true,
+      })
+      if (destroyed || gen !== discoveryGen) return
+      discoveryResult = res
+    } catch (err) {
+      if (destroyed || gen !== discoveryGen) return
+      discoveryError = err?.message || String(err || 'unknown')
+    } finally {
+      if (!destroyed && gen === discoveryGen) {
+        discoveryLoading = false
+      }
+    }
+  }
+
+  function handleManualDiscover() {
+    if (discoveryLoading || actionLocked) return
+    void runSourceDiscovery({
+      input: discoveryQuery,
+      targets: intent.extracted_targets,
+      platform: intent.requested_platform || '',
+    })
+  }
+
+  function handleDiscoveryKeydown(e) {
+    if (e.isComposing || e.keyCode === 229) return
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      handleManualDiscover()
+    }
+  }
+
+  function handleExtractLinksFromUrl() {
+    const cleanUrl = String(downloadUrl || '').trim()
+    if (!isValidDownloadURL(cleanUrl)) {
+      toast.warning(translate('preflight.toast.invalidDownloadUrl'))
+      return
+    }
+    discoveryQuery = cleanUrl
+    void runSourceDiscovery({
+      pageUrl: cleanUrl,
+      targets: intent.extracted_targets,
+      platform: intent.requested_platform || '',
+    })
+  }
+
+  async function startInModalDownload({
+    url,
+    filename = '',
+    platform = '',
+    expected_sha256 = '',
+    label = '',
+  }) {
+    if (actionLocked) return
+    const cleanUrl = String(url || '').trim()
+    if (!isValidDownloadURL(cleanUrl)) {
+      toast.warning(translate('preflight.toast.invalidDownloadUrl'))
+      return
+    }
+
+    modalDownloadError = ''
+    modalDownloadStarting = true
+    autoResumeHandledId = ''
+    activeModalDownloadMeta = {
+      url: cleanUrl,
+      filename: String(filename || '').trim(),
+      platform: String(platform || intent.requested_platform || 'auto').trim(),
+      expected_sha256: String(expected_sha256 || '').trim(),
+      label: String(label || filename || cleanUrl).trim(),
+    }
+
+    try {
+      const task = await enqueueDownload({
+        url: cleanUrl,
+        filename: activeModalDownloadMeta.filename,
+        platform: activeModalDownloadMeta.platform,
+        expected_sha256: activeModalDownloadMeta.expected_sha256,
+        auto_import: true,
+      })
+      if (destroyed) return
+      if (task?.id) {
+        activeModalDownloadId = task.id
+        if (task.status === 'completed' && (task.package_id || task.file_path)) {
+          autoResumeHandledId = task.id
+          void completeInModalDownload(task)
+        }
+      } else {
+        modalDownloadError = translate('preflight.discovery.downloadStartFailed')
+      }
+    } catch (err) {
+      if (!destroyed) {
+        const msg = err?.message || String(err || 'unknown')
+        modalDownloadError = msg
+        toast.error(translate('preflight.toast.downloadFailed', { error: msg }))
+      }
+    } finally {
+      if (!destroyed) modalDownloadStarting = false
+    }
+  }
+
+  async function completeInModalDownload(task) {
+    if (!task || destroyed) return
+    try {
+      await refreshPackages()
+    } catch (_) {}
+    if (destroyed || !open) return
+
+    const patch = buildPreflightResolutionPatch('download_completed_pkg', result, {
+      downloadTask: task,
+      packageId: task.package_id,
+      targetPath: task.file_path,
+      platform:
+        task.platform ||
+        activeModalDownloadMeta?.platform ||
+        intent.requested_platform ||
+        '',
+      createFreshCase,
+      freshCaseName: freshCaseName.trim(),
+    })
+
+    activeModalDownloadId = ''
+    activeModalDownloadMeta = null
+    modalDownloadError = ''
+    dispatch('resolve', {
+      actionId: 'download_completed_pkg',
+      action: { id: 'download_completed_pkg' },
+      patch,
+    })
+  }
+
+  async function handleCancelModalDownload() {
+    if (!activeModalTask?.id || modalDownloadActionBusy) return
+    modalDownloadActionBusy = true
+    try {
+      await cancelDownload(activeModalTask.id)
+    } catch (err) {
+      if (!destroyed) {
+        modalDownloadError = err?.message || String(err || 'unknown')
+      }
+    } finally {
+      if (!destroyed) modalDownloadActionBusy = false
+    }
+  }
+
+  async function handleRetryModalDownload() {
+    if (modalDownloadActionBusy) return
+    if (activeModalTask?.id) {
+      modalDownloadActionBusy = true
+      modalDownloadError = ''
+      autoResumeHandledId = ''
+      try {
+        const retried = await retryDownload(activeModalTask.id)
+        if (!destroyed && retried?.id) {
+          activeModalDownloadId = retried.id
+        }
+      } catch (err) {
+        if (!destroyed) {
+          modalDownloadError = err?.message || String(err || 'unknown')
+        }
+      } finally {
+        if (!destroyed) modalDownloadActionBusy = false
+      }
+      return
+    }
+    if (activeModalDownloadMeta?.url) {
+      await startInModalDownload(activeModalDownloadMeta)
+    }
+  }
+
+  function handleDismissModalDownload() {
+    if (modalDownloadActive) return
+    activeModalDownloadId = ''
+    activeModalDownloadMeta = null
+    modalDownloadError = ''
+    autoResumeHandledId = ''
+  }
+
+  function handleConfirmCandidate(cand) {
+    if (!cand || actionLocked) return
+    if (cand.source_kind === 'adb_device' && cand.package_name) {
+      void handlePullDeviceMatch({
+        device_serial: cand.device_serial,
+        package_name: cand.package_name,
+        app_name: cand.name,
+      })
+      return
+    }
+    if (!cand.download_url) return
+    if (hasDownloadManagerRpc()) {
+      void startInModalDownload({
+        url: cand.download_url,
+        filename: cand.file_name || '',
+        platform: cand.platform && cand.platform !== 'auto' ? cand.platform : intent.requested_platform || 'auto',
+        expected_sha256: cand.sha256 || '',
+        label: cand.file_name || cand.name || cand.download_url,
+      })
+    } else {
+      emitResolution('download_package', {
+        downloadUrl: cand.download_url,
+        platform: cand.platform || intent.requested_platform || '',
+      })
+    }
   }
 
   function handleDownloadAction() {
@@ -190,14 +656,30 @@
       toast.warning(translate('preflight.toast.invalidDownloadUrl'))
       return
     }
+    if (cleanUrl && isDirectPackageURL(cleanUrl) && hasDownloadManagerRpc()) {
+      void startInModalDownload({
+        url: cleanUrl,
+        platform: intent.requested_platform || 'auto',
+        label: cleanUrl,
+      })
+      return
+    }
     emitResolution('download_package', {
       downloadUrl: cleanUrl,
       platform: intent.requested_platform || '',
     })
   }
 
+  function handleOpenDownloadManager() {
+    const cleanUrl = String(downloadUrl || '').trim()
+    emitResolution('download_package', {
+      downloadUrl: isValidDownloadURL(cleanUrl) ? cleanUrl : '',
+      platform: intent.requested_platform || '',
+    })
+  }
+
   async function handlePickLocalFile() {
-    if (busy || pickingLocal) return
+    if (actionLocked) return
     pickingLocal = true
     try {
       const picked = await pickNativePath({
@@ -213,7 +695,7 @@
         createFreshCase,
         freshCaseName: freshCaseName.trim(),
       })
-      dispatch('resolve', { actionId: 'pick_local_file', patch })
+      dispatch('resolve', { actionId: 'pick_local_file', action: { id: 'pick_local_file' }, patch })
     } finally {
       pickingLocal = false
     }
@@ -237,7 +719,11 @@
     if (e.isComposing || e.keyCode === 229) return
     if (e.key === 'Enter') {
       e.preventDefault()
-      handleDownloadAction()
+      if (isLandingPageUrlInput && sourceDiscoveryRpcAvailable) {
+        handleExtractLinksFromUrl()
+      } else {
+        handleDownloadAction()
+      }
     }
   }
 </script>
@@ -269,7 +755,7 @@
           <button
             type="button"
             class="pf-close-btn"
-            disabled={busy || pickingLocal}
+            disabled={closeLocked}
             aria-label={$t('preflight.modal.closeAria')}
             title={$t('preflight.modal.closeAria')}
             on:click={closeModal}
@@ -462,6 +948,134 @@
           <section class="pf-section">
             <div class="pf-section-label">{$t('preflight.actions.heading')}</div>
 
+            <!-- 4.0 Live In-Modal Download Progress -> Seamless Auto-Resume -->
+            {#if showLiveDownloadCard}
+              <div
+                class="pf-live-dl-card"
+                class:is-danger={modalDownloadFailed}
+                class:is-warning={modalDownloadCancelled}
+              >
+                <div class="pf-live-dl-top">
+                  <div class="pf-live-dl-title-row">
+                    <span
+                      class="pf-action-icon"
+                      class:tone-accent={!modalDownloadFailed && !modalDownloadCancelled}
+                      class:tone-danger={modalDownloadFailed}
+                      class:tone-warning={modalDownloadCancelled}
+                    >
+                      <Icon
+                        name={modalDownloadFailed ? 'alert-circle' : modalDownloadCancelled ? 'ban' : 'download'}
+                        size={13}
+                      />
+                    </span>
+                    <div class="pf-live-dl-copy">
+                      <div class="pf-live-dl-heading">
+                        {#if modalDownloadFailed}
+                          {$t('preflight.liveDownload.failedTitle')}
+                        {:else if modalDownloadCancelled}
+                          {$t('preflight.liveDownload.cancelledTitle')}
+                        {:else}
+                          {$t('preflight.liveDownload.title')}
+                        {/if}
+                      </div>
+                      <div
+                        class="pf-live-dl-file mono truncate privacy-blur-target"
+                        title={maskUrlForDisplay(
+                          activeModalTask?.filename || activeModalDownloadMeta?.label || '',
+                          $privacyConfig,
+                          { forceTextRedact: true },
+                        )}
+                      >
+                        {activeModalTask?.filename ||
+                          maskUrlForDisplay(activeModalDownloadMeta?.label || '', $privacyConfig)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="pf-live-dl-actions">
+                    {#if modalDownloadActive && activeModalTask?.id}
+                      <Button
+                        variant="danger"
+                        size="xs"
+                        icon="square"
+                        loading={modalDownloadActionBusy}
+                        on:click={handleCancelModalDownload}
+                      >
+                        {$t('preflight.liveDownload.cancelBtn')}
+                      </Button>
+                    {:else if modalDownloadFailed || modalDownloadCancelled}
+                      <Button
+                        variant="primary"
+                        size="xs"
+                        icon="refresh"
+                        loading={modalDownloadActionBusy}
+                        on:click={handleRetryModalDownload}
+                      >
+                        {$t('preflight.liveDownload.retryBtn')}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        disabled={modalDownloadActionBusy}
+                        on:click={handleDismissModalDownload}
+                      >
+                        {$t('preflight.liveDownload.dismissBtn')}
+                      </Button>
+                    {/if}
+                  </div>
+                </div>
+
+                {#if activeModalTask && (modalDownloadActive || activeModalTask.bytes_done > 0)}
+                  {@const pctVal = Math.max(0, Math.min(100, Number(activeModalTask.percent) || 0))}
+                  {@const isIndeterminate = activeModalTask.status === 'downloading' && activeModalTask.total_bytes === 0}
+                  <div class="pf-live-dl-progress">
+                    <div
+                      class="pf-progress-track"
+                      role="progressbar"
+                      aria-valuenow={Math.round(pctVal)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        class="pf-progress-fill"
+                        class:indeterminate={isIndeterminate}
+                        class:tone-danger={modalDownloadFailed}
+                        class:tone-warning={modalDownloadCancelled}
+                        style={isIndeterminate ? 'width: 38%;' : `width: ${pctVal}%;`}
+                      ></div>
+                    </div>
+
+                    <div class="pf-progress-meta mono tabular-nums">
+                      {#if activeModalTask.total_bytes > 0}
+                        <span class="pf-progress-pct">{Math.round(pctVal)}%</span>
+                        <span class="pf-meta-sep" aria-hidden="true">·</span>
+                      {/if}
+                      <span>{liveProgressCaption(activeModalTask, $t)}</span>
+                      {#if activeModalTask.status === 'downloading' && activeModalTask.speed_bps > 0}
+                        <span class="pf-meta-sep" aria-hidden="true">·</span>
+                        <span class="pf-progress-speed">{formatSpeed(activeModalTask.speed_bps)}</span>
+                      {/if}
+                      {#if activeModalTask.status === 'downloading' && activeModalTask.eta_sec > 0}
+                        <span class="pf-meta-sep" aria-hidden="true">·</span>
+                        <span>{$t('pkgDownload.task.etaPrefix')} {formatETA(activeModalTask.eta_sec)}</span>
+                      {/if}
+                    </div>
+                  </div>
+                {:else if modalDownloadStarting}
+                  <div class="pf-progress-meta">
+                    <span>{$t('preflight.liveDownload.queuedStatus')}</span>
+                  </div>
+                {/if}
+
+                {#if activeModalTask?.error || modalDownloadError}
+                  <div class="pf-inline-error">
+                    <Icon name="alert-triangle" size={11} />
+                    <span>{maskPathsInText(activeModalTask?.error || modalDownloadError, $privacyConfig)}</span>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
             <!-- 4a. Matching Packages Already in Vault -->
             {#if vaultMatches.length > 0}
               <div class="pf-vault-block">
@@ -500,7 +1114,7 @@
                         variant="primary"
                         size="xs"
                         icon="play"
-                        disabled={busy || pickingLocal}
+                        disabled={actionLocked}
                         on:click={() => handleSelectVault(item)}
                       >
                         {$t('preflight.actions.vaultUseBtn')}
@@ -511,7 +1125,253 @@
               </div>
             {/if}
 
-            <!-- 4b. Download New Package by URL -->
+            <!-- 4a2. Matching Apps Installed on Connected ADB Device -->
+            {#if deviceMatches.length > 0}
+              <div class="pf-device-block">
+                <div class="pf-vault-head">
+                  <Icon name="smartphone" size={12} />
+                  <span>{$t('preflight.actions.deviceHeading')}</span>
+                  {#if recommendedId === 'pull_device_match'}
+                    <span class="pf-rec-badge">{$t('preflight.actions.recommendedBadge')}</span>
+                  {/if}
+                </div>
+                <div class="pf-vault-list">
+                  {#each deviceMatches as match (deviceMatchKey(match))}
+                    {@const dKey = deviceMatchKey(match)}
+                    {@const isPullingThis = pullingDeviceKey === dKey}
+                    <div class="pf-vault-row">
+                      <div class="pf-vault-info">
+                        <div class="pf-vault-title-line">
+                          <span class="pf-vault-name truncate">{match.app_name || match.package_name}</span>
+                          <span class="pf-pill tone-success">
+                            <Icon name="usb" size={10} />
+                            <span>{match.device_model || match.device_serial || 'ADB'}</span>
+                          </span>
+                        </div>
+                        <div class="pf-vault-sub mono truncate" title={match.package_name}>
+                          {match.package_name}
+                        </div>
+                      </div>
+                      <Button
+                        variant={recommendedId === 'pull_device_match' ? 'primary' : 'secondary'}
+                        size="xs"
+                        icon="smartphone"
+                        loading={isPullingThis}
+                        disabled={actionLocked && !isPullingThis}
+                        on:click={() => handlePullDeviceMatch(match)}
+                      >
+                        {isPullingThis
+                          ? $t('preflight.actions.devicePullingBtn')
+                          : $t('preflight.actions.pullDeviceMatch')}
+                      </Button>
+                    </div>
+                  {/each}
+                </div>
+                {#if pullDeviceError}
+                  <div class="pf-inline-error">
+                    <Icon name="alert-triangle" size={11} />
+                    <span>{maskPathsInText(pullDeviceError, $privacyConfig)}</span>
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            <!-- 4b. Safe Package Source Discovery (Confirm-to-Download -> Auto-Launch) -->
+            <div class="pf-action-card pf-discovery-card">
+              <div class="pf-action-head">
+                <span class="pf-action-icon tone-info">
+                  <Icon name="search" size={13} />
+                </span>
+                <div class="pf-action-copy">
+                  <div class="pf-action-title-row">
+                    <span class="pf-action-title">{$t('preflight.discovery.heading')}</span>
+                    {#if discoveryCandidates.length > 0}
+                      <span class="pf-pill tone-info tabular-nums">
+                        {$t('preflight.discovery.foundCount', { count: discoveryCandidates.length })}
+                      </span>
+                    {/if}
+                  </div>
+                  <p class="pf-action-desc">{$t('preflight.discovery.desc')}</p>
+                </div>
+              </div>
+
+              <div class="pf-dl-row">
+                <div class="pf-dl-input-wrap">
+                  <span class="pf-dl-icon" aria-hidden="true">
+                    <Icon name="search" size={11} />
+                  </span>
+                  <input
+                    type="text"
+                    class="pf-dl-input"
+                    bind:value={discoveryQuery}
+                    placeholder={$t('preflight.discovery.queryPlaceholder')}
+                    aria-label={$t('preflight.discovery.queryAria')}
+                    on:keydown={handleDiscoveryKeydown}
+                  />
+                </div>
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  icon="search"
+                  loading={discoveryLoading}
+                  disabled={actionLocked || !sourceDiscoveryRpcAvailable || (!discoveryQuery.trim() && intent.extracted_targets.length === 0)}
+                  on:click={handleManualDiscover}
+                >
+                  {discoveryLoading
+                    ? $t('preflight.discovery.searchingBtn')
+                    : $t('preflight.discovery.findBtn')}
+                </Button>
+              </div>
+
+              {#if !sourceDiscoveryRpcAvailable}
+                <div class="pf-discovery-hint">
+                  <Icon name="info" size={11} />
+                  <span>{$t('preflight.discovery.rpcUnavailable')}</span>
+                </div>
+              {:else if discoveryLoading}
+                <div class="pf-discovery-hint">
+                  <Icon name="search" size={11} />
+                  <span>{$t('preflight.discovery.searchingHint')}</span>
+                </div>
+              {:else if discoveryError}
+                <div class="pf-inline-error">
+                  <Icon name="alert-triangle" size={11} />
+                  <span>{maskPathsInText(discoveryError, $privacyConfig)}</span>
+                </div>
+              {:else if discoveryResult}
+                {#if discoveryCheckedSources.length > 0}
+                  <div class="pf-discovery-meta mono">
+                    <span>
+                      {$t('preflight.discovery.checkedPrefix')}: {discoveryCheckedSources.join(', ')}
+                    </span>
+                    {#if discoveryResult.duration_ms > 0}
+                      <span class="pf-meta-sep" aria-hidden="true">·</span>
+                      <span class="tabular-nums">{discoveryResult.duration_ms}ms</span>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if discoveryWarnings.length > 0}
+                  <div class="pf-discovery-warnings">
+                    {#each discoveryWarnings as warn, wIdx (`warn-${wIdx}`)}
+                      <div class="pf-discovery-warn-row">
+                        <Icon name="alert-triangle" size={10} />
+                        <span>{maskPathsInText(warn, $privacyConfig)}</span>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+
+                {#if discoveryCandidates.length > 0}
+                  <div class="pf-cand-list">
+                    {#each discoveryCandidates as cand (cand.id)}
+                      {@const badge = sourceKindBadgeMeta(cand.source_kind, cand.trust_tier)}
+                      {@const isDeviceCand = cand.source_kind === 'adb_device' && Boolean(cand.package_name)}
+                      <div class="pf-cand-row">
+                        <div class="pf-cand-info">
+                          <div class="pf-cand-badges">
+                            <span class="pf-pill tone-{badge.tone}">
+                              <Icon name={badge.icon} size={10} />
+                              <span>{cand.source_label || $t(badge.labelKey)}</span>
+                            </span>
+                            {#if cand.host}
+                              <span class="pf-mini-tag mono">
+                                <Icon name="globe" size={10} />
+                                <span>{cand.host}</span>
+                              </span>
+                            {/if}
+                            <span class="pf-pill tone-{badge.trustTone}">
+                              <Icon name={badge.trustIcon} size={10} />
+                              <span>{$t(badge.trustLabelKey)}</span>
+                            </span>
+                            {#if cand.source_page_url && isValidDownloadURL(cand.source_page_url)}
+                              <button
+                                type="button"
+                                class="pf-link-icon-btn"
+                                title={$t('preflight.discovery.openPageTitle')}
+                                aria-label={$t('preflight.discovery.openPageTitle')}
+                                on:click={() => openExternalURL(cand.source_page_url)}
+                              >
+                                <Icon name="external-link" size={10} />
+                              </button>
+                            {/if}
+                          </div>
+
+                          <div class="pf-cand-title-line">
+                            <span
+                              class="pf-vault-name mono truncate"
+                              title={cand.file_name || cand.name}
+                            >
+                              {cand.file_name || cand.name}
+                            </span>
+                            {#if cand.version}
+                              <span class="pf-mini-tag mono">v{cand.version}</span>
+                            {/if}
+                            {#if cand.arch}
+                              <span class="pf-mini-tag mono">{cand.arch}</span>
+                            {/if}
+                            {#if cand.platform && cand.platform !== 'auto'}
+                              <span class="pf-mini-tag">
+                                <Icon name={platformIcon(cand.platform)} size={10} />
+                                <span>{platformLabel(cand.platform, $t)}</span>
+                              </span>
+                            {/if}
+                            {#if cand.size_bytes > 0}
+                              <span class="pf-mini-tag mono tabular-nums">
+                                {formatDownloadBytes(cand.size_bytes)}
+                              </span>
+                            {/if}
+                          </div>
+
+                          {#if cand.sha256 || cand.description || cand.package_name}
+                            <div class="pf-cand-sub mono truncate">
+                              {#if cand.package_name}
+                                <span>{cand.package_name}</span>
+                              {/if}
+                              {#if cand.sha256}
+                                {#if cand.package_name}
+                                  <span class="pf-meta-sep" aria-hidden="true">·</span>
+                                {/if}
+                                <span title={cand.sha256}>
+                                  {$t('preflight.discovery.sha256Prefix')}: {cand.sha256.slice(0, 12)}
+                                </span>
+                              {/if}
+                              {#if cand.description}
+                                {#if cand.package_name || cand.sha256}
+                                  <span class="pf-meta-sep" aria-hidden="true">·</span>
+                                {/if}
+                                <span>{cand.description}</span>
+                              {/if}
+                            </div>
+                          {/if}
+                        </div>
+
+                        <div class="pf-cand-cta">
+                          <Button
+                            variant="primary"
+                            size="xs"
+                            icon={isDeviceCand ? 'smartphone' : 'download'}
+                            disabled={actionLocked}
+                            on:click={() => handleConfirmCandidate(cand)}
+                          >
+                            {isDeviceCand
+                              ? $t('preflight.actions.pullDeviceMatch')
+                              : $t('preflight.discovery.confirmDownloadBtn')}
+                          </Button>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                {:else if discoverySearched}
+                  <div class="pf-discovery-hint">
+                    <Icon name="info" size={11} />
+                    <span>{$t('preflight.discovery.noCandidates')}</span>
+                  </div>
+                {/if}
+              {/if}
+            </div>
+
+            <!-- 4c. Download New Package by URL -->
             <div class="pf-action-card" class:is-recommended={recommendedId === 'download_package'}>
               <div class="pf-action-head">
                 <span class="pf-action-icon tone-accent">
@@ -542,21 +1402,49 @@
                     on:keydown={handleDownloadUrlKeydown}
                   />
                 </div>
+                {#if isLandingPageUrlInput && sourceDiscoveryRpcAvailable}
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    icon="search"
+                    loading={discoveryLoading}
+                    disabled={actionLocked}
+                    on:click={handleExtractLinksFromUrl}
+                  >
+                    {$t('preflight.actions.extractLinksBtn')}
+                  </Button>
+                {/if}
                 <Button
-                  variant={recommendedId === 'download_package' ? 'primary' : 'secondary'}
+                  variant={recommendedId === 'download_package' && !isLandingPageUrlInput ? 'primary' : 'secondary'}
                   size="xs"
                   icon="download"
-                  disabled={busy || pickingLocal}
+                  disabled={actionLocked}
                   on:click={handleDownloadAction}
                 >
-                  {hasValidUrlInput
-                    ? $t('preflight.actions.downloadEnqueueBtn')
-                    : $t('preflight.actions.downloadOpenMgrBtn')}
+                  {#if isDirectUrlInput && downloadRpcAvailable}
+                    {$t('preflight.actions.downloadDirectBtn')}
+                  {:else if hasValidUrlInput}
+                    {$t('preflight.actions.downloadEnqueueBtn')}
+                  {:else}
+                    {$t('preflight.actions.downloadOpenMgrBtn')}
+                  {/if}
                 </Button>
+                {#if isDirectUrlInput && downloadRpcAvailable}
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon="external-link"
+                    iconOnly={true}
+                    title={$t('preflight.actions.downloadOpenMgrBtn')}
+                    aria-label={$t('preflight.actions.downloadOpenMgrBtn')}
+                    disabled={actionLocked}
+                    on:click={handleOpenDownloadManager}
+                  />
+                {/if}
               </div>
             </div>
 
-            <!-- 4c. Compact Grid: Pick Local File + Pull ADB Device -->
+            <!-- 4d. Compact Grid: Pick Local File + Pull ADB Device -->
             <div class="pf-action-grid">
               <div class="pf-action-card compact" class:is-recommended={recommendedId === 'pick_local_file'}>
                 <div class="pf-action-head">
@@ -579,7 +1467,7 @@
                     size="xs"
                     icon="folder"
                     loading={pickingLocal}
-                    disabled={busy}
+                    disabled={actionLocked && !pickingLocal}
                     on:click={handlePickLocalFile}
                   >
                     {$t('preflight.actions.pickLocalBtn')}
@@ -605,7 +1493,7 @@
                     size="xs"
                     icon="smartphone"
                     iconRight="arrow-right"
-                    disabled={busy || pickingLocal}
+                    disabled={actionLocked}
                     on:click={handlePullDevice}
                   >
                     {$t('preflight.actions.pullDeviceBtn')}
@@ -614,7 +1502,7 @@
               </div>
             </div>
 
-            <!-- 4d. Unbind Old Target & Run Pure Research / Intel -->
+            <!-- 4e. Unbind Old Target & Run Pure Research / Intel -->
             <div class="pf-action-card research-card">
               <div class="pf-action-head">
                 <span class="pf-action-icon tone-purple">
@@ -631,7 +1519,7 @@
                     variant="secondary"
                     size="xs"
                     icon="unlock"
-                    disabled={busy || pickingLocal}
+                    disabled={actionLocked}
                     on:click={handleRunResearch}
                   >
                     {$t('preflight.actions.researchBtn')}
@@ -650,7 +1538,7 @@
                 variant="ghost"
                 size="xs"
                 icon="play"
-                disabled={!canContinueBound || busy || pickingLocal}
+                disabled={!canContinueBound || actionLocked}
                 title={canContinueBound
                   ? $t('preflight.actions.continueBoundDesc')
                   : $t('preflight.actions.continueBoundDisabledTip')}
@@ -670,7 +1558,7 @@
           <Button
             variant="secondary"
             size="xs"
-            disabled={busy || pickingLocal}
+            disabled={closeLocked}
             on:click={closeModal}
           >
             {$t('preflight.actions.cancelBtn')}
@@ -699,8 +1587,8 @@
   }
 
   .pf-dialog {
-    width: min(740px, 100%);
-    max-height: min(86vh, 760px);
+    width: min(760px, 100%);
+    max-height: min(88vh, 800px);
     display: flex;
     flex-direction: column;
     background: var(--bg-surface);
@@ -897,6 +1785,7 @@
     border: 1px solid var(--border-default);
     background: var(--bg-subtle);
     color: var(--text-secondary);
+    white-space: nowrap;
   }
 
   .pf-pill.tone-accent {
@@ -927,6 +1816,12 @@
     background: var(--status-danger-bg);
     border-color: var(--status-danger-border);
     color: var(--status-danger);
+  }
+
+  .pf-pill.tone-purple {
+    background: var(--status-purple-bg);
+    border-color: var(--status-purple-border);
+    color: var(--status-purple);
   }
 
   .pf-section {
@@ -1053,10 +1948,150 @@
     box-shadow: var(--focus-ring);
   }
 
+  .pf-live-dl-card {
+    border-radius: var(--radius-md);
+    border: 1px solid var(--accent-border);
+    background: color-mix(in srgb, var(--accent) 6%, var(--bg-elevated));
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .pf-live-dl-card.is-danger {
+    border-color: var(--status-danger-border);
+    background: color-mix(in srgb, var(--status-danger) 6%, var(--bg-elevated));
+  }
+
+  .pf-live-dl-card.is-warning {
+    border-color: var(--status-warning-border);
+    background: color-mix(in srgb, var(--status-warning) 6%, var(--bg-elevated));
+  }
+
+  .pf-live-dl-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .pf-live-dl-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 220px;
+  }
+
+  .pf-live-dl-copy {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .pf-live-dl-heading {
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .pf-live-dl-file {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .pf-live-dl-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .pf-live-dl-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .pf-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: var(--radius-full);
+    background: var(--bg-subtle);
+    overflow: hidden;
+  }
+
+  .pf-progress-fill {
+    height: 100%;
+    border-radius: var(--radius-full);
+    background: var(--accent);
+    transition: width 160ms linear;
+  }
+
+  .pf-progress-fill.tone-danger {
+    background: var(--status-danger);
+  }
+
+  .pf-progress-fill.tone-warning {
+    background: var(--status-warning);
+  }
+
+  .pf-progress-fill.indeterminate {
+    animation: cap-pulse 1.2s ease-in-out infinite;
+  }
+
+  .pf-progress-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .pf-progress-pct {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .pf-progress-speed {
+    color: var(--accent);
+    font-weight: 500;
+  }
+
+  .pf-meta-sep {
+    color: var(--text-faint);
+  }
+
+  .pf-inline-error {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: var(--radius-xs);
+    background: var(--status-danger-bg);
+    border: 1px solid var(--status-danger-border);
+    color: var(--status-danger);
+    font-size: 11px;
+    line-height: 1.35;
+  }
+
   .pf-vault-block {
     border-radius: var(--radius-md);
     border: 1px solid var(--accent-border);
     background: color-mix(in srgb, var(--accent) 5%, var(--bg-elevated));
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .pf-device-block {
+    border-radius: var(--radius-md);
+    border: 1px solid var(--status-success-border);
+    background: color-mix(in srgb, var(--status-success) 5%, var(--bg-elevated));
     padding: 10px 12px;
     display: flex;
     flex-direction: column;
@@ -1126,6 +2161,117 @@
     border: 1px solid var(--border-subtle);
     font-size: 10px;
     color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .pf-discovery-hint {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  .pf-discovery-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .pf-discovery-warnings {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .pf-discovery-warn-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    color: var(--status-warning);
+  }
+
+  .pf-cand-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 230px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .pf-cand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .pf-cand-info {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .pf-cand-badges {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .pf-cand-title-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .pf-cand-sub {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .pf-cand-cta {
+    flex-shrink: 0;
+  }
+
+  .pf-link-icon-btn {
+    width: 18px;
+    height: 18px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .pf-link-icon-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
   }
 
   .pf-action-card {
@@ -1192,6 +2338,16 @@
     color: var(--status-purple);
   }
 
+  .pf-action-icon.tone-danger {
+    background: var(--status-danger-bg);
+    color: var(--status-danger);
+  }
+
+  .pf-action-icon.tone-warning {
+    background: var(--status-warning-bg);
+    color: var(--status-warning);
+  }
+
   .pf-action-copy {
     flex: 1;
     min-width: 0;
@@ -1230,7 +2386,7 @@
   .pf-dl-row {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
   }
 
   .pf-dl-input-wrap {
@@ -1316,9 +2472,15 @@
       grid-template-columns: 1fr;
     }
 
-    .pf-dl-row {
+    .pf-dl-row,
+    .pf-cand-row {
       flex-direction: column;
       align-items: stretch;
+    }
+
+    .pf-cand-cta {
+      display: flex;
+      justify-content: flex-end;
     }
   }
 </style>

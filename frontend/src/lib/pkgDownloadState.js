@@ -123,6 +123,85 @@ export const DOWNLOAD_STATUS_META = Object.freeze({
   }),
 })
 
+export const DISCOVERY_SOURCE_KINDS = Object.freeze([
+  'adb_device',
+  'github_release',
+  'fdroid',
+  'landing_page',
+  'direct_url',
+])
+
+export const DISCOVERY_TRUST_TIERS = Object.freeze([
+  'device',
+  'official_repo',
+  'verified_page',
+  'unverified',
+])
+
+// Every icon name below is verified against frontend/src/components/Icon.svelte
+export const SOURCE_KIND_META = Object.freeze({
+  adb_device: Object.freeze({
+    kind: 'adb_device',
+    icon: 'smartphone',
+    tone: 'success',
+    labelKey: 'pkgDownload.discovery.sourceKinds.adb_device',
+  }),
+  github_release: Object.freeze({
+    kind: 'github_release',
+    icon: 'git-branch',
+    tone: 'accent',
+    labelKey: 'pkgDownload.discovery.sourceKinds.github_release',
+  }),
+  fdroid: Object.freeze({
+    kind: 'fdroid',
+    icon: 'box',
+    tone: 'info',
+    labelKey: 'pkgDownload.discovery.sourceKinds.fdroid',
+  }),
+  landing_page: Object.freeze({
+    kind: 'landing_page',
+    icon: 'globe',
+    tone: 'purple',
+    labelKey: 'pkgDownload.discovery.sourceKinds.landing_page',
+  }),
+  direct_url: Object.freeze({
+    kind: 'direct_url',
+    icon: 'link',
+    tone: 'neutral',
+    labelKey: 'pkgDownload.discovery.sourceKinds.direct_url',
+  }),
+})
+
+export const TRUST_TIER_META = Object.freeze({
+  device: Object.freeze({
+    tier: 'device',
+    icon: 'smartphone',
+    tone: 'success',
+    labelKey: 'pkgDownload.discovery.trustTiers.device',
+  }),
+  official_repo: Object.freeze({
+    tier: 'official_repo',
+    icon: 'shield-check',
+    tone: 'success',
+    labelKey: 'pkgDownload.discovery.trustTiers.official_repo',
+  }),
+  verified_page: Object.freeze({
+    tier: 'verified_page',
+    icon: 'shield',
+    tone: 'info',
+    labelKey: 'pkgDownload.discovery.trustTiers.verified_page',
+  }),
+  unverified: Object.freeze({
+    tier: 'unverified',
+    icon: 'alert-triangle',
+    tone: 'warning',
+    labelKey: 'pkgDownload.discovery.trustTiers.unverified',
+  }),
+})
+
+const DIRECT_PKG_EXT_RE =
+  /\.(?:apk|xapk|apks|aab|ipa|exe|msi|msix|dmg|pkg|asar|wxapkg|appimage|deb|rpm|dll|so|dylib|cab)$/i
+
 // ==================== Svelte Stores ====================
 
 export const downloadTasks = writable([])
@@ -295,6 +374,196 @@ export function isValidDownloadURL(rawUrl) {
     return (u.protocol === 'http:' || u.protocol === 'https:') && Boolean(u.hostname)
   } catch (_) {
     return false
+  }
+}
+
+/**
+ * Pure helper distinguishing direct binary/installer package URLs
+ * (.apk/.xapk/.exe/.msi/.dmg/.ipa/.asar/.wxapkg/etc.) from HTML landing-page URLs.
+ */
+export function isDirectPackageURL(rawUrl) {
+  const clean = String(rawUrl || '').trim()
+  if (!isValidDownloadURL(clean)) return false
+
+  let pathname = ''
+  let search = ''
+  try {
+    const u = new URL(clean)
+    pathname = u.pathname || ''
+    search = u.search || ''
+  } catch (_) {
+    return false
+  }
+
+  let decodedPath = pathname
+  try {
+    decodedPath = decodeURIComponent(pathname)
+  } catch (_) {}
+
+  const candidates = [decodedPath]
+  if (search) {
+    try {
+      const sp = new URLSearchParams(search)
+      for (const key of ['file', 'filename', 'name', 'download', 'artifact', 'pkg']) {
+        const val = sp.get(key)
+        if (val) candidates.push(val)
+      }
+    } catch (_) {}
+  }
+
+  for (const rawCandidate of candidates) {
+    const part = String(rawCandidate || '').trim().split(/[?#]/)[0]
+    if (!part) continue
+    if (DIRECT_PKG_EXT_RE.test(part) || /\.app\.zip$/i.test(part)) {
+      return true
+    }
+  }
+  return false
+}
+
+function defaultTrustTierForSourceKind(kind) {
+  switch (kind) {
+    case 'adb_device':
+      return 'device'
+    case 'github_release':
+    case 'fdroid':
+      return 'official_repo'
+    case 'landing_page':
+      return 'verified_page'
+    default:
+      return 'unverified'
+  }
+}
+
+/**
+ * Resolve verified Icon.svelte names, badge tones, and i18n labelKeys for a
+ * package discovery candidate's source_kind and trust_tier.
+ */
+export function sourceKindBadgeMeta(kind, trustTier = '') {
+  const rawKind = String(kind || 'direct_url').trim().toLowerCase()
+  const kindMeta = SOURCE_KIND_META[rawKind] || SOURCE_KIND_META.direct_url
+
+  const rawTrust = String(trustTier || '').trim().toLowerCase()
+  const resolvedTier = TRUST_TIER_META[rawTrust]
+    ? rawTrust
+    : defaultTrustTierForSourceKind(kindMeta.kind)
+  const trustMeta = TRUST_TIER_META[resolvedTier] || TRUST_TIER_META.unverified
+
+  return {
+    kind: kindMeta.kind,
+    icon: kindMeta.icon,
+    tone: kindMeta.tone,
+    labelKey: kindMeta.labelKey,
+    trustTier: trustMeta.tier,
+    trustIcon: trustMeta.icon,
+    trustTone: trustMeta.tone,
+    trustLabelKey: trustMeta.labelKey,
+  }
+}
+
+function extractHostFromUrl(rawUrl) {
+  const clean = String(rawUrl || '').trim()
+  if (!clean) return ''
+  try {
+    const u = new URL(clean)
+    return String(u.hostname || '').trim().toLowerCase()
+  } catch (_) {
+    return ''
+  }
+}
+
+/**
+ * Normalize a single PackageSourceCandidate DTO returned by `DiscoverPackageSources`.
+ */
+export function normalizeDiscoveryCandidate(raw, idx = 0) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+
+  const rawKind = String(raw.source_kind ?? '').trim().toLowerCase()
+  const sourceKind = SOURCE_KIND_META[rawKind] ? rawKind : 'direct_url'
+
+  const downloadUrl = String(raw.download_url ?? '').trim()
+  const sourcePageUrl = String(raw.source_page_url ?? '').trim()
+  const packageName = String(raw.package_name ?? '').trim()
+  const deviceSerial = String(raw.device_serial ?? '').trim()
+
+  if (!downloadUrl && !(sourceKind === 'adb_device' && packageName)) {
+    return null
+  }
+
+  const fileName =
+    String(raw.file_name ?? '').trim() ||
+    (downloadUrl ? extractFilenameFromUrlOrPath(downloadUrl) : '')
+  const name =
+    String(raw.name ?? '').trim() ||
+    fileName ||
+    packageName ||
+    downloadUrl
+  const id =
+    String(raw.id ?? '').trim() ||
+    `${sourceKind}:${downloadUrl || `${deviceSerial}:${packageName}` || idx}`
+
+  const platform = normalizePlatform(
+    raw.platform,
+    fileName || downloadUrl || (sourceKind === 'adb_device' ? 'android' : ''),
+  )
+  const host =
+    String(raw.host ?? '').trim().toLowerCase() ||
+    extractHostFromUrl(downloadUrl) ||
+    extractHostFromUrl(sourcePageUrl)
+
+  const rawTrust = String(raw.trust_tier ?? '').trim().toLowerCase()
+  const trustTier = TRUST_TIER_META[rawTrust]
+    ? rawTrust
+    : defaultTrustTierForSourceKind(sourceKind)
+
+  const scoreNum = Number(raw.score)
+
+  return {
+    id,
+    name,
+    file_name: fileName,
+    package_name: packageName,
+    platform: platform === 'auto' && sourceKind === 'adb_device' ? 'android' : platform,
+    arch: String(raw.arch ?? '').trim(),
+    version: String(raw.version ?? '').trim(),
+    size_bytes: nonNegativeInt(raw.size_bytes),
+    download_url: downloadUrl,
+    source_page_url: sourcePageUrl,
+    source_kind: sourceKind,
+    source_label: String(raw.source_label ?? '').trim(),
+    host,
+    trust_tier: trustTier,
+    sha256: String(raw.sha256 ?? '').trim().toLowerCase(),
+    device_serial: deviceSerial,
+    description: String(raw.description ?? '').trim(),
+    score: Number.isFinite(scoreNum) ? scoreNum : 0,
+  }
+}
+
+/**
+ * Normalize a SourceDiscoveryResult DTO returned by `DiscoverPackageSources`.
+ */
+export function normalizeSourceDiscoveryResult(raw, fallbackReq = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const candidates = Array.isArray(src.candidates)
+    ? src.candidates
+        .map((c, idx) => normalizeDiscoveryCandidate(c, idx))
+        .filter(Boolean)
+    : []
+  const sourcesChecked = Array.isArray(src.sources_checked)
+    ? src.sources_checked.map((s) => String(s || '').trim()).filter(Boolean)
+    : []
+  const warnings = Array.isArray(src.warnings)
+    ? src.warnings.map((w) => String(w || '').trim()).filter(Boolean)
+    : []
+
+  return {
+    query: String(src.query ?? fallbackReq?.query ?? '').trim(),
+    platform: String(src.platform ?? fallbackReq?.platform ?? '').trim().toLowerCase(),
+    candidates,
+    sources_checked: sourcesChecked,
+    warnings,
+    duration_ms: nonNegativeInt(src.duration_ms),
   }
 }
 
@@ -590,6 +859,42 @@ export function hasDownloadManagerRpc(apiOverride = null) {
       (typeof api.EnqueuePackageDownload === 'function' ||
         typeof api.ListPackageDownloads === 'function'),
   )
+}
+
+export function hasSourceDiscoveryRpc(apiOverride = null) {
+  const api = appApi(apiOverride)
+  return Boolean(api && typeof api.DiscoverPackageSources === 'function')
+}
+
+/**
+ * Safe structured Package Source Discovery RPC wrapper (`DiscoverPackageSources`).
+ * Only returns candidate metadata for explicit user confirmation — never downloads automatically.
+ */
+export async function discoverPackageSources(req = {}, apiOverride = null) {
+  const api = appApi(apiOverride)
+  if (typeof api?.DiscoverPackageSources !== 'function') {
+    throw new Error('DiscoverPackageSources backend RPC is unavailable.')
+  }
+
+  const rawPlat = String(req.platform ?? '').trim().toLowerCase()
+  const platform = rawPlat && rawPlat !== 'auto' && VALID_PLATFORMS.has(rawPlat) ? rawPlat : ''
+  const targets = Array.isArray(req.targets)
+    ? req.targets.map((item) => String(item || '').trim()).filter(Boolean)
+    : []
+
+  const payload = {
+    query: String(req.query ?? '').trim(),
+    targets,
+    platform,
+    page_url: String(req.page_url ?? req.pageUrl ?? '').trim(),
+    device_serial: String(req.device_serial ?? req.deviceSerial ?? '').trim(),
+    include_github: req.include_github !== undefined ? Boolean(req.include_github) : true,
+    include_fdroid: req.include_fdroid !== undefined ? Boolean(req.include_fdroid) : true,
+    include_device: req.include_device !== undefined ? Boolean(req.include_device) : true,
+  }
+
+  const raw = await api.DiscoverPackageSources(payload)
+  return normalizeSourceDiscoveryResult(raw, payload)
 }
 
 /**

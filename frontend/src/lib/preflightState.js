@@ -13,6 +13,8 @@ export const PREFLIGHT_ISSUE_CODES = Object.freeze([
 
 export const PREFLIGHT_ACTION_IDS = Object.freeze([
   'select_vault_match',
+  'pull_device_match',
+  'download_completed_pkg',
   'download_package',
   'pull_device',
   'pick_local_file',
@@ -536,6 +538,19 @@ export function normalizePreflightResult(raw, source = 'rpc') {
         .filter((v) => v.id || v.file_path)
     : []
 
+  const deviceMatches = Array.isArray(src.device_matches)
+    ? src.device_matches
+        .filter((d) => d && typeof d === 'object')
+        .map((d) => ({
+          device_serial: String(d.device_serial || d.serial || '').trim(),
+          device_model: String(d.device_model || d.model || '').trim(),
+          package_name: String(d.package_name || '').trim(),
+          app_name: String(d.app_name || d.name || d.package_name || '').trim(),
+          score: Number.isFinite(Number(d.score)) ? Number(d.score) : 0,
+        }))
+        .filter((d) => Boolean(d.package_name))
+    : []
+
   const suggestedActions = Array.isArray(src.suggested_actions)
     ? src.suggested_actions
         .filter((a) => a && typeof a === 'object')
@@ -546,6 +561,8 @@ export function normalizePreflightResult(raw, source = 'rpc') {
             label_key: String(a.label_key || '').trim(),
             recommended: Boolean(a.recommended),
             package_id: String(a.package_id || '').trim(),
+            package_name: String(a.package_name || '').trim(),
+            device_serial: String(a.device_serial || '').trim(),
             download_url: String(a.download_url || '').trim(),
             platform: normalizePlatformCode(a.platform || ''),
           }
@@ -597,6 +614,7 @@ export function normalizePreflightResult(raw, source = 'rpc') {
     bound_target: boundTarget,
     issues,
     vault_matches: vaultMatches,
+    device_matches: deviceMatches,
     suggested_actions: suggestedActions,
     suggested_case_name: String(src.suggested_case_name || '').trim(),
     source,
@@ -821,6 +839,7 @@ export function evaluatePreflightFallback(req = {}, vaultItems = []) {
       },
       issues,
       vault_matches: vaultMatches,
+      device_matches: Array.isArray(req.device_matches) ? req.device_matches : [],
       suggested_actions: suggestedActions,
       suggested_case_name: quick.suggested_case_name,
     },
@@ -895,10 +914,92 @@ export function buildPreflightResolutionPatch(action, res = null, opts = {}) {
     package_name: '',
     target_so: '',
     target_platform: '',
+    device_serial: '',
     unbind_stale_target: false,
     create_fresh_case: false,
     fresh_case_name: '',
     selected_vault_item: null,
+  }
+
+  if (actionId === 'pull_device_match') {
+    const pkg =
+      (opts.pulledPackage && typeof opts.pulledPackage === 'object' ? opts.pulledPackage : null) ||
+      (opts.vaultItem && typeof opts.vaultItem === 'object' ? opts.vaultItem : null)
+    const pkgId = String(opts.packageId || pkg?.id || actionObj.package_id || '').trim()
+    const filePath = String(opts.targetPath || opts.filePath || pkg?.file_path || '').trim()
+    const pkgName = String(opts.packageName || pkg?.package_name || actionObj.package_name || '').trim()
+    const deviceSerial = String(opts.deviceSerial || actionObj.device_serial || '').trim()
+    if (!pkgId && !filePath) return base
+    const platform =
+      normalizePlatformCode(
+        opts.platform ||
+          pkg?.platform ||
+          inferPlatformFromFilePath(filePath) ||
+          actionObj.platform ||
+          intent.requested_platform,
+      ) || 'android'
+    const isAndroid = isAndroidFilePath(filePath, platform)
+    return {
+      ...base,
+      should_launch: true,
+      package_id: pkgId,
+      target_path: filePath,
+      target_apk: isAndroid ? filePath : '',
+      package_name: pkgName,
+      target_platform: platform,
+      device_serial: deviceSerial,
+      unbind_stale_target: false,
+      create_fresh_case: requestedCreateFresh,
+      fresh_case_name: requestedCreateFresh
+        ? rawFreshName || slugifyCaseName(pkg?.name || pkgName || baseFileName(filePath))
+        : '',
+      selected_vault_item: pkg || null,
+    }
+  }
+
+  if (actionId === 'download_completed_pkg') {
+    const task =
+      (opts.downloadTask && typeof opts.downloadTask === 'object' ? opts.downloadTask : null) ||
+      (opts.task && typeof opts.task === 'object' ? opts.task : null)
+    const pkg = opts.vaultItem && typeof opts.vaultItem === 'object' ? opts.vaultItem : null
+    const pkgId = String(opts.packageId || task?.package_id || pkg?.id || actionObj.package_id || '').trim()
+    const filePath = String(opts.targetPath || opts.filePath || task?.file_path || pkg?.file_path || '').trim()
+    const pkgName = String(opts.packageName || pkg?.package_name || '').trim()
+    if (!pkgId && !filePath) return base
+    const platform =
+      normalizePlatformCode(
+        opts.platform ||
+          task?.platform ||
+          pkg?.platform ||
+          inferPlatformFromFilePath(filePath || task?.filename || '') ||
+          actionObj.platform ||
+          intent.requested_platform,
+      ) || 'android'
+    const isAndroid = isAndroidFilePath(filePath, platform)
+    const labelHint = pkg?.name || task?.filename || baseFileName(filePath)
+    return {
+      ...base,
+      should_launch: true,
+      package_id: pkgId,
+      target_path: filePath,
+      target_apk: isAndroid ? filePath : '',
+      package_name: pkgName,
+      target_platform: platform,
+      unbind_stale_target: false,
+      create_fresh_case: requestedCreateFresh,
+      fresh_case_name: requestedCreateFresh ? rawFreshName || slugifyCaseName(labelHint) : '',
+      selected_vault_item:
+        pkg ||
+        (task
+          ? {
+              id: pkgId,
+              name: labelHint,
+              file_name: task.filename || baseFileName(filePath),
+              file_path: filePath,
+              platform,
+            }
+          : null),
+    }
   }
 
   if (actionId === 'select_vault_match') {

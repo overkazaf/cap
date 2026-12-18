@@ -8,11 +8,12 @@
     maskPathsInText,
     maskTooltipPath,
   } from '../lib/privacyState.js'
-  import { revealPathInSystem } from '../lib/exportUtils.js'
+  import { revealPathInSystem, openExternalURL } from '../lib/exportUtils.js'
   import { dispatchREHandoff } from '../lib/reHandoff.js'
   import {
     PKG_EDITABLE_CATEGORIES,
     getCategoryLabelKey,
+    pullDeviceAPK,
     refreshPackages,
   } from '../lib/pkgVaultState.js'
   import { toast } from '../lib/toast.js'
@@ -22,6 +23,7 @@
     downloadLoading,
     downloadStats,
     hasDownloadManagerRpc,
+    hasSourceDiscoveryRpc,
     initDownloadListeners,
     refreshPackageDownloads,
     enqueueDownload,
@@ -29,20 +31,24 @@
     retryDownload,
     removeDownload,
     clearCompletedDownloads,
+    discoverPackageSources,
     inferPlatformFromURL,
     isValidDownloadURL,
+    isDirectPackageURL,
     isValidSha256Hex,
     formatDownloadBytes,
     formatSpeed,
     formatETA,
     getDownloadPlatformMeta,
     getDownloadStatusMeta,
+    sourceKindBadgeMeta,
     resolveStaticRETarget,
     maskUrlForDisplay,
   } from '../lib/pkgDownloadState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
   import MetricStrip from './ui/MetricStrip.svelte'
+  import SegmentedTabs from './ui/SegmentedTabs.svelte'
   import ToggleSwitch from './ui/ToggleSwitch.svelte'
 
   export let compact = false
@@ -54,6 +60,10 @@
   let destroyed = false
   let unsubscribe = null
   let rpcAvailable = false
+  let discoveryRpcAvailable = false
+
+  // Mode toggle: 'direct' | 'discover'
+  let inputMode = 'direct'
 
   // Form state
   let urlInput = ''
@@ -70,6 +80,14 @@
   let busyTaskIds = {}
   const notifiedCompletedIds = new Set()
 
+  // Safe source discovery state
+  let discoverQuery = ''
+  let discovering = false
+  let discoveryResult = null
+  let discoveryError = ''
+  let discoveryGen = 0
+  let busyCandidateIds = {}
+
   $: normalizedDefaultCategory = PKG_EDITABLE_CATEGORIES.includes(defaultCategory)
     ? defaultCategory
     : 'other'
@@ -83,6 +101,31 @@
   }
 
   $: inferredPlatform = inferPlatformFromURL(urlInput)
+  $: isLandingPageUrl = Boolean(
+    isValidDownloadURL(urlInput) && !isDirectPackageURL(urlInput),
+  )
+  $: discoveryCandidates = Array.isArray(discoveryResult?.candidates)
+    ? discoveryResult.candidates
+    : []
+  $: discoveryCheckedSources = Array.isArray(discoveryResult?.sources_checked)
+    ? discoveryResult.sources_checked
+    : []
+  $: discoveryWarnings = Array.isArray(discoveryResult?.warnings)
+    ? discoveryResult.warnings
+    : []
+  $: modeTabItems = [
+    {
+      id: 'direct',
+      label: $t('pkgDownload.modes.direct'),
+      icon: 'link',
+    },
+    {
+      id: 'discover',
+      label: $t('pkgDownload.modes.discover'),
+      icon: 'search',
+      count: discoveryCandidates.length > 0 ? discoveryCandidates.length : undefined,
+    },
+  ]
   $: hasCustomOptions = Boolean(
     customFilename.trim() ||
       expectedSha256.trim() ||
@@ -140,6 +183,7 @@
 
   onMount(() => {
     rpcAvailable = hasDownloadManagerRpc()
+    discoveryRpcAvailable = hasSourceDiscoveryRpc()
     unsubscribe = initDownloadListeners(handleTaskEvent)
     if (rpcAvailable) {
       void refreshPackageDownloads().catch(() => {})
@@ -148,11 +192,154 @@
 
   onDestroy(() => {
     destroyed = true
+    discoveryGen += 1
     if (typeof unsubscribe === 'function') {
       unsubscribe()
       unsubscribe = null
     }
   })
+
+  function setCandidateBusy(id, active) {
+    if (active) {
+      busyCandidateIds = { ...busyCandidateIds, [id]: true }
+    } else {
+      const next = { ...busyCandidateIds }
+      delete next[id]
+      busyCandidateIds = next
+    }
+  }
+
+  async function handleDiscoverSources(overrideInput = null) {
+    const rawInput = String(overrideInput !== null ? overrideInput : discoverQuery).trim()
+    if (!rawInput) {
+      toast.warning(translate('pkgDownload.discovery.queryRequiredToast'))
+      return
+    }
+    discoveryRpcAvailable = hasSourceDiscoveryRpc()
+    if (!discoveryRpcAvailable) {
+      discoveryError = translate('pkgDownload.discovery.backendUnavailable')
+      return
+    }
+
+    const gen = ++discoveryGen
+    discovering = true
+    discoveryError = ''
+
+    const isUrl = isValidDownloadURL(rawInput)
+    try {
+      const res = await discoverPackageSources({
+        query: isUrl ? '' : rawInput,
+        page_url: isUrl ? rawInput : '',
+        platform: selectedPlatform === 'auto' ? '' : selectedPlatform,
+        include_github: true,
+        include_fdroid: true,
+        include_device: true,
+      })
+      if (destroyed || gen !== discoveryGen) return
+      discoveryResult = res
+    } catch (err) {
+      if (destroyed || gen !== discoveryGen) return
+      const errMsg = err?.message || String(err || 'unknown')
+      discoveryError = errMsg
+      toast.error(translate('pkgDownload.discovery.searchFailedToast', { error: errMsg }))
+    } finally {
+      if (!destroyed && gen === discoveryGen) {
+        discovering = false
+      }
+    }
+  }
+
+  function handleDiscoverKeydown(e) {
+    if (e.isComposing || e.keyCode === 229) return
+    if (e.key === 'Enter') {
+      e.preventDefault()
+      void handleDiscoverSources()
+    }
+  }
+
+  function handleSwitchToExtractLinks() {
+    const cleanUrl = String(urlInput || '').trim()
+    if (!isValidDownloadURL(cleanUrl)) return
+    discoverQuery = cleanUrl
+    inputMode = 'discover'
+    void handleDiscoverSources(cleanUrl)
+  }
+
+  async function handleCandidateDownload(cand) {
+    if (!cand || busyCandidateIds[cand.id]) return
+    if (cand.source_kind === 'adb_device' && cand.package_name) {
+      setCandidateBusy(cand.id, true)
+      try {
+        const pulled = await pullDeviceAPK({
+          serial: cand.device_serial || '',
+          package_name: cand.package_name,
+          category: selectedCategory,
+        })
+        if (destroyed) return
+        await refreshPackages().catch(() => {})
+        if (destroyed) return
+        const displayName = pulled?.name || pulled?.file_name || cand.name || cand.package_name
+        toast.success(translate('pkgDownload.discovery.pullSuccessToast', { name: displayName }))
+        if (pulled) {
+          dispatch('completed', {
+            task: {
+              id: `adb-${pulled.id || Date.now()}`,
+              filename: pulled.file_name || displayName,
+              file_path: pulled.file_path || '',
+              package_id: pulled.id || '',
+              platform: pulled.platform || 'android',
+              status: 'completed',
+            },
+          })
+        }
+      } catch (err) {
+        if (!destroyed) {
+          toast.error(
+            translate('pkgDownload.discovery.pullFailedToast', {
+              error: err?.message || String(err || 'unknown'),
+            }),
+          )
+        }
+      } finally {
+        if (!destroyed) setCandidateBusy(cand.id, false)
+      }
+      return
+    }
+
+    if (!cand.download_url) return
+    setCandidateBusy(cand.id, true)
+    try {
+      const candPlat =
+        cand.platform && cand.platform !== 'auto' ? cand.platform : selectedPlatform
+      const task = await enqueueDownload({
+        url: cand.download_url,
+        filename: cand.file_name || '',
+        platform: candPlat,
+        category: selectedCategory,
+        expected_sha256: cand.sha256 || '',
+        auto_import: autoImport,
+      })
+      if (destroyed) return
+      toast.success(
+        translate('pkgDownload.form.enqueuedToast', {
+          name: task?.filename || cand.file_name || cand.name,
+        }),
+      )
+      if (task?.status === 'completed' && !notifiedCompletedIds.has(task.id)) {
+        handleTaskEvent(task, null)
+      }
+    } catch (err) {
+      if (!destroyed) {
+        toast.error(
+          translate('pkgDownload.form.enqueueFailedToast', {
+            error: err?.message || String(err || 'unknown'),
+          }),
+        )
+      }
+    } finally {
+      if (!destroyed) setCandidateBusy(cand.id, false)
+    }
+  }
 
   function setTaskBusy(id, active) {
     if (active) {
@@ -363,112 +550,323 @@
 </script>
 
 <div class="dl-mgr" class:compact>
-  <!-- Compact Enqueue Bar -->
-  <div class="dl-enqueue-bar">
-    <div class="dl-url-wrap">
-      <span class="dl-url-icon" aria-hidden="true">
-        <Icon name="link" size={12} />
-      </span>
-      <input
-        type="url"
-        class="dl-url-input"
-        bind:value={urlInput}
-        placeholder={$t('pkgDownload.form.urlPlaceholder')}
-        aria-label={$t('pkgDownload.form.urlAria')}
-        on:keydown={handleUrlKeydown}
-      />
-      {#if selectedPlatform === 'auto' && inferredPlatform !== 'auto'}
-        <span class="dl-inferred-pill">
-          {$t('pkgDownload.form.inferredHint', {
-            platform: $t(`pkgDownload.platforms.${inferredPlatform}`),
-          })}
-        </span>
-      {/if}
-    </div>
-
-    <select
-      class="cap-input dl-plat-select"
-      aria-label={$t('pkgDownload.form.platformAria')}
-      value={selectedPlatform}
-      on:change={handlePlatformChange}
-    >
-      {#each DOWNLOAD_PLATFORMS as plat (plat)}
-        <option value={plat}>{$t(`pkgDownload.platforms.${plat}`)}</option>
-      {/each}
-    </select>
-
-    <Button
-      variant="secondary"
-      size={compact ? 'xs' : 'sm'}
-      icon="sliders"
-      active={optionsOpen || hasCustomOptions}
-      title={$t('pkgDownload.form.optionsTitle')}
-      on:click={() => (optionsOpen = !optionsOpen)}
-    >
-      {$t('pkgDownload.form.optionsBtn')}
-    </Button>
-
-    <Button
-      variant="primary"
-      size={compact ? 'xs' : 'sm'}
-      icon="download"
-      loading={enqueuing}
-      disabled={!urlInput.trim() || !shaValid}
-      on:click={handleEnqueue}
-    >
-      {enqueuing ? $t('pkgDownload.form.downloadingBtn') : $t('pkgDownload.form.downloadBtn')}
-    </Button>
+  <!-- Compact Mode Switcher: Direct URL | Find Sources -->
+  <div class="dl-mode-bar">
+    <SegmentedTabs
+      items={modeTabItems}
+      bind:active={inputMode}
+      variant="segmented"
+      size="xs"
+      ariaLabel={$t('pkgDownload.modes.ariaLabel')}
+    />
   </div>
 
-  <!-- Collapsible Optional Fields -->
-  {#if optionsOpen}
-    <div class="dl-options-panel">
-      <div class="dl-opt-field">
-        <span class="dl-opt-label">{$t('pkgDownload.form.filenameLabel')}</span>
+  {#if inputMode === 'direct'}
+    <!-- Compact Enqueue Bar -->
+    <div class="dl-enqueue-bar">
+      <div class="dl-url-wrap">
+        <span class="dl-url-icon" aria-hidden="true">
+          <Icon name="link" size={12} />
+        </span>
         <input
-          type="text"
-          class="cap-input dl-opt-input"
-          bind:value={customFilename}
-          placeholder={$t('pkgDownload.form.filenamePlaceholder')}
-          aria-label={$t('pkgDownload.form.filenameLabel')}
+          type="url"
+          class="dl-url-input"
+          bind:value={urlInput}
+          placeholder={$t('pkgDownload.form.urlPlaceholder')}
+          aria-label={$t('pkgDownload.form.urlAria')}
+          on:keydown={handleUrlKeydown}
         />
+        {#if selectedPlatform === 'auto' && inferredPlatform !== 'auto'}
+          <span class="dl-inferred-pill">
+            {$t('pkgDownload.form.inferredHint', {
+              platform: $t(`pkgDownload.platforms.${inferredPlatform}`),
+            })}
+          </span>
+        {/if}
       </div>
 
-      <div class="dl-opt-field">
-        <span class="dl-opt-label">{$t('pkgDownload.form.categoryLabel')}</span>
-        <select
-          class="cap-input dl-opt-input"
-          aria-label={$t('pkgDownload.form.categoryLabel')}
-          value={selectedCategory}
-          on:change={handleCategoryChange}
+      <select
+        class="cap-input dl-plat-select"
+        aria-label={$t('pkgDownload.form.platformAria')}
+        value={selectedPlatform}
+        on:change={handlePlatformChange}
+      >
+        {#each DOWNLOAD_PLATFORMS as plat (plat)}
+          <option value={plat}>{$t(`pkgDownload.platforms.${plat}`)}</option>
+        {/each}
+      </select>
+
+      <Button
+        variant="secondary"
+        size={compact ? 'xs' : 'sm'}
+        icon="sliders"
+        active={optionsOpen || hasCustomOptions}
+        title={$t('pkgDownload.form.optionsTitle')}
+        on:click={() => (optionsOpen = !optionsOpen)}
+      >
+        {$t('pkgDownload.form.optionsBtn')}
+      </Button>
+
+      {#if isLandingPageUrl && discoveryRpcAvailable}
+        <Button
+          variant="secondary"
+          size={compact ? 'xs' : 'sm'}
+          icon="search"
+          title={$t('pkgDownload.form.extractLinksTitle')}
+          on:click={handleSwitchToExtractLinks}
         >
-          {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
-            <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
-          {/each}
-        </select>
-      </div>
+          {$t('pkgDownload.form.extractLinksBtn')}
+        </Button>
+      {/if}
 
-      <div class="dl-opt-field">
-        <span class="dl-opt-label">{$t('pkgDownload.form.sha256Label')}</span>
+      <Button
+        variant="primary"
+        size={compact ? 'xs' : 'sm'}
+        icon="download"
+        loading={enqueuing}
+        disabled={!urlInput.trim() || !shaValid}
+        on:click={handleEnqueue}
+      >
+        {enqueuing ? $t('pkgDownload.form.downloadingBtn') : $t('pkgDownload.form.downloadBtn')}
+      </Button>
+    </div>
+
+    <!-- Collapsible Optional Fields -->
+    {#if optionsOpen}
+      <div class="dl-options-panel">
+        <div class="dl-opt-field">
+          <span class="dl-opt-label">{$t('pkgDownload.form.filenameLabel')}</span>
+          <input
+            type="text"
+            class="cap-input dl-opt-input"
+            bind:value={customFilename}
+            placeholder={$t('pkgDownload.form.filenamePlaceholder')}
+            aria-label={$t('pkgDownload.form.filenameLabel')}
+          />
+        </div>
+
+        <div class="dl-opt-field">
+          <span class="dl-opt-label">{$t('pkgDownload.form.categoryLabel')}</span>
+          <select
+            class="cap-input dl-opt-input"
+            aria-label={$t('pkgDownload.form.categoryLabel')}
+            value={selectedCategory}
+            on:change={handleCategoryChange}
+          >
+            {#each PKG_EDITABLE_CATEGORIES as cat (cat)}
+              <option value={cat}>{$t(getCategoryLabelKey(cat))}</option>
+            {/each}
+          </select>
+        </div>
+
+        <div class="dl-opt-field">
+          <span class="dl-opt-label">{$t('pkgDownload.form.sha256Label')}</span>
+          <input
+            type="text"
+            class="cap-input dl-opt-input mono"
+            class:invalid={!shaValid}
+            bind:value={expectedSha256}
+            placeholder={$t('pkgDownload.form.sha256Placeholder')}
+            aria-label={$t('pkgDownload.form.sha256Label')}
+          />
+        </div>
+
+        <div class="dl-opt-toggle">
+          <ToggleSwitch
+            bind:checked={autoImport}
+            size="xs"
+            label={$t('pkgDownload.form.autoImportLabel')}
+            description={compact ? '' : $t('pkgDownload.form.autoImportDesc')}
+          />
+        </div>
+      </div>
+    {/if}
+  {:else}
+    <!-- Safe Source Discovery Mode -->
+    <div class="dl-enqueue-bar">
+      <div class="dl-url-wrap">
+        <span class="dl-url-icon" aria-hidden="true">
+          <Icon name="search" size={12} />
+        </span>
         <input
           type="text"
-          class="cap-input dl-opt-input mono"
-          class:invalid={!shaValid}
-          bind:value={expectedSha256}
-          placeholder={$t('pkgDownload.form.sha256Placeholder')}
-          aria-label={$t('pkgDownload.form.sha256Label')}
+          class="dl-url-input"
+          bind:value={discoverQuery}
+          placeholder={$t('pkgDownload.discovery.queryPlaceholder')}
+          aria-label={$t('pkgDownload.discovery.queryAria')}
+          on:keydown={handleDiscoverKeydown}
         />
       </div>
 
-      <div class="dl-opt-toggle">
-        <ToggleSwitch
-          bind:checked={autoImport}
-          size="xs"
-          label={$t('pkgDownload.form.autoImportLabel')}
-          description={compact ? '' : $t('pkgDownload.form.autoImportDesc')}
-        />
-      </div>
+      <select
+        class="cap-input dl-plat-select"
+        aria-label={$t('pkgDownload.form.platformAria')}
+        value={selectedPlatform}
+        on:change={handlePlatformChange}
+      >
+        {#each DOWNLOAD_PLATFORMS as plat (plat)}
+          <option value={plat}>{$t(`pkgDownload.platforms.${plat}`)}</option>
+        {/each}
+      </select>
+
+      <Button
+        variant="primary"
+        size={compact ? 'xs' : 'sm'}
+        icon="search"
+        loading={discovering}
+        disabled={!discoverQuery.trim() || !discoveryRpcAvailable}
+        on:click={() => handleDiscoverSources()}
+      >
+        {discovering ? $t('pkgDownload.discovery.findingBtn') : $t('pkgDownload.discovery.findBtn')}
+      </Button>
     </div>
+
+    {#if !discoveryRpcAvailable}
+      <div class="dl-notice">
+        <Icon name="info" size={12} />
+        <span>{$t('pkgDownload.discovery.backendUnavailable')}</span>
+      </div>
+    {:else if discoveryError}
+      <div class="dl-error-line">
+        <Icon name="alert-triangle" size={11} />
+        <span>{maskPathsInText(discoveryError, $privacyConfig)}</span>
+      </div>
+    {:else if discoveryResult}
+      <div class="dl-discovery-panel">
+        <div class="dl-discovery-meta mono">
+          <span class="dl-discovery-count tabular-nums">
+            {$t('pkgDownload.discovery.foundCount', { count: discoveryCandidates.length })}
+          </span>
+          {#if discoveryCheckedSources.length > 0}
+            <span class="dl-meta-sep" aria-hidden="true">·</span>
+            <span>{$t('pkgDownload.discovery.checkedPrefix')}: {discoveryCheckedSources.join(', ')}</span>
+          {/if}
+          {#if discoveryResult.duration_ms > 0}
+            <span class="dl-meta-sep" aria-hidden="true">·</span>
+            <span class="tabular-nums">{discoveryResult.duration_ms}ms</span>
+          {/if}
+        </div>
+
+        {#if discoveryWarnings.length > 0}
+          <div class="dl-discovery-warnings">
+            {#each discoveryWarnings as warn, wIdx (`dl-warn-${wIdx}`)}
+              <div class="dl-discovery-warn-line">
+                <Icon name="alert-triangle" size={10} />
+                <span>{maskPathsInText(warn, $privacyConfig)}</span>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if discoveryCandidates.length === 0}
+          <div class="dl-empty">
+            <Icon name="search" size={12} />
+            <span>
+              {$t('pkgDownload.discovery.noResults', {
+                query: discoveryResult.query || discoverQuery,
+              })}
+            </span>
+          </div>
+        {:else}
+          <div class="dl-cand-list">
+            {#each discoveryCandidates as cand (cand.id)}
+              {@const badge = sourceKindBadgeMeta(cand.source_kind, cand.trust_tier)}
+              {@const isDeviceCand = cand.source_kind === 'adb_device' && Boolean(cand.package_name)}
+              {@const candBusy = Boolean(busyCandidateIds[cand.id])}
+              <div class="dl-cand-row">
+                <div class="dl-cand-info">
+                  <div class="dl-cand-top">
+                    <span class="dl-pill tone-{badge.tone}">
+                      <Icon name={badge.icon} size={10} />
+                      <span>{cand.source_label || $t(badge.labelKey)}</span>
+                    </span>
+                    {#if cand.host}
+                      <span class="dl-pill mono">
+                        <Icon name="globe" size={10} />
+                        <span>{cand.host}</span>
+                      </span>
+                    {/if}
+                    <span class="dl-pill tone-{badge.trustTone}">
+                      <Icon name={badge.trustIcon} size={10} />
+                      <span>{$t(badge.trustLabelKey)}</span>
+                    </span>
+                    {#if cand.source_page_url && isValidDownloadURL(cand.source_page_url)}
+                      <button
+                        type="button"
+                        class="dl-ext-btn"
+                        title={$t('pkgDownload.discovery.openPageTitle')}
+                        aria-label={$t('pkgDownload.discovery.openPageTitle')}
+                        on:click={() => openExternalURL(cand.source_page_url)}
+                      >
+                        <Icon name="external-link" size={10} />
+                      </button>
+                    {/if}
+                  </div>
+
+                  <div class="dl-cand-name-line">
+                    <span class="dl-filename mono truncate" title={cand.file_name || cand.name}>
+                      {cand.file_name || cand.name}
+                    </span>
+                    {#if cand.version}
+                      <span class="dl-pill mono">v{cand.version}</span>
+                    {/if}
+                    {#if cand.arch}
+                      <span class="dl-pill mono">{cand.arch}</span>
+                    {/if}
+                    {#if cand.size_bytes > 0}
+                      <span class="dl-pill mono tabular-nums">
+                        {formatDownloadBytes(cand.size_bytes)}
+                      </span>
+                    {/if}
+                  </div>
+
+                  {#if cand.sha256 || cand.package_name || (!compact && cand.description)}
+                    <div class="dl-url-sub mono truncate">
+                      {#if cand.package_name}
+                        <span>{cand.package_name}</span>
+                      {/if}
+                      {#if cand.sha256}
+                        {#if cand.package_name}
+                          <span class="dl-meta-sep" aria-hidden="true">·</span>
+                        {/if}
+                        <span title={cand.sha256}>SHA-256: {cand.sha256.slice(0, 12)}</span>
+                      {/if}
+                      {#if !compact && cand.description}
+                        {#if cand.package_name || cand.sha256}
+                          <span class="dl-meta-sep" aria-hidden="true">·</span>
+                        {/if}
+                        <span>{cand.description}</span>
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+
+                <div class="dl-row-actions">
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    icon={isDeviceCand ? 'smartphone' : 'download'}
+                    loading={candBusy}
+                    on:click={() => handleCandidateDownload(cand)}
+                  >
+                    {#if isDeviceCand}
+                      {candBusy ? $t('pkgDownload.discovery.pullingBtn') : $t('pkgDownload.discovery.pullBtn')}
+                    {:else}
+                      {$t('pkgDownload.discovery.downloadBtn')}
+                    {/if}
+                  </Button>
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {:else}
+      <div class="dl-empty">
+        <Icon name="search" size={12} />
+        <span>{$t('pkgDownload.discovery.emptyHint')}</span>
+      </div>
+    {/if}
   {/if}
 
   <!-- Single-Line MetricStrip + Clear Completed -->
@@ -711,6 +1109,106 @@
     flex-direction: column;
     gap: 8px;
     min-width: 0;
+  }
+
+  .dl-mode-bar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+  }
+
+  .dl-discovery-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .dl-discovery-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .dl-discovery-count {
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+
+  .dl-discovery-warnings {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .dl-discovery-warn-line {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    color: var(--status-warning);
+  }
+
+  .dl-cand-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 260px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+
+  .compact .dl-cand-list {
+    max-height: 190px;
+  }
+
+  .dl-cand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .dl-cand-info {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    flex: 1 1 200px;
+  }
+
+  .dl-cand-top,
+  .dl-cand-name-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .dl-ext-btn {
+    width: 18px;
+    height: 18px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background var(--transition-fast), color var(--transition-fast);
+  }
+
+  .dl-ext-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
   }
 
   .dl-enqueue-bar {

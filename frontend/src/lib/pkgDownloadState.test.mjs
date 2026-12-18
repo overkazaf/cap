@@ -13,11 +13,16 @@ import {
   DOWNLOAD_STATUSES,
   DOWNLOAD_PLATFORM_META,
   DOWNLOAD_STATUS_META,
+  DISCOVERY_SOURCE_KINDS,
+  DISCOVERY_TRUST_TIERS,
+  SOURCE_KIND_META,
+  TRUST_TIER_META,
   downloadTasks,
   downloadLoading,
   activeDownloadCount,
   downloadStats,
   hasDownloadManagerRpc,
+  hasSourceDiscoveryRpc,
   initDownloadListeners,
   refreshPackageDownloads,
   enqueueDownload,
@@ -25,6 +30,7 @@ import {
   retryDownload,
   removeDownload,
   clearCompletedDownloads,
+  discoverPackageSources,
   normalizeDownloadTask,
   upsertDownloadTask,
   formatSpeed,
@@ -32,7 +38,9 @@ import {
   formatDownloadBytes,
   inferPlatformFromURL,
   isValidDownloadURL,
+  isDirectPackageURL,
   isValidSha256Hex,
+  sourceKindBadgeMeta,
   resolveStaticRETarget,
   maskUrlForDisplay,
 } from './pkgDownloadState.js'
@@ -406,6 +414,158 @@ test('Wails RPC wrappers & pkgvault:download-progress listener maintain reactive
   assert.equal(unsubscribed, true)
 })
 
+test('isDirectPackageURL distinguishes direct binary package URLs from landing-page URLs', () => {
+  assert.equal(isDirectPackageURL('https://github.com/org/repo/releases/download/v1.2/app-arm64.apk'), true)
+  assert.equal(isDirectPackageURL('https://cdn.example.com/setup/Client-2.0.exe?sig=abc'), true)
+  assert.equal(isDirectPackageURL('https://cdn.example.com/mac/Client-universal.dmg'), true)
+  assert.equal(isDirectPackageURL('https://cdn.example.com/ios/App.ipa'), true)
+  assert.equal(isDirectPackageURL('https://cdn.example.com/win/Installer.msi'), true)
+  assert.equal(isDirectPackageURL('https://cdn.example.com/electron/app.asar'), true)
+  assert.equal(isDirectPackageURL('https://cdn.example.com/mini/pkg.wxapkg'), true)
+  assert.equal(isDirectPackageURL('https://cdn.example.com/dl?file=target-release.apk'), true)
+  assert.equal(isDirectPackageURL('https://cdn.example.com/App.app.zip'), true)
+
+  assert.equal(isDirectPackageURL('https://music.163.com/#/download'), false)
+  assert.equal(isDirectPackageURL('https://github.com/org/repo/releases/latest'), false)
+  assert.equal(isDirectPackageURL('https://f-droid.org/packages/org.example.app/'), false)
+  assert.equal(isDirectPackageURL('https://example.com/download.html'), false)
+  assert.equal(isDirectPackageURL('https://example.com/'), false)
+  assert.equal(isDirectPackageURL('file:///tmp/app.apk'), false)
+  assert.equal(isDirectPackageURL(''), false)
+})
+
+test('sourceKindBadgeMeta resolves verified Icon.svelte icons, tones, trust tiers, and localized labels', () => {
+  const verifiedIcons = loadVerifiedIcons()
+  assert.deepEqual(DISCOVERY_SOURCE_KINDS, [
+    'adb_device',
+    'github_release',
+    'fdroid',
+    'landing_page',
+    'direct_url',
+  ])
+  assert.deepEqual(DISCOVERY_TRUST_TIERS, [
+    'device',
+    'official_repo',
+    'verified_page',
+    'unverified',
+  ])
+
+  for (const kind of DISCOVERY_SOURCE_KINDS) {
+    for (const tier of DISCOVERY_TRUST_TIERS) {
+      const meta = sourceKindBadgeMeta(kind, tier)
+      assert.equal(meta.kind, kind)
+      assert.equal(meta.trustTier, tier)
+      assert.ok(verifiedIcons.has(meta.icon), `source kind icon "${meta.icon}" missing in Icon.svelte`)
+      assert.ok(verifiedIcons.has(meta.trustIcon), `trust tier icon "${meta.trustIcon}" missing in Icon.svelte`)
+      assert.notEqual(translate(meta.labelKey, undefined, 'en'), meta.labelKey)
+      assert.notEqual(translate(meta.labelKey, undefined, 'zh-CN'), meta.labelKey)
+      assert.notEqual(translate(meta.trustLabelKey, undefined, 'en'), meta.trustLabelKey)
+      assert.notEqual(translate(meta.trustLabelKey, undefined, 'zh-CN'), meta.trustLabelKey)
+    }
+  }
+
+  // Fallback inference when trustTier is omitted or unknown
+  assert.equal(sourceKindBadgeMeta('adb_device').trustTier, 'device')
+  assert.equal(sourceKindBadgeMeta('github_release').trustTier, 'official_repo')
+  assert.equal(sourceKindBadgeMeta('fdroid').trustTier, 'official_repo')
+  assert.equal(sourceKindBadgeMeta('landing_page').trustTier, 'verified_page')
+  assert.equal(sourceKindBadgeMeta('unknown_kind', 'weird').kind, 'direct_url')
+  assert.equal(sourceKindBadgeMeta('unknown_kind', 'weird').trustTier, 'unverified')
+  assert.ok(SOURCE_KIND_META.github_release && TRUST_TIER_META.official_repo)
+})
+
+test('hasSourceDiscoveryRpc and discoverPackageSources wrap DiscoverPackageSources RPC and normalize candidates', async () => {
+  assert.equal(hasSourceDiscoveryRpc({}), false)
+  await assert.rejects(() => discoverPackageSources({ query: 'demo' }, {}), /unavailable/i)
+
+  let capturedReq = null
+  const mockApi = {
+    async DiscoverPackageSources(req) {
+      capturedReq = req
+      return {
+        query: 'Signal',
+        platform: 'android',
+        sources_checked: ['adb_device', 'github_release', 'fdroid'],
+        warnings: ['F-Droid rate-limited'],
+        duration_ms: 284,
+        candidates: [
+          {
+            id: 'gh-1',
+            name: 'Signal Android',
+            file_name: 'Signal-Android-7.1.0-arm64.apk',
+            package_name: 'org.thoughtcrime.securesms',
+            platform: 'android',
+            arch: 'arm64-v8a',
+            version: '7.1.0',
+            size_bytes: 73400320,
+            download_url: 'https://github.com/signalapp/Signal-Android/releases/download/v7.1.0/Signal-Android-7.1.0-arm64.apk',
+            source_page_url: 'https://github.com/signalapp/Signal-Android/releases/tag/v7.1.0',
+            source_kind: 'github_release',
+            source_label: 'GitHub Release',
+            host: '',
+            trust_tier: 'official_repo',
+            sha256: 'ABCDEF'.padEnd(64, '0'),
+            description: 'Official release APK',
+            score: 95,
+          },
+          {
+            id: 'adb-1',
+            name: 'Signal',
+            package_name: 'org.thoughtcrime.securesms',
+            source_kind: 'adb_device',
+            source_label: 'Connected Device',
+            device_serial: 'emulator-5554',
+            score: 100,
+          },
+          {
+            // Invalid candidate with neither download_url nor adb_device package_name should be dropped
+            id: 'bad-1',
+            name: 'Broken',
+            source_kind: 'landing_page',
+          },
+        ],
+      }
+    },
+  }
+
+  assert.equal(hasSourceDiscoveryRpc(mockApi), true)
+  const res = await discoverPackageSources(
+    {
+      query: 'Signal',
+      targets: ['Signal', 'org.thoughtcrime.securesms'],
+      platform: 'android',
+      page_url: 'https://signal.org/android/apk/',
+      device_serial: 'emulator-5554',
+    },
+    mockApi,
+  )
+
+  assert.deepEqual(capturedReq, {
+    query: 'Signal',
+    targets: ['Signal', 'org.thoughtcrime.securesms'],
+    platform: 'android',
+    page_url: 'https://signal.org/android/apk/',
+    device_serial: 'emulator-5554',
+    include_github: true,
+    include_fdroid: true,
+    include_device: true,
+  })
+
+  assert.equal(res.query, 'Signal')
+  assert.equal(res.platform, 'android')
+  assert.equal(res.duration_ms, 284)
+  assert.deepEqual(res.sources_checked, ['adb_device', 'github_release', 'fdroid'])
+  assert.deepEqual(res.warnings, ['F-Droid rate-limited'])
+  assert.equal(res.candidates.length, 2)
+  assert.equal(res.candidates[0].host, 'github.com')
+  assert.equal(res.candidates[0].sha256, 'abcdef'.padEnd(64, '0'))
+  assert.equal(res.candidates[0].trust_tier, 'official_repo')
+  assert.equal(res.candidates[1].source_kind, 'adb_device')
+  assert.equal(res.candidates[1].trust_tier, 'device')
+  assert.equal(res.candidates[1].platform, 'android')
+  assert.equal(res.candidates[1].device_serial, 'emulator-5554')
+})
+
 test('pkgDownload locale registers dynamically in i18n with 100% EN <-> zh-CN parity and 0 emojis', () => {
   const localeSrc = readFileSync(PKG_DL_LOCALE_PATH, 'utf8')
   assert.equal(STRICT_EMOJI_RE.test(localeSrc), false, 'pkgDownload.js must have ZERO emojis or dingbats')
@@ -413,6 +573,16 @@ test('pkgDownload locale registers dynamically in i18n with 100% EN <-> zh-CN pa
   const enFlat = flattenKeys(pkgDownload.en)
   const zhFlat = flattenKeys(pkgDownload['zh-CN'])
   assert.deepEqual(Object.keys(enFlat), Object.keys(zhFlat), 'pkgDownload EN and zh-CN keys must match 100%')
+
+  const extractPlaceholders = (str) =>
+    [...String(str).matchAll(/\{([a-zA-Z0-9_]+)\}/g)].map((m) => m[1]).sort()
+  for (const key of Object.keys(enFlat)) {
+    assert.deepEqual(
+      extractPlaceholders(enFlat[key]),
+      extractPlaceholders(zhFlat[key]),
+      `pkgDownload placeholder mismatch for key "${key}"`,
+    )
+  }
 
   // Verify dynamic registration works without modifying i18n.js
   assert.equal(translate('pkgDownload.title', undefined, 'en'), pkgDownload.en.title)
@@ -456,4 +626,9 @@ test('PackageDownloadManager.svelte and OneShotLaunchCard.svelte satisfy hygiene
       )
     }
   }
+
+  const dlMgrSrc = readFileSync(DOWNLOAD_MGR_PATH, 'utf8')
+  assert.ok(dlMgrSrc.includes('<SegmentedTabs'), 'PackageDownloadManager must mount SegmentedTabs for Direct URL | Find Sources')
+  assert.ok(dlMgrSrc.includes('discoverPackageSources('), 'PackageDownloadManager must wire discoverPackageSources')
+  assert.ok(dlMgrSrc.includes('sourceKindBadgeMeta('), 'PackageDownloadManager must render sourceKindBadgeMeta')
 })

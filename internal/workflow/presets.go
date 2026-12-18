@@ -609,7 +609,7 @@ func presetFullREWriteup() WorkflowDef {
 		Name:        "Full RE + Automated RE Writeup",
 		Description: "End-to-end reverse engineering pipeline with static analysis, algorithm restoration, self-looping parity verification, custom prompt summary synthesis, and automated Markdown/arXiv HTML technical writeup generation.",
 		Category:    "writeup",
-		Platforms:   []string{"android", "ios", "desktop", "miniapp", "web"},
+		Platforms:   []string{"android", "ios", "windows", "macos", "desktop", "miniapp", "web"},
 		IntentKinds: []string{"analyze_existing", "acquire_and_analyze", "research_only"},
 		Builtin:     true,
 		Version:     1,

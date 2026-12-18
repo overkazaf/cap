@@ -2,6 +2,7 @@ package wailsgui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -10,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/overkazaf/cap/internal/ai"
@@ -144,6 +146,11 @@ func (a *App) StartWorkflowRun(req workflow.StartRunRequest) (*workflow.Workflow
 	}
 	if req.Goal == "" {
 		return nil, errors.New("goal is required")
+	}
+	if req.MaxIterations > workflow.MaxAllowedIterations {
+		req.MaxIterations = workflow.MaxAllowedIterations
+	} else if req.MaxIterations < 0 {
+		req.MaxIterations = workflow.MinLoopIterations
 	}
 
 	if len(req.ContextImages) > 0 {
@@ -285,6 +292,9 @@ func (a *App) hydrateWorkflowStartRequest(req workflow.StartRunRequest) (workflo
 	if req.TargetAPK == "" && req.TargetPath != "" && isAndroidPackageExt(req.TargetPath) && (req.Platform == "" || req.Platform == "android") {
 		req.TargetAPK = req.TargetPath
 	}
+	if req.Platform == "" || req.Platform == "auto" {
+		req.Platform = workflow.DetectPlatformHint("", req.Goal, firstNonEmpty(req.TargetPath, req.TargetAPK))
+	}
 
 	if req.TargetAPK != "" {
 		if info, err := notes.InspectAPKQuick(req.TargetAPK); err == nil && info != nil {
@@ -348,7 +358,7 @@ func (e *SwarmNodeExecutor) ExecuteNode(
 
 	switch node.Kind {
 	case workflow.NodeKindIntentGate:
-		return e.executeIntentGate(run, node, opts)
+		return e.executeIntentGate(ctx, run, node, opts)
 	case workflow.NodeKindAcquirePkg:
 		return e.executeAcquirePkg(ctx, run, node, iteration, feedbackDirective, opts)
 	case workflow.NodeKindIntelSearch:
@@ -363,10 +373,12 @@ func (e *SwarmNodeExecutor) ExecuteNode(
 }
 
 func (e *SwarmNodeExecutor) executeIntentGate(
+	ctx context.Context,
 	run *workflow.WorkflowRun,
 	node workflow.WorkflowNode,
 	opts workflow.RunOptions,
 ) (workflow.NodeExecOutcome, error) {
+	workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "preflight", "Evaluating launch intent, platform alignment, and bound target...")
 	res, err := e.app.PreflightSwarmLaunch(ai.PreflightLaunchRequest{
 		Goal:              run.Goal,
 		TargetAPK:         run.TargetAPK,
@@ -378,25 +390,48 @@ func (e *SwarmNodeExecutor) executeIntentGate(
 		ContextImageCount: len(opts.ContextImages),
 	})
 	if err != nil {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelError, "preflight", "Preflight check failed: "+err.Error())
 		return workflow.NodeExecOutcome{
 			Passed: false,
 			Error:  err.Error(),
 		}, err
 	}
 
+	detectedPlat := firstNonEmpty(res.Intent.DetectedPlatform, res.Intent.RequestedPlatform, run.Platform, "auto")
+	boundDesc := "unbound"
+	if strings.TrimSpace(res.BoundTarget.FilePath) != "" {
+		boundDesc = fmt.Sprintf("%s (exists=%v)", firstNonEmpty(res.BoundTarget.FileName, res.BoundTarget.FilePath), res.BoundTarget.ExistsOnDisk)
+	} else if strings.TrimSpace(res.BoundTarget.CaseName) != "" {
+		boundDesc = fmt.Sprintf("case=%s (no file)", res.BoundTarget.CaseName)
+	}
+	workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "preflight", fmt.Sprintf(
+		"Preflight result: status=%s, intent=%s, detected_platform=%s, bound_target=%s, recommended_workflow=%s",
+		res.Status,
+		firstNonEmpty(res.Intent.Kind, "analyze_existing"),
+		detectedPlat,
+		boundDesc,
+		firstNonEmpty(res.Intent.RecommendedWorkflowID, run.WorkflowID),
+	))
+
 	var issueNotes []string
 	for _, iss := range res.Issues {
 		issueNotes = append(issueNotes, fmt.Sprintf("[%s] %s", iss.Severity, iss.Title))
+		lvl := workflow.LogLevelWarn
+		if iss.Severity == ai.PreflightSeverityError {
+			lvl = workflow.LogLevelError
+		}
+		workflow.ReportNodeLog(ctx, lvl, "preflight", fmt.Sprintf("[%s] %s: %s", iss.Code, iss.Title, iss.Detail))
 	}
 
 	summary := fmt.Sprintf("Intent=%s | Platform=%s | Status=%s",
 		firstNonEmpty(res.Intent.Kind, "analyze_existing"),
-		firstNonEmpty(res.Intent.RequestedPlatform, run.Platform, "auto"),
+		detectedPlat,
 		res.Status,
 	)
 	if res.BoundTarget.ExistsOnDisk && strings.TrimSpace(res.BoundTarget.FileName) != "" {
 		summary += fmt.Sprintf(" | Target=%s", res.BoundTarget.FileName)
 	}
+	workflow.ReportNodeLog(ctx, workflow.LogLevelOK, "preflight", summary)
 
 	var artifacts []string
 	if res.BoundTarget.ExistsOnDisk && strings.TrimSpace(res.BoundTarget.FilePath) != "" {
@@ -427,6 +462,7 @@ func (e *SwarmNodeExecutor) executeAcquirePkg(
 	feedbackDirective string,
 	opts workflow.RunOptions,
 ) (workflow.NodeExecOutcome, error) {
+	workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "pkg", "Inspecting bound target package/artifact...")
 	target := firstNonEmpty(run.TargetPath, run.TargetAPK)
 	if target == "" && strings.TrimSpace(run.PackageID) != "" {
 		if pv, err := e.app.ensurePkgVault(); err == nil && pv != nil {
@@ -439,7 +475,8 @@ func (e *SwarmNodeExecutor) executeAcquirePkg(
 	if target != "" {
 		clean := filepath.Clean(expandLeadingTilde(target))
 		if fi, statErr := os.Stat(clean); statErr == nil {
-			summary := fmt.Sprintf("Target artifact ready: %s (%d bytes)", filepath.Base(clean), fi.Size())
+			pkgKind := describeWorkflowPackageFormat(clean)
+			summary := fmt.Sprintf("Target artifact ready [%s]: %s (%d bytes)", pkgKind, filepath.Base(clean), fi.Size())
 			if isAndroidPackageExt(clean) {
 				if info, inspErr := notes.InspectAPKQuick(clean); inspErr == nil && info != nil {
 					if info.PackageName != "" {
@@ -450,6 +487,7 @@ func (e *SwarmNodeExecutor) executeAcquirePkg(
 					}
 				}
 			}
+			workflow.ReportNodeLog(ctx, workflow.LogLevelOK, "pkg", summary)
 			return workflow.NodeExecOutcome{
 				Passed:        true,
 				Confidence:    0.95,
@@ -459,13 +497,16 @@ func (e *SwarmNodeExecutor) executeAcquirePkg(
 				SwarmLaneID:   firstNonEmpty(node.Role, ai.SwarmRoleStatic),
 			}, nil
 		}
+		workflow.ReportNodeLog(ctx, workflow.LogLevelWarn, "pkg", fmt.Sprintf("Target path %q not found on disk.", clean))
 	}
 
 	// If AI is configured and prompt requests active inspection/unpacking, delegate to static lane;
 	// otherwise pass with clear advisory reflection so offline/research flows continue cleanly.
 	if e.hasConfiguredAIProfile() {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "pkg", "No local target artifact bound on disk; delegating package inspection to specialist lane.")
 		return e.executeSwarmLane(ctx, run, node, iteration, feedbackDirective, opts)
 	}
+	workflow.ReportNodeLog(ctx, workflow.LogLevelWarn, "pkg", "No local target artifact bound on disk; continuing with available case context.")
 	return workflow.NodeExecOutcome{
 		Passed:        true,
 		Confidence:    0.70,
@@ -487,6 +528,7 @@ func (e *SwarmNodeExecutor) executeIntelSearch(
 		allowIntel = *opts.AllowIntel
 	}
 	if !allowIntel {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "intel", "External intel search skipped (disabled by workflow/run policy).")
 		return workflow.NodeExecOutcome{
 			Passed:        true,
 			Confidence:    0.85,
@@ -500,9 +542,12 @@ func (e *SwarmNodeExecutor) executeIntelSearch(
 	if len([]rune(query)) > 160 {
 		query = string([]rune(query)[:160])
 	}
+	sources := intel.DefaultSources()
+	workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "intel", fmt.Sprintf("Querying external intel sources [%s] for: %s", strings.Join(sources, ", "), query))
+
 	resp, err := e.app.ensureIntelClient().Search(ctx, intel.SearchRequest{
 		Query:     query,
-		Sources:   intel.DefaultSources(),
+		Sources:   sources,
 		MaxPerSrc: 4,
 	})
 	if err != nil || resp == nil {
@@ -510,6 +555,7 @@ func (e *SwarmNodeExecutor) executeIntelSearch(
 		if err != nil {
 			reason = fmt.Sprintf("External intel non-fatal error (%v); proceeding to local analysis.", err)
 		}
+		workflow.ReportNodeLog(ctx, workflow.LogLevelWarn, "intel", reason)
 		return workflow.NodeExecOutcome{
 			Passed:        true,
 			Confidence:    0.75,
@@ -533,6 +579,13 @@ func (e *SwarmNodeExecutor) executeIntelSearch(
 	summary := fmt.Sprintf("Collected %d external intel lead(s)", len(resp.Items))
 	if len(titles) > 0 {
 		summary += ": " + strings.Join(titles, "; ")
+	}
+	workflow.ReportNodeLog(ctx, workflow.LogLevelOK, "intel", fmt.Sprintf("Intel search complete across [%s]: %d hit(s).", strings.Join(sources, ", "), len(resp.Items)))
+	for i, item := range resp.Items {
+		if i >= 4 {
+			break
+		}
+		workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "intel", fmt.Sprintf("Hit #%d [%s]: %s (%s)", i+1, firstNonEmpty(item.Source, "intel"), strings.TrimSpace(item.Title), strings.TrimSpace(item.URL)))
 	}
 	return workflow.NodeExecOutcome{
 		Passed:        true,
@@ -629,13 +682,23 @@ func (e *SwarmNodeExecutor) executeSwarmLane(
 	effectivePolicy := ai.ResolveEffectiveSwarmIntelPolicy(swarmReq, existing)
 	provider := e.app.makeSwarmToolProviderWithPolicy(toolCtx, effectivePolicy)
 
+	var emitStateMu sync.Mutex
 	var streamedEvidence int
+	lastLoggedThoughtStep := -1
+
+	workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "swarm", fmt.Sprintf(
+		"Launching Swarm specialist lane role=%s (iter=%d, allow_intel=%v, resume=%v).",
+		role, iteration, allowIntel, isFollowOn,
+	))
+
 	wrappedEmit := func(ev ai.SwarmEvent) {
 		e.app.emitSwarmEvent(ev)
 		upd := workflow.NodeProgressUpdate{
 			SwarmLaneID: role,
 			SessionID:   strings.TrimSpace(ev.SessionID),
 		}
+
+		emitStateMu.Lock()
 		if ev.Phase == ai.SwarmEventBlackboardAdded {
 			streamedEvidence++
 			upd.EvidenceCount = streamedEvidence
@@ -646,6 +709,17 @@ func (e *SwarmNodeExecutor) executeSwarmLane(
 		if strings.TrimSpace(ev.Message) != "" && (ev.Role == "" || ev.Role == role) {
 			upd.Summary = strings.TrimSpace(ev.Message)
 		}
+		shouldLog := ev.Role == "" || ev.Role == role
+		prevThoughtStep := lastLoggedThoughtStep
+		if shouldLog && ev.Step != nil && strings.TrimSpace(ev.Step.Thinking) != "" && ev.Step.Index != lastLoggedThoughtStep {
+			lastLoggedThoughtStep = ev.Step.Index
+		}
+		emitStateMu.Unlock()
+
+		if shouldLog {
+			emitSwarmEventNodeLogs(ctx, ev, role, prevThoughtStep)
+		}
+
 		if upd.Summary != "" || upd.EvidenceCount > 0 || upd.SessionID != "" || len(upd.Artifacts) > 0 {
 			workflow.ReportNodeProgress(ctx, upd)
 		}
@@ -653,6 +727,7 @@ func (e *SwarmNodeExecutor) executeSwarmLane(
 
 	sess, runErr := mgr.RunSwarm(ctx, swarmReq, provider, wrappedEmit)
 	if runErr != nil {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelError, "swarm", fmt.Sprintf("Swarm lane %s failed: %v", role, runErr))
 		return workflow.NodeExecOutcome{
 			Passed:      false,
 			Error:       runErr.Error(),
@@ -662,6 +737,128 @@ func (e *SwarmNodeExecutor) executeSwarmLane(
 	}
 
 	return extractOutcomeFromSwarmSession(sess, role, node), nil
+}
+
+func emitSwarmEventNodeLogs(ctx context.Context, ev ai.SwarmEvent, defaultRole string, prevThoughtStep int) {
+	roleLabel := firstNonEmpty(strings.TrimSpace(ev.Role), defaultRole, "swarm")
+	switch ev.Phase {
+	case ai.SwarmEventAgentThinking:
+		msg := strings.TrimSpace(ev.Message)
+		if ev.Step != nil && strings.TrimSpace(ev.Step.Thinking) != "" {
+			msg = strings.TrimSpace(ev.Step.Thinking)
+			if plan := strings.TrimSpace(ev.Step.Plan); plan != "" {
+				msg += " | Plan: " + plan
+			}
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("Step %d: thinking...", ev.StepIndex)
+		}
+		workflow.ReportNodeLog(ctx, workflow.LogLevelThought, "swarm", truncateRunes(msg, 1200))
+
+	case ai.SwarmEventAgentToolStart:
+		if ev.Step != nil && strings.TrimSpace(ev.Step.Thinking) != "" && ev.Step.Index != prevThoughtStep {
+			thought := strings.TrimSpace(ev.Step.Thinking)
+			if plan := strings.TrimSpace(ev.Step.Plan); plan != "" {
+				thought += " | Plan: " + plan
+			}
+			workflow.ReportNodeLog(ctx, workflow.LogLevelThought, "swarm", truncateRunes(thought, 1000))
+		}
+		toolName := ""
+		var argsPreview string
+		if ev.Step != nil {
+			toolName = strings.TrimSpace(ev.Step.Tool)
+			argsPreview = formatSwarmToolArgsPreview(ev.Step.ToolArgs)
+		}
+		src := "tool"
+		if toolName != "" {
+			src = "tool:" + toolName
+		}
+		msg := firstNonEmpty(strings.TrimSpace(ev.Message), "Running tool "+toolName)
+		if toolName != "" && argsPreview != "" {
+			msg = fmt.Sprintf("Calling %s(%s)", toolName, argsPreview)
+		}
+		workflow.ReportNodeLog(ctx, workflow.LogLevelTool, src, msg)
+
+	case ai.SwarmEventAgentToolDone:
+		toolName := ""
+		if ev.Step != nil {
+			toolName = strings.TrimSpace(ev.Step.Tool)
+		}
+		src := "tool"
+		if toolName != "" {
+			src = "tool:" + toolName
+		}
+		if ev.Step != nil && (ev.Step.Status == "error" || strings.TrimSpace(ev.Step.Error) != "") {
+			errText := firstNonEmpty(strings.TrimSpace(ev.Step.Error), strings.TrimSpace(ev.Message), "tool execution error")
+			workflow.ReportNodeLog(ctx, workflow.LogLevelError, src, fmt.Sprintf("%s failed (%dms): %s", firstNonEmpty(toolName, "tool"), ev.Step.DurationMs, truncateRunes(errText, 1400)))
+			return
+		}
+		var outText string
+		var durMs int64
+		var cachedTag string
+		if ev.Step != nil {
+			outText = strings.TrimSpace(ev.Step.Output)
+			durMs = ev.Step.DurationMs
+			if ev.Step.Cached {
+				cachedTag = ", cached"
+			}
+		}
+		if outText != "" {
+			workflow.ReportNodeLog(ctx, workflow.LogLevelTool, src, fmt.Sprintf("%s result (%dms%s): %s", firstNonEmpty(toolName, "tool"), durMs, cachedTag, truncateRunes(outText, 1400)))
+		} else {
+			workflow.ReportNodeLog(ctx, workflow.LogLevelTool, src, firstNonEmpty(strings.TrimSpace(ev.Message), fmt.Sprintf("%s finished (%dms%s)", firstNonEmpty(toolName, "tool"), durMs, cachedTag)))
+		}
+
+	case ai.SwarmEventBlackboardAdded, ai.SwarmEventBlackboardUpdated:
+		lvl := workflow.LogLevelInfo
+		msg := strings.TrimSpace(ev.Message)
+		if ev.Entry != nil {
+			if ev.Entry.Verified {
+				lvl = workflow.LogLevelOK
+			}
+			val := firstNonEmpty(strings.TrimSpace(ev.Entry.Value), strings.TrimSpace(ev.Entry.Evidence))
+			if val != "" {
+				msg = fmt.Sprintf("Blackboard [%s] %s: %s", ev.Entry.Kind, strings.TrimSpace(ev.Entry.Title), truncateRunes(val, 500))
+			} else {
+				msg = fmt.Sprintf("Blackboard [%s] %s", ev.Entry.Kind, strings.TrimSpace(ev.Entry.Title))
+			}
+		}
+		workflow.ReportNodeLog(ctx, lvl, "swarm", msg)
+
+	case ai.SwarmEventMilestoneUpdated:
+		lvl := workflow.LogLevelInfo
+		if strings.EqualFold(strings.TrimSpace(ev.MilestoneStatus), ai.MilestoneStatusVerified) {
+			lvl = workflow.LogLevelOK
+		}
+		msg := firstNonEmpty(strings.TrimSpace(ev.Message), fmt.Sprintf("Milestone %s -> %s", ev.Milestone, ev.MilestoneStatus))
+		workflow.ReportNodeLog(ctx, lvl, "swarm", msg)
+
+	case ai.SwarmEventSteeringInjected:
+		workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "steer", firstNonEmpty(strings.TrimSpace(ev.Message), "Steering injected into swarm lane."))
+
+	case ai.SwarmEventRetrying, ai.SwarmEventCompacted, ai.SwarmEventPaused, ai.SwarmEventCancelled:
+		workflow.ReportNodeLog(ctx, workflow.LogLevelWarn, "swarm", firstNonEmpty(strings.TrimSpace(ev.Message), fmt.Sprintf("Swarm %s (%s)", ev.Phase, roleLabel)))
+
+	case ai.SwarmEventError:
+		workflow.ReportNodeLog(ctx, workflow.LogLevelError, "swarm", firstNonEmpty(strings.TrimSpace(ev.Message), fmt.Sprintf("Swarm error in %s", roleLabel)))
+
+	case ai.SwarmEventAgentDone:
+		msg := firstNonEmpty(strings.TrimSpace(ev.Message), fmt.Sprintf("Specialist %s finished.", roleLabel))
+		lvl := workflow.LogLevelOK
+		low := strings.ToLower(msg)
+		if strings.Contains(low, "error") || strings.Contains(low, "failed") {
+			lvl = workflow.LogLevelError
+		}
+		workflow.ReportNodeLog(ctx, lvl, "swarm", msg)
+
+	case ai.SwarmEventCompleted:
+		workflow.ReportNodeLog(ctx, workflow.LogLevelOK, "swarm", firstNonEmpty(strings.TrimSpace(ev.Message), "Swarm phase completed."))
+
+	default:
+		if msg := strings.TrimSpace(ev.Message); msg != "" {
+			workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "swarm", msg)
+		}
+	}
 }
 
 func (e *SwarmNodeExecutor) hasConfiguredAIProfile() bool {
@@ -886,7 +1083,13 @@ func (e *SwarmNodeExecutor) executePromptNode(
 		}
 	}
 
+	workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "llm", fmt.Sprintf(
+		"Prompt node starting (exec_mode=%s, output_format=%s, iter=%d). Rendered prompt preview: %s",
+		execMode, outputFmt, iteration, truncateRunes(singleLinePreview(userPrompt), 320),
+	))
+
 	if execMode == "agent_tools" {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "llm", "Delegating prompt_node (agent_tools) to specialist Swarm lane...")
 		renderedNode := node.Clone()
 		if systemPrompt != "" {
 			renderedNode.Prompt = systemPrompt + "\n\n" + userPrompt
@@ -897,12 +1100,15 @@ func (e *SwarmNodeExecutor) executePromptNode(
 		if err != nil || !outcome.Passed {
 			return outcome, err
 		}
-		return applyPromptPassGate(outcome, outcome.Summary+"\n"+outcome.Reflection, requireKeyword, iteration), nil
+		gated := applyPromptPassGate(outcome, outcome.Summary+"\n"+outcome.Reflection, requireKeyword, iteration)
+		logPromptPassGateResult(ctx, requireKeyword, gated.Passed, iteration)
+		return gated, nil
 	}
 
 	// Default execution mode: direct_llm via resilient AI client.
 	mgr, err := e.app.ensureAIManager()
 	if err != nil {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelError, "llm", "AI manager unavailable: "+err.Error())
 		return workflow.NodeExecOutcome{
 			Passed:      false,
 			Error:       err.Error(),
@@ -912,6 +1118,7 @@ func (e *SwarmNodeExecutor) executePromptNode(
 	}
 	profile, err := e.resolveNodeAIProfile(mgr, node.ModelOverride)
 	if err != nil {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelError, "llm", "Resolve AI profile failed: "+err.Error())
 		return workflow.NodeExecOutcome{
 			Passed:      false,
 			Error:       err.Error(),
@@ -920,6 +1127,7 @@ func (e *SwarmNodeExecutor) executePromptNode(
 		}, err
 	}
 
+	workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "llm", fmt.Sprintf("Invoking LLM provider=%s model=%s (iter=%d)...", profile.Provider, profile.Model, iteration))
 	workflow.ReportNodeProgress(ctx, workflow.NodeProgressUpdate{
 		Summary:     fmt.Sprintf("Running direct LLM prompt via %s (iteration %d)...", profile.Model, iteration),
 		SwarmLaneID: laneRole,
@@ -945,6 +1153,7 @@ func (e *SwarmNodeExecutor) executePromptNode(
 			Success:   false,
 		})
 		safeErr := redactProfileKey(callErr.Error(), profile.APIKey)
+		workflow.ReportNodeLog(ctx, workflow.LogLevelError, "llm", fmt.Sprintf("Direct LLM completion failed after %dms: %s", latencyMs, safeErr))
 		return workflow.NodeExecOutcome{
 			Passed:      false,
 			Error:       safeErr,
@@ -970,6 +1179,7 @@ func (e *SwarmNodeExecutor) executePromptNode(
 
 	content := redactProfileKey(strings.TrimSpace(comp.Content), profile.APIKey)
 	if content == "" {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelError, "llm", "LLM returned empty response.")
 		return workflow.NodeExecOutcome{
 			Passed:      false,
 			Error:       "LLM returned empty response",
@@ -978,6 +1188,11 @@ func (e *SwarmNodeExecutor) executePromptNode(
 		}, nil
 	}
 
+	workflow.ReportNodeLog(ctx, workflow.LogLevelOK, "llm", fmt.Sprintf(
+		"LLM response received in %dms (tokens=%d/%d): %s",
+		latencyMs, comp.PromptTokens, comp.CompletionTokens, truncateRunes(singleLinePreview(content), 360),
+	))
+
 	outcome := workflow.NodeExecOutcome{
 		Passed:        true,
 		Confidence:    0.90,
@@ -985,7 +1200,21 @@ func (e *SwarmNodeExecutor) executePromptNode(
 		EvidenceCount: 1,
 		SwarmLaneID:   laneRole,
 	}
-	return applyPromptPassGate(outcome, content, requireKeyword, iteration), nil
+	gated := applyPromptPassGate(outcome, content, requireKeyword, iteration)
+	logPromptPassGateResult(ctx, requireKeyword, gated.Passed, iteration)
+	return gated, nil
+}
+
+func logPromptPassGateResult(ctx context.Context, requireKeyword string, passed bool, iteration int) {
+	kw := strings.TrimSpace(requireKeyword)
+	if kw == "" {
+		return
+	}
+	if passed {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelOK, "llm", fmt.Sprintf("Pass-gate require_keyword %q verified on iteration %d.", kw, iteration))
+	} else {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelWarn, "llm", fmt.Sprintf("Pass-gate require_keyword %q not found on iteration %d.", kw, iteration))
+	}
 }
 
 func defaultPromptNodeSystemPrompt(outputFmt, locale string) string {
@@ -1108,6 +1337,11 @@ func (e *SwarmNodeExecutor) executeREWriteupNode(
 	wantMD := format == "markdown" || format == "both"
 	wantHTML := format == "html_arxiv" || format == "both"
 
+	workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "writeup", fmt.Sprintf(
+		"Preparing RE Writeup (format=%s, include_evidence=%v, save_to_notes=%v, upstream_stages=%d, evidence=%d).",
+		format, includeEvidence, saveToNotes, len(stages), upstreamEvidenceCount,
+	))
+
 	var mdContent, htmlContent string
 	var writeupTitle string
 	var reflectionNotes []string
@@ -1140,6 +1374,7 @@ func (e *SwarmNodeExecutor) executeREWriteupNode(
 			}
 
 			if wantMD {
+				workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "writeup", "Synthesizing Markdown RE Writeup via CAP Writeup Engine...")
 				workflow.ReportNodeProgress(ctx, workflow.NodeProgressUpdate{
 					Summary:     "Synthesizing Markdown RE Writeup via CAP Writeup Engine...",
 					SwarmLaneID: laneRole,
@@ -1151,15 +1386,20 @@ func (e *SwarmNodeExecutor) executeREWriteupNode(
 				if wErr != nil || wr == nil || strings.TrimSpace(wr.Content) == "" {
 					if wErr != nil {
 						reflectionNotes = append(reflectionNotes, "Markdown AI writeup fallback used: "+wErr.Error())
+						workflow.ReportNodeLog(ctx, workflow.LogLevelWarn, "writeup", "Markdown AI writeup failed, using deterministic fallback: "+wErr.Error())
+					} else {
+						workflow.ReportNodeLog(ctx, workflow.LogLevelWarn, "writeup", "Markdown AI writeup empty, using deterministic fallback.")
 					}
 				} else {
 					mdContent = wr.Content
 					writeupTitle = firstNonEmpty(writeupTitle, wr.Title)
 					usedLLM = true
+					workflow.ReportNodeLog(ctx, workflow.LogLevelOK, "writeup", fmt.Sprintf("Synthesized AI Markdown writeup (%d bytes).", len(mdContent)))
 				}
 			}
 
 			if wantHTML {
+				workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "writeup", "Synthesizing arXiv HTML RE Writeup via CAP Writeup Engine...")
 				workflow.ReportNodeProgress(ctx, workflow.NodeProgressUpdate{
 					Summary:     "Synthesizing arXiv HTML RE Writeup via CAP Writeup Engine...",
 					SwarmLaneID: laneRole,
@@ -1171,20 +1411,26 @@ func (e *SwarmNodeExecutor) executeREWriteupNode(
 				if wErr != nil || wr == nil || strings.TrimSpace(wr.Content) == "" {
 					if wErr != nil {
 						reflectionNotes = append(reflectionNotes, "arXiv HTML AI writeup fallback used: "+wErr.Error())
+						workflow.ReportNodeLog(ctx, workflow.LogLevelWarn, "writeup", "arXiv HTML AI writeup failed, using deterministic fallback: "+wErr.Error())
+					} else {
+						workflow.ReportNodeLog(ctx, workflow.LogLevelWarn, "writeup", "arXiv HTML AI writeup empty, using deterministic fallback.")
 					}
 				} else {
 					htmlContent = wr.Content
 					writeupTitle = firstNonEmpty(writeupTitle, wr.Title)
 					usedLLM = true
+					workflow.ReportNodeLog(ctx, workflow.LogLevelOK, "writeup", fmt.Sprintf("Synthesized AI arXiv HTML writeup (%d bytes).", len(htmlContent)))
 				}
 			}
 		}
 	}
 
 	if wantMD && strings.TrimSpace(mdContent) == "" {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "writeup", "Building deterministic Markdown writeup from workflow evidence.")
 		mdContent = buildDeterministicWorkflowWriteupMarkdown(run, stages, caseContextSummary, customInstructions, locale)
 	}
 	if wantHTML && strings.TrimSpace(htmlContent) == "" {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "writeup", "Building deterministic arXiv HTML writeup from workflow evidence.")
 		htmlContent = buildDeterministicWorkflowWriteupHTML(run, stages, caseContextSummary, customInstructions, locale, author)
 	}
 	if writeupTitle == "" {
@@ -1200,9 +1446,11 @@ func (e *SwarmNodeExecutor) executeREWriteupNode(
 			data = append(data, '\n')
 		}
 		if wErr := fsutil.WriteFileAtomic(mdPath, data, 0o600); wErr != nil {
+			workflow.ReportNodeLog(ctx, workflow.LogLevelError, "writeup", fmt.Sprintf("Failed to write Markdown artifact %s: %v", mdPath, wErr))
 			return workflow.NodeExecOutcome{Passed: false, Error: wErr.Error(), SwarmLaneID: laneRole}, wErr
 		}
 		savedPaths = append(savedPaths, mdPath)
+		workflow.ReportNodeLog(ctx, workflow.LogLevelOK, "writeup", fmt.Sprintf("Saved Markdown artifact: %s (%d bytes)", mdPath, len(data)))
 	}
 	if wantHTML {
 		htmlPath := filepath.Join(artDir, fmt.Sprintf("writeup_%s.html", safeRunID))
@@ -1211,9 +1459,11 @@ func (e *SwarmNodeExecutor) executeREWriteupNode(
 			data = append(data, '\n')
 		}
 		if wErr := fsutil.WriteFileAtomic(htmlPath, data, 0o600); wErr != nil {
+			workflow.ReportNodeLog(ctx, workflow.LogLevelError, "writeup", fmt.Sprintf("Failed to write HTML artifact %s: %v", htmlPath, wErr))
 			return workflow.NodeExecOutcome{Passed: false, Error: wErr.Error(), SwarmLaneID: laneRole}, wErr
 		}
 		savedPaths = append(savedPaths, htmlPath)
+		workflow.ReportNodeLog(ctx, workflow.LogLevelOK, "writeup", fmt.Sprintf("Saved arXiv HTML artifact: %s (%d bytes)", htmlPath, len(data)))
 	}
 
 	savedNoteID := ""
@@ -1222,6 +1472,7 @@ func (e *SwarmNodeExecutor) executeREWriteupNode(
 		if nErr != nil || notesMgr == nil {
 			if nErr != nil {
 				reflectionNotes = append(reflectionNotes, "Case Notes unavailable: "+nErr.Error())
+				workflow.ReportNodeLog(ctx, workflow.LogLevelWarn, "writeup", "Case Notes unavailable: "+nErr.Error())
 			}
 		} else {
 			noteMD := mdContent
@@ -1249,10 +1500,14 @@ func (e *SwarmNodeExecutor) executeREWriteupNode(
 			})
 			if upErr != nil {
 				reflectionNotes = append(reflectionNotes, "Could not auto-save writeup to Case Notes: "+upErr.Error())
+				workflow.ReportNodeLog(ctx, workflow.LogLevelWarn, "writeup", "Case Notes auto-save failed: "+upErr.Error())
 			} else if savedNote != nil {
 				savedNoteID = savedNote.ID
+				workflow.ReportNodeLog(ctx, workflow.LogLevelOK, "writeup", fmt.Sprintf("Saved writeup to Case Notes (note_id=%s, case_id=%s).", savedNoteID, run.CaseID))
 			}
 		}
+	} else if !saveToNotes {
+		workflow.ReportNodeLog(ctx, workflow.LogLevelInfo, "writeup", "Case Notes auto-save skipped (disabled in node config).")
 	}
 
 	modeTag := "deterministic"
@@ -1714,6 +1969,65 @@ func redactProfileKey(s, apiKey string) string {
 		return s
 	}
 	return strings.ReplaceAll(s, k, "[REDACTED]")
+}
+
+func describeWorkflowPackageFormat(cleanPath string) string {
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(cleanPath)))
+	switch ext {
+	case ".apk", ".xapk", ".apks":
+		return "APK"
+	case ".exe", ".dll", ".msi", ".sys", ".ocx":
+		return "PE"
+	case ".app", ".dmg", ".pkg", ".dylib":
+		return "Mach-O/macOS"
+	case ".asar":
+		return "ASAR"
+	case ".ipa":
+		return "IPA"
+	case ".wxapkg", ".ttapkg", ".qapkg":
+		return "WXAPKG"
+	case ".har":
+		return "HAR"
+	case ".so":
+		return "ELF"
+	case ".dex":
+		return "DEX"
+	default:
+		if f, err := os.Open(cleanPath); err == nil {
+			defer f.Close()
+			var hdr [8]byte
+			if n, _ := f.Read(hdr[:]); n >= 4 {
+				switch {
+				case hdr[0] == 'M' && hdr[1] == 'Z':
+					return "PE"
+				case hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F':
+					return "ELF"
+				case (hdr[0] == 0xcf && hdr[1] == 0xfa && hdr[2] == 0xed && hdr[3] == 0xfe) ||
+					(hdr[0] == 0xce && hdr[1] == 0xfa && hdr[2] == 0xed && hdr[3] == 0xfe) ||
+					(hdr[0] == 0xca && hdr[1] == 0xfe && hdr[2] == 0xba && hdr[3] == 0xbe):
+					return "Mach-O"
+				case hdr[0] == 'P' && hdr[1] == 'K':
+					return "ZIP/Archive"
+				}
+			}
+		}
+		return "Binary"
+	}
+}
+
+func formatSwarmToolArgsPreview(args map[string]any) string {
+	if len(args) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return ""
+	}
+	return truncateRunes(string(raw), 400)
+}
+
+func singleLinePreview(s string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
 }
 
 func resolveSwarmRoleForNode(node workflow.WorkflowNode) string {

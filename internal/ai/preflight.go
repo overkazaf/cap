@@ -95,12 +95,15 @@ type PreflightIssue struct {
 
 // PreflightIntent captures the deterministic intent parsed from the operator's goal.
 type PreflightIntent struct {
-	Kind              string   `json:"kind"`
-	WantsDownload     bool     `json:"wants_download"`
-	WantsNewCase      bool     `json:"wants_new_case"`
-	RequestedPlatform string   `json:"requested_platform"`
-	ExtractedTargets  []string `json:"extracted_targets"`
-	DownloadURLs      []string `json:"download_urls"`
+	Kind                    string   `json:"kind"`
+	WantsDownload           bool     `json:"wants_download"`
+	WantsNewCase            bool     `json:"wants_new_case"`
+	RequestedPlatform       string   `json:"requested_platform"`
+	DetectedPlatform        string   `json:"detected_platform,omitempty"`
+	RecommendedWorkflowID   string   `json:"recommended_workflow_id,omitempty"`
+	RecommendedWorkflowName string   `json:"recommended_workflow_name,omitempty"`
+	ExtractedTargets        []string `json:"extracted_targets"`
+	DownloadURLs            []string `json:"download_urls"`
 }
 
 // PreflightBoundTarget describes the currently bound Case and target artifact.
@@ -358,13 +361,17 @@ var (
 	// English verb-guided target extraction.
 	preflightENVerbTargetRe = regexp.MustCompile(`(?i)\b(?:download|fetch|pull|grab|analyze|analyse|reverse|decompile|inspect|unpack|crack|debug|hook)\s+(?:the\s+)?(?:latest\s+|newest\s+|official\s+|current\s+)?([A-Za-z][A-Za-z0-9_.\-]{1,48})(?:\s+(apk|xapk|apks|ipa|exe|dmg|installer|app|client|package|binary))?`)
 
-	// Platform inference patterns.
-	preflightPlatAndroidRe = regexp.MustCompile(`(?i)(?:\.(?:apk|xapk|apks|dex)\b|\b(?:apk|xapk|apks|android|smali|jadx|adb)\b|安卓|apk包)`)
-	preflightPlatIOSRe     = regexp.MustCompile(`(?i)(?:\.ipa\b|\b(?:ipa|ios|iphone|ipad|mach-o|macho|objc|objective-c|fairplay|class-dump)\b|苹果客户端|苹果app|苹果包|ios端|ios包)`)
-	preflightPlatDesktopRe = regexp.MustCompile(`(?i)(?:\.(?:exe|dll|msi|dmg|asar|pkg|appimage|deb|rpm|ocx)\b|\b(?:windows|win32|win64|macos|mac\s*os|electron|asar|pe32|pe64|exe|dll|msi|dmg|desktop)\b|桌面端|桌面客户端|pc端|pc客户端|windows客户端|windows版|mac版|mac客户端|电脑版|电脑客户端|可执行程序)`)
-	preflightPlatMacAppRe  = regexp.MustCompile(`(?i)(?:^|[\s/\\'"(\[])([A-Za-z0-9_\-]+\.app)(?:$|[\s'"\)\],.;，。！？])`)
-	preflightPlatMiniAppRe = regexp.MustCompile(`(?i)(?:\.(?:wxapkg|ttapkg|qapkg)\b|\b(?:wxapkg|miniapp|mini-app|miniprogram|wechat\s+mini)\b|小程序|微信小程序|抖音小程序|支付宝小程序)`)
-	preflightPlatWebRe     = regexp.MustCompile(`(?i)(?:\.(?:har|wasm)\b|\b(?:h5|webapp|web\s+app|web\s+client|browser\s+js|webpack|har|wasm|frontend\s+js)\b|网页版|网页端|web端|h5页面|前端js|浏览器端)`)
+	// Platform inference patterns (EN & ZH across windows, macos, desktop, ios, android, miniapp, web).
+	preflightPlatMiniAppRe      = regexp.MustCompile(`(?i)(?:\.(?:wxapkg|ttapkg|qapkg)\b|\b(?:wxapkg|miniapp|mini-app|miniprogram|wxapp|v1mmwx|wechat\s+mini)\b|微信小程序|支付宝小程序|抖音小程序|小程序|微信小游戏)`)
+	preflightPlatIOSRe          = regexp.MustCompile(`(?i)(?:\.(?:ipa|mobileconfig|plist|xcarchive)\b|\b(?:ipa|ios|iphone|ipad|mach-o|macho|objc|objective-c|swift|simctl|mobileconfig|plist|fairplay|class-dump)\b|苹果客户端|苹果app|苹果包|苹果版|苹果端|ios端|ios版|ios包)`)
+	preflightPlatWindowsRe      = regexp.MustCompile(`(?i)(?:\.(?:exe|dll|msi|sys|ocx)\b|\b(?:windows|win32|win64|win10|win11|pe32|pe64|winhttp|wininet|x64dbg|exe|dll|msi)\b|pc端|pc版|电脑版|电脑客户端|windows客户端|windows版|windows端|pe文件|可执行程序)`)
+	preflightPlatMacOSRe        = regexp.MustCompile(`(?i)(?:\.(?:dmg|pkg|dylib)\b|\b(?:macos|mac\s*os|osx|darwin|dmg|codesign|otool)\b|mac版|mac端|mac客户端|苹果电脑)`)
+	preflightPlatDesktopRe      = regexp.MustCompile(`(?i)(?:\.(?:asar|appimage|deb|rpm)\b|\b(?:desktop|electron|asar|tauri|cef)\b|桌面端|桌面版|桌面客户端|pc客户端)`)
+	preflightPlatMacAppRe       = regexp.MustCompile(`(?i)(?:^|[\s/\\'"(\[])([A-Za-z0-9_\-]+\.app)(?:$|[\s'"\)\],.;，。！？])`)
+	preflightPlatAndroidRe      = regexp.MustCompile(`(?i)(?:\.(?:apk|xapk|apks|dex|so|aar)\b|\b(?:apk|xapk|apks|android|dex|smali|jadx|jni|unidbg|adb)\b|安卓版|安卓端|安卓|apk包)`)
+	preflightPlatWebRe          = regexp.MustCompile(`(?i)(?:\.(?:har|wasm)\b|\b(?:web|webapp|web\s+app|web\s+client|h5|browser\s+js|webpack|wasm|xhr|har|frontend\s+js)\b|网页版|网页端|网页|web端|h5页面|浏览器端|浏览器|前端js|前端|js逆向|网站|抓包流量|纯流量)`)
+	preflightPlatWebSoftRe      = regexp.MustCompile(`(?i)\b(?:cookie|fetch)\b`)
+	preflightENFetchAcquireRe   = regexp.MustCompile(`(?i)\bfetch\s+(?:the\s+)?(?:latest|newest|official|new|https?://|(?:[A-Za-z0-9_.\-]+\s+){0,3}(?:apk|xapk|apks|ipa|exe|msi|dmg|installer|package|binary|client|app|bundle|wxapkg|asar)|(?:com|org|net|cn|io|me|tv|cc|app|owasp)\.[A-Za-z0-9_.]+)`)
 
 	// Live capture and pure research hints.
 	preflightCaptureLiveRe  = regexp.MustCompile(`(?i)(?:实时抓包|开始抓包|抓包监控|代理抓包|\b(?:capture\s+live|live\s+capture|intercept\s+traffic|sniff\s+traffic|mitm\s+capture)\b)`)
@@ -447,7 +454,8 @@ var (
 		"download": {}, "upload": {}, "audio": {}, "video": {}, "music": {}, "image": {}, "media": {}, "data": {}, "traffic": {}, "flow": {}, "flows": {}, "packet": {}, "packets": {},
 		"http": {}, "https": {}, "ssl": {}, "tls": {}, "pinning": {}, "jni": {}, "native": {}, "so": {}, "lib": {}, "dex": {}, "smali": {}, "frida": {}, "hook": {}, "script": {}, "code": {}, "source": {},
 		"function": {}, "method": {}, "class": {}, "symbol": {}, "symbols": {}, "protocol": {}, "logic": {}, "process": {}, "network": {},
-		"windows": {}, "win32": {}, "win64": {}, "macos": {}, "mac": {}, "linux": {}, "android": {}, "ios": {}, "desktop": {}, "mobile": {}, "web": {}, "miniapp": {}, "h5": {},
+		"windows": {}, "win32": {}, "win64": {}, "win10": {}, "win11": {}, "macos": {}, "mac": {}, "osx": {}, "darwin": {}, "linux": {}, "android": {}, "ios": {}, "iphone": {}, "ipad": {}, "desktop": {}, "mobile": {}, "web": {}, "miniapp": {}, "miniprogram": {}, "wxapp": {}, "v1mmwx": {}, "h5": {},
+		"swift": {}, "objc": {}, "objective-c": {}, "simctl": {}, "mobileconfig": {}, "plist": {}, "pe32": {}, "pe64": {}, "winhttp": {}, "wininet": {}, "x64dbg": {}, "codesign": {}, "otool": {}, "unidbg": {}, "webpack": {}, "wasm": {}, "xhr": {}, "fetch": {}, "har": {}, "pc": {}, "browser": {}, "frontend": {}, "website": {},
 		"from": {}, "for": {}, "with": {}, "and": {}, "or": {}, "in": {}, "on": {}, "of": {}, "to": {}, "into": {}, "how": {}, "what": {}, "why": {}, "where": {}, "when": {},
 		"check": {}, "verify": {}, "test": {}, "demo": {}, "sample": {}, "example": {}, "device": {}, "phone": {}, "adb": {}, "installer": {}, "bundle": {},
 		"reverse": {}, "analyze": {}, "analyse": {}, "decompile": {}, "inspect": {}, "crack": {}, "debug": {},
@@ -459,7 +467,7 @@ var (
 		"音频": {}, "视频": {}, "图片": {}, "文件": {}, "数据": {}, "流量": {}, "接口": {}, "请求": {}, "响应": {}, "参数": {},
 		"签名": {}, "算法": {}, "加密": {}, "解密": {}, "混淆": {}, "壳": {}, "反调试": {}, "证书": {}, "校验": {}, "抓包": {}, "代理": {},
 		"协议": {}, "逻辑": {}, "流程": {}, "功能": {}, "模块": {}, "函数": {}, "方法": {}, "类": {}, "符号": {}, "源码": {}, "代码": {}, "脚本": {},
-		"安卓": {}, "苹果": {}, "桌面": {}, "网页": {}, "前端": {}, "后端": {}, "服务端": {}, "客户端": {}, "小程序": {},
+		"安卓": {}, "安卓版": {}, "安卓端": {}, "苹果": {}, "苹果版": {}, "苹果端": {}, "桌面": {}, "桌面端": {}, "桌面版": {}, "电脑": {}, "电脑版": {}, "pc端": {}, "pc版": {}, "mac版": {}, "mac端": {}, "网页": {}, "网页版": {}, "网页端": {}, "浏览器": {}, "网站": {}, "前端": {}, "后端": {}, "服务端": {}, "客户端": {}, "小程序": {}, "js逆向": {}, "抓包流量": {}, "纯流量": {},
 		"包": {}, "安装包": {}, "应用": {}, "程序": {}, "软件": {}, "版本": {}, "手机": {}, "设备": {}, "模拟器": {}, "系统": {}, "环境": {}, "网络": {}, "地址": {}, "链接": {},
 		"方案": {}, "思路": {}, "原理": {}, "机制": {}, "策略": {}, "技术": {}, "手段": {}, "问题": {}, "错误": {}, "异常": {}, "报错": {}, "日志": {}, "结果": {}, "原因": {}, "细节": {}, "结构": {}, "字段": {}, "内容": {}, "信息": {}, "配置": {}, "规则": {}, "框架": {}, "工具": {}, "插件": {}, "绕过": {},
 		"下载": {}, "上传": {}, "播放": {}, "拉取": {}, "获取": {}, "分析": {}, "逆向": {}, "抓": {},
@@ -510,21 +518,40 @@ func EvaluateSwarmPreflightWithDevices(req PreflightLaunchRequest, vaultItems []
 	}
 
 	wantsDownload := hasPkgURL || detectPreflightDownloadIntent(goal, goalWithoutURLs)
-	requestedPlatform, mentionedPlatforms := inferPreflightPlatforms(goal)
+	requestedPlatform, mentionedPlatforms, softWeb := inferPreflightPlatforms(goal, goalWithoutURLs, downloadURLs)
 	extractedTargets := extractPreflightTargets(goal, goalWithoutURLs, downloadURLs)
+
+	hasFilePath := bound.FilePath != ""
+	hasBoundIdentity := hasBoundAppIdentity(bound)
+
+	if requestedPlatform == "" && softWeb && !hasFilePath && !hasBoundIdentity {
+		requestedPlatform = "web"
+	}
+	detectedPlatform := requestedPlatform
+	if detectedPlatform == "" {
+		if bound.FilePath != "" {
+			detectedPlatform = inferPlatformFromPath(bound.FilePath)
+		}
+		if detectedPlatform == "" {
+			detectedPlatform = bound.Platform
+		}
+		if detectedPlatform == "" && softWeb {
+			detectedPlatform = "web"
+		}
+	}
 
 	intent := PreflightIntent{
 		Kind:              classifyPreflightIntentKind(goal, wantsDownload, extractedTargets),
 		WantsDownload:     wantsDownload,
 		WantsNewCase:      false,
 		RequestedPlatform: requestedPlatform,
+		DetectedPlatform:  detectedPlatform,
 		ExtractedTargets:  extractedTargets,
 		DownloadURLs:      downloadURLs,
 	}
 
 	issues := make([]PreflightIssue, 0, 4)
 
-	hasFilePath := bound.FilePath != ""
 	hasMissingOnDisk := hasFilePath && !bound.ExistsOnDisk
 	if hasMissingOnDisk {
 		issues = append(issues, PreflightIssue{
@@ -535,7 +562,6 @@ func EvaluateSwarmPreflightWithDevices(req PreflightLaunchRequest, vaultItems []
 		})
 	}
 
-	hasBoundIdentity := hasBoundAppIdentity(bound)
 	boundProfile := buildBoundIdentityProfile(bound)
 	extractedProfile := buildTargetsIdentityProfile(extractedTargets)
 
@@ -557,7 +583,7 @@ func EvaluateSwarmPreflightWithDevices(req PreflightLaunchRequest, vaultItems []
 	}
 
 	hasPlatformMismatch := false
-	if (hasFilePath || hasBoundIdentity) && bound.Platform != "" && len(mentionedPlatforms) > 0 && !preflightContainsString(mentionedPlatforms, bound.Platform) {
+	if (hasFilePath || hasBoundIdentity) && bound.Platform != "" && len(mentionedPlatforms) > 0 && !preflightMentionedMatchesBound(mentionedPlatforms, bound.Platform) {
 		hasPlatformMismatch = true
 		intent.WantsNewCase = true
 		issues = append(issues, PreflightIssue{
@@ -666,11 +692,15 @@ func SuggestPreflightCaseName(goal string) string {
 	}
 	urls := extractPreflightURLs(trimmed)
 	stripped := stripPreflightURLs(trimmed)
-	reqPlat, _ := inferPreflightPlatforms(trimmed)
+	reqPlat, _, softWeb := inferPreflightPlatforms(trimmed, stripped, urls)
+	if reqPlat == "" && softWeb {
+		reqPlat = "web"
+	}
 	targets := extractPreflightTargets(trimmed, stripped, urls)
 	return suggestPreflightCaseName(PreflightIntent{
 		WantsNewCase:      true,
 		RequestedPlatform: reqPlat,
+		DetectedPlatform:  reqPlat,
 		ExtractedTargets:  targets,
 		DownloadURLs:      urls,
 	}, trimmed)
@@ -699,8 +729,12 @@ func buildPreflightBoundTarget(req PreflightLaunchRequest) PreflightBoundTarget 
 	}
 
 	platform := normalizePreflightPlatform(req.TargetPlatform)
-	if platform == "" && filePath != "" {
-		platform = inferPlatformFromPath(filePath)
+	if filePath != "" {
+		if pathPlat := inferPlatformFromPath(filePath); pathPlat != "" {
+			if platform == "" || (platform == "desktop" && (pathPlat == "windows" || pathPlat == "macos")) {
+				platform = pathPlat
+			}
+		}
 	}
 	if platform == "" && strings.TrimSpace(req.TargetAPK) != "" {
 		platform = "android"
@@ -734,15 +768,19 @@ func expandPreflightHome(p string) string {
 
 func normalizePreflightPlatform(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "android", "apk":
+	case "android", "apk", "xapk", "apks":
 		return "android"
-	case "ios", "ipa":
+	case "ios", "ipa", "iphone", "ipad":
 		return "ios"
-	case "desktop", "windows", "win", "win32", "win64", "macos", "mac", "darwin", "linux", "electron", "native":
+	case "windows", "win", "win32", "win64", "win10", "win11", "pe", "pe32", "pe64", "exe", "dll", "msi":
+		return "windows"
+	case "macos", "mac", "mac os", "osx", "darwin", "dmg", "pkg":
+		return "macos"
+	case "desktop", "electron", "asar", "linux", "native", "pc":
 		return "desktop"
-	case "miniapp", "mini-app", "miniprogram", "wxapkg":
+	case "miniapp", "mini-app", "miniprogram", "wxapkg", "wxapp":
 		return "miniapp"
-	case "web", "h5", "browser", "js":
+	case "web", "h5", "browser", "js", "traffic", "har":
 		return "web"
 	default:
 		return ""
@@ -752,11 +790,15 @@ func normalizePreflightPlatform(raw string) string {
 func inferPlatformFromPath(filePath string) string {
 	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(filePath)))
 	switch ext {
-	case ".apk", ".xapk", ".apks", ".dex", ".aar":
+	case ".apk", ".xapk", ".apks", ".dex", ".aar", ".so":
 		return "android"
 	case ".ipa", ".xcarchive":
 		return "ios"
-	case ".exe", ".dll", ".msi", ".dmg", ".app", ".asar", ".pkg", ".appimage", ".deb", ".rpm", ".dylib", ".sys", ".ocx":
+	case ".exe", ".dll", ".msi", ".sys", ".ocx":
+		return "windows"
+	case ".app", ".dmg", ".pkg", ".dylib":
+		return "macos"
+	case ".asar", ".appimage", ".deb", ".rpm":
 		return "desktop"
 	case ".wxapkg", ".ttapkg", ".qapkg":
 		return "miniapp"
@@ -765,6 +807,31 @@ func inferPlatformFromPath(filePath string) string {
 	default:
 		return ""
 	}
+}
+
+func preflightPlatformsCompatible(p1, p2 string) bool {
+	if p1 == "" || p2 == "" {
+		return true
+	}
+	if p1 == p2 {
+		return true
+	}
+	if p1 == "desktop" && (p2 == "windows" || p2 == "macos") {
+		return true
+	}
+	if p2 == "desktop" && (p1 == "windows" || p1 == "macos") {
+		return true
+	}
+	return false
+}
+
+func preflightMentionedMatchesBound(mentioned []string, boundPlat string) bool {
+	for _, m := range mentioned {
+		if preflightPlatformsCompatible(m, boundPlat) {
+			return true
+		}
+	}
+	return false
 }
 
 func isGenericCaseName(name string) bool {
@@ -945,37 +1012,72 @@ func cutToZHClauseBoundary(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func inferPreflightPlatforms(goal string) (string, []string) {
-	if goal == "" {
-		return "", nil
+func stripPreflightNegatedBinaryPhrases(s string) string {
+	out := s
+	for _, neg := range []string{
+		"没有安装包", "无安装包", "不提供安装包", "没有apk", "无apk", "不分析apk", "不拆包",
+		"没有ipa", "无ipa", "没有exe", "无exe",
+		"without apk", "no apk", "without binary", "no binary", "without package", "no package",
+		"binary-free", "binary free",
+	} {
+		out = strings.ReplaceAll(out, neg, " ")
 	}
+	return out
+}
+
+func inferPreflightPlatforms(goal, goalWithoutURLs string, downloadURLs []string) (string, []string, bool) {
+	if strings.TrimSpace(goal) == "" {
+		return "", nil, false
+	}
+	scanText := stripPreflightNegatedBinaryPhrases(goalWithoutURLs)
+	lowScan := stripPreflightNegatedBinaryPhrases(strings.ToLower(goalWithoutURLs))
+
 	var mentioned []string
 	add := func(p string) {
-		if !preflightContainsString(mentioned, p) {
+		if p != "" && !preflightContainsString(mentioned, p) {
 			mentioned = append(mentioned, p)
 		}
 	}
 
-	if preflightPlatAndroidRe.MatchString(goal) {
-		add("android")
-	}
-	if preflightPlatIOSRe.MatchString(goal) {
-		add("ios")
-	}
-	if preflightPlatDesktopRe.MatchString(goal) || hasNonReverseDNSMacApp(goal) {
-		add("desktop")
-	}
-	if preflightPlatMiniAppRe.MatchString(goal) {
+	// Priority order: miniapp -> ios -> windows -> macos -> desktop -> android -> web.
+	if preflightPlatMiniAppRe.MatchString(lowScan) {
 		add("miniapp")
 	}
-	if preflightPlatWebRe.MatchString(goal) {
+	if preflightPlatIOSRe.MatchString(lowScan) {
+		add("ios")
+	}
+	if preflightPlatWindowsRe.MatchString(lowScan) {
+		add("windows")
+	}
+	if preflightPlatMacOSRe.MatchString(lowScan) || hasNonReverseDNSMacApp(scanText) {
+		add("macos")
+	}
+	if preflightPlatDesktopRe.MatchString(lowScan) {
+		add("desktop")
+	}
+	if preflightPlatAndroidRe.MatchString(lowScan) {
+		add("android")
+	}
+	if preflightPlatWebRe.MatchString(lowScan) {
 		add("web")
 	}
 
-	if len(mentioned) == 0 {
-		return "", nil
+	// Also inspect package download URLs for file extensions (e.g. .apk, .ipa, .exe, .dmg, .wxapkg).
+	for _, rawURL := range downloadURLs {
+		if parsed, err := url.Parse(rawURL); err == nil && parsed != nil {
+			if urlPlat := inferPlatformFromPath(parsed.Path); urlPlat != "" {
+				add(urlPlat)
+			}
+		}
 	}
-	return mentioned[0], mentioned
+
+	strippedFetchAcquire := preflightENFetchAcquireRe.ReplaceAllString(scanText, " ")
+	softWeb := preflightPlatWebSoftRe.MatchString(strippedFetchAcquire)
+
+	if len(mentioned) == 0 {
+		return "", nil, softWeb
+	}
+	return mentioned[0], mentioned, softWeb
 }
 
 func hasNonReverseDNSMacApp(goal string) bool {
@@ -1656,14 +1758,14 @@ func matchPreflightVaultItems(
 			}
 			score += targetScore
 			if requestedPlatform != "" && itemPlat != "" {
-				if itemPlat == requestedPlatform {
+				if preflightPlatformsCompatible(itemPlat, requestedPlatform) {
 					score += 25
 				} else {
 					score -= 40
 				}
 			}
 		case hasPlatformMismatch && requestedPlatform != "":
-			if itemPlat != requestedPlatform {
+			if !preflightPlatformsCompatible(itemPlat, requestedPlatform) {
 				continue
 			}
 			score = 30
@@ -1677,7 +1779,7 @@ func matchPreflightVaultItems(
 			}
 			score += targetScore
 		case noTargetBound && requestedPlatform != "":
-			if itemPlat != requestedPlatform {
+			if !preflightPlatformsCompatible(itemPlat, requestedPlatform) {
 				continue
 			}
 			score = 20
@@ -1766,7 +1868,10 @@ func buildPreflightSuggestedActions(
 	hasPlatformMismatch bool,
 	noTargetBound bool,
 ) []PreflightAction {
-	effectivePlatform := intent.RequestedPlatform
+	effectivePlatform := intent.DetectedPlatform
+	if effectivePlatform == "" {
+		effectivePlatform = intent.RequestedPlatform
+	}
 	if effectivePlatform == "" {
 		effectivePlatform = bound.Platform
 	}

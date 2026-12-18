@@ -12,6 +12,7 @@ import (
 	"github.com/overkazaf/cap/internal/ai"
 	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/pkgvault"
+	"github.com/overkazaf/cap/internal/workflow"
 )
 
 const (
@@ -123,14 +124,55 @@ func (a *App) PreflightSwarmLaunch(req ai.PreflightLaunchRequest) (*ai.Preflight
 		}
 	}
 
-	initial := ai.EvaluateSwarmPreflight(req, vaultItems)
-	if initial != nil && initial.Status == ai.PreflightStatusNeedsClarification &&
-		(initial.Intent.RequestedPlatform == "" || initial.Intent.RequestedPlatform == "android") {
-		if deviceMatches := a.fastMatchConnectedADBDevice(req.Goal, initial.Intent.ExtractedTargets); len(deviceMatches) > 0 {
-			return ai.EvaluateSwarmPreflightWithDevices(req, vaultItems, deviceMatches), nil
+	result := ai.EvaluateSwarmPreflight(req, vaultItems)
+	if result != nil && result.Status == ai.PreflightStatusNeedsClarification &&
+		(result.Intent.DetectedPlatform == "" || result.Intent.DetectedPlatform == "android") {
+		if deviceMatches := a.fastMatchConnectedADBDevice(req.Goal, result.Intent.ExtractedTargets); len(deviceMatches) > 0 {
+			result = ai.EvaluateSwarmPreflightWithDevices(req, vaultItems, deviceMatches)
 		}
 	}
-	return initial, nil
+	a.populatePreflightRecommendedWorkflow(result, req)
+	return result, nil
+}
+
+func (a *App) populatePreflightRecommendedWorkflow(res *ai.PreflightCheckResult, req ai.PreflightLaunchRequest) {
+	if res == nil {
+		return
+	}
+	targetPath := firstNonEmpty(
+		strings.TrimSpace(res.BoundTarget.FilePath),
+		strings.TrimSpace(req.TargetPath),
+		strings.TrimSpace(req.TargetAPK),
+	)
+	platform := firstNonEmpty(
+		strings.TrimSpace(res.Intent.DetectedPlatform),
+		strings.TrimSpace(res.Intent.RequestedPlatform),
+		strings.TrimSpace(res.BoundTarget.Platform),
+	)
+	recReq := workflow.RecommendRequest{
+		IntentKind: res.Intent.Kind,
+		Platform:   platform,
+		Goal:       req.Goal,
+		TargetPath: targetPath,
+	}
+
+	var recs []workflow.WorkflowRecommendation
+	if wfMgr, err := a.ensureWorkflowManager(); err == nil && wfMgr != nil {
+		recs = wfMgr.RecommendWorkflows(recReq)
+	} else {
+		recs = workflow.RecommendWorkflowsWithTarget(
+			workflow.BuiltinPresets(),
+			recReq.IntentKind,
+			recReq.Platform,
+			recReq.Goal,
+			recReq.TargetPath,
+			recReq.HasHardening,
+		)
+	}
+	if len(recs) > 0 {
+		res.Intent.RecommendedWorkflowID = recs[0].WorkflowID
+		res.Intent.RecommendedWorkflowName = recs[0].WorkflowName
+	}
 }
 
 // DiscoverPackageSources runs CAP's safe, read-only package source discovery

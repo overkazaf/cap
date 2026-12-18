@@ -286,7 +286,7 @@ func TestPreflightPlatformMismatch(t *testing.T) {
 			name:        "apk vs windows exe",
 			targetPath:  capAPK,
 			goal:        "分析 windows exe 客户端接口",
-			wantReqPlat: "desktop",
+			wantReqPlat: "windows",
 		},
 		{
 			name:        "apk vs ios ipa",
@@ -304,7 +304,7 @@ func TestPreflightPlatformMismatch(t *testing.T) {
 			name:        "apk vs macOS .app",
 			targetPath:  capAPK,
 			goal:        "分析 MyDesktopClient.app 的本地协议",
-			wantReqPlat: "desktop",
+			wantReqPlat: "macos",
 		},
 		{
 			name:           "exe vs android apk",
@@ -328,6 +328,9 @@ func TestPreflightPlatformMismatch(t *testing.T) {
 			if res.Intent.RequestedPlatform != tc.wantReqPlat {
 				t.Errorf("RequestedPlatform = %q, want %q", res.Intent.RequestedPlatform, tc.wantReqPlat)
 			}
+			if res.Intent.DetectedPlatform != tc.wantReqPlat {
+				t.Errorf("DetectedPlatform = %q, want %q", res.Intent.DetectedPlatform, tc.wantReqPlat)
+			}
 			if !res.Intent.WantsNewCase {
 				t.Errorf("WantsNewCase = false, want true")
 			}
@@ -335,6 +338,23 @@ func TestPreflightPlatformMismatch(t *testing.T) {
 				t.Errorf("expected platform_mismatch error, got issues=%+v", res.Issues)
 			}
 		})
+	}
+
+	// Desktop family consistency: windows matches desktop/windows without platform_mismatch.
+	resWinDesktop := EvaluateSwarmPreflight(PreflightLaunchRequest{
+		Goal:           "分析 Windows exe 登录签名",
+		TargetPath:     winEXE,
+		TargetPlatform: "desktop",
+	}, nil)
+	if hasIssueCode(resWinDesktop.Issues, PreflightIssuePlatformMismatch, "") {
+		t.Fatalf("expected windows goal to match bound desktop/windows exe cleanly, got issues=%+v", resWinDesktop.Issues)
+	}
+	resDesktopGoalOnExe := EvaluateSwarmPreflight(PreflightLaunchRequest{
+		Goal:       "分析桌面端 Electron 协议签名",
+		TargetPath: winEXE,
+	}, nil)
+	if hasIssueCode(resDesktopGoalOnExe.Issues, PreflightIssuePlatformMismatch, "") {
+		t.Fatalf("expected desktop goal to match bound windows exe cleanly, got issues=%+v", resDesktopGoalOnExe.Issues)
 	}
 }
 
@@ -784,5 +804,86 @@ func TestPreflightShortChineseAliasesMatchVaultAndCanonicalCase(t *testing.T) {
 	if readyRes.Status != PreflightStatusReady || readyRes.Blocking || len(readyRes.Issues) != 0 {
 		t.Fatalf("expected ready when bound com.netease.cloudmusic matches 云音乐, got status=%q blocking=%v issues=%+v",
 			readyRes.Status, readyRes.Blocking, readyRes.Issues)
+	}
+}
+
+func TestPreflightPlatformDetectionAllPlatformsAndExtensionFallback(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. Explicit EN & ZH platform cues across all 7 platform categories.
+	goalCases := []struct {
+		name     string
+		goal     string
+		wantPlat string
+	}{
+		{"windows pc端", "分析电脑版 PC端 win11 登录签名", "windows"},
+		{"windows x64dbg winhttp", "使用 x64dbg 分析 WinHTTP PE32 签名", "windows"},
+		{"windows dll msi", "分析 client.dll 和 installer.msi 接口", "windows"},
+		{"macos mac版", "分析 Mac版 客户端 otool 符号", "macos"},
+		{"macos codesign dmg", "Inspect darwin osx codesign and app.dmg", "macos"},
+		{"desktop electron asar", "分析桌面端 Electron app.asar 加密", "desktop"},
+		{"desktop pc客户端", "逆向桌面版 PC客户端 协议", "desktop"},
+		{"ios 苹果版 swift", "分析苹果版 iPhone Swift 登录接口", "ios"},
+		{"ios objc simctl plist", "Inspect Objective-C simctl mobileconfig plist", "ios"},
+		{"android 安卓版 unidbg", "分析安卓端 libsign.so 使用 unidbg 还原", "android"},
+		{"android smali jadx jni", "Decompile dex with jadx and trace JNI smali", "android"},
+		{"miniapp 微信小程序", "分析微信小程序 wxapkg 解包签名", "miniapp"},
+		{"miniapp 支付宝小程序 v1mmwx", "解密支付宝小程序 v1mmwx wxapp 协议", "miniapp"},
+		{"web 网页版 webpack js逆向", "分析网页版 H5 webpack js逆向 签名", "web"},
+		{"web 纯流量 har", "分析纯流量抓包流量 session.har 请求签名", "web"},
+		{"web xhr fetch cookie", "Analyze browser xhr fetch cookie signing", "web"},
+	}
+
+	for _, tc := range goalCases {
+		t.Run("goal_"+tc.name, func(t *testing.T) {
+			res := EvaluateSwarmPreflight(PreflightLaunchRequest{
+				Goal: tc.goal,
+			}, nil)
+			if res.Intent.DetectedPlatform != tc.wantPlat {
+				t.Errorf("goal %q: DetectedPlatform = %q, want %q", tc.goal, res.Intent.DetectedPlatform, tc.wantPlat)
+			}
+			if res.Intent.RequestedPlatform != tc.wantPlat {
+				t.Errorf("goal %q: RequestedPlatform = %q, want %q", tc.goal, res.Intent.RequestedPlatform, tc.wantPlat)
+			}
+		})
+	}
+
+	// 2. File-extension fallback when goal does NOT mention any platform.
+	extCases := []struct {
+		fileName string
+		wantPlat string
+	}{
+		{"Client.exe", "windows"},
+		{"SignCore.dll", "windows"},
+		{"Setup.msi", "windows"},
+		{"Desktop.dmg", "macos"},
+		{"MyTool.app", "macos"},
+		{"Installer.pkg", "macos"},
+		{"app.asar", "desktop"},
+		{"Target.ipa", "ios"},
+		{"mini.wxapkg", "miniapp"},
+		{"traffic.har", "web"},
+		{"target.apk", "android"},
+		{"libsign.so", "android"},
+		{"classes.dex", "android"},
+	}
+
+	for _, tc := range extCases {
+		t.Run("ext_"+tc.fileName, func(t *testing.T) {
+			fpath := filepath.Join(tmpDir, tc.fileName)
+			if err := os.WriteFile(fpath, []byte("dummy-target"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", tc.fileName, err)
+			}
+			res := EvaluateSwarmPreflight(PreflightLaunchRequest{
+				Goal:       "分析登录接口的 X-Sign 签名算法",
+				TargetPath: fpath,
+			}, nil)
+			if res.Intent.DetectedPlatform != tc.wantPlat {
+				t.Errorf("file %s: DetectedPlatform = %q, want %q (bound=%+v)", tc.fileName, res.Intent.DetectedPlatform, tc.wantPlat, res.BoundTarget)
+			}
+			if res.Intent.RequestedPlatform != "" {
+				t.Errorf("file %s: expected empty RequestedPlatform when goal omits platform, got %q", tc.fileName, res.Intent.RequestedPlatform)
+			}
+		})
 	}
 }

@@ -8,9 +8,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/overkazaf/cap/internal/ai"
 )
+
+const nodeLogEmitThrottle = 150 * time.Millisecond
 
 var promptTemplateVarRe = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_]+)\s*\}\}`)
 
@@ -73,6 +76,7 @@ type NodeProgressUpdate struct {
 
 type runOptionsCtxKey struct{}
 type nodeProgressCtxKey struct{}
+type nodeLogCtxKey struct{}
 
 // WithRunOptions attaches transient RunOptions to ctx.
 func WithRunOptions(ctx context.Context, opts RunOptions) context.Context {
@@ -101,6 +105,28 @@ func ReportNodeProgress(ctx context.Context, upd NodeProgressUpdate) {
 	}
 	if fn, ok := ctx.Value(nodeProgressCtxKey{}).(func(NodeProgressUpdate)); ok && fn != nil {
 		fn(upd)
+	}
+}
+
+// ReportNodeLog appends a structured live execution log entry for the currently executing node
+// if ctx originated from Runner execution.
+func ReportNodeLog(ctx context.Context, level, source, message string) {
+	ReportNodeLogEntry(ctx, WorkflowNodeLogEntry{
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		Level:     level,
+		Source:    source,
+		Message:   message,
+	})
+}
+
+// ReportNodeLogEntry appends a structured WorkflowNodeLogEntry for the currently executing node
+// if ctx originated from Runner execution.
+func ReportNodeLogEntry(ctx context.Context, entry WorkflowNodeLogEntry) {
+	if ctx == nil {
+		return
+	}
+	if fn, ok := ctx.Value(nodeLogCtxKey{}).(func(WorkflowNodeLogEntry)); ok && fn != nil {
+		fn(entry)
 	}
 }
 
@@ -173,15 +199,21 @@ func TopoSortNodes(def WorkflowDef) []WorkflowNode {
 }
 
 type activeWorkflowRun struct {
-	emitMu   sync.Mutex // strictly ordered BEFORE mu; serializes persist + emit
-	mu       sync.Mutex
-	run      *WorkflowRun
-	def      WorkflowDef
-	opts     RunOptions
-	cancel   context.CancelFunc
-	done     chan struct{}
-	steering map[string][]string // nodeID (or "" broadcast) -> pending directives
-	finished bool
+	emitMu         sync.Mutex // strictly ordered BEFORE mu; serializes persist + emit
+	mu             sync.Mutex
+	run            *WorkflowRun
+	def            WorkflowDef
+	opts           RunOptions
+	cancel         context.CancelFunc
+	done           chan struct{}
+	steering       map[string][]string // nodeID (or "" broadcast) -> pending directives
+	finished       bool
+	lastLogEmit    time.Time
+	logDirty       bool
+	logTimer       *time.Timer
+	lastLogNodeID  string
+	lastLogMessage string
+	lastLogTS      string
 }
 
 func (a *activeWorkflowRun) popSteering(nodeID string) []string {
@@ -277,9 +309,158 @@ func (m *Manager) DeleteWorkflow(id string) error {
 	return m.store.DeleteDef(id)
 }
 
-// RecommendWorkflows ranks all known workflows for the given intent/platform/goal cues.
+// RecommendWorkflows ranks all known workflows for the given intent/platform/goal/target_path cues.
 func (m *Manager) RecommendWorkflows(req RecommendRequest) []WorkflowRecommendation {
-	return RecommendWorkflows(m.store.ListDefs(), req.IntentKind, req.Platform, req.Goal, req.HasHardening)
+	return RecommendWorkflowsWithTarget(m.store.ListDefs(), req.IntentKind, req.Platform, req.Goal, req.TargetPath, req.HasHardening)
+}
+
+// AppendNodeLog appends a structured execution log entry to runID/nodeID in a thread-safe manner.
+// For active runs, live node_updated emissions are throttled (~150ms) with a trailing-edge flush
+// and persisted cleanly to runs/<runID>.json.
+func (m *Manager) AppendNodeLog(runID, nodeID string, entry WorkflowNodeLogEntry) {
+	cleanRunID := strings.TrimSpace(runID)
+	cleanNodeID := strings.TrimSpace(nodeID)
+	if !IsValidWorkflowID(cleanRunID) || cleanNodeID == "" {
+		return
+	}
+
+	m.mu.RLock()
+	active := m.active[cleanRunID]
+	m.mu.RUnlock()
+
+	if active != nil {
+		m.appendNodeLogActive(active, cleanNodeID, entry)
+		return
+	}
+
+	// Inactive/persisted run fallback.
+	persisted, err := m.store.GetRun(cleanRunID)
+	if err != nil || persisted == nil {
+		return
+	}
+	ns, ok := persisted.NodeStates[cleanNodeID]
+	if !ok || ns == nil {
+		return
+	}
+	norm, valid := normalizeNodeLogEntry(entry, persisted.CurrentIteration)
+	if !valid {
+		return
+	}
+	ns.Logs = appendCappedNodeLog(ns.Logs, norm)
+	persisted.UpdatedAt = norm.Timestamp
+	_ = m.store.SaveRun(persisted)
+}
+
+func (m *Manager) appendNodeLogActive(active *activeWorkflowRun, nodeID string, entry WorkflowNodeLogEntry) {
+	if active == nil || nodeID == "" {
+		return
+	}
+
+	active.mu.Lock()
+	if active.finished {
+		active.mu.Unlock()
+		return
+	}
+	st := active.run.NodeStates[nodeID]
+	if st == nil {
+		active.mu.Unlock()
+		return
+	}
+	norm, valid := normalizeNodeLogEntry(entry, active.run.CurrentIteration)
+	if !valid {
+		active.mu.Unlock()
+		return
+	}
+	st.Logs = appendCappedNodeLog(st.Logs, norm)
+	active.run.UpdatedAt = norm.Timestamp
+
+	now := time.Now()
+	elapsed := now.Sub(active.lastLogEmit)
+	if active.lastLogEmit.IsZero() || elapsed >= nodeLogEmitThrottle {
+		clearPendingLogTimerLocked(active)
+		active.mu.Unlock()
+
+		active.emitMu.Lock()
+		active.mu.Lock()
+		if active.finished {
+			active.mu.Unlock()
+			active.emitMu.Unlock()
+			return
+		}
+		snap := active.run.Clone()
+		active.mu.Unlock()
+
+		_ = m.store.SaveRun(snap)
+		m.dispatchEvent(WorkflowRunEvent{
+			Type:      EventNodeUpdated,
+			Run:       snap,
+			NodeID:    nodeID,
+			Message:   norm.Message,
+			Timestamp: norm.Timestamp,
+		})
+		active.emitMu.Unlock()
+		return
+	}
+
+	// Within throttle window: coalesce into trailing-edge flush timer.
+	active.logDirty = true
+	active.lastLogNodeID = nodeID
+	active.lastLogMessage = norm.Message
+	active.lastLogTS = norm.Timestamp
+	if active.logTimer == nil {
+		remaining := nodeLogEmitThrottle - elapsed
+		if remaining < time.Millisecond {
+			remaining = time.Millisecond
+		}
+		active.logTimer = time.AfterFunc(remaining, func() {
+			m.flushPendingLogEmit(active)
+		})
+	}
+	active.mu.Unlock()
+}
+
+func (m *Manager) flushPendingLogEmit(active *activeWorkflowRun) {
+	if active == nil {
+		return
+	}
+	active.emitMu.Lock()
+	defer active.emitMu.Unlock()
+
+	active.mu.Lock()
+	if active.finished || !active.logDirty {
+		active.logTimer = nil
+		active.mu.Unlock()
+		return
+	}
+	active.logDirty = false
+	active.logTimer = nil
+	active.lastLogEmit = time.Now()
+	nodeID := active.lastLogNodeID
+	msg := active.lastLogMessage
+	ts := active.lastLogTS
+	if ts == "" {
+		ts = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	snap := active.run.Clone()
+	active.mu.Unlock()
+
+	_ = m.store.SaveRun(snap)
+	m.dispatchEvent(WorkflowRunEvent{
+		Type:      EventNodeUpdated,
+		Run:       snap,
+		NodeID:    nodeID,
+		Message:   msg,
+		Timestamp: ts,
+	})
+}
+
+func clearPendingLogTimerLocked(active *activeWorkflowRun) {
+	active.logDirty = false
+	active.lastLogEmit = time.Now()
+	if active.logTimer != nil {
+		active.logTimer.Stop()
+		active.logTimer = nil
+	}
 }
 
 // GetRun returns the latest snapshot of runID (live if active, persisted otherwise).
@@ -344,12 +525,12 @@ func (m *Manager) StartRun(ctx context.Context, req StartRunRequest) (*WorkflowR
 	orderedNodes := TopoSortNodes(*def)
 	maxIter := def.LoopPolicy.MaxIterations
 	if req.MaxIterations > 0 {
-		maxIter = clampInt(req.MaxIterations, MinLoopIterations, MaxLoopIterations)
+		maxIter = clampIterations(req.MaxIterations)
 	}
 	if !def.LoopPolicy.Enabled {
 		maxIter = 1
 	} else {
-		maxIter = clampInt(maxIter, MinLoopIterations, MaxLoopIterations)
+		maxIter = clampIterations(maxIter)
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -444,7 +625,29 @@ func (m *Manager) SteerNode(runID, nodeID, directive string) (*WorkflowRun, erro
 		if cleanNodeID != "" {
 			ns := active.run.NodeStates[cleanNodeID]
 			ns.Reflection = appendReflectionLine(ns.Reflection, "Operator steer: "+cleanDirective)
+			if entry, ok := normalizeNodeLogEntry(WorkflowNodeLogEntry{
+				Timestamp: now,
+				Iteration: active.run.CurrentIteration,
+				Level:     LogLevelInfo,
+				Source:    "steer",
+				Message:   "Operator steer: " + cleanDirective,
+			}, active.run.CurrentIteration); ok {
+				ns.Logs = appendCappedNodeLog(ns.Logs, entry)
+			}
+		} else if curID := strings.TrimSpace(active.run.CurrentNodeID); curID != "" {
+			if ns := active.run.NodeStates[curID]; ns != nil {
+				if entry, ok := normalizeNodeLogEntry(WorkflowNodeLogEntry{
+					Timestamp: now,
+					Iteration: active.run.CurrentIteration,
+					Level:     LogLevelInfo,
+					Source:    "steer",
+					Message:   "Operator steer (broadcast): " + cleanDirective,
+				}, active.run.CurrentIteration); ok {
+					ns.Logs = appendCappedNodeLog(ns.Logs, entry)
+				}
+			}
 		}
+		clearPendingLogTimerLocked(active)
 		active.run.UpdatedAt = now
 		snap := active.run.Clone()
 		active.mu.Unlock()
@@ -476,6 +679,15 @@ func (m *Manager) SteerNode(runID, nodeID, directive string) (*WorkflowRun, erro
 			return nil, fmt.Errorf("node %q not found in run %q", cleanNodeID, cleanRunID)
 		}
 		ns.Reflection = appendReflectionLine(ns.Reflection, "Operator steer: "+cleanDirective)
+		if entry, valid := normalizeNodeLogEntry(WorkflowNodeLogEntry{
+			Timestamp: now,
+			Iteration: persisted.CurrentIteration,
+			Level:     LogLevelInfo,
+			Source:    "steer",
+			Message:   "Operator steer: " + cleanDirective,
+		}, persisted.CurrentIteration); valid {
+			ns.Logs = appendCappedNodeLog(ns.Logs, entry)
+		}
 	}
 	persisted.UpdatedAt = now
 	if err := m.store.SaveRun(persisted); err != nil {
@@ -564,7 +776,7 @@ func (m *Manager) RerunFromNode(ctx context.Context, runID, nodeID, directive st
 	if !def.LoopPolicy.Enabled {
 		maxIter = 1
 	} else {
-		maxIter = clampInt(maxIter, MinLoopIterations, MaxLoopIterations)
+		maxIter = clampIterations(maxIter)
 	}
 
 	var dirParts []string
@@ -704,9 +916,13 @@ func (m *Manager) launchRun(
 
 	go func() {
 		defer func() {
+			active.emitMu.Lock()
 			active.mu.Lock()
 			active.finished = true
+			clearPendingLogTimerLocked(active)
 			active.mu.Unlock()
+			active.emitMu.Unlock()
+
 			m.mu.Lock()
 			if m.active[run.ID] == active {
 				delete(m.active, run.ID)
@@ -755,12 +971,22 @@ func (m *Manager) executeRunLoop(
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		active.emitMu.Lock()
 		active.mu.Lock()
+		clearPendingLogTimerLocked(active)
 		if nodeID != "" {
 			if ns := active.run.NodeStates[nodeID]; ns != nil && (ns.Status == NodeStatusRunning || ns.Status == NodeStatusLooping) {
 				ns.Status = NodeStatusSkipped
 				ns.EndedAt = now
 				if ns.Error == "" {
 					ns.Error = "cancelled"
+				}
+				if entry, ok := normalizeNodeLogEntry(WorkflowNodeLogEntry{
+					Timestamp: now,
+					Iteration: active.run.CurrentIteration,
+					Level:     LogLevelWarn,
+					Source:    "runner",
+					Message:   "Node execution cancelled.",
+				}, active.run.CurrentIteration); ok {
+					ns.Logs = appendCappedNodeLog(ns.Logs, entry)
 				}
 			}
 		}
@@ -806,6 +1032,7 @@ func (m *Manager) executeRunLoop(
 			// Mark node running and emit node_updated.
 			active.emitMu.Lock()
 			active.mu.Lock()
+			clearPendingLogTimerLocked(active)
 			curIter := active.run.CurrentIteration
 			ns := active.run.NodeStates[node.ID]
 			if ns == nil {
@@ -817,6 +1044,27 @@ func (m *Manager) executeRunLoop(
 			ns.StartedAt = startTS
 			ns.EndedAt = ""
 			ns.Error = ""
+			if entry, ok := normalizeNodeLogEntry(WorkflowNodeLogEntry{
+				Timestamp: startTS,
+				Iteration: curIter,
+				Level:     LogLevelInfo,
+				Source:    "runner",
+				Message: fmt.Sprintf("Started node %q (kind=%s, role=%s, iteration %d/%d).",
+					node.Label, node.Kind, firstNonEmptyString(node.Role, "default"), curIter, active.run.MaxIterations),
+			}, curIter); ok {
+				ns.Logs = appendCappedNodeLog(ns.Logs, entry)
+			}
+			if strings.TrimSpace(nodeDirective) != "" {
+				if entry, ok := normalizeNodeLogEntry(WorkflowNodeLogEntry{
+					Timestamp: startTS,
+					Iteration: curIter,
+					Level:     LogLevelInfo,
+					Source:    "runner",
+					Message:   "Directive: " + truncateLogRunes(nodeDirective, 1200),
+				}, curIter); ok {
+					ns.Logs = appendCappedNodeLog(ns.Logs, entry)
+				}
+			}
 			active.run.Status = RunStatusRunning
 			active.run.CurrentNodeID = node.ID
 			active.run.UpdatedAt = startTS
@@ -833,12 +1081,18 @@ func (m *Manager) executeRunLoop(
 			})
 			active.emitMu.Unlock()
 
-			// Prepare node context with timeout, transient run options, and live progress hook.
+			// Prepare node context with timeout, transient run options, live progress hook, and live log hook.
 			nodeCtx := WithRunOptions(runCtx, active.opts)
 			var cancelNode context.CancelFunc
 			if node.TimeoutSec > 0 {
 				nodeCtx, cancelNode = context.WithTimeout(nodeCtx, time.Duration(node.TimeoutSec)*time.Second)
 			}
+			nodeCtx = context.WithValue(nodeCtx, nodeLogCtxKey{}, func(entry WorkflowNodeLogEntry) {
+				if entry.Iteration <= 0 {
+					entry.Iteration = curIter
+				}
+				m.appendNodeLogActive(active, node.ID, entry)
+			})
 			nodeCtx = context.WithValue(nodeCtx, nodeProgressCtxKey{}, func(upd NodeProgressUpdate) {
 				ts := time.Now().UTC().Format(time.RFC3339Nano)
 				active.emitMu.Lock()
@@ -848,6 +1102,7 @@ func (m *Manager) executeRunLoop(
 					active.emitMu.Unlock()
 					return
 				}
+				clearPendingLogTimerLocked(active)
 				st := active.run.NodeStates[node.ID]
 				if st == nil {
 					active.mu.Unlock()
@@ -923,9 +1178,10 @@ func (m *Manager) executeRunLoop(
 				}
 			}
 
-			// Update node completion state.
+			// Update node completion state and flush any throttled node logs immediately.
 			active.emitMu.Lock()
 			active.mu.Lock()
+			clearPendingLogTimerLocked(active)
 			st := active.run.NodeStates[node.ID]
 			st.Iteration = curIter
 			st.EndedAt = endTS
@@ -941,6 +1197,11 @@ func (m *Manager) executeRunLoop(
 				st.Artifacts = appendUniqueStrings(st.Artifacts, outcome.Artifacts...)
 				collectedArtifacts = appendUniqueStrings(collectedArtifacts, outcome.Artifacts...)
 			}
+			for _, rawLog := range outcome.Logs {
+				if norm, ok := normalizeNodeLogEntry(rawLog, curIter); ok {
+					st.Logs = appendCappedNodeLog(st.Logs, norm)
+				}
+			}
 			if strings.TrimSpace(outcome.Reflection) != "" {
 				st.Reflection = strings.TrimSpace(outcome.Reflection)
 			}
@@ -952,8 +1213,42 @@ func (m *Manager) executeRunLoop(
 			}
 			if outcome.Passed {
 				st.Status = NodeStatusPassed
+				msg := fmt.Sprintf("Completed node %q in %dms (evidence=%d, artifacts=%d).", node.Label, elapsedMS, st.EvidenceCount, len(st.Artifacts))
+				if st.Summary != "" {
+					msg += " Summary: " + truncateLogRunes(st.Summary, 600)
+				}
+				if entry, ok := normalizeNodeLogEntry(WorkflowNodeLogEntry{
+					Timestamp: endTS,
+					Iteration: curIter,
+					Level:     LogLevelOK,
+					Source:    "runner",
+					Message:   msg,
+				}, curIter); ok {
+					st.Logs = appendCappedNodeLog(st.Logs, entry)
+				}
 			} else {
 				st.Status = NodeStatusFailed
+				failMsg := fmt.Sprintf("Node %q failed in %dms: %s", node.Label, elapsedMS, firstNonEmptyString(st.Error, st.Summary, "execution failed"))
+				if entry, ok := normalizeNodeLogEntry(WorkflowNodeLogEntry{
+					Timestamp: endTS,
+					Iteration: curIter,
+					Level:     LogLevelError,
+					Source:    "runner",
+					Message:   failMsg,
+				}, curIter); ok {
+					st.Logs = appendCappedNodeLog(st.Logs, entry)
+				}
+				if st.Reflection != "" && !strings.EqualFold(st.Reflection, st.Error) {
+					if entry, ok := normalizeNodeLogEntry(WorkflowNodeLogEntry{
+						Timestamp: endTS,
+						Iteration: curIter,
+						Level:     LogLevelWarn,
+						Source:    "runner",
+						Message:   "Reflection: " + st.Reflection,
+					}, curIter); ok {
+						st.Logs = appendCappedNodeLog(st.Logs, entry)
+					}
+				}
 			}
 			if outcome.GoalAchieved {
 				active.run.GoalAchieved = true
@@ -987,6 +1282,18 @@ func (m *Manager) executeRunLoop(
 
 				active.emitMu.Lock()
 				active.mu.Lock()
+				clearPendingLogTimerLocked(active)
+				if trigState := active.run.NodeStates[node.ID]; trigState != nil {
+					if entry, ok := normalizeNodeLogEntry(WorkflowNodeLogEntry{
+						Timestamp: loopTS,
+						Iteration: curIter,
+						Level:     LogLevelWarn,
+						Source:    "runner",
+						Message:   fmt.Sprintf("Loop-back triggered (iter %d -> %d) to %q (reason=%s): %s", curIter, curIter+1, edge.Target, reason, failureSummary),
+					}, curIter); ok {
+						trigState.Logs = appendCappedNodeLog(trigState.Logs, entry)
+					}
+				}
 				active.run.Iterations = append(active.run.Iterations, WorkflowIterationLog{
 					Iteration:      curIter,
 					TriggerNodeID:  node.ID,
@@ -1033,6 +1340,7 @@ func (m *Manager) executeRunLoop(
 				failTS := time.Now().UTC().Format(time.RFC3339Nano)
 				active.emitMu.Lock()
 				active.mu.Lock()
+				clearPendingLogTimerLocked(active)
 				for sIdx := idx + 1; sIdx < len(orderedNodes); sIdx++ {
 					if sState := active.run.NodeStates[orderedNodes[sIdx].ID]; sState != nil && (sState.Status == NodeStatusPending || sState.Status == NodeStatusLooping) {
 						sState.Status = NodeStatusSkipped
@@ -1066,6 +1374,7 @@ func (m *Manager) executeRunLoop(
 	doneTS := time.Now().UTC().Format(time.RFC3339Nano)
 	active.emitMu.Lock()
 	active.mu.Lock()
+	clearPendingLogTimerLocked(active)
 	if !hasVerifyNode {
 		active.run.GoalAchieved = true
 	}
@@ -1276,4 +1585,76 @@ func containsCaseFold(list []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func clampIterations(v int) int {
+	return clampInt(v, MinLoopIterations, MaxAllowedIterations)
+}
+
+func normalizeNodeLogLevel(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case LogLevelInfo, LogLevelTool, LogLevelThought, LogLevelWarn, LogLevelError, LogLevelOK:
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return LogLevelInfo
+	}
+}
+
+func truncateLogRunes(s string, maxRunes int) string {
+	trimmed := strings.TrimSpace(s)
+	if maxRunes <= 0 || utf8.RuneCountInString(trimmed) <= maxRunes {
+		return trimmed
+	}
+	if maxRunes <= 3 {
+		r := []rune(trimmed)
+		return string(r[:maxRunes])
+	}
+	r := []rune(trimmed)
+	return string(r[:maxRunes-3]) + "..."
+}
+
+func normalizeNodeLogEntry(entry WorkflowNodeLogEntry, defaultIteration int) (WorkflowNodeLogEntry, bool) {
+	msg := truncateLogRunes(entry.Message, MaxNodeLogMessageRunes)
+	if msg == "" {
+		return WorkflowNodeLogEntry{}, false
+	}
+	ts := strings.TrimSpace(entry.Timestamp)
+	if ts == "" {
+		ts = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	iter := entry.Iteration
+	if iter <= 0 && defaultIteration > 0 {
+		iter = defaultIteration
+	}
+	return WorkflowNodeLogEntry{
+		Timestamp: ts,
+		Iteration: iter,
+		Level:     normalizeNodeLogLevel(entry.Level),
+		Source:    truncateLogRunes(entry.Source, 120),
+		Message:   msg,
+	}, true
+}
+
+func appendCappedNodeLog(logs []WorkflowNodeLogEntry, entry WorkflowNodeLogEntry) []WorkflowNodeLogEntry {
+	if len(logs) < MaxNodeLogEntries {
+		return append(logs, entry)
+	}
+	if len(logs) > MaxNodeLogEntries {
+		logs = capNodeLogs(logs)
+	}
+	// Preserve first MaxNodeLogHeadKeep (20) entries for startup context and newest 180 entries.
+	copy(logs[MaxNodeLogHeadKeep:], logs[MaxNodeLogHeadKeep+1:])
+	logs[len(logs)-1] = entry
+	return logs
+}
+
+func capNodeLogs(logs []WorkflowNodeLogEntry) []WorkflowNodeLogEntry {
+	if len(logs) <= MaxNodeLogEntries {
+		return logs
+	}
+	tailKeep := MaxNodeLogEntries - MaxNodeLogHeadKeep
+	out := make([]WorkflowNodeLogEntry, 0, MaxNodeLogEntries)
+	out = append(out, logs[:MaxNodeLogHeadKeep]...)
+	out = append(out, logs[len(logs)-tailKeep:]...)
+	return out
 }

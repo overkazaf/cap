@@ -114,15 +114,38 @@ const (
 
 // Workflow validation limits.
 const (
-	MinWorkflowNodes     = 1
-	MaxWorkflowNodes     = 20
-	MinLoopIterations    = 1
-	MaxLoopIterations    = 8
-	DefaultLoopMaxIter   = 3
-	DefaultNodeTimeout   = 180
-	MaxNodeTimeoutSec    = 3600
-	DefaultListRunsLimit = 50
+	MinWorkflowNodes       = 1
+	MaxWorkflowNodes       = 20
+	MinLoopIterations      = 1
+	MaxAllowedIterations   = 50
+	MaxLoopIterations      = MaxAllowedIterations
+	DefaultLoopMaxIter     = 3
+	DefaultNodeTimeout     = 180
+	MaxNodeTimeoutSec      = 3600
+	DefaultListRunsLimit   = 50
+	MaxNodeLogEntries      = 200
+	MaxNodeLogHeadKeep     = 20
+	MaxNodeLogMessageRunes = 2000
 )
+
+// Canonical WorkflowNodeLogEntry levels.
+const (
+	LogLevelInfo    = "info"
+	LogLevelTool    = "tool"
+	LogLevelThought = "thought"
+	LogLevelWarn    = "warn"
+	LogLevelError   = "error"
+	LogLevelOK      = "ok"
+)
+
+// WorkflowNodeLogEntry represents one structured live/persisted execution log line for a workflow node.
+type WorkflowNodeLogEntry struct {
+	Timestamp string `json:"timestamp"`
+	Iteration int    `json:"iteration,omitempty"`
+	Level     string `json:"level"`            // "info" | "tool" | "thought" | "warn" | "error" | "ok"
+	Source    string `json:"source,omitempty"` // e.g. "runner", "swarm", "tool:static_analyze_so", "llm", "writeup", "steer"
+	Message   string `json:"message"`
+}
 
 // WorkflowNode defines one executable step in an RE workflow graph.
 type WorkflowNode struct {
@@ -207,20 +230,21 @@ func (d WorkflowDef) Clone() WorkflowDef {
 	return cp
 }
 
-// WorkflowNodeRunState tracks runtime progress, timing, artifacts, and reflection for one node.
+// WorkflowNodeRunState tracks runtime progress, timing, artifacts, logs, and reflection for one node.
 type WorkflowNodeRunState struct {
-	NodeID        string   `json:"node_id"`
-	Status        string   `json:"status"` // "pending" | "running" | "looping" | "passed" | "failed" | "skipped"
-	Iteration     int      `json:"iteration"`
-	StartedAt     string   `json:"started_at,omitempty"`
-	EndedAt       string   `json:"ended_at,omitempty"`
-	DurationMS    int64    `json:"duration_ms"`
-	Summary       string   `json:"summary,omitempty"`
-	Error         string   `json:"error,omitempty"`
-	EvidenceCount int      `json:"evidence_count"`
-	Artifacts     []string `json:"artifacts"`
-	Reflection    string   `json:"reflection,omitempty"`
-	SwarmLaneID   string   `json:"swarm_lane_id,omitempty"`
+	NodeID        string                 `json:"node_id"`
+	Status        string                 `json:"status"` // "pending" | "running" | "looping" | "passed" | "failed" | "skipped"
+	Iteration     int                    `json:"iteration"`
+	StartedAt     string                 `json:"started_at,omitempty"`
+	EndedAt       string                 `json:"ended_at,omitempty"`
+	DurationMS    int64                  `json:"duration_ms"`
+	Summary       string                 `json:"summary,omitempty"`
+	Error         string                 `json:"error,omitempty"`
+	EvidenceCount int                    `json:"evidence_count"`
+	Artifacts     []string               `json:"artifacts"`
+	Logs          []WorkflowNodeLogEntry `json:"logs,omitempty"`
+	Reflection    string                 `json:"reflection,omitempty"`
+	SwarmLaneID   string                 `json:"swarm_lane_id,omitempty"`
 }
 
 // Clone returns a deep copy of WorkflowNodeRunState.
@@ -233,6 +257,11 @@ func (s *WorkflowNodeRunState) Clone() *WorkflowNodeRunState {
 		cp.Artifacts = append([]string(nil), s.Artifacts...)
 	} else {
 		cp.Artifacts = []string{}
+	}
+	if len(s.Logs) > 0 {
+		cp.Logs = append([]WorkflowNodeLogEntry(nil), s.Logs...)
+	} else {
+		cp.Logs = nil
 	}
 	return &cp
 }
@@ -303,11 +332,12 @@ type WorkflowRecommendation struct {
 	Builtin      bool     `json:"builtin"`
 }
 
-// RecommendRequest carries intent/platform/goal cues for RecommendWorkflowsForIntent.
+// RecommendRequest carries intent/platform/goal/target_path cues for RecommendWorkflowsForIntent.
 type RecommendRequest struct {
 	IntentKind   string `json:"intent_kind"`
 	Platform     string `json:"platform"`
 	Goal         string `json:"goal"`
+	TargetPath   string `json:"target_path,omitempty"`
 	HasHardening bool   `json:"has_hardening"`
 }
 
@@ -340,14 +370,15 @@ type WorkflowRunEvent struct {
 
 // NodeExecOutcome captures the structured result returned by NodeExecutor.ExecuteNode.
 type NodeExecOutcome struct {
-	Passed        bool     `json:"passed"`
-	GoalAchieved  bool     `json:"goal_achieved"`
-	Confidence    float64  `json:"confidence"`
-	Summary       string   `json:"summary"`
-	Error         string   `json:"error,omitempty"`
-	EvidenceCount int      `json:"evidence_count"`
-	Artifacts     []string `json:"artifacts,omitempty"`
-	Reflection    string   `json:"reflection,omitempty"`
-	SwarmLaneID   string   `json:"swarm_lane_id,omitempty"`
-	SessionID     string   `json:"session_id,omitempty"`
+	Passed        bool                   `json:"passed"`
+	GoalAchieved  bool                   `json:"goal_achieved"`
+	Confidence    float64                `json:"confidence"`
+	Summary       string                 `json:"summary"`
+	Error         string                 `json:"error,omitempty"`
+	EvidenceCount int                    `json:"evidence_count"`
+	Artifacts     []string               `json:"artifacts,omitempty"`
+	Logs          []WorkflowNodeLogEntry `json:"logs,omitempty"`
+	Reflection    string                 `json:"reflection,omitempty"`
+	SwarmLaneID   string                 `json:"swarm_lane_id,omitempty"`
+	SessionID     string                 `json:"session_id,omitempty"`
 }

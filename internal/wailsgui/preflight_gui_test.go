@@ -19,6 +19,7 @@ import (
 	"github.com/overkazaf/cap/internal/notes"
 	"github.com/overkazaf/cap/internal/pkgvault"
 	"github.com/overkazaf/cap/internal/types"
+	"github.com/overkazaf/cap/internal/workflow"
 )
 
 func TestPreflightSwarmLaunchHydratesActiveCaseAndMatchesVault(t *testing.T) {
@@ -1007,3 +1008,148 @@ func TestDiscoverPackageSourcesRPC_WiresSettingsOutboundProxyAndFDroidMirror(t *
 }
 
 func boolPtrGUI(v bool) *bool { return &v }
+
+func TestPreflightSwarmLaunchDetectedPlatformAndRecommendedWorkflow(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	tmpDir := t.TempDir()
+
+	makeFile := func(name string) string {
+		p := filepath.Join(tmpDir, name)
+		if err := os.WriteFile(p, []byte("dummy-binary"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	winExe := makeFile("ClientWin.exe")
+	macDmg := makeFile("ClientMac.dmg")
+	iosIpa := makeFile("ClientIOS.ipa")
+	miniPkg := makeFile("mini.wxapkg")
+	webHar := makeFile("capture.har")
+	andApk := makeFile("app.apk")
+
+	cases := []struct {
+		name         string
+		req          ai.PreflightLaunchRequest
+		wantPlatform string
+		wantWFID     string
+	}{
+		{
+			name: "windows goal cue",
+			req: ai.PreflightLaunchRequest{
+				Goal:              "分析 Windows PC端 exe 客户端登录签名",
+				UnbindStaleTarget: true,
+			},
+			wantPlatform: "windows",
+			wantWFID:     workflow.PresetDesktopPEASAR,
+		},
+		{
+			name: "windows bound exe fallback",
+			req: ai.PreflightLaunchRequest{
+				Goal:       "分析登录签名算法",
+				TargetPath: winExe,
+			},
+			wantPlatform: "windows",
+			wantWFID:     workflow.PresetDesktopPEASAR,
+		},
+		{
+			name: "macos bound dmg fallback",
+			req: ai.PreflightLaunchRequest{
+				Goal:       "还原请求加密逻辑",
+				TargetPath: macDmg,
+			},
+			wantPlatform: "macos",
+			wantWFID:     workflow.PresetDesktopPEASAR,
+		},
+		{
+			name: "ios goal cue",
+			req: ai.PreflightLaunchRequest{
+				Goal:              "逆向苹果版 iOS Swift 接口签名",
+				UnbindStaleTarget: true,
+			},
+			wantPlatform: "ios",
+			wantWFID:     workflow.PresetIOSMachOProtocol,
+		},
+		{
+			name: "ios bound ipa fallback",
+			req: ai.PreflightLaunchRequest{
+				Goal:       "还原登录接口协议",
+				TargetPath: iosIpa,
+			},
+			wantPlatform: "ios",
+			wantWFID:     workflow.PresetIOSMachOProtocol,
+		},
+		{
+			name: "miniapp goal cue",
+			req: ai.PreflightLaunchRequest{
+				Goal:              "解包微信小程序 wxapkg 还原签名",
+				UnbindStaleTarget: true,
+			},
+			wantPlatform: "miniapp",
+			wantWFID:     workflow.PresetMiniAppWXAPKG,
+		},
+		{
+			name: "miniapp bound wxapkg fallback",
+			req: ai.PreflightLaunchRequest{
+				Goal:       "分析接口参数加密",
+				TargetPath: miniPkg,
+			},
+			wantPlatform: "miniapp",
+			wantWFID:     workflow.PresetMiniAppWXAPKG,
+		},
+		{
+			name: "web goal cue",
+			req: ai.PreflightLaunchRequest{
+				Goal:              "分析网页版 H5 webpack js逆向 签名",
+				UnbindStaleTarget: true,
+			},
+			wantPlatform: "web",
+			wantWFID:     workflow.PresetTrafficProtocolDirect,
+		},
+		{
+			name: "web bound har fallback",
+			req: ai.PreflightLaunchRequest{
+				Goal:       "分析接口签名算法",
+				TargetPath: webHar,
+			},
+			wantPlatform: "web",
+			wantWFID:     workflow.PresetTrafficProtocolDirect,
+		},
+		{
+			name: "android bound apk fallback",
+			req: ai.PreflightLaunchRequest{
+				Goal:       "还原登录签名参数",
+				TargetPath: andApk,
+			},
+			wantPlatform: "android",
+			wantWFID:     workflow.PresetAndroidOneShotSign,
+		},
+		{
+			name: "android hardened goal cue",
+			req: ai.PreflightLaunchRequest{
+				Goal:       "这个安卓 APK 有 VMP 加固，需要 Frida hook 和 Unidbg 还原签名",
+				TargetPath: andApk,
+			},
+			wantPlatform: "android",
+			wantWFID:     workflow.PresetAndroidHardenedHybrid,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := app.PreflightSwarmLaunch(tc.req)
+			if err != nil {
+				t.Fatalf("PreflightSwarmLaunch: %v", err)
+			}
+			if res.Intent.DetectedPlatform != tc.wantPlatform {
+				t.Errorf("DetectedPlatform = %q, want %q", res.Intent.DetectedPlatform, tc.wantPlatform)
+			}
+			if res.Intent.RecommendedWorkflowID != tc.wantWFID {
+				t.Errorf("RecommendedWorkflowID = %q, want %q", res.Intent.RecommendedWorkflowID, tc.wantWFID)
+			}
+			if strings.TrimSpace(res.Intent.RecommendedWorkflowName) == "" {
+				t.Errorf("expected non-empty RecommendedWorkflowName")
+			}
+		})
+	}
+}

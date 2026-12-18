@@ -1,21 +1,86 @@
 package workflow
 
 import (
+	"net/url"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
 	"unicode"
 )
 
+var (
+	routerURLRe             = regexp.MustCompile(`https?://[^\s<>'"` + "`" + `\)\]\},;，。！？、）】》」』]+`)
+	routerReverseDNSPkgRe   = regexp.MustCompile(`\b(?:com|org|net|cn|io|me|tv|cc|app|owasp|gov|edu|de|jp|kr|uk|fr|ru|in|sg|hk|tw)\.[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)+\b`)
+	routerMacAppRe          = regexp.MustCompile(`(?i)(?:^|[\s/\\'"(\[])([A-Za-z0-9_\-]+\.app)(?:$|[\s'"\)\],.;，。！？])`)
+	routerENFetchAcquireRe  = regexp.MustCompile(`(?i)\bfetch\s+(?:the\s+)?(?:latest|newest|official|new|https?://|(?:[A-Za-z0-9_.\-]+\s+){0,3}(?:apk|xapk|apks|ipa|exe|msi|dmg|installer|package|binary|client|app|bundle|wxapkg|asar)|(?:com|org|net|cn|io|me|tv|cc|app|owasp)\.[A-Za-z0-9_.]+)`)
+	routerPlatMiniAppRe     = regexp.MustCompile(`(?i)(?:\.(?:wxapkg|ttapkg|qapkg)\b|\b(?:wxapkg|miniapp|mini-app|miniprogram|wxapp|v1mmwx)\b|微信小程序|支付宝小程序|抖音小程序|小程序|微信小游戏|app-service\.js)`)
+	routerPlatIOSRe         = regexp.MustCompile(`(?i)(?:\.(?:ipa|mobileconfig|plist|xcarchive)\b|\b(?:ipa|ios|iphone|ipad|mach-o|macho|objc|objective-c|swift|simctl|mobileconfig|plist|fairplay|class-dump)\b|苹果客户端|苹果app|苹果包|苹果版|苹果端|苹果|ios端|ios版|ios包|info\.plist)`)
+	routerPlatWindowsRe     = regexp.MustCompile(`(?i)(?:\.(?:exe|dll|msi|sys|ocx)\b|\b(?:windows|win32|win64|win10|win11|pe32|pe64|winhttp|wininet|x64dbg|exe|dll|msi)\b|pc端|pc版|电脑版|电脑客户端|windows客户端|windows版|windows端|pe文件|可执行程序)`)
+	routerPlatMacOSRe       = regexp.MustCompile(`(?i)(?:\.(?:dmg|pkg|dylib)\b|\b(?:macos|mac\s*os|osx|darwin|dmg|codesign|otool)\b|mac版|mac端|mac客户端|苹果电脑)`)
+	routerPlatDesktopRe     = regexp.MustCompile(`(?i)(?:\.(?:asar|appimage|deb|rpm)\b|\b(?:desktop|electron|asar|tauri|cef)\b|桌面端|桌面版|桌面客户端|桌面|pc客户端)`)
+	routerPlatAndroidRe     = regexp.MustCompile(`(?i)(?:\.(?:apk|xapk|apks|dex|so|aar)\b|\b(?:apk|xapk|apks|android|dex|smali|jadx|jni|unidbg|adb)\b|安卓版|安卓端|安卓|apk包)`)
+	routerPlatWebStrongRe   = regexp.MustCompile(`(?i)(?:\.(?:har|wasm)\b|\b(?:web|webapp|web\s+app|web\s+client|h5|browser\s+js|webpack|wasm|xhr|har|frontend\s+js)\b|网页版|网页端|网页|web端|h5页面|浏览器端|浏览器|前端js|前端|js逆向|网站|抓包流量|纯流量)`)
+	routerPlatWebSoftWordRe = regexp.MustCompile(`(?i)\b(?:cookie|fetch|traffic|pcap|charles|mitm|burp|curl|screenshot|screenshots)\b`)
+)
+
+// DetectPlatformHint deterministically resolves the target platform across
+// explicit goal cues (EN & ZH), explicit platform input, and targetPath file extensions.
+// Returns one of "windows", "macos", "desktop", "ios", "android", "miniapp", "web", or "".
+func DetectPlatformHint(platform, goal, targetPath string) string {
+	normPlat := normalizeRouterPlatform(platform)
+	if normPlat == "auto" {
+		normPlat = ""
+	}
+	if normPlat == "traffic" {
+		normPlat = "web"
+	}
+
+	// 1. Explicit strong platform cues in goal text (or package download URLs in goal).
+	if goalPlat, _ := detectStrongPlatformFromGoal(goal); goalPlat != "" {
+		return goalPlat
+	}
+
+	// 2. Explicit platform argument (refine generic "desktop" via targetPath extension if possible).
+	extPlat := inferRouterPlatformFromPath(targetPath)
+	if normPlat != "" {
+		if normPlat == "desktop" && (extPlat == "windows" || extPlat == "macos") {
+			return extPlat
+		}
+		return normPlat
+	}
+
+	// 3. Target file path extension fallback.
+	if extPlat != "" {
+		return extPlat
+	}
+
+	// 4. Soft web/traffic cues in goal when no explicit native platform or binary path is present.
+	if hasSoftWebGoalCue(goal) {
+		return "web"
+	}
+
+	return ""
+}
+
 // RecommendWorkflows ranks matching built-in and custom workflows based on
 // intent kind, target platform, free-text goal cues, and binary hardening hints.
 func RecommendWorkflows(defs []WorkflowDef, intentKind, platform, goal string, hasHardening bool) []WorkflowRecommendation {
+	return RecommendWorkflowsWithTarget(defs, intentKind, platform, goal, "", hasHardening)
+}
+
+// RecommendWorkflowsWithTarget ranks matching built-in and custom workflows using
+// intent kind, platform, free-text goal, optional targetPath extension cues, and hardening hints.
+// Platform alignment is the dominant #1 ranking factor so cross-platform workflows never
+// outrank the matched platform's dedicated workflow.
+func RecommendWorkflowsWithTarget(defs []WorkflowDef, intentKind, platform, goal, targetPath string, hasHardening bool) []WorkflowRecommendation {
 	if len(defs) == 0 {
 		return []WorkflowRecommendation{}
 	}
 
 	normIntent := strings.ToLower(strings.TrimSpace(intentKind))
-	normPlatform := normalizeRouterPlatform(platform)
+	detectedPlatform := DetectPlatformHint(platform, goal, targetPath)
 	lowGoal := strings.ToLower(strings.TrimSpace(goal))
 	asciiTokens := extractASCIITokens(lowGoal)
 
@@ -27,33 +92,22 @@ func RecommendWorkflows(defs []WorkflowDef, intentKind, platform, goal string, h
 		containsAnySubstring(lowGoal, "加固", "脱壳", "反调试", "动态调试", "注入", "混淆", "壳") ||
 		containsAnyToken(asciiTokens, "vmp", "ollvm", "frida", "unidbg", "qiling", "hook", "hooking", "jiagu", "secneo", "bangcle", "ijiami", "dexguard", "packed", "hardened", "anti-debug", "antidebug")
 
-	desktopCue := normPlatform == "windows" || normPlatform == "macos" || normPlatform == "desktop" ||
-		containsAnySubstring(lowGoal, "桌面", "pc端", "pc客户端", "windows端", "mac端", "pe文件", ".exe", ".dll", ".asar", ".dmg", ".msi") ||
-		containsAnyToken(asciiTokens, "exe", "pe", "asar", "electron", "windows", "win32", "win64", "macos", "darwin", "dmg", "msi", "dll", "desktop", "tauri", "cef")
-
-	iosCue := normPlatform == "ios" ||
-		containsAnySubstring(lowGoal, "苹果", ".ipa", "mach-o", "objective-c", "info.plist") ||
-		containsAnyToken(asciiTokens, "ipa", "ios", "mach-o", "macho", "objc", "swift", "plist", "iphone", "ipad", "dylib")
-
-	miniappCue := normPlatform == "miniapp" ||
-		containsAnySubstring(lowGoal, "小程序", "微信小游戏", ".wxapkg", "app-service.js") ||
-		containsAnyToken(asciiTokens, "wxapkg", "miniapp", "mini-app", "miniprogram", "wx")
-
 	goalWithoutNegatedBinary := stripNegatedBinaryPhrases(lowGoal)
 	binaryTokens := extractASCIITokens(goalWithoutNegatedBinary)
 	binaryCue := containsAnySubstring(goalWithoutNegatedBinary, "安装包", "客户端", "反编译", "二进制", ".apk", ".xapk", ".apks", ".dex", ".so", ".ipa", ".exe", ".dll", ".asar", ".dmg", ".msi", ".wxapkg") ||
 		containsAnyToken(binaryTokens, "apk", "xapk", "apks", "dex", "elf", "so", "jadx", "smali", "ipa", "mach-o", "macho", "exe", "pe", "dll", "asar", "dmg", "msi", "wxapkg")
 
-	explicitTrafficCue := normPlatform == "web" || normPlatform == "traffic" ||
-		containsAnySubstring(lowGoal, "流量", "截图", "抓包", "请求包", "数据包", "无包", "没有安装包", "无安装包", "只有流量", "只有截图") ||
+	explicitTrafficCue := detectedPlatform == "web" ||
+		containsAnySubstring(lowGoal, "流量", "截图", "抓包", "请求包", "数据包", "无包", "没有安装包", "无安装包", "只有流量", "只有截图", "纯流量", "抓包流量") ||
 		containsAnyToken(asciiTokens, "har", "pcap", "charles", "mitm", "burp", "curl", "traffic", "screenshot", "screenshots")
 
 	trafficWithoutBinaryCue := (explicitTrafficCue || normIntent == "research_only") &&
-		!binaryCue && !desktopCue && !iosCue && !miniappCue && !hardeningCue && normPlatform != "android"
-
-	androidCue := normPlatform == "android" ||
-		containsAnySubstring(goalWithoutNegatedBinary, "安卓", ".apk", ".xapk", ".apks", ".so", "jni") ||
-		containsAnyToken(binaryTokens, "android", "apk", "xapk", "apks", "dex", "jadx", "smali", "jni", "adb")
+		!binaryCue &&
+		!isDesktopPlatform(detectedPlatform) &&
+		detectedPlatform != "ios" &&
+		detectedPlatform != "miniapp" &&
+		detectedPlatform != "android" &&
+		!hardeningCue
 
 	type scoredRec struct {
 		rec      WorkflowRecommendation
@@ -70,16 +124,25 @@ func RecommendWorkflows(defs []WorkflowDef, intentKind, platform, goal string, h
 			score += 5
 		}
 
-		// 1. Platform alignment.
-		if normPlatform != "" {
-			if slices.Contains(def.Platforms, normPlatform) {
-				score += 25
-				reasons = append(reasons, "Matches target platform "+normPlatform)
-			} else if isDesktopPlatform(normPlatform) && hasAnyPlatform(def.Platforms, "windows", "macos", "desktop") {
-				score += 22
-				reasons = append(reasons, "Matches desktop platform family")
-			} else if !(trafficWithoutBinaryCue && def.Category == "traffic") {
-				score -= 15
+		// 1. Platform alignment (dominant #1 ranking factor).
+		if detectedPlatform != "" {
+			primary, supported := matchWorkflowPlatform(def, detectedPlatform)
+			switch {
+			case primary:
+				score += 60
+				reasons = append(reasons, "Matches target platform "+detectedPlatform)
+			case supported:
+				if def.Category == "writeup" {
+					score += 20
+					reasons = append(reasons, "Supports target platform "+detectedPlatform)
+				} else if def.Category == "traffic" && trafficWithoutBinaryCue {
+					score += 55
+					reasons = append(reasons, "Supports binary-free traffic analysis for "+detectedPlatform)
+				} else {
+					score += 5
+				}
+			default:
+				score -= 45
 			}
 		}
 
@@ -93,26 +156,33 @@ func RecommendWorkflows(defs []WorkflowDef, intentKind, platform, goal string, h
 		switch {
 		case writeupCue:
 			if def.ID == PresetFullREWriteup || def.Category == "writeup" || hasNodeKind(def, NodeKindREWriteup) {
-				score += 45
+				score += 75
 				reasons = append(reasons, "Includes end-to-end RE analysis and automated RE Writeup generation")
 			}
-		case desktopCue && !iosCue && !miniappCue:
+		case isDesktopPlatform(detectedPlatform):
 			if def.ID == PresetDesktopPEASAR || def.Category == "desktop" ||
 				(def.Category != "writeup" && def.Category != "traffic" && hasAnyPlatform(def.Platforms, "windows", "macos", "desktop")) {
-				score += 35
-				reasons = append(reasons, "Tailored for Desktop PE / Electron ASAR reverse engineering")
+				score += 25
+				reasons = append(reasons, "Tailored for Desktop PE / macOS / Electron ASAR reverse engineering")
 			}
-		case iosCue && !desktopCue && !miniappCue:
+		case detectedPlatform == "ios":
 			if def.ID == PresetIOSMachOProtocol || def.Category == "ios" ||
 				(def.Category != "writeup" && def.Category != "traffic" && slices.Contains(def.Platforms, "ios")) {
-				score += 35
+				score += 25
 				reasons = append(reasons, "Tailored for iOS IPA / Mach-O and ObjC-Swift protocol recovery")
 			}
-		case miniappCue:
+		case detectedPlatform == "miniapp":
 			if def.ID == PresetMiniAppWXAPKG || def.Category == "miniapp" ||
 				(def.Category != "writeup" && def.Category != "traffic" && slices.Contains(def.Platforms, "miniapp")) {
-				score += 35
+				score += 25
 				reasons = append(reasons, "Tailored for WXAPKG unpack and MiniApp JS sign recovery")
+			}
+		case detectedPlatform == "web" || trafficWithoutBinaryCue:
+			if def.ID == PresetTrafficProtocolDirect || def.Category == "traffic" {
+				score += 30
+				reasons = append(reasons, "Tailored for Web / H5 / traffic-direct protocol and signature restoration")
+			} else if hasNodeKind(def, NodeKindStaticRE) || hasNodeKind(def, NodeKindAcquirePkg) {
+				score -= 10
 			}
 		case hardeningCue:
 			if def.ID == PresetAndroidHardenedHybrid || hasNodeKinds(def, NodeKindDynamicHook, NodeKindEmulate) {
@@ -121,16 +191,9 @@ func RecommendWorkflows(defs []WorkflowDef, intentKind, platform, goal string, h
 			} else if def.ID == PresetAndroidOneShotSign {
 				score -= 8
 			}
-		case trafficWithoutBinaryCue:
-			if def.ID == PresetTrafficProtocolDirect || def.Category == "traffic" {
-				score += 40
-				reasons = append(reasons, "Binary-free traffic/screenshot CryptoLab restoration and live parity loop")
-			} else if hasNodeKind(def, NodeKindStaticRE) || hasNodeKind(def, NodeKindAcquirePkg) {
-				score -= 10
-			}
 		default:
 			// Default Android or general sign-recovery path.
-			if androidCue || normPlatform == "" {
+			if detectedPlatform == "android" || detectedPlatform == "" {
 				if def.ID == PresetAndroidOneShotSign {
 					score += 25
 					reasons = append(reasons, "Default Android static analysis, algorithm restore, and parity loop")
@@ -140,7 +203,7 @@ func RecommendWorkflows(defs []WorkflowDef, intentKind, platform, goal string, h
 			}
 		}
 
-		// 4. Custom workflow lexical match so user-tailored workflows surface cleanly.
+		// 4. Custom workflow lexical match so user-tailored workflows surface cleanly (within matching platform).
 		if !def.Builtin && lowGoal != "" {
 			matches := countGoalMatches(lowGoal, asciiTokens, def.Name+" "+def.Description+" "+def.Category)
 			if matches > 0 {
@@ -198,9 +261,151 @@ func RecommendWorkflows(defs []WorkflowDef, intentKind, platform, goal string, h
 	return recs
 }
 
+func matchWorkflowPlatform(def WorkflowDef, detectedPlatform string) (primary bool, supported bool) {
+	if detectedPlatform == "" || len(def.Platforms) == 0 {
+		return false, false
+	}
+
+	exact := slices.Contains(def.Platforms, detectedPlatform)
+	desktopMatch := isDesktopPlatform(detectedPlatform) && hasAnyPlatform(def.Platforms, "windows", "macos", "desktop")
+	webTrafficMatch := (detectedPlatform == "web" || detectedPlatform == "traffic") && hasAnyPlatform(def.Platforms, "web", "traffic")
+	if !exact && !desktopMatch && !webTrafficMatch {
+		return false, false
+	}
+
+	// Primary match: dedicated single/family platform workflow OR first-listed canonical platform.
+	if len(def.Platforms) <= 3 {
+		return true, true
+	}
+	if def.Platforms[0] == detectedPlatform {
+		return true, true
+	}
+	if (detectedPlatform == "web" || detectedPlatform == "traffic") && (def.Platforms[0] == "web" || def.Platforms[0] == "traffic" || def.Category == "traffic") {
+		return true, true
+	}
+	if isDesktopPlatform(detectedPlatform) && def.Category == "desktop" {
+		return true, true
+	}
+	return false, true
+}
+
+func detectStrongPlatformFromGoal(goal string) (string, []string) {
+	trimmed := strings.TrimSpace(goal)
+	if trimmed == "" {
+		return "", nil
+	}
+
+	// Inspect download URLs for package file extensions separately so URL hostnames like
+	// "https://web.example.com/app.apk" do not cause false web cues.
+	urls := routerURLRe.FindAllString(trimmed, -1)
+	noURLs := routerURLRe.ReplaceAllString(trimmed, " ")
+	cleanText := stripNegatedBinaryPhrases(strings.ToLower(noURLs))
+	rawNoURLs := stripNegatedBinaryPhrases(noURLs)
+
+	var found []string
+	add := func(p string) {
+		if p != "" && !slices.Contains(found, p) {
+			found = append(found, p)
+		}
+	}
+
+	// Priority order: miniapp -> ios -> windows -> macos -> desktop -> android -> web.
+	if routerPlatMiniAppRe.MatchString(cleanText) {
+		add("miniapp")
+	}
+	if routerPlatIOSRe.MatchString(cleanText) {
+		add("ios")
+	}
+	if routerPlatWindowsRe.MatchString(cleanText) {
+		add("windows")
+	}
+	if routerPlatMacOSRe.MatchString(cleanText) || hasRouterNonReverseDNSMacApp(rawNoURLs) {
+		add("macos")
+	}
+	if routerPlatDesktopRe.MatchString(cleanText) {
+		add("desktop")
+	}
+	if routerPlatAndroidRe.MatchString(cleanText) {
+		add("android")
+	}
+	if routerPlatWebStrongRe.MatchString(cleanText) {
+		add("web")
+	}
+
+	// Check URLs for package file extensions.
+	for _, rawURL := range urls {
+		if parsed, err := url.Parse(strings.TrimRight(rawURL, ".,;:!?)]}>\"'")); err == nil && parsed != nil {
+			if extPlat := inferRouterPlatformFromPath(parsed.Path); extPlat != "" {
+				add(extPlat)
+			}
+		}
+	}
+
+	if len(found) == 0 {
+		return "", nil
+	}
+	return found[0], found
+}
+
+func hasSoftWebGoalCue(goal string) bool {
+	trimmed := strings.TrimSpace(goal)
+	if trimmed == "" {
+		return false
+	}
+	noURLs := routerURLRe.ReplaceAllString(trimmed, " ")
+	low := strings.ToLower(noURLs)
+	if containsAnySubstring(low, "流量", "抓包", "截图", "请求包", "数据包", "无包", "没有安装包", "无安装包", "只有流量", "只有截图") {
+		return true
+	}
+	strippedFetchAcquire := routerENFetchAcquireRe.ReplaceAllString(noURLs, " ")
+	return routerPlatWebSoftWordRe.MatchString(strippedFetchAcquire)
+}
+
+func hasRouterNonReverseDNSMacApp(text string) bool {
+	matches := routerMacAppRe.FindAllStringSubmatch(text, -1)
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		tok := strings.TrimSpace(m[1])
+		if routerReverseDNSPkgRe.MatchString(tok) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func inferRouterPlatformFromPath(targetPath string) string {
+	trimmed := strings.TrimSpace(targetPath)
+	if trimmed == "" {
+		return ""
+	}
+	ext := strings.ToLower(strings.TrimSpace(filepath.Ext(trimmed)))
+	switch ext {
+	case ".exe", ".dll", ".msi", ".sys", ".ocx":
+		return "windows"
+	case ".app", ".dmg", ".pkg", ".dylib":
+		return "macos"
+	case ".asar", ".appimage", ".deb", ".rpm":
+		return "desktop"
+	case ".ipa", ".xcarchive":
+		return "ios"
+	case ".wxapkg", ".ttapkg", ".qapkg":
+		return "miniapp"
+	case ".har", ".wasm", ".html", ".htm", ".js", ".mjs", ".cjs":
+		return "web"
+	case ".apk", ".xapk", ".apks", ".so", ".dex", ".aar":
+		return "android"
+	default:
+		return ""
+	}
+}
+
 func stripNegatedBinaryPhrases(lowGoal string) string {
 	negations := []string{
 		"没有安装包", "无安装包", "不提供安装包", "没有apk", "无apk", "不分析apk", "不拆包",
+		"没有ipa", "无ipa", "没有exe", "无exe",
 		"without apk", "no apk", "without binary", "no binary", "without package", "no package",
 		"binary-free", "binary free",
 	}
@@ -215,20 +420,18 @@ func normalizeRouterPlatform(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "android", "apk", "xapk", "apks":
 		return "android"
-	case "win", "win32", "win64", "windows", "pe", "exe":
+	case "win", "win32", "win64", "win10", "win11", "windows", "pe", "pe32", "pe64", "exe", "dll", "msi":
 		return "windows"
-	case "mac", "macos", "osx", "darwin", "dmg":
+	case "mac", "macos", "mac os", "osx", "darwin", "dmg", "pkg":
 		return "macos"
-	case "desktop", "electron", "asar", "pc":
+	case "desktop", "electron", "asar", "pc", "linux":
 		return "desktop"
 	case "ios", "ipa", "iphone", "ipad", "macho", "mach-o":
 		return "ios"
-	case "miniapp", "mini-app", "miniprogram", "wxapkg", "wechat-miniapp":
+	case "miniapp", "mini-app", "miniprogram", "wxapkg", "wxapp", "wechat-miniapp":
 		return "miniapp"
-	case "web", "http", "https":
+	case "web", "h5", "http", "https", "browser", "js", "traffic", "har", "pcap", "protocol":
 		return "web"
-	case "traffic", "har", "pcap", "protocol":
-		return "traffic"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}

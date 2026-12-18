@@ -132,14 +132,24 @@ func TestValidateWorkflowRejectsInvalidInputsAndClampsLoopPolicy(t *testing.T) {
 		}
 	}
 
-	// Valid + clamp MaxIterations > 8 down to 8.
-	d := base()
-	d.LoopPolicy.MaxIterations = 42
-	if err := ValidateWorkflow(&d); err != nil {
-		t.Fatalf("expected valid def, got %v", err)
+	// Valid MaxIterations = 50 (MaxAllowedIterations) is accepted without clamping down.
+	if MaxAllowedIterations != 50 || MaxLoopIterations != 50 {
+		t.Fatalf("expected MaxAllowedIterations == MaxLoopIterations == 50, got %d / %d", MaxAllowedIterations, MaxLoopIterations)
 	}
-	if d.LoopPolicy.MaxIterations != MaxLoopIterations {
-		t.Fatalf("expected MaxIterations clamped to %d, got %d", MaxLoopIterations, d.LoopPolicy.MaxIterations)
+	d := base()
+	d.LoopPolicy.MaxIterations = 50
+	if err := ValidateWorkflow(&d); err != nil {
+		t.Fatalf("expected MaxIterations=50 to be valid, got %v", err)
+	}
+	if d.LoopPolicy.MaxIterations != 50 {
+		t.Fatalf("expected MaxIterations=50 preserved, got %d", d.LoopPolicy.MaxIterations)
+	}
+
+	// MaxIterations = 51 exceeds MaxAllowedIterations (50) and must be rejected.
+	dOver := base()
+	dOver.LoopPolicy.MaxIterations = 51
+	if err := ValidateWorkflow(&dOver); err == nil {
+		t.Fatalf("expected MaxIterations=51 to be rejected by ValidateWorkflow")
 	}
 
 	// Clamp negative MaxIterations to 1.
@@ -1178,4 +1188,381 @@ func TestRouterMatchesFullREWriteupPreset(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWorkflowNodeLogsAppendCapThrottleAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+
+	var evMu sync.Mutex
+	var nodeUpdatedEvents []WorkflowRunEvent
+	emit := func(ev WorkflowRunEvent) {
+		if ev.Type == EventNodeUpdated {
+			evMu.Lock()
+			nodeUpdatedEvents = append(nodeUpdatedEvents, ev)
+			evMu.Unlock()
+		}
+	}
+
+	var mgr *Manager
+	var err error
+	longMsg := strings.Repeat("A", MaxNodeLogMessageRunes+250)
+
+	executor := NodeExecutorFunc(func(ctx context.Context, run *WorkflowRun, node WorkflowNode, iteration int, feedbackDirective string) (NodeExecOutcome, error) {
+		switch node.ID {
+		case "step1":
+			// Concurrent live log appends via both ReportNodeLog and mgr.AppendNodeLog.
+			ReportNodeLog(ctx, LogLevelThought, "swarm", "Planning static inspection")
+			ReportNodeLog(ctx, LogLevelTool, "tool:static_analyze_so", "Found JNI_OnLoad at 0x1234")
+			ReportNodeLog(ctx, LogLevelInfo, "llm", longMsg)
+
+			var wg sync.WaitGroup
+			for g := 0; g < 4; g++ {
+				wg.Add(1)
+				go func(gid int) {
+					defer wg.Done()
+					for j := 0; j < 10; j++ {
+						mgr.AppendNodeLog(run.ID, node.ID, WorkflowNodeLogEntry{
+							Level:   LogLevelInfo,
+							Source:  "worker",
+							Message: "concurrent-entry",
+						})
+					}
+				}(g)
+			}
+			wg.Wait()
+			return NodeExecOutcome{
+				Passed:        true,
+				Summary:       "step1 complete",
+				EvidenceCount: 2,
+				Artifacts:     []string{"out/step1.txt"},
+				Logs: []WorkflowNodeLogEntry{
+					{Level: LogLevelOK, Source: "outcome", Message: "Direct outcome log preserved"},
+				},
+			}, nil
+
+		case "step2":
+			// Emit 240 logs to prove cap = 200 (first 20 + newest 180).
+			for i := 1; i <= 240; i++ {
+				ReportNodeLog(ctx, LogLevelInfo, "burst", "burst-line-"+itoaForTest(i))
+			}
+			return NodeExecOutcome{
+				Passed:       true,
+				GoalAchieved: true,
+				Summary:      "step2 complete",
+			}, nil
+		default:
+			return NodeExecOutcome{Passed: true}, nil
+		}
+	})
+
+	mgr, err = NewManager(dir, executor, emit)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer mgr.Shutdown()
+
+	def, err := mgr.SaveWorkflow(WorkflowDef{
+		Name: "Log Cap And Persistence Test",
+		LoopPolicy: WorkflowLoopPolicy{
+			Enabled:       true,
+			MaxIterations: 50,
+		},
+		Nodes: []WorkflowNode{
+			{ID: "step1", Kind: NodeKindStaticRE, Label: "Step One", Role: "static-analyst", X: 60, Y: 140},
+			{ID: "step2", Kind: NodeKindVerifyParity, Label: "Step Two", Role: "algo-restorer", X: 340, Y: 140},
+		},
+		Edges: []WorkflowEdge{
+			{ID: "e1", Source: "step1", Target: "step2", Kind: EdgeKindForward},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveWorkflow(max_iter=50): %v", err)
+	}
+	if def.LoopPolicy.MaxIterations != 50 {
+		t.Fatalf("saved def MaxIterations = %d, want 50", def.LoopPolicy.MaxIterations)
+	}
+
+	// Start with MaxIterations=75 -> clamped to 50.
+	started, err := mgr.StartRun(context.Background(), StartRunRequest{
+		WorkflowID:    def.ID,
+		Goal:          "Verify per-node logs and 50 iteration cap",
+		MaxIterations: 75,
+	})
+	if err != nil {
+		t.Fatalf("StartRun: %v", err)
+	}
+	if started.MaxIterations != MaxAllowedIterations {
+		t.Fatalf("started.MaxIterations = %d, want %d", started.MaxIterations, MaxAllowedIterations)
+	}
+
+	finalRun, done := mgr.WaitRun(started.ID, 5*time.Second)
+	if !done || finalRun.Status != RunStatusCompleted {
+		t.Fatalf("expected completed run, done=%v run=%+v", done, finalRun)
+	}
+
+	// 1. Verify step1 logs include runner start, thought, tool, truncated long message, outcome log, and runner completion.
+	s1 := finalRun.NodeStates["step1"]
+	if s1 == nil || len(s1.Logs) < 45 {
+		t.Fatalf("expected rich logs on step1, got %d entries", len(s1.Logs))
+	}
+	var sawRunnerStart, sawThought, sawTool, sawTruncated, sawOutcomeLog, sawRunnerDone bool
+	for _, entry := range s1.Logs {
+		if containsGraphicalEmoji(entry.Message) || containsGraphicalEmoji(entry.Source) {
+			t.Errorf("log entry contains forbidden emoji: %+v", entry)
+		}
+		if len([]rune(entry.Message)) > MaxNodeLogMessageRunes {
+			t.Errorf("log entry exceeds %d runes: got %d", MaxNodeLogMessageRunes, len([]rune(entry.Message)))
+		}
+		if entry.Source == "runner" && strings.Contains(entry.Message, "Started node") {
+			sawRunnerStart = true
+		}
+		if entry.Level == LogLevelThought && strings.Contains(entry.Message, "Planning static inspection") {
+			sawThought = true
+		}
+		if entry.Level == LogLevelTool && entry.Source == "tool:static_analyze_so" {
+			sawTool = true
+		}
+		if entry.Source == "llm" && len([]rune(entry.Message)) == MaxNodeLogMessageRunes && strings.HasSuffix(entry.Message, "...") {
+			sawTruncated = true
+		}
+		if entry.Source == "outcome" && entry.Message == "Direct outcome log preserved" {
+			sawOutcomeLog = true
+		}
+		if entry.Source == "runner" && entry.Level == LogLevelOK && strings.Contains(entry.Message, "Completed node") {
+			sawRunnerDone = true
+		}
+	}
+	if !sawRunnerStart || !sawThought || !sawTool || !sawTruncated || !sawOutcomeLog || !sawRunnerDone {
+		t.Fatalf("missing expected log entries on step1: start=%v thought=%v tool=%v trunc=%v outcome=%v done=%v",
+			sawRunnerStart, sawThought, sawTool, sawTruncated, sawOutcomeLog, sawRunnerDone)
+	}
+
+	// 2. Verify step2 log cap = 200 preserving first 20 head entries (including runner start) + newest 180 entries (including burst-line-240 and runner completion).
+	s2 := finalRun.NodeStates["step2"]
+	if s2 == nil || len(s2.Logs) != MaxNodeLogEntries {
+		t.Fatalf("expected step2 logs capped at %d, got %d", MaxNodeLogEntries, len(s2.Logs))
+	}
+	if s2.Logs[0].Source != "runner" || !strings.Contains(s2.Logs[0].Message, "Started node") {
+		t.Fatalf("expected head[0] to retain runner start context, got %+v", s2.Logs[0])
+	}
+	if s2.Logs[1].Message != "burst-line-1" || s2.Logs[MaxNodeLogHeadKeep-1].Message != "burst-line-19" {
+		t.Fatalf("expected first 20 head entries preserved, got [1]=%q [%d]=%q",
+			s2.Logs[1].Message, MaxNodeLogHeadKeep-1, s2.Logs[MaxNodeLogHeadKeep-1].Message)
+	}
+	lastLog := s2.Logs[len(s2.Logs)-1]
+	prevLog := s2.Logs[len(s2.Logs)-2]
+	if lastLog.Source != "runner" || lastLog.Level != LogLevelOK {
+		t.Fatalf("expected newest entry to be runner completion, got %+v", lastLog)
+	}
+	if prevLog.Message != "burst-line-240" {
+		t.Fatalf("expected newest burst line burst-line-240 preserved, got %+v", prevLog)
+	}
+
+	// 3. Verify burst logs were throttled cleanly (far fewer than 240 node_updated events emitted).
+	evMu.Lock()
+	evCount := len(nodeUpdatedEvents)
+	evMu.Unlock()
+	if evCount == 0 || evCount > 80 {
+		t.Fatalf("expected throttled node_updated event count in (0, 80], got %d", evCount)
+	}
+
+	// 4. Verify AppendNodeLog on inactive persisted run + disk reload preserves logs cleanly.
+	mgr.AppendNodeLog(finalRun.ID, "step1", WorkflowNodeLogEntry{
+		Level:   LogLevelWarn,
+		Source:  "audit",
+		Message: "Post-run audit note",
+	})
+	reloaded, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("reload NewStore: %v", err)
+	}
+	persistedRun, err := reloaded.GetRun(finalRun.ID)
+	if err != nil {
+		t.Fatalf("GetRun after reload: %v", err)
+	}
+	if len(persistedRun.NodeStates["step2"].Logs) != MaxNodeLogEntries {
+		t.Fatalf("expected %d persisted logs on step2 after reload, got %d", MaxNodeLogEntries, len(persistedRun.NodeStates["step2"].Logs))
+	}
+	var sawAudit bool
+	for _, entry := range persistedRun.NodeStates["step1"].Logs {
+		if entry.Source == "audit" && entry.Message == "Post-run audit note" {
+			sawAudit = true
+		}
+	}
+	if !sawAudit {
+		t.Fatalf("expected post-run audit log persisted and reloaded cleanly")
+	}
+}
+
+func TestWorkflowPlatformFirstRoutingAllSixPlatformsAndExtensions(t *testing.T) {
+	defs := BuiltinPresets()
+
+	cases := []struct {
+		name         string
+		intentKind   string
+		platform     string
+		goal         string
+		targetPath   string
+		hasHardening bool
+		wantPlatform string
+		wantTopID    string
+	}{
+		{
+			name:         "windows zh pc端 exe",
+			intentKind:   "analyze_existing",
+			goal:         "分析电脑版 PC端 win64 客户端签名",
+			wantPlatform: "windows",
+			wantTopID:    PresetDesktopPEASAR,
+		},
+		{
+			name:         "windows x64dbg winhttp",
+			intentKind:   "analyze_existing",
+			goal:         "Reverse WinHTTP request signing using x64dbg on win11",
+			wantPlatform: "windows",
+			wantTopID:    PresetDesktopPEASAR,
+		},
+		{
+			name:         "windows extension fallback .exe",
+			intentKind:   "analyze_existing",
+			goal:         "还原登录签名算法",
+			targetPath:   "/tmp/DemoClient.exe",
+			wantPlatform: "windows",
+			wantTopID:    PresetDesktopPEASAR,
+		},
+		{
+			name:         "macos zh mac版 dmg",
+			intentKind:   "analyze_existing",
+			goal:         "分析 Mac版 客户端 otool 和 codesign 签名逻辑",
+			wantPlatform: "macos",
+			wantTopID:    PresetDesktopPEASAR,
+		},
+		{
+			name:         "macos extension fallback .dmg",
+			intentKind:   "analyze_existing",
+			goal:         "还原请求加密逻辑",
+			targetPath:   "/tmp/Client.dmg",
+			wantPlatform: "macos",
+			wantTopID:    PresetDesktopPEASAR,
+		},
+		{
+			name:         "desktop electron asar extension fallback",
+			intentKind:   "analyze_existing",
+			goal:         "还原加密参数",
+			targetPath:   "/tmp/app.asar",
+			wantPlatform: "desktop",
+			wantTopID:    PresetDesktopPEASAR,
+		},
+		{
+			name:         "ios zh 苹果版 swift",
+			intentKind:   "analyze_existing",
+			goal:         "逆向苹果版 iPhone 应用的 Swift 登录签名",
+			wantPlatform: "ios",
+			wantTopID:    PresetIOSMachOProtocol,
+		},
+		{
+			name:         "ios extension fallback .ipa",
+			intentKind:   "analyze_existing",
+			goal:         "还原请求签名",
+			targetPath:   "/tmp/App.ipa",
+			wantPlatform: "ios",
+			wantTopID:    PresetIOSMachOProtocol,
+		},
+		{
+			name:         "ios with hardening cue still picks ios workflow over android hardened",
+			intentKind:   "analyze_existing",
+			platform:     "ios",
+			goal:         "分析 iOS ipa 有混淆需要 Frida hook 还原签名",
+			hasHardening: true,
+			wantPlatform: "ios",
+			wantTopID:    PresetIOSMachOProtocol,
+		},
+		{
+			name:         "miniapp zh 支付宝小程序",
+			intentKind:   "analyze_existing",
+			goal:         "分析支付宝小程序的请求签名逻辑",
+			wantPlatform: "miniapp",
+			wantTopID:    PresetMiniAppWXAPKG,
+		},
+		{
+			name:         "miniapp extension fallback .wxapkg",
+			intentKind:   "analyze_existing",
+			goal:         "还原接口签名",
+			targetPath:   "/tmp/app.wxapkg",
+			wantPlatform: "miniapp",
+			wantTopID:    PresetMiniAppWXAPKG,
+		},
+		{
+			name:         "web zh 网页版 H5 webpack js逆向",
+			intentKind:   "analyze_existing",
+			goal:         "分析网页版 H5 webpack js逆向 签名参数",
+			wantPlatform: "web",
+			wantTopID:    PresetTrafficProtocolDirect,
+		},
+		{
+			name:         "web extension fallback .har",
+			intentKind:   "analyze_existing",
+			goal:         "还原请求签名",
+			targetPath:   "/tmp/capture.har",
+			wantPlatform: "web",
+			wantTopID:    PresetTrafficProtocolDirect,
+		},
+		{
+			name:         "web xhr fetch cookie without target",
+			intentKind:   "analyze_existing",
+			goal:         "Reverse xhr fetch cookie signature algorithm",
+			wantPlatform: "web",
+			wantTopID:    PresetTrafficProtocolDirect,
+		},
+		{
+			name:         "android zh 安卓版 jadx",
+			intentKind:   "analyze_existing",
+			goal:         "分析安卓版客户端 jadx 反编译登录签名",
+			wantPlatform: "android",
+			wantTopID:    PresetAndroidOneShotSign,
+		},
+		{
+			name:         "android extension fallback .so with hardening",
+			intentKind:   "analyze_existing",
+			goal:         "这个加固库需要 unidbg 还原签名",
+			targetPath:   "/tmp/libsign.so",
+			wantPlatform: "android",
+			wantTopID:    PresetAndroidHardenedHybrid,
+		},
+		{
+			name:         "goal platform overrides stale android targetPath",
+			intentKind:   "analyze_existing",
+			platform:     "android",
+			goal:         "分析微信小程序 wxapkg 签名",
+			targetPath:   "/tmp/stale.apk",
+			wantPlatform: "miniapp",
+			wantTopID:    PresetMiniAppWXAPKG,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotPlat := DetectPlatformHint(tc.platform, tc.goal, tc.targetPath)
+			if gotPlat != tc.wantPlatform {
+				t.Errorf("DetectPlatformHint(%q, %q, %q) = %q, want %q", tc.platform, tc.goal, tc.targetPath, gotPlat, tc.wantPlatform)
+			}
+			recs := RecommendWorkflowsWithTarget(defs, tc.intentKind, tc.platform, tc.goal, tc.targetPath, tc.hasHardening)
+			if len(recs) == 0 || recs[0].WorkflowID != tc.wantTopID {
+				t.Fatalf("top workflow = %+v, want %s", recs[0], tc.wantTopID)
+			}
+		})
+	}
+}
+
+func itoaForTest(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var digits [20]byte
+	i := len(digits)
+	for n > 0 {
+		i--
+		digits[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(digits[i:])
 }

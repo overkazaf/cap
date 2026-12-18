@@ -916,3 +916,256 @@ func TestWorkflowWriteupMarkdownHandlesNilRun(t *testing.T) {
 		t.Fatalf("expected fallback run ID in nil-run markdown writeup, got:\n%s", md)
 	}
 }
+
+func TestWorkflowGUILiveNodeLogsSwarmToolsPromptAndWriteup(t *testing.T) {
+	app := newTestAIAgentApp(t)
+	defer app.Shutdown(context.Background())
+
+	demoPE := filepath.Join(t.TempDir(), "DemoSigner.exe")
+	if err := os.WriteFile(demoPE, []byte("MZ\x90\x00dummy-pe-binary"), 0o600); err != nil {
+		t.Fatalf("write demo PE: %v", err)
+	}
+
+	reCase, err := app.UpsertRECase(notes.UpsertCaseRequest{
+		Name:        "Windows PE Live Log Case",
+		PackageName: "demo-signer-win",
+	})
+	if err != nil {
+		t.Fatalf("UpsertRECase: %v", err)
+	}
+
+	// Mock LLM: step 1 of static_re invokes workspace_file tool; step 2 finishes with blackboard finding;
+	// direct_llm prompt_node returns PASS_TOKEN; writeup engine returns Markdown.
+	var staticStep atomic.Int32
+	srvURL := startGUILocalMockServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		var sysPrompt string
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				sysPrompt += m.Content + "\n"
+			}
+		}
+
+		role := detectSwarmRoleForGUITest(sysPrompt)
+		var content string
+		switch {
+		case strings.Contains(sysPrompt, "OUTPUT FORMAT CONTRACT (markdown)"):
+			content = "# Windows PE Signer Writeup\n\nRecovered WinHTTP signing routine in `DemoSigner.exe`.\n"
+		case role == ai.SwarmRoleStatic:
+			step := staticStep.Add(1)
+			if step == 1 {
+				raw, _ := json.Marshal(map[string]any{
+					"thought":   "List workspace files before static PE inspection",
+					"plan":      "Call workspace_file list",
+					"action":    "call_tool",
+					"tool":      "workspace_file",
+					"tool_args": map[string]any{"action": "list"},
+				})
+				content = string(raw)
+			} else {
+				raw, _ := json.Marshal(map[string]any{
+					"thought":      "Static PE inspection complete",
+					"plan":         "Publish finding to blackboard and finish",
+					"action":       "finish",
+					"summary":      "Located WinHTTP sign helper in DemoSigner.exe",
+					"key_findings": []string{"DemoSigner.exe uses WinHTTP HMAC-SHA256"},
+					"verdict":      "confirmed",
+					"confidence":   0.94,
+					"blackboard": []map[string]any{
+						{
+							"kind":     "symbol",
+							"title":    "WinHTTPSign",
+							"value":    "0x140004200",
+							"evidence": "PE export table",
+							"verified": true,
+						},
+					},
+				})
+				content = string(raw)
+			}
+		default:
+			content = "Summary of DemoSigner.exe WinHTTP signing. Gate token: PASS_TOKEN."
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":    "chatcmpl-live-logs",
+			"model": "mock-log-model",
+			"choices": []map[string]any{
+				{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": content}},
+			},
+			"usage": map[string]any{"prompt_tokens": 25, "completion_tokens": 20, "total_tokens": 45},
+		})
+	}))
+
+	if _, err := app.UpsertAIProfile(ai.ProviderConfig{
+		ID:       "wf-log-prof",
+		Name:     "Workflow Live Logs Mock",
+		Provider: ai.ProviderOpenAICompat,
+		BaseURL:  srvURL + "/v1",
+		APIKey:   "sk-live-log-secret",
+		Model:    "mock-log-model",
+		Enabled:  true,
+	}); err != nil {
+		t.Fatalf("UpsertAIProfile: %v", err)
+	}
+	if err := app.SetActiveAIProfile("wf-log-prof"); err != nil {
+		t.Fatalf("SetActiveAIProfile: %v", err)
+	}
+
+	def, err := app.SaveWorkflow(workflow.WorkflowDef{
+		Name:        "Full Live Logs Pipeline",
+		Description: "Exercises intent_gate, acquire_pkg, intel_search, static_re (with tool call), prompt_node, and re_writeup logs",
+		Category:    "desktop",
+		Platforms:   []string{"windows", "desktop"},
+		LoopPolicy: workflow.WorkflowLoopPolicy{
+			Enabled:       true,
+			MaxIterations: 50,
+		},
+		Nodes: []workflow.WorkflowNode{
+			{ID: "gate", Kind: workflow.NodeKindIntentGate, Label: "Intent Gate", Role: "coordinator", X: 60, Y: 140},
+			{ID: "pkg", Kind: workflow.NodeKindAcquirePkg, Label: "Acquire PE", Role: ai.SwarmRoleStatic, X: 340, Y: 140},
+			{ID: "intel", Kind: workflow.NodeKindIntelSearch, Label: "Intel Scout", Role: ai.SwarmRoleStatic, AllowIntel: false, X: 620, Y: 140},
+			{ID: "static", Kind: workflow.NodeKindStaticRE, Label: "Static PE", Role: ai.SwarmRoleStatic, X: 900, Y: 140},
+			{
+				ID:     "prompt",
+				Kind:   workflow.NodeKindPrompt,
+				Label:  "Prompt Check",
+				Role:   "coordinator",
+				Prompt: "Summarize {{goal}} on {{platform}} ({{target_path}})",
+				X:      1180,
+				Y:      140,
+				Config: map[string]any{
+					"exec_mode":       "direct_llm",
+					"output_format":   "markdown",
+					"require_keyword": "PASS_TOKEN",
+				},
+			},
+			{
+				ID:     "writeup",
+				Kind:   workflow.NodeKindREWriteup,
+				Label:  "RE Writeup",
+				Role:   "coordinator",
+				Prompt: "Produce Windows PE writeup.",
+				X:      1460,
+				Y:      140,
+				Config: map[string]any{
+					"format":           "markdown",
+					"include_evidence": true,
+					"save_to_notes":    true,
+				},
+			},
+		},
+		Edges: []workflow.WorkflowEdge{
+			{ID: "e1", Source: "gate", Target: "pkg", Kind: workflow.EdgeKindForward},
+			{ID: "e2", Source: "pkg", Target: "intel", Kind: workflow.EdgeKindForward},
+			{ID: "e3", Source: "intel", Target: "static", Kind: workflow.EdgeKindForward},
+			{ID: "e4", Source: "static", Target: "prompt", Kind: workflow.EdgeKindForward},
+			{ID: "e5", Source: "prompt", Target: "writeup", Kind: workflow.EdgeKindForward},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveWorkflow: %v", err)
+	}
+
+	started, err := app.StartWorkflowRun(workflow.StartRunRequest{
+		WorkflowID:    def.ID,
+		Goal:          "分析 DemoSigner.exe 登录签名",
+		CaseID:        reCase.ID,
+		TargetPath:    demoPE,
+		MaxIterations: 99, // clamped to 50
+	})
+	if err != nil {
+		t.Fatalf("StartWorkflowRun: %v", err)
+	}
+	if started.MaxIterations != workflow.MaxAllowedIterations {
+		t.Fatalf("started.MaxIterations = %d, want %d", started.MaxIterations, workflow.MaxAllowedIterations)
+	}
+	if started.Platform != "windows" {
+		t.Fatalf("expected auto-inferred run.Platform=windows from DemoSigner.exe, got %q", started.Platform)
+	}
+
+	mgr, _ := app.ensureWorkflowManager()
+	finalRun, done := mgr.WaitRun(started.ID, 15*time.Second)
+	if !done || finalRun.Status != workflow.RunStatusCompleted {
+		raw, _ := json.MarshalIndent(finalRun, "", "  ")
+		t.Fatalf("expected completed run, done=%v run=%s", done, string(raw))
+	}
+
+	hasLog := func(nodeID, wantLevel, wantSourcePrefix, wantSubstr string) bool {
+		st := finalRun.NodeStates[nodeID]
+		if st == nil {
+			return false
+		}
+		for _, entry := range st.Logs {
+			if wantLevel != "" && entry.Level != wantLevel {
+				continue
+			}
+			if wantSourcePrefix != "" && !strings.HasPrefix(entry.Source, wantSourcePrefix) {
+				continue
+			}
+			if wantSubstr != "" && !strings.Contains(entry.Message, wantSubstr) {
+				continue
+			}
+			return true
+		}
+		return false
+	}
+
+	// Verify EVERY executed node captured real structured logs.
+	if !hasLog("gate", workflow.LogLevelInfo, "preflight", "detected_platform=windows") {
+		t.Errorf("gate missing preflight detected_platform log: %+v", finalRun.NodeStates["gate"].Logs)
+	}
+	if !hasLog("pkg", workflow.LogLevelOK, "pkg", "[PE]") {
+		t.Errorf("pkg missing PE inspection log: %+v", finalRun.NodeStates["pkg"].Logs)
+	}
+	if !hasLog("intel", workflow.LogLevelInfo, "intel", "skipped") {
+		t.Errorf("intel missing policy skip log: %+v", finalRun.NodeStates["intel"].Logs)
+	}
+	if !hasLog("static", workflow.LogLevelThought, "swarm", "") {
+		t.Errorf("static missing swarm thought log: %+v", finalRun.NodeStates["static"].Logs)
+	}
+	if !hasLog("static", workflow.LogLevelTool, "tool:workspace_file", "workspace_file") {
+		t.Errorf("static missing tool:workspace_file live log: %+v", finalRun.NodeStates["static"].Logs)
+	}
+	if !hasLog("static", workflow.LogLevelOK, "swarm", "WinHTTPSign") {
+		t.Errorf("static missing verified blackboard log: %+v", finalRun.NodeStates["static"].Logs)
+	}
+	if !hasLog("prompt", workflow.LogLevelInfo, "llm", "Rendered prompt preview") ||
+		!hasLog("prompt", workflow.LogLevelOK, "llm", "PASS_TOKEN") {
+		t.Errorf("prompt missing rendered preview or pass-gate log: %+v", finalRun.NodeStates["prompt"].Logs)
+	}
+	if !hasLog("writeup", workflow.LogLevelOK, "writeup", "Saved Markdown artifact") ||
+		!hasLog("writeup", workflow.LogLevelOK, "writeup", "Saved writeup to Case Notes") {
+		t.Errorf("writeup missing artifact or Case Notes log: %+v", finalRun.NodeStates["writeup"].Logs)
+	}
+
+	// Verify logs persist on disk and return via GetWorkflowRun.
+	persisted, err := app.GetWorkflowRun(finalRun.ID)
+	if err != nil {
+		t.Fatalf("GetWorkflowRun: %v", err)
+	}
+	if len(persisted.NodeStates["static"].Logs) == 0 || len(persisted.NodeStates["writeup"].Logs) == 0 {
+		t.Fatalf("expected persisted logs on static and writeup nodes")
+	}
+
+	// Verify RecommendWorkflowsForIntent supports TargetPath extension detection.
+	recs, err := app.RecommendWorkflowsForIntent(workflow.RecommendRequest{
+		IntentKind: "analyze_existing",
+		Goal:       "还原登录签名",
+		TargetPath: demoPE,
+	})
+	if err != nil || len(recs) == 0 {
+		t.Fatalf("RecommendWorkflowsForIntent(exe): err=%v recs=%+v", err, recs)
+	}
+	if recs[0].WorkflowID != workflow.PresetDesktopPEASAR && recs[0].WorkflowID != def.ID {
+		t.Fatalf("expected desktop workflow top for .exe target_path, got %+v", recs[0])
+	}
+}

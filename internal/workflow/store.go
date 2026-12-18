@@ -55,7 +55,7 @@ func IsValidWorkflowID(id string) bool {
 //   - 1..20 nodes with unique, valid IDs, valid WorkflowNodeKind, and non-empty labels
 //   - edges reference valid source and target node IDs
 //   - no self-edge on forward edges
-//   - LoopPolicy.MaxIterations clamped to 1..8
+//   - LoopPolicy.MaxIterations within 1..MaxAllowedIterations (50); values > 50 are rejected
 func ValidateWorkflow(def *WorkflowDef) error {
 	if def == nil {
 		return errors.New("workflow definition is required")
@@ -170,7 +170,25 @@ func ValidateWorkflow(def *WorkflowDef) error {
 		e.Label = strings.TrimSpace(e.Label)
 	}
 
-	// Normalize and clamp LoopPolicy.
+	// Validate and normalize LoopPolicy.
+	if def.LoopPolicy.MaxIterations > MaxAllowedIterations {
+		return fmt.Errorf("loop_policy.max_iterations %d exceeds maximum allowed (%d)", def.LoopPolicy.MaxIterations, MaxAllowedIterations)
+	}
+	normalizeWorkflowDef(def)
+
+	switch def.LoopPolicy.ExitCondition {
+	case ExitCondParityPass, ExitCondConfidenceThreshold, ExitCondArtifactPresent, ExitCondManualGate:
+	default:
+		return fmt.Errorf("unsupported loop_policy.exit_condition %q", def.LoopPolicy.ExitCondition)
+	}
+	return nil
+}
+
+// normalizeWorkflowDef normalizes loop policy defaults, clamps bounds cleanly, and sets version defaults.
+func normalizeWorkflowDef(def *WorkflowDef) {
+	if def == nil {
+		return
+	}
 	if def.LoopPolicy.MaxIterations == 0 {
 		if def.LoopPolicy.Enabled {
 			def.LoopPolicy.MaxIterations = DefaultLoopMaxIter
@@ -178,7 +196,7 @@ func ValidateWorkflow(def *WorkflowDef) error {
 			def.LoopPolicy.MaxIterations = MinLoopIterations
 		}
 	}
-	def.LoopPolicy.MaxIterations = clampInt(def.LoopPolicy.MaxIterations, MinLoopIterations, MaxLoopIterations)
+	def.LoopPolicy.MaxIterations = clampInt(def.LoopPolicy.MaxIterations, MinLoopIterations, MaxAllowedIterations)
 
 	if def.LoopPolicy.TargetScore < 0 {
 		def.LoopPolicy.TargetScore = 0
@@ -190,17 +208,11 @@ func ValidateWorkflow(def *WorkflowDef) error {
 	if def.LoopPolicy.ExitCondition == "" {
 		def.LoopPolicy.ExitCondition = ExitCondParityPass
 	}
-	switch def.LoopPolicy.ExitCondition {
-	case ExitCondParityPass, ExitCondConfidenceThreshold, ExitCondArtifactPresent, ExitCondManualGate:
-	default:
-		return fmt.Errorf("unsupported loop_policy.exit_condition %q", def.LoopPolicy.ExitCondition)
-	}
 	def.LoopPolicy.FeedbackPrompt = strings.TrimSpace(def.LoopPolicy.FeedbackPrompt)
 
 	if def.Version < 1 {
 		def.Version = 1
 	}
-	return nil
 }
 
 // Store manages built-in preset workflows, custom user workflows, and persisted workflow runs.
@@ -278,6 +290,7 @@ func (s *Store) loadDefsLocked() error {
 			continue
 		}
 		def.Builtin = false
+		normalizeWorkflowDef(&def)
 		if vErr := ValidateWorkflow(&def); vErr != nil {
 			continue
 		}
@@ -315,8 +328,14 @@ func (s *Store) loadRunsLocked() error {
 			run.NodeStates = make(map[string]*WorkflowNodeRunState)
 		}
 		for _, ns := range run.NodeStates {
-			if ns != nil && ns.Artifacts == nil {
+			if ns == nil {
+				continue
+			}
+			if ns.Artifacts == nil {
 				ns.Artifacts = []string{}
+			}
+			if len(ns.Logs) > MaxNodeLogEntries {
+				ns.Logs = capNodeLogs(ns.Logs)
 			}
 		}
 		if run.Iterations == nil {

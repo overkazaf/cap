@@ -12,6 +12,11 @@ import {
   WORKFLOW_NODE_WIDTH,
   WORKFLOW_NODE_HEIGHT,
   WORKFLOW_GRID_SNAP,
+  WORKFLOW_MIN_ITERATIONS,
+  WORKFLOW_MAX_ITERATIONS,
+  MAX_WORKFLOW_ITERATIONS,
+  WORKFLOW_ITERATION_PRESETS,
+  WORKFLOW_LOG_LEVELS,
   WORKFLOW_NODE_KINDS,
   WORKFLOW_SWARM_ROLES,
   PROMPT_TEMPLATE_VARIABLES,
@@ -28,6 +33,11 @@ import {
   workflowStudioOpen,
   openWorkflowStudio,
   getNodeKindMeta,
+  normalizeWorkflowNodeLog,
+  normalizeWorkflowNodeState,
+  normalizeNodeRunState,
+  formatNodeLogsText,
+  detectPlatformFromIntent,
   computeEdgePath,
   autoLayoutWorkflow,
   validateWorkflowDraft,
@@ -279,17 +289,22 @@ test('autoLayoutWorkflow layers forward DAG cleanly while ignoring loop_back cyc
   assert.equal(hasNodeOverlap(cyclicOut.nodes), false)
 })
 
-test('validateWorkflowDraft enforces node bounds, unique safe IDs, edge endpoints, and max_iterations 1..8', () => {
+test('validateWorkflowDraft enforces node bounds, unique safe IDs, edge endpoints, and max_iterations 1..50', () => {
+  assert.equal(WORKFLOW_MIN_ITERATIONS, 1)
+  assert.equal(WORKFLOW_MAX_ITERATIONS, 50)
+  assert.equal(MAX_WORKFLOW_ITERATIONS, 50)
+  assert.deepEqual(WORKFLOW_ITERATION_PRESETS, [3, 5, 10, 25, 50])
+
   const blank = createBlankWorkflow('My Iterative Workflow')
   assert.equal(validateWorkflowDraft(blank).valid, true)
 
-  // Missing name + 0 nodes + out-of-range iterations
+  // Missing name + 0 nodes + out-of-range iterations (51 > 50)
   const bad1 = validateWorkflowDraft({
     id: '../escape',
     name: '   ',
     nodes: [],
     edges: [],
-    loop_policy: { enabled: true, max_iterations: 9, target_score: 1.5 },
+    loop_policy: { enabled: true, max_iterations: 51, target_score: 1.5 },
   })
   assert.equal(bad1.valid, false)
   const codes1 = new Set(bad1.errors.map((e) => e.code))
@@ -298,6 +313,24 @@ test('validateWorkflowDraft enforces node bounds, unique safe IDs, edge endpoint
   assert.ok(codes1.has('nodes_empty'))
   assert.ok(codes1.has('invalid_max_iterations'))
   assert.ok(codes1.has('invalid_target_score'))
+
+  // Boundary checks: 50 valid, 51 invalid
+  const okMax50 = validateWorkflowDraft({
+    name: 'Deep Loop 50',
+    nodes: [{ id: 'static_1', kind: 'static_re', label: 'Static' }],
+    edges: [],
+    loop_policy: { enabled: true, max_iterations: 50, target_score: 0.9 },
+  })
+  assert.equal(okMax50.valid, true)
+
+  const badMax51 = validateWorkflowDraft({
+    name: 'Too Deep 51',
+    nodes: [{ id: 'static_1', kind: 'static_re', label: 'Static' }],
+    edges: [],
+    loop_policy: { enabled: true, max_iterations: 51, target_score: 0.9 },
+  })
+  assert.equal(badMax51.valid, false)
+  assert.ok(badMax51.errors.some((e) => e.code === 'invalid_max_iterations'))
 
   // Too many nodes (> 20)
   const tooManyNodes = Array.from({ length: 21 }, (_, idx) => ({
@@ -1047,4 +1080,322 @@ test('prompt_node & re_writeup node templates, starter presets, variables, and W
   assert.ok(studioSrc.includes('PROMPT_STARTER_PRESETS'), 'WorkflowStudio must expose prompt starter presets')
   assert.ok(studioSrc.includes('promptExecModeTabs'), 'WorkflowStudio must render Execution Mode SegmentedTabs')
   assert.ok(studioSrc.includes('selectedWriteupConfig'), 'WorkflowStudio must render RE Writeup config panel')
+})
+
+test('node execution logs normalization, formatNodeLogsText filtering, and incremental node_log stream events', () => {
+  assert.deepEqual(WORKFLOW_LOG_LEVELS, ['info', 'tool', 'thought', 'warn', 'error', 'ok'])
+  assert.equal(normalizeNodeRunState, normalizeWorkflowNodeState)
+
+  const sampleLogs = [
+    {
+      timestamp: '16:37:01',
+      iteration: 1,
+      level: 'info',
+      source: 'runner',
+      message: 'Starting static analysis stage',
+    },
+    {
+      timestamp: '16:37:03',
+      iteration: 1,
+      level: 'tool',
+      source: 'static_analyze_so',
+      message: 'Exported 14 JNI symbols in libsign.so',
+    },
+    {
+      timestamp: '16:37:05',
+      iteration: 1,
+      level: 'thought',
+      source: 'static-analyst',
+      message: 'Candidate HMAC-SHA256 salt found at 0x4120',
+    },
+    {
+      timestamp: '16:37:08',
+      iteration: 2,
+      level: 'warning',
+      source: 'verify_parity',
+      message: 'Timestamp skew exceeded 2s',
+    },
+    {
+      timestamp: '16:37:10',
+      iteration: 2,
+      level: 'error',
+      source: 'verify_parity',
+      message: 'Signature mismatch on X-Sign header',
+    },
+    {
+      timestamp: '16:37:12',
+      iteration: 2,
+      level: 'success',
+      source: 'verify_parity',
+      message: 'Parity 100% matched across 5 requests',
+    },
+    null,
+    { level: 'info', message: '' },
+  ]
+
+  const normState = normalizeNodeRunState({
+    node_id: 'static_re',
+    status: 'passed',
+    iteration: 2,
+    logs: sampleLogs,
+  })
+  assert.equal(normState.logs.length, 6)
+  assert.equal(normState.logs[1].level, 'tool')
+  assert.equal(normState.logs[1].source, 'static_analyze_so')
+  assert.equal(normState.logs[3].level, 'warn')
+  assert.equal(normState.logs[4].level, 'error')
+  assert.equal(normState.logs[5].level, 'ok')
+  assert.equal(normalizeWorkflowNodeLog({ level: 'unknown', message: 'hi' })?.level, 'info')
+
+  const allText = formatNodeLogsText(normState.logs, 'all')
+  assert.equal(allText.split('\n').length, 6)
+  assert.ok(allText.includes('[16:37:03] [Iter 1] [TOOL] static_analyze_so: Exported 14 JNI symbols in libsign.so'))
+  assert.ok(allText.includes('[16:37:10] [Iter 2] [ERROR] verify_parity: Signature mismatch on X-Sign header'))
+
+  const toolText = formatNodeLogsText(normState.logs, 'tool')
+  assert.equal(toolText.split('\n').length, 1)
+  assert.equal(
+    toolText,
+    '[16:37:03] [Iter 1] [TOOL] static_analyze_so: Exported 14 JNI symbols in libsign.so',
+  )
+
+  const errText = formatNodeLogsText(normState.logs, 'error')
+  assert.equal(errText.split('\n').length, 1)
+  assert.equal(
+    errText,
+    '[16:37:10] [Iter 2] [ERROR] verify_parity: Signature mismatch on X-Sign header',
+  )
+
+  assert.equal(formatNodeLogsText([], 'all'), '')
+
+  // Verify live canvas & inspector wiring for clickable node logs and 1-50 iteration presets
+  const canvasSrc = readFileSync(CANVAS_PATH, 'utf8')
+  assert.ok(canvasSrc.includes('card.logCount > 0'), 'WorkflowCanvas must render log-count badge when logs exist')
+  assert.ok(canvasSrc.includes('name="terminal"'), 'WorkflowCanvas log badge must use verified terminal icon')
+
+  const studioSrc = readFileSync(STUDIO_PATH, 'utf8')
+  assert.ok(studioSrc.includes('<CodePayloadViewer'), 'WorkflowStudio must mount CodePayloadViewer for node logs')
+  assert.ok(studioSrc.includes('tone="terminal"'), 'WorkflowStudio node log viewer must use terminal tone')
+  assert.ok(studioSrc.includes('nodeLogFilterTabs'), 'WorkflowStudio must render All/Tools/Errors SegmentedTabs filter')
+  assert.ok(studioSrc.includes('WORKFLOW_ITERATION_PRESETS'), 'WorkflowStudio must render clickable iteration quick-cap pills')
+  assert.ok(studioSrc.includes('WORKFLOW_MAX_ITERATIONS'), 'WorkflowStudio must bind max iterations cap to 50')
+  assert.equal(translate('wf.inspector.maxIterations', undefined, 'en'), 'Max Iterations (1-50)')
+  assert.equal(translate('wf.inspector.maxIterations', undefined, 'zh-CN'), '最大迭代轮次 (1-50)')
+})
+
+test('detectPlatformFromIntent and platform-first workflow routing cover all 6 platforms, file extensions, and target_path forwarding', async () => {
+  // 1. All 6 platforms via EN/ZH intent cues (overriding stale fallbackPlatform)
+  assert.equal(detectPlatformFromIntent('分析 Windows exe 客户端登录签名', '', 'android'), 'windows')
+  assert.equal(detectPlatformFromIntent('Reverse PE dll binary', '', 'android'), 'windows')
+  assert.equal(detectPlatformFromIntent('分析 macOS dmg 客户端协议', '', 'android'), 'macos')
+  assert.equal(detectPlatformFromIntent('Inspect MyClient.app binary on Darwin', '', 'android'), 'macos')
+  assert.equal(detectPlatformFromIntent('Unpack Electron app.asar desktop app', '', 'android'), 'desktop')
+  assert.equal(detectPlatformFromIntent('分析 iOS ipa 的 Mach-O 签名算法', '', 'android'), 'ios')
+  assert.equal(detectPlatformFromIntent('分析微信小程序 wxapkg 解包还原', '', 'android'), 'miniapp')
+  assert.equal(detectPlatformFromIntent('分析安卓 APK libsign.so 签名算法', '', 'ios'), 'android')
+  assert.equal(detectPlatformFromIntent('分析网页版 H5 登录接口', '', 'android'), 'web')
+  assert.equal(detectPlatformFromIntent('没有安装包，仅通过抓包 HAR 流量还原签名', '', 'android'), 'web')
+
+  // Avoid false positives (e.g. "hmac" must not match macOS, English "so" must not match Android)
+  assert.equal(detectPlatformFromIntent('Verify HMAC signature so we confirm parity', '', 'web'), 'web')
+  assert.equal(detectPlatformFromIntent('Analyze WeChat Android APK login API', '', 'ios'), 'android')
+
+  // 2. File extension detection via targetPath when goal is platform-agnostic
+  assert.equal(detectPlatformFromIntent('分析登录签名算法', '/vault/ClientSetup.exe', 'android'), 'windows')
+  assert.equal(detectPlatformFromIntent('分析登录签名算法', '/vault/Client.msi', 'android'), 'windows')
+  assert.equal(detectPlatformFromIntent('分析登录签名算法', '/vault/Client.dmg', 'android'), 'macos')
+  assert.equal(detectPlatformFromIntent('分析登录签名算法', '/vault/app.asar', 'android'), 'desktop')
+  assert.equal(detectPlatformFromIntent('分析登录签名算法', '/vault/Demo.ipa', 'android'), 'ios')
+  assert.equal(detectPlatformFromIntent('分析登录签名算法', '/vault/mini.wxapkg', 'android'), 'miniapp')
+  assert.equal(detectPlatformFromIntent('分析登录签名算法', '/vault/capture.har', 'android'), 'web')
+  assert.equal(detectPlatformFromIntent('分析登录签名算法', '/vault/demo.apk', 'ios'), 'android')
+
+  // 3. Platform-first routing strictly prioritizes matching platform and penalizes mismatched platforms
+  const winRecs = recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+    platform: 'android', // stale platform overridden by goal cue
+    goal: '分析 Windows exe 客户端登录签名',
+  })
+  assert.equal(winRecs[0].workflow_id, 'wf-desktop-pe-asar')
+  const androidInWin = winRecs.find((r) => r.workflow_id === 'wf-android-oneshot-sign')
+  assert.ok(winRecs[0].score > androidInWin.score + 40, 'mismatched platform workflow must be heavily penalized')
+
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      goal: '分析 macOS dmg 客户端签名',
+    })[0].workflow_id,
+    'wf-desktop-pe-asar',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      goal: '分析 iOS ipa 签名算法',
+    })[0].workflow_id,
+    'wf-ios-macho-protocol',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      goal: '分析微信小程序 wxapkg',
+    })[0].workflow_id,
+    'wf-miniapp-wxapkg',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      goal: '分析网页版 H5 登录签名',
+    })[0].workflow_id,
+    'wf-traffic-protocol-direct',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'ios',
+      target_path: '/vault/demo.apk',
+      goal: '分析登录签名',
+    })[0].workflow_id,
+    'wf-android-oneshot-sign',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      target_path: '/vault/Target.ipa',
+      goal: '分析登录签名',
+    })[0].workflow_id,
+    'wf-ios-macho-protocol',
+  )
+  assert.equal(
+    recommendWorkflowsFallback(BUILTIN_WORKFLOW_PRESETS, {
+      platform: 'android',
+      target_path: '/vault/mini.wxapkg',
+      goal: '分析登录签名',
+    })[0].workflow_id,
+    'wf-miniapp-wxapkg',
+  )
+
+  // 4. recommendWorkflowsForIntent forwards target_path in RPC payload
+  let capturedReq = null
+  await recommendWorkflowsForIntent(
+    {
+      intent_kind: 'analyze_existing',
+      platform: 'windows',
+      target_path: '/vault/ClientSetup.exe',
+      goal: 'Analyze Windows exe login',
+    },
+    {
+      async RecommendWorkflowsForIntent(req) {
+        capturedReq = req
+        return [{ workflow_id: 'wf-desktop-pe-asar', workflow_name: 'Desktop PE / Electron ASAR Protocol', score: 95 }]
+      },
+    },
+  )
+  assert.equal(capturedReq?.target_path, '/vault/ClientSetup.exe')
+  assert.equal(capturedReq?.platform, 'windows')
+
+  // 5. OneShotLaunchCard & LaunchPreflightModal platform-aware wiring checks
+  const oneShotSrc = readFileSync(resolve(__dirname, '../components/OneShotLaunchCard.svelte'), 'utf8')
+  assert.ok(oneShotSrc.includes('detectPlatformFromIntent('), 'OneShotLaunchCard must detect platform from intent')
+  assert.ok(oneShotSrc.includes('target_path: targetPath'), 'OneShotLaunchCard must forward target_path to recommendWorkflowsForIntent')
+  assert.ok(oneShotSrc.includes('workflowUserSelectedPlatform'), 'OneShotLaunchCard must scope manual workflow override to same detected platform')
+  assert.ok(oneShotSrc.includes('is-platform'), 'OneShotLaunchCard must display Detected Platform pill alongside workflow selector')
+})
+
+test('initWorkflowListeners streams node logs and startWorkflowRun honors max_iterations cap up to 50', async () => {
+  workflowRuns.set([])
+  activeWorkflowRun.set(null)
+
+  let capturedStartPayload = null
+  const mockApi = {
+    async StartWorkflowRun(req) {
+      capturedStartPayload = req
+      return {
+        id: 'run-max50',
+        workflow_id: req.workflow_id,
+        workflow_name: 'Deep Loop Run',
+        goal: req.goal,
+        platform: req.platform,
+        status: 'running',
+        current_iteration: 1,
+        max_iterations: req.max_iterations,
+        node_states: {
+          static_re: {
+            node_id: 'static_re',
+            status: 'running',
+            iteration: 1,
+            logs: [
+              {
+                timestamp: '16:40:00',
+                iteration: 1,
+                level: 'info',
+                source: 'runner',
+                message: 'Initialized static stage',
+              },
+            ],
+          },
+        },
+        iterations: [],
+      }
+    },
+  }
+
+  const started = await startWorkflowRun(
+    {
+      workflow_id: 'wf-android-oneshot-sign',
+      goal: 'Deep iterative sign restore',
+      platform: 'android',
+      max_iterations: 50,
+    },
+    mockApi,
+  )
+  assert.equal(capturedStartPayload.max_iterations, 50)
+  assert.equal(started.max_iterations, 50)
+  assert.equal(started.node_states.static_re.logs.length, 1)
+
+  // Values above 50 clamp cleanly to 50
+  await startWorkflowRun(
+    {
+      workflow_id: 'wf-android-oneshot-sign',
+      goal: 'Over-cap test',
+      platform: 'android',
+      max_iterations: 99,
+    },
+    mockApi,
+  )
+  assert.equal(capturedStartPayload.max_iterations, 50)
+
+  // Incremental node_log events append cleanly into activeWorkflowRun & workflowRuns
+  let handler = null
+  const mockRuntime = {
+    EventsOn(_eventName, cb) {
+      handler = cb
+      return () => {
+        handler = null
+      }
+    },
+  }
+  const off = initWorkflowListeners(null, mockRuntime)
+  try {
+    handler({
+      type: 'node_log',
+      run_id: 'run-max50',
+      node_id: 'static_re',
+      log: {
+        timestamp: '16:40:05',
+        iteration: 1,
+        level: 'tool',
+        source: 'jadx_search',
+        message: 'Found X-Sign generator in SignUtil.java',
+      },
+    })
+    const activeLogs = get(activeWorkflowRun)?.node_states?.static_re?.logs || []
+    assert.equal(activeLogs.length, 2)
+    assert.equal(activeLogs[1].level, 'tool')
+    assert.equal(activeLogs[1].source, 'jadx_search')
+    assert.ok(
+      formatNodeLogsText(activeLogs, 'tool').includes(
+        '[16:40:05] [Iter 1] [TOOL] jadx_search: Found X-Sign generator in SignUtil.java',
+      ),
+    )
+  } finally {
+    off()
+  }
 })

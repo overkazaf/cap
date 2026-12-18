@@ -54,6 +54,7 @@
     workflows,
     activeWorkflowRun,
     workflowRecommendations,
+    detectPlatformFromIntent,
     initWorkflowListeners,
     listWorkflows,
     recommendWorkflowsForIntent,
@@ -117,6 +118,9 @@
   // Iterative workflow intent recommendation & selection state
   let selectedWorkflowId = ''
   let workflowUserSelected = false
+  let workflowUserSelectedPlatform = ''
+  let lastDetectedPlatform = ''
+  let lastRequestedPlatform = ''
   let wfRecTimer = null
   let wfRecGen = 0
   let lastWfRecSig = ''
@@ -200,15 +204,29 @@
     selectedWorkflow?.loop_policy?.enabled && selectedWorkflowMaxIter > 0,
   )
 
-  $: wfRecPlatform = String(boundTarget.platform || $activeTargetPlatform || 'android')
+  $: fallbackPlatform = String(boundTarget.platform || $activeTargetPlatform || 'android')
     .trim()
     .toLowerCase()
-  $: wfRecSig = `${String(goal || '').trim()}|${wfRecPlatform}|${boundTarget.packageName}|${boundTarget.targetPath}|${includeDynamic ? '1' : '0'}|${hasAnyTargetBinding ? '1' : '0'}`
+  $: wfRecTargetPath = String(boundTarget.targetPath || boundTarget.targetApk || '').trim()
+  $: detectedPlatform =
+    detectPlatformFromIntent(String(goal || '').trim(), wfRecTargetPath, fallbackPlatform) ||
+    fallbackPlatform
+  $: detectedPlatformMeta = getDetectedPlatformMeta(detectedPlatform, $t)
+  $: if (detectedPlatform !== lastDetectedPlatform) {
+    const prevPlatform = lastDetectedPlatform
+    lastDetectedPlatform = detectedPlatform
+    if (prevPlatform && workflowUserSelected && workflowUserSelectedPlatform !== detectedPlatform) {
+      workflowUserSelected = false
+      workflowUserSelectedPlatform = ''
+    }
+  }
+  $: wfRecSig = `${String(goal || '').trim()}|${detectedPlatform}|${boundTarget.packageName}|${wfRecTargetPath}|${includeDynamic ? '1' : '0'}|${hasAnyTargetBinding ? '1' : '0'}`
   $: if (wfRecSig !== lastWfRecSig) {
     lastWfRecSig = wfRecSig
     scheduleWorkflowRecommendation(
       String(goal || '').trim(),
-      wfRecPlatform,
+      detectedPlatform,
+      wfRecTargetPath,
       Boolean(includeDynamic),
       hasAnyTargetBinding,
     )
@@ -437,6 +455,28 @@
     }
   }
 
+  function getDetectedPlatformMeta(plat, tr) {
+    const clean = String(plat || '').trim().toLowerCase()
+    switch (clean) {
+      case 'android':
+        return { id: 'android', icon: 'smartphone', tone: 'success', label: tr('wf.platforms.android') }
+      case 'ios':
+        return { id: 'ios', icon: 'cpu', tone: 'info', label: tr('wf.platforms.ios') }
+      case 'windows':
+        return { id: 'windows', icon: 'terminal', tone: 'accent', label: tr('wf.platforms.windows') }
+      case 'macos':
+        return { id: 'macos', icon: 'terminal', tone: 'accent', label: tr('wf.platforms.macos') }
+      case 'desktop':
+        return { id: 'desktop', icon: 'terminal', tone: 'accent', label: tr('wf.platforms.desktop') }
+      case 'miniapp':
+        return { id: 'miniapp', icon: 'puzzle', tone: 'purple', label: tr('wf.platforms.miniapp') }
+      case 'web':
+        return { id: 'web', icon: 'globe', tone: 'warning', label: tr('wf.platforms.web') }
+      default:
+        return null
+    }
+  }
+
   function inferQuickIntentKind(rawGoal, hasTarget) {
     const clean = String(rawGoal || '').trim()
     if (/(下载|download|获取最新|pull\s+apk|拉取)/i.test(clean)) {
@@ -448,25 +488,33 @@
     return hasTarget ? 'analyze_existing' : ''
   }
 
-  function scheduleWorkflowRecommendation(goalText, platform, hasHardening, hasTarget) {
+  function scheduleWorkflowRecommendation(goalText, platform, targetPath, hasHardening, hasTarget) {
     if (wfRecTimer) {
       clearTimeout(wfRecTimer)
       wfRecTimer = null
     }
     const gen = ++wfRecGen
-    const delayMs = gen === 1 ? 0 : 220
+    const platformChanged = Boolean(lastRequestedPlatform && platform !== lastRequestedPlatform)
+    lastRequestedPlatform = platform
+    const delayMs = gen === 1 || platformChanged ? 0 : 220
     wfRecTimer = setTimeout(async () => {
       wfRecTimer = null
       try {
         const recs = await recommendWorkflowsForIntent({
           intent_kind: inferQuickIntentKind(goalText, hasTarget),
           platform,
+          target_path: targetPath,
           goal: goalText,
           has_hardening: hasHardening,
         })
         if (destroyed || gen !== wfRecGen) return
         const topId = recs?.[0]?.workflow_id || ''
-        if (topId && (!workflowUserSelected || !workflowList.some((w) => w.id === selectedWorkflowId))) {
+        const manualOverrideActive =
+          workflowUserSelected && workflowUserSelectedPlatform === platform
+        if (
+          topId &&
+          (!manualOverrideActive || !workflowList.some((w) => w.id === selectedWorkflowId))
+        ) {
           selectedWorkflowId = topId
         }
       } catch (_) {}
@@ -556,6 +604,7 @@
     if (!nextId) return
     selectedWorkflowId = nextId
     workflowUserSelected = nextId !== recommendedWorkflowId
+    workflowUserSelectedPlatform = workflowUserSelected ? detectedPlatform : ''
   }
 
   function handlePreflightWorkflowChange(e) {
@@ -563,6 +612,7 @@
     if (!nextId) return
     selectedWorkflowId = nextId
     workflowUserSelected = nextId !== recommendedWorkflowId
+    workflowUserSelectedPlatform = workflowUserSelected ? detectedPlatform : ''
   }
 
   function handleEditWorkflowClick() {
@@ -735,6 +785,16 @@
         preflightModalOpen = true
         return
       }
+      const intentRecId = String(preflightRes?.intent?.recommended_workflow_id || '').trim()
+      const manualOverrideActive =
+        workflowUserSelected && workflowUserSelectedPlatform === detectedPlatform
+      if (
+        intentRecId &&
+        !manualOverrideActive &&
+        workflowList.some((w) => w.id === intentRecId)
+      ) {
+        selectedWorkflowId = intentRecId
+      }
     } finally {
       if (!destroyed) preflightChecking = false
     }
@@ -770,6 +830,7 @@
 
     const effectiveTargetPlatform =
       String(patch?.target_platform || '').trim() ||
+      detectedPlatform ||
       boundTarget.platform ||
       $activeTargetPlatform ||
       'android'
@@ -1536,6 +1597,15 @@
           <Icon name="repeat" size={11} />
           <span>{$t('oneShotIntel.card.workflowLabel')}</span>
         </span>
+        {#if detectedPlatformMeta}
+          <span
+            class="os-wf-badge is-platform tone-{detectedPlatformMeta.tone}"
+            title={$t('wf.platformBadge.detectedTitle', { platform: detectedPlatformMeta.label })}
+          >
+            <Icon name={detectedPlatformMeta.icon} size={10} />
+            <span>{detectedPlatformMeta.label}</span>
+          </span>
+        {/if}
         <div class="os-wf-select-wrap">
           <Select
             options={workflowSelectOptions}
@@ -1794,6 +1864,15 @@
           <Icon name="repeat" size={11} />
           <span>{$t('oneShotIntel.card.workflowLabel')}</span>
         </span>
+        {#if detectedPlatformMeta}
+          <span
+            class="os-wf-badge is-platform tone-{detectedPlatformMeta.tone}"
+            title={$t('wf.platformBadge.detectedTitle', { platform: detectedPlatformMeta.label })}
+          >
+            <Icon name={detectedPlatformMeta.icon} size={10} />
+            <span>{detectedPlatformMeta.label}</span>
+          </span>
+        {/if}
         <div class="os-wf-select-wrap">
           <Select
             options={workflowSelectOptions}
@@ -2507,6 +2586,40 @@
     background: var(--status-info-bg);
     border-color: var(--status-info-border);
     color: var(--status-info);
+  }
+
+  .os-wf-badge.is-platform {
+    gap: 3px;
+  }
+
+  .os-wf-badge.is-platform.tone-accent {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  .os-wf-badge.is-platform.tone-info {
+    background: var(--status-info-bg);
+    border-color: var(--status-info-border);
+    color: var(--status-info);
+  }
+
+  .os-wf-badge.is-platform.tone-success {
+    background: var(--status-success-bg);
+    border-color: var(--status-success-border);
+    color: var(--status-success);
+  }
+
+  .os-wf-badge.is-platform.tone-purple {
+    background: var(--status-purple-bg);
+    border-color: var(--status-purple-border);
+    color: var(--status-purple);
+  }
+
+  .os-wf-badge.is-platform.tone-warning {
+    background: var(--status-warning-bg);
+    border-color: var(--status-warning-border);
+    color: var(--status-warning);
   }
 
   .os-wf-edit-btn {

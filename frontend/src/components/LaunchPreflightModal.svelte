@@ -29,7 +29,11 @@
     PREFLIGHT_PACKAGE_EXTS,
     buildPreflightResolutionPatch,
   } from '../lib/preflightState.js'
-  import { workflows, recommendWorkflowsFallback } from '../lib/workflowState.js'
+  import {
+    workflows,
+    detectPlatformFromIntent,
+    recommendWorkflowsFallback,
+  } from '../lib/workflowState.js'
   import Icon from './Icon.svelte'
   import Button from './Button.svelte'
   import Select from './ui/Select.svelte'
@@ -110,10 +114,42 @@
     downloadUrl = String(rawUrls[0] || dlAction?.download_url || '').trim()
     createFreshCase = Boolean(result?.intent?.wants_new_case)
     freshCaseName = String(result?.suggested_case_name || '').trim()
+    const initWorkflows =
+      Array.isArray(workflowsList) && workflowsList.length > 0
+        ? workflowsList
+        : Array.isArray($workflows)
+          ? $workflows
+          : []
+    const resIntent = result?.intent || {}
+    const resDetectedPlat = String(
+      resIntent.detected_platform ||
+        resIntent.requested_platform ||
+        detectPlatformFromIntent(
+          goal,
+          result?.bound_target?.file_path || '',
+          result?.bound_target?.platform || '',
+        ),
+    )
+      .trim()
+      .toLowerCase()
+    const resIntentRecId = String(resIntent.recommended_workflow_id || '').trim()
+    const validIntentRecId =
+      resIntentRecId && initWorkflows.some((w) => w.id === resIntentRecId) ? resIntentRecId : ''
+    const topForDetectedPlat =
+      resDetectedPlat && initWorkflows.length > 0
+        ? recommendWorkflowsFallback(initWorkflows, {
+            intent_kind: resIntent.kind || '',
+            platform: resDetectedPlat,
+            target_path: result?.bound_target?.file_path || '',
+            goal,
+          })[0]?.workflow_id || ''
+        : ''
     chosenWorkflowId = String(
-      selectedWorkflowId ||
+      validIntentRecId ||
+        topForDetectedPlat ||
+        selectedWorkflowId ||
         recommendedWorkflow?.workflow_id ||
-        effectiveWorkflows[0]?.id ||
+        initWorkflows[0]?.id ||
         '',
     ).trim()
 
@@ -156,7 +192,7 @@
       void runSourceDiscovery({
         input: discoveryQuery,
         targets: extractedTargets,
-        platform: result?.intent?.requested_platform || '',
+        platform: resDetectedPlat || result?.intent?.requested_platform || '',
       })
     }
   } else if (!open && wasOpen) {
@@ -178,6 +214,9 @@
     wants_download: false,
     wants_new_case: false,
     requested_platform: '',
+    detected_platform: '',
+    recommended_workflow_id: '',
+    recommended_workflow_name: '',
     extracted_targets: [],
     download_urls: [],
   }
@@ -192,6 +231,13 @@
     exists_on_disk: false,
     file_size: 0,
   }
+  $: detectedPlatform = String(
+    intent.detected_platform ||
+      intent.requested_platform ||
+      detectPlatformFromIntent(goal, boundTarget.file_path || '', boundTarget.platform || ''),
+  )
+    .trim()
+    .toLowerCase()
   $: issues = Array.isArray(result?.issues) ? result.issues : []
   $: vaultMatches = Array.isArray(result?.vault_matches) ? result.vault_matches : []
   $: deviceMatches = Array.isArray(result?.device_matches) ? result.device_matches : []
@@ -203,14 +249,26 @@
       : Array.isArray($workflows)
         ? $workflows
         : []
-  $: computedWorkflowRec =
-    recommendedWorkflow ||
+  $: intentRecommendedId = String(intent.recommended_workflow_id || '').trim()
+  $: hasValidIntentRec = Boolean(
+    intentRecommendedId && effectiveWorkflows.some((w) => w.id === intentRecommendedId),
+  )
+  $: platformFallbackRec =
     recommendWorkflowsFallback(effectiveWorkflows, {
       intent_kind: intent.kind,
-      platform: intent.requested_platform || boundTarget.platform || '',
+      platform: detectedPlatform,
+      target_path: boundTarget.file_path || '',
       goal,
-    })[0] ||
-    null
+    })[0] || null
+  $: computedWorkflowRec = hasValidIntentRec
+    ? {
+        workflow_id: intentRecommendedId,
+        workflow_name:
+          String(intent.recommended_workflow_name || '').trim() ||
+          effectiveWorkflows.find((w) => w.id === intentRecommendedId)?.name ||
+          intentRecommendedId,
+      }
+    : platformFallbackRec || recommendedWorkflow || null
   $: recommendedWorkflowId = String(
     computedWorkflowRec?.workflow_id || effectiveWorkflows[0]?.id || '',
   ).trim()
@@ -340,10 +398,15 @@
 
   function platformLabel(plat, tr) {
     const clean = String(plat || '').trim().toLowerCase()
-    if (clean === 'windows' || clean === 'macos') {
-      return tr(`pkgDownload.platforms.${clean}`)
-    }
-    if (clean === 'android' || clean === 'ios' || clean === 'desktop' || clean === 'miniapp' || clean === 'web') {
+    if (
+      clean === 'android' ||
+      clean === 'ios' ||
+      clean === 'windows' ||
+      clean === 'macos' ||
+      clean === 'desktop' ||
+      clean === 'miniapp' ||
+      clean === 'web'
+    ) {
       return tr(`preflight.platforms.${clean}`)
     }
     return tr('preflight.platforms.unknown')
@@ -534,7 +597,7 @@
       const res = await discoverPackageSources({
         query: effectiveQuery,
         targets,
-        platform: String(platform || intent.requested_platform || '').trim(),
+        platform: String(platform || detectedPlatform || intent.requested_platform || '').trim(),
         page_url: effectivePageUrl,
         include_github: true,
         include_fdroid: true,
@@ -557,7 +620,7 @@
     void runSourceDiscovery({
       input: discoveryQuery,
       targets: intent.extracted_targets,
-      platform: intent.requested_platform || '',
+      platform: detectedPlatform || intent.requested_platform || '',
     })
   }
 
@@ -579,7 +642,7 @@
     void runSourceDiscovery({
       pageUrl: cleanUrl,
       targets: intent.extracted_targets,
-      platform: intent.requested_platform || '',
+      platform: detectedPlatform || intent.requested_platform || '',
     })
   }
 
@@ -603,7 +666,7 @@
     activeModalDownloadMeta = {
       url: cleanUrl,
       filename: String(filename || '').trim(),
-      platform: String(platform || intent.requested_platform || 'auto').trim(),
+      platform: String(platform || detectedPlatform || intent.requested_platform || 'auto').trim(),
       expected_sha256: String(expected_sha256 || '').trim(),
       label: String(label || filename || cleanUrl).trim(),
     }
@@ -652,6 +715,7 @@
         platform:
           task.platform ||
           activeModalDownloadMeta?.platform ||
+          detectedPlatform ||
           intent.requested_platform ||
           '',
         createFreshCase,
@@ -732,14 +796,17 @@
       void startInModalDownload({
         url: cand.download_url,
         filename: cand.file_name || '',
-        platform: cand.platform && cand.platform !== 'auto' ? cand.platform : intent.requested_platform || 'auto',
+        platform:
+          cand.platform && cand.platform !== 'auto'
+            ? cand.platform
+            : detectedPlatform || intent.requested_platform || 'auto',
         expected_sha256: cand.sha256 || '',
         label: cand.file_name || cand.name || cand.download_url,
       })
     } else {
       emitResolution('download_package', {
         downloadUrl: cand.download_url,
-        platform: cand.platform || intent.requested_platform || '',
+        platform: cand.platform || detectedPlatform || intent.requested_platform || '',
       })
     }
   }
@@ -753,14 +820,14 @@
     if (cleanUrl && isDirectPackageURL(cleanUrl) && hasDownloadManagerRpc()) {
       void startInModalDownload({
         url: cleanUrl,
-        platform: intent.requested_platform || 'auto',
+        platform: detectedPlatform || intent.requested_platform || 'auto',
         label: cleanUrl,
       })
       return
     }
     emitResolution('download_package', {
       downloadUrl: cleanUrl,
-      platform: intent.requested_platform || '',
+      platform: detectedPlatform || intent.requested_platform || '',
     })
   }
 
@@ -768,7 +835,7 @@
     const cleanUrl = String(downloadUrl || '').trim()
     emitResolution('download_package', {
       downloadUrl: isValidDownloadURL(cleanUrl) ? cleanUrl : '',
-      platform: intent.requested_platform || '',
+      platform: detectedPlatform || intent.requested_platform || '',
     })
   }
 
@@ -890,10 +957,14 @@
                   </span>
                 {/if}
 
-                {#if intent.requested_platform}
-                  <span class="pf-pill tone-info">
-                    <Icon name={platformIcon(intent.requested_platform)} size={10} />
-                    <span>{platformLabel(intent.requested_platform, $t)}</span>
+                {#if detectedPlatform}
+                  <span class="pf-pill tone-info" title={$t('preflight.detected.detectedPlatformLabel')}>
+                    <Icon name={platformIcon(detectedPlatform)} size={10} />
+                    <span>
+                      {$t('preflight.detected.detectedPlatformBadge', {
+                        platform: platformLabel(detectedPlatform, $t),
+                      })}
+                    </span>
                   </span>
                 {/if}
 
@@ -995,6 +1066,12 @@
                   <Icon name="repeat" size={12} />
                   <span>{$t('preflight.detected.workflowLabel')}</span>
                 </span>
+                {#if detectedPlatform}
+                  <span class="pf-pill tone-info" title={$t('preflight.detected.detectedPlatformLabel')}>
+                    <Icon name={platformIcon(detectedPlatform)} size={10} />
+                    <span>{platformLabel(detectedPlatform, $t)}</span>
+                  </span>
+                {/if}
                 {#if isChosenRecommended}
                   <span class="pf-pill tone-accent">
                     <span>{$t('preflight.detected.workflowAutoBadge')}</span>

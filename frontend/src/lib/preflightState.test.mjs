@@ -809,3 +809,143 @@ test('Audit P0/P1/P2 integration regressions: unbind wiring, flow_id isolation, 
     )
   }
 })
+
+test('normalizePreflightResult and evaluatePreflightFallback expose detected_platform and platform-matched recommended_workflow_id across all 6 platforms', () => {
+  // 1. RPC payload normalization preserves windows/macos detected_platform & recommended workflow fields
+  const rpcNorm = normalizePreflightResult({
+    status: 'needs_clarification',
+    blocking: true,
+    intent: {
+      kind: 'analyze_existing',
+      wants_download: false,
+      wants_new_case: true,
+      requested_platform: 'desktop',
+      detected_platform: 'windows',
+      recommended_workflow_id: 'wf-desktop-pe-asar',
+      recommended_workflow_name: 'Desktop PE / Electron ASAR Protocol',
+      extracted_targets: ['ClientSetup.exe'],
+      download_urls: [],
+    },
+  })
+  assert.equal(rpcNorm.intent.detected_platform, 'windows')
+  assert.equal(rpcNorm.intent.recommended_workflow_id, 'wf-desktop-pe-asar')
+  assert.equal(rpcNorm.intent.recommended_workflow_name, 'Desktop PE / Electron ASAR Protocol')
+
+  // 2. Fallback evaluator detects all 6 platforms + file extensions and routes to matching workflow
+  const cases = [
+    {
+      label: 'windows goal',
+      req: { goal: '分析 Windows exe 客户端登录签名', target_platform: 'android' },
+      platform: 'windows',
+      workflowId: 'wf-desktop-pe-asar',
+    },
+    {
+      label: 'macos goal',
+      req: { goal: '分析 macOS dmg 安装包签名协议', target_platform: 'android' },
+      platform: 'macos',
+      workflowId: 'wf-desktop-pe-asar',
+    },
+    {
+      label: 'ios goal',
+      req: { goal: '分析 iOS ipa Mach-O 登录签名', target_platform: 'android' },
+      platform: 'ios',
+      workflowId: 'wf-ios-macho-protocol',
+    },
+    {
+      label: 'miniapp goal',
+      req: { goal: '分析微信小程序 wxapkg 解包还原', target_platform: 'android' },
+      platform: 'miniapp',
+      workflowId: 'wf-miniapp-wxapkg',
+    },
+    {
+      label: 'web goal',
+      req: { goal: '没有安装包，直接通过抓包 HAR 流量分析网页版 H5 登录签名', target_platform: 'android' },
+      platform: 'web',
+      workflowId: 'wf-traffic-protocol-direct',
+    },
+    {
+      label: 'android goal',
+      req: { goal: '分析安卓 APK 登录签名算法', target_platform: 'ios' },
+      platform: 'android',
+      workflowId: 'wf-android-oneshot-sign',
+    },
+    {
+      label: 'bound .ipa extension',
+      req: { goal: '分析登录签名', target_path: '/vault/Target.ipa', bound_exists_on_disk: true },
+      platform: 'ios',
+      workflowId: 'wf-ios-macho-protocol',
+    },
+    {
+      label: 'bound .wxapkg extension',
+      req: { goal: '分析登录签名', target_path: '/vault/mini.wxapkg', bound_exists_on_disk: true },
+      platform: 'miniapp',
+      workflowId: 'wf-miniapp-wxapkg',
+    },
+    {
+      label: 'bound .exe extension',
+      req: { goal: '分析登录签名', target_path: '/vault/App.exe', bound_exists_on_disk: true },
+      platform: 'windows',
+      workflowId: 'wf-desktop-pe-asar',
+    },
+  ]
+
+  for (const tc of cases) {
+    const res = evaluatePreflightFallback(tc.req)
+    assert.equal(res.intent.detected_platform, tc.platform, `detected_platform mismatch for ${tc.label}`)
+    assert.equal(
+      res.intent.recommended_workflow_id,
+      tc.workflowId,
+      `recommended_workflow_id mismatch for ${tc.label}`,
+    )
+    assert.ok(res.intent.recommended_workflow_name.length > 0, `recommended_workflow_name required for ${tc.label}`)
+  }
+
+  // 3. Bilingual platform labels and LaunchPreflightModal wiring
+  assert.equal(translate('preflight.platforms.windows', undefined, 'en'), 'Windows')
+  assert.equal(translate('preflight.platforms.macos', undefined, 'zh-CN'), 'macOS')
+  assert.equal(
+    translate('preflight.detected.detectedPlatformBadge', { platform: 'Windows' }, 'en'),
+    'Platform: Windows',
+  )
+  assert.equal(
+    translate('preflight.detected.detectedPlatformBadge', { platform: 'Windows' }, 'zh-CN'),
+    '识别平台：Windows',
+  )
+
+  const modalSrc = readFileSync(MODAL_PATH, 'utf8')
+  assert.ok(modalSrc.includes('detected_platform'), 'LaunchPreflightModal must read intent.detected_platform')
+  assert.ok(
+    modalSrc.includes('recommended_workflow_id'),
+    'LaunchPreflightModal must pre-select result.intent.recommended_workflow_id',
+  )
+  assert.ok(
+    modalSrc.includes('preflight.detected.detectedPlatformBadge'),
+    'LaunchPreflightModal must display detected platform badge in intent summary',
+  )
+})
+
+test('normalizePreflightResult falls back cleanly when detected_platform is omitted and unbind_stale_target clears stale platform bias', () => {
+  const legacyNorm = normalizePreflightResult({
+    status: 'needs_clarification',
+    blocking: true,
+    intent: {
+      kind: 'acquire_and_analyze',
+      wants_download: true,
+      requested_platform: 'ios',
+      extracted_targets: ['DemoApp'],
+    },
+  })
+  assert.equal(legacyNorm.intent.detected_platform, 'ios')
+  assert.equal(legacyNorm.intent.recommended_workflow_id, '')
+  assert.equal(legacyNorm.intent.recommended_workflow_name, '')
+
+  const unboundMiniApp = evaluatePreflightFallback({
+    goal: '分析微信小程序 wxapkg 的登录签名',
+    target_apk: '',
+    target_path: '',
+    target_platform: 'android',
+    unbind_stale_target: true,
+  })
+  assert.equal(unboundMiniApp.intent.detected_platform, 'miniapp')
+  assert.equal(unboundMiniApp.intent.recommended_workflow_id, 'wf-miniapp-wxapkg')
+})

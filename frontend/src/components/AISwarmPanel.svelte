@@ -28,7 +28,7 @@
     requestOpenAISettings,
   } from '../lib/aiState.js'
   import { activeRECase, refreshRECases } from '../lib/notebookState.js'
-  import { pkgVaultItems } from '../lib/pkgVaultState.js'
+  import { pkgVaultItems, refreshPackages } from '../lib/pkgVaultState.js'
   import { enqueueDownload, isValidDownloadURL } from '../lib/pkgDownloadState.js'
   import {
     runLaunchPreflight,
@@ -2924,7 +2924,12 @@
     const useFreshCase = Boolean(patch?.create_fresh_case)
     const freshCaseName = String(patch?.fresh_case_name || '').trim()
     const unbindStale = Boolean(patch?.unbind_stale_target || unbindTargetForNextRun)
-    const isForceFresh = forceFresh === true || useFreshCase || unbindStale
+    const switchedTargetPkg =
+      patch?.action_id === 'pull_device_match' ||
+      patch?.action_id === 'download_completed_pkg' ||
+      patch?.action_id === 'select_vault_match' ||
+      patch?.action_id === 'pick_local_file'
+    const isForceFresh = forceFresh === true || useFreshCase || unbindStale || switchedTargetPkg
     const shouldResume = !isForceFresh && hasResumableSwarmProgress(session)
 
     const effectiveApkPayload =
@@ -3003,7 +3008,7 @@
           unbind_stale_target: unbindStale,
           create_fresh_case: useFreshCase,
           fresh_case_name: freshCaseName,
-          device_serial: overrideDevice || '',
+          device_serial: String(patch?.device_serial || overrideDevice || '').trim(),
           locale: $locale,
           resume: shouldResume,
         },
@@ -3038,7 +3043,7 @@
 
   async function handlePreflightResolve(e) {
     const patch = e?.detail?.patch
-    const actionId = e?.detail?.actionId || patch?.action_id || ''
+    const actionId = e?.detail?.actionId || e?.detail?.action?.id || patch?.action_id || ''
     preflightModalOpen = false
     if (!patch) return
 
@@ -3083,7 +3088,36 @@
       return
     }
 
-    if (actionId === 'select_vault_match' && patch.package_id) {
+    if (actionId === 'pull_device_match' || actionId === 'download_completed_pkg') {
+      if (patch.package_id) {
+        try {
+          await refreshPackages()
+        } catch (_) {}
+        if (destroyed) return
+      }
+      overrideAPK = patch.target_path || patch.target_apk || ''
+      overridePackageId = patch.package_id || ''
+      overrideTargetPlatform = patch.target_platform || ''
+      if (patch.device_serial) {
+        overrideDevice = patch.device_serial
+      }
+      unbindTargetForNextRun = false
+      passivePreflightResult = null
+      const displayName =
+        patch.selected_vault_item?.name ||
+        patch.selected_vault_item?.file_name ||
+        baseNamePath(patch.target_path || patch.target_apk) ||
+        patch.package_name ||
+        patch.package_id
+      toast.success(
+        translate(
+          actionId === 'pull_device_match'
+            ? 'preflight.toast.devicePulled'
+            : 'preflight.toast.downloadAutoLaunch',
+          { name: displayName },
+        ),
+      )
+    } else if (actionId === 'select_vault_match' && patch.package_id) {
       overrideAPK = patch.target_path || patch.target_apk || ''
       overridePackageId = patch.package_id
       overrideTargetPlatform = patch.target_platform || ''

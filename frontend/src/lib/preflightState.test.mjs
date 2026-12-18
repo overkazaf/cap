@@ -459,6 +459,134 @@ test('buildOneShotRequest & startAISwarm honor unbind_stale_target / create_fres
   assert.equal(capturedSwarmPayload.target_platform, 'android')
 })
 
+test('normalizePreflightResult normalizes device_matches and buildPreflightResolutionPatch supports pull_device_match & download_completed_pkg', () => {
+  const norm = normalizePreflightResult({
+    status: 'needs_clarification',
+    blocking: true,
+    intent: {
+      kind: 'acquire_and_analyze',
+      wants_download: true,
+      wants_new_case: true,
+      requested_platform: 'android',
+      extracted_targets: ['网易云音乐'],
+      download_urls: [],
+    },
+    bound_target: {
+      case_id: 'c-old',
+      case_name: 'owasp.mstg.uncrackable2',
+      file_path: '/tmp/UnCrackable-Level2.apk',
+      platform: 'android',
+      exists_on_disk: false,
+    },
+    device_matches: [
+      {
+        device_serial: 'R58N123ABC',
+        device_model: 'Pixel 8',
+        package_name: 'com.netease.cloudmusic',
+        app_name: '网易云音乐',
+        score: 98,
+      },
+      {
+        // Missing package_name should be filtered out
+        device_serial: 'empty',
+        device_model: 'Unknown',
+        package_name: '',
+      },
+    ],
+    suggested_actions: [
+      {
+        id: 'pull_device_match',
+        label_key: 'preflight.actions.pullDeviceMatch',
+        recommended: true,
+        package_name: 'com.netease.cloudmusic',
+        device_serial: 'R58N123ABC',
+        platform: 'android',
+      },
+    ],
+    suggested_case_name: 'netease-cloudmusic',
+  })
+
+  assert.equal(norm.device_matches.length, 1)
+  assert.deepEqual(norm.device_matches[0], {
+    device_serial: 'R58N123ABC',
+    device_model: 'Pixel 8',
+    package_name: 'com.netease.cloudmusic',
+    app_name: '网易云音乐',
+    score: 98,
+  })
+  assert.equal(norm.suggested_actions[0].id, 'pull_device_match')
+  assert.equal(norm.suggested_actions[0].label_key, 'preflight.actions.pullDeviceMatch')
+  assert.equal(norm.suggested_actions[0].package_name, 'com.netease.cloudmusic')
+  assert.equal(norm.suggested_actions[0].device_serial, 'R58N123ABC')
+
+  // pull_device_match resolution patch
+  const pullPatch = buildPreflightResolutionPatch('pull_device_match', norm, {
+    pulledPackage: {
+      id: 'pkg-adb-1',
+      name: '网易云音乐',
+      file_name: 'com.netease.cloudmusic.apk',
+      file_path: '/vault/com.netease.cloudmusic.apk',
+      package_name: 'com.netease.cloudmusic',
+      platform: 'android',
+    },
+    deviceSerial: 'R58N123ABC',
+    createFreshCase: true,
+    freshCaseName: 'netease-cloudmusic',
+  })
+  assert.equal(pullPatch.should_launch, true)
+  assert.equal(pullPatch.package_id, 'pkg-adb-1')
+  assert.equal(pullPatch.target_path, '/vault/com.netease.cloudmusic.apk')
+  assert.equal(pullPatch.target_apk, '/vault/com.netease.cloudmusic.apk')
+  assert.equal(pullPatch.target_platform, 'android')
+  assert.equal(pullPatch.device_serial, 'R58N123ABC')
+  assert.equal(pullPatch.unbind_stale_target, false)
+  assert.equal(pullPatch.create_fresh_case, true)
+  assert.equal(pullPatch.fresh_case_name, 'netease-cloudmusic')
+
+  // download_completed_pkg resolution patch (Android APK)
+  const dlApkPatch = buildPreflightResolutionPatch('download_completed_pkg', norm, {
+    downloadTask: {
+      id: 'dl-9',
+      filename: 'cloudmusic-9.2.apk',
+      file_path: '/vault/cloudmusic-9.2.apk',
+      package_id: 'pkg-dl-9',
+      platform: 'android',
+      status: 'completed',
+    },
+    createFreshCase: true,
+    freshCaseName: 'netease-cloudmusic',
+  })
+  assert.equal(dlApkPatch.should_launch, true)
+  assert.equal(dlApkPatch.package_id, 'pkg-dl-9')
+  assert.equal(dlApkPatch.target_path, '/vault/cloudmusic-9.2.apk')
+  assert.equal(dlApkPatch.target_apk, '/vault/cloudmusic-9.2.apk')
+  assert.equal(dlApkPatch.target_platform, 'android')
+  assert.equal(dlApkPatch.unbind_stale_target, false)
+  assert.equal(dlApkPatch.create_fresh_case, true)
+  assert.equal(dlApkPatch.fresh_case_name, 'netease-cloudmusic')
+
+  // download_completed_pkg resolution patch (Desktop Windows .exe)
+  const dlExePatch = buildPreflightResolutionPatch('download_completed_pkg', norm, {
+    downloadTask: {
+      id: 'dl-10',
+      filename: 'DesktopSetup.exe',
+      file_path: '/vault/DesktopSetup.exe',
+      package_id: 'pkg-dl-10',
+      platform: 'windows',
+      status: 'completed',
+    },
+    createFreshCase: false,
+  })
+  assert.equal(dlExePatch.should_launch, true)
+  assert.equal(dlExePatch.package_id, 'pkg-dl-10')
+  assert.equal(dlExePatch.target_path, '/vault/DesktopSetup.exe')
+  assert.equal(dlExePatch.target_apk, '')
+  assert.equal(dlExePatch.target_platform, 'desktop')
+  assert.equal(dlExePatch.unbind_stale_target, false)
+  assert.equal(dlExePatch.create_fresh_case, false)
+  assert.equal(dlExePatch.fresh_case_name, '')
+})
+
 test('preflight locale has 100% EN <-> zh-CN key parity, zero emojis, and dynamic i18n registration', () => {
   const enFlat = flattenKeys(preflight.en)
   const zhFlat = flattenKeys(preflight['zh-CN'])
@@ -468,11 +596,23 @@ test('preflight locale has 100% EN <-> zh-CN key parity, zero emojis, and dynami
   assert.deepEqual(enKeys, zhKeys, 'EN and zh-CN keys in locales/preflight.js must match 100%')
   assert.ok(enKeys.length >= 40, 'preflight locale should define complete bilingual strings')
 
+  const extractPlaceholders = (str) =>
+    [...String(str).matchAll(/\{([a-zA-Z0-9_]+)\}/g)].map((m) => m[1]).sort()
+  for (const key of enKeys) {
+    assert.deepEqual(
+      extractPlaceholders(enFlat[key]),
+      extractPlaceholders(zhFlat[key]),
+      `preflight locale placeholder mismatch for key "${key}"`,
+    )
+  }
+
   const localeSrc = readFileSync(PREFLIGHT_LOCALE_PATH, 'utf8')
   assert.equal(STRICT_EMOJI_RE.test(localeSrc), false, 'locales/preflight.js must contain 0 emojis')
 
   assert.equal(translate('preflight.modal.title', undefined, 'en'), 'Pre-Flight Target Check')
   assert.equal(translate('preflight.modal.title', undefined, 'zh-CN'), '启动前目标对齐检查')
+  assert.equal(translate('preflight.actions.pullDeviceMatch', undefined, 'en'), 'Pull & Launch')
+  assert.equal(translate('preflight.actions.pullDeviceMatch', undefined, 'zh-CN'), '拉取并启动')
 })
 
 test('LaunchPreflightModal & edited Swarm/OneShot components pass zero-emoji, zero-backdrop-filter, zero-@html, verified icons, header declutter, and 0-warning Svelte compile checks', async () => {
@@ -517,6 +657,13 @@ test('LaunchPreflightModal & edited Swarm/OneShot components pass zero-emoji, ze
 
   const oneShotSrc = readFileSync(ONESHOT_CARD_PATH, 'utf8')
   assert.ok(oneShotSrc.includes('<LaunchPreflightModal'), 'OneShotLaunchCard must mount LaunchPreflightModal')
+  assert.ok(oneShotSrc.includes("'pull_device_match'") && oneShotSrc.includes("'download_completed_pkg'"), 'OneShotLaunchCard must wire pull_device_match and download_completed_pkg auto-resume')
+  assert.ok(swarmSrc.includes("'pull_device_match'") && swarmSrc.includes("'download_completed_pkg'"), 'AISwarmPanel must wire pull_device_match and download_completed_pkg auto-resume')
+
+  const modalSrc = readFileSync(MODAL_PATH, 'utf8')
+  assert.ok(modalSrc.includes('pullDeviceAPK('), 'LaunchPreflightModal must pull ADB matches via pkgVaultState.pullDeviceAPK')
+  assert.ok(modalSrc.includes('discoverPackageSources('), 'LaunchPreflightModal must integrate DiscoverPackageSources')
+  assert.ok(modalSrc.includes("'download_completed_pkg'"), 'LaunchPreflightModal must auto-resume on download completion')
 })
 
 test('runLaunchPreflight forwards unbind_stale_target to RPC & fallback ignores stale case metadata when unbound', async () => {

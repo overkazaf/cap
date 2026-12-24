@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master, main]
   pull_request:
   workflow_dispatch:
 
@@ -36,11 +36,14 @@ jobs:
       - name: Run local-network integration tests
         run: |
           go test -count=1 \
+            ./internal/desktop \
+            ./internal/pkgvault \
             ./internal/proxy \
             ./internal/replay \
             ./internal/sequence \
             ./internal/store \
-            ./internal/wailsgui
+            ./internal/wailsgui \
+            ./internal/workflow
       - name: Build CLI and verify embedded assets
         run: make build
 
@@ -56,6 +59,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - name: Build and verify embedded assets
         run: make asset-check
+      - name: Run frontend unit tests
+        run: node --test frontend/src/lib/*.test.mjs
 
   network-integration:
     name: Integration extras

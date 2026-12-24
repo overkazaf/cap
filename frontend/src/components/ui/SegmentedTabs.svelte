@@ -24,6 +24,7 @@
   /** @type {'xs'|'sm'} */
   export let size = 'sm'
   export let ariaLabel = ''
+  export let wrap = false
 
   const dispatch = createEventDispatcher()
 
@@ -54,6 +55,7 @@
 
 <div
   class="seg-tabs v-{variant} s-{size}"
+  class:wrap
   role="tablist"
   aria-label={ariaLabel || undefined}
 >
@@ -103,6 +105,14 @@
 
   .seg-tabs::-webkit-scrollbar {
     display: none;
+  }
+
+  .seg-tabs.wrap {
+    display: flex;
+    flex-wrap: wrap;
+    overflow-x: visible;
+    row-gap: 4px;
+    column-gap: 4px;
   }
 
   .v-segmented {

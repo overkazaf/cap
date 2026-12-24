@@ -673,13 +673,21 @@ func TestRunREJobWithAutoHealAndCancelHermetic(t *testing.T) {
 		}{res: r, err: e}
 	}()
 
-	// Wait briefly until the job is running, then cancel.
-	waitDeadline := time.Now().Add(3 * time.Second)
+	// Wait until the auto-heal loop has registered cancel state and the RE job is running.
+	waitDeadline := time.Now().Add(10 * time.Second)
+	started := false
 	for time.Now().Before(waitDeadline) {
-		if st := app.GetREJobState(); st != nil && st.Running {
+		app.aiHealMu.Lock()
+		hasCancel := app.aiHealCancel != nil
+		app.aiHealMu.Unlock()
+		if st := app.GetREJobState(); hasCancel && st != nil && st.Running {
+			started = true
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if !started {
+		t.Fatal("timed out waiting for auto-heal RE job to start before CancelAIAutoHeal")
 	}
 	if err := app.CancelAIAutoHeal(); err != nil {
 		t.Fatalf("CancelAIAutoHeal: %v", err)
@@ -714,12 +722,20 @@ func TestRunREJobWithAutoHealAndCancelHermetic(t *testing.T) {
 		}{res: r, err: e}
 	}()
 
-	waitCall1 := time.Now().Add(3 * time.Second)
+	waitCall1 := time.Now().Add(10 * time.Second)
+	call1Started := false
 	for time.Now().Before(waitCall1) {
-		if st := app.GetREJobState(); st != nil && st.Running {
+		app.aiHealMu.Lock()
+		hasCancel := app.aiHealCancel != nil
+		app.aiHealMu.Unlock()
+		if st := app.GetREJobState(); hasCancel && st != nil && st.Running {
+			call1Started = true
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	if !call1Started {
+		t.Fatal("timed out waiting for Call 1 auto-heal RE job to start before Call 2")
 	}
 
 	call2Res, err := app.RunREJobWithAutoHeal(retools.RunJobRequest{

@@ -4,11 +4,14 @@ GO ?= go
 NPM ?= npm
 VERSION ?= $(shell git describe --tags --always --dirty)
 DIST_DIR ?= dist
-WAILS_TAGS ?= desktop,production
 HOST_OS := $(shell uname -s)
 ifeq ($(HOST_OS),Darwin)
+BUILD_CGO_ENABLED ?= 1
+WAILS_TAGS ?= desktop,production
 BUILD_CGO_LDFLAGS := $(strip $(CGO_LDFLAGS) -framework UniformTypeIdentifiers)
 else
+BUILD_CGO_ENABLED ?= 0
+WAILS_TAGS ?=
 BUILD_CGO_LDFLAGS := $(CGO_LDFLAGS)
 endif
 LD_FLAGS ?= -s -w -X github.com/overkazaf/cap/internal/buildinfo.version=$(VERSION)
@@ -56,7 +59,11 @@ asset-check: frontend
 
 build: asset-check
 	@mkdir -p $(DIST_DIR)
-	@CGO_ENABLED=1 CGO_LDFLAGS='$(BUILD_CGO_LDFLAGS)' $(GO) build -trimpath -tags '$(WAILS_TAGS)' -ldflags '$(LD_FLAGS)' -o $(DIST_DIR)/cap ./cmd/cap
+	@if [ -n "$(WAILS_TAGS)" ]; then \
+		CGO_ENABLED=$(BUILD_CGO_ENABLED) CGO_LDFLAGS='$(BUILD_CGO_LDFLAGS)' $(GO) build -trimpath -tags '$(WAILS_TAGS)' -ldflags '$(LD_FLAGS)' -o $(DIST_DIR)/cap ./cmd/cap; \
+	else \
+		CGO_ENABLED=$(BUILD_CGO_ENABLED) $(GO) build -trimpath -ldflags '$(LD_FLAGS)' -o $(DIST_DIR)/cap ./cmd/cap; \
+	fi
 
 check: test asset-check
 

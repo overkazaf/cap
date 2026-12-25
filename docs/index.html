@@ -1202,6 +1202,53 @@ footer {
   .chrome-right { display: none; }
   .code-pane pre { padding: 14px; font-size: 11.8px; }
 }
+.eco-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+}
+.eco-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 20px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  color: var(--text-primary);
+  transition: all var(--transition-fast);
+}
+.eco-card:hover {
+  border-color: var(--accent-border);
+  background: var(--bg-hover);
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
+}
+.eco-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.eco-card h3 {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.eco-card p {
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.55;
+}
+@media (max-width: 1024px) {
+  .eco-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 600px) {
+  .eco-grid { grid-template-columns: 1fr; }
+}
 </style>
 </head>
 <body>
@@ -1229,6 +1276,7 @@ footer {
       <a href="#features" data-i18n="nav.features">Capabilities</a>
       <a href="#compare" data-i18n="nav.compare">Compare</a>
       <a href="#install" data-i18n="nav.install">CLI &amp; Install</a>
+      <a href="#ecosystem" data-i18n="nav.eco">Ecosystem</a>
     </nav>
 
     <div class="topbar-actions">
@@ -2274,35 +2322,36 @@ footer {
         <thead>
           <tr>
             <th data-i18n="cmp.colCap">Capability</th>
-            <th>Burp Suite</th>
             <th>mitmproxy</th>
-            <th>HTTP Toolkit</th>
+            <th>Proxyman</th>
+            <th>Reqable</th>
+            <th>Burp Suite</th>
             <th class="col-cap">cap</th>
           </tr>
         </thead>
         <tbody>
-          <tr><td data-i18n="cmp.r18">Swarm Master Console, Phase Rail &amp; Checkpoints</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v18">✓ 4 Specialists · 22 Tools · Phase Gate Rail · Crash-Safe Resume · &lt;= 5 Digest</td></tr>
-          <tr><td data-i18n="cmp.r21">60fps 3D Evidence Blackboard &amp; Target Breakthrough</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v21">✓ 5-Plane 2D Sprite Canvas (0% idle GPU) · Packet Anatomy · Zero-Copy Dispatch</td></tr>
-          <tr><td data-i18n="cmp.r22">Cipher Module Copilot &amp; Unified RE Workspaces</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v22">✓ SSE Thinking · Live Nudges · Action Cards · Local-Dir Scoped Workspaces</td></tr>
-          <tr><td data-i18n="cmp.r19">Call-Chain Graph &amp; 4D Anti-Fixation Audit</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v19">✓ 4-Tier SVG + HTML Brief · SHA-256 Vault · 4D Scorecard &amp; Critic</td></tr>
-          <tr><td data-i18n="cmp.r20">RE Skills, Multi-Model Harness &amp; Writeup</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v20">✓ 9 Built-in + SKILL.md · Parallel Eval · Markdown &amp; arXiv HTML</td></tr>
-          <tr><td data-i18n="cmp.r15">5-Platform Pipeline, Auto-Intake &amp; Path Masking</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v15">✓ Android/iOS/Web/Mini/Desktop · ⌘1–⌘4 · PT_DYNAMIC · Screen-Record Masking</td></tr>
-          <tr><td data-i18n="cmp.r16">RE Notebook &amp; Redacted Reports</td><td class="c-mid">△ Notes</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v16">✓ Cases · 3D Evidence Board (⌘J) · Redacted Markdown</td></tr>
-          <tr><td data-i18n="cmp.r17">3-Layer Onboarding &amp; SignLab Sandbox</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-mid">△ Docs</td><td class="c-yes" data-i18n="cmp.v17">✓ AI Swarm Wizard · 5-Step APK Playbook · Live Checklist + SignLab</td></tr>
-          <tr><td data-i18n="cmp.r1">Native Desktop GUI, Persistent PTY &amp; TUI</td><td class="c-no">Java/Swing</td><td class="c-mid">✓ TUI / △ Web</td><td class="c-mid">Electron</td><td class="c-yes" data-i18n="cmp.v1">✓ Wails v2 + Svelte 4 · Workspace-CWD Multi-Tab PTY · Split TUI</td></tr>
-          <tr><td data-i18n="cmp.r2">Full-Stack EN / 简体中文</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v2">✓ GUI + TUI + CLI + Guard APK</td></tr>
-          <tr><td data-i18n="cmp.r3">LLM JSONL &amp; 5-Lang Codegen</td><td class="c-no">XML/HAR</td><td class="c-mid">△ HAR / py</td><td class="c-mid">△ HAR</td><td class="c-yes" data-i18n="cmp.v3">✓ Compact JSONL + 5 Languages</td></tr>
-          <tr><td data-i18n="cmp.r4">Sign Inference &amp; DeepTrace</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v4">✓ MD5/SHA/HMAC + 8-Stage Call Graph + FlowSearchPicker</td></tr>
-          <tr><td data-i18n="cmp.r5">Multi-Model AI Auto-Heal &amp; Free Trial Relay</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v5">✓ 7 Presets + Free DeepSeek Relay (C99 HW Fingerprint) · ≤5x Loop</td></tr>
-          <tr><td data-i18n="cmp.r6">Site Recon &amp; Nmap Scanner</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v6">✓ DNS/WHOIS/TLS/Tech/Subdomains/Nmap + TCP</td></tr>
-          <tr><td data-i18n="cmp.r7">Frida AI Studio &amp; Native Emulation</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v7">✓ AI Co-Writer / Android 14–15 Advisor / r2 / PT_DYNAMIC / Unidbg / Qiling / angr</td></tr>
-          <tr><td data-i18n="cmp.r8">Deobf, OLLVM / VMP &amp; ExecTrace</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v8">✓ 13 Packers / SVC #0 / Reg+Mem Taint / ASLR Diff</td></tr>
-          <tr><td data-i18n="cmp.r9">CryptoLab, Protobuf &amp; AES DFA</td><td class="c-no">✗ Addon</td><td class="c-no">△ Addon</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v9">✓ 34+ Ops (SM4) / Protobuf AST / Round-9 DFA</td></tr>
-          <tr><td data-i18n="cmp.r10">Restored-First Gateway Pro &amp; 8-Provider Alerts</td><td class="c-no">✗</td><td class="c-mid">△ Basic TLS</td><td class="c-mid">△ Basic TLS</td><td class="c-yes" data-i18n="cmp.v10">✓ Restored-First Wizard / Pools / Workers / 8 Bot Providers / Docker</td></tr>
-          <tr><td data-i18n="cmp.r11">Android Guard, 8-Point Doctor &amp; Preset AVDs</td><td class="c-no">Manual</td><td class="c-no">Manual</td><td class="c-mid">△ App</td><td class="c-yes" data-i18n="cmp.v11">✓ 8-Point Doctor + Preset AVDs + Guard v1.3.3 (adb root/su 0) + APEX/Settings CA</td></tr>
-          <tr><td data-i18n="cmp.r12">Rules, Breakpoints &amp; Plugins</td><td class="c-yes">✓ / BApp</td><td class="c-mid">△ Addon</td><td class="c-yes">✓ Pro</td><td class="c-yes" data-i18n="cmp.v12">✓ Held Breakpoints + Single-Page Py/Node/Sh + FlowSearchPicker</td></tr>
-          <tr><td data-i18n="cmp.r13">WebSocket &amp; SSE Streams</td><td class="c-yes">WS</td><td class="c-yes">WS / △ SSE</td><td class="c-yes">WS</td><td class="c-exp" data-i18n="cmp.v13">⧗ Experimental</td></tr>
-          <tr><td data-i18n="cmp.r14">Distribution &amp; License</td><td class="c-no">JVM · $449/yr</td><td class="c-yes">Python · MIT</td><td class="c-mid">Electron · Partial</td><td class="c-yes" data-i18n="cmp.v14">✓ Go Single Binary · MIT</td></tr>
+          <tr><td data-i18n="cmp.r18">Swarm Master Console, Phase Rail &amp; Checkpoints</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v18">✓ 4 Specialists · 22 Tools · Phase Gate Rail · Crash-Safe Resume · &lt;= 5 Digest</td></tr>
+          <tr><td data-i18n="cmp.r21">60fps 3D Evidence Blackboard &amp; Target Breakthrough</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v21">✓ 5-Plane 2D Sprite Canvas (0% idle GPU) · Packet Anatomy · Zero-Copy Dispatch</td></tr>
+          <tr><td data-i18n="cmp.r22">Cipher Module Copilot &amp; Unified RE Workspaces</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v22">✓ SSE Thinking · Live Nudges · Action Cards · Local-Dir Scoped Workspaces</td></tr>
+          <tr><td data-i18n="cmp.r19">Call-Chain Graph &amp; 4D Anti-Fixation Audit</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v19">✓ 4-Tier SVG + HTML Brief · SHA-256 Vault · 4D Scorecard &amp; Critic</td></tr>
+          <tr><td data-i18n="cmp.r20">RE Skills, Multi-Model Harness &amp; Writeup</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v20">✓ 9 Built-in + SKILL.md · Parallel Eval · Markdown &amp; arXiv HTML</td></tr>
+          <tr><td data-i18n="cmp.r15">5-Platform Pipeline, Auto-Intake &amp; Path Masking</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v15">✓ Android/iOS/Web/Mini/Desktop · ⌘1–⌘4 · PT_DYNAMIC · Screen-Record Masking</td></tr>
+          <tr><td data-i18n="cmp.r16">RE Notebook &amp; Redacted Reports</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-mid">△ Notes</td><td class="c-yes" data-i18n="cmp.v16">✓ Cases · 3D Evidence Board (⌘J) · Redacted Markdown</td></tr>
+          <tr><td data-i18n="cmp.r17">3-Layer Onboarding &amp; SignLab Sandbox</td><td class="c-no">✗</td><td class="c-mid">△ Docs</td><td class="c-mid">△ Docs</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v17">✓ AI Swarm Wizard · 5-Step APK Playbook · Live Checklist + SignLab</td></tr>
+          <tr><td data-i18n="cmp.r1">Native Desktop GUI, Persistent PTY &amp; TUI</td><td class="c-mid">✓ TUI / △ Web</td><td class="c-mid">GUI + basic CLI</td><td class="c-mid">GUI + basic CLI</td><td class="c-no">Java/Swing</td><td class="c-yes" data-i18n="cmp.v1">✓ Wails v2 + Svelte 4 · Workspace-CWD Multi-Tab PTY · Split TUI</td></tr>
+          <tr><td data-i18n="cmp.r2">Full-Stack EN / 简体中文</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes">✓</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v2">✓ GUI + TUI + CLI + Guard APK</td></tr>
+          <tr><td data-i18n="cmp.r3">LLM JSONL &amp; 5-Lang Codegen</td><td class="c-mid">△ HAR / py</td><td class="c-mid">△ HAR + Codegen</td><td class="c-mid">△ HAR + Codegen</td><td class="c-no">XML/HAR</td><td class="c-yes" data-i18n="cmp.v3">✓ Compact Agent JSONL + 5 Languages</td></tr>
+          <tr><td data-i18n="cmp.r4">Sign Inference &amp; DeepTrace</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v4">✓ MD5/SHA/HMAC + 8-Stage Call Graph + FlowSearchPicker</td></tr>
+          <tr><td data-i18n="cmp.r5">Multi-Model AI Auto-Heal &amp; Free Trial Relay</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v5">✓ 7 Presets + Free DeepSeek Relay (C99 HW Fingerprint) · ≤5x Loop</td></tr>
+          <tr><td data-i18n="cmp.r6">Site Recon &amp; Nmap Scanner</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v6">✓ DNS/WHOIS/TLS/Tech/Subdomains/Nmap + TCP</td></tr>
+          <tr><td data-i18n="cmp.r7">Frida AI Studio &amp; Native Emulation</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v7">✓ AI Co-Writer / Android 14–15 Advisor / r2 / PT_DYNAMIC / Unidbg / Qiling / angr</td></tr>
+          <tr><td data-i18n="cmp.r8">Deobf, OLLVM / VMP &amp; ExecTrace</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v8">✓ 13 Packers / SVC #0 / Reg+Mem Taint / ASLR Diff</td></tr>
+          <tr><td data-i18n="cmp.r9">CryptoLab, Protobuf &amp; AES DFA</td><td class="c-no">△ Addon</td><td class="c-mid">△ Protobuf</td><td class="c-mid">△ Protobuf</td><td class="c-no">✗ Addon</td><td class="c-yes" data-i18n="cmp.v9">✓ 34+ Ops (SM4) / Schema-less Protobuf AST / Round-9 DFA</td></tr>
+          <tr><td data-i18n="cmp.r10">Restored-First Gateway Pro &amp; 8-Provider Alerts</td><td class="c-mid">△ Basic TLS</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-no">✗</td><td class="c-yes" data-i18n="cmp.v10">✓ Restored-First Wizard / Pools / Workers / 8 Bot Providers / Docker</td></tr>
+          <tr><td data-i18n="cmp.r11">Android Guard, 8-Point Doctor &amp; Preset AVDs</td><td class="c-no">Manual</td><td class="c-mid">△ Cert Helper</td><td class="c-mid">△ Cert Helper</td><td class="c-no">Manual</td><td class="c-yes" data-i18n="cmp.v11">✓ 8-Point Doctor + Preset AVDs + Guard v1.3.3 (adb root/su 0) + APEX/Settings CA</td></tr>
+          <tr><td data-i18n="cmp.r12">Rules, Breakpoints &amp; Plugins</td><td class="c-yes">✓ Py Addons</td><td class="c-yes">✓ JS Scripts</td><td class="c-yes">✓ Py Scripts</td><td class="c-yes">✓ / BApp</td><td class="c-yes" data-i18n="cmp.v12">✓ Held Breakpoints + Hot-Reload Py/Node/Sh + FlowSearchPicker</td></tr>
+          <tr><td data-i18n="cmp.r13">WebSocket &amp; SSE Streams</td><td class="c-yes">WS / △ SSE</td><td class="c-yes">WS / SSE</td><td class="c-yes">WS / SSE</td><td class="c-yes">WS</td><td class="c-exp" data-i18n="cmp.v13">⧗ Experimental</td></tr>
+          <tr><td data-i18n="cmp.r14">Distribution &amp; License</td><td class="c-yes">Python · MIT</td><td class="c-no">Closed · Commercial</td><td class="c-no">Closed · Commercial</td><td class="c-no">JVM · $449/yr</td><td class="c-yes" data-i18n="cmp.v14">✓ Go Single Binary · MIT</td></tr>
         </tbody>
       </table>
     </div>
@@ -2531,6 +2580,40 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
     </div>
   </div>
 </div>
+
+<!-- Related Ecosystem -->
+<section class="band band-alt" id="ecosystem">
+  <div class="container">
+    <div class="section-head">
+      <div class="section-kicker" data-i18n="eco.kicker">RELATED ECOSYSTEM</div>
+      <h2 data-i18n="eco.title">Pair cap with sibling RE agents, terminals &amp; Ghidra analyzers</h2>
+      <p data-i18n="eco.sub">Pipe compact Agent JSONL straight into 0xAF-Re inside Rift panes, or lift native binaries into our Ghidra deobfuscation &amp; taint suite.</p>
+    </div>
+
+    <div class="eco-grid">
+      <a class="eco-card" href="https://github.com/overkazaf/re-agent" target="_blank" rel="noopener">
+        <span class="eco-tag">Go · Three.js · 34 RE Tools</span>
+        <h3>re-agent (0xAF-Re) <span>↗</span></h3>
+        <p data-i18n="eco.reagent">Verifiable reverse-engineering &amp; CTF agent with Planner/Executor/Researcher/Auditor routing, 5 Defenses, 34 pure-Go tools &amp; 3D Forensic Theater.</p>
+      </a>
+      <a class="eco-card" href="https://github.com/overkazaf/rift" target="_blank" rel="noopener">
+        <span class="eco-tag">Rust · wgpu · 14 Agents</span>
+        <h3>rift <span>↗</span></h3>
+        <p data-i18n="eco.rift">GPU-first AI cyberpunk terminal workbench in Rust with 14 coding-agent Mission Control, pure-Rust russh SSH, 16 MiB TimeWarp &amp; 32 async dev tools.</p>
+      </a>
+      <a class="eco-card" href="https://github.com/overkazaf/VulnHunter4Ghidra" target="_blank" rel="noopener">
+        <span class="eco-tag">Ghidra · High P-Code · Z3</span>
+        <h3>VulnHunter4Ghidra <span>↗</span></h3>
+        <p data-i18n="eco.vh">Hybrid Ghidra High P-Code SSA &amp; angr VEX/Z3 vulnerability detection and taint analysis workbench + headless SARIF scanner.</p>
+      </a>
+      <a class="eco-card" href="https://github.com/overkazaf/D810G" target="_blank" rel="noopener">
+        <span class="eco-tag">Ghidra · 96 MBA Rules · Z3</span>
+        <h3>D810G <span>↗</span></h3>
+        <p data-i18n="eco.d810">Ghidra MBA &amp; OLLVM deobfuscation optimizer powered by 96 Mixed Boolean-Arithmetic rules and Z3 equivalence proofs.</p>
+      </a>
+    </div>
+  </div>
+</section>
 
 <!-- Footer -->
 <footer>
@@ -3069,6 +3152,14 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
       'inst.copy': 'Copy',
       'inst.copied': 'Copied',
       'inst.req': 'Requirements: Go 1.27+, CGO_ENABLED=1 & C99 compiler (Xcode Command Line Tools on macOS / gcc on Linux for Wails + C99 hardware fingerprint module), Node.js 18+ (for Svelte GUI assets). Linux GUI also needs libgtk-3-dev & libwebkit2gtk-4.0-dev. Global flag: --lang en|zh.',
+      'nav.eco': 'Ecosystem',
+      'eco.kicker': 'RELATED ECOSYSTEM',
+      'eco.title': 'Pair cap with sibling RE agents, terminals & Ghidra analyzers',
+      'eco.sub': 'Pipe compact Agent JSONL straight into 0xAF-Re inside Rift panes, or lift native binaries into our Ghidra deobfuscation & taint suite.',
+      'eco.reagent': 'Verifiable reverse-engineering & CTF agent with Planner/Executor/Researcher/Auditor routing, 5 Defenses, 34 pure-Go tools & 3D Forensic Theater.',
+      'eco.rift': 'GPU-first AI cyberpunk terminal workbench in Rust with 14 coding-agent Mission Control, pure-Rust russh SSH, 16 MiB TimeWarp & 32 async dev tools.',
+      'eco.vh': 'Hybrid Ghidra High P-Code SSA & angr VEX/Z3 vulnerability detection and taint analysis workbench + headless SARIF scanner.',
+      'eco.d810': 'Ghidra MBA & OLLVM deobfuscation optimizer powered by 96 Mixed Boolean-Arithmetic rules and Z3 equivalence proofs.',
       'footer.copy': '© 2026 <a href="https://github.com/overkazaf" target="_blank" rel="noopener">0xaf (@overkazaf)</a> · MIT License · Open-source Autonomous Mobile RE &amp; HTTP(S) MITM Workbench'
     },
     zh: {
@@ -3079,6 +3170,7 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
       'nav.features': '核心能力',
       'nav.compare': '能力对比',
       'nav.install': '命令与构建',
+      'nav.eco': '开源生态',
       'hero.eyebrow': 'Swarm 总控台与阶段门禁轨道 · 60fps 3D 黑板 · AI 靶标突破 · Cipher 副驾驶 · 8 项抓包医生 · 守护 APK v1.3.3',
       'hero.title': '自主<span class="accent">多智能体移动逆向</span>与服务化重构工作台',
       'hero.sub': '围绕 5 大平台递归执行 Capture → Analyze → Publish 闭环：统一本地目录 RE 工作区、8 项 AI 抓包医生与 Android 守护 APK（v1.3.3）、AI 靶标突破、60fps 3D 证据黑板、侧停 Cipher 副驾驶、带崩溃安全续跑与四维审计的 4 专家蜂群总控台，以及先还原后发布的服务网关 Pro —— 全部集于单一 Go 二进制。',
@@ -3360,6 +3452,13 @@ cap gateway export-docker -a 0.0.0.0:9090 -o ./deploy</code></pre>
       'inst.copy': '复制',
       'inst.copied': '已复制',
       'inst.req': '环境要求：Go 1.27+、CGO_ENABLED=1 与 C99 编译器（macOS 需 Xcode 命令行工具，Linux 需 gcc，用于 Wails 与 C99 硬件设备指纹模块）、Node.js 18+（构建前端资源）。Linux 构建桌面 GUI 另需 libgtk-3-dev 与 libwebkit2gtk-4.0-dev。全局语言参数：--lang en|zh。',
+      'eco.kicker': '相关开源生态',
+      'eco.title': '与逆向智能体、GPU 终端及 Ghidra 漏洞分析矩阵无缝联动',
+      'eco.sub': '在 Rift 终端窗格中将 cap 导出的紧凑 Agent JSONL 直接喂给 0xAF-Re，或将提取的原生二进制送入 Ghidra 反混淆与污点分析套件。',
+      'eco.reagent': '可验证逆向工程与 CTF 智能体工作台：Planner/Executor/Researcher/Auditor 多角色路由、五道防线、34 个纯 Go 逆向工具与 3D 取证剧场。',
+      'eco.rift': '基于 Rust 与 wgpu 的 GPU 优先 AI 赛博朋克终端：14 款编程智能体总控台、纯 Rust russh SSH、16 MiB 时间回溯与 32 项异步开发工具。',
+      'eco.vh': '融合 Ghidra High P-Code SSA 与 angr VEX/Z3 的原生二进制漏洞挖掘与污点分析工作台（支持 GUI 与无头 SARIF）。',
+      'eco.d810': '基于 96 条混合布尔算术（MBA）规则与 Z3 等价性证明的 Ghidra OLLVM 反混淆优化引擎。',
       'footer.copy': '© 2026 <a href="https://github.com/overkazaf" target="_blank" rel="noopener">0xaf (@overkazaf)</a> · MIT 开源协议 · 自主多智能体移动逆向与 HTTP(S) MITM 工作台'
     }
   };

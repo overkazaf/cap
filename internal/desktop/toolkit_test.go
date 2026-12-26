@@ -2,14 +2,22 @@ package desktop
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestProbeDesktopToolchainAllPlatforms(t *testing.T) {
@@ -314,4 +322,154 @@ func joinCommands(cmds []DesktopProxyCommand) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+func writeTestSelfSignedCA(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject: pkix.Name{
+			CommonName:   "Cap MITM CA",
+			Organization: []string{"cap"},
+		},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	certPath := filepath.Join(t.TempDir(), "cap-ca.crt")
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	if err := os.WriteFile(certPath, pemBytes, 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	return certPath
+}
+
+func TestGetDesktopProxySetupWindowsProbesAndCommandPriority(t *testing.T) {
+	origOS := desktopHostOS
+	origRunner := desktopCmdRunner
+	defer func() {
+		desktopHostOS = origOS
+		desktopCmdRunner = origRunner
+	}()
+
+	desktopHostOS = "windows"
+	certPath := writeTestSelfSignedCA(t)
+	thumbprint, ok := certSHA1Thumbprint(certPath)
+	if !ok || len(thumbprint) != 40 {
+		t.Fatalf("expected 40-char SHA-1 thumbprint, got %q (ok=%v)", thumbprint, ok)
+	}
+
+	// 1. CA trusted in Current User Root store (via thumbprint) + WinINET ProxyEnable=1.
+	desktopCmdRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		switch name {
+		case "certutil":
+			if len(args) == 4 && args[0] == "-user" && args[1] == "-store" && args[2] == "Root" && args[3] == thumbprint {
+				return []byte("Root\n================ Certificate 0 ================\nCert Hash(sha1): " + thumbprint + "\n"), nil
+			}
+			return nil, errors.New("not found")
+		case "reg":
+			return []byte("\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\r\n" +
+				"    ProxyEnable    REG_DWORD    0x1\r\n" +
+				"    ProxyServer    REG_SZ    127.0.0.1:8080\r\n" +
+				"    ProxyOverride    REG_SZ    localhost;127.0.0.1;<local>\r\n"), nil
+		default:
+			return nil, errors.New("unexpected command: " + name)
+		}
+	}
+
+	winInfo := GetDesktopProxySetup(context.Background(), "", "127.0.0.1:8080", certPath)
+	if winInfo.Platform != "windows" {
+		t.Fatalf("Platform = %q, want windows", winInfo.Platform)
+	}
+	if !winInfo.CATrusted {
+		t.Fatalf("expected CATrusted=true on Windows when thumbprint is in Root store, detail=%q", winInfo.CADetail)
+	}
+	if !winInfo.SystemProxyEnabled {
+		t.Fatalf("expected SystemProxyEnabled=true when WinINET ProxyEnable=0x1 and ProxyServer=127.0.0.1:8080")
+	}
+	if !strings.Contains(winInfo.SystemProxyService, "WinINET") || !strings.Contains(winInfo.SystemProxyService, "127.0.0.1:8080") {
+		t.Fatalf("unexpected SystemProxyService = %q", winInfo.SystemProxyService)
+	}
+
+	// Verify command ordering: CA first, WinINET primary before WinHTTP, WinHTTP clearly labeled services-only.
+	if len(winInfo.Commands) < 7 {
+		t.Fatalf("expected at least 7 Windows commands, got %d", len(winInfo.Commands))
+	}
+	if winInfo.Commands[0].ID != "win_ca_user" {
+		t.Errorf("expected first command to be win_ca_user, got %q", winInfo.Commands[0].ID)
+	}
+	if winInfo.Commands[1].ID != "win_wininet_on" {
+		t.Errorf("expected second (primary proxy) command to be win_wininet_on, got %q", winInfo.Commands[1].ID)
+	}
+	idxWinINET, idxWinHTTP := -1, -1
+	for i, c := range winInfo.Commands {
+		if c.ID == "win_wininet_on" {
+			idxWinINET = i
+		}
+		if c.ID == "win_winhttp_on" {
+			idxWinHTTP = i
+			if !strings.Contains(strings.ToLower(c.Title), "services only") {
+				t.Errorf("expected WinHTTP title to clearly say 'Services Only', got %q", c.Title)
+			}
+		}
+	}
+	if idxWinINET < 0 || idxWinHTTP < 0 || idxWinINET >= idxWinHTTP {
+		t.Fatalf("expected win_wininet_on (%d) before win_winhttp_on (%d)", idxWinINET, idxWinHTTP)
+	}
+
+	// 2. Fallback to `certutil -user -verify` exiting 0 + WinINET ProxyEnable=0.
+	desktopCmdRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		switch name {
+		case "certutil":
+			if len(args) == 3 && args[0] == "-user" && args[1] == "-verify" && args[2] == certPath {
+				return []byte("Verified Issuance Policies: None\nCertUtil: -verify command completed successfully.\n"), nil
+			}
+			return nil, errors.New("not in store")
+		case "reg":
+			return []byte("    ProxyEnable    REG_DWORD    0x0\r\n    ProxyServer    REG_SZ    127.0.0.1:8080\r\n"), nil
+		default:
+			return nil, errors.New("unexpected command")
+		}
+	}
+
+	winVerifyInfo := GetDesktopProxySetup(context.Background(), "windows", "127.0.0.1:8080", certPath)
+	if !winVerifyInfo.CATrusted {
+		t.Fatalf("expected CATrusted=true when certutil -user -verify exits 0 cleanly, detail=%q", winVerifyInfo.CADetail)
+	}
+	if winVerifyInfo.SystemProxyEnabled {
+		t.Fatalf("expected SystemProxyEnabled=false when ProxyEnable=0x0")
+	}
+
+	// 3. Untrusted root marker in certutil -verify output must NOT report trusted even if exit code is 0.
+	desktopCmdRunner = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		switch name {
+		case "certutil":
+			if len(args) == 3 && args[0] == "-user" && args[1] == "-verify" {
+				return []byte("dwErrorStatus=10000: CERT_TRUST_IS_UNTRUSTED_ROOT (0x800b0109)\n"), nil
+			}
+			return nil, errors.New("not found")
+		case "reg":
+			return nil, errors.New("key missing")
+		default:
+			return nil, errors.New("unexpected command")
+		}
+	}
+
+	winUntrusted := GetDesktopProxySetup(context.Background(), "windows", "127.0.0.1:8080", certPath)
+	if winUntrusted.CATrusted {
+		t.Fatalf("expected CATrusted=false when verify reports CERT_TRUST_IS_UNTRUSTED_ROOT")
+	}
+	if winUntrusted.SystemProxyEnabled {
+		t.Fatalf("expected SystemProxyEnabled=false when reg query fails")
+	}
 }

@@ -3,7 +3,10 @@ package desktop
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
+	"crypto/x509"
 	"encoding/csv"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net"
@@ -452,11 +455,24 @@ func GetDesktopProxySetup(ctx context.Context, platform, proxyAddr, caCertPath s
 		}
 
 	case "windows":
-		info.CADetail = "Run certutil -user -store Root to inspect Current User trusted roots"
+		if desktopHostOS == "windows" {
+			info.CATrusted, info.CADetail = probeWindowsCATrust(ctx, certPath)
+			winProxyOn, winProxyServer := probeWindowsSystemProxy(ctx)
+			info.SystemProxyEnabled = winProxyOn
+			if winProxyOn {
+				if winProxyServer != "" {
+					info.SystemProxyService = fmt.Sprintf("WinINET (%s)", winProxyServer)
+				} else {
+					info.SystemProxyService = "WinINET"
+				}
+			}
+		} else {
+			info.CADetail = "Windows CA and WinINET probe only runs on a Windows host"
+		}
 		info.Commands = buildWindowsProxyCommands(host, port, certPath)
 		info.Notes = []string{
 			"certutil -user -addstore Root installs the CAP Root CA for the current Windows user without requiring UAC elevation.",
-			"WinINET settings govern Chromium/Edge/WinINet desktop apps, while netsh winhttp governs Windows services and WinHTTP clients.",
+			"WinINET system proxy governs Chrome, Edge, and most Windows desktop apps; netsh winhttp only affects Windows services and WinHTTP clients.",
 			"Electron and Node.js apps require NODE_EXTRA_CA_CERTS alongside --proxy-server or HTTPS_PROXY.",
 		}
 
@@ -546,6 +562,139 @@ func probeMacKeychainCATrust(ctx context.Context) (bool, string) {
 		return false, "CAP Root CA not found in macOS Keychain"
 	}
 	return false, "CAP Root CA not detected in macOS Keychain"
+}
+
+const windowsInternetSettingsRegKey = `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+
+func certSHA1Thumbprint(certPath string) (string, bool) {
+	if certPath == "" || strings.Contains(certPath, "%") {
+		return "", false
+	}
+	raw, err := os.ReadFile(certPath)
+	if err != nil || len(raw) == 0 {
+		return "", false
+	}
+	block, _ := pem.Decode(raw)
+	der := raw
+	if block != nil && len(block.Bytes) > 0 {
+		der = block.Bytes
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil || len(cert.Raw) == 0 {
+		return "", false
+	}
+	sum := sha1.Sum(cert.Raw)
+	return fmt.Sprintf("%x", sum), true
+}
+
+func windowsCertVerifyOutputUntrusted(raw string) bool {
+	low := strings.ToLower(raw)
+	for _, marker := range []string{
+		"cert_trust_is_untrusted_root",
+		"0x800b0109",
+		"crypt_e_not_found",
+		"0x80092004",
+		"error_file_not_found",
+		"0x80070002",
+		"cert_trust_is_not_time_valid",
+		"0x800b0101",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func probeWindowsCATrust(ctx context.Context, certPath string) (bool, string) {
+	// 1. Exact SHA-1 thumbprint lookup in Current User and Local Machine Root stores
+	// (locale-independent and purely local, no CRL/AIA network calls).
+	if thumbprint, ok := certSHA1Thumbprint(certPath); ok {
+		tCtx1, c1 := context.WithTimeout(ctx, desktopToolProbeTimeout)
+		out1, err1 := desktopCmdRunner(tCtx1, "certutil", "-user", "-store", "Root", thumbprint)
+		c1()
+		if err1 == nil && strings.TrimSpace(string(out1)) != "" {
+			return true, "CAP Root CA trusted in Windows Current User Root store"
+		}
+
+		tCtx2, c2 := context.WithTimeout(ctx, desktopToolProbeTimeout)
+		out2, err2 := desktopCmdRunner(tCtx2, "certutil", "-store", "Root", thumbprint)
+		c2()
+		if err2 == nil && strings.TrimSpace(string(out2)) != "" {
+			return true, "CAP Root CA trusted in Windows Local Machine Root store"
+		}
+	}
+
+	// 2. Direct CryptoAPI chain verification against the cert file path.
+	if certPath != "" && !strings.Contains(certPath, "%") {
+		tCtx3, c3 := context.WithTimeout(ctx, desktopToolProbeTimeout)
+		out3, err3 := desktopCmdRunner(tCtx3, "certutil", "-user", "-verify", certPath)
+		c3()
+		if err3 == nil && !windowsCertVerifyOutputUntrusted(string(out3)) {
+			return true, "CAP Root CA verified in Windows certificate store"
+		}
+	}
+
+	// 3. Fallback store lookup by CAP's canonical CommonName.
+	for _, store := range []struct {
+		args   []string
+		detail string
+	}{
+		{[]string{"-user", "-store", "Root", "Cap MITM CA"}, "CAP Root CA found in Windows Current User Root store"},
+		{[]string{"-store", "Root", "Cap MITM CA"}, "CAP Root CA found in Windows Local Machine Root store"},
+	} {
+		tCtx, cancel := context.WithTimeout(ctx, desktopToolProbeTimeout)
+		out, err := desktopCmdRunner(tCtx, "certutil", store.args...)
+		cancel()
+		if err == nil && strings.Contains(strings.ToLower(string(out)), "cap mitm ca") {
+			return true, store.detail
+		}
+	}
+
+	return false, "CAP Root CA not detected in Windows Trusted Root store"
+}
+
+func probeWindowsSystemProxy(ctx context.Context) (bool, string) {
+	tCtx, cancel := context.WithTimeout(ctx, desktopToolProbeTimeout)
+	defer cancel()
+
+	out, err := desktopCmdRunner(tCtx, "reg", "query", windowsInternetSettingsRegKey)
+	if err != nil {
+		return false, ""
+	}
+	enabled, server := parseWindowsRegInternetSettings(string(out))
+	if !enabled || server == "" {
+		return false, ""
+	}
+	return true, server
+}
+
+func parseWindowsRegInternetSettings(raw string) (enabled bool, server string) {
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) < 3 {
+			continue
+		}
+		name := fields[0]
+		regType := fields[1]
+		switch {
+		case strings.EqualFold(name, "ProxyEnable"):
+			if v, err := strconv.ParseInt(strings.TrimSpace(fields[2]), 0, 64); err == nil {
+				enabled = v != 0
+			}
+		case strings.EqualFold(name, "ProxyServer"):
+			if idx := strings.Index(trimmed, regType); idx >= 0 {
+				server = strings.TrimSpace(trimmed[idx+len(regType):])
+			} else {
+				server = strings.TrimSpace(strings.Join(fields[2:], " "))
+			}
+		}
+	}
+	return enabled, server
 }
 
 func listMacNetworkServices(ctx context.Context) ([]string, error) {
@@ -714,47 +863,31 @@ func buildWindowsProxyCommands(host string, port int, certPath string) []Desktop
 	return []DesktopProxyCommand{
 		{
 			ID:          "win_ca_user",
-			Title:       "Trust CAP Root CA (Current User Root Store)",
+			Title:       "Trust CAP Root CA (Current User)",
 			Category:    "ca",
 			Command:     fmt.Sprintf(`certutil -user -addstore Root "%s"`, certPath),
 			Description: "Import CAP Root CA into Current User Trusted Root Certification Authorities.",
 			Shell:       "powershell",
 		},
 		{
-			ID:          "win_winhttp_on",
-			Title:       "Enable WinHTTP Proxy (netsh)",
-			Category:    "system_proxy",
-			Command:     fmt.Sprintf(`netsh winhttp set proxy proxy-server="%s" bypass-list="localhost;127.0.0.1"`, hostPort),
-			Description: "Configure Windows WinHTTP proxy (run in elevated terminal for system services).",
-			Shell:       "powershell",
-		},
-		{
-			ID:          "win_winhttp_off",
-			Title:       "Reset WinHTTP Proxy (netsh)",
-			Category:    "reset",
-			Command:     `netsh winhttp reset proxy`,
-			Description: "Restore direct WinHTTP connectivity.",
-			Shell:       "powershell",
-		},
-		{
 			ID:          "win_wininet_on",
-			Title:       "Enable WinINET Proxy (PowerShell)",
+			Title:       "Enable System Proxy (WinINET)",
 			Category:    "system_proxy",
 			Command:     fmt.Sprintf(`Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyEnable -Value 1; Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyServer -Value '%s'`, hostPort),
-			Description: "Enable current-user WinINET proxy used by Chromium, Edge, and WinINet desktop apps.",
+			Description: "Recommended: enable current-user WinINET system proxy for Chrome, Edge, and Windows desktop apps.",
 			Shell:       "powershell",
 		},
 		{
 			ID:          "win_wininet_off",
-			Title:       "Reset WinINET Proxy (PowerShell)",
+			Title:       "Disable System Proxy (WinINET)",
 			Category:    "reset",
 			Command:     `Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name ProxyEnable -Value 0`,
-			Description: "Disable current-user WinINET proxy.",
+			Description: "Disable current-user WinINET system proxy.",
 			Shell:       "powershell",
 		},
 		{
 			ID:          "win_electron",
-			Title:       "Launch Electron / Chromium App (PowerShell)",
+			Title:       "Launch Electron / Chromium App",
 			Category:    "electron",
 			Command:     fmt.Sprintf(`$env:NODE_EXTRA_CA_CERTS="%s"; & "C:\Path\To\TargetApp.exe" --proxy-server="%s" --ignore-certificate-errors`, certPath, proxyURL),
 			Description: "Start a Windows Electron or Chromium app through CAP.",
@@ -762,10 +895,26 @@ func buildWindowsProxyCommands(host string, port int, certPath string) []Desktop
 		},
 		{
 			ID:          "win_env",
-			Title:       "Set Node / Python Proxy Env Vars (PowerShell)",
+			Title:       "Set CLI / Node / Python Env Vars",
 			Category:    "env",
 			Command:     fmt.Sprintf(`$env:HTTP_PROXY="%s"; $env:HTTPS_PROXY="%s"; $env:NODE_EXTRA_CA_CERTS="%s"; $env:SSL_CERT_FILE="%s"; $env:REQUESTS_CA_BUNDLE="%s"`, proxyURL, proxyURL, certPath, certPath, certPath),
 			Description: "Configure proxy and root CA environment variables in the current PowerShell session.",
+			Shell:       "powershell",
+		},
+		{
+			ID:          "win_winhttp_on",
+			Title:       "WinHTTP Proxy (Services Only · netsh)",
+			Category:    "system_proxy",
+			Command:     fmt.Sprintf(`netsh winhttp set proxy proxy-server="%s" bypass-list="localhost;127.0.0.1"`, hostPort),
+			Description: "Advanced (services only): configure WinHTTP proxy in an elevated terminal for Windows services and WinHTTP clients. Does not affect browsers or most desktop apps.",
+			Shell:       "powershell",
+		},
+		{
+			ID:          "win_winhttp_off",
+			Title:       "Reset WinHTTP Proxy (Services Only)",
+			Category:    "reset",
+			Command:     `netsh winhttp reset proxy`,
+			Description: "Advanced (services only): restore direct WinHTTP connectivity.",
 			Shell:       "powershell",
 		},
 	}

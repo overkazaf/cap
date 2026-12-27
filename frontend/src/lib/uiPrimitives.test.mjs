@@ -798,4 +798,15 @@ test('all 10 ui primitives exist, pass static hygiene/icon/i18n audits, and comp
       `${name} produced Svelte compiler warnings: ${compiled.warnings.map((w) => w.message).join('; ')}`
     )
   }
+
+  // Regression guard for Issue #1: SegmentedTabs supports `wrap` and Capture.svelte wraps desktop command tabs.
+  const segTabsSrc = readFileSync(resolve(UI_COMPONENTS_DIR, 'SegmentedTabs.svelte'), 'utf8')
+  assert.match(segTabsSrc, /export\s+let\s+wrap\s*=\s*false/, 'SegmentedTabs.svelte must expose wrap prop')
+  assert.match(segTabsSrc, /\.seg-tabs\.wrap\s*\{[\s\S]*flex-wrap:\s*wrap/, 'SegmentedTabs.svelte must wrap tabs when wrap is enabled')
+  const captureSrc = readFileSync(resolve(FRONTEND_ROOT, 'src/pages/Capture.svelte'), 'utf8')
+  assert.match(
+    captureSrc,
+    /<SegmentedTabs[\s\S]*?wrap[\s\S]*?items=\{desktopCommandItems\}/,
+    'Capture.svelte desktop command SegmentedTabs must enable wrap so WinINET and all commands stay visible'
+  )
 })

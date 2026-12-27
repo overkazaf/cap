@@ -2369,6 +2369,7 @@
                     <SegmentedTabs
                       variant="pill"
                       size="xs"
+                      wrap
                       bind:active={desktopCmdId}
                       items={desktopCommandItems}
                       ariaLabel={$t('mp.capture.desktop.commandsTitle')}
